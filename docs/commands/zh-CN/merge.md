@@ -514,3 +514,5 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 外部策略退出 1 时保留其索引结果并写入 `external_strategy: <name>` 的 merge state（不新增 strategy 枚举值），退出 1；退出 2 时恢复合并前索引/工作树，输出 `Merge with strategy <name> failed.` 并退出 2。
 
 rename/rename 的目标与另一侧目录冲突时，落盘为 `one~HEAD` / `two~<branch>` 并报告 file/directory 冲突；原目录下的空文件保留。
+
+冲突 squash 的注释段使用 `core.commentChar`（单字符，默认 `#`）。

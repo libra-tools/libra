@@ -16286,6 +16286,10 @@ fn squash_msg_body_and_conflicts() {
     commit_file(p, "f", "topic\n", "topic edit");
     assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main2");
     commit_file(p, "f", "main\n", "main edit");
+    assert_cli_success(
+        &run_libra_command(&["config", "core.commentChar", ";"], p),
+        "comment char",
+    );
     let out = run_libra_command(&["merge", "--squash", "topic"], p);
     assert_ne!(out.status.code(), Some(0));
     let body = std::fs::read_to_string(p.join(".libra/SQUASH_MSG")).unwrap();
@@ -16293,7 +16297,8 @@ fn squash_msg_body_and_conflicts() {
         body.starts_with("Squashed commit of the following:\n\n"),
         "{body}"
     );
-    assert!(body.contains("# Conflicts:"), "{body}");
+    assert!(body.contains("; Conflicts:"), "{body}");
+    assert!(!body.contains("# Conflicts:"), "{body}");
     assert!(body.contains("f"), "{body}");
 }
 

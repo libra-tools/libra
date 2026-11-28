@@ -1178,7 +1178,7 @@ pub(crate) fn announce_rename_notices(
                 output,
                 "CONFLICT (file/directory): directory in the way of {} from {}; moving it to {} instead.",
                 path.display(),
-                branch,
+                df_branch_label(*branch, upstream),
                 moved.display()
             ),
             RenameConflictNote::DirectoryMove {
@@ -1817,7 +1817,7 @@ pub(crate) fn apply_incremental_renames(
                     settle(&ours_path, None, merged, conflicts);
                     notes.push(RenameConflictNote::DirectoryInWay {
                         path: ours_path.clone(),
-                        branch: df_branch_label(MergeSide::Ours, upstream),
+                        branch: MergeSide::Ours,
                         moved: ours_destination.clone(),
                     });
                 }
@@ -1825,7 +1825,7 @@ pub(crate) fn apply_incremental_renames(
                     settle(&theirs_path, None, merged, conflicts);
                     notes.push(RenameConflictNote::DirectoryInWay {
                         path: theirs_path.clone(),
-                        branch: df_branch_label(MergeSide::Theirs, upstream),
+                        branch: MergeSide::Theirs,
                         moved: theirs_destination.clone(),
                     });
                 }

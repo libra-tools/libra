@@ -656,3 +656,5 @@ A single non-built-in strategy found as `git-merge-<name>` is executed directly 
 An external strategy exiting 1 keeps the strategy's index result and writes merge state with `external_strategy: <name>` (no new `strategy` enum value), returning exit 1; exiting 2 restores the pre-merge index/worktree, prints `Merge with strategy <name> failed.`, and returns exit 2.
 
 A rename/rename whose destinations collide with the other side’s directories is materialized as `one~HEAD` / `two~<branch>` with file/directory conflict reports; empty destination files remain at the original directories.
+
+The squash conflict comment block uses `core.commentChar` (single-character values; default `#`).

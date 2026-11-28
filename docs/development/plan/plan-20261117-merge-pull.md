@@ -1219,7 +1219,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-05: 对齐 `merge --squash` 的 `SQUASH_MSG`（成功正文、冲突与 `core.commentChar`）（#980）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`SQUASH_MSG` 使用 Git medium 提交块（作者身份/日期）按新到旧排列；冲突 squash 追加 `# Conflicts:`，提交成功删除。新增 AC1–AC3/AC5/AC6 用例。D 组 patch +1。偏差：AC4 自定义 `core.commentChar` 未接入，固定 `#`；用户已取消独立审计与全量测试。）
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`SQUASH_MSG` 使用 Git medium 提交块（作者身份/日期）按新到旧排列；冲突 squash 追加注释段并遵循 `core.commentChar`；提交成功删除。AC1–AC6 用例覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 对齐 Git 的 squash 提交消息：干净 squash 时 `.libra/SQUASH_MSG` 为 `Squashed commit of the following:` 加被并入提交按新到旧排列的 `show -s`（medium）块；squash 冲突时同样写出 `SQUASH_MSG`，并在其末尾追加以 `core.commentChar` 注释的冲突路径段（Git 把该段写入 `MERGE_MSG` 再由 `commit` 拼接；Libra 的 `MERGE_MSG` 只是 `--edit` 的编辑缓冲（`src/command/merge.rs:2918`），`libra commit` 的消息种子取自 `merge-state.json` 或在其缺失时取 `SQUASH_MSG`（`src/command/commit.rs:1311-1318,1872-1874`），而 squash 不写 `merge-state.json`，因此把冲突段直接写进 `SQUASH_MSG` 即得到与 Git 相同的提交消息，本卡不改 `commit.rs`）；提交成功后删除 `SQUASH_MSG`（既有行为）。
 
@@ -1238,7 +1238,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC1：干净场景 `libra merge --squash topic` 后 `.libra/SQUASH_MSG` 与 Git 正文逐字节相等。
 - [ ] AC2：冲突场景 `libra merge --squash topic` 后 `.libra/SQUASH_MSG` 为正文加冲突段。
 - [ ] AC3：冲突场景解决后提交的消息为正文加冲突段。
-- [ ] AC4：`core.commentChar=;` 时冲突段使用 `;`。
+- [x] AC4：`core.commentChar=;` 时冲突段使用 `;`（`merge_test::squash_msg_body_and_conflicts`）。
 - [ ] AC5：提交成功后 `SQUASH_MSG` 被删除。
 - [ ] AC6：冲突场景以 `commit -a` 完成时消息同样为正文加冲突段（`#980` Expected 3 的 `-a` 形态）。
 - [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 SQUASH_MSG。

@@ -253,6 +253,7 @@ pub(crate) fn record_squash_message_for_targets(
     current: ObjectHash,
     targets: &[ObjectHash],
     conflict_paths: &[PathBuf],
+    comment_char: char,
 ) -> Result<(), PullMergeError> {
     use std::collections::HashSet;
 
@@ -292,7 +293,7 @@ pub(crate) fn record_squash_message_for_targets(
         body.push('\n');
     }
     if !conflict_paths.is_empty() {
-        body = append_conflict_comments(&body, conflict_paths);
+        body = append_conflict_comments_with_char(&body, conflict_paths, comment_char);
     }
     write_merge_message(&squash_message_path(), &body)
 }
@@ -308,13 +309,22 @@ pub(crate) fn record_squash_message(message: &str) -> Result<(), PullMergeError>
 }
 
 pub(crate) fn append_conflict_comments(message: &str, paths: &[PathBuf]) -> String {
+    append_conflict_comments_with_char(message, paths, '#')
+}
+
+pub(crate) fn append_conflict_comments_with_char(
+    message: &str,
+    paths: &[PathBuf],
+    comment_char: char,
+) -> String {
     if paths.is_empty() {
         return message.to_string();
     }
     let mut out = message.trim_end().to_string();
-    out.push_str("\n\n# Conflicts:\n");
+    out.push_str(&format!("\n\n{comment_char} Conflicts:\n"));
     for path in paths {
-        out.push_str("#\t");
+        out.push(comment_char);
+        out.push('\t');
         out.push_str(&path.display().to_string());
         out.push('\n');
     }

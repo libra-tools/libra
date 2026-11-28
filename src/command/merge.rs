@@ -1677,6 +1677,23 @@ fn external_strategy_option_name(option: MergeStrategyOption) -> &'static str {
     }
 }
 
+async fn merge_comment_char() -> Result<char, MergeError> {
+    let value = crate::internal::config::ConfigKv::get("core.commentChar")
+        .await
+        .map_err(|error| {
+            MergeError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
+                key: "core.commentChar".to_string(),
+                detail: format!("{error:#}"),
+            })
+        })?
+        .map(|entry| entry.value);
+    Ok(value
+        .as_deref()
+        .filter(|value| value.chars().count() == 1)
+        .and_then(|value| value.chars().next())
+        .unwrap_or('#'))
+}
+
 async fn apply_branch_merge_options(args: &mut MergeArgs, branch: &str) -> Result<(), MergeError> {
     let key = format!("branch.{branch}.mergeOptions");
     let Some(raw) = crate::internal::config::read_cascaded_config_value_strict(
@@ -3561,6 +3578,7 @@ pub(crate) async fn merge_rebase_trees(
             upstream: replay_label.clone(),
             marker_labels: GitConflictLabels::for_rebase_replay(&replay_label),
             rename_labels: HashMap::new(),
+            comment_char: '#',
             base: recorded_merge_base(base_commits),
             allow_unrelated_histories: false,
             skip_hooks: false,
@@ -3776,7 +3794,7 @@ async fn perform_ours_merge(
     }
 
     if options.squash {
-        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[])?;
+        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[], '#')?;
         return Ok(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,
@@ -4233,6 +4251,7 @@ async fn perform_three_way_merge(
                 recorded_merge_base(&base_commits).as_ref(),
             ),
             rename_labels: rename_marker_labels(&rename_report.decisions, upstream),
+            comment_char: merge_comment_char().await?,
             base: recorded_merge_base(&base_commits),
             allow_unrelated_histories: options.allow_unrelated_histories,
             skip_hooks: options.skip_hooks,
@@ -4330,7 +4349,7 @@ async fn perform_three_way_merge(
         // create a commit or move HEAD, leaving the result staged for a normal
         // `commit`. No MERGE_HEAD/merge info is recorded (matches Git).
         reset_index_and_workdir_to_tree(&tree_id)?;
-        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[])?;
+        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[], '#')?;
         return Ok(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,
@@ -4539,6 +4558,8 @@ struct MergeConflictInput {
     marker_labels: GitConflictLabels,
     /// Per-path labels for a rename destination whose two input paths differ.
     rename_labels: HashMap<PathBuf, (String, String)>,
+    /// `core.commentChar` used for the squash conflict comment block.
+    comment_char: char,
     /// Real common ancestor, or `None` for the virtual empty base used by an
     /// unrelated-history merge.
     base: Option<ObjectHash>,
@@ -4759,7 +4780,11 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
             .iter()
             .map(|path| path.display().to_string())
             .collect(),
-        message: Some(append_conflict_comments(&input.message, &conflict_paths)),
+        message: Some(append_conflict_comments_with_char(
+            &input.message,
+            &conflict_paths,
+            input.comment_char,
+        )),
         external_strategy: None,
         auto_merge: auto_merge.map(|tree| tree.to_string()),
     };
@@ -4849,7 +4874,7 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
             .map_err(PullMergeError::WorkdirReset)?;
     }
     if let Some((ours, theirs)) = squash_pair {
-        record_squash_message_for_targets(ours, &[theirs], &conflict_paths)?;
+        record_squash_message_for_targets(ours, &[theirs], &conflict_paths, input.comment_char)?;
     }
 
     Ok(())
@@ -9045,7 +9070,7 @@ pub(crate) enum RenameConflictNote {
     /// moving it to <moved> instead.`
     DirectoryInWay {
         path: PathBuf,
-        branch: String,
+        branch: MergeSide,
         moved: PathBuf,
     },
     /// A path added by the non-renaming side follows an inferred directory
@@ -10172,6 +10197,7 @@ async fn perform_incremental_three_way_merge(
             upstream: upstream.to_string(),
             marker_labels: GitConflictLabels::for_merge(upstream, recorded_base.as_ref()),
             rename_labels: rename_marker_labels(&rename_decisions.decisions, upstream),
+            comment_char: merge_comment_char().await?,
             base: recorded_base,
             allow_unrelated_histories: options.allow_unrelated_histories,
             skip_hooks: options.skip_hooks,
@@ -10246,7 +10272,7 @@ async fn perform_incremental_three_way_merge(
     if options.squash {
         report_incremental_walk_stats();
         reset_index_and_workdir_to_tree(&tree_id)?;
-        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[])?;
+        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[], '#')?;
         return Ok(Some(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,
