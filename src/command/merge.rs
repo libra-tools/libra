@@ -9925,7 +9925,6 @@ async fn perform_incremental_three_way_merge(
         &mut conflicts,
         &mut files_changed,
         &mut rename_context,
-        options.dry_run,
         conflict_style,
         upstream,
         base_tree,

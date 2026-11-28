@@ -1306,7 +1306,6 @@ pub(crate) fn apply_incremental_renames(
     conflicts: &mut Vec<(PathBuf, ConflictKind)>,
     files_changed: &mut usize,
     context: &mut TreeMergeContext<'_>,
-    dry_run: bool,
     // MG-06: the style the rename-driven content merges are rendered with, and
     // the label the other side's paths carry in their conflict markers.
     conflict_style: ConflictStyle,
