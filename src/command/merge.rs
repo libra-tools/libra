@@ -4308,6 +4308,20 @@ async fn perform_three_way_merge(
         options.output,
     );
 
+    let prefix_files: Vec<PathBuf> = merge_result
+        .merged_items
+        .keys()
+        .filter(|path| {
+            merge_result
+                .merged_items
+                .keys()
+                .any(|other| other != *path && other.starts_with(path))
+        })
+        .cloned()
+        .collect();
+    for path in prefix_files {
+        merge_result.merged_items.remove(&path);
+    }
     let tree_id = create_tree_from_items_map(&merge_result.merged_items)
         .map_err(PullMergeError::TreeCreate)?;
 
@@ -9027,6 +9041,13 @@ pub(crate) enum RenameConflictNote {
     /// nested conflict markers.` — `merge-ort.c:3169-3178`, printed ONLY when
     /// the rename's OWN content merge came out unclean.
     Collision { old: PathBuf, new: PathBuf },
+    /// `CONFLICT (file/directory): directory in the way of <path> from <side>;
+    /// moving it to <moved> instead.`
+    DirectoryInWay {
+        path: PathBuf,
+        branch: String,
+        moved: PathBuf,
+    },
     /// A path added by the non-renaming side follows an inferred directory
     /// rename. `conflict` distinguishes `merge.directoryRenames=conflict`
     /// from the automatic `true` mode.
@@ -9904,6 +9925,7 @@ async fn perform_incremental_three_way_merge(
         &mut conflicts,
         &mut files_changed,
         &mut rename_context,
+        options.dry_run,
         conflict_style,
         upstream,
         base_tree,
@@ -10119,6 +10141,18 @@ async fn perform_incremental_three_way_merge(
                 merged_items.remove(path);
                 conflicts.push((path.clone(), *kind));
             }
+        }
+        let prefix_files: Vec<PathBuf> = merged_items
+            .keys()
+            .filter(|path| {
+                merged_items
+                    .keys()
+                    .any(|other| other != *path && other.starts_with(path))
+            })
+            .cloned()
+            .collect();
+        for path in prefix_files {
+            merged_items.remove(&path);
         }
         conflicts.sort_by(|(left, _), (right, _)| left.cmp(right));
         let placements = conflict_placements(

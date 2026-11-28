@@ -16465,3 +16465,72 @@ fn external_strategy_exit_codes() {
     assert_eq!(std::fs::read_to_string(p.join("c1.c")).unwrap(), "c1\n");
     assert!(p.join("c0.c").exists());
 }
+
+#[test]
+fn rename_rename_df_conflict_materializes() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    commit_file(p, "original", "stuff\n", "base");
+    assert_cli_success(&run_libra_command(&["branch", "first-rename"], p), "first");
+    assert_cli_success(
+        &run_libra_command(&["branch", "second-rename"], p),
+        "second",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "first-rename"], p),
+        "co first",
+    );
+    std::fs::create_dir_all(p.join("two")).unwrap();
+    std::fs::write(p.join("two/file"), "").unwrap();
+    std::fs::rename(p.join("original"), p.join("one")).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add first");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "first", "--no-gpg-sign"], p),
+        "commit first",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "second-rename"], p),
+        "co second",
+    );
+    std::fs::create_dir_all(p.join("one")).unwrap();
+    std::fs::write(p.join("one/file"), "").unwrap();
+    std::fs::rename(p.join("original"), p.join("two")).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add second");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-gpg-sign"], p),
+        "commit second",
+    );
+    let second = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "first-rename"], p),
+        "reset first",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "first-rename"], p),
+        "back first",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "second-rename", &second], p),
+        "restore second branch",
+    );
+    let out = run_libra_command(&["merge", "--strategy=recursive", "second-rename"], p);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("LBR-IO-"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.lines().any(|line| line == "CONFLICT (file/directory): directory in the way of one from HEAD; moving it to one~HEAD instead."), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "CONFLICT (rename/rename): original renamed to one in HEAD and to two in second-rename."), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "CONFLICT (file/directory): directory in the way of two from second-rename; moving it to two~second-rename instead."), "{stdout}");
+    let stages =
+        String::from_utf8_lossy(&run_libra_command(&["ls-files", "-u"], p).stdout).to_string();
+    assert!(stages.contains("one~HEAD"), "{stages}");
+    assert!(stages.contains("two~"), "{stages}");
+    assert!(p.join("one/file").exists());
+    assert!(p.join("two/file").exists());
+    assert!(!p.join("original").exists());
+}

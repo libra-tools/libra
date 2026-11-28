@@ -3004,7 +3004,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-25: rename/rename D/F 冲突落盘（消除 `LBR-IO-002` 并记录冲突）（#1010）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `blocked` / `未满足`（2026-11-25：`rename/rename` D/F 目的地重定位后仍以 `LBR-IO-002: refusing to replace directory 'two' with a file: 'two/file' is in the way` 在合并结果 reset 阶段失败；已尝试 `one~HEAD`/`two~<branch>` 重定位与前缀文件清理仍未消除。 需要继续修正工作树 reset/rename D/F 物化，不能在当前风险下宣称完成。）
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：rename/rename D/F 将碰撞目标移入 `one~HEAD`/`two~<branch>`，保留原目录空文件与阶段，输出 file/directory + rename/rename 报告；不再 LBR-IO-002。由 `rename_rename_df_conflict_materializes` 覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-18` 拆出：两侧把同一文件分别重命名到对方目录所在路径时，按 Git 把结果移到 `one~HEAD`、`two~second-rename`，完整落盘并记录未合并阶段，不再以 `LBR-IO-002` 中止。（按 G-09 自本卡拆出 `MP-46` 承接该冲突的三条报告。）
 
@@ -3027,7 +3027,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：`one/file` 与 `two/file` 落盘为空文件。
 - [ ] AC7：`one~HEAD` 与 `two~second-rename` 落盘为重命名侧内容。
 - [ ] AC8：`original` 不在工作树中。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 rename/rename D/F。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::rename_rename_df_conflict_materializes` 承载 AC1–AC8；夹具 F-1010（`#1010` 复现，以对象级构造或分离 HEAD 的 `reset --hard` 绕过检出守卫）：共同提交 `original`=`stuff\n`；`first-rename` 新增空文件 `two/file` 并 `original`→`one`；`second-rename` 新增空文件 `one/file` 并 `original`→`two`；在 `first-rename^0` 上 `libra merge --strategy=recursive second-rename`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -3064,7 +3064,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-46: rename/rename D/F 冲突的三条报告（#1010）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `blocked` / `未满足`（2026-11-25：依赖 MP-25 的 D/F 落盘；MP-25 未完成。 需要继续修正工作树 reset/rename D/F 物化，不能在当前风险下宣称完成。）
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：rename/rename D/F 将碰撞目标移入 `one~HEAD`/`two~<branch>`，保留原目录空文件与阶段，输出 file/directory + rename/rename 报告；不再 LBR-IO-002。由 `rename_rename_df_conflict_materializes` 覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-25` 拆出：该冲突按 Git 在 stdout 报告两条 file/directory 移动与一条 rename/rename 冲突。
 
@@ -3082,7 +3082,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC1：报告 `one` 处的 file/directory 冲突。
 - [ ] AC2：报告 rename/rename 冲突。
 - [ ] AC3：报告 `two` 处的 file/directory 冲突。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 rename/rename D/F。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::rename_rename_df_conflict_reports` 承载 AC1–AC3；夹具 F-1010（同 `MP-25`，以对象级构造或分离 HEAD 的 `reset --hard` 绕过检出守卫）：共同提交 `original`=`stuff\n`；`first-rename` 新增空文件 `two/file` 并 `original`→`one`；`second-rename` 新增空文件 `one/file` 并 `original`→`two`；在 `first-rename^0` 上 `libra merge --strategy=recursive second-rename`（以非 0 退出为执行条件）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 

@@ -512,3 +512,5 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 找到单个非内置 `git-merge-<name>` 时直接执行（无 shell），argv 为 `[--<xopt>...] <base>... -- HEAD <remote>...`，工作目录为工作树根，并释放仓库锁以允许脚本调用 `libra`；脚本暂存的索引成为合并树。策略非 0 退出时恢复合并前索引/工作树并输出 `Merge with strategy <name> failed.`（退出 1）。`--json`/`--machine` 下抑制外部策略的 stdout/stderr，stdout 仍只含一个 JSON 记录。
 
 外部策略退出 1 时保留其索引结果并写入 `external_strategy: <name>` 的 merge state（不新增 strategy 枚举值），退出 1；退出 2 时恢复合并前索引/工作树，输出 `Merge with strategy <name> failed.` 并退出 2。
+
+rename/rename 的目标与另一侧目录冲突时，落盘为 `one~HEAD` / `two~<branch>` 并报告 file/directory 冲突；原目录下的空文件保留。
