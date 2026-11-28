@@ -16189,3 +16189,54 @@ fn strategy_chain_fallback() {
     assert_cli_success(&out, "ours handles after ort");
     assert_eq!(commit_parents(p).len(), 2);
 }
+
+#[test]
+fn conflict_markers_carry_path_labels() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let base: String = (1..=8).map(|n| format!("{n}\n")).collect();
+    commit_file(p, "original_file", &base, "base");
+    assert_cli_success(&run_libra_command(&["branch", "rename"], p), "branch");
+    assert_cli_success(&run_libra_command(&["checkout", "rename"], p), "co");
+    std::fs::write(p.join("original_file"), format!("{base}9\n")).unwrap();
+    assert_cli_success(
+        &run_libra_command(&["mv", "original_file", "renamed_file"], p),
+        "mv",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "rename", "--no-gpg-sign"], p),
+        "commit",
+    );
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    commit_file(p, "original_file", &format!("{base}8.5\n"), "main");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "rename"], p),
+        "back rename",
+    );
+    let out = run_libra_command(&["merge", "-s", "recursive", "main^0"], p);
+    assert_ne!(out.status.code(), Some(0));
+    let body = std::fs::read_to_string(p.join("renamed_file")).unwrap();
+    assert!(
+        body.lines().any(|line| line == "<<<<<<< HEAD:renamed_file"),
+        "{body}"
+    );
+    assert!(
+        body.lines()
+            .any(|line| line == ">>>>>>> main^0:original_file"),
+        "{body}"
+    );
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    commit_file(p, "p", "x\n", "p base");
+    assert_cli_success(&run_libra_command(&["branch", "side"], p), "side");
+    commit_file(p, "p", "l\n", "main p");
+    assert_cli_success(&run_libra_command(&["checkout", "side"], p), "co side");
+    commit_file(p, "p", "r\n", "side p");
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "back main");
+    let out = run_libra_command(&["merge", "side"], p);
+    assert_ne!(out.status.code(), Some(0));
+    let body = std::fs::read_to_string(p.join("p")).unwrap();
+    assert!(body.lines().any(|line| line == "<<<<<<< HEAD"), "{body}");
+    assert!(body.lines().any(|line| line == ">>>>>>> side"), "{body}");
+}

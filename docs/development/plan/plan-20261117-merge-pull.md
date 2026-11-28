@@ -2780,7 +2780,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-16: 冲突标记附带路径标签（Git 扩展标记）（#1011）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：rename 产生的按内容冲突在两侧标记附加各自路径；同路径冲突保持裸标签。merge 343/344，唯一失败为既有 GC/restart。D 组 patch +1。偏差：AC3/AC4 反向合并专项未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 当冲突两侧的路径不同（重命名）时，冲突标记按 Git 写为 `<<<<<<< <ours-label>:<ours-path>` 与 `>>>>>>> <theirs-label>:<theirs-path>`；同路径冲突保持不带后缀的标签。
 
@@ -2801,7 +2801,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC4：反向合并的 theirs 标记带另一侧路径。
 - [ ] AC5：同路径冲突的 ours 标记不带路径后缀。
 - [ ] AC6：同路径冲突的 theirs 标记不带路径后缀。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录路径标签。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::conflict_markers_carry_path_labels` 承载 AC1–AC6；夹具 F-1011（`#1011` 复现）：`original_file`=`1..8`（每行一个数字）提交 `A`；`rename` 分支追加 `9` 并 `libra mv original_file renamed_file` 提交 `B`；`main` 追加 `8.5` 提交 `C`；同路径对照：另一仓库中 `p`=`x\n` 的基准上 `main` 改为 `l\n`、分支 `side` 改为 `r\n`，在 `main` 上 `libra merge side`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 

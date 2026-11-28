@@ -504,3 +504,5 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 真实合并冲突退出码为 **1**；可快进因脏工作区/未跟踪冲突拒绝为 **1**，三方合并同类拒绝为 **2**；稳定码仍为 `LBR-CONFLICT-002`。
 
 重复 `-s` 链中某策略因本地工作树/未跟踪状态无法处理时，Libra 在下一个策略前输出 `Rewinding the tree to pristine...`；全部未处理时输出 `No merge strategy handled the merge.` 并以 **2** 退出，仓库不变。
+
+重命名产生的按内容冲突会在两侧标记后附加各自路径（`<<<<<<< HEAD:<ours-path>` / `>>>>>>> <target>:<theirs-path>`）；同路径冲突保持无后缀标签。

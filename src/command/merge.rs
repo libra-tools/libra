@@ -3383,6 +3383,7 @@ pub(crate) async fn merge_rebase_trees(
             squash: true,
             upstream: replay_label.clone(),
             marker_labels: GitConflictLabels::for_rebase_replay(&replay_label),
+            rename_labels: HashMap::new(),
             base: recorded_merge_base(base_commits),
             allow_unrelated_histories: false,
             skip_hooks: false,
@@ -4052,6 +4053,7 @@ async fn perform_three_way_merge(
                 upstream,
                 recorded_merge_base(&base_commits).as_ref(),
             ),
+            rename_labels: rename_marker_labels(&rename_report.decisions, upstream),
             base: recorded_merge_base(&base_commits),
             allow_unrelated_histories: options.allow_unrelated_histories,
             skip_hooks: options.skip_hooks,
@@ -4341,6 +4343,8 @@ struct MergeConflictInput {
     upstream: String,
     /// Worktree / AUTO_MERGE conflict-marker labels (HF-04 / ADR-HF-05).
     marker_labels: GitConflictLabels,
+    /// Per-path labels for a rename destination whose two input paths differ.
+    rename_labels: HashMap<PathBuf, (String, String)>,
     /// Real common ancestor, or `None` for the virtual empty base used by an
     /// unrelated-history merge.
     base: Option<ObjectHash>,
@@ -4407,6 +4411,33 @@ fn strategy_evaluation_score(
         differing_files,
         unmerged_entries,
     }
+}
+
+fn rename_marker_labels(
+    decisions: &[RenameDecision],
+    upstream: &str,
+) -> HashMap<PathBuf, (String, String)> {
+    let mut labels = HashMap::new();
+    for decision in decisions {
+        if !matches!(
+            decision.declined,
+            None | Some(RenameDeclined::SameDestination)
+        ) {
+            continue;
+        }
+        let (ours_path, theirs_path) = match decision.side {
+            MergeSide::Ours => (decision.new.clone(), decision.old.clone()),
+            MergeSide::Theirs => (decision.old.clone(), decision.new.clone()),
+        };
+        labels.insert(
+            decision.new.clone(),
+            (
+                format!("HEAD:{}", ours_path.display()),
+                format!("{upstream}:{}", theirs_path.display()),
+            ),
+        );
+    }
+    labels
 }
 
 fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMergeError> {
@@ -4605,14 +4636,21 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
                 .map_err(PullMergeError::WorkdirReset)?;
             continue;
         }
-        write_conflict_markers(
-            &workdir,
-            path,
-            &input.marker_labels,
-            *kind,
-            input.conflict_style,
-        )
-        .map_err(PullMergeError::WorkdirReset)?;
+        let labels = input
+            .rename_labels
+            .get(path)
+            .map(|(ours, theirs)| GitConflictLabels {
+                ours: ours.clone(),
+                base: input.marker_labels.base.clone(),
+                theirs: theirs.clone(),
+            })
+            .unwrap_or_else(|| GitConflictLabels {
+                ours: input.marker_labels.ours.clone(),
+                base: input.marker_labels.base.clone(),
+                theirs: input.marker_labels.theirs.clone(),
+            });
+        write_conflict_markers(&workdir, path, &labels, *kind, input.conflict_style)
+            .map_err(PullMergeError::WorkdirReset)?;
     }
 
     Ok(())
@@ -9914,6 +9952,7 @@ async fn perform_incremental_three_way_merge(
             squash: options.squash,
             upstream: upstream.to_string(),
             marker_labels: GitConflictLabels::for_merge(upstream, recorded_base.as_ref()),
+            rename_labels: rename_marker_labels(&rename_decisions.decisions, upstream),
             base: recorded_base,
             allow_unrelated_histories: options.allow_unrelated_histories,
             skip_hooks: options.skip_hooks,
