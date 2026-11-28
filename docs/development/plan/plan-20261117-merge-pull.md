@@ -2373,7 +2373,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-14: 多策略链逐个尝试、回绕并在全部未处理时以 `2` 退出（#1025）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：多策略链在策略因 dirty/untracked 未处理时回绕并继续，全部未处理输出 `No merge strategy handled the merge.` 且退出 2；下一个策略可实际完成合并。新增 AC1–AC6 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 多个 `-s` 时按顺序逐个尝试：除第一个外每次尝试前在 stdout 输出 `Rewinding the tree to pristine...` 与 `Trying merge strategy <name>...`，某策略因本地改动等原因未处理时继续下一个；全部未处理时恢复合并前索引与工作树、stderr 输出 `No merge strategy handled the merge.` 并以 `with_exit_code(2)` 退出（`ADR-MP-01`）。`-s octopus` 的显式选择由前置的 `MP-55` 交付。（按 G-09 自本卡拆出 `MP-55`。）
 

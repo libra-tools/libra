@@ -644,3 +644,5 @@ A non-built-in strategy cannot be combined with any other `-s` value: after the 
 For `rename/rename(1to2)`, the old source remains in the index at stage 1 while the two destinations carry the merged result at stages 2/3; `libra rm <old>` removes that source stage.
 
 A real merge conflict exits **1**. A fast-forward refusal caused by dirty or colliding worktree state also exits **1**; the same refusal on a three-way merge exits **2**. The stable code remains `LBR-CONFLICT-002`.
+
+When a strategy in a repeated `-s` chain cannot handle the merge because of local worktree/untracked state, Libra prints `Rewinding the tree to pristine...` before the next `Trying merge strategy ...`; if no strategy handles it, it prints `No merge strategy handled the merge.` and exits **2** without changing the repository.

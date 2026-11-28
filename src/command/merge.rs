@@ -864,6 +864,8 @@ pub(crate) enum PullMergeError {
     OctopusStrategyUnsupported { strategy: String },
     #[error("Merge with strategy octopus failed.")]
     OctopusMergeFailed,
+    #[error("No merge strategy handled the merge.")]
+    NoStrategyHandled,
     /// A three-way merge input carries a gitlink the merge would have to
     /// arbitrate. Refused before any index/worktree write (ADR-MG-01) rather
     /// than silently dropped from the merge result the way it used to be.
@@ -1033,6 +1035,9 @@ impl From<PullMergeError> for CliError {
                 CliError::failure(format!("{error}: {detail}"))
                     .with_stable_code(StableErrorCode::IoReadFailed)
             }
+            PullMergeError::NoStrategyHandled => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(2),
             PullMergeError::OctopusStrategyUnsupported { .. }
             | PullMergeError::OctopusMergeFailed => {
                 CliError::failure(error.to_string())
@@ -1577,6 +1582,18 @@ fn attach_selected_strategy(mut summary: PullMergeSummary, selected: &str) -> Pu
 /// clean strategy is then executed once for real. If every strategy conflicts,
 /// the lowest Git `evaluate_result()` score is replayed, with the later
 /// strategy winning a tie (`builtin/merge.c`, git@3cb9185f6).
+fn strategy_unhandled(error: &PullMergeError) -> bool {
+    matches!(
+        error,
+        PullMergeError::DirtyWorktree
+            | PullMergeError::DirtyOverlap(..)
+            | PullMergeError::DirtyStaged(..)
+            | PullMergeError::UntrackedOverwrite { .. }
+            | PullMergeError::FastForwardRefusal(..)
+            | PullMergeError::OctopusMergeFailed
+    )
+}
+
 async fn run_merge_with_strategy_fallback(
     target_ref: &str,
     upstream: &str,
@@ -1587,8 +1604,14 @@ async fn run_merge_with_strategy_fallback(
     let mut best: Option<(MergeStrategy, StrategyEvaluationScore)> = None;
     let mut probe_output = output.clone();
     probe_output.quiet = true;
+    let mut previous_unhandled = false;
+    let mut any_unhandled = false;
 
     for strategy in strategies {
+        if previous_unhandled && !output.is_json() && !output.quiet {
+            println!("Rewinding the tree to pristine...");
+        }
+        previous_unhandled = false;
         if !output.is_json() && !output.quiet {
             println!("Trying merge strategy {}...", strategy.name());
         }
@@ -1599,13 +1622,32 @@ async fn run_merge_with_strategy_fallback(
         probe.autostash = Some(false);
         probe.strategy_evaluation = Some(sink.clone());
         let summary =
-            run_merge_for_pull_with_options(target_ref, upstream, &probe_output, probe).await?;
+            match run_merge_for_pull_with_options(target_ref, upstream, &probe_output, probe).await
+            {
+                Ok(summary) => summary,
+                Err(error) if strategy_unhandled(&error) => {
+                    previous_unhandled = true;
+                    any_unhandled = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
         if !summary.would_conflict {
             let mut selected = options.clone();
             selected.strategy = Some(*strategy);
-            return run_merge_for_pull_with_options(target_ref, upstream, output, selected)
+            match run_merge_for_pull_with_options(target_ref, upstream, &probe_output, selected)
                 .await
-                .map(|summary| attach_selected_strategy(summary, strategy.name()));
+            {
+                Ok(summary) => {
+                    return Ok(attach_selected_strategy(summary, strategy.name()));
+                }
+                Err(error) if strategy_unhandled(&error) => {
+                    previous_unhandled = true;
+                    any_unhandled = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
         }
 
         let score = sink.score()?;
@@ -1614,9 +1656,14 @@ async fn run_merge_with_strategy_fallback(
         }
     }
 
-    let (strategy, _) = best.ok_or_else(|| {
-        PullMergeError::History("no merge strategy produced an outcome".to_string())
-    })?;
+    let Some((strategy, _)) = best else {
+        if any_unhandled {
+            return Err(PullMergeError::NoStrategyHandled);
+        }
+        return Err(PullMergeError::History(
+            "no merge strategy produced an outcome".to_string(),
+        ));
+    };
     if !output.is_json() && !output.quiet {
         println!(
             "Using the {} strategy to prepare resolving by hand.",

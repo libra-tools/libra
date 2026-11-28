@@ -323,3 +323,5 @@ clean/conflict squash 保留 held autostash sidecar，由后续 commit 应用；
 多个 -s 含外部策略时在目标解析前拒绝；未找到仍先报 Could not find。
 
 1to2 源路径保留 stage 1（不再以删除代替），目标记录合并结果；dry-run 预览不新增源冲突项。
+
+多策略链在 dirty/untracked 未处理时继续下一个策略；全部未处理输出 No merge strategy handled 并退出 2。

@@ -16154,3 +16154,38 @@ fn refusal_exit_codes_ff_1_three_way_2() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-CONFLICT-002"));
     }
 }
+
+#[test]
+fn strategy_chain_fallback() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    commit_file(p, "a", "a0\n", "B a");
+    commit_file(p, "f", "f0\n", "B f");
+    assert_cli_success(&run_libra_command(&["branch", "C"], p), "C");
+    assert_cli_success(&run_libra_command(&["checkout", "C"], p), "co C");
+    commit_file(p, "f", "fC\n", "C f");
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    commit_file(p, "m", "m\n", "M");
+    std::fs::write(p.join("a"), "staged\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a"], p), "stage dirty");
+    let out = run_libra_command(&["merge", "-s", "ort", "-s", "octopus", "C"], p);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Trying merge strategy ort...\nRewinding the tree to pristine...\nTrying merge strategy octopus...\n"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No merge strategy handled the merge."));
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    commit_file(p, "base", "base\n", "B");
+    assert_cli_success(&run_libra_command(&["branch", "b1"], p), "b1");
+    assert_cli_success(&run_libra_command(&["checkout", "b1"], p), "co b1");
+    commit_file(p, "x", "from b1\n", "b1 x");
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    commit_file(p, "m", "m\n", "M");
+    std::fs::write(p.join("x"), "untracked\n").unwrap();
+    let out = run_libra_command(&["merge", "-s", "ort", "-s", "ours", "b1", "-m", "m"], p);
+    assert_cli_success(&out, "ours handles after ort");
+    assert_eq!(commit_parents(p).len(), 2);
+}

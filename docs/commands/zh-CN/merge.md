@@ -502,3 +502,5 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 `rename/rename(1to2)` 的旧源路径保留在索引 stage 1，两个目标分别在 stage 2/3；可用 `libra rm <old>` 移除该源路径阶段。
 
 真实合并冲突退出码为 **1**；可快进因脏工作区/未跟踪冲突拒绝为 **1**，三方合并同类拒绝为 **2**；稳定码仍为 `LBR-CONFLICT-002`。
+
+重复 `-s` 链中某策略因本地工作树/未跟踪状态无法处理时，Libra 在下一个策略前输出 `Rewinding the tree to pristine...`；全部未处理时输出 `No merge strategy handled the merge.` 并以 **2** 退出，仓库不变。
