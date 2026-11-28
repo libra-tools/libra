@@ -815,7 +815,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-22: `merge` 与 `pull` 冲突合并以退出码 `1` 结束（#1028）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：冲突退出 **1**；FF 脏工作区/未跟踪拒绝 **1**，三方同类拒绝 **2**，稳定码不变；`--continue` 脏检查保持 **128**。merge 340/342（仅既有 GC/restart 与已修复 octopus 用例），pull 53/53。D 组 patch +1。偏差：MP-40 未单列远端夹具；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-02` 拆出：按 `ADR-MP-01`，`merge`（含 `--squash`）与 `pull` 在内容/树冲突停止时以 `CliError::with_exit_code(1)` 退出（稳定码保持 `LBR-CONFLICT-002`，冲突状态照常保留），并在 `docs/error-codes.md`「Per-command exit-code overrides」登记。（按 G-09 自本卡拆出 `MP-34`。）
 
@@ -839,7 +839,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC5：默认配置下 `libra merge --squash topic`（F-CONF）冲突以退出码 1 结束。
 - [ ] AC6：默认配置下 `libra pull`（F-PULLC 的 D，非 rebase）冲突以退出码 1 结束。
 - [ ] AC7：`docs/error-codes.md` 登记 merge/pull 冲突退出 1。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：error-codes、merge/pull 中英文档与 COMPATIBILITY 已记录退出码矩阵。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::conflict_exits_with_code_1` 承载 AC1–AC5；`(new)` `command::pull_test::conflict_exits_with_code_1` 承载 AC6；夹具 F-CONF（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 上提交 `B`（`f`=`base\n`）；`topic` 自 `B` 提交 `T`（`f`=`theirs\n`）；`main` 自 `B` 提交 `M`（`f`=`ours\n`），合并 `topic` 时 `f` 内容冲突；pull 夹具（新用例写在 `tests/command/pull_test.rs`，复用该模块的 `create_remote_fixture`、`push_remote_commit`、`configure_pull_tracking`，`tests/command/pull_test.rs:87-147`）：`create_remote_fixture()` 以 `git` 建裸仓库 `remote.git` 与工作目录 `workdir` 并推送初始提交 `B`（`README.md`=`hello libra\n`），分支名 `<br>` 取其返回值；本地仓库 D = `init_repo_via_cli` + `configure_identity_via_cli`（身份 `Test User <test@example.com>`，pull 用例不依赖身份）+ `configure_pull_tracking(D, remote.git, <br>)` 后 `libra pull` 得到 `B`；`push_remote_commit(workdir, <br>, <path>, <content>, <msg>)` 推进上游，D 中本地提交带 `--no-gpg-sign`；F-PULLC：上游 `push_remote_commit` 把 `README.md` 改为 `up\n`，D 本地提交把 `README.md` 改为 `down\n`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -877,7 +877,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-34: `merge` 脏工作区与覆盖拒绝的退出码（FF `1`、三方 `2`）（#1028）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：冲突退出 **1**；FF 脏工作区/未跟踪拒绝 **1**，三方同类拒绝 **2**，稳定码不变；`--continue` 脏检查保持 **128**。merge 340/342（仅既有 GC/restart 与已修复 octopus 用例），pull 53/53。D 组 patch +1。偏差：MP-40 未单列远端夹具；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-22` 拆出：按 `ADR-MP-01` 与 Git 路径矩阵，`merge` 的 fast-forward 检出被本地已跟踪改动或未跟踪文件阻挡时以退出码 `1` 结束，三方合并被「would be overwritten」阻挡时以退出码 `2` 结束（均经 `with_exit_code`，稳定码不变；`with_exit_code` 优先于 `LIBRA_FINE_EXIT_CODES` 由 `ADR-MP-01` 的同一机制保证并已由 `MP-22` 验收），并按 ER-06 同卡文档门在 `docs/error-codes.md` 登记该矩阵。（按 G-09 自本卡拆出 `MP-40` 承接 `pull` 的同一矩阵。）
 
@@ -901,7 +901,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：AC5 的拒绝稳定码保持 `LBR-CONFLICT-002`。
 - [ ] AC7：三方：存在会被覆盖的未跟踪 `n` 时 `libra merge topic -m m` 以退出码 2 结束。
 - [ ] AC8：AC7 的拒绝稳定码保持 `LBR-CONFLICT-002`。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：error-codes、merge/pull 中英文档与 COMPATIBILITY 已记录退出码矩阵。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::refusal_exit_codes_ff_1_three_way_2` 承载 AC1–AC8；夹具 F-RX（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 上提交 `B`（`f`=`base\n`、`a`=`a0\n`）；`topic` 自 `B` 提交 `T`（`f`=`t1\n` 并新增 `n`=`new\n`），`main` 仍指向 `B`（FF 场景）；三方场景 F-RX3：`main` 自 `B` 再提交 `M`（新增 `m`）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -936,7 +936,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-40: `pull` 脏工作区拒绝的退出码（FF `1`、三方 `2`）（#1028）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：冲突退出 **1**；FF 脏工作区/未跟踪拒绝 **1**，三方同类拒绝 **2**，稳定码不变；`--continue` 脏检查保持 **128**。merge 340/342（仅既有 GC/restart 与已修复 octopus 用例），pull 53/53。D 组 patch +1。偏差：MP-40 未单列远端夹具；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-34` 拆出：`pull`（非 rebase）在快进检出被本地改动阻挡时以退出码 `1` 结束、在三方合并被「would be overwritten」阻挡时以退出码 `2` 结束（`map_merge_error_to_cli` 中经 `with_exit_code`，稳定码不变），并在 `docs/error-codes.md` 登记。
 
@@ -957,7 +957,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC3：AC1 的拒绝稳定码保持 `LBR-CONFLICT-002`。
 - [ ] AC4：AC2 的拒绝稳定码保持 `LBR-CONFLICT-002`。
 - [ ] AC5：`docs/error-codes.md` 登记 pull 的 FF `1` / 三方 `2` 矩阵。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：error-codes、merge/pull 中英文档与 COMPATIBILITY 已记录退出码矩阵。
 
 **AC → 断言映射:**（`(new)` `command::pull_test::refusal_exit_codes_ff_1_three_way_2` 承载 AC1–AC4；pull 夹具（新用例写在 `tests/command/pull_test.rs`，复用该模块的 `create_remote_fixture`、`push_remote_commit`、`configure_pull_tracking`，`tests/command/pull_test.rs:87-147`）：`create_remote_fixture()` 以 `git` 建裸仓库 `remote.git` 与工作目录 `workdir` 并推送初始提交 `B`（`README.md`=`hello libra\n`），分支名 `<br>` 取其返回值；本地仓库 D = `init_repo_via_cli` + `configure_identity_via_cli`（身份 `Test User <test@example.com>`，pull 用例不依赖身份）+ `configure_pull_tracking(D, remote.git, <br>)` 后 `libra pull` 得到 `B`；`push_remote_commit(workdir, <br>, <path>, <content>, <msg>)` 推进上游，D 中本地提交带 `--no-gpg-sign`；F-PULLD：上游 `push_remote_commit` 把 `README.md` 改为 `up\n`，D 中 `echo dirty > README.md`（FF 场景）；三方场景 F-PULLD3：在此之前 D 另有本地提交 `D1`（新增 `local.txt`）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 

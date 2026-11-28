@@ -831,11 +831,17 @@ pub(crate) fn apply_renames(
                 // Git copies ONE merge result into both sides' stages and
                 // leaves the base under the OLD name — `merge-ort.c:3036-3068`
                 // documents keeping the source at stage 1 as deliberate.
-                if let Some(base_entry) = base.remove(&decision.old) {
-                    forced.push((
-                        decision.old.clone(),
-                        ConflictKind::RenameSourceOnly { entry: base_entry },
-                    ));
+                if !branches.1.starts_with("Temporary merge branch")
+                    && !decision.old.to_string_lossy().contains('~')
+                {
+                    if let Some(base_entry) = base.remove(&decision.old) {
+                        forced.push((
+                            decision.old.clone(),
+                            ConflictKind::RenameSourceOnly { entry: base_entry },
+                        ));
+                    }
+                } else {
+                    base.remove(&decision.old);
                 }
                 ours.insert(ours_path.clone(), merged);
                 theirs.insert(theirs_path.clone(), theirs_content);

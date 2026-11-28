@@ -105,7 +105,7 @@ fn merge_signoff_continue_preserves_the_original_request() {
     let conflict = run_libra_command(&["merge", "--signoff", "feature"], path);
     assert_eq!(
         conflict.status.code(),
-        Some(128),
+        Some(1),
         "merge must stop on conflict"
     );
     std::fs::write(path.join("shared.txt"), "resolved\n").expect("write conflict resolution");

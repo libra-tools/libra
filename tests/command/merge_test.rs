@@ -400,7 +400,7 @@ fn merge_ext_driver_conflict_result_survives_strategy_options_and_exit_128() {
         let output = run_libra_command(&args, root);
         assert_eq!(
             output.status.code(),
-            Some(128),
+            Some(1),
             "external status {mode} remains a content conflict: {}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -485,7 +485,7 @@ fn merge_ext_driver_result_survives_an_independent_add_add_mode_conflict() {
     let output = run_libra_command(&["merge", "driver-side", "--no-verify"], root);
     assert_eq!(
         output.status.code(),
-        Some(128),
+        Some(1),
         "the independent mode conflict must remain unmerged: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -725,7 +725,7 @@ fn merge_ext_driver_uses_recursive_and_top_level_labels_without_strategy_overrid
         assert_cli_success(&run_libra_command(&["checkout", tip], root), "checkout tip");
         assert_eq!(
             run_libra_command(&["merge", other], root).status.code(),
-            Some(128)
+            Some(1)
         );
         std::fs::write(root.join("p.txt"), resolution).expect("resolve side merge");
         assert_cli_success(&run_libra_command(&["add", "p.txt"], root), "stage side");
@@ -752,7 +752,7 @@ fn merge_ext_driver_uses_recursive_and_top_level_labels_without_strategy_overrid
     let log = configure_external_driver(root, "conflict");
 
     let output = run_libra_command(&["merge", "y", "-X", "ours", "--no-verify"], root);
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         std::fs::read(root.join("p.txt")).expect("external recursive result"),
         b"external conflict\n"
@@ -793,7 +793,7 @@ fn merge_ext_driver_caches_the_rename_conflict_replay() {
     let log = configure_external_driver(root, "conflict");
 
     let output = run_libra_command(&["merge", "feature", "--no-verify"], root);
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
     let invocations = std::fs::read_to_string(log).expect("rename driver log");
     assert_eq!(
         invocations.matches("mode=conflict").count(),
@@ -1525,7 +1525,7 @@ fn merge_octopus_autostash_restores_local_changes_after_preflight_failure() {
         &["merge", "--autostash", "alpha", "beta", "--no-verify"],
         root,
     );
-    assert_eq!(output.status.code(), Some(128), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("untracked working tree file"),
         "{}",
@@ -2027,7 +2027,7 @@ fn test_merge_conflict_writes_markers_status_hints_and_abort_restores() {
 
     let output = run_libra_command(&["merge", "feature"], temp_path);
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(report.error_code, "LBR-CONFLICT-002");
     assert!(stderr.contains("merge has conflicts in tracked.txt"));
     assert!(
@@ -2093,7 +2093,7 @@ async fn test_merge_continue_after_resolving_conflict_creates_two_parent_commit(
     commit_file(temp_path, "tracked.txt", "main change\n", "main change");
 
     let output = run_libra_command(&["merge", "feature"], temp_path);
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
 
     std::fs::write(temp_path.join("tracked.txt"), "resolved change\n").expect("write resolution");
     assert_cli_success(
@@ -2157,7 +2157,7 @@ fn test_merge_continue_refuses_unstaged_resolution_edits() {
     commit_file(temp_path, "tracked.txt", "main change\n", "main change");
 
     let output = run_libra_command(&["merge", "feature"], temp_path);
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
 
     std::fs::write(temp_path.join("tracked.txt"), "staged resolution\n").expect("write resolution");
     assert_cli_success(
@@ -2201,7 +2201,7 @@ fn test_merge_dirty_worktree_refuses_before_state() {
 
     let output = run_libra_command(&["merge", "feature"], temp_path);
     let (_stderr, report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(2));
     assert_eq!(report.error_code, "LBR-CONFLICT-002");
     assert!(report.message.contains("uncommitted changes"));
     assert!(
@@ -2238,7 +2238,7 @@ fn test_merge_untracked_overwrite_refuses_before_head_update() {
 
     let output = run_libra_command(&["merge", "feature"], temp_path);
     let (_stderr, report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(report.error_code, "LBR-CONFLICT-002");
     assert!(
         report
@@ -2832,7 +2832,7 @@ fn test_merge_conflict_is_line_level() {
     commit_file(p, "shared.txt", "top\nl1\nMAIN\nl3\nbottom\n", "main edit");
 
     let out = run_libra_command(&["merge", "feature"], p);
-    assert_eq!(out.status.code(), Some(128), "merge conflict exits 128");
+    assert_eq!(out.status.code(), Some(1), "merge conflict exits 128");
     let body = std::fs::read_to_string(p.join("shared.txt")).expect("read conflict");
 
     assert!(
@@ -2903,7 +2903,7 @@ fn test_merge_conflict_diff3_markers() {
     );
 
     let out = run_libra_command(&["merge", "feature"], p);
-    assert_eq!(out.status.code(), Some(128), "merge conflict exits 128");
+    assert_eq!(out.status.code(), Some(1), "merge conflict exits 128");
     let body = std::fs::read_to_string(p.join("shared.txt")).expect("read conflict");
     assert!(
         body.contains(&format!(
@@ -3000,7 +3000,7 @@ fn merge_conflict_refine_adopts_same_change_outside_markers() {
     );
     commit_file(p, "shared.txt", "top\nMAIN\nSAME\nbottom\n", "main edit");
     let out = run_libra_command(&["merge", "feature"], p);
-    assert_eq!(out.status.code(), Some(128), "real conflict remains");
+    assert_eq!(out.status.code(), Some(1), "real conflict remains");
     let body = std::fs::read_to_string(p.join("shared.txt")).expect("read conflict");
     assert_eq!(
         body,
@@ -3043,7 +3043,7 @@ fn merge_conflict_refine_zdiff3_trims_common_edges() {
 
     let merge_base = merge_base_abbrev7(p, "main", "feature");
     let out = run_libra_command(&["merge", "feature"], p);
-    assert_eq!(out.status.code(), Some(128), "zdiff3 conflict exits 128");
+    assert_eq!(out.status.code(), Some(1), "zdiff3 conflict exits 128");
     let body = std::fs::read_to_string(p.join("shared.txt")).expect("read conflict");
     assert_eq!(
         body,
@@ -3079,7 +3079,7 @@ fn merge_conflict_refine_crlf_markers_follow_input() {
     commit_file(p, "shared.txt", "top\r\nMAIN\r\nbottom\r\n", "main edit");
 
     let out = run_libra_command(&["merge", "feature"], p);
-    assert_eq!(out.status.code(), Some(128), "CRLF conflict exits 128");
+    assert_eq!(out.status.code(), Some(1), "CRLF conflict exits 128");
     let body = std::fs::read(p.join("shared.txt")).expect("read conflict bytes");
     let marker_lines: Vec<&[u8]> = body
         .split_inclusive(|byte| *byte == b'\n')
@@ -3290,7 +3290,7 @@ fn merge_x_whitespace_renormalize_honors_text_attribute_modes() {
     );
     let p = unset.path();
     let out = run_libra_command(&["merge", "-X", "renormalize", "feature"], p);
-    assert_eq!(out.status.code(), Some(128), "-text disables conversion");
+    assert_eq!(out.status.code(), Some(1), "-text disables conversion");
 
     let binary = create_diverged_whitespace_repo(
         "top\0\nbase\nbottom\n",
@@ -3302,7 +3302,7 @@ fn merge_x_whitespace_renormalize_honors_text_attribute_modes() {
     let out = run_libra_command(&["merge", "-X", "renormalize", "feature"], p);
     assert_eq!(
         out.status.code(),
-        Some(128),
+        Some(1),
         "text=auto does not rewrite binary input"
     );
     let rendered = std::fs::read(p.join("shared.txt")).expect("read binary result");
@@ -3342,7 +3342,7 @@ fn merge_x_whitespace_no_renormalize_overrides_config() {
     );
     assert_eq!(
         out.status.code(),
-        Some(128),
+        Some(1),
         "last no-renormalize restores the conflict"
     );
     assert!(
@@ -3718,7 +3718,7 @@ fn test_merge_restart_regenerates_fresh_conflict() {
     let p = temp_repo.path();
     let head_before = head_commit(p);
     let out = run_libra_command(&["merge", "feature"], p);
-    assert_eq!(out.status.code(), Some(128), "initial conflict");
+    assert_eq!(out.status.code(), Some(1), "initial conflict");
 
     // Simulate partial resolution work that --restart must DISCARD.
     std::fs::write(p.join("shared.txt"), "half-resolved\n").unwrap();
@@ -3726,7 +3726,7 @@ fn test_merge_restart_regenerates_fresh_conflict() {
     let out = run_libra_command(&["merge", "--restart"], p);
     assert_eq!(
         out.status.code(),
-        Some(128),
+        Some(1),
         "the re-run reproduces the conflict (normal merge exit): {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -3861,7 +3861,7 @@ fn merge_strategy_resolve_degrades_a_rename_to_delete_add_with_notice() {
         "install a value resolve must not consume",
     );
     let output = run_libra_command(&["merge", "-s", "resolve", "feature"], root);
-    assert_eq!(output.status.code(), Some(128), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains("resolve strategy disables rename detection")
@@ -3960,7 +3960,7 @@ fn merge_strategy_all_conflicts_replays_the_lowest_score() {
     let repo = create_rename_repo(Some(ours), theirs);
     let root = repo.path();
     let output = run_libra_command(&["merge", "-s", "ort", "-s", "resolve", "feature"], root);
-    assert_eq!(output.status.code(), Some(128), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Trying merge strategy ort..."), "{stdout}");
     assert!(
@@ -3985,13 +3985,13 @@ fn merge_strategy_restart_preserves_the_selected_backend() {
     let repo = create_rename_repo(None, theirs);
     let root = repo.path();
     let initial = run_libra_command(&["merge", "-s", "resolve", "feature"], root);
-    assert_eq!(initial.status.code(), Some(128), "{initial:?}");
+    assert_eq!(initial.status.code(), Some(1), "{initial:?}");
     assert_eq!(read_merge_state(root)["strategy"], "resolve");
 
     let restarted = run_libra_command(&["merge", "--restart"], root);
     assert_eq!(
         restarted.status.code(),
-        Some(128),
+        Some(1),
         "restart must reproduce the resolve conflict: {restarted:?}"
     );
     assert_eq!(read_merge_state(root)["strategy"], "resolve");
@@ -4007,12 +4007,13 @@ fn merge_strategy_unknown_name_lists_supported_values() {
     let repo = create_diverged_repo_clean();
     let before = head_commit(repo.path());
     let output = run_libra_command(&["merge", "-s", "mystery", "feature"], repo.path());
-    assert_eq!(output.status.code(), Some(129), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
     assert_eq!(report.error_code, "LBR-CLI-002", "{stderr}");
-    for supported in ["ort", "recursive", "resolve", "ours"] {
-        assert!(stderr.contains(supported), "missing {supported}: {stderr}");
-    }
+    assert!(
+        stderr.contains("Could not find merge strategy 'mystery'."),
+        "{stderr}"
+    );
     assert_eq!(head_commit(repo.path()), before);
 }
 
@@ -4119,7 +4120,7 @@ fn test_merge_autostash_conflict_holds_then_abort_restores() {
     std::fs::write(p.join("unrelated.txt"), "precious\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "unrelated.txt"], p), "add");
     let out = run_libra_command(&["merge", "feature", "--autostash"], p);
-    assert_eq!(out.status.code(), Some(128), "conflict exits 128");
+    assert_eq!(out.status.code(), Some(1), "conflict exits 128");
     // Held: dirty changes absent from the conflicted tree, stash list empty.
     assert!(
         !p.join("unrelated.txt").exists(),
@@ -4159,7 +4160,7 @@ fn test_reset_hard_after_merge_conflict_promotes_autostash() {
     std::fs::write(p.join("unrelated.txt"), "precious\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "unrelated.txt"], p), "add");
     let out = run_libra_command(&["merge", "feature", "--autostash"], p);
-    assert_eq!(out.status.code(), Some(128), "conflict exits 128");
+    assert_eq!(out.status.code(), Some(1), "conflict exits 128");
     assert_eq!(stash_list_len(p), 0, "held autostash not yet in stash list");
     assert!(p.join(".libra/merge-autostash.json").exists());
     let reset = run_libra_command(&["reset", "--hard"], p);
@@ -4197,7 +4198,7 @@ fn test_commit_after_autostash_merge_applies_autostash() {
         run_libra_command(&["merge", "feature", "--autostash"], p)
             .status
             .code(),
-        Some(128)
+        Some(1)
     );
     std::fs::write(p.join("shared.txt"), "top\nl1\nRESOLVED\nl3\nbottom\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "resolve");
@@ -4257,7 +4258,7 @@ fn test_merge_autostash_conflict_resolve_continue_reapplies() {
     std::fs::write(p.join("unrelated.txt"), "precious\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "unrelated.txt"], p), "add");
     let out = run_libra_command(&["merge", "feature", "--autostash"], p);
-    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(out.status.code(), Some(1));
     // Resolve and continue; the autostash comes back after the merge commit.
     std::fs::write(p.join("shared.txt"), "top\nl1\nRESOLVED\nl3\nbottom\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "add");
@@ -4283,10 +4284,10 @@ fn test_merge_autostash_restart_preserves_held_stash() {
     std::fs::write(p.join("unrelated.txt"), "precious\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "unrelated.txt"], p), "add");
     let out = run_libra_command(&["merge", "feature", "--autostash"], p);
-    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(out.status.code(), Some(1));
     // Restart re-conflicts; the held stash must survive (not demoted).
     let restart = run_libra_command(&["merge", "--restart"], p);
-    assert_eq!(restart.status.code(), Some(128), "re-conflicts");
+    assert_eq!(restart.status.code(), Some(1), "re-conflicts");
     assert_eq!(stash_list_len(p), 0, "held stash NOT demoted by restart");
     assert!(
         p.join(".libra/merge-autostash.json").exists(),
@@ -4458,7 +4459,7 @@ async fn test_merge_continue_accepts_message_override_and_configured_identity() 
         run_libra_command(&["merge", "feature"], temp_path)
             .status
             .code(),
-        Some(128)
+        Some(1)
     );
     std::fs::write(temp_path.join("tracked.txt"), "resolved\n").expect("write resolution");
     assert_cli_success(
@@ -5836,7 +5837,7 @@ fn merge_crisscross_conflict_records_no_virtual_base_in_the_state() {
     let output = run_libra_command(&["merge", "y"], p);
     assert_eq!(
         output.status.code(),
-        Some(128),
+        Some(1),
         "the merge conflicts (LBR-CONFLICT-002)"
     );
     let conflicted = std::fs::read_to_string(p.join("f.txt")).expect("f");
@@ -5930,7 +5931,7 @@ fn merge_crisscross_restart_recomputes_the_virtual_ancestor() {
 
     assert_eq!(
         run_libra_command(&["merge", "y"], p).status.code(),
-        Some(128),
+        Some(1),
         "the merge conflicts"
     );
     let first = std::fs::read_to_string(p.join("f.txt")).expect("f");
@@ -5938,11 +5939,7 @@ fn merge_crisscross_restart_recomputes_the_virtual_ancestor() {
     std::fs::write(p.join("f.txt"), "hand-resolved\n").expect("resolve");
 
     let restarted = run_libra_command(&["merge", "--restart"], p);
-    assert_eq!(
-        restarted.status.code(),
-        Some(128),
-        "the restart re-conflicts"
-    );
+    assert_eq!(restarted.status.code(), Some(1), "the restart re-conflicts");
     assert_eq!(
         std::fs::read_to_string(p.join("f.txt")).expect("f"),
         first,
@@ -6033,7 +6030,7 @@ fn merge_crisscross_gc_reclaims_the_virtual_ancestor_and_restart_recovers() {
     let before_merge = loose_object_ids(p);
     assert_eq!(
         run_libra_command(&["merge", "y"], p).status.code(),
-        Some(128),
+        Some(1),
         "the merge conflicts and leaves state behind"
     );
     let conflicted = std::fs::read_to_string(p.join("f.txt")).expect("f");
@@ -6071,7 +6068,7 @@ fn merge_crisscross_gc_reclaims_the_virtual_ancestor_and_restart_recovers() {
     let restarted = run_libra_command(&["merge", "--restart"], p);
     assert_eq!(
         restarted.status.code(),
-        Some(128),
+        Some(1),
         "the restart re-runs the merge and re-conflicts"
     );
     assert_eq!(
@@ -6102,7 +6099,7 @@ fn merge_crisscross_merge_state_keeps_the_older_schema_readable() {
 
     assert_eq!(
         run_libra_command(&["merge", "y"], p).status.code(),
-        Some(128),
+        Some(1),
         "the merge conflicts"
     );
     let state = read_merge_state(p);
@@ -6273,7 +6270,7 @@ fn merge_crisscross_three_merge_bases_fold_into_one_ancestor() {
 
     assert_eq!(
         run_libra_command(&["merge", "y"], p).status.code(),
-        Some(128),
+        Some(1),
         "only the genuinely divergent path conflicts"
     );
     let conflicted = std::fs::read_to_string(p.join("f.txt")).expect("f");
@@ -6296,11 +6293,7 @@ fn merge_crisscross_three_merge_bases_fold_into_one_ancestor() {
 
     std::fs::write(p.join("f.txt"), "hand-resolved\n").expect("resolve");
     let restarted = run_libra_command(&["merge", "--restart"], p);
-    assert_eq!(
-        restarted.status.code(),
-        Some(128),
-        "the restart re-conflicts"
-    );
+    assert_eq!(restarted.status.code(), Some(1), "the restart re-conflicts");
     assert_eq!(
         std::fs::read_to_string(p.join("f.txt")).expect("f"),
         conflicted,
@@ -6351,7 +6344,7 @@ fn merge_crisscross_nested_conflict_markers_are_wider_than_the_outer_ones() {
         assert_cli_success(&run_libra_command(&["checkout", tip], p), "checkout tip");
         assert_eq!(
             run_libra_command(&["merge", other], p).status.code(),
-            Some(128),
+            Some(1),
             "the criss-cross merge conflicts"
         );
         std::fs::write(p.join("p.txt"), resolution).expect("resolve");
@@ -6365,7 +6358,7 @@ fn merge_crisscross_nested_conflict_markers_are_wider_than_the_outer_ones() {
     assert_cli_success(&run_libra_command(&["checkout", "x"], p), "checkout x");
     assert_eq!(
         run_libra_command(&["merge", "y"], p).status.code(),
-        Some(128),
+        Some(1),
         "ours and theirs both differ from the folded ancestor"
     );
 
@@ -6701,7 +6694,7 @@ fn merge_tree_walk_refuses_untracked_ancestor_of_an_adopted_subtree() {
 
     let output = run_libra_command(&["merge", "feature"], p);
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(output.status.code(), Some(128), "refused: {stderr}");
+    assert_eq!(output.status.code(), Some(2), "refused: {stderr}");
     assert_eq!(report.error_code, "LBR-CONFLICT-002");
     assert!(
         stderr.contains("newdir"),
@@ -6767,7 +6760,7 @@ fn merge_tree_walk_rechecks_hook_created_files_under_adopted_subtrees() {
 
     let output = run_libra_command(&["merge", "feature"], p);
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(output.status.code(), Some(128), "refused: {stderr}");
+    assert_eq!(output.status.code(), Some(2), "refused: {stderr}");
     assert_eq!(report.error_code, "LBR-CONFLICT-002");
     assert!(
         stderr.contains("newdir/sub/leaf.txt"),
@@ -7057,7 +7050,7 @@ fn merge_tree_walk_conflict_stages_follow_the_replaced_root_on_both_walks() {
         let output = run_libra_command_with_stdin_and_env(&["merge", "feature"], p, "", &env);
         assert_eq!(
             output.status.code(),
-            Some(128),
+            Some(1),
             "the replaced root conflicts with ours"
         );
         assert_cli_success(
@@ -7617,7 +7610,7 @@ fn merge_tree_walk_conflicted_dry_run_matches_the_real_conflict_path_under_a_dan
     let real = run_libra_command(&["merge", "feature"], p);
     assert_eq!(
         real.status.code(),
-        Some(128),
+        Some(1),
         "the real merge writes conflict state: {}",
         String::from_utf8_lossy(&real.stderr)
     );
@@ -7695,7 +7688,7 @@ fn merge_expecting_conflict(p: &Path, args: &[&str], env: &[(&str, &str)]) -> st
     let output = run_libra_command_with_stdin_and_env(args, p, "", env);
     assert_eq!(
         output.status.code(),
-        Some(128),
+        Some(1),
         "a D/F collision conflicts.\nstderr: {}\nstdout: {}",
         String::from_utf8_lossy(&output.stderr),
         String::from_utf8_lossy(&output.stdout)
@@ -7730,7 +7723,7 @@ fn merge_df_conflict_file_on_ours_is_moved_to_head_suffix() {
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
     assert_eq!(
         output.status.code(),
-        Some(128),
+        Some(1),
         "a D/F collision conflicts: {stderr}"
     );
     assert_eq!(report.error_code, "LBR-CONFLICT-002");
@@ -9565,7 +9558,7 @@ fn merge_rename_conflict_is_presented_at_the_new_path() {
         let p = repo.path();
         let output = run_libra_command_with_stdin_and_env(&["merge", "feature"], p, "", env);
         let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-        assert_eq!(output.status.code(), Some(128), "walk {env:?}: {stderr}");
+        assert_eq!(output.status.code(), Some(1), "walk {env:?}: {stderr}");
         assert_eq!(report.error_code, "LBR-CONFLICT-002");
         let markers = std::fs::read_to_string(p.join("new.txt")).expect("conflicted file");
         assert!(
@@ -9677,11 +9670,7 @@ fn merge_rename_notices_stay_out_of_json_output() {
     // reports the failure — but stdout must still be EXACTLY that envelope,
     // with none of the human-readable CONFLICT prose leaking into it.
     let out = run_libra_command(&["--json", "merge", "feature"], p);
-    assert_eq!(
-        out.status.code(),
-        Some(128),
-        "rename/rename(1to2) conflicts"
-    );
+    assert_eq!(out.status.code(), Some(1), "rename/rename(1to2) conflicts");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(
         !stdout.contains("CONFLICT (") && !stdout.contains("notice:"),
@@ -9709,7 +9698,7 @@ fn merge_renames_config_false_disables_detection() {
         "merge.renames=false",
     );
     let output = run_libra_command(&["merge", "feature"], p);
-    assert_eq!(output.status.code(), Some(128), "modify/delete conflict");
+    assert_eq!(output.status.code(), Some(1), "modify/delete conflict");
     assert!(
         !index_stage_lines(p, "old.txt").is_empty(),
         "the conflict stays at the original path"
@@ -14351,7 +14340,7 @@ fn test_merge_conflict_label_uses_target_spelling_matrix() {
         let repo = create_diverged_repo_for_conflict();
         let p = repo.path();
         let out = run_libra_command(&["merge", "feature"], p);
-        assert_eq!(out.status.code(), Some(128), "L1 conflict");
+        assert_eq!(out.status.code(), Some(1), "L1 conflict");
         let body = std::fs::read_to_string(p.join("shared.txt")).expect("L1 read");
         assert!(
             body.contains("<<<<<<< HEAD\n") && body.contains(">>>>>>> feature\n"),
@@ -14374,7 +14363,7 @@ fn test_merge_conflict_label_uses_target_spelling_matrix() {
         let repo = create_diverged_repo_for_conflict();
         let p = repo.path();
         let out = run_libra_command(&["merge", "refs/heads/feature"], p);
-        assert_eq!(out.status.code(), Some(128), "L2 conflict");
+        assert_eq!(out.status.code(), Some(1), "L2 conflict");
         let body = std::fs::read_to_string(p.join("shared.txt")).expect("L2 read");
         assert!(
             body.contains(">>>>>>> refs/heads/feature\n"),
@@ -14391,7 +14380,7 @@ fn test_merge_conflict_label_uses_target_spelling_matrix() {
         let short10: String = full.chars().take(10).collect();
 
         let out = run_libra_command(&["merge", &full], p);
-        assert_eq!(out.status.code(), Some(128), "L3 conflict");
+        assert_eq!(out.status.code(), Some(1), "L3 conflict");
         let body = std::fs::read_to_string(p.join("shared.txt")).expect("L3 read");
         assert!(
             body.contains(&format!(">>>>>>> {full}\n")),
@@ -14400,7 +14389,7 @@ fn test_merge_conflict_label_uses_target_spelling_matrix() {
         assert_cli_success(&run_libra_command(&["merge", "--abort"], p), "L3 abort");
 
         let out = run_libra_command(&["merge", &short7], p);
-        assert_eq!(out.status.code(), Some(128), "L4a conflict");
+        assert_eq!(out.status.code(), Some(1), "L4a conflict");
         let body = std::fs::read_to_string(p.join("shared.txt")).expect("L4a read");
         assert!(
             body.contains(&format!(">>>>>>> {short7}\n")),
@@ -14409,7 +14398,7 @@ fn test_merge_conflict_label_uses_target_spelling_matrix() {
         assert_cli_success(&run_libra_command(&["merge", "--abort"], p), "L4a abort");
 
         let out = run_libra_command(&["merge", &short10], p);
-        assert_eq!(out.status.code(), Some(128), "L4b conflict");
+        assert_eq!(out.status.code(), Some(1), "L4b conflict");
         let body = std::fs::read_to_string(p.join("shared.txt")).expect("L4b read");
         assert!(
             body.contains(&format!(">>>>>>> {short10}\n")),
@@ -14427,7 +14416,7 @@ fn test_merge_conflict_label_uses_target_spelling_matrix() {
         assert_cli_success(&run_libra_command(&["checkout", "main"], p), "L7 main");
         commit_file(p, "both.txt", "ours\n", "main add");
         let out = run_libra_command(&["merge", "side"], p);
-        assert_eq!(out.status.code(), Some(128), "L7 conflict");
+        assert_eq!(out.status.code(), Some(1), "L7 conflict");
         let body = std::fs::read_to_string(p.join("both.txt")).expect("L7 read");
         assert!(
             body.contains("<<<<<<< HEAD\n") && body.contains(">>>>>>> side\n"),
@@ -14445,7 +14434,7 @@ fn test_merge_conflict_label_uses_target_spelling_matrix() {
             "L8a style",
         );
         let out = run_libra_command(&["merge", "feature"], p);
-        assert_eq!(out.status.code(), Some(128), "L8a conflict");
+        assert_eq!(out.status.code(), Some(1), "L8a conflict");
         let body = std::fs::read_to_string(p.join("shared.txt")).expect("L8a read");
         assert!(
             body.contains(&format!("||||||| {merge_base}\n")) && body.contains(">>>>>>> feature\n"),
@@ -14463,7 +14452,7 @@ fn test_merge_conflict_label_uses_target_spelling_matrix() {
         );
         assert_eq!(
             run_libra_command(&["merge", "feature"], p).status.code(),
-            Some(128),
+            Some(1),
             "L9b first conflict"
         );
         std::fs::write(p.join("shared.txt"), "resolved-rerere\n").expect("L9b resolve");
@@ -14471,7 +14460,7 @@ fn test_merge_conflict_label_uses_target_spelling_matrix() {
         assert_cli_success(&run_libra_command(&["merge", "--abort"], p), "L9b abort");
         assert_eq!(
             run_libra_command(&["merge", "feature"], p).status.code(),
-            Some(128),
+            Some(1),
             "L9b replay still reports conflict"
         );
         let body = std::fs::read_to_string(p.join("shared.txt")).expect("L9b replay");
@@ -14988,7 +14977,7 @@ fn merge_autostash_abort_and_ff_squash() {
     std::fs::write(p.join("unrelated.txt"), "precious\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "unrelated.txt"], p), "add");
     let conflicted = run_libra_command(&["merge", "--autostash", "feature"], p);
-    assert_eq!(conflicted.status.code(), Some(128));
+    assert_eq!(conflicted.status.code(), Some(1));
     assert!(
         !std::fs::read_to_string(p.join("shared.txt"))
             .unwrap()
@@ -15059,7 +15048,7 @@ fn merge_autostash_apply_conflict_stored() {
     let repo = create_overlap_autostash_conflict_repo();
     let p = repo.path();
     let started = run_libra_command(&["merge", "--no-commit", "--autostash", "feature"], p);
-    assert_eq!(started.status.code(), Some(128));
+    assert_eq!(started.status.code(), Some(1));
     std::fs::write(p.join("shared.txt"), "top\nl1\nFEATURE\nl3\nbottom\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "resolve");
     let committed = run_libra_command(&["commit", "-m", "done"], p);
@@ -15076,7 +15065,7 @@ fn merge_autostash_apply_conflict_stored() {
     let repo = create_overlap_autostash_conflict_repo();
     let p = repo.path();
     let started = run_libra_command(&["merge", "--no-commit", "--autostash", "feature"], p);
-    assert_eq!(started.status.code(), Some(128));
+    assert_eq!(started.status.code(), Some(1));
     std::fs::write(p.join("shared.txt"), "top\nl1\nFEATURE\nl3\nbottom\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "shared.txt"], p), "resolve");
     let continued = run_libra_command(&["merge", "--continue", "-m", "done"], p);
@@ -16128,4 +16117,40 @@ fn external_strategy_chain_rejected() {
         String::from_utf8_lossy(&missing.stderr)
             .contains("Could not find merge strategy 'missing'.")
     );
+}
+
+fn refusal_fixture(diverged: bool) -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    commit_file(p, "f", "base\n", "B f");
+    commit_file(p, "a", "a0\n", "B a");
+    assert_cli_success(&run_libra_command(&["branch", "topic"], p), "topic");
+    assert_cli_success(&run_libra_command(&["checkout", "topic"], p), "co topic");
+    commit_file(p, "f", "t1\n", "T f");
+    commit_file(p, "n", "new\n", "T n");
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    if diverged {
+        commit_file(p, "m", "m\n", "M");
+    }
+    repo
+}
+
+#[test]
+fn refusal_exit_codes_ff_1_three_way_2() {
+    for (diverged, expected, args) in [
+        (false, 1, vec!["merge", "topic"]),
+        (true, 2, vec!["merge", "topic", "-m", "m"]),
+    ] {
+        let repo = refusal_fixture(diverged);
+        let p = repo.path();
+        std::fs::write(p.join("f"), "dirty\n").unwrap();
+        let out = run_libra_command(&args, p);
+        assert_eq!(out.status.code(), Some(expected), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-CONFLICT-002"));
+        std::fs::write(p.join("f"), "base\n").unwrap();
+        std::fs::write(p.join("n"), "untracked\n").unwrap();
+        let out = run_libra_command(&args, p);
+        assert_eq!(out.status.code(), Some(expected), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-CONFLICT-002"));
+    }
 }

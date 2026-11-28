@@ -1293,9 +1293,19 @@ fn map_merge_error_to_cli(error: &merge::PullMergeError) -> CliError {
         .with_hint("or run 'libra pull --rebase' to replay local commits"),
         merge::PullMergeError::Conflicts { squash: true, .. } => CliError::failure(error.to_string())
             .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(1)
             .with_hint("resolve conflicts, stage the resolved paths with 'libra add', then run 'libra commit'"),
-        merge::PullMergeError::Conflicts { squash: false, .. }
-        | merge::PullMergeError::DirtyWorktree
+        merge::PullMergeError::Conflicts { squash: false, .. } => CliError::failure(error.to_string())
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(1)
+            .with_hint("resolve conflicts, then run 'libra merge --continue'")
+            .with_hint("or run 'libra merge --abort' to restore the pre-merge state"),
+        merge::PullMergeError::FastForwardRefusal(..) => CliError::failure(error.to_string())
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(1),
+        merge::PullMergeError::ContinueDirty => CliError::failure(error.to_string())
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+        merge::PullMergeError::DirtyWorktree
         | merge::PullMergeError::DirtyOverlap(..)
         | merge::PullMergeError::DirtyStaged(..)
         | merge::PullMergeError::OctopusMergeFailed
@@ -1303,8 +1313,7 @@ fn map_merge_error_to_cli(error: &merge::PullMergeError) -> CliError {
         | merge::PullMergeError::MergeInProgress
         | merge::PullMergeError::UnresolvedConflicts => CliError::failure(error.to_string())
             .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-            .with_hint("resolve conflicts, then run 'libra merge --continue'")
-            .with_hint("or run 'libra merge --abort' to restore the pre-merge state"),
+            .with_exit_code(2),
         merge::PullMergeError::NoMergeInProgress => {
             CliError::failure(error.to_string()).with_stable_code(StableErrorCode::RepoStateInvalid)
         }

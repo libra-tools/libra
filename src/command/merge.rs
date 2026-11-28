@@ -914,6 +914,10 @@ pub(crate) enum PullMergeError {
     UnresolvedConflicts,
     #[error("uncommitted changes, cannot merge")]
     DirtyWorktree,
+    #[error("uncommitted changes, cannot merge")]
+    ContinueDirty,
+    #[error("{0}")]
+    FastForwardRefusal(String),
     #[error(
         "cannot inspect worktree before merge: {0}; fix the unreadable or unsafe path and retry"
     )]
@@ -1086,17 +1090,26 @@ impl From<PullMergeError> for CliError {
             .with_hint("or run 'libra pull --rebase' to replay local commits"),
             PullMergeError::Conflicts { squash: true, .. } => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1)
                 .with_hint("resolve conflicts, stage the resolved paths with 'libra add', then run 'libra commit'"),
-            PullMergeError::Conflicts { squash: false, .. }
-            | PullMergeError::DirtyWorktree
+            PullMergeError::Conflicts { squash: false, .. } => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1)
+                .with_hint("resolve conflicts, then run 'libra merge --continue'")
+                .with_hint("or run 'libra merge --abort' to restore the pre-merge state"),
+            PullMergeError::FastForwardRefusal(..) => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1),
+            PullMergeError::ContinueDirty => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+            PullMergeError::DirtyWorktree
             | PullMergeError::DirtyOverlap(..)
             | PullMergeError::DirtyStaged(..)
             | PullMergeError::UntrackedOverwrite { .. }
             | PullMergeError::MergeInProgress
             | PullMergeError::UnresolvedConflicts => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-                .with_hint("resolve conflicts, then run 'libra merge --continue'")
-                .with_hint("or run 'libra merge --abort' to restore the pre-merge state"),
+                .with_exit_code(2),
             PullMergeError::NoMergeInProgress => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("start a merge with 'libra merge <branch>'"),
@@ -1259,11 +1272,24 @@ pub(crate) async fn preflight_before_operation_boundary(
             })?;
         let (target_items, target_gitlinks) = commit_tree_split_for_merge(&target_commit)?;
         let target_gitlink_paths: Vec<PathBuf> = target_gitlinks.keys().cloned().collect();
-        ensure_no_untracked_conflicts(
+        if let Err(error) = ensure_no_untracked_conflicts(
             &current_index,
             &worktree_paths_to_write(&target_items),
             &target_gitlink_paths,
-        )?;
+        ) {
+            let fast_forward = match Head::current_commit().await {
+                Some(current) => crate::internal::merge_base::merge_bases(&current, &target_id)
+                    .map(|bases| bases.len() == 1 && bases[0] == current)
+                    .unwrap_or(false),
+                None => false,
+            };
+            let error = if fast_forward {
+                PullMergeError::FastForwardRefusal(error.to_string())
+            } else {
+                error
+            };
+            return Err(CliError::from(error));
+        }
     }
     Ok(())
 }
@@ -4781,7 +4807,7 @@ fn ensure_no_unstaged_changes_for_continue() -> Result<(), PullMergeError> {
     let unstaged = status::changes_to_be_staged()
         .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
     if !unstaged.modified.is_empty() || !unstaged.deleted.is_empty() {
-        return Err(PullMergeError::DirtyWorktree);
+        return Err(PullMergeError::ContinueDirty);
     }
     Ok(())
 }
@@ -5079,9 +5105,9 @@ async fn apply_fast_forward_merge(
     target_branch_name: &str,
     output: &OutputConfig,
 ) -> Result<(), PullMergeError> {
-    switch::ensure_clean_status(output)
-        .await
-        .map_err(merge_worktree_check_error)?;
+    switch::ensure_clean_status(output).await.map_err(|error| {
+        PullMergeError::FastForwardRefusal(merge_worktree_check_error(error).to_string())
+    })?;
     let (target_items, target_gitlinks) = commit_tree_split(&target_commit)?;
     let current_index =
         Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
@@ -5090,7 +5116,14 @@ async fn apply_fast_forward_merge(
     // file sitting exactly at a submodule path would be replaced by `restore`'s
     // directory placeholder, so it has to be refused here, before HEAD moves.
     let gitlink_paths: Vec<PathBuf> = target_gitlinks.keys().cloned().collect();
-    ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths)?;
+    ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths).map_err(
+        |error| match error {
+            PullMergeError::UntrackedOverwrite { .. } => {
+                PullMergeError::FastForwardRefusal(error.to_string())
+            }
+            other => other,
+        },
+    )?;
 
     let backend = crate::storage::runtime::detect_current_repo_backend()
         .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;

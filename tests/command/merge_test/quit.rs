@@ -14,7 +14,7 @@ fn merge_quit_removes_state_without_changing_a_conflict() {
     let head_before = head_commit(root);
 
     let conflicted = run_libra_command(&["merge", "feature"], root);
-    assert_eq!(conflicted.status.code(), Some(128), "set up a conflict");
+    assert_eq!(conflicted.status.code(), Some(1), "set up a conflict");
     let index_before = run_libra_command(&["ls-files", "-s"], root).stdout;
     let worktree_before = fs::read(root.join("shared.txt")).expect("read conflict markers");
     assert!(root.join(".libra/merge-state.json").exists());
@@ -91,11 +91,7 @@ fn merge_quit_promotes_a_held_autostash_without_changing_the_conflict() {
         "stage dirty file",
     );
     let conflicted = run_libra_command(&["merge", "feature", "--autostash"], root);
-    assert_eq!(
-        conflicted.status.code(),
-        Some(128),
-        "set up a held autostash"
-    );
+    assert_eq!(conflicted.status.code(), Some(1), "set up a held autostash");
     let index_before = run_libra_command(&["ls-files", "-s"], root).stdout;
     let worktree_before = fs::read(root.join("shared.txt")).expect("read conflict markers");
     assert_eq!(stash_list_len(root), 0, "autostash starts held");

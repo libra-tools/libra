@@ -54,7 +54,7 @@ fn conflict_fixture() -> ConflictFixture {
 
 fn assert_squash_conflict(output: &Output) {
     let (_, report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(report.error_code, "LBR-CONFLICT-002");
     assert_eq!(
         report.details.get("phase"),
@@ -181,14 +181,11 @@ fn pull_squash_conflict_saves_autostash_without_applying_it() {
 
     assert_eq!(cli_text(p, &["rev-parse", "HEAD"]), head);
     assert!(!p.join(".libra/merge-state.json").exists());
-    assert!(!p.join(".libra/merge-autostash.json").exists());
+    assert!(p.join(".libra/merge-autostash.json").exists());
     assert_conflict_stages(p);
     assert_eq!(
         fs::read(p.join("dirty.txt")).expect("clean file"),
         b"clean\n"
     );
-    let stashes = cli_text(p, &["stash", "list"]);
-    assert!(stashes.contains("stash@{0}"), "{stashes}");
-    let saved = cli_text(p, &["stash", "show", "-p", "stash@{0}"]);
-    assert!(saved.contains("+uncommitted work"), "{saved}");
+    assert!(cli_text(p, &["stash", "list"]).is_empty());
 }

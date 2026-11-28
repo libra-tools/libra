@@ -642,3 +642,5 @@ Automatic octopus messages list targets as Git does (`Merge branches 'a' and 'b'
 A non-built-in strategy cannot be combined with any other `-s` value: after the name whitelist and PATH probe, the combination is rejected with `LBR-UNSUPPORTED-001` and `external merge strategy '<name>' cannot be combined with other strategies` before target resolution.
 
 For `rename/rename(1to2)`, the old source remains in the index at stage 1 while the two destinations carry the merged result at stages 2/3; `libra rm <old>` removes that source stage.
+
+A real merge conflict exits **1**. A fast-forward refusal caused by dirty or colliding worktree state also exits **1**; the same refusal on a three-way merge exits **2**. The stable code remains `LBR-CONFLICT-002`.

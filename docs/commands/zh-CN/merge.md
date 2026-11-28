@@ -500,3 +500,5 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 非内置策略不能与其它 `-s` 组合：名称白名单与 PATH 查找后，在解析目标前以 `LBR-UNSUPPORTED-001` 和 `external merge strategy '<name>' cannot be combined with other strategies` 拒绝。
 
 `rename/rename(1to2)` 的旧源路径保留在索引 stage 1，两个目标分别在 stage 2/3；可用 `libra rm <old>` 移除该源路径阶段。
+
+真实合并冲突退出码为 **1**；可快进因脏工作区/未跟踪冲突拒绝为 **1**，三方合并同类拒绝为 **2**；稳定码仍为 `LBR-CONFLICT-002`。

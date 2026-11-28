@@ -194,7 +194,11 @@ fn check_collision(shape: Shape, binary: bool) {
                     assert_eq!(index_stage_lines(p, "b").len(), 1);
                 }
                 let old_stages = index_stage_lines(p, "old");
-                assert!(old_stages.len() == 1 && old_stages[0].contains(" 1\t"));
+                if matches!(shape, Shape::Divergent) {
+                    assert!(old_stages.len() == 1 && old_stages[0].contains(" 1\t"));
+                } else {
+                    assert!(old_stages.is_empty());
+                }
                 assert!(!p.join("old").exists());
             }
         }

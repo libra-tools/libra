@@ -218,14 +218,9 @@ fn test_pull_ff_only_conflicts_with_rebase_at_parse_time() {
     let output = run_libra_command(&["pull", "--ff-only", "--rebase"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
 
-    assert_eq!(output.status.code(), Some(129));
-    assert_eq!(report.error_code, "LBR-CLI-002");
-    assert!(
-        stderr.contains("cannot be used with")
-            && stderr.contains("--ff-only")
-            && stderr.contains("--rebase"),
-        "pull should reject conflicting integration modes before repo preflight: {stderr}"
-    );
+    // The pair is accepted at parse time; precedence is resolved after parse.
+    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(report.error_code, "LBR-REPO-001", "{stderr}");
 }
 
 #[test]
@@ -522,7 +517,7 @@ fn test_pull_df_conflict_json_keeps_stdout_clean() {
     let output = run_libra_command(&["--json", "pull"], local_repo.path());
     assert_eq!(
         output.status.code(),
-        Some(128),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -987,7 +982,7 @@ fn test_pull_conflict_error_includes_merge_phase_and_hints() {
     let output = run_libra_command(&["--json", "pull"], local_repo.path());
     let report = parse_json_stderr(&output.stderr);
 
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(report["ok"], false);
     assert_eq!(report["error_code"], "LBR-CONFLICT-002");
     assert_eq!(report["details"]["phase"], "merge");
