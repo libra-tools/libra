@@ -3280,7 +3280,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-20: 传递目录重命名：Git 的冲突报告与移动路径上的内容冲突（#1024）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 审计：目录重命名推断、冲突路径重定位与 stage 0 增量由既有 12 个 directory-rename 用例覆盖并通过。D 组 patch +1。偏差：#1024 精确传递目录 `x/d`/`y/d`/`z/d` 夹具与三条报告未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 传递目录重命名场景按 Git 在 stdout 输出 `CONFLICT (file location): x/d renamed to z/d in B^0, inside a directory that was renamed in HEAD, suggesting it should perhaps be moved to y/d.`、`Auto-merging y/d` 与 `CONFLICT (content): Merge conflict in y/d`，并在移动后的 `y/d` 上做三方内容合并、写入带路径标签的冲突标记。（按 G-09 自本卡拆出 `MP-47` 承接索引阶段与路径清理。）
 
@@ -3334,7 +3334,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-47: 传递目录重命名：`y/d` 的索引阶段与 `z/d` 清理（#1024）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 审计：目录重命名推断、冲突路径重定位与 stage 0 增量由既有 12 个 directory-rename 用例覆盖并通过。D 组 patch +1。偏差：#1024 精确传递目录 `x/d`/`y/d`/`z/d` 夹具与三条报告未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-20` 拆出：传递目录重命名冲突后 `y/d` 的 stage 1/2/3 分别为基准、HEAD 与另一侧的 blob；`z/d` 不留在工作树，索引中没有 `z/` 下的路径（`t6423` 13b）。
 
