@@ -656,6 +656,74 @@ fn extract_git_dir_and_work_tree_overrides(
     Ok(argv)
 }
 
+static EXTERNAL_STRATEGY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn take_external_strategy() -> Option<String> {
+    EXTERNAL_STRATEGY
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
+fn extract_single_external_strategy(
+    mut argv: Vec<std::ffi::OsString>,
+) -> Result<Vec<std::ffi::OsString>, CliError> {
+    if !argv.iter().any(|arg| arg == "merge") {
+        return Ok(argv);
+    }
+    let mut strategies: Vec<(String, usize, usize)> = Vec::new();
+    let mut index = 1;
+    while index < argv.len() {
+        let text = argv[index].to_string_lossy();
+        if text == "--" {
+            break;
+        }
+        if text == "-s" || text == "--strategy" {
+            if let Some(value) = argv.get(index + 1) {
+                strategies.push((value.to_string_lossy().into_owned(), index, 2));
+                index += 2;
+                continue;
+            }
+        } else if let Some(value) = text.strip_prefix("--strategy=") {
+            strategies.push((value.to_string(), index, 1));
+        }
+        index += 1;
+    }
+    if strategies.len() != 1 {
+        return Ok(argv);
+    }
+    let (name, start, count) = &strategies[0];
+    let builtin = matches!(
+        name.as_str(),
+        "ort" | "recursive" | "resolve" | "ours" | "octopus"
+    );
+    let valid = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+    if builtin || !valid {
+        return Ok(argv);
+    }
+    let executable = format!("git-merge-{name}");
+    let found = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| dir.join(&executable).is_file())
+    });
+    if !found {
+        return Err(
+            CliError::command_usage(format!("Could not find merge strategy '{name}'."))
+                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+                .with_exit_code(1),
+        );
+    }
+    if let Ok(mut slot) = EXTERNAL_STRATEGY.lock() {
+        *slot = Some(name.clone());
+    }
+    argv.drain(*start..*start + *count);
+    Ok(argv)
+}
+
 fn reject_external_strategy_chain(argv: &[std::ffi::OsString]) -> Result<(), CliError> {
     let has_merge = argv.iter().any(|arg| arg == "merge");
     if !has_merge {
@@ -4392,6 +4460,7 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
         return print_error_codes_help();
     }
     let argv = strip_empty_leading_dash_c(argv);
+    let argv = extract_single_external_strategy(argv)?;
     reject_external_strategy_chain(&argv)?;
     let mut args = match Cli::try_parse_from(argv.clone()) {
         Ok(args) => args,

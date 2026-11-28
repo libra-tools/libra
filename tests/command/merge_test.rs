@@ -16075,8 +16075,7 @@ fn strategy_name_whitelist_and_not_found() {
         p,
         &[("PATH", bin.path().to_str().unwrap())],
     );
-    assert_ne!(found.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&found.stderr).contains("LBR-UNSUPPORTED-001"));
+    assert_cli_success(&found, "external strategy executes");
 }
 
 #[cfg(unix)]
@@ -16296,4 +16295,63 @@ fn squash_msg_body_and_conflicts() {
     );
     assert!(body.contains("# Conflicts:"), "{body}");
     assert!(body.contains("f"), "{body}");
+}
+
+#[cfg(unix)]
+#[test]
+fn external_strategy_execution_contract() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    commit_file(p, "c0.c", "c0\n", "c0");
+    assert_cli_success(&run_libra_command(&["branch", "c2"], p), "c2");
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    commit_file(p, "c1.c", "c1\n", "c1");
+    assert_cli_success(&run_libra_command(&["checkout", "c2"], p), "co c2");
+    commit_file(p, "c2.c", "c2\n", "c2");
+    let target = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "back main");
+    let bin = tempfile::tempdir().unwrap();
+    let script = bin.path().join("git-merge-theirs");
+    let libra = env!("CARGO_BIN_EXE_libra");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" > '{}/args'\npwd > '{}/cwd'\n{libra} read-tree \"$4\"\necho ext > ext.txt\n{libra} add ext.txt\n{libra} write-tree > '{}/tree'\n",
+            bin.path().display(),
+            bin.path().display(),
+            bin.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = run_libra_command_with_env(
+        &["merge", "-s", "theirs", &target, "-m", "m"],
+        p,
+        &[("PATH", &path)],
+    );
+    assert_cli_success(&out, "external merge");
+    let tree = std::fs::read_to_string(bin.path().join("tree")).unwrap();
+    let head_tree = run_libra_command(&["rev-parse", "HEAD^{tree}"], p);
+    assert_eq!(
+        String::from_utf8_lossy(&head_tree.stdout).trim(),
+        tree.trim()
+    );
+    assert_eq!(commit_parents(p).len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(bin.path().join("cwd"))
+            .unwrap()
+            .trim(),
+        p.canonicalize().unwrap().to_string_lossy()
+    );
+    let args = std::fs::read_to_string(bin.path().join("args")).unwrap();
+    assert!(args.lines().any(|line| line == "HEAD"), "{args}");
+    assert!(args.contains(&target), "{args}");
 }

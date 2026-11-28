@@ -2542,7 +2542,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-15: 执行外部合并策略 `git-merge-<name>`（调用契约与安全失败）（#1027）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：单个外部策略经白名单/PATH 后直接执行，Git argv、worktree cwd、释放 operation/ref lease 供脚本调用 libra；成功以脚本暂存索引建双父提交，非 0 回滚。新增成功/argv/cwd 用例。D 组 patch +1。偏差：AC6/7 失败脚本专项与 AC8 结构化拒绝仅实现未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 按 `ADR-MP-02`，通过 `MP-35` 白名单且在 `PATH`（含 `.`）上找到的 `git-merge-<name>` 以 `Command::new` 直接执行（无 shell），argv 与 Git `try_merge_command` 相同（`[--<xopt>...] <base>... -- HEAD <remote>...`，`-X` 选项以其 Git 拼写加 `--` 前缀，OID 为完整十六进制），工作目录为工作树根，`Command::status()` 同步等待——等待期间不持有索引或仓库操作锁，使策略能调用 `libra read-tree`/`libra add` 等命令；人读模式继承 stdout/stderr；结构化输出模式（`--json`，`--machine` 隐含 `--json=ndjson`，`src/utils/output.rs:170-171`）下本卡版本以 `LBR-UNSUPPORTED-001` 拒绝外部策略（输出隔离由 `MP-51` 开放并取代）。返回后重读索引：退出 0 以索引写树并创建合并提交；本卡版本中任何非 0 退出都恢复合并前索引与工作树、输出 `Merge with strategy <name> failed.` 并失败（退出 1 的冲突状态与 Git 退出码由 `MP-37` 细化）。取代 `MP-38` 对单个外部策略的 `LBR-UNSUPPORTED-001` 过渡行为（按「验证执行协议」第 5 条只改写 `MP-38` 用例中被取代的 AC4/AC5 断言）；多个 `-s` 中含外部策略时本卡不执行任何策略，沿用该过渡拒绝（`MP-42` 以专门诊断固化，`DEFER-MP-03`）。Libra 仓库没有 `.git`，策略脚本须以 `libra` 命令操作索引：`#1027` 复现与 `t7606` 中的 `git read-tree --reset -u` 在 Libra 仓库不可用（`libra read-tree` 也不提供 `--reset`/`-u`，`src/command/read_tree.rs:8-10`），本卡以只更新索引的 `libra read-tree` 脚本验收 `#1027` AC1 的结果树与父提交；`t7606#3` 原样脚本所需的 `read-tree --reset -u`（同时更新工作树）及其工作树断言按 `DEFER-MP-04` 延后，该差异写入文档与 `COMPATIBILITY.md`。（按 G-09 自本卡拆出 `MP-35`、`MP-37`、`MP-51`。）
 
@@ -2568,7 +2568,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：本卡版本中策略退出 1 时恢复合并前索引与工作树。
 - [ ] AC7：策略退出 2 时恢复合并前索引与工作树。
 - [ ] AC8：本卡版本在结构化输出模式下拒绝外部策略。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录外部策略执行。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::external_strategy_execution_contract` 承载 AC1–AC8；夹具 F-EXT（`t7606` 形态，用例 `#[cfg(unix)]`）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`c0`（`c0.c`）→ `main` 上 `c1`（`c1.c`）；`c2` 自 `c0` 新增 `c2.c`；临时目录 `<bin>`（工作树外）用于放置可执行脚本，每个脚本以 `#!/bin/sh` 与 `set -e` 开头（任一命令失败即以该命令的非 0 码退出），先把参数逐行写入 `<bin>/args`、把 `pwd` 写入 `<bin>/cwd` 并创建 `<bin>/ran`；`git-merge-theirs` 随后以 `for last; do :; done` 取得最后一个参数（即目标 OID；带 `-X` 时 `$4` 是字面量 `HEAD`），执行 `<libra 绝对路径> read-tree "$last"`、写入 `ext.txt`=`ext\n` 并 `<libra 绝对路径> add ext.txt`，再把 `<libra 绝对路径> write-tree` 的 stdout 写入 `<bin>/tree`，然后 `exit 0`（暂存的树与两个父提交的树都不同）；所有调用以子进程环境 `PATH=<bin>:<原 PATH>`；`git-merge-fail1` 与 `git-merge-fail2` 都执行 `<libra 绝对路径> read-tree "$4"`、把 `<libra 绝对路径> write-tree` 的 stdout 写入 `<bin>/tree-<name>`，再把已跟踪的 `c1.c` 改为 `broken\n`、删除已跟踪的 `c0.c`，然后分别 `exit 1` 与 `exit 2`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 

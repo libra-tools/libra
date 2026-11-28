@@ -650,3 +650,5 @@ When a strategy in a repeated `-s` chain cannot handle the merge because of loca
 A content conflict created by a rename labels each side with its own path (`<<<<<<< HEAD:<ours-path>` / `>>>>>>> <target>:<theirs-path>`); same-path conflicts keep bare labels.
 
 `--squash` writes Git's `SQUASH_MSG`: `Squashed commit of the following:` followed by each target-side commit's medium `show -s` block (newest first, author identity/date); a conflicted squash appends the `# Conflicts:` section before the following plain `commit`.
+
+A single non-built-in strategy found as `git-merge-<name>` is executed directly (no shell) with Git argv `[--<xopt>...] <base>... -- HEAD <remote>...`, in the worktree root, with repository locks released for nested `libra` calls; its staged index becomes the merge tree. A non-zero strategy exit restores the pre-merge index/worktree and reports `Merge with strategy <name> failed.` (exit 1). `--json`/`--machine` still reject external strategies.

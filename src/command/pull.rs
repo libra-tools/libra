@@ -1277,6 +1277,14 @@ fn map_merge_error_to_cli(error: &merge::PullMergeError) -> CliError {
         merge::PullMergeError::OctopusStrategyUnsupported { .. } => {
             CliError::failure(error.to_string()).with_stable_code(StableErrorCode::Unsupported)
         }
+        merge::PullMergeError::ExternalStrategyStructured => {
+            CliError::failure(error.to_string()).with_stable_code(StableErrorCode::Unsupported)
+        }
+        merge::PullMergeError::ExternalStrategyFailed { .. } => {
+            CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1)
+        }
         merge::PullMergeError::NoStrategyHandled => CliError::failure(error.to_string())
             .with_stable_code(StableErrorCode::ConflictOperationBlocked)
             .with_exit_code(2),

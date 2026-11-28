@@ -866,6 +866,10 @@ pub(crate) enum PullMergeError {
     OctopusMergeFailed,
     #[error("No merge strategy handled the merge.")]
     NoStrategyHandled,
+    #[error("Merge with strategy {name} failed.")]
+    ExternalStrategyFailed { name: String },
+    #[error("external merge strategies are not supported with --json/--machine")]
+    ExternalStrategyStructured,
     /// A three-way merge input carries a gitlink the merge would have to
     /// arbitrate. Refused before any index/worktree write (ADR-MG-01) rather
     /// than silently dropped from the merge result the way it used to be.
@@ -1035,6 +1039,11 @@ impl From<PullMergeError> for CliError {
                 CliError::failure(format!("{error}: {detail}"))
                     .with_stable_code(StableErrorCode::IoReadFailed)
             }
+            PullMergeError::ExternalStrategyFailed { .. } => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1),
+            PullMergeError::ExternalStrategyStructured => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::Unsupported),
             PullMergeError::NoStrategyHandled => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
                 .with_exit_code(2),
@@ -1360,6 +1369,16 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
     let branch_args = args.branch.clone();
     match (branch_args.as_slice(), args.continue_merge, args.abort) {
         (branches, false, false) if !branches.is_empty() => {
+            if let Some(name) = crate::cli::take_external_strategy() {
+                return run_external_merge_strategy(
+                    &name,
+                    branches,
+                    &args,
+                    explicit_signing_policy,
+                    output,
+                )
+                .await;
+            }
             apply_branch_merge_options(&mut args, &current_head_name().await?).await?;
             let requested_strategies = args.strategy.clone();
             let strategy_options = parse_merge_strategy_options(&args.strategy_option);
@@ -1498,6 +1517,119 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
         ([], false, true) => run_merge_abort(output).await,
         ([], false, false) => Err(MergeError::MissingAction),
         _ => Err(MergeError::ConflictingAction),
+    }
+}
+
+async fn run_external_merge_strategy(
+    name: &str,
+    branches: &[String],
+    args: &MergeArgs,
+    signing_policy: Option<crate::command::history_config::CommitSigningPolicy>,
+    output: &OutputConfig,
+) -> Result<MergeOutput, MergeError> {
+    if output.is_json() || output.quiet {
+        return Err(MergeError::ExternalStrategyStructured);
+    }
+    let target_ref = branches.first().ok_or(MergeError::MissingAction)?;
+    let target_id = resolve_merge_target(target_ref)
+        .await
+        .map_err(|_| MergeError::InvalidTarget(target_ref.clone()))?;
+    let current_id = Head::current_commit()
+        .await
+        .ok_or(MergeError::HeadResolve("HEAD is unborn".to_string()))?;
+    let current: Commit = load_object(&current_id).map_err(|error| MergeError::CurrentLoad {
+        commit_id: current_id.to_string(),
+        detail: error.to_string(),
+    })?;
+    let mut bases = crate::internal::merge_base::merge_bases(&current_id, &target_id)
+        .map_err(|error| MergeError::History(error.to_string()))?;
+    if bases.is_empty() {
+        return Err(MergeError::UnrelatedHistories);
+    }
+    bases.sort_by_key(|base| base.to_string());
+    let mut command = std::process::Command::new(format!("git-merge-{name}"));
+    for option in &args.strategy_option {
+        command.arg(external_strategy_option_name(*option));
+    }
+    for base in &bases {
+        command.arg(base.to_string());
+    }
+    command
+        .arg("--")
+        .arg("HEAD")
+        .arg(target_id.to_string())
+        .current_dir(util::working_dir())
+        .env(
+            crate::internal::operation::middleware::OPERATION_SCOPE_LEASE_HELD_ENV,
+            "1",
+        )
+        .env(
+            crate::internal::operation::middleware::REPOSITORY_REF_LEASE_HELD_ENV,
+            "1",
+        )
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    let status = command
+        .status()
+        .map_err(|error| MergeError::ExternalStrategyFailed {
+            name: format!("{name} ({error})"),
+        })?;
+    if !status.success() {
+        reset_index_and_workdir_to_tree(&current.tree_id)?;
+        return Err(MergeError::ExternalStrategyFailed {
+            name: name.to_string(),
+        });
+    }
+    let index =
+        Index::load(path::index()).map_err(|error| MergeError::IndexLoad(error.to_string()))?;
+    let items = index_tree_items(&index)?;
+    let tree_id = create_tree_from_items_map(&items).map_err(MergeError::TreeCreate)?;
+    let policy = match signing_policy {
+        Some(policy) => policy,
+        None => signing::resolve_signing_policy(false, false).await?,
+    };
+    let message = format!("Merge {target_ref}");
+    let merge_commit = build_merge_commit(
+        tree_id,
+        vec![current_id, target_id],
+        &message,
+        policy,
+        args.signoff,
+    )
+    .await?;
+    save_object(&merge_commit, &merge_commit.id)
+        .map_err(|error| MergeError::CommitSave(error.to_string()))?;
+    let head_name = current_head_name().await?;
+    update_head_with_reflog(&head_name, merge_commit.id, target_ref, name).await?;
+    reset_index_and_workdir_to_tree(&tree_id)?;
+    Ok(PullMergeSummary {
+        strategy: "external".to_string(),
+        selected_strategy: Some(name.to_string()),
+        old_commit: Some(current_id.to_string()),
+        commit: Some(merge_commit.id.to_string()),
+        files_changed: 0,
+        up_to_date: false,
+        parents: vec![current_id.to_string(), target_id.to_string()],
+        conflicted_paths: Vec::new(),
+        aborted: false,
+        continued: false,
+        dry_run: false,
+        would_conflict: false,
+        conflict_kinds: Vec::new(),
+        autostash: None,
+    })
+}
+
+fn external_strategy_option_name(option: MergeStrategyOption) -> &'static str {
+    match option {
+        MergeStrategyOption::Ours => "--ours",
+        MergeStrategyOption::Theirs => "--theirs",
+        MergeStrategyOption::IgnoreSpaceChange => "--ignore-space-change",
+        MergeStrategyOption::IgnoreAllSpace => "--ignore-all-space",
+        MergeStrategyOption::IgnoreSpaceAtEol => "--ignore-space-at-eol",
+        MergeStrategyOption::IgnoreCrAtEol => "--ignore-cr-at-eol",
+        MergeStrategyOption::Renormalize => "--renormalize",
+        MergeStrategyOption::NoRenormalize => "--no-renormalize",
     }
 }
 

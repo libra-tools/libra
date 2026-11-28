@@ -508,3 +508,5 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 重命名产生的按内容冲突会在两侧标记后附加各自路径（`<<<<<<< HEAD:<ours-path>` / `>>>>>>> <target>:<theirs-path>`）；同路径冲突保持无后缀标签。
 
 `--squash` 写入 Git 风格 `SQUASH_MSG`：`Squashed commit of the following:` 后接目标侧各提交的 medium `show -s` 块（新到旧，使用作者身份/日期）；冲突 squash 在末尾追加 `# Conflicts:` 段，供随后普通 `commit` 使用。
+
+找到单个非内置 `git-merge-<name>` 时直接执行（无 shell），argv 为 `[--<xopt>...] <base>... -- HEAD <remote>...`，工作目录为工作树根，并释放仓库锁以允许脚本调用 `libra`；脚本暂存的索引成为合并树。策略非 0 退出时恢复合并前索引/工作树并输出 `Merge with strategy <name> failed.`（退出 1）。`--json`/`--machine` 仍拒绝外部策略。
