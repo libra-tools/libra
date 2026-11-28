@@ -1613,8 +1613,10 @@ async fn run_external_merge_strategy(
             "reset", "--hard", "HEAD",
         ])
         .map_err(|error| MergeError::WorkdirReset(error.to_string()))?;
-        let mut quiet = OutputConfig::default();
-        quiet.quiet = true;
+        let quiet = OutputConfig {
+            quiet: true,
+            ..Default::default()
+        };
         crate::command::reset::execute_safe_internal(reset_args, &quiet)
             .await
             .map_err(|error| MergeError::WorkdirReset(error.render()))?;
