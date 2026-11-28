@@ -308,6 +308,7 @@ pub(crate) fn record_squash_message(message: &str) -> Result<(), PullMergeError>
     write_merge_message(&path, &body)
 }
 
+#[allow(dead_code)]
 pub(crate) fn append_conflict_comments(message: &str, paths: &[PathBuf]) -> String {
     append_conflict_comments_with_char(message, paths, '#')
 }
