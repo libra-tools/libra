@@ -16355,3 +16355,45 @@ fn external_strategy_execution_contract() {
     assert!(args.lines().any(|line| line == "HEAD"), "{args}");
     assert!(args.contains(&target), "{args}");
 }
+
+#[cfg(unix)]
+#[test]
+fn external_strategy_json_output_isolated() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    commit_file(p, "c0.c", "c0\n", "c0");
+    assert_cli_success(&run_libra_command(&["branch", "c2"], p), "c2");
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    commit_file(p, "c1.c", "c1\n", "c1");
+    assert_cli_success(&run_libra_command(&["checkout", "c2"], p), "co c2");
+    commit_file(p, "c2.c", "c2\n", "c2");
+    let target = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "back main");
+    let bin = tempfile::tempdir().unwrap();
+    let libra = env!("CARGO_BIN_EXE_libra");
+    let script = bin.path().join("git-merge-noisy");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nset -e\necho NOISY-OUT\n>&2 echo NOISY-ERR\n{libra} read-tree \"$4\"\necho ext > ext.txt\n{libra} add ext.txt\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = run_libra_command_with_env(
+        &["--json", "merge", "-s", "noisy", &target, "-m", "m"],
+        p,
+        &[("PATH", &path)],
+    );
+    assert_cli_success(&out, "json external merge");
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("single JSON stdout");
+    assert_eq!(value["command"], "merge");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("NOISY"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("NOISY"));
+}

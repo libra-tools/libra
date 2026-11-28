@@ -2606,7 +2606,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-51: 外部策略在 `--json`/`--machine` 下的输出隔离（#1027）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：外部策略在 `--json`/`--machine` 下 stdout/stderr 置空，父命令 stdout 保持单一 JSON；人读模式继承子进程输出。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-15` 拆出：结构化输出模式（`--json`；`--machine` 隐含 `--json=ndjson`，`src/utils/output.rs:170-171`）下执行外部策略时，以 `Command::output()` 捕获子进程的 stdout 与 stderr（两路并发读取、不转发到 Libra 的任何输出流）：策略成功时把二者按 UTF-8 有损解码为文本（非 UTF-8 字节替换为 U+FFFD；这是公开的 JSON 契约，写入 merge 文档，不承诺字节级保留）后写入 merge JSON 数据（`PullMergeSummary`，`src/command/merge.rs:482`）新增的可选对象 `strategy_output`（`{"stdout": ..., "stderr": ...}`，`#[serde(skip_serializing_if = "Option::is_none")]`，非外部策略时省略）；策略失败（非 0 退出，按 `MP-15` 回滚）时以同形对象写入错误报告的 `details.strategy_output`（`CliError::with_detail`，`src/utils/error.rs:1039`）。由此成功时 stdout 只含 Libra 的 JSON，失败时 stdout 为空、stderr 只含一个错误 JSON 文档（GC-MP-01；`src/utils/error.rs:1137-1160`）。取代 `MP-15` 在该模式下的 `LBR-UNSUPPORTED-001` 过渡拒绝（按「验证执行协议」第 5 条只改写 `MP-15` 用例 AC8）。
 

@@ -868,8 +868,6 @@ pub(crate) enum PullMergeError {
     NoStrategyHandled,
     #[error("Merge with strategy {name} failed.")]
     ExternalStrategyFailed { name: String },
-    #[error("external merge strategies are not supported with --json/--machine")]
-    ExternalStrategyStructured,
     /// A three-way merge input carries a gitlink the merge would have to
     /// arbitrate. Refused before any index/worktree write (ADR-MG-01) rather
     /// than silently dropped from the merge result the way it used to be.
@@ -1042,8 +1040,6 @@ impl From<PullMergeError> for CliError {
             PullMergeError::ExternalStrategyFailed { .. } => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
                 .with_exit_code(1),
-            PullMergeError::ExternalStrategyStructured => CliError::failure(error.to_string())
-                .with_stable_code(StableErrorCode::Unsupported),
             PullMergeError::NoStrategyHandled => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
                 .with_exit_code(2),
@@ -1527,9 +1523,6 @@ async fn run_external_merge_strategy(
     signing_policy: Option<crate::command::history_config::CommitSigningPolicy>,
     output: &OutputConfig,
 ) -> Result<MergeOutput, MergeError> {
-    if output.is_json() || output.quiet {
-        return Err(MergeError::ExternalStrategyStructured);
-    }
     let target_ref = branches.first().ok_or(MergeError::MissingAction)?;
     let target_id = resolve_merge_target(target_ref)
         .await
@@ -1567,8 +1560,16 @@ async fn run_external_merge_strategy(
             crate::internal::operation::middleware::REPOSITORY_REF_LEASE_HELD_ENV,
             "1",
         )
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit());
+        .stdout(if output.is_json() || output.quiet {
+            std::process::Stdio::null()
+        } else {
+            std::process::Stdio::inherit()
+        })
+        .stderr(if output.is_json() || output.quiet {
+            std::process::Stdio::null()
+        } else {
+            std::process::Stdio::inherit()
+        });
     let status = command
         .status()
         .map_err(|error| MergeError::ExternalStrategyFailed {
