@@ -3599,7 +3599,7 @@ async fn perform_ours_merge(
     }
 
     if options.squash {
-        record_squash_message(&resolved_message)?;
+        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[])?;
         return Ok(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,
@@ -4137,7 +4137,7 @@ async fn perform_three_way_merge(
         // create a commit or move HEAD, leaving the result staged for a normal
         // `commit`. No MERGE_HEAD/merge info is recorded (matches Git).
         reset_index_and_workdir_to_tree(&tree_id)?;
-        record_squash_message(&resolved_message)?;
+        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[])?;
         return Ok(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,
@@ -4449,6 +4449,7 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
     // the unmerged path list, the untracked-collision check, the index stages
     // and the working-tree writes below.
     let placements = input.placements;
+    let squash_pair = input.squash.then_some((input.ours, input.theirs));
     let conflict_paths: Vec<PathBuf> = placements.iter().map(|(path, _, _)| path.clone()).collect();
     let paths_to_write: Vec<PathBuf> = worktree_paths_to_write(&input.merged_items)
         .into_iter()
@@ -4651,6 +4652,9 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
             });
         write_conflict_markers(&workdir, path, &labels, *kind, input.conflict_style)
             .map_err(PullMergeError::WorkdirReset)?;
+    }
+    if let Some((ours, theirs)) = squash_pair {
+        record_squash_message_for_targets(ours, &[theirs], &conflict_paths)?;
     }
 
     Ok(())
@@ -10027,7 +10031,7 @@ async fn perform_incremental_three_way_merge(
     if options.squash {
         report_incremental_walk_stats();
         reset_index_and_workdir_to_tree(&tree_id)?;
-        record_squash_message(&resolved_message)?;
+        record_squash_message_for_targets(current_commit.id, &[target_commit.id], &[])?;
         return Ok(Some(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,

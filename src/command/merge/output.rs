@@ -249,6 +249,54 @@ pub(crate) fn clear_squash_message() -> Result<(), String> {
         .map_err(|error| format!("failed to remove {}: {error}", path.display()))
 }
 
+pub(crate) fn record_squash_message_for_targets(
+    current: ObjectHash,
+    targets: &[ObjectHash],
+    conflict_paths: &[PathBuf],
+) -> Result<(), PullMergeError> {
+    use std::collections::HashSet;
+
+    let mut reachable = HashSet::new();
+    let mut stack = vec![current];
+    while let Some(id) = stack.pop() {
+        if !reachable.insert(id) {
+            continue;
+        }
+        let commit: Commit = load_object(&id).map_err(|error| PullMergeError::ObjectLoad {
+            object_id: id.to_string(),
+            detail: error.to_string(),
+        })?;
+        stack.extend(commit.parent_commit_ids.iter().copied());
+    }
+    let mut commits = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<ObjectHash> = targets.iter().rev().copied().collect();
+    while let Some(id) = stack.pop() {
+        if reachable.contains(&id) || !seen.insert(id) {
+            continue;
+        }
+        let commit: Commit = load_object(&id).map_err(|error| PullMergeError::ObjectLoad {
+            object_id: id.to_string(),
+            detail: error.to_string(),
+        })?;
+        commits.push(commit.clone());
+        for parent in &commit.parent_commit_ids {
+            stack.push(*parent);
+        }
+    }
+    let mut body = String::from("Squashed commit of the following:\n\n");
+    for commit in &commits {
+        body.push_str(&crate::internal::log::formatter::medium_commit_block(
+            commit,
+        ));
+        body.push('\n');
+    }
+    if !conflict_paths.is_empty() {
+        body = append_conflict_comments(&body, conflict_paths);
+    }
+    write_merge_message(&squash_message_path(), &body)
+}
+
 pub(crate) fn record_squash_message(message: &str) -> Result<(), PullMergeError> {
     let path = squash_message_path();
     let body = if message.starts_with("Squashed commit of the following:") {

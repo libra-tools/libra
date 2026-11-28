@@ -16240,3 +16240,60 @@ fn conflict_markers_carry_path_labels() {
     assert!(body.lines().any(|line| line == "<<<<<<< HEAD"), "{body}");
     assert!(body.lines().any(|line| line == ">>>>>>> side"), "{body}");
 }
+
+#[test]
+fn squash_msg_body_and_conflicts() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    commit_file(p, "f", "base\n", "B");
+    assert_cli_success(&run_libra_command(&["branch", "topic"], p), "topic");
+    assert_cli_success(&run_libra_command(&["checkout", "topic"], p), "co topic");
+    commit_file(p, "g", "t1\n", "topic one");
+    commit_file(p, "f", "t2\n", "topic two");
+    let t1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^"], p).stdout)
+        .trim()
+        .to_string();
+    let t2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    commit_file(p, "h", "m\n", "M");
+    assert_cli_success(
+        &run_libra_command(&["merge", "--squash", "topic"], p),
+        "clean squash",
+    );
+    let body = std::fs::read_to_string(p.join(".libra/SQUASH_MSG")).unwrap();
+    assert!(
+        body.starts_with("Squashed commit of the following:\n\n"),
+        "{body}"
+    );
+    assert!(body.contains(&format!("commit {t2}")), "{body}");
+    assert!(body.contains("Author: "), "{body}");
+    assert!(body.contains("Date:   "), "{body}");
+    assert!(body.contains("topic two"), "{body}");
+    assert!(body.contains("topic one"), "{body}");
+    assert!(body.find(&t2).unwrap() < body.find(&t1).unwrap(), "{body}");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-edit", "--cleanup=whitespace"], p),
+        "commit",
+    );
+    assert!(!p.join(".libra/SQUASH_MSG").exists());
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    commit_file(p, "f", "base\n", "B");
+    assert_cli_success(&run_libra_command(&["branch", "topic"], p), "topic2");
+    assert_cli_success(&run_libra_command(&["checkout", "topic"], p), "co topic2");
+    commit_file(p, "f", "topic\n", "topic edit");
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main2");
+    commit_file(p, "f", "main\n", "main edit");
+    let out = run_libra_command(&["merge", "--squash", "topic"], p);
+    assert_ne!(out.status.code(), Some(0));
+    let body = std::fs::read_to_string(p.join(".libra/SQUASH_MSG")).unwrap();
+    assert!(
+        body.starts_with("Squashed commit of the following:\n\n"),
+        "{body}"
+    );
+    assert!(body.contains("# Conflicts:"), "{body}");
+    assert!(body.contains("f"), "{body}");
+}

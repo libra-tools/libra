@@ -506,3 +506,5 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 重复 `-s` 链中某策略因本地工作树/未跟踪状态无法处理时，Libra 在下一个策略前输出 `Rewinding the tree to pristine...`；全部未处理时输出 `No merge strategy handled the merge.` 并以 **2** 退出，仓库不变。
 
 重命名产生的按内容冲突会在两侧标记后附加各自路径（`<<<<<<< HEAD:<ours-path>` / `>>>>>>> <target>:<theirs-path>`）；同路径冲突保持无后缀标签。
+
+`--squash` 写入 Git 风格 `SQUASH_MSG`：`Squashed commit of the following:` 后接目标侧各提交的 medium `show -s` 块（新到旧，使用作者身份/日期）；冲突 squash 在末尾追加 `# Conflicts:` 段，供随后普通 `commit` 使用。

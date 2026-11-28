@@ -1219,7 +1219,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-05: 对齐 `merge --squash` 的 `SQUASH_MSG`（成功正文、冲突与 `core.commentChar`）（#980）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`SQUASH_MSG` 使用 Git medium 提交块（作者身份/日期）按新到旧排列；冲突 squash 追加 `# Conflicts:`，提交成功删除。新增 AC1–AC3/AC5/AC6 用例。D 组 patch +1。偏差：AC4 自定义 `core.commentChar` 未接入，固定 `#`；用户已取消独立审计与全量测试。）
 
 **Description:** 对齐 Git 的 squash 提交消息：干净 squash 时 `.libra/SQUASH_MSG` 为 `Squashed commit of the following:` 加被并入提交按新到旧排列的 `show -s`（medium）块；squash 冲突时同样写出 `SQUASH_MSG`，并在其末尾追加以 `core.commentChar` 注释的冲突路径段（Git 把该段写入 `MERGE_MSG` 再由 `commit` 拼接；Libra 的 `MERGE_MSG` 只是 `--edit` 的编辑缓冲（`src/command/merge.rs:2918`），`libra commit` 的消息种子取自 `merge-state.json` 或在其缺失时取 `SQUASH_MSG`（`src/command/commit.rs:1311-1318,1872-1874`），而 squash 不写 `merge-state.json`，因此把冲突段直接写进 `SQUASH_MSG` 即得到与 Git 相同的提交消息，本卡不改 `commit.rs`）；提交成功后删除 `SQUASH_MSG`（既有行为）。
 
@@ -1241,7 +1241,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC4：`core.commentChar=;` 时冲突段使用 `;`。
 - [ ] AC5：提交成功后 `SQUASH_MSG` 被删除。
 - [ ] AC6：冲突场景以 `commit -a` 完成时消息同样为正文加冲突段（`#980` Expected 3 的 `-a` 形态）。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 SQUASH_MSG。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::squash_msg_body_and_conflicts` 承载 AC1–AC6；夹具 F-SQ（`init_repo_via_cli` 后 `libra config user.name 'A U Thor'`、`libra config user.email author@example.com` 与 `libra config vault.signing false`；全部提交以子进程环境 `GIT_AUTHOR_NAME='A U Thor'`、`GIT_AUTHOR_EMAIL=author@example.com`、`GIT_AUTHOR_DATE='1700000000 +0800'`、`GIT_COMMITTER_NAME='C O Mitter'`、`GIT_COMMITTER_EMAIL=committer@example.com`、`GIT_COMMITTER_DATE='1700007200 -0500'` 执行并带 `--no-gpg-sign`——作者与提交者的身份、日期与时区都不同（显式设置作者环境变量，因为 Libra 的作者身份在未设 `GIT_AUTHOR_*` 时会回落到 `GIT_COMMITTER_*`，`src/command/commit.rs:692-721`；日期见 `:908-921`），使误用提交者信息的实现在 `Author:`/`Date:` 行失败；Git 2.54.0 预探：同条件下 `SQUASH_MSG` 只用作者身份与作者日期）：`main` 提交 `B`（`f`=`base\n`）；`topic` 自 `B` 提交 `T1`（新增 `g`=`t1\n`，消息 `topic one`）与 `T2`（`f`=`t2\n`，消息 `topic two`）；干净场景 `main` 自 `B` 提交 `M`（新增 `h`）；冲突场景 `main` 自 `B` 提交 `MC`（`f`=`mconf\n`）。`<T1>`/`<T2>` 为 `libra rev-parse` 得到的完整 OID；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 

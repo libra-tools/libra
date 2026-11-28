@@ -327,3 +327,5 @@ clean/conflict squash 保留 held autostash sidecar，由后续 commit 应用；
 多策略链在 dirty/untracked 未处理时继续下一个策略；全部未处理输出 No merge strategy handled 并退出 2。
 
 普通 rename 内容冲突按侧附加 `branch:path` 标签；同路径冲突不变。
+
+SQUASH_MSG 使用 Git medium 提交块（作者日期）与冲突注释段。
