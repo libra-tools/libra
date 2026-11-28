@@ -3004,7 +3004,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-25: rename/rename D/F 冲突落盘（消除 `LBR-IO-002` 并记录冲突）（#1010）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `blocked` / `未满足`（2026-11-25：`rename/rename` D/F 目的地重定位后仍以 `LBR-IO-002: refusing to replace directory 'two' with a file: 'two/file' is in the way` 在合并结果 reset 阶段失败；已尝试 `one~HEAD`/`two~<branch>` 重定位与前缀文件清理仍未消除。 需要继续修正工作树 reset/rename D/F 物化，不能在当前风险下宣称完成。）
 
 **Description:** 自 `MP-18` 拆出：两侧把同一文件分别重命名到对方目录所在路径时，按 Git 把结果移到 `one~HEAD`、`two~second-rename`，完整落盘并记录未合并阶段，不再以 `LBR-IO-002` 中止。（按 G-09 自本卡拆出 `MP-46` 承接该冲突的三条报告。）
 
@@ -3064,7 +3064,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-46: rename/rename D/F 冲突的三条报告（#1010）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `blocked` / `未满足`（2026-11-25：依赖 MP-25 的 D/F 落盘；MP-25 未完成。 需要继续修正工作树 reset/rename D/F 物化，不能在当前风险下宣称完成。）
 
 **Description:** 自 `MP-25` 拆出：该冲突按 Git 在 stdout 报告两条 file/directory 移动与一条 rename/rename 冲突。
 
