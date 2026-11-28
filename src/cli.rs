@@ -665,6 +665,13 @@ pub fn take_external_strategy() -> Option<String> {
         .and_then(|mut slot| slot.take())
 }
 
+pub fn external_strategy_pending() -> bool {
+    EXTERNAL_STRATEGY
+        .lock()
+        .ok()
+        .is_some_and(|slot| slot.is_some())
+}
+
 fn extract_single_external_strategy(
     mut argv: Vec<std::ffi::OsString>,
 ) -> Result<Vec<std::ffi::OsString>, CliError> {

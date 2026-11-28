@@ -2665,7 +2665,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-37: 外部策略的冲突状态与 Git 退出码（1 / 2）（#1027）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：外部策略退出 1 保留索引结果并写 `external_strategy` state、不新增 strategy 枚举值；退出 2 回滚索引/工作树并退出 2。新增 AC1–AC6 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-15` 拆出：外部策略退出 1 时不再回滚，而是进入冲突状态（`merge-state.json` 记录可选字段 `external_strategy`、`strategy` 保持 `None`，`ADR-MP-05`）并以 `with_exit_code(1)` 退出；退出 2（及其它非 0/1）保留 `MP-15` 的回滚与 `Merge with strategy <name> failed.`，并以 `with_exit_code(2)` 退出（`ADR-MP-01`）。（按 G-09 自本卡拆出 `MP-42`。）
 

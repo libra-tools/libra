@@ -16397,3 +16397,71 @@ fn external_strategy_json_output_isolated() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("NOISY"));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("NOISY"));
 }
+
+#[cfg(unix)]
+#[test]
+fn external_strategy_exit_codes() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let make_repo = || {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        commit_file(p, "c0.c", "c0\n", "c0");
+        assert_cli_success(&run_libra_command(&["branch", "c2"], p), "c2");
+        assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+        commit_file(p, "c1.c", "c1\n", "c1");
+        assert_cli_success(&run_libra_command(&["checkout", "c2"], p), "co c2");
+        commit_file(p, "c2.c", "c2\n", "c2");
+        let target = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+            .trim()
+            .to_string();
+        assert_cli_success(&run_libra_command(&["checkout", "main"], p), "back main");
+        (repo, target)
+    };
+    let bin = tempfile::tempdir().unwrap();
+    let libra = env!("CARGO_BIN_EXE_libra");
+    for (name, code) in [("fail1", 1), ("fail2", 2)] {
+        let script = bin.path().join(format!("git-merge-{name}"));
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nset -e\n{libra} read-tree \"$4\"\necho broken > c1.c\nrm c0.c\nexit {code}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let (repo, target) = make_repo();
+    let p = repo.path();
+    let out = run_libra_command_with_env(&["merge", "-s", "fail1", &target], p, &[("PATH", &path)]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(p.join(".libra/merge-state.json").exists());
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(p.join(".libra/merge-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["external_strategy"], "fail1");
+    assert!(state.get("strategy").is_none() || state["strategy"].is_null());
+    let c2 = run_libra_command(&["show", ":c2.c"], p);
+    assert_cli_success(&c2, "strategy result index kept");
+
+    let (repo, target) = make_repo();
+    let p = repo.path();
+    let out = run_libra_command_with_env(&["merge", "-s", "fail2", &target], p, &[("PATH", &path)]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!p.join(".libra/merge-state.json").exists());
+    assert_eq!(std::fs::read_to_string(p.join("c1.c")).unwrap(), "c1\n");
+    assert!(p.join("c0.c").exists());
+}

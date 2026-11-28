@@ -868,6 +868,8 @@ pub(crate) enum PullMergeError {
     NoStrategyHandled,
     #[error("Merge with strategy {name} failed.")]
     ExternalStrategyFailed { name: String },
+    #[error("Merge with strategy {name} failed.")]
+    ExternalStrategyUnhandled { name: String },
     /// A three-way merge input carries a gitlink the merge would have to
     /// arbitrate. Refused before any index/worktree write (ADR-MG-01) rather
     /// than silently dropped from the merge result the way it used to be.
@@ -1040,6 +1042,9 @@ impl From<PullMergeError> for CliError {
             PullMergeError::ExternalStrategyFailed { .. } => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
                 .with_exit_code(1),
+            PullMergeError::ExternalStrategyUnhandled { .. } => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(2),
             PullMergeError::NoStrategyHandled => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
                 .with_exit_code(2),
@@ -1256,6 +1261,9 @@ pub(crate) async fn preflight_before_operation_boundary(
     args: &MergeArgs,
     _output: &OutputConfig,
 ) -> CliResult<()> {
+    if crate::cli::external_strategy_pending() {
+        return Ok(());
+    }
     if args.dry_run
         || args.branch.is_empty()
         || args.continue_merge
@@ -1530,10 +1538,6 @@ async fn run_external_merge_strategy(
     let current_id = Head::current_commit()
         .await
         .ok_or(MergeError::HeadResolve("HEAD is unborn".to_string()))?;
-    let current: Commit = load_object(&current_id).map_err(|error| MergeError::CurrentLoad {
-        commit_id: current_id.to_string(),
-        detail: error.to_string(),
-    })?;
     let mut bases = crate::internal::merge_base::merge_bases(&current_id, &target_id)
         .map_err(|error| MergeError::History(error.to_string()))?;
     if bases.is_empty() {
@@ -1576,8 +1580,45 @@ async fn run_external_merge_strategy(
             name: format!("{name} ({error})"),
         })?;
     if !status.success() {
-        reset_index_and_workdir_to_tree(&current.tree_id)?;
-        return Err(MergeError::ExternalStrategyFailed {
+        if status.code() == Some(1) {
+            let head_name = current_head_name().await?;
+            MergeState {
+                head_name,
+                orig_head: current_id.to_string(),
+                target: target_id.to_string(),
+                target_ref: target_ref.clone(),
+                targets: Vec::new(),
+                target_refs: Vec::new(),
+                base: bases.first().map(ToString::to_string),
+                strategy: None,
+                external_strategy: Some(name.to_string()),
+                allow_unrelated_histories: false,
+                skip_hooks: args.no_verify,
+                signing_policy,
+                signoff: args.signoff,
+                rerere_autoupdate: rerere_autoupdate_override(
+                    args.rerere_autoupdate,
+                    args.no_rerere_autoupdate,
+                ),
+                conflicted_paths: Vec::new(),
+                message: Some(format!("Merge {target_ref}")),
+                auto_merge: None,
+            }
+            .save()?;
+            return Err(MergeError::ExternalStrategyFailed {
+                name: name.to_string(),
+            });
+        }
+        let reset_args = <crate::command::reset::ResetArgs as clap::Parser>::try_parse_from([
+            "reset", "--hard", "HEAD",
+        ])
+        .map_err(|error| MergeError::WorkdirReset(error.to_string()))?;
+        let mut quiet = OutputConfig::default();
+        quiet.quiet = true;
+        crate::command::reset::execute_safe_internal(reset_args, &quiet)
+            .await
+            .map_err(|error| MergeError::WorkdirReset(error.render()))?;
+        return Err(MergeError::ExternalStrategyUnhandled {
             name: name.to_string(),
         });
     }
@@ -2308,6 +2349,7 @@ async fn run_octopus_merge(
                 rerere_autoupdate: options.rerere_autoupdate,
                 conflicted_paths: Vec::new(),
                 message: Some(resolved_message),
+                external_strategy: None,
                 auto_merge: None,
             }
             .save()?;
@@ -3768,6 +3810,7 @@ async fn perform_ours_merge(
             rerere_autoupdate: options.rerere_autoupdate,
             conflicted_paths: Vec::new(),
             message: Some(resolved_message),
+            external_strategy: None,
             auto_merge: None,
         }
         .save()?;
@@ -4164,6 +4207,7 @@ async fn perform_three_way_merge(
                     rerere_autoupdate: options.rerere_autoupdate,
                     conflicted_paths: Vec::new(),
                     message: Some(fallback),
+                    external_strategy: None,
                     auto_merge: None,
                 }
                 .save()?;
@@ -4313,6 +4357,7 @@ async fn perform_three_way_merge(
             rerere_autoupdate: options.rerere_autoupdate,
             conflicted_paths: Vec::new(),
             message: Some(resolved_message.clone()),
+            external_strategy: None,
             auto_merge: None,
         }
         .save()?;
@@ -4699,6 +4744,7 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
             .map(|path| path.display().to_string())
             .collect(),
         message: Some(append_conflict_comments(&input.message, &conflict_paths)),
+        external_strategy: None,
         auto_merge: auto_merge.map(|tree| tree.to_string()),
     };
     // Git builtin/merge.c writes merge state only for a non-squash result.
@@ -10010,6 +10056,7 @@ async fn perform_incremental_three_way_merge(
                     rerere_autoupdate: options.rerere_autoupdate,
                     conflicted_paths: Vec::new(),
                     message: Some(fallback),
+                    external_strategy: None,
                     auto_merge: None,
                 }
                 .save()?;
@@ -10209,6 +10256,7 @@ async fn perform_incremental_three_way_merge(
             rerere_autoupdate: options.rerere_autoupdate,
             conflicted_paths: Vec::new(),
             message: Some(resolved_message.clone()),
+            external_strategy: None,
             auto_merge: None,
         }
         .save()?;
@@ -11612,6 +11660,7 @@ mod tests {
             rerere_autoupdate: None,
             conflicted_paths: vec!["shared.txt".into()],
             message: Some(message.clone()),
+            external_strategy: None,
             auto_merge: None,
         };
         assert_eq!(merge_commit_message(&state), message);
@@ -11779,6 +11828,7 @@ mod tests {
             rerere_autoupdate: Some(false),
             conflicted_paths: Vec::new(),
             message: None,
+            external_strategy: None,
             auto_merge: None,
         };
         let mut value = serde_json::to_value(state).expect("serialize merge state");

@@ -331,3 +331,5 @@ clean/conflict squash 保留 held autostash sidecar，由后续 commit 应用；
 SQUASH_MSG 使用 Git medium 提交块（作者日期）与冲突注释段。
 
 单个外部策略执行契约：Git argv、worktree cwd、释放 operation lease、索引写树建双父提交；失败回滚。
+
+外部策略退出码：1 保留索引并记录 external_strategy；2 回滚并退出 2。
