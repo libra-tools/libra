@@ -2812,6 +2812,79 @@ async fn test_push_local_libra_target_updates_ref() {
         stdout.contains(&format!("refs/heads/{branch}")),
         "target should advertise the pushed branch, got: {stdout}"
     );
+
+    // P2: relative path, file:// URL and configured local path remote all work.
+    let relative = repo_dir.join("relative-target");
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", relative.to_str().unwrap()], &repo_dir),
+        "init relative target",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "./relative-target", branch.as_str()], &repo_dir),
+        "push relative path",
+    );
+    let url = format!("file://{}", relative.to_str().unwrap());
+    assert_cli_success(
+        &run_libra_command(&["push", url.as_str(), branch.as_str()], &repo_dir),
+        "push file URL",
+    );
+    libra::internal::config::ConfigKv::set("remote.localtarget.url", url.as_str(), false)
+        .await
+        .expect("set local push remote");
+    assert_cli_success(
+        &run_libra_command(&["push", "localtarget", branch.as_str()], &repo_dir),
+        "push configured local path remote",
+    );
+
+    // P3: --dry-run writes nothing.
+    let dry = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", dry.path().to_str().unwrap()], &repo_dir),
+        "init dry target",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "push",
+                "--dry-run",
+                dry.path().to_str().unwrap(),
+                branch.as_str(),
+            ],
+            &repo_dir,
+        ),
+        "push --dry-run",
+    );
+    let dry_ls = run_libra_command(&["ls-remote", dry.path().to_str().unwrap()], &repo_dir);
+    assert_cli_success(&dry_ls, "ls-remote dry target");
+    assert!(
+        !String::from_utf8_lossy(&dry_ls.stdout).contains(&format!("refs/heads/{branch}")),
+        "P3: --dry-run must not create the target ref"
+    );
+
+    // P4: --porcelain emits Git-shaped per-ref lines.
+    let porcelain_target = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--bare", porcelain_target.path().to_str().unwrap()],
+            &repo_dir,
+        ),
+        "init porcelain target",
+    );
+    let porcelain = run_libra_command(
+        &[
+            "push",
+            "--porcelain",
+            porcelain_target.path().to_str().unwrap(),
+            branch.as_str(),
+        ],
+        &repo_dir,
+    );
+    assert_cli_success(&porcelain, "push --porcelain");
+    let porcelain = String::from_utf8_lossy(&porcelain.stdout);
+    assert!(
+        porcelain.contains(&format!("refs/heads/{branch}:refs/heads/{branch}")),
+        "P4: porcelain line names source and destination: {porcelain}"
+    );
 }
 
 #[tokio::test]
