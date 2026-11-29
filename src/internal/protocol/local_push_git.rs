@@ -216,12 +216,11 @@ fn reflog_enabled(target_path: &Path, git_dir: &Path) -> bool {
             in_core = line.eq_ignore_ascii_case("[core]");
             continue;
         }
-        if in_core {
-            if let Some((key, value)) = line.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("logallrefupdates") {
-                    return !value.trim().eq_ignore_ascii_case("false");
-                }
-            }
+        if in_core
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("logallrefupdates")
+        {
+            return !value.trim().eq_ignore_ascii_case("false");
         }
     }
     true
