@@ -24119,10 +24119,9 @@ impl PinnedPhase1Dir {
                     drop(dir_identity_pin);
                     self.pending_parent_fsync = true;
                 }
-                Err(StorageBackendError::Io { ref source, .. })
-                    if source.kind() == io::ErrorKind::DirectoryNotEmpty
-                        || source.raw_os_error() == Some(145) =>
-                {
+                Err(StorageBackendError::Io {
+                    kind, raw_os_error, ..
+                }) if kind == io::ErrorKind::DirectoryNotEmpty || raw_os_error == Some(145) => {
                     drop(dir_identity_pin);
                     return Ok(());
                 }
@@ -33141,7 +33140,7 @@ fn delete_verified_spool_entry_windows(
             ),
         });
     }
-    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: `guard.0` is an exclusively verified regular file handle with `DELETE` access.
     let ok = unsafe {
         SetFileInformationByHandle(
@@ -38593,7 +38592,7 @@ fn copy_verified_regular_file_windows(
         });
     }
     win_tmp_guard::verify_pinned_dir_ids(dst_ancestors)?;
-    rename_noreplace_windows(&tmp_path, &dst_path)?;
+    durable_rename_new_windows(&tmp_path, &dst_path, subject)?;
     if let Some(log) = durability {
         log.record(Phase1DurabilityOpKind::AtomicPublish, rel_file_label);
     }
@@ -42168,11 +42167,7 @@ fn open_verified_existing_redb_backend_for_reverse(
                 ),
             });
         }
-        let fid = win_tmp_guard::WinFileId {
-            volume_serial: info.dwVolumeSerialNumber,
-            index_high: info.nFileIndexHigh,
-            index_low: info.nFileIndexLow,
-        };
+        let fid = win_tmp_guard::id_from_info(&info);
         (file, fid)
     };
 
@@ -43074,7 +43069,7 @@ fn fsync_dir_best_effort(dir: &Path) -> StorageResult<()> {
     }
     #[cfg(windows)]
     {
-        fsync_dir_durable_windows(dir, "sync directory")
+        fsync_dir_durable_windows(dir, &[], "sync directory")
     }
     #[cfg(all(not(unix), not(windows)))]
     {

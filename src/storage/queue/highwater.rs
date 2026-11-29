@@ -665,6 +665,7 @@ mod non_unix_hw {
         };
 
         use super::*;
+        use crate::storage::PRIVATE_SUBDIR;
 
         pub(super) struct WinHandleGuard(HANDLE);
 
