@@ -181,7 +181,8 @@ used directly. When the `-t` flag is unset, the `commit.template` config (a file
 leading `~/` expanded to `$HOME`) is consulted. The template is **ignored** when a message
 source (`-m`/`-F`/`-C`/`-c`/`--fixup`/`--squash`) is given — that source wins and the template
 file is not even read. As in Git, if the editor leaves the template unchanged the commit is
-aborted ("you did not edit the message"); a template that cleans to an empty message
+aborted ("you did not edit the message") — except under `--cleanup=verbatim`,
+where a non-empty unchanged template is committed byte-for-byte; a template that cleans to an empty message
 (comment-only under `strip`/`default`) reports `aborting commit due to empty commit message`
 instead. `--no-edit` bypasses the unedited-template check.
 

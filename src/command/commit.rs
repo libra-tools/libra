@@ -2053,7 +2053,10 @@ async fn resolve_final_message(
         } else {
             needs_editor && !prepare_modified
         };
-        if unedited {
+        // Git's `template_untouched`: `--cleanup=verbatim` commits a non-empty
+        // template byte-for-byte even when the editor left it unchanged. The
+        // empty-message check above already rejected an empty result.
+        if unedited && mode != CleanupMode::Verbatim {
             return Err(CommitError::TemplateUnedited);
         }
     }

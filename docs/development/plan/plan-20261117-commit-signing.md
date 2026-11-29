@@ -1829,7 +1829,7 @@
 ### Task CS-13: 修复 `libra commit -t` 在 `--cleanup=verbatim` 下未修改模板直接提交（#793）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`--cleanup=verbatim` 下未编辑的非空模板逐字节提交；默认清理仍以 `LBR-REPO-003` 中止。`commit_editor_test` 31/31 通过。C/D 外部门按用户指示暂停。）
 **Description:** 按 Git `sequencer.c:1269-1287`（`template_untouched` 在 `COMMIT_MSG_CLEANUP_NONE` 且消息非空时返回 0）：`--cleanup=verbatim` 下即使编辑器未修改模板也逐字节提交模板内容；其它清理模式下未修改模板仍以「未编辑」中止。
 **Out of scope:** `--template :(optional)<path>`（由 `CS-16` 承接）；`--no-edit -t` 的既有行为（本卡不改变，尚未排期）。
 
@@ -1843,16 +1843,16 @@
 **夹具（FX-BASE 之外的差异化条件）:** 模板文件含两行正文与一行 `# comment`；`GIT_EDITOR=true`（不修改内容）；对照用默认清理模式。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --cleanup=verbatim --no-status -t <tmpl>`（编辑器未修改）生成提交。
-- [ ] AC2：该提交消息的 MSG 与模板文件去掉至多一个末尾 `\n` 后的字节逐字节一致（含 `# comment` 行）。
-- [ ] AC3：默认清理模式下 `libra commit --no-status -t <tmpl>`（编辑器未修改）以 `LBR-REPO-003` 失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --cleanup=verbatim --no-status -t <tmpl>`（编辑器未修改）生成提交。
+- [x] AC2：该提交消息的 MSG 与模板文件去掉至多一个末尾 `\n` 后的字节逐字节一致（含 `# comment` 行）。
+- [x] AC3：默认清理模式下 `libra commit --no-status -t <tmpl>`（编辑器未修改）以 `LBR-REPO-003` 失败。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_verbatim_unedited_template_commits)'`（V-2；new；覆盖 AC1–AC3）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_verbatim_unedited_template_commits)'`；2026-11-29 passed（覆盖 AC1–AC3）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`；2026-11-29 passed（31/31）。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-12a`, `DEP-CS-07`
