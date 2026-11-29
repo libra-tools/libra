@@ -810,6 +810,28 @@ pub(crate) async fn create_configuration_database(
                 ),
             )
         })?;
+    #[cfg(unix)]
+    {
+        // Global configuration can hold user-scoped credentials; the SQLite
+        // file must be private to its owner from the moment it exists.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = match role {
+            DatabaseRole::GlobalConfig => 0o600,
+            DatabaseRole::SystemConfig => 0o644,
+            _ => 0o600,
+        };
+        std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(mode)).map_err(
+            |error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot set permissions on {role} database '{}': {error}",
+                        db_path.display()
+                    ),
+                )
+            },
+        )?;
+    }
     open_configuration_database(db_path, role).await
 }
 

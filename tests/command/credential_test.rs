@@ -7,7 +7,8 @@ use std::process::Output;
 use tempfile::{TempDir, tempdir};
 
 use super::{
-    run_libra_command, run_libra_command_with_stdin, run_libra_command_with_stdin_and_env,
+    run_libra_command, run_libra_command_with_env, run_libra_command_with_stdin,
+    run_libra_command_with_stdin_and_env,
 };
 
 fn init_repo() -> TempDir {
@@ -372,5 +373,102 @@ fn credential_repo_then_user_store_priority() {
         stdout(&fill),
         "username=repo-level\npassword=repo-pass\n",
         "repository store wins"
+    );
+}
+
+#[test]
+fn credential_user_store_ciphertext_mode_expiry_and_isolation() {
+    let outside = tempdir().unwrap();
+    let home_root = tempdir().unwrap();
+    let home = home_root.path().join("home");
+    let xdg = home_root.path().join("xdg");
+    let global_db = home_root.path().join("global.db");
+    let system_db = home_root.path().join("system.db");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("USERPROFILE", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
+        ("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap()),
+        ("LIBRA_STORAGE_BACKEND", "sqlite"),
+    ];
+
+    let store = run_libra_command_with_stdin_and_env(
+        &["credential", "store"],
+        outside.path(),
+        STORE_INPUT,
+        &env,
+    );
+    assert!(store.status.success(), "store: {}", stderr(&store));
+    let path = run_libra_command_with_env(&["config", "path", "--global"], outside.path(), &env);
+    assert!(path.status.success(), "config path: {}", stderr(&path));
+    let global_path = std::path::PathBuf::from(stdout(&path).trim());
+    let bytes = std::fs::read(&global_path).expect("global credential store");
+    for plaintext in [
+        b"example.com".as_slice(),
+        b"alice".as_slice(),
+        b"s3cr3t-token".as_slice(),
+    ] {
+        assert!(
+            !bytes
+                .windows(plaintext.len())
+                .any(|window| window == plaintext),
+            "C3: user credential store must not contain plaintext {:?}",
+            String::from_utf8_lossy(plaintext)
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&global_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "C3: global credential store must be 0600");
+    }
+
+    let expired = "protocol=https\nhost=example.com\nusername=alice\npassword=s3cr3t-token\npassword_expiry_utc=100\n\n";
+    let expired_store = run_libra_command_with_stdin_and_env(
+        &["credential", "store"],
+        outside.path(),
+        expired,
+        &env,
+    );
+    assert_eq!(
+        expired_store.status.code(),
+        Some(128),
+        "C4: user-level expired store must fail: {}",
+        stderr(&expired_store)
+    );
+
+    let other_root = tempdir().unwrap();
+    let other_home = other_root.path().join("home");
+    let other_xdg = other_root.path().join("xdg");
+    let other_global = other_root.path().join("global.db");
+    let other_system = other_root.path().join("system.db");
+    std::fs::create_dir_all(&other_home).unwrap();
+    std::fs::create_dir_all(&other_xdg).unwrap();
+    let other_env = [
+        ("HOME", other_home.to_str().unwrap()),
+        ("USERPROFILE", other_home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", other_xdg.to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", other_global.to_str().unwrap()),
+        ("LIBRA_CONFIG_SYSTEM_DB", other_system.to_str().unwrap()),
+        ("LIBRA_STORAGE_BACKEND", "sqlite"),
+    ];
+    let isolated = run_libra_command_with_stdin_and_env(
+        &["credential", "fill"],
+        outside.path(),
+        FILL_INPUT,
+        &other_env,
+    );
+    assert!(isolated.status.success(), "fill: {}", stderr(&isolated));
+    assert!(
+        stdout(&isolated).trim().is_empty(),
+        "C5: a different global store must miss: {:?}",
+        stdout(&isolated)
     );
 }
