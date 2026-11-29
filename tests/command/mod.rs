@@ -1165,3 +1165,5 @@ mod worktree_fuse_test;
 mod worktree_isolation_test;
 mod worktree_test;
 mod write_tree_test;
+
+mod util_regression_test;
