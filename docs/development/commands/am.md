@@ -19,7 +19,8 @@
 - staging：worktree 写入后以 exact targets 调用 `add::run_add(force=true)`，继续保留 layer exclusion、LFS lock policy、case collision 与 index save 约束。
 - commit：从 index 走 `tree_plumbing::write_tree_from_index`，author/date 来自 mail，committer 来自当前 config/env；commit object 先落 object store，再由 `with_reflog` transaction 同时更新 branch、reflog 和下一 `sequence_state`（最后一封则 clear）。因此不存在“branch 已移动但 state 仍指旧邮件”的 crash window；失败只可能留下 unreachable object。
 - state：`am` 通过 crate-private kind 共用统一 `sequence_state` row，不向 public `SequenceKind` enum 增加会破坏 exhaustive match 的 variant；`head_orig` 是 abort anchor，`current_oid` 存当前步骤预期 HEAD，payload 存 bounded mails/current ordinal。continue/skip 必须同时匹配 branch name 和 expected HEAD；若 state 已推进但 index/tracked worktree 仍 pristine（initial save 后或 commits 间中断），continue 重试 current mail；abort 只要求原 branch，允许从 same-branch tip drift 恢复。
-- rollback：skip reset 当前 HEAD；abort reset `head_orig`。两者在 reset 后清理“当前 mail target 且 restored index 不跟踪”的文件，并向上删除空目录，覆盖 write 后/stage 前中断的新文件残留；新 series 已预拒绝所有 target untracked collision，因此不会删用户原有 untracked data。
+- rollback：skip reset 当前 HEAD；abort reset `head_orig`。
+- unborn 起点 abort：`head_orig=None` 时先 reset 到空树（经一次性空根提交走共享 reset 路径），再删除首封创建的分支引用；符号 HEAD 保留、分支回到 unborn，untracked 文件不动，最后清除 `am` 状态。两者在 reset 后清理“当前 mail target 且 restored index 不跟踪”的文件，并向上删除空目录，覆盖 write 后/stage 前中断的新文件残留；新 series 已预拒绝所有 target untracked collision，因此不会删用户原有 untracked data。
 - continue guard：拒绝 unresolved stage、当前 target unstaged、无关 tracked worktree change、空 staged resolution，以及 staged path 超出当前 mail targets；仅完全 pristine 的 clean-window recovery 会自动重试 current mail。
 - sequencer mutex：crate-private `ensure_none_for_am` 与统一 table 使 am/merge/rebase/revert/cherry-pick 互斥；status 显示 am recovery hint。
 - status detection：读取统一/legacy sequencer 失败或遇到未知 kind 时以 `LBR-REPO-003` fail-closed，不把损坏状态静默吞成“无进行中操作”。

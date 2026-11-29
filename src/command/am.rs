@@ -21,7 +21,10 @@ use clap::Parser;
 use git_internal::{
     errors::GitError,
     hash::ObjectHash,
-    internal::{index::Index, object::commit::Commit},
+    internal::{
+        index::Index,
+        object::{ObjectTrait, commit::Commit, tree::Tree, types::ObjectType},
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -145,11 +148,6 @@ struct AmState {
 }
 
 impl AmState {
-    fn head_orig(&self) -> CliResult<ObjectHash> {
-        self.head_orig
-            .ok_or_else(|| am_state_error("saved am original HEAD is missing".to_string()))
-    }
-
     fn expected_head(&self) -> CliResult<ObjectHash> {
         self.expected_head
             .ok_or_else(|| am_state_error("saved am expected HEAD is missing".to_string()))
@@ -419,8 +417,43 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
         .with_hint("the new commits stay reachable via the reflog either way"));
     }
     let current_targets = state.payload.patches[state.payload.current].targets.clone();
-    let restored = state.head_orig()?.to_string();
-    reset_hard(&restored, output).await?;
+    let restored_head = state.head_orig.map(|oid| oid.to_string());
+    if let Some(restored) = state.head_orig {
+        reset_hard(&restored.to_string(), output).await?;
+    } else {
+        // #907: an unborn-start series has no pre-am commit to restore. Git's
+        // `am_abort` cleans the index/worktree to the empty tree and deletes
+        // the branch ref, leaving the symbolic HEAD pointing at the now-unborn
+        // branch. Reset through a synthetic empty-root commit so the shared
+        // reset path also clears every tracked file and the index.
+        let empty_tree_id = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
+        let empty_tree = Tree::from_bytes(&[], empty_tree_id)
+            .map_err(|error| am_state_error(format!("failed to build the empty tree: {error}")))?;
+        save_object(&empty_tree, &empty_tree.id)
+            .map_err(|error| am_state_error(format!("failed to save the empty tree: {error}")))?;
+        let (author, committer, _) = create_commit_signatures(None, None)
+            .await
+            .map_err(CliError::from)?;
+        let empty_commit = Commit::new(
+            author,
+            committer,
+            empty_tree.id,
+            Vec::new(),
+            &format_commit_msg("am --abort: restore unborn state", None),
+        );
+        save_object(&empty_commit, &empty_commit.id).map_err(|error| {
+            am_state_error(format!("failed to save the unborn abort commit: {error}"))
+        })?;
+        reset_hard(&empty_commit.id.to_string(), output).await?;
+        Branch::delete_branch_result(&state.head_name, None)
+            .await
+            .map_err(|error| {
+                am_state_error(format!(
+                    "failed to delete the branch created by am '{}': {error}",
+                    state.head_name
+                ))
+            })?;
+    }
     cleanup_untracked_patch_targets(&current_targets)?;
     sequencer::clear_am()
         .await
@@ -428,7 +461,7 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
     Ok(AmOutput {
         action: "abort".to_string(),
         applied: Vec::new(),
-        restored_head: Some(restored),
+        restored_head,
     })
 }
 

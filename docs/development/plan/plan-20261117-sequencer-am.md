@@ -1810,7 +1810,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09a: unborn 起点第二封暂停后的 `--abort` 回到 unborn（#907）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：unborn 起点第二封暂停后 `--abort` 清空索引/工作树、删除首封分支引用、保留符号 HEAD 与无关 untracked、清除 am 状态；`am_unborn_second_patch_abort_restores_unborn` AC1–AC7 通过。网站 `am.en.md` 按用户外部门暂停策略本地同步。偏差：C/D 家族发布门按用户指示暂停；SA-09g/h/i 的安全增强仍为独立卡。）
 **Description:** 自 `SA-09` 拆出（`REL-SA-02` 家族子卡 4/8；R47 曾按协调者据用户 2026-11-19 05:17:51 UTC 决定的推论撤回，R49 因 GC-07/GC-08 恢复（Codex R47 F-1/F-2、R48 A-1/F-1–F-4：`SA-09` 使 unborn 起点暂停可达，须有已验收的退出；R48 的「`--abort` 只释放状态」方案已撤销））：`SA-09` 移除 unborn 拒绝后，始于 unborn 的 `am` 可能在后续补丁处暂停（HEAD 为首封生成的 root，`head_orig=None`），本卡交付其恢复出口 `libra am --abort`：现有 `abort_am` 以 `head_orig` 硬重置（`src/command/am.rs:408-410`），本卡在 `head_orig=None` 时按 Git `builtin/am.c` 的 `am_abort`（缺失 `ORIG_HEAD` 时以空树 `clean_index` 并删除分支引用，符号 HEAD 保留）复原：成功结束、释放 `am` 序列状态、删除首封生成的分支引用使分支回到 unborn、HEAD 仍为指向原分支的符号引用、索引与工作区复原为 `am` 前状态并保留无关的未跟踪文件；本卡的复原步骤：①中止保护判定（`SA-09g` 交付 `head_orig=None` 会话的统一判定）；②以空树复原索引与工作区；③以既有 `Branch::delete_branch_result_with_conn`（保留其 linked worktree 检出保护与分支元数据级联删除，`src/internal/branch.rs:829-876`）删除首封生成的分支引用；④清除 `am` 状态。③④合并为同一 SQLite 写事务并置于②之后（中断后可重试）由 `SA-09h` 交付，事务内的期望 OID 比较（删除前分支被并发移动时拒绝）由 `SA-09i` 交付；在同一工作区上与 `--abort` 并发写入索引或工作区的其它进程的互斥不在本计划（与既有 `--abort` 相同，`DEFER-SA-24`）；既有的「暂停后分支出现新的后代提交即拒绝中止」保护（`src/command/am.rs:383-407`）在该路径上同样先于删除引用生效（`head_orig=None` 会话中由 `SA-09g` 的统一判定取代：当前 HEAD 存在且不等于 `expected_head` 即拒绝；第二封暂停后用户另行提交情形的专项验收登记 `DEFER-SA-20`）——这是 Libra 既有的有意差异：Git 的 `safe_to_abort` 检测到 HEAD 移动时只告警、清除 am 状态并成功返回、不回退（`builtin/am.c` 的 `am_abort`），Libra 拒绝中止并保留状态与提交；该差异写入 am 三份文档与 `COMPATIBILITY.md`。R43–R44 按用户 2026-11-19 05:17:51 UTC 决定收窄（原 `SA-09d` 并入本卡）：首封暂停（当前 HEAD 缺失）的 `--abort` 由 `SA-09e` 承接；unborn 起点暂停后的 `--continue`/`--skip` 登记 `DEFER-SA-20`，文档写明在其完成前以 `--abort` 退出。只做本地签名+DCO 提交，由 `REL-SA-02` 合并发布。
 **Out of scope:** 干净无冲突的 unborn `am`（由 `SA-09` 承接）；首封暂停的 `--abort`（由 `SA-09e` 承接）；`head_orig=None` 会话的统一中止保护（由 `SA-09g` 承接，第二封暂停后用户另行提交情形的专项验收见 `DEFER-SA-20`）；中断后重试（由 `SA-09h` 承接）；判定与删除之间的并发移动（由 `SA-09i` 承接）；unborn 起点暂停后的 `--continue`/`--skip`、`am` 暂停行的 `ORIG_HEAD` 投影与真实暂停态 GC 黑盒（`DEFER-SA-20`）；`am` 暂停期间 `CHERRY_PICK_HEAD`/`REVERT_HEAD` 解析（`DEFER-SA-05`）；尚有待处理邮件时的 GC（`DEFER-SA-09`）；`format-patch`（永久非目标）。
 
@@ -1823,20 +1823,20 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；每个命令都在新进程中运行；fixture：刚 `libra init` 的仓库，当前分支 `main` 为 unborn（`libra symbolic-ref HEAD` 输出 `refs/heads/main`），运行 `libra am` 之前在工作区放一个与补丁无关、字节独特的未跟踪文件 `notes.txt`，并记录 `libra ls-files --stage` 输出（空）与工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）作为「am 前快照」；两封补丁的 mbox，首封新增 `a.txt`（干净应用并生成 root 提交 `R`），第二封修改 `a.txt` 中不存在的上下文而暂停（「第二封暂停」））
 
-- [ ] AC1：「第二封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（第二封无法应用而暂停，fixture 的停止确由补丁冲突造成）。
-- [ ] AC2：「第二封暂停」下 `libra am --abort` exit 0。
-- [ ] AC3：AC2 之后 `libra rev-parse HEAD` 失败（首封生成的分支引用已删除，分支回到 unborn）。
-- [ ] AC4：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留，未被删除或改指）。
-- [ ] AC5：AC2 之后 `libra ls-files --stage` 的输出等于 am 前快照（已应用补丁与冲突的条目不残留）。
-- [ ] AC6：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（已应用补丁写入的文件被移除，`notes.txt` 及其字节保留）。
-- [ ] AC7：AC2 之后 `sequence_state` 中没有 `kind='am'` 的行（序列状态已释放）。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。文档含 unborn 起点暂停后以 `--abort` 回到 unborn 的语义、`--continue`/`--skip` 尚未支持（`DEFER-SA-20`）与降级前置。
+- [x] AC1：「第二封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（第二封无法应用而暂停，fixture 的停止确由补丁冲突造成）。
+- [x] AC2：「第二封暂停」下 `libra am --abort` exit 0。
+- [x] AC3：AC2 之后 `libra rev-parse HEAD` 失败（首封生成的分支引用已删除，分支回到 unborn）。
+- [x] AC4：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留，未被删除或改指）。
+- [x] AC5：AC2 之后 `libra ls-files --stage` 的输出等于 am 前快照（已应用补丁与冲突的条目不残留）。
+- [x] AC6：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（已应用补丁写入的文件被移除，`notes.txt` 及其字节保留）。
+- [x] AC7：AC2 之后 `sequence_state` 中没有 `kind='am'` 的行（序列状态已释放）。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。文档含 unborn 起点暂停后以 `--abort` 回到 unborn 的语义、`--continue`/`--skip` 尚未支持（`DEFER-SA-20`）与降级前置。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的错误类。fixture 的「第二封暂停」命中既有错误类「`am` 补丁无法应用」（`am_conflict`，`LBR-CONFLICT-001`，`src/command/am.rs:1339-1343`），按「验证执行协议」第 11c 条作为其余路径断言稳定码（AC1）；#907 未要求其人读诊断。第二封暂停后用户另行提交时的中止拒绝（`LBR-REPO-003`，按 `SA-09g` 的统一判定）的专项验收登记 `DEFER-SA-20`（第 11a 条）。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_second_patch_abort_restores_unborn)'`（new；AC1–AC7）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_second_patch_abort_restores_unborn)'`（new；AC1–AC7；2026-11-25 passed）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表 D1–D6。

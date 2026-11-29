@@ -5,7 +5,7 @@ use std::fs;
 use serial_test::serial;
 use tempfile::tempdir;
 
-use crate::command::{assert_cli_success, run_libra_command};
+use crate::command::{assert_cli_success, parse_cli_error_stderr, run_libra_command};
 
 fn source_repo_with_commits(count: usize) -> tempfile::TempDir {
     let repo = tempdir().unwrap();
@@ -136,4 +136,128 @@ fn am_unborn_series_matches_git_history() {
         text.contains("commit 1") && text.contains("commit 0"),
         "{text}"
     );
+}
+
+#[test]
+#[serial(cwd)]
+fn am_unborn_second_patch_abort_restores_unborn() {
+    let source = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], source.path()),
+        "source init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], source.path()),
+        "source name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            source.path(),
+        ),
+        "source email",
+    );
+    fs::write(source.path().join("a.txt"), "clean\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], source.path()),
+        "add one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one"], source.path()),
+        "commit one",
+    );
+    fs::write(source.path().join("a.txt"), "changed\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], source.path()),
+        "add two",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two"], source.path()),
+        "commit two",
+    );
+    let patches = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "format-patch",
+                "-2",
+                "-o",
+                patches.path().to_str().unwrap(),
+                "HEAD",
+            ],
+            source.path(),
+        ),
+        "format-patch",
+    );
+    let mut files: Vec<_> = fs::read_dir(patches.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 2);
+    // Make the first mail write a different line than the one recorded in
+    // the second mail's context, so the second mail pauses on a conflict.
+    let first = fs::read_to_string(&files[0])
+        .unwrap()
+        .replace("\n+clean\n", "\n+different\n");
+    fs::write(&files[0], first).unwrap();
+
+    let target = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], target.path()),
+        "target init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], target.path()),
+        "target name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            target.path(),
+        ),
+        "target email",
+    );
+    fs::write(target.path().join("notes.txt"), "unique notes\n").unwrap();
+    let before_index = run_libra_command(&["ls-files", "--stage"], target.path());
+    assert_cli_success(&before_index, "snapshot index");
+    assert!(before_index.stdout.is_empty());
+
+    let am = run_libra_command(
+        &["am", files[0].to_str().unwrap(), files[1].to_str().unwrap()],
+        target.path(),
+    );
+    assert!(!am.status.success(), "{am:?}");
+    let (_human, report) = parse_cli_error_stderr(&am.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-001");
+
+    let abort = run_libra_command(&["am", "--abort"], target.path());
+    assert_cli_success(&abort, "am abort");
+    let head = run_libra_command(&["rev-parse", "HEAD"], target.path());
+    assert!(!head.status.success(), "branch must be unborn: {head:?}");
+    let symbolic = run_libra_command(&["symbolic-ref", "HEAD"], target.path());
+    assert_cli_success(&symbolic, "symbolic HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&symbolic.stdout).trim(),
+        "refs/heads/main"
+    );
+    let after_index = run_libra_command(&["ls-files", "--stage"], target.path());
+    assert_cli_success(&after_index, "index after abort");
+    assert!(after_index.stdout.is_empty(), "{after_index:?}");
+    assert_eq!(
+        fs::read_to_string(target.path().join("notes.txt")).unwrap(),
+        "unique notes\n"
+    );
+    assert!(!target.path().join("a.txt").exists());
+    let visible: Vec<_> = fs::read_dir(target.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != ".libra" && name != ".libra-test-home")
+        .collect();
+    assert_eq!(visible, vec!["notes.txt"]);
+
+    let resumed = run_libra_command(&["am", "--continue"], target.path());
+    assert!(!resumed.status.success(), "{resumed:?}");
+    let (_human, resumed_report) = parse_cli_error_stderr(&resumed.stderr);
+    assert_eq!(resumed_report.message, "no am operation is in progress");
 }
