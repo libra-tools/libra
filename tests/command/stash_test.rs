@@ -2463,6 +2463,27 @@ fn test_stash_index_restoration_matrix() {
         (repo, root)
     }
 
+    fn worktree_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut entries = fs::read_dir(root)
+            .expect("read worktree")
+            .map(|entry| entry.expect("entry"))
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".libra" || name == ".libra-test-home" {
+                    return None;
+                }
+                let path = entry.path();
+                if path.is_file() {
+                    Some((name, fs::read(path).expect("read worktree file")))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
+    }
+
     fn assert_status_contains(root: &Path, expected: &[&str], label: &str) {
         let got = status_short(root);
         for line in expected {
@@ -2507,6 +2528,9 @@ fn test_stash_index_restoration_matrix() {
     assert_cli_success(&run_libra_command(&["add", "a.txt"], &root), "X3 stage");
     let before_a = fs::read_to_string(root.join("a.txt")).expect("a");
     let before_index = fs::read(root.join(".libra/index")).expect("index");
+    let before_head = run_libra_command(&["rev-parse", "HEAD"], &root);
+    let before_stash_reflog = run_libra_command(&["reflog", "show", "refs/stash"], &root);
+    let before_worktree = worktree_snapshot(&root);
     let failed = run_libra_command(&["stash", "pop", "--index"], &root);
     assert_eq!(failed.status.code(), Some(128), "X3 exit");
     let stderr = String::from_utf8_lossy(&failed.stderr);
@@ -2529,6 +2553,18 @@ fn test_stash_index_restoration_matrix() {
         String::from_utf8_lossy(&listed.stdout).contains("stash@{0}"),
         "X3 stash kept: {}",
         String::from_utf8_lossy(&listed.stdout)
+    );
+    let after_head = run_libra_command(&["rev-parse", "HEAD"], &root);
+    assert_eq!(after_head.stdout, before_head.stdout, "X3 HEAD unchanged");
+    let after_stash_reflog = run_libra_command(&["reflog", "show", "refs/stash"], &root);
+    assert_eq!(
+        after_stash_reflog.stdout, before_stash_reflog.stdout,
+        "X3 refs/stash reflog unchanged"
+    );
+    assert_eq!(
+        worktree_snapshot(&root),
+        before_worktree,
+        "X3 full worktree unchanged"
     );
 
     // X4: stash branch uses --index semantics (t3903:284).
