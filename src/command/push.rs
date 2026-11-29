@@ -1425,7 +1425,15 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
 
     // `--atomic` / `-o` / `--signed`: only advertise these capabilities if the
     // remote supports them, otherwise refuse before sending anything (Git).
-    let use_atomic = resolve_atomic_capability(args.atomic, &discovery.capabilities)?;
+    // A local target applies its ref updates itself (Libra: one metadata
+    // transaction; Git: locked ref files), so `--atomic` is supported without
+    // a wire capability advertisement.
+    let local_target = matches!(&remote_client, RemoteClient::Local(_));
+    let use_atomic = if args.atomic && local_target {
+        true
+    } else {
+        resolve_atomic_capability(args.atomic, &discovery.capabilities)?
+    };
     let use_push_options =
         resolve_push_options_capability(&args.push_option, &discovery.capabilities)?;
     let push_cert_nonce = resolve_push_cert_nonce(args.signed, &discovery.capabilities)?;
@@ -1678,7 +1686,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                         &updates,
                         &objs,
                         args.dry_run,
-                        args.force,
+                        args.force || args.force_with_lease.is_some(),
                     )
                     .await
                     .map_err(|e| PushError::LocalPush(e.to_string()))?;
@@ -1690,7 +1698,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                     &updates,
                     &objs,
                     args.dry_run,
-                    args.force,
+                    args.force || args.force_with_lease.is_some(),
                 )
                 .await
                 .map_err(|e| PushError::LocalPush(e.to_string()))?;
