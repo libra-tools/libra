@@ -37,6 +37,7 @@ use crate::{
         },
         commit::create_commit_signatures,
         mailinfo::{invalid_mail, parse_mail, validate_author},
+        restore::RestoreArgs,
         save_object, status,
     },
     common_utils::format_commit_msg,
@@ -389,6 +390,159 @@ async fn skip_am(output: &OutputConfig) -> CliResult<AmOutput> {
     })
 }
 
+async fn restore_empty_worktree(output: &OutputConfig) -> CliResult<()> {
+    let empty_tree_id = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
+    let empty_tree = Tree::from_bytes(&[], empty_tree_id)
+        .map_err(|error| am_state_error(format!("failed to build the empty tree: {error}")))?;
+    save_object(&empty_tree, &empty_tree.id)
+        .map_err(|error| am_state_error(format!("failed to save the empty tree: {error}")))?;
+    let (author, committer, _) = create_commit_signatures(None, None).await?;
+    let empty_commit = Commit::new(
+        author,
+        committer,
+        empty_tree.id,
+        Vec::new(),
+        &format_commit_msg("am --abort: restore unborn state", None),
+    );
+    save_object(&empty_commit, &empty_commit.id).map_err(|error| {
+        am_state_error(format!("failed to save the unborn abort commit: {error}"))
+    })?;
+    let mut child = output.child_output_config();
+    child.quiet = true;
+    crate::command::restore::execute_safe(
+        RestoreArgs {
+            pathspec: vec![".".to_string()],
+            source: Some(empty_commit.id.to_string()),
+            worktree: true,
+            staged: true,
+            ours: false,
+            theirs: false,
+            ignore_unmerged: false,
+            merge: false,
+            conflict: None,
+            pathspec_from_file: None,
+            pathspec_file_nul: false,
+            no_progress: false,
+            overlay: false,
+            no_overlay: false,
+        },
+        &child,
+    )
+    .await
+    .map_err(|error| {
+        am_state_error(format!(
+            "failed to restore the unborn am index/worktree: {}",
+            error.message()
+        ))
+    })
+}
+
+async fn release_unborn_abort_state(state: &AmState) -> CliResult<()> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| am_state_error(format!("failed to detect repository backend: {error}")))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::worktree_scope::request_db()
+                .await
+                .map_err(|error| {
+                    am_state_error(format!(
+                        "cannot open the repository database for am --abort: {error}"
+                    ))
+                })?;
+            let txn = crate::internal::db::begin_write_transaction(&db)
+                .await
+                .map_err(|error| {
+                    am_state_error(format!("failed to begin am --abort transaction: {error}"))
+                })?;
+            let branch = Branch::find_branch_result_with_conn(&txn, &state.head_name, None)
+                .await
+                .map_err(|error| {
+                    am_state_error(format!(
+                        "failed to read branch '{}' during am --abort: {error}",
+                        state.head_name
+                    ))
+                })?;
+            let actual = branch.as_ref().map(|branch| branch.commit);
+            if actual != state.expected_head {
+                let _ = txn.rollback().await;
+                return Err(unborn_abort_refusal());
+            }
+            if state.expected_head.is_some() {
+                Branch::delete_branch_result_with_conn(&txn, &state.head_name, None)
+                    .await
+                    .map_err(|error| {
+                        am_state_error(format!(
+                            "failed to delete the branch created by am '{}': {error}",
+                            state.head_name
+                        ))
+                    })?;
+            }
+            if test_failpoint_enabled("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN") {
+                let branch =
+                    Branch::find_branch_result_with_conn(&txn, &state.head_name, None).await
+                        .map_err(|error| {
+                            am_state_error(format!(
+                                "failed to verify the deleted branch in the am --abort transaction: {error}"
+                            ))
+                        })?;
+                if branch.is_some() {
+                    let _ = txn.rollback().await;
+                    return Err(am_state_error(
+                        "test-injected am abort failure: the branch ref still exists in the transaction"
+                            .to_string(),
+                    ));
+                }
+                let _ = txn.rollback().await;
+                return Err(am_state_error(
+                    "test-injected am abort failure after deleting the branch ref in the transaction"
+                        .to_string(),
+                ));
+            }
+            sequencer::clear_am_with_conn(&txn).await.map_err(|error| {
+                am_state_error(format!("failed to clear am sequence_state: {error}"))
+            })?;
+            txn.commit().await.map_err(|error| {
+                am_state_error(format!("failed to commit am --abort transaction: {error}"))
+            })?;
+            Ok(())
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let branch = Branch::find_branch_result(&state.head_name, None)
+                .await
+                .map_err(|error| {
+                    am_state_error(format!(
+                        "failed to read branch '{}' during am --abort: {error}",
+                        state.head_name
+                    ))
+                })?;
+            let actual = branch.as_ref().map(|branch| branch.commit);
+            if actual != state.expected_head {
+                return Err(unborn_abort_refusal());
+            }
+            if test_failpoint_enabled("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN") {
+                return Err(am_state_error(
+                    "test-injected am abort failure after deleting the branch ref in the transaction"
+                        .to_string(),
+                ));
+            }
+            if state.expected_head.is_some() {
+                Branch::delete_branch_result(&state.head_name, None)
+                    .await
+                    .map_err(|error| {
+                        am_state_error(format!(
+                            "failed to delete the branch created by am '{}': {error}",
+                            state.head_name
+                        ))
+                    })?;
+            }
+            sequencer::clear_am()
+                .await
+                .map_err(|error| am_state_error(format!("failed to clear am state: {error}")))?;
+            Ok(())
+        }
+    }
+}
+
 fn unborn_abort_refusal() -> CliError {
     CliError::fatal(
         "the branch gained commits since am paused; refusing to discard them with a hard reset",
@@ -447,35 +601,20 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
         // #907: an unborn-start series has no pre-am commit to restore. Git's
         // `am_abort` cleans the index/worktree to the empty tree and deletes
         // the branch ref, leaving the symbolic HEAD pointing at the now-unborn
-        // branch. Reset through a synthetic empty-root commit so the shared
-        // reset path also clears every tracked file and the index.
-        let empty_tree_id = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
-        let empty_tree = Tree::from_bytes(&[], empty_tree_id)
-            .map_err(|error| am_state_error(format!("failed to build the empty tree: {error}")))?;
-        save_object(&empty_tree, &empty_tree.id)
-            .map_err(|error| am_state_error(format!("failed to save the empty tree: {error}")))?;
-        let (author, committer, _) = create_commit_signatures(None, None)
-            .await
-            .map_err(CliError::from)?;
-        let empty_commit = Commit::new(
-            author,
-            committer,
-            empty_tree.id,
-            Vec::new(),
-            &format_commit_msg("am --abort: restore unborn state", None),
-        );
-        save_object(&empty_commit, &empty_commit.id).map_err(|error| {
-            am_state_error(format!("failed to save the unborn abort commit: {error}"))
-        })?;
-        reset_hard(&empty_commit.id.to_string(), output).await?;
-        Branch::delete_branch_result(&state.head_name, None)
-            .await
-            .map_err(|error| {
-                am_state_error(format!(
-                    "failed to delete the branch created by am '{}': {error}",
-                    state.head_name
-                ))
-            })?;
+        // branch. Restore from a synthetic empty-root commit so the branch ref
+        // itself does not move before the guarded delete/clear transaction.
+        restore_empty_worktree(output).await?;
+        if let Some(moved_to) = std::env::var_os("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO")
+            .filter(|_| test_failpoint_enabled("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO"))
+        {
+            let moved_to = moved_to.to_string_lossy().into_owned();
+            Branch::update_branch(&state.head_name, &moved_to, None)
+                .await
+                .map_err(|error| {
+                    am_state_error(format!("test-injected branch move failed: {error}"))
+                })?;
+        }
+        release_unborn_abort_state(&state).await?;
     }
     cleanup_untracked_patch_targets(&current_targets)?;
     sequencer::clear_am()

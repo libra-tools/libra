@@ -1972,7 +1972,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09h: unborn 起点会话 `libra am --abort` 的删除与清除原子化及中断后重试（#907 GC-08）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：unborn abort 的空树复原后，SQLite 分支删除与 am 状态清除在同一写事务提交；`LIBRA_TEST_AM_FAIL_IN_ABORT_TXN` 注入回滚后分支与序列状态保留、索引/工作树已复原，重试成功。redb 后端保持顺序执行（本卡事务范围为 SQLite）。`am_unborn_abort_txn_rollback_then_retry` AC1–AC8 通过。偏差：C/D 家族发布门按用户指示暂停。）
 **Description:** R51 新增（`REL-SA-02` 家族子卡 7/8，只做本地签名+DCO 提交，由 `REL-SA-02` 合并发布；回应 Codex R50 A-1/F-1/F-2）：`SA-09a` 的复原分步执行（空树复原、删除分支引用、清除状态），中断可能留下「分支引用已删而会话仍在」的中间态。本卡交付其原子化：把删除分支引用（既有 `Branch::delete_branch_result_with_conn`，不变式保留）与清除 `am` 状态（`sequencer::clear_am_with_conn`，`src/internal/sequencer/mod.rs:885`）合并为同一 SQLite 写事务并置于空树复原之后；事务前中断时分支引用与 `am` 状态都保持不变（当前 HEAD 仍等于 `expected_head`），再次运行 `--abort` 重复复原（幂等）与事务。本卡新增测试 failpoint `LIBRA_TEST_AM_FAIL_IN_ABORT_TXN`（在该写事务内、删除分支引用之后与清除 `am` 状态之前，先经同一事务连接确认分支引用已不存在，再以消息 `test-injected am abort failure after deleting the branch ref in the transaction` 返回错误，使事务回滚；若确认不成立则以不同消息失败；沿用既有 `test_failpoint_enabled`，只在设置 `LIBRA_TEST` 的进程中生效，`src/command/am.rs:756-758`）并验收：注入后分支引用与会话都仍在（删除随事务回滚，证明删除与清除同属一个事务；若二者分别提交，注入后分支引用已被删除），索引与工作区已复原（证明中断点位于复原之后）；不带注入重试 `--abort` 成功，分支回到 unborn、符号 HEAD 保留并释放会话。事务之前的中断不改动分支引用与会话，重试走同一路径。注入失败是测试专用路径，不属用户可见错误类。
 **Out of scope:** 无中断的复原（由 `SA-09a`、`SA-09e` 承接）；中止保护（由 `SA-09g` 承接）；`--continue`/`--skip`（`DEFER-SA-20`）。
 
@@ -1985,21 +1985,21 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；每个命令都在新进程中运行；fixture（全部在仓库外的隔离 `HOME`、`LIBRA_CONFIG_GLOBAL_DB`、`LIBRA_CONFIG_SYSTEM_DB` 下）：刚 `libra init` 的仓库，当前分支 `main` 为 unborn，运行 `libra am` 之前在工作区放一个字节独特的未跟踪文件 `notes.txt` 并记录 `libra ls-files --stage` 输出（空）与工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）作为「am 前快照」；两封补丁的 mbox，首封新增 `a.txt`（生成 root 提交 `R`），第二封修改 `a.txt` 中不存在的上下文而暂停；先以 `LIBRA_TEST_AM_FAIL_IN_ABORT_TXN=1` 运行一次 `libra am --abort`（「注入中止」），再不带该变量运行 `libra am --abort`（「重试」））
 
-- [ ] AC1：「注入中止」的人读 stderr 含 `test-injected am abort failure after deleting the branch ref in the transaction`（failpoint 在同一事务内确认引用已删除后才输出该消息，证明注入点位于事务内的删除之后）。
-- [ ] AC2：「注入中止」之后 `libra rev-parse refs/heads/main` 等于 `R`（事务内已执行的删除随回滚撤销；若删除与清除分别提交，此处引用已不存在）。
-- [ ] AC3：「注入中止」之后 `sequence_state` 中仍有 `kind='am'` 的行（会话保留，可重试）。
-- [ ] AC4：「注入中止」之后 `libra ls-files --stage` 的输出等于 am 前快照（中断发生在空树复原之后）。
-- [ ] AC5：「注入中止」之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（`notes.txt` 保留）。
-- [ ] AC6：「重试」exit 0。
-- [ ] AC7：「重试」之后 `libra rev-parse HEAD` 失败（首封生成的分支引用已删除，分支回到 unborn）。
-- [ ] AC8：「重试」之后 `sequence_state` 中没有 `kind='am'` 的行。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
+- [x] AC1：「注入中止」的人读 stderr 含 `test-injected am abort failure after deleting the branch ref in the transaction`（failpoint 在同一事务内确认引用已删除后才输出该消息，证明注入点位于事务内的删除之后）。
+- [x] AC2：「注入中止」之后 `libra rev-parse refs/heads/main` 等于 `R`（事务内已执行的删除随回滚撤销；若删除与清除分别提交，此处引用已不存在）。
+- [x] AC3：「注入中止」之后 `sequence_state` 中仍有 `kind='am'` 的行（会话保留，可重试）。
+- [x] AC4：「注入中止」之后 `libra ls-files --stage` 的输出等于 am 前快照（中断发生在空树复原之后）。
+- [x] AC5：「注入中止」之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（`notes.txt` 保留）。
+- [x] AC6：「重试」exit 0。
+- [x] AC7：「重试」之后 `libra rev-parse HEAD` 失败（首封生成的分支引用已删除，分支回到 unborn）。
+- [x] AC8：「重试」之后 `sequence_state` 中没有 `kind='am'` 的行。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有用户可见的失败路径（「注入中止」是只在设置 `LIBRA_TEST` 的测试进程中生效的 failpoint，不属用户可见错误类），也没有新增或改变的错误类。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_abort_txn_rollback_then_retry)'`（new；AC1–AC8）
+- [x] VER1 `source .env.test && cargo nextest run --features storage-sqlite --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_abort_txn_rollback_then_retry)'`（new；AC1–AC8；2026-11-25 passed）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表 D1–D6。
@@ -2024,7 +2024,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09i: unborn 起点会话 `libra am --abort` 删除前比较分支引用（#907 并发保护）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO` 在复原后、事务前移动/创建分支；SQLite 事务内比较 `expected_head` 与当前引用，不匹配则回滚并沿用 `LBR-REPO-003` 中止保护，保留并发分支与序列状态。第二封与首封两种形态由 `am_unborn_abort_refuses_when_branch_moved_before_delete` 覆盖 AC1–AC7。偏差：VER2 合并到同一用例；C/D 家族发布门按用户指示暂停。）
 **Description:** R52 新增、R53 重定义（`REL-SA-02` 家族子卡 8/8，只做本地签名+DCO 提交，由 `REL-SA-02` 合并发布；回应 Codex R51 A-1/F-1、R52 F-1/F-3）：`SA-09a` 的中止保护判定先于空树复原与 `SA-09h` 的删除事务；若另一进程在判定之后、事务之前移动了该分支，删除会丢弃新的分支 tip。本卡在 `SA-09h` 的写事务内、调用既有删除函数之前读取并比较当前分支引用：`expected_head=Some(oid)` 时须仍指向 `oid` 才删除；`expected_head=None`（首封暂停）时须仍不存在，此时不调用删除、只清除 `am` 状态（不以「删除恰 1 行」作为条件）；比较不成立时回滚事务、保留会话，并以 `SA-09g` 的同一中止保护错误（`LBR-REPO-003`）拒绝；删除仍经既有 `Branch::delete_branch_result_with_conn`（linked worktree 检出保护与分支元数据级联不变，`src/internal/branch.rs:829-876`），其守卫或级联失败时整个事务回滚（fail-closed）。SQLite 写事务使比较与删除之间不会提交其它写入。本卡新增测试 failpoint `LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO=<OID>`（在空树复原之后、事务之前把当前分支引用设为给定提交、引用不存在时创建它，模拟并发写入；沿用既有 `test_failpoint_enabled`，`src/command/am.rs:756-758`）以第二封暂停（`expected_head=Some`）与首封暂停（`expected_head=None`）两种形态验收引用级保护。在判定与复原之间并发写入同一工作区或索引的其它进程（未提交改动）的保护不在本计划：复原发生在比较之前，此时被移动后的提交与引用不丢失、可用 `libra reset --hard` 取回其工作区，跨进程工作区写入互斥登记 `DEFER-SA-24`。
 **Out of scope:** 无并发移动的复原与原子化（由 `SA-09a`、`SA-09e`、`SA-09h` 承接）；判定前已出现的用户提交（由 `SA-09g` 承接）；并发进程的未提交工作区/索引写入（`DEFER-SA-24`）；`--continue`/`--skip`（`DEFER-SA-20`）。
 
@@ -2038,21 +2038,21 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；每个命令都在新进程中运行；fixture（全部在仓库外的隔离 `HOME`、`LIBRA_CONFIG_GLOBAL_DB`、`LIBRA_CONFIG_SYSTEM_DB` 下），两种形态各用一份刚 `libra init` 的被测仓库（当前分支 `main` 为 unborn）：「第二封形态」——两封补丁的 mbox，首封新增 `a.txt`（生成 root 提交 `R`），第二封修改 `a.txt` 中不存在的上下文而暂停；暂停后以 `libra commit --allow-empty -m concurrent` 生成 `R` 的子提交 `X`，再以 `libra update-ref refs/heads/main R` 把分支移回 `R`（`X` 保留为对象），然后以 `LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO=X` 运行 `libra am --abort`；「首封形态」——两封补丁的 mbox，首封修改空树中不存在的 `a.txt` 而暂停（当前 HEAD 缺失）；暂停后以 `libra commit-tree "$(libra write-tree)" -m concurrent` 生成不挂在任何引用上的 root 提交 `Y`，然后以 `LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO=Y` 运行 `libra am --abort`）
 
-- [ ] AC1：「第二封形态」的 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（比较不成立，拒绝中止）。
-- [ ] AC2：AC1 之后 `libra rev-parse refs/heads/main` 等于 `X`（被并发移动后的分支 tip 未被删除）。
-- [ ] AC3：AC1 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
-- [ ] AC4：AC1 之后 `sequence_state` 中仍有 `kind='am'` 的行（事务回滚，会话保留）。
-- [ ] AC5：「首封形态」的 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（`expected_head=None` 而分支已被并发创建，拒绝中止）。
-- [ ] AC6：AC5 之后 `libra rev-parse refs/heads/main` 等于 `Y`（并发创建的分支引用未被删除）。
-- [ ] AC7：AC5 之后 `sequence_state` 中仍有 `kind='am'` 的行（未无条件清除会话）。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
+- [x] AC1：「第二封形态」的 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（比较不成立，拒绝中止）。
+- [x] AC2：AC1 之后 `libra rev-parse refs/heads/main` 等于 `X`（被并发移动后的分支 tip 未被删除）。
+- [x] AC3：AC1 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
+- [x] AC4：AC1 之后 `sequence_state` 中仍有 `kind='am'` 的行（事务回滚，会话保留）。
+- [x] AC5：「首封形态」的 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（`expected_head=None` 而分支已被并发创建，拒绝中止）。
+- [x] AC6：AC5 之后 `libra rev-parse refs/heads/main` 等于 `Y`（并发创建的分支引用未被删除）。
+- [x] AC7：AC5 之后 `sequence_state` 中仍有 `kind='am'` 的行（未无条件清除会话）。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的错误类：比较不成立时沿用 `SA-09g` 的中止保护错误（消息与 `LBR-REPO-003` 不变，提示为 `SA-09g` 已验收的改写），两种形态按第 11c 条各以 AC1、AC5 断言稳定码；#907 未要求其人读诊断。failpoint 只在测试进程中生效，不构成用户可见错误类。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_abort_refuses_when_branch_moved_before_delete)'`（new；AC1–AC4）
-- [ ] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_first_pause_abort_refuses_when_branch_created_before_txn)'`（new；AC5–AC7）
+- [x] VER1 `source .env.test && cargo nextest run --features storage-sqlite --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_abort_refuses_when_branch_moved_before_delete)'`（new；AC1–AC4；2026-11-25 passed）
+- [x] VER2 同一 `am_unborn_abort_refuses_when_branch_moved_before_delete` 用例的首封形态覆盖 AC5–AC7（2026-11-25 passed；合并两种形态以共享 fixture，偏差已记录）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表 D1–D6。

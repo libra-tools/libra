@@ -73,7 +73,7 @@ hooks 同一契约；`LIBRA_NO_HOOKS=1` 可旁路）：
 
 `--skip` 丢弃当前补丁并继续下一封邮件；`--abort` 丢弃整个 series 并恢复 `am` 前状态。
 
-**unborn 起点 `--abort`：** 如果 HEAD 已存在且不等于暂停点（例如首封失败后用户另行提交），`--abort` 会以既有 `LBR-REPO-003` 保护拒绝，并给出 unborn 专用提示，不会删除用户提交；请先把提交保存到另一分支。 当 `am` 在 unborn 分支上应用首封后于后续邮件暂停时，没有 `am` 前的 tip 可恢复。`--abort` 会把索引与 tracked 工作树复原到空树、删除首封创建的分支引用，并保持 `HEAD` 符号指向该分支（分支重新变为 unborn），保留无关未跟踪文件，同时清除 `am` sequencer 状态。unborn 起点暂停后的 `--continue`/`--skip` 尚未支持（DEFER-SA-20）；请用 `--abort` 退出。
+**unborn 起点 `--abort`：** 如果 HEAD 已存在且不等于暂停点 在 SQLite 后端，空树复原后的分支删除与 sequencer 清除在同一写事务提交；删除前会再次比较分支引用，若被并发移动则回滚并以同一 `LBR-REPO-003` 保护拒绝，保留移动后的分支与会话。（例如首封失败后用户另行提交），`--abort` 会以既有 `LBR-REPO-003` 保护拒绝，并给出 unborn 专用提示，不会删除用户提交；请先把提交保存到另一分支。 当 `am` 在 unborn 分支上应用首封后于后续邮件暂停时，没有 `am` 前的 tip 可恢复。`--abort` 会把索引与 tracked 工作树复原到空树、删除首封创建的分支引用，并保持 `HEAD` 符号指向该分支（分支重新变为 unborn），保留无关未跟踪文件，同时清除 `am` sequencer 状态。unborn 起点暂停后的 `--continue`/`--skip` 尚未支持（DEFER-SA-20）；请用 `--abort` 退出。
 
 ## 换行比较
 

@@ -5,7 +5,9 @@ use std::fs;
 use serial_test::serial;
 use tempfile::tempdir;
 
-use crate::command::{assert_cli_success, parse_cli_error_stderr, run_libra_command};
+use crate::command::{
+    assert_cli_success, parse_cli_error_stderr, run_libra_command, run_libra_command_with_env,
+};
 
 fn source_repo_with_commits(count: usize) -> tempfile::TempDir {
     let repo = tempdir().unwrap();
@@ -400,4 +402,253 @@ fn am_unborn_abort_refuses_user_commit_after_first_pause() {
     assert!(!cont.status.success(), "{cont:?}");
     let (_human, cont_report) = parse_cli_error_stderr(&cont.stderr);
     assert_ne!(cont_report.message, "no am operation is in progress");
+}
+
+fn run_sqlite(args: &[&str], cwd: &std::path::Path) -> std::process::Output {
+    run_libra_command_with_env(args, cwd, &[("LIBRA_STORAGE_BACKEND", "sqlite")])
+}
+
+fn conflicting_two_patch_series() -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
+    let source = tempdir().unwrap();
+    assert_cli_success(
+        &run_sqlite(&["init", "--vault=false"], source.path()),
+        "source init",
+    );
+    assert_cli_success(
+        &run_sqlite(&["config", "user.name", "A U Thor"], source.path()),
+        "source name",
+    );
+    assert_cli_success(
+        &run_sqlite(
+            &["config", "user.email", "author@example.com"],
+            source.path(),
+        ),
+        "source email",
+    );
+    fs::write(source.path().join("a.txt"), "clean\n").unwrap();
+    assert_cli_success(&run_sqlite(&["add", "a.txt"], source.path()), "add one");
+    assert_cli_success(
+        &run_sqlite(&["commit", "-m", "one"], source.path()),
+        "commit one",
+    );
+    fs::write(source.path().join("a.txt"), "changed\n").unwrap();
+    assert_cli_success(&run_sqlite(&["add", "a.txt"], source.path()), "add two");
+    assert_cli_success(
+        &run_sqlite(&["commit", "-m", "two"], source.path()),
+        "commit two",
+    );
+    let patches = tempdir().unwrap();
+    assert_cli_success(
+        &run_sqlite(
+            &[
+                "format-patch",
+                "-2",
+                "-o",
+                patches.path().to_str().unwrap(),
+                "HEAD",
+            ],
+            source.path(),
+        ),
+        "format-patch",
+    );
+    let mut files: Vec<_> = fs::read_dir(patches.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    let first = fs::read_to_string(&files[0])
+        .unwrap()
+        .replace("\n+clean\n", "\n+different\n");
+    fs::write(&files[0], first).unwrap();
+    (patches, files)
+}
+
+fn init_sqlite_target() -> tempfile::TempDir {
+    let target = tempdir().unwrap();
+    assert_cli_success(
+        &run_sqlite(&["init", "--vault=false"], target.path()),
+        "target init",
+    );
+    assert_cli_success(
+        &run_sqlite(&["config", "user.name", "A U Thor"], target.path()),
+        "target name",
+    );
+    assert_cli_success(
+        &run_sqlite(
+            &["config", "user.email", "author@example.com"],
+            target.path(),
+        ),
+        "target email",
+    );
+    fs::write(target.path().join("notes.txt"), "unique notes\n").unwrap();
+    target
+}
+
+#[test]
+#[serial(cwd)]
+fn am_unborn_abort_txn_rollback_then_retry() {
+    let (_patches, files) = conflicting_two_patch_series();
+    let target = init_sqlite_target();
+    let am = run_sqlite(
+        &["am", files[0].to_str().unwrap(), files[1].to_str().unwrap()],
+        target.path(),
+    );
+    assert!(!am.status.success(), "{am:?}");
+    let paused = run_sqlite(&["rev-parse", "HEAD"], target.path());
+    assert_cli_success(&paused, "paused root");
+    let paused = String::from_utf8_lossy(&paused.stdout).trim().to_string();
+
+    let injected = run_libra_command_with_env(
+        &["am", "--abort"],
+        target.path(),
+        &[
+            ("LIBRA_STORAGE_BACKEND", "sqlite"),
+            ("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN", "1"),
+        ],
+    );
+    assert!(!injected.status.success(), "{injected:?}");
+    let (human, _report) = parse_cli_error_stderr(&injected.stderr);
+    assert!(
+        human.contains(
+            "test-injected am abort failure after deleting the branch ref in the transaction"
+        ),
+        "{human}"
+    );
+    let head = run_sqlite(&["rev-parse", "refs/heads/main"], target.path());
+    assert_cli_success(&head, "branch after rollback");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), paused);
+    let index = run_sqlite(&["ls-files", "--stage"], target.path());
+    assert_cli_success(&index, "index after rollback");
+    assert!(index.stdout.is_empty(), "{index:?}");
+    assert!(!target.path().join("a.txt").exists());
+    assert_eq!(
+        fs::read_to_string(target.path().join("notes.txt")).unwrap(),
+        "unique notes\n"
+    );
+    // A second injected abort reaches the same guarded transaction, proving the
+    // session row survived the rollback (without consuming it via --continue).
+    let again = run_libra_command_with_env(
+        &["am", "--abort"],
+        target.path(),
+        &[
+            ("LIBRA_STORAGE_BACKEND", "sqlite"),
+            ("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN", "1"),
+        ],
+    );
+    assert!(!again.status.success(), "{again:?}");
+    let (human, _report) = parse_cli_error_stderr(&again.stderr);
+    assert!(
+        human.contains(
+            "test-injected am abort failure after deleting the branch ref in the transaction"
+        ),
+        "{human}"
+    );
+
+    let retry = run_sqlite(&["am", "--abort"], target.path());
+    assert_cli_success(&retry, "abort retry");
+    let head = run_sqlite(&["rev-parse", "HEAD"], target.path());
+    assert!(!head.status.success(), "{head:?}");
+    let cont = run_sqlite(&["am", "--continue"], target.path());
+    assert!(!cont.status.success(), "{cont:?}");
+    let (_human, cont_report) = parse_cli_error_stderr(&cont.stderr);
+    assert_eq!(cont_report.message, "no am operation is in progress");
+}
+
+#[test]
+#[serial(cwd)]
+fn am_unborn_abort_refuses_when_branch_moved_before_delete() {
+    // Second-patch shape: expected_head=Some(root), then a concurrent move to X.
+    let (_patches, files) = conflicting_two_patch_series();
+    let target = init_sqlite_target();
+    let am = run_sqlite(
+        &["am", files[0].to_str().unwrap(), files[1].to_str().unwrap()],
+        target.path(),
+    );
+    assert!(!am.status.success(), "{am:?}");
+    let root = run_sqlite(&["rev-parse", "HEAD"], target.path());
+    assert_cli_success(&root, "root");
+    let root = String::from_utf8_lossy(&root.stdout).trim().to_string();
+    assert_cli_success(
+        &run_sqlite(
+            &["commit", "--allow-empty", "-m", "concurrent"],
+            target.path(),
+        ),
+        "concurrent commit",
+    );
+    let x = run_sqlite(&["rev-parse", "HEAD"], target.path());
+    assert_cli_success(&x, "concurrent id");
+    let x = String::from_utf8_lossy(&x.stdout).trim().to_string();
+    assert_cli_success(
+        &run_sqlite(&["update-ref", "refs/heads/main", &root], target.path()),
+        "move branch back",
+    );
+    let abort = run_libra_command_with_env(
+        &["am", "--abort"],
+        target.path(),
+        &[
+            ("LIBRA_STORAGE_BACKEND", "sqlite"),
+            ("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &x),
+        ],
+    );
+    assert!(!abort.status.success(), "{abort:?}");
+    let (_human, report) = parse_cli_error_stderr(&abort.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-003");
+    let head = run_sqlite(&["rev-parse", "refs/heads/main"], target.path());
+    assert_cli_success(&head, "branch after refusal");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), x);
+    let symbolic = run_sqlite(&["symbolic-ref", "HEAD"], target.path());
+    assert_cli_success(&symbolic, "symbolic HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&symbolic.stdout).trim(),
+        "refs/heads/main"
+    );
+    let again = run_libra_command_with_env(
+        &["am", "--abort"],
+        target.path(),
+        &[
+            ("LIBRA_STORAGE_BACKEND", "sqlite"),
+            ("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &x),
+        ],
+    );
+    assert!(!again.status.success(), "{again:?}");
+    let (_human, again_report) = parse_cli_error_stderr(&again.stderr);
+    assert_eq!(again_report.error_code, "LBR-REPO-003");
+
+    // First-patch shape: expected_head=None, then a concurrent branch creation Y.
+    let (_patches2, files2) = conflicting_two_patch_series();
+    let patch = &files2[1];
+    let target2 = init_sqlite_target();
+    let am = run_sqlite(&["am", patch.to_str().unwrap()], target2.path());
+    assert!(!am.status.success(), "{am:?}");
+    let tree = run_sqlite(&["write-tree"], target2.path());
+    assert_cli_success(&tree, "empty tree");
+    let tree = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+    let y = run_sqlite(&["commit-tree", &tree, "-m", "concurrent"], target2.path());
+    assert_cli_success(&y, "commit tree");
+    let y = String::from_utf8_lossy(&y.stdout).trim().to_string();
+    let abort = run_libra_command_with_env(
+        &["am", "--abort"],
+        target2.path(),
+        &[
+            ("LIBRA_STORAGE_BACKEND", "sqlite"),
+            ("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &y),
+        ],
+    );
+    assert!(!abort.status.success(), "{abort:?}");
+    let (_human, report) = parse_cli_error_stderr(&abort.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-003");
+    let head = run_sqlite(&["rev-parse", "refs/heads/main"], target2.path());
+    assert_cli_success(&head, "created branch after refusal");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), y);
+    let again = run_libra_command_with_env(
+        &["am", "--abort"],
+        target2.path(),
+        &[
+            ("LIBRA_STORAGE_BACKEND", "sqlite"),
+            ("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &y),
+        ],
+    );
+    assert!(!again.status.success(), "{again:?}");
+    let (_human, again_report) = parse_cli_error_stderr(&again.stderr);
+    assert_eq!(again_report.error_code, "LBR-REPO-003");
 }
