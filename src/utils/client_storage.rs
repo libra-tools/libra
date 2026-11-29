@@ -6323,7 +6323,7 @@ mod tests {
         let pack_bytes = build_pack_bytes(vec![Entry::from(blob.clone())])?;
         let (_tmp, objects_dir, _) = write_pack_to_objects(&pack_bytes, "sha1")?;
 
-        let storage = ClientStorage::try_init(objects_dir)?;
+        let storage = ClientStorage::try_init_local(objects_dir)?;
         let data = storage.get(&blob.id)?;
         assert_eq!(data, blob.data);
         Ok(())
@@ -6407,7 +6407,7 @@ mod tests {
         let pack_bytes = build_pack_bytes(vec![Entry::from(blob.clone())])?;
         let (_tmp, objects_dir, _) = write_pack_to_objects(&pack_bytes, "sha256")?;
 
-        let storage = ClientStorage::try_init(objects_dir)?;
+        let storage = ClientStorage::try_init_local(objects_dir)?;
         let data = storage.get(&blob.id)?;
         assert_eq!(data, blob.data);
         Ok(())
@@ -6425,7 +6425,7 @@ mod tests {
         let _tmp = tempdir().unwrap();
         let source = _tmp.path().join("objects");
 
-        let client_storage = ClientStorage::try_init(source.clone()).expect("storage");
+        let client_storage = ClientStorage::try_init_local(source.clone()).expect("storage");
         assert!(
             client_storage
                 .put(&blob.id, &blob.data, blob.get_type())
@@ -6448,7 +6448,7 @@ mod tests {
         let _tmp = tempdir().unwrap();
         let source = _tmp.path().join("objects");
 
-        let client_storage = ClientStorage::try_init(source.clone()).expect("storage");
+        let client_storage = ClientStorage::try_init_local(source.clone()).expect("storage");
         assert!(
             client_storage
                 .put(&blob.id, &blob.data, blob.get_type())

@@ -509,7 +509,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（2026-10-29 现状：A 的 RED0/RED1 PASS、GREEN 聚焦门 PASS；全量先因 replace 用例、再因存储配置 fail-closed 一族失败，分别由 FIX-LTR-07、FIX-LTR-08 处置；A 全量在三卡合并树上重跑，见上方 2026-10-28/29 段。原文：`blocked` / 空（ER-03 已由本地 Claude R5/R6 PASS；root 已授予窗口；待 DOC-LTR-03 落地及本卡 A 执行器准入））
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：结构化输出降级警告进入缓冲、exit 9/status warnings 与文本不变性用例通过；client_storage 101/101、output_flags 59/59、reset 定向、compat_global_config_schema_future 54/54。按用户指示暂停家族 C/D 外部门。）
 
 **Description:** 单一行为轴：`--json`/`--machine` 等结构化输出下，对象存储配置降级警告不得以纯文本写入 stderr，改为写入进程的待渲染警告缓冲（`record_warning_message`，与 `emit_warning` 及 GlobalSchemaFuture 降级的现行通道相同）；文本模式下的输出与是否触发 warning 追踪逐字不变。现实影响：任何在全局配置库不可读时以结构化输出失败的命令，其 stderr 当前不是单一 JSON。注意该缓冲只由 `status`（preflight）和 `agent import` 渲染，通用成功信封与错误信封都不渲染它，因此其余命令在结构化输出下看不到这条文字（RISK-QUAL-ENVELOPE-WARNINGS，与 GlobalSchemaFuture 现状相同）；同时它会计入 warning 追踪，结构化输出加 `--exit-code-on-warning` 时原本退出 0 的成功命令会改为退出 9（`LBR-WARN-001`）；文本模式维持历史行为，不计入追踪、仍退出 0（RISK-QUAL-TEXT-WARN-EXIT，P2）。`status` 的 JSON 文档承诺「退出 9 必对应 `data.warnings[]` 中至少一条」（`docs/commands/status.md:317-331`），而 status 在收集前快照缓冲（`src/command/status.rs:582-586`），对象存储却在收集中懒打开（`status/scan.rs:101` → `status.rs:1029` → `util::objects_storage()` → `ClientStorage::init` → `open_init_storage`）；因此本卡同时让 status **仅在结构化输出时**、于进入各模式分发（`src/command/status.rs:575` 之前）先解析一次对象存储并丢弃返回值（成功的客户端进入既有进程缓存供扫描复用；被拒绝的配置不进缓存，也不改变 status 的退出码与 error code，之后照旧由扫描中的对象读取报告），使降级警告在快照前记录，并以既有的 `repository_preflight`/`config` 条目出现在 `data.warnings[]`。文本模式仍走原来的懒打开路径，输出逐字不变。结构化输出下，这也使无提交仓库与缓存命中的 `--cached`/`--check-dirty` 开始报告该降级，并每次多做一次存储配置解析（不访问网络；s3/r2 配置且 `libra.repoid` 缺失、为空或为 `unknown-repo` 的边缘仓库可能在本仓 `libra.db` 写入 `libra.repoid` 配置键，见 `src/utils/client_storage.rs:3709-3721`）。全局配置库不可读时 status 仍在更早的配置默认值读取处 fail-closed（`status/input.rs:706-709`，128/`LBR-IO-001`），不受本卡影响。
 
@@ -529,21 +529,21 @@
 
 **Acceptance criteria:**
 
-- [ ] AC-1: 结构化输出下，全局配置库存在但不可读时，失败命令的 stderr 只包含其原有的单一 JSON 信封；退出码、`error_code` 与降级到本地对象存储的行为不变（status 在此条件下保持既有的 128/`LBR-IO-001`）。
-- [ ] AC-2: 结构化输出下，`LIBRA_STORAGE_TYPE=local` 与空 bucket 两条既有警告同样不写原始 stderr，消息进入待渲染警告缓冲。
-- [ ] AC-3: 结构化输出加 `--exit-code-on-warning` 时，触发降级的成功命令退出 9，stderr 为单一 `LBR-WARN-001` JSON（status 除外，见 AC-7）；此变化与文本模式仍退出 0 的不对称写入文档。
-- [ ] AC-4: 文本模式下三条警告的字节、顺序与是否触发 warning 追踪均与当前一致；上表三个现有用例不修改、不弱化。
-- [ ] AC-5: 原 F2 用例保留全部断言；退出码或 JSON 解析失败时输出 exit、stdout、stderr。
-- [ ] AC-6: 不新增配置值或凭据输出；GlobalSchemaFuture、仓库库读取失败与确认配置失败的 fail-closed 行为不变。
-- [ ] AC-7: `LIBRA_STORAGE_TYPE=local`（含 `LIBRA_STORAGE_TYPE=local` 且 `LIBRA_STORAGE_BUCKET` 为空）时，`--json --exit-code-on-warning status` 在有提交的默认模式、无提交的默认模式与缓存新鲜的 `--cached` 模式下均退出 9、stderr 为空，`data.warnings[]` 含 code `repository_preflight`、source `config` 的降级消息；文本模式下无提交仓库的 status stderr 与修复前逐字相同。`--scan`、`--check-dirty` 走同一分发前预解析，不单列用例（RISK-QUAL-STATUS-MODES，P2）。
+- [x] AC-1: 结构化输出下，全局配置库存在但不可读时，失败命令的 stderr 只包含其原有的单一 JSON 信封；退出码、`error_code` 与降级到本地对象存储的行为不变（status 在此条件下保持既有的 128/`LBR-IO-001`）。
+- [x] AC-2: 结构化输出下，`LIBRA_STORAGE_TYPE=local` 与空 bucket 两条既有警告同样不写原始 stderr，消息进入待渲染警告缓冲。
+- [x] AC-3: 结构化输出加 `--exit-code-on-warning` 时，触发降级的成功命令退出 9，stderr 为单一 `LBR-WARN-001` JSON（status 除外，见 AC-7）；此变化与文本模式仍退出 0 的不对称写入文档。
+- [x] AC-4: 文本模式下三条警告的字节、顺序与是否触发 warning 追踪均与当前一致；上表三个现有用例不修改、不弱化。
+- [x] AC-5: 原 F2 用例保留全部断言；退出码或 JSON 解析失败时输出 exit、stdout、stderr。
+- [x] AC-6: 不新增配置值或凭据输出；GlobalSchemaFuture、仓库库读取失败与确认配置失败的 fail-closed 行为不变。
+- [x] AC-7: `LIBRA_STORAGE_TYPE=local`（含 `LIBRA_STORAGE_TYPE=local` 且 `LIBRA_STORAGE_BUCKET` 为空）时，`--json --exit-code-on-warning status` 在有提交的默认模式、无提交的默认模式与缓存新鲜的 `--cached` 模式下均退出 9、stderr 为空，`data.warnings[]` 含 code `repository_preflight`、source `config` 的降级消息；文本模式下无提交仓库的 status stderr 与修复前逐字相同。`--scan`、`--check-dirty` 走同一分发前预解析，不单列用例（RISK-QUAL-STATUS-MODES，P2）。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(utils::client_storage::)' --no-fail-fast --retries 0`；完整模块非零，含上表三个现有用例；本卡不在该模块新增单测，不改全局 `STRUCTURED_OUTPUT`，不新增 serial 键，不改 `tests/SERIAL_REGISTRY.tsv` 或 `.config/nextest.toml`。
-- [ ] VER-2: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(command::reset_test::)' --no-fail-fast --retries 0`；含新增 `reset_json_error_stays_single_document_when_global_store_is_unreadable`（全局库写入非 SQLite 内容，不用 chmod，root 身份下同样有效）与 F2 诊断，完整模块非零。
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(command::output_flags_test::)' --no-fail-fast --retries 0`；含新增 `json_exit_code_on_warning_reports_storage_degrade`（AC-1/AC-3，cat-file，全局库写入非 SQLite 内容）、`json_init_local_storage_type_warning_leaves_stderr_json`（AC-2：stderr 无原始 `Warning:` 行；加 `--exit-code-on-warning` 时退出 9、stderr 为单一 `LBR-WARN-001`）、`text_exit_code_on_warning_keeps_storage_degrade_exit_zero`（AC-4 的追踪不变）、`json_status_exit_code_on_warning_lists_storage_degrade`（有提交）、`json_status_unborn_exit_code_on_warning_lists_storage_degrade`（无提交）、`json_status_cached_exit_code_on_warning_lists_storage_degrade`（先以文本 `status --scan` 建立新鲜缓存，再断言 JSON `freshness` 为 `cached`、`warnings[]` 含该条目且不含 `dirty_cache_stale_fallback`）与 `text_status_unborn_stderr_unchanged`（AC-7 的文本不变量）。VER-3 共七个新增用例（连同 VER-2 的一个共八个），均为子进程、只给子进程设环境变量，不使用 `#[serial]`，不改 `tests/SERIAL_REGISTRY.tsv`。VER-1 不新增单测：结构化分支只能在 CLI 设置结构化标志后观察，由 VER-2/VER-3 的子进程用例覆盖。
-- [ ] VER-4: `source .env.test && source .env.live-test && cargo nextest run --test compat_global_config_schema_future --no-fail-fast --retries 0`。
-- [ ] VER-5: VER-2/VER-3 的新增用例（`text_exit_code_on_warning_keeps_storage_degrade_exit_zero` 与 `text_status_unborn_stderr_unchanged` 除外，它们在修复前后都应通过）先在未修复源上实际失败（RED），再在修复后通过；RED 输出留存仓外。三个 JSON status 用例的 RED 须分别在「只改 client_storage」与「未改」两种源上记录，证明 status 预解析是必要的。
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(utils::client_storage::)' --no-fail-fast --retries 0`；完整模块非零，含上表三个现有用例；本卡不在该模块新增单测，不改全局 `STRUCTURED_OUTPUT`，不新增 serial 键，不改 `tests/SERIAL_REGISTRY.tsv` 或 `.config/nextest.toml`。
+- [x] VER-2: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(command::reset_test::)' --no-fail-fast --retries 0`；含新增 `reset_json_error_stays_single_document_when_global_store_is_unreadable`（全局库写入非 SQLite 内容，不用 chmod，root 身份下同样有效）与 F2 诊断，完整模块非零。
+- [x] VER-3: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(command::output_flags_test::)' --no-fail-fast --retries 0`；含新增 `json_exit_code_on_warning_reports_storage_degrade`（AC-1/AC-3，cat-file，全局库写入非 SQLite 内容）、`json_init_local_storage_type_warning_leaves_stderr_json`（AC-2：stderr 无原始 `Warning:` 行；加 `--exit-code-on-warning` 时退出 9、stderr 为单一 `LBR-WARN-001`）、`text_exit_code_on_warning_keeps_storage_degrade_exit_zero`（AC-4 的追踪不变）、`json_status_exit_code_on_warning_lists_storage_degrade`（有提交）、`json_status_unborn_exit_code_on_warning_lists_storage_degrade`（无提交）、`json_status_cached_exit_code_on_warning_lists_storage_degrade`（先以文本 `status --scan` 建立新鲜缓存，再断言 JSON `freshness` 为 `cached`、`warnings[]` 含该条目且不含 `dirty_cache_stale_fallback`）与 `text_status_unborn_stderr_unchanged`（AC-7 的文本不变量）。VER-3 共七个新增用例（连同 VER-2 的一个共八个），均为子进程、只给子进程设环境变量，不使用 `#[serial]`，不改 `tests/SERIAL_REGISTRY.tsv`。VER-1 不新增单测：结构化分支只能在 CLI 设置结构化标志后观察，由 VER-2/VER-3 的子进程用例覆盖。
+- [x] VER-4: `source .env.test && source .env.live-test && cargo nextest run --test compat_global_config_schema_future --no-fail-fast --retries 0`。
+- [x] VER-5: VER-2/VER-3 的新增用例（`text_exit_code_on_warning_keeps_storage_degrade_exit_zero` 与 `text_status_unborn_stderr_unchanged` 除外，它们在修复前后都应通过）先在未修复源上实际失败（RED），再在修复后通过；RED 输出留存仓外。三个 JSON status 用例的 RED 须分别在「只改 client_storage」与「未改」两种源上记录，证明 status 预解析是必要的。
 
 **Full-suite trigger:** T-1：`src/utils/client_storage.rs` 是跨命令共享存储核心；A、C 均执行 `source .env.test && source .env.live-test && cargo nextest run --all --no-fail-fast --retries 2`。
 
