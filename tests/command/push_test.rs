@@ -3180,6 +3180,200 @@ async fn test_push_local_git_target_updates_pack_and_ref() {
 
 #[tokio::test]
 #[serial(cwd)]
+async fn test_push_local_git_reject_and_reread() {
+    let repo = create_committed_repo_via_cli();
+    let repo_dir = repo.path().to_path_buf();
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    let current = run_libra_command(&["branch", "--show-current"], &repo_dir);
+    assert_cli_success(&current, "show current branch");
+    let branch = String::from_utf8_lossy(&current.stdout).trim().to_string();
+    let base = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&base, "base");
+    let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+
+    // Q4: a non-bare Git target refuses its checked-out branch.
+    let nonbare = tempfile::tempdir().unwrap();
+    assert!(
+        Command::new("git")
+            .args([
+                "init",
+                "-b",
+                branch.as_str(),
+                nonbare.path().to_str().unwrap(),
+            ])
+            .status()
+            .expect("git init nonbare")
+            .success()
+    );
+    let rejected = run_libra_command(
+        &["push", nonbare.path().to_str().unwrap(), branch.as_str()],
+        &repo_dir,
+    );
+    assert!(
+        !rejected.status.success(),
+        "Q4: checked-out branch must be refused"
+    );
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("checked-out"), "Q4 message: {stderr}");
+
+    // Q4/P7: another branch is allowed on the same non-bare target.
+    assert_cli_success(
+        &run_libra_command(&["branch", "other", base.as_str()], &repo_dir),
+        "create other branch",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", nonbare.path().to_str().unwrap(), "other"],
+            &repo_dir,
+        ),
+        "Q4: other branch reaches non-bare Git target",
+    );
+
+    // Q5: an existing ref lock aborts the update without writing the ref.
+    let locked = tempfile::tempdir().unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", locked.path().to_str().unwrap()])
+            .status()
+            .expect("git init bare")
+            .success()
+    );
+    fs::create_dir_all(locked.path().join("refs/heads")).unwrap();
+    fs::write(
+        locked.path().join(format!("refs/heads/{branch}.lock")),
+        "occupied",
+    )
+    .unwrap();
+    let locked_push = run_libra_command(
+        &["push", locked.path().to_str().unwrap(), branch.as_str()],
+        &repo_dir,
+    );
+    assert!(!locked_push.status.success(), "Q5: existing lock must fail");
+    let locked_ref = Command::new("git")
+        .args([
+            "-C",
+            locked.path().to_str().unwrap(),
+            "show-ref",
+            "--verify",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .expect("git show-ref locked");
+    assert!(
+        !locked_ref.status.success(),
+        "Q5: lock failure writes no ref"
+    );
+
+    // Q6/Q7: non-fast-forward refusal, force, and Libra re-read.
+    let bare = tempfile::tempdir().unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", bare.path().to_str().unwrap()])
+            .status()
+            .expect("git init bare")
+            .success()
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", bare.path().to_str().unwrap(), branch.as_str()],
+            &repo_dir,
+        ),
+        "Q6: seed Git target",
+    );
+    fs::write(repo_dir.join("divergent.txt"), "d").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "."], &repo_dir),
+        "add divergent",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "divergent", "--no-verify"], &repo_dir),
+        "commit divergent",
+    );
+    let divergent = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&divergent, "divergent");
+    let divergent = String::from_utf8_lossy(&divergent.stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &["push", bare.path().to_str().unwrap(), branch.as_str()],
+            &repo_dir,
+        ),
+        "Q6: push divergent",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", base.as_str()], &repo_dir),
+        "reset base",
+    );
+    fs::write(repo_dir.join("sibling.txt"), "s").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add sibling");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sibling", "--no-verify"], &repo_dir),
+        "commit sibling",
+    );
+    let sibling = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&sibling, "sibling");
+    let sibling = String::from_utf8_lossy(&sibling.stdout).trim().to_string();
+    let non_ff = run_libra_command(
+        &["push", bare.path().to_str().unwrap(), branch.as_str()],
+        &repo_dir,
+    );
+    assert!(!non_ff.status.success(), "Q6: non-fast-forward must fail");
+    let after_ref = Command::new("git")
+        .args([
+            "-C",
+            bare.path().to_str().unwrap(),
+            "rev-parse",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .expect("git rev-parse after rejection");
+    assert_eq!(
+        String::from_utf8_lossy(&after_ref.stdout).trim(),
+        divergent,
+        "Q6: rejected push leaves the Git target ref unchanged"
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "push",
+                "--force",
+                bare.path().to_str().unwrap(),
+                branch.as_str(),
+            ],
+            &repo_dir,
+        ),
+        "Q6: forced push",
+    );
+    let ls = run_libra_command(&["ls-remote", bare.path().to_str().unwrap()], &repo_dir);
+    assert_cli_success(&ls, "Q7: ls-remote");
+    assert!(
+        String::from_utf8_lossy(&ls.stdout).contains(&sibling),
+        "Q7: ls-remote reads the pushed tip"
+    );
+    let reader = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init"], reader.path()),
+        "Q7: init reader",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "remote.origin.url", bare.path().to_str().unwrap()],
+            reader.path(),
+        ),
+        "Q7: configure reader remote",
+    );
+    let fetched = run_libra_command(&["fetch", "origin", branch.as_str()], reader.path());
+    assert_cli_success(&fetched, "Q7: fetch from Git target");
+    let fetch_head = fs::read_to_string(reader.path().join(".libra/FETCH_HEAD")).unwrap();
+    assert!(
+        fetch_head.contains(&sibling),
+        "Q7: fetch reads the pushed tip: {fetch_head}"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
 async fn test_push_local_tags_and_delete() {
     let repo = create_committed_repo_via_cli();
     let repo_dir = repo.path().to_path_buf();

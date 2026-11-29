@@ -103,13 +103,30 @@ fn apply_refs(
                 if ObjectHash::from_hex_for_kind(hash_kind, oid).is_err() {
                     return Err(format!("invalid object id '{oid}' for '{ref_name}'"));
                 }
+                if (target_path.join(".git").is_dir()
+                    || git_dir.file_name().is_some_and(|name| name == ".git"))
+                    && crate::internal::protocol::local_push_git::current_branch(git_dir).as_deref()
+                        == Some(update.remote_ref.as_str())
+                {
+                    return Err(format!(
+                        "refusing to update checked-out branch '{}' in a non-bare Git target",
+                        update.remote_ref
+                    ));
+                }
                 if let Some(parent) = ref_path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| {
                         format!("failed to create ref dir '{}': {e}", parent.display())
                     })?;
                 }
                 let lock = git_dir.join("refs").join(format!("{ref_name}.lock"));
-                std::fs::write(&lock, format!("{oid}\n"))
+                let mut lock_file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock)
+                    .map_err(|e| format!("failed to create ref lock '{}': {e}", lock.display()))?;
+                use std::io::Write;
+                lock_file
+                    .write_all(format!("{oid}\n").as_bytes())
                     .map_err(|e| format!("failed to write ref lock '{}': {e}", lock.display()))?;
                 std::fs::rename(&lock, &ref_path)
                     .map_err(|e| format!("failed to commit Git ref '{ref_name}': {e}"))?;
@@ -259,4 +276,10 @@ fn reflog_identity(target_path: &Path, git_dir: &Path) -> String {
 
 fn target_config_path(_target_path: &Path, git_dir: &Path) -> PathBuf {
     git_dir.join("config")
+}
+
+fn current_branch(git_dir: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    head.strip_prefix("ref: ")
+        .map(|value| value.trim().to_string())
 }
