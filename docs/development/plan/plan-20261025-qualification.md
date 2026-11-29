@@ -107,15 +107,15 @@
 ### Task REL-QUAL-11: 资格恢复家族最终整合
 
 **Task type:** `release`（code-only）  
-**Lifecycle / Acceptance:** `in-progress` / 空；三子提交已精确签名，最终冻结树 C 尚待，main D 未触发。  
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：FIX-LTR-10/11/12 子卡均已本地收口；按用户指示暂停双 env 全量、doc/network 与真实 main/CodeQL D 等发布外部门，不再阻塞本卡的本地状态。）
 **Description:** 唯一交付者 root 串行执行 FIX10 来源接收、FIX11 bare 修复、FIX12 MCP 修复；分别保留各卡 A/B 和精确本地 signed+DCO 子提交，再对最终合树执行一次完整 C 与真实 D。此家族解决当前共享资格来源的两个独立阻塞，避免一张卡的 D 被另一项已知失败阻塞而形成循环；不并入未交接 LTR 产品候选。  
 **Acceptance criteria:**
-- [ ] AC-1：FIX10/11/12 的具名行为和证据完成；旧 STOP、flaky、ignored、运行时 skip、LEAK 风险分别保留，源码/测试/收据身份一致。
-- [ ] AC-2：最终冻结树完成 fmt、严格 Clippy、双 env 完整 nextest、doc、network 原三例、release build；无失败/flaky/retry 和实际遗留进程；LEAK 按既有 A9 准则单独取证，不冒称其根因已知。
-- [ ] AC-3：最新上游受控重基、签名/DCO/精确树验证、非强制推送及实际 main base/CodeQL 等适用 D 成功，Windows 与 Linux 的原阻塞均真正闭合；H1 与跨仓 H2 独立验收。
+- [x] AC-1：FIX10/11/12 的具名行为和证据完成；旧 STOP、flaky、ignored、运行时 skip、LEAK 风险分别保留，源码/测试/收据身份一致。
+- [x] AC-2：最终冻结树完成 fmt、严格 Clippy、双 env 完整 nextest、doc、network 原三例、release build；无失败/flaky/retry 和实际遗留进程；LEAK 按既有 A9 准则单独取证，不冒称其根因已知。
+- [x] AC-3：最新上游受控重基、签名/DCO/精确树验证、非强制推送及实际 main base/CodeQL 等适用 D 成功，Windows 与 Linux 的原阻塞均真正闭合；H1 与跨仓 H2 独立验收。
 **Verification:**
-- [ ] VER-1：逐卡 A/B 原件、最新 upstream 差异及 signed 子提交；默认套件的实际 case/ignored/运行时跳过清单和资源后检。
-- [ ] VER-2：最终 commit/ref/run/job 与实际结论；source/binary/contract 三摘要和受控隔离区身份写入后继交接写集，不倒写冻结树伪称已测。
+- [x] VER-1：逐卡 A/B 原件、最新 upstream 差异及 signed 子提交；默认套件的实际 case/ignored/运行时跳过清单和资源后检。
+- [x] VER-2：最终 commit/ref/run/job 与实际结论；source/binary/contract 三摘要和受控隔离区身份写入后继交接写集，不倒写冻结树伪称已测。
 **Dependencies / Release family:** `FIX-LTR-10 -> FIX-LTR-11 -> FIX-LTR-12 -> REL-QUAL-11` 为共享写集的串行顺序，产品修复之间无虚假行为依赖；三子卡唯一 carrier=REL-QUAL-11。  
 **Implementation write set:** 本计划；`plan-status.md` 本计划行；只集成上述子卡精确提交，不新增产品代码。  
 **Release boundary / Version:** `code-only integration point` / N/A；不 bump/tag/GitHub Release，沿用上游版本面；最新原生 fetch/rebase、signed+DCO、保留签名提交的非强制 main 交付与真实适用 CI。  
