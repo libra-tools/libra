@@ -2932,6 +2932,19 @@ async fn test_push_local_git_target_updates_pack_and_ref() {
         .status()
         .expect("git init --bare");
     assert!(init.success(), "git init --bare failed");
+    assert!(
+        Command::new("git")
+            .args([
+                "-C",
+                target.path().to_str().unwrap(),
+                "config",
+                "core.logAllRefUpdates",
+                "true",
+            ])
+            .status()
+            .expect("git config")
+            .success()
+    );
 
     // Push the current branch directly to the bare Git target.
     let out = run_libra_command(
@@ -2957,6 +2970,60 @@ async fn test_push_local_git_target_updates_pack_and_ref() {
         .output()
         .expect("git fsck on target");
     assert!(fsck.status.success(), "target git fsck failed");
+
+    // Q3: an enabled target reflog records the pushed tip.
+    let head = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&head, "source head");
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    let reflog = target.path().join("logs").join("refs/heads").join(&branch);
+    let log = fs::read_to_string(&reflog).expect("target branch reflog");
+    assert!(
+        log.contains(&head),
+        "Q3: reflog records the pushed tip: {log}"
+    );
+
+    // Q2: deletion also rewrites packed-refs, not just the loose ref.
+    assert!(
+        Command::new("git")
+            .args(["-C", target.path().to_str().unwrap(), "pack-refs", "--all"])
+            .status()
+            .expect("git pack-refs")
+            .success()
+    );
+    assert!(
+        fs::read_to_string(target.path().join("packed-refs"))
+            .expect("packed-refs")
+            .contains(&format!("refs/heads/{branch}"))
+    );
+    let delete = run_libra_command(
+        &[
+            "push",
+            target.path().to_str().unwrap(),
+            &format!(":{branch}"),
+        ],
+        &repo_dir,
+    );
+    assert_cli_success(&delete, "delete packed local Git ref");
+    let show_ref = Command::new("git")
+        .args([
+            "-C",
+            target.path().to_str().unwrap(),
+            "show-ref",
+            "--verify",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .expect("git show-ref");
+    assert!(
+        !show_ref.status.success(),
+        "Q2: packed ref must be gone after deletion"
+    );
+    assert!(
+        !fs::read_to_string(target.path().join("packed-refs"))
+            .expect("packed-refs after")
+            .contains(&format!("refs/heads/{branch}")),
+        "Q2: packed-refs no longer lists the deleted branch"
+    );
 }
 
 #[tokio::test]

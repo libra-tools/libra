@@ -30,7 +30,7 @@ pub(crate) async fn apply_local_push_to_git(
     let git_dir = git_dir_for(target_path);
     let objects_dir = git_dir.join("objects");
     write_pack(&objects_dir, objs).await?;
-    apply_refs(&git_dir, updates, hash_kind)?;
+    apply_refs(target_path, &git_dir, updates, hash_kind)?;
     Ok(())
 }
 
@@ -89,6 +89,7 @@ async fn write_pack(objects_dir: &Path, objs: &HashSet<Entry>) -> Result<(), Str
 /// under a `packed-refs.lock`. Deletions remove the loose ref and/or the
 /// packed-refs line.
 fn apply_refs(
+    target_path: &Path,
     git_dir: &Path,
     updates: &[crate::command::push::PushRefUpdate],
     hash_kind: HashKind,
@@ -112,15 +113,151 @@ fn apply_refs(
                     .map_err(|e| format!("failed to write ref lock '{}': {e}", lock.display()))?;
                 std::fs::rename(&lock, &ref_path)
                     .map_err(|e| format!("failed to commit Git ref '{ref_name}': {e}"))?;
+                write_reflog(target_path, git_dir, update)?;
             }
             crate::command::push::PushRefUpdateKind::Delete => {
                 if ref_path.exists() {
                     std::fs::remove_file(&ref_path)
                         .map_err(|e| format!("failed to delete Git ref '{ref_name}': {e}"))?;
                 }
-                let _ = update;
+                rewrite_packed_refs(git_dir, &update.remote_ref)?;
+                write_reflog(target_path, git_dir, update)?;
             }
         }
     }
     Ok(())
+}
+
+/// Remove one ref from `packed-refs` under `packed-refs.lock`. A loose ref
+/// deletion must also clear the packed entry or `git show-ref` still sees it.
+fn rewrite_packed_refs(git_dir: &Path, full_ref: &str) -> Result<(), String> {
+    let packed = git_dir.join("packed-refs");
+    let Ok(contents) = std::fs::read_to_string(&packed) else {
+        return Ok(());
+    };
+    let mut kept = String::new();
+    let mut removed = false;
+    let mut skip_peeled = false;
+    for line in contents.lines() {
+        if skip_peeled {
+            if line.starts_with('^') {
+                skip_peeled = false;
+                continue;
+            }
+            skip_peeled = false;
+        }
+        let packed_ref_name = line.split_whitespace().nth(1);
+        if packed_ref_name == Some(full_ref) {
+            removed = true;
+            skip_peeled = true;
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    if !removed {
+        return Ok(());
+    }
+    let lock = git_dir.join("packed-refs.lock");
+    std::fs::write(&lock, kept)
+        .map_err(|e| format!("failed to write packed-refs lock '{}': {e}", lock.display()))?;
+    std::fs::rename(&lock, &packed)
+        .map_err(|e| format!("failed to rewrite packed-refs '{}': {e}", packed.display()))
+}
+
+/// Append a Git reflog entry when the target's `core.logAllRefUpdates` allows
+/// it. Branch logs default to enabled; an explicit `false` disables them.
+fn write_reflog(
+    target_path: &Path,
+    git_dir: &Path,
+    update: &crate::command::push::PushRefUpdate,
+) -> Result<(), String> {
+    if !update.remote_ref.starts_with("refs/heads/") || !reflog_enabled(target_path, git_dir) {
+        return Ok(());
+    }
+    let log_path = git_dir.join("logs").join(&update.remote_ref);
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create reflog dir '{}': {e}", parent.display()))?;
+    }
+    let old = update
+        .old_oid
+        .clone()
+        .unwrap_or_else(|| "0".repeat(update.new_oid.len()));
+    let new = match update.kind {
+        crate::command::push::PushRefUpdateKind::Delete => "0".repeat(update.new_oid.len()),
+        crate::command::push::PushRefUpdateKind::Update => update.new_oid.clone(),
+    };
+    let committer = reflog_identity(target_path, git_dir);
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let line = format!("{old} {new} {committer} {timestamp} +0000\tpush\n");
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("failed to open reflog '{}': {e}", log_path.display()))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("failed to append reflog '{}': {e}", log_path.display()))
+}
+
+fn reflog_enabled(target_path: &Path, git_dir: &Path) -> bool {
+    let config = target_config_path(target_path, git_dir);
+    let Ok(contents) = std::fs::read_to_string(config) else {
+        return true;
+    };
+    let mut in_core = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_core = line.eq_ignore_ascii_case("[core]");
+            continue;
+        }
+        if in_core {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("logallrefupdates") {
+                    return !value.trim().eq_ignore_ascii_case("false");
+                }
+            }
+        }
+    }
+    true
+}
+
+fn reflog_identity(target_path: &Path, git_dir: &Path) -> String {
+    let config = target_config_path(target_path, git_dir);
+    let Ok(contents) = std::fs::read_to_string(config) else {
+        return "Libra <libra@localhost>".to_string();
+    };
+    let mut section = String::new();
+    let mut name = None;
+    let mut email = None;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            section = line.trim_matches(['[', ']']).to_ascii_lowercase();
+            continue;
+        }
+        if section == "user"
+            && let Some((key, value)) = line.split_once('=')
+        {
+            match key.trim().to_ascii_lowercase().as_str() {
+                "name" => name = Some(value.trim().to_string()),
+                "email" => email = Some(value.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    format!(
+        "{} <{}>",
+        name.unwrap_or_else(|| "Libra".to_string()),
+        email.unwrap_or_else(|| "libra@localhost".to_string())
+    )
+}
+
+fn target_config_path(_target_path: &Path, git_dir: &Path) -> PathBuf {
+    git_dir.join("config")
 }
