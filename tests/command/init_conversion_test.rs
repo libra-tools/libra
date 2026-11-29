@@ -700,3 +700,21 @@ fn incomplete_conversion_guards_status_writes_json_and_live_owner() {
         "normal status",
     );
 }
+
+#[test]
+fn move_aside_uses_incrementing_suffix_on_collision() {
+    use libra::command::init_conversion::{aside_path, move_aside};
+    let root = tempfile::tempdir().expect("tempdir");
+    let storage = root.path().join(".libra");
+    fs::create_dir_all(&storage).expect("storage");
+    fs::write(storage.join("marker"), "x").unwrap();
+    let first = aside_path(&storage);
+    fs::create_dir_all(&first).expect("first aside");
+    let moved = move_aside(&storage).expect("move aside");
+    assert_eq!(
+        moved,
+        std::path::PathBuf::from(format!("{}-1", first.display()))
+    );
+    assert!(!storage.exists());
+    assert!(moved.join("marker").exists());
+}

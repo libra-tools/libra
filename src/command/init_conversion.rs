@@ -360,7 +360,19 @@ pub fn aside_path(storage_root: &Path) -> PathBuf {
 
 /// Move an interrupted conversion's storage root aside, returning the new path.
 pub fn move_aside(storage_root: &Path) -> std::io::Result<PathBuf> {
-    let target = aside_path(storage_root);
+    let base = aside_path(storage_root);
+    let mut target = base.clone();
+    let mut suffix = 1u32;
+    while target.exists() {
+        target = PathBuf::from(format!("{}-{suffix}", base.display()));
+        suffix = suffix.saturating_add(1);
+        if suffix > 10_000 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "too many existing conversion aside directories",
+            ));
+        }
+    }
     fs::rename(storage_root, &target)?;
     Ok(target)
 }
