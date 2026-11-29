@@ -297,7 +297,15 @@ pub(crate) async fn collect_raw_show_ref_entries(
             // remote-tracking branches. Resolve it to the target branch so
             // `show-ref --verify refs/remotes/<remote>/HEAD` observes the same
             // ref that `for-each-ref` and `remote set-head` expose.
-            if let Some(Head::Branch(target)) = Head::remote_current(&remote.name).await {
+            let remote_head = Head::remote_current_result(&remote.name)
+                .await
+                .map_err(|error| {
+                    show_ref_branch_store_error(
+                        &format!("resolve remote HEAD for '{}'", remote.name),
+                        error,
+                    )
+                })?;
+            if let Some(Head::Branch(target)) = remote_head {
                 let target_ref = remote_refname(&remote.name, &target);
                 if let Some(branch) = branches
                     .iter()

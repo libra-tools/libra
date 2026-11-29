@@ -2924,3 +2924,90 @@ async fn test_for_each_ref_worktreepath_across_worktrees() {
         "main reports the main worktree path: {s:?}"
     );
 }
+
+// issues/541 URM-04: a corrupt cached remote HEAD is a contextual error, not a panic.
+#[test]
+fn urm04_corrupt_remote_head_error() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let repo = tempdir().unwrap();
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], p, &env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "a@b.c"], p, &env),
+        "email",
+    );
+    fs::write(p.join("a.txt"), "a\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c"], p, &env),
+        "commit",
+    );
+    let oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "origin", "https://example.com/r.git"],
+            p,
+            &env,
+        ),
+        "remote add",
+    );
+
+    let run_sql = |sql: &str| {
+        let url = format!(
+            "sqlite://{}?mode=rw",
+            p.join(".libra").join("libra.db").display()
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut opts = sea_orm::ConnectOptions::new(url);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                sql.to_string(),
+            ))
+            .await
+            .expect("sql");
+            db.close().await.ok();
+        });
+    };
+    run_sql(&format!(
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('main', 'Branch', '{oid}', 'origin')"
+    ));
+    run_sql(
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('main', 'Head', NULL, 'origin')",
+    );
+
+    let normal = run_libra_command_with_env(&["for-each-ref", "--remotes"], p, &env);
+    assert_cli_success(&normal, "normal symbolic remote HEAD");
+    assert!(String::from_utf8_lossy(&normal.stdout).contains("refs/remotes/origin/HEAD"));
+
+    run_sql(
+        "UPDATE reference SET `name` = NULL, `commit` = 'not-an-oid' WHERE `kind` = 'Head' AND `remote` = 'origin'",
+    );
+    let corrupt = run_libra_command_with_env(&["for-each-ref", "--remotes"], p, &env);
+    assert!(!corrupt.status.success(), "corrupt remote HEAD must fail");
+    let stderr = String::from_utf8_lossy(&corrupt.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(stderr.contains("remote HEAD"), "{stderr}");
+
+    run_sql("DELETE FROM reference WHERE `kind` = 'Head' AND `remote` = 'origin'");
+    let missing = run_libra_command_with_env(&["for-each-ref", "--remotes"], p, &env);
+    assert_cli_success(&missing, "missing remote HEAD");
+    assert!(!String::from_utf8_lossy(&missing.stdout).contains("refs/remotes/origin/HEAD"));
+}
