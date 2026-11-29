@@ -3053,6 +3053,20 @@ async fn fetch_repository_with_result_reusing(
     set_wire_hash_kind(discovery.hash_kind);
 
     if discovery.refs.is_empty() {
+        // A single-branch request names one exact ref; an empty advertisement
+        // means that ref is absent, so `pull`/`fetch` must report Git's
+        // `couldn't find remote ref` instead of silently succeeding. Wildcard
+        // refspecs keep the historical "nothing to do" behavior.
+        if single_branch
+            && let Some(requested) = branch.as_deref()
+            && !requested.contains('*')
+            && !requested.contains(':')
+        {
+            return Err(FetchError::RemoteBranchNotFound {
+                branch: short_remote_ref(requested).to_string(),
+                remote: remote_config.name.clone(),
+            });
+        }
         tracing::debug!("fetch skipped because remote has no refs");
         // Conservatively skip pruning when the remote advertises no refs at all
         // (a transient/broken advertisement) so a single empty response cannot

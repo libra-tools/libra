@@ -807,14 +807,19 @@ async fn resolve_pull_target(
                 .ok()
                 .flatten()
                 .ok_or_else(|| PullError::RemoteNotFound(branch_config.remote.clone()))?;
+            // `branch.<name>.merge` is a full ref (`refs/heads/main`). The
+            // fetch phase takes a short branch name, and the tracking ref must
+            // be `refs/remotes/<remote>/main`, not a doubled full ref.
+            let remote_branch = branch_config
+                .merge
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&branch_config.merge)
+                .to_string();
             Ok(ResolvedPullTarget {
+                upstream: format!("{}/{}", branch_config.remote, remote_branch),
+                merge_target: format!("refs/remotes/{}/{}", branch_config.remote, remote_branch),
+                remote_branch,
                 branch,
-                upstream: format!("{}/{}", branch_config.remote, branch_config.merge),
-                merge_target: format!(
-                    "refs/remotes/{}/{}",
-                    branch_config.remote, branch_config.merge
-                ),
-                remote_branch: branch_config.merge,
                 remote_config,
             })
         }

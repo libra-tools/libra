@@ -1903,6 +1903,104 @@ async fn test_pull_missing_remote_ref_diagnostic() {
 
 #[tokio::test]
 #[serial(cwd)]
+async fn test_pull_existing_branch_still_merges() {
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    git(
+        &["init", "--bare", remote_dir.to_str().unwrap()],
+        temp_root.path(),
+    );
+    git(
+        &["init", "-b", "main", work_dir.to_str().unwrap()],
+        temp_root.path(),
+    );
+    git(&["config", "user.name", "Libra Tester"], &work_dir);
+    git(&["config", "user.email", "tester@example.com"], &work_dir);
+    fs::write(work_dir.join("README.md"), "one\n").unwrap();
+    git(&["add", "."], &work_dir);
+    git(&["commit", "-m", "one"], &work_dir);
+    git(&["push", remote_dir.to_str().unwrap(), "main"], &work_dir);
+
+    let clone_dir = temp_root.path().join("cloned");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                remote_dir.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
+            ],
+            temp_root.path(),
+        ),
+        "clone remote",
+    );
+
+    fs::write(work_dir.join("README.md"), "two\n").unwrap();
+    git(&["add", "."], &work_dir);
+    git(&["commit", "-m", "two"], &work_dir);
+    git(&["push", remote_dir.to_str().unwrap(), "main"], &work_dir);
+
+    let pulled = run_libra_command(&["pull", "origin", "main"], &clone_dir);
+    assert_cli_success(&pulled, "pull existing branch");
+    let subject = run_libra_command(&["log", "-1", "--format=%s"], &clone_dir);
+    assert_cli_success(&subject, "log after pull");
+    assert!(
+        String::from_utf8_lossy(&subject.stdout).contains("two"),
+        "M3: existing branch pull advances the clone: {}",
+        String::from_utf8_lossy(&subject.stdout)
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_pull_deleted_upstream_branch_diagnostic() {
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    git(
+        &["init", "--bare", remote_dir.to_str().unwrap()],
+        temp_root.path(),
+    );
+    git(
+        &["init", "-b", "main", work_dir.to_str().unwrap()],
+        temp_root.path(),
+    );
+    git(&["config", "user.name", "Libra Tester"], &work_dir);
+    git(&["config", "user.email", "tester@example.com"], &work_dir);
+    fs::write(work_dir.join("README.md"), "one\n").unwrap();
+    git(&["add", "."], &work_dir);
+    git(&["commit", "-m", "one"], &work_dir);
+    git(&["push", remote_dir.to_str().unwrap(), "main"], &work_dir);
+
+    let clone_dir = temp_root.path().join("cloned");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                remote_dir.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
+            ],
+            temp_root.path(),
+        ),
+        "clone remote",
+    );
+    git(
+        &["push", remote_dir.to_str().unwrap(), ":refs/heads/main"],
+        &work_dir,
+    );
+
+    let out = run_libra_command(&["pull"], &clone_dir);
+    assert!(!out.status.success(), "M4: bare pull must fail");
+    let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003");
+    assert!(
+        stderr.contains("couldn't find remote ref main"),
+        "M4: deleted upstream diagnostic, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
 async fn test_pull_with_local_upstream_remote_dot() {
     let repo = create_committed_repo_via_cli();
     let p = repo.path();
