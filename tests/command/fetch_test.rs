@@ -2876,6 +2876,12 @@ async fn test_fetch_refmap_with_cli_refspec() {
         .is_none(),
         "U4: --refmap= creates no remote-tracking ref"
     );
+    let fetch_head = fs::read_to_string(repo_dir.join(".libra").join("FETCH_HEAD"))
+        .expect("U4: empty refmap still writes FETCH_HEAD");
+    assert!(
+        fetch_head.contains(&current_branch),
+        "U4: FETCH_HEAD records the requested branch: {fetch_head}"
+    );
 
     // A non-empty `--refmap=<spec>` drives the tracking destination instead of
     // the configured mapping.
@@ -2896,6 +2902,47 @@ async fn test_fetch_refmap_with_cli_refspec() {
             .expect("query origin/other")
             .is_some(),
         "U4: --refmap spec drives the tracking destination"
+    );
+
+    // U4: `--refmap=` composes with `--prune` without dropping the explicit
+    // destination and keeps the existing JSON key set; optional fields stay
+    // absent when empty.
+    let pruned = run_libra_command(
+        &[
+            "--json",
+            "fetch",
+            "--refmap=",
+            "--prune",
+            "origin",
+            current_branch.as_str(),
+        ],
+        &repo_dir,
+    );
+    assert_cli_success(&pruned, "U4: --refmap= with --prune");
+    let json = parse_json_stdout(&pruned);
+    let remote = &json["data"]["remotes"][0];
+    for key in [
+        "remote",
+        "url",
+        "refs_updated",
+        "objects_fetched",
+        "bytes_received",
+    ] {
+        assert!(
+            remote.get(key).is_some(),
+            "U5: existing JSON key {key}: {remote}"
+        );
+    }
+    assert!(
+        remote.get("pruned").is_none(),
+        "U5: optional empty fields stay absent: {remote}"
+    );
+    assert!(
+        Branch::find_branch_result("refs/remotes/origin/other", Some("origin"))
+            .await
+            .expect("query origin/other after prune")
+            .is_some(),
+        "U4: --refmap= --prune keeps the explicit destination"
     );
 }
 
@@ -2975,12 +3022,34 @@ async fn test_fetch_update_head_ok_allows_fetch_into_checked_out_branch() {
         "rejection should mention the checked-out branch"
     );
 
-    // With `--update-head-ok` the same fetch succeeds.
+    let remote_tip = Command::new("git")
+        .args([
+            "-C",
+            remote_dir.to_str().unwrap(),
+            "rev-parse",
+            &format!("refs/heads/{current}"),
+        ])
+        .output()
+        .expect("git rev-parse remote tip");
+    assert!(remote_tip.status.success());
+    let remote_tip = String::from_utf8_lossy(&remote_tip.stdout)
+        .trim()
+        .to_string();
+
+    // With `--update-head-ok` the same fetch succeeds and moves the
+    // checked-out branch ref.
     let ok = run_libra_command(
         &["fetch", "--update-head-ok", "origin", full.as_str()],
         &repo_dir,
     );
     assert_cli_success(&ok, "fetch --update-head-ok into checked-out branch");
+    let local_tip = run_libra_command(&["rev-parse", &format!("refs/heads/{current}")], &repo_dir);
+    assert_cli_success(&local_tip, "read checked-out branch after fetch");
+    assert_eq!(
+        String::from_utf8_lossy(&local_tip.stdout).trim(),
+        remote_tip,
+        "U3: --update-head-ok updates the checked-out branch ref"
+    );
 }
 
 #[tokio::test]
