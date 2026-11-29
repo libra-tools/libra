@@ -250,7 +250,7 @@ fn has_live_redb_writer_lock(path: &Path) -> bool {
     if rc != 0 {
         return false;
     }
-    i32::from(lock.l_type) != libc::F_UNLCK
+    i64::from(lock.l_type) != i64::from(libc::F_UNLCK)
 }
 
 #[cfg(not(unix))]
