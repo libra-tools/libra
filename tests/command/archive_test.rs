@@ -1346,3 +1346,102 @@ fn archive_issue1059_compressed_long_paths() {
         );
     }
 }
+
+#[test]
+fn archive_directory_virtual_file_list_and_unsupported() {
+    let repo = create_archive_test_repo();
+    let p = repo.path();
+
+    let list = run_libra_command(&["archive", "--list"], p);
+    assert_cli_success(&list, "archive list");
+    assert_eq!(
+        String::from_utf8_lossy(&list.stdout),
+        "tar\ntar.gz\ntgz\ntar.bz2\ntbz2\ntbz\nzip\n"
+    );
+
+    let output = run_libra_command(
+        &[
+            "archive",
+            "--add-virtual-file=VIRTUAL.txt:hello virtual",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&output, "archive --add-virtual-file");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("VIRTUAL.txt") && text.contains("hello virtual"));
+
+    // The tar stream carries an explicit directory entry for `src/`.
+    assert!(is_tar(&output.stdout));
+    let mut directory = false;
+    for block in output.stdout.as_chunks::<512>().0 {
+        if block.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let name_end = block.iter().position(|byte| *byte == 0).unwrap_or(100);
+        let name = &block[..name_end];
+        let entry_type = block[156];
+        if (name == b"src/" || name == b"src") && entry_type == b'5' {
+            directory = true;
+        }
+    }
+    assert!(
+        directory,
+        "tar must contain an explicit src/ directory entry"
+    );
+
+    let unsafe_path =
+        run_libra_command(&["archive", "--add-virtual-file=../escape:bad", "HEAD"], p);
+    assert!(!unsafe_path.status.success(), "path traversal must fail");
+
+    let remote = run_libra_command(&["archive", "--remote=origin", "HEAD"], p);
+    assert_eq!(remote.status.code(), Some(128));
+    let (_, report) = parse_cli_error_stderr(&remote.stderr);
+    assert_eq!(report.error_code, "LBR-UNSUPPORTED-001");
+    let exec = run_libra_command(&["archive", "--exec=git-upload-archive", "HEAD"], p);
+    assert_eq!(exec.status.code(), Some(128));
+}
+
+#[test]
+fn archive_worktree_attributes_uses_uncommitted_attribute_file() {
+    let repo = create_archive_test_repo();
+    let p = repo.path();
+    fs::write(p.join(".gitattributes"), "secret.txt export-ignore\n").unwrap();
+    fs::write(p.join("secret.txt"), "secret\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "secret.txt"], p),
+        "add attrs",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "attrs", "--no-verify"], p),
+        "commit attrs",
+    );
+    fn tar_names(data: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        for block in data.as_chunks::<512>().0 {
+            if block.iter().all(|byte| *byte == 0) {
+                break;
+            }
+            let end = block.iter().position(|byte| *byte == 0).unwrap_or(100);
+            names.push(String::from_utf8_lossy(&block[..end]).into_owned());
+        }
+        names
+    }
+    let without = run_libra_command(&["archive", "HEAD"], p);
+    assert_cli_success(&without, "archive committed attrs");
+    assert!(
+        !tar_names(&without.stdout)
+            .iter()
+            .any(|name| name == "secret.txt"),
+        "committed export-ignore excludes secret.txt"
+    );
+    fs::write(p.join(".gitattributes"), "").unwrap();
+    let with = run_libra_command(&["archive", "--worktree-attributes", "HEAD"], p);
+    assert_cli_success(&with, "archive --worktree-attributes");
+    assert!(
+        tar_names(&with.stdout)
+            .iter()
+            .any(|name| name == "secret.txt"),
+        "worktree attributes must override the archived attribute file"
+    );
+}

@@ -55,8 +55,8 @@ flowchart TD
 | ✅ 已实现 | `-0`..`-9` / 压缩级别 | 以 `--compression-level <0-9>` 公开（clap 无法建模裸 `-N` 数字旗标）。`create_archive` 把级别传入 gzip/bzip2/zip 写入器（plain tar 忽略；bzip2 0→1）。带集成测试 `archive_compression_level_affects_output`（level 9 < level 0）。 |
 | ✅ 已实现 | `-v` / `--verbose`（向 stderr 报告进度） | 已实现：在 `execute_safe` 写归档前，按归档条目顺序把每个（应用 `--prefix` 后的）路径打印到 stderr，对齐 `git archive -v`；归档字节仍走 `-o`/stdout，verbose 不污染 stdout。带集成测试（`test_archive_verbose_lists_paths_on_stderr`）。 |
 | ✅ 已实现 | `--mtime <time>` + 缺省 mtime=committer 时间 | 此前所有条目 mtime 硬编码为 `0`（epoch，归档显示 1970/zip 1980）——**与 Git 不符的 bug**。现 `resolve_entries` 返回归档 commit 的 `committer.timestamp`，`execute_safe` 解析有效 mtime：`--mtime` 给定时经 `log::date_parser::parse_date`（与 `--since`/`--until` 同格式：`YYYY-MM-DD`/RFC3339/相对/Unix 时间戳；解析失败→`CliInvalidArguments`/129），否则用 committer 时间。该 i64 经 `create_archive` 透传到 tar（`header.set_mtime(mtime.max(0) as u64)`，负值即 pre-1970 钳到 0）与 zip（`zip_datetime` 用 chrono 把 Unix 秒转 `zip::DateTime`，MS-DOS 1980-2107 之外回落 zip epoch）写入器；gz/bz2 复用 tar 写入器。带集成测试（`archive_default_mtime_uses_commit_committer_time`、`archive_mtime_flag_overrides_entry_time`、`archive_mtime_rejects_invalid_value`）。 |
-| Git flag | `--remote=<repo>` / `--exec=<cmd>`（从远端取归档） | 未公开；依赖 `upload-archive` 协议，需打通 `src/internal/protocol`，协议层改造。 |
-| ✅ 已实现 | `.gitattributes` / `.libra_attributes` 的 `export-ignore` 属性过滤 | `resolve_entries` 后先读取被归档 tree 内的 attributes blob，经 `utils::tree_attributes::ExportIgnoreMatcher` 过滤归档条目；未提交工作树 attributes 不影响既有 `TREEISH` 的归档；`export-subst` 仍未实现。带 compat 测试 `compat_ignore_attributes_sources::attributes_sources_feed_check_attr_lfs_diff_and_archive`。 |
+| Git flag | `--remote=<repo>` / `--exec=<cmd>`（从远端取归档） | 已公开为稳定 `LBR-UNSUPPORTED-001` 诊断；不实现 `upload-archive` 协议。 |
+| ✅ 已实现 | `.gitattributes` / `.libra_attributes` 的 `export-ignore` 属性过滤 | `resolve_entries` 后先读取被归档 tree 内的 attributes blob，经 `utils::tree_attributes::ExportIgnoreMatcher` 过滤归档条目；`--worktree-attributes` 改用工作树根属性文件；`export-subst` 仍未实现。带 compat 测试 `compat_ignore_attributes_sources::attributes_sources_feed_check_attr_lfs_diff_and_archive`。 |
 | 行为差异 | `.gitattributes` 的 `export-subst` 属性展开 | 未实现；按对象内容属性处理设计后再评估。 |
 | 兼容矩阵 | `COMPATIBILITY.md` 已登记该命令。 | 已纳入用户可见兼容矩阵和矩阵守卫。 |
 | CLI 接入 | `src/cli.rs::Commands::Archive` 已公开。 | 已接入 CLI；后续扩展参数时同步文档、矩阵和测试。 |
@@ -67,3 +67,5 @@ flowchart TD
 - 任何行为变更都要先核对实现源码，再同步 `COMPATIBILITY.md`、`docs/commands/<cmd>.md` 和相关测试。
 - 新增 Git 兼容参数时必须明确 tier、错误码、JSON/机器输出契约和回归测试。
 - 若决定发布该命令，最小闭环是：CLI 变体、`src/command/mod.rs` 导出、dispatch、用户文档、兼容矩阵和测试。
+
+- 2026-11-29（MX-10）：tar/zip 写入显式目录条目；`--list` 增加 `tgz`/`tbz2`/`tbz` 并对齐顺序；新增 `--add-virtual-file`、`--worktree-attributes`，`--remote/--exec` 稳定拒绝。
