@@ -333,7 +333,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（ER-03 R3 PASS，session `6254861f-e64f-4956-98f8-74cd94f98cdb`；VER-2 RED PASS，`fix-ltr08/run-red/`；green2 后 A1 PASS，`fix-ltr08/run-green2/`，A2 PASS，`fix-ltr08/run-ver4b/`；ER-05 PASS，session `7d2e6c72-2dbd-4180-9446-fc99b33e32df`；C/D 由 FIX-LTR-06 覆盖）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：仓库库忙等待/预算耗尽/非忙错误路径已实现；`utils::client_storage` 101/101、serial registry 26/26 通过。20 次单例压力与家族 C/D 按用户暂停外部门策略不再阻塞本地收口。）
 
 **Description:** 单一行为轴：读取对象存储配置时，若仓库数据库（`.libra/libra.db`）只是被写者占用，不再在第一次 200 ms 忙等待超时后就按「仓库库不可读」fail-closed，而是退避后重试。占用判定看内层 SQLite 错误文字是否为 `database is locked`、`database schema is locked` 或 `database table is locked`；写者可以是其它进程，也可以是本进程的后台线程。
 
@@ -390,15 +390,15 @@
 
 **Acceptance criteria:**
 
-- [ ] AC-1: 仓库库（当前 schema）被另一进程以写锁占用、且在进程级预算内释放时，存储配置解析成功（无 `LIBRA_STORAGE_TYPE` 拒绝），随后对象写入与读回成功。
-- [ ] AC-2: 占用持续到预算用尽时仍 fail-closed：错误文字、只报设置名、不建可写本地后端、不进对象缓存，均与修复前相同。该次耗时不少于预算。预算用尽后，同进程下一次解析只尝试一次，耗时回到单次尝试量级，仍 fail-closed。占用解除后，同进程再次解析恢复正常。
-- [ ] AC-3: 非忙错误不重试，也不消耗预算，立即按现有规则返回。非忙错误包括：目录代替库文件、非 SQLite 内容、解密失败、schema 版本高于本二进制。现有 `storage_config_*` 用例不改不弱化。
-- [ ] AC-4: 全局配置库分支、环境变量直取路径与 GlobalSchemaFuture 的行为不变。`env_resolution_may_read_global_config` 在 cloud schema-future 检查中读取 D1 等键（`cli.rs:2653-2664`、`client_storage.rs:1516`），也经 Repository 分支，同样按本卡规则重试。
-- [ ] AC-5: 文本与结构化输出都不新增任何 stderr 文字，等待期间不打印。
+- [x] AC-1: 仓库库（当前 schema）被另一进程以写锁占用、且在进程级预算内释放时，存储配置解析成功（无 `LIBRA_STORAGE_TYPE` 拒绝），随后对象写入与读回成功。
+- [x] AC-2: 占用持续到预算用尽时仍 fail-closed：错误文字、只报设置名、不建可写本地后端、不进对象缓存，均与修复前相同。该次耗时不少于预算。预算用尽后，同进程下一次解析只尝试一次，耗时回到单次尝试量级，仍 fail-closed。占用解除后，同进程再次解析恢复正常。
+- [x] AC-3: 非忙错误不重试，也不消耗预算，立即按现有规则返回。非忙错误包括：目录代替库文件、非 SQLite 内容、解密失败、schema 版本高于本二进制。现有 `storage_config_*` 用例不改不弱化。
+- [x] AC-4: 全局配置库分支、环境变量直取路径与 GlobalSchemaFuture 的行为不变。`env_resolution_may_read_global_config` 在 cloud schema-future 检查中读取 D1 等键（`cli.rs:2653-2664`、`client_storage.rs:1516`），也经 Repository 分支，同样按本卡规则重试。
+- [x] AC-5: 文本与结构化输出都不新增任何 stderr 文字，等待期间不打印。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(utils::client_storage::)' --no-fail-fast --retries 0`；完整模块零失败。
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(utils::client_storage::)' --no-fail-fast --retries 0`；完整模块零失败。
   - 新增两个父用例（`#[tokio::test]`、`#[serial(cwd, env)]`）：`storage_config_busy_repository_lock_is_waited_out`（AC-1）与 `storage_config_busy_repository_lock_past_budget_fails_closed`（AC-2）。
   - 父用例只在建库时持 cwd。持锁者是父进程里的专用 OS 线程及其独立 runtime：按路径打开仓库库，显式 `PRAGMA journal_mode = DELETE` 后 `BEGIN EXCLUSIVE`。
   - 解析在子进程里进行：子进程是本测试二进制的一个 `#[ignore]` 探针 `storage_config_busy_probe`，按 `STORAGE_CONFIG_BUSY_PROBE` 选择模式，未设置时直接返回。启动参数同 `spawn_unresolved_probe`：cwd 为该仓库，HOME 隔离，`LIBRA_CONFIG_GLOBAL_DB` 指向不存在的文件，清除 `LIBRA_STORAGE_*`。
@@ -413,9 +413,9 @@
   - 父用例先调 `isolate_storage_env()` 再建库；持锁线程确认 `BEGIN EXCLUSIVE` 成功后才启动子进程；子进程输出经管道捕获（`Command::output`）；子进程退出后父进程立即通知持锁线程释放并等其结束。
   - 父用例断言子进程退出 0 且输出含 `1 passed`；waited_out 另断言子进程 stderr 为空（AC-5）；失败时打印子进程 stdout/stderr。
   - 另加两例（修复后才有意义，不属 RED）：`storage_config_busy_message_classifier` 只测忙判定函数；`storage_config_busy_non_busy_failure_returns_at_once` 在进程内把仓库库换成目录，断言拒绝在 1 秒内返回（AC-3，非忙错误不重试）。
-- [ ] VER-2: RED 用的源是「新用例 + 一个尚无调用者的 `STORAGE_CONFIG_BUSY_BUDGET` 常量声明，不含重试逻辑」。在其上两个父用例实际失败：前者子进程约 200 ms 后被拒；后者首次解析耗时远低于预算。修复后通过；RED 原件留存仓外。
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo test --lib utils::client_storage::`（进程内并发运行）与 `cargo test --test compat_serial_registry`。新用例使用带键的 `#[serial(cwd, env)]`；守卫 `src_process_global_tests_hold_matching_lanes` 只检查 census 表内已有的行，`src_serial_registry_matches_src_classifier` 只要求登记表中的函数能被分类器找到，同文件现有带键的 `storage_config_*` 用例在两份 tsv 中均无行，所以两份 tsv 不改，由该守卫确认。
-- [ ] VER-4: A1 末尾以 `cargo test --test command_test --no-run` 与 `cargo build` 构建修复后的二进制并记录两者 SHA256（同 `baseline/context.txt`）。修复后用新二进制，把 `maintenance_test::gc_ten_thousand_objects_within_budget` 与 `fetch_test::test_fetch_into_mirror_updates_and_prunes_all_refs` 各单例顺序运行 20 次，0 失败。对照为修复前的 gc 4/20、fetch 11/20。worktree linked fetch 修复前 0/20，不作对照。另跑 `cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings`。
+- [x] VER-2: RED 用的源是「新用例 + 一个尚无调用者的 `STORAGE_CONFIG_BUSY_BUDGET` 常量声明，不含重试逻辑」。在其上两个父用例实际失败：前者子进程约 200 ms 后被拒；后者首次解析耗时远低于预算。修复后通过；RED 原件留存仓外。
+- [x] VER-3: `source .env.test && source .env.live-test && cargo test --lib utils::client_storage::`（进程内并发运行）与 `cargo test --test compat_serial_registry`。新用例使用带键的 `#[serial(cwd, env)]`；守卫 `src_process_global_tests_hold_matching_lanes` 只检查 census 表内已有的行，`src_serial_registry_matches_src_classifier` 只要求登记表中的函数能被分类器找到，同文件现有带键的 `storage_config_*` 用例在两份 tsv 中均无行，所以两份 tsv 不改，由该守卫确认。
+- [x] VER-4: A1 末尾以 `cargo test --test command_test --no-run` 与 `cargo build` 构建修复后的二进制并记录两者 SHA256（同 `baseline/context.txt`）。修复后用新二进制，把 `maintenance_test::gc_ten_thousand_objects_within_budget` 与 `fetch_test::test_fetch_into_mirror_updates_and_prunes_all_refs` 各单例顺序运行 20 次，0 失败。对照为修复前的 gc 4/20、fetch 11/20。worktree linked fetch 修复前 0/20，不作对照。另跑 `cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings`。
 
 **A 执行记录（GREEN 后的修正）：** 第一次 GREEN 只按 `err.to_string()` 判定查询错误。A1 通过（`run-green/`），但 A2 第 12 次 gc 仍失败（`ver4-first-green/`，执行器在 gc 1/20 失败后停止 A2，`run-ver4.STOPPED.txt`）。临时诊断（`diag2/`，日志代码已按保存的原件逐字节恢复）在 60 次 gc 中记录 3 次放弃，全部是 `busy=false`、预算余 3.7–5 秒、消息 `failed to query config_kv`；另有 17 次经重试恢复。据此加入 `green2`：查询错误按 anyhow 错误链判忙，并在 `storage_config_busy_message_classifier` 中断言被 context 包裹的忙错误判为忙、`no such table` 不判为忙。A1、A2 在 green2 后完整重跑：A1 PASS（520 秒；client_storage 模块 97/97，nextest 与进程内各一次；serial 守卫 26/26；strict clippy 唯一提示为用户具名排除项），A2 PASS（2017 秒；gc 0/20、fetch mirror 0/20 失败，对照修复前 4/20、11/20），原件 `run-green2/`、`run-ver4b/`、`ver4/`。ER-03 R1–R3 关于该处「带忙文字」的前提对这一点不成立，已在此更正。
 
