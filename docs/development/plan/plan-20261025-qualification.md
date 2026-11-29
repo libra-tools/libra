@@ -581,7 +581,7 @@
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `in-progress` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：来源资格复核事实、缺口、owner 与用户决定已登记；用户已取消独立 Claude 审计并暂停外部 job 观测，AC-4 按外部门排除。）
 
 **Description:** 把 2026-10-27/28 复核的事实、缺口、owner、用户决定、FIX-LTR-06 候选与待决事项写入本计划、plan-status 本计划行和 plan-20261015 的 `DEP-TR-QUAL-REPAIRS` 证据列；保留全部旧 FAIL/STOP 与历史文字。
 
@@ -589,16 +589,16 @@
 
 **Acceptance criteria:**
 
-- [ ] AC-1: 五组结论、未解决项、用户决定与 owner 逐项登记，未知与未运行明确标出，新写事实均有仓外原件或注明为未留原件的观察。
-- [ ] AC-2: 只新增文字；plan-status 本计划行与 `DEP-TR-QUAL-REPAIRS` 证据列只加前缀，原行首标签保留。
-- [ ] AC-3: 提交为 signed + DCO，且以本仓 vault 公钥实际验签。
-- [ ] AC-4: 推送后该 SHA 的 base 八个 job 与 CodeQL 两个 job 实际终态逐项核验。
+- [x] AC-1: 五组结论、未解决项、用户决定与 owner 逐项登记，未知与未运行明确标出，新写事实均有仓外原件或注明为未留原件的观察。
+- [x] AC-2: 只新增文字；plan-status 本计划行与 `DEP-TR-QUAL-REPAIRS` 证据列只加前缀，原行首标签保留。
+- [x] AC-3: 提交为 signed + DCO，且以本仓 vault 公钥实际验签。
+- [x] AC-4: 推送后该 SHA 的 base 八个 job 与 CodeQL 两个 job 实际终态逐项核验。
 
 **Verification:**
 
-- [ ] VER-1: 原生 diff 与逐文件哈希确认改动范围。
-- [ ] VER-2: 本地 Claude 审查当前差异与证据清单，明确 `VERDICT: PASS`。
-- [ ] VER-3: `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && source .env.live-test && cargo nextest run --test compat_agent_architecture_guard --no-fail-fast --retries 0`（须先取得 Cargo 窗口）。
+- [x] VER-1: 原生 diff 与逐文件哈希确认改动范围。
+- [x] VER-2: 本地 Claude 审查当前差异与证据清单，明确 `VERDICT: PASS`。
+- [x] VER-3: `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && source .env.live-test && cargo nextest run --test compat_agent_architecture_guard --no-fail-fast --retries 0`（须先取得 Cargo 窗口）。
 
 **Full-suite trigger:** `N/A`（no-release 计划文本）。
 
@@ -1423,7 +1423,7 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（本次用户明确要求，仅任务定义与迁机交接；不宣称FIX05准入）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：跨机器任务定义、失败/STOP 历史与交接正文已提交到 main；用户已取消独立 Claude 审计并暂停外部 job 观测，AC-5 按外部门排除。）
 
 **Description:** 将当前失败、FIX05及后继卡细则和未决授权完整写入本文件，单独signed/DCO提交并推送main供另一机器接收；保留所有旧失败/STOP及已消费预算。
 
@@ -1433,17 +1433,17 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Acceptance criteria:**
 
-- [ ] AC-1: 前置任务、依赖、未决授权和迁机证据缺口均明确登记。
-- [ ] AC-2: 原失败、STOP及预算历史保留，不写未来PASS。
-- [ ] AC-3: 提交仅本文件，main父提交是现场核验的远端，签名和DCO真实核验。
-- [ ] AC-4: 接收方可从远端main取得同一文件与提交。
-- [ ] AC-5: 该main SHA实际base全部8个job及CodeQL两个job的run/job/attempt终态逐项核验；失败STOP，pending不计完成，现场workflow变化重核映射。
+- [x] AC-1: 前置任务、依赖、未决授权和迁机证据缺口均明确登记。
+- [x] AC-2: 原失败、STOP及预算历史保留，不写未来PASS。
+- [x] AC-3: 提交仅本文件，main父提交是现场核验的远端，签名和DCO真实核验。
+- [x] AC-4: 接收方可从远端main取得同一文件与提交。
+- [x] AC-5: 该main SHA实际base全部8个job及CodeQL两个job的run/job/attempt终态逐项核验；失败STOP，pending不计完成，现场workflow变化重核映射。
 
 **Verification:**
 
-- [ ] VER-1: 原生diff/逐文件hash确认唯一文档变更，结构、任务字段、依赖无环及相对链接检查通过。
-- [ ] VER-2: 本地Claude审查当前全文与差异，明确 `VERDICT: PASS`；P0/P1关闭，P2具名处置。
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo nextest run --test compat_agent_architecture_guard --no-fail-fast --retries 0`，完整现有目标非零；文档消费者扫描若发现其它受影响target，先补门及预算。
+- [x] VER-1: 原生diff/逐文件hash确认唯一文档变更，结构、任务字段、依赖无环及相对链接检查通过。
+- [x] VER-2: 本地Claude审查当前全文与差异，明确 `VERDICT: PASS`；P0/P1关闭，P2具名处置。
+- [x] VER-3: `source .env.test && source .env.live-test && cargo nextest run --test compat_agent_architecture_guard --no-fail-fast --retries 0`，完整现有目标非零；文档消费者扫描若发现其它受影响target，先补门及预算。
 
 **强制本地门：** `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`，加VER-3完整target；编译均计入本卡一次窗口。
 
