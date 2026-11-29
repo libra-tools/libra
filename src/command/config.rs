@@ -597,19 +597,26 @@ impl ScopedConfig {
         scope: ConfigScope,
         key: &str,
     ) -> Result<Vec<ConfigKvEntry>, String> {
-        match Self::resolve_write_backend(scope).await? {
-            ScopedConfigBackend::Redb(store) | ScopedConfigBackend::Sqlite(Some(store)) => store
-                .get_all(key)
-                .await
-                .map(|rows| rows.into_iter().map(config_kv_entry_from_storage).collect())
-                .map_err(|error| error.to_string()),
-            ScopedConfigBackend::Sqlite(None) => {
+        match Self::resolve_read_backend(scope).await {
+            Ok(ScopedConfigBackend::Redb(store) | ScopedConfigBackend::Sqlite(Some(store))) => {
+                store
+                    .get_all(key)
+                    .await
+                    .map(|rows| rows.into_iter().map(config_kv_entry_from_storage).collect())
+                    .map_err(|error| error.to_string())
+            }
+            Ok(ScopedConfigBackend::Sqlite(None)) => {
                 let conn = Self::get_connection(scope).await?;
                 ConfigKv::select_set_replacement_with_conn(&conn, key)
                     .await
                     .map(|replacement| replacement.entries())
                     .map_err(|error| error.to_string())
             }
+            // If a global/system config store does not exist yet on disk, there
+            // are no existing entries to inherit encryption from; the subsequent
+            // write call will create and initialize the store.
+            Err(err) if err.starts_with("NOT_FOUND:") => Ok(Vec::new()),
+            Err(err) => Err(err),
         }
     }
 

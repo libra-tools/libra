@@ -18,7 +18,7 @@
 //! Search supports Git's revision navigation suffixes (`HEAD`, `~`, `^`).
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs,
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -1033,35 +1033,261 @@ fn flush_pending_object_index_batch(key: &Path) -> io::Result<()> {
 }
 
 async fn run_index_update_consumer(mut rx: Receiver<IndexUpdateMsg>) {
-    while let Some(msg) = rx.recv().await {
-        // Guard ensures decrement happens on drop (scope exit or panic).
-        let _guard = TaskGuard {
-            pending_counter: Arc::clone(&msg.pending_counter),
+    let mut pending_next: Option<IndexUpdateMsg> = None;
+    loop {
+        let first = match pending_next.take() {
+            Some(msg) => msg,
+            None => match rx.recv().await {
+                Some(msg) => msg,
+                None => break,
+            },
         };
 
-        // Catch one update's panic so the lane continues processing later
-        // durable markers instead of becoming permanently wedged.
-        let future = async {
-            #[cfg(test)]
-            if let Some(delay) = test_object_index_faults(&msg.db_path).consumer_delay {
-                tokio::time::sleep(delay).await;
-            }
-            match apply_queued_index_update(&msg).await {
-                Ok(()) => {}
-                Err(error) => {
-                    // ClientStorage::put registers the marker before queueing, so
-                    // terminal failure remains replayable after the foreground
-                    // command has already advanced refs or printed success.
-                    record_index_update_failure(&msg);
-                    tracing::warn!("Failed to update object index for {}: {}", msg.hash, error);
+        let mut batch = vec![first];
+        #[cfg(test)]
+        let defer_batching = test_object_index_faults(&batch[0].db_path)
+            .consumer_delay
+            .is_some();
+        #[cfg(not(test))]
+        let defer_batching = false;
+
+        if !defer_batching {
+            while batch.len() < INDEX_REPAIR_MARKER_BATCH {
+                match rx.try_recv() {
+                    Ok(next) if next.db_path == batch[0].db_path => batch.push(next),
+                    Ok(other) => {
+                        pending_next = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
                 }
+            }
+        }
+
+        // Guards ensure decrement happens on drop (scope exit or panic) for
+        // every message in the batch.
+        let _guards: Vec<TaskGuard> = batch
+            .iter()
+            .map(|msg| TaskGuard {
+                pending_counter: Arc::clone(&msg.pending_counter),
+            })
+            .collect();
+
+        // Catch panics so the lane continues processing later durable markers
+        // instead of becoming permanently wedged.
+        let future = async {
+            if batch.len() == 1 {
+                let msg = &batch[0];
+                #[cfg(test)]
+                if let Some(delay) = test_object_index_faults(&msg.db_path).consumer_delay {
+                    tokio::time::sleep(delay).await;
+                }
+                match apply_queued_index_update(msg).await {
+                    Ok(()) => {}
+                    Err(error) => {
+                        // ClientStorage::put registers the marker before queueing, so
+                        // terminal failure remains replayable after the foreground
+                        // command has already advanced refs or printed success.
+                        record_index_update_failure(msg);
+                        tracing::warn!("Failed to update object index for {}: {}", msg.hash, error);
+                    }
+                }
+            } else {
+                apply_queued_index_update_batch(&batch).await;
             }
         };
         let result = std::panic::AssertUnwindSafe(future).catch_unwind().await;
 
         if let Err(payload) = result {
-            record_index_update_failure(&msg);
+            for msg in &batch {
+                record_index_update_failure(msg);
+            }
             tracing::error!("Panic in background index update task: {:?}", payload);
+        }
+    }
+}
+
+async fn apply_queued_index_update_batch(batch: &[IndexUpdateMsg]) {
+    let db_path = batch[0].db_path.clone();
+
+    // Validate marker paths and collect deduplicated, deterministically sorted
+    // OID-shard lock paths so acquiring multiple shards in one batch can
+    // neither self-deadlock (same 4-hex shard) nor AB-BA deadlock across
+    // processes, while still avoiding the repository-wide generation lock.
+    let mut shard_paths = BTreeSet::new();
+    let mut lockable = Vec::with_capacity(batch.len());
+    for msg in batch {
+        let Some(marker_path) = msg.marker_path.as_deref() else {
+            record_index_update_failure(msg);
+            tracing::warn!(
+                "Failed to update object index for {}: queued object-index update has no durable repair marker",
+                msg.hash
+            );
+            continue;
+        };
+        match index_repair_lock_path(&msg.db_path, &msg.hash) {
+            Ok(lock_path) => {
+                shard_paths.insert(lock_path);
+                lockable.push((msg, marker_path));
+            }
+            Err(error) => {
+                record_index_update_failure(msg);
+                tracing::warn!(
+                    "Failed to resolve object-index repair shard lock for {}: {}",
+                    msg.hash,
+                    error
+                );
+            }
+        }
+    }
+
+    if lockable.is_empty() {
+        return;
+    }
+
+    let ordered_shards: Vec<PathBuf> = shard_paths.into_iter().collect();
+    let ownership_result = tokio::task::spawn_blocking(move || {
+        let mut guards = Vec::with_capacity(ordered_shards.len());
+        for lock_path in ordered_shards {
+            let identity = format!("shard {}", lock_path.display());
+            guards.push(acquire_index_repair_lock_file(
+                &lock_path,
+                &identity,
+                "queued_update_batch",
+            )?);
+        }
+        Ok::<Vec<ObjectIndexRepairLock>, io::Error>(guards)
+    })
+    .await;
+
+    let _ownership_guards = match ownership_result {
+        Ok(Ok(guards)) => guards,
+        Ok(Err(error)) => {
+            for (msg, _) in &lockable {
+                record_index_update_failure(msg);
+            }
+            tracing::warn!(
+                "Failed to acquire object-index repair shard locks for batch ({} objects): {}",
+                lockable.len(),
+                error
+            );
+            return;
+        }
+        Err(error) => {
+            for (msg, _) in &lockable {
+                record_index_update_failure(msg);
+            }
+            tracing::warn!(
+                "Object-index repair ownership task failed for batch ({} objects): {}",
+                lockable.len(),
+                error
+            );
+            return;
+        }
+    };
+
+    let mut live: Vec<(&IndexUpdateMsg, &Path)> = Vec::with_capacity(lockable.len());
+    for (msg, marker_path) in lockable {
+        match fs::symlink_metadata(marker_path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                live.push((msg, marker_path));
+            }
+            Ok(_) => {
+                record_index_update_failure(msg);
+                tracing::warn!(
+                    "Failed to update object index for {}: object-index repair marker is not a regular file: {}",
+                    msg.hash,
+                    marker_path.display()
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Already reconciled and retired by a replay owner while queued.
+            }
+            Err(error) => {
+                record_index_update_failure(msg);
+                tracing::warn!(
+                    "Failed to inspect object-index repair marker '{}' for {}: {}",
+                    marker_path.display(),
+                    msg.hash,
+                    error
+                );
+            }
+        }
+    }
+
+    if live.is_empty() {
+        return;
+    }
+
+    let live_msgs: Vec<&IndexUpdateMsg> = live.iter().map(|(msg, _)| *msg).collect();
+    if let Err(error) = update_object_index_msgs_batch(&db_path, &live_msgs).await {
+        for (msg, _) in &live {
+            record_index_update_failure(msg);
+        }
+        tracing::warn!(
+            "Failed to batch-update {} object_index row(s) in {}: {}",
+            live.len(),
+            db_path.display(),
+            error
+        );
+        return;
+    }
+
+    // Retire every marker whose row just committed, syncing each unique parent
+    // directory at most once when `--sync-data` is enabled.
+    let mut parents_to_sync: BTreeMap<PathBuf, Vec<&IndexUpdateMsg>> = BTreeMap::new();
+    let sync_data = crate::utils::atomic_write::sync_data_enabled();
+    for (msg, marker_path) in &live {
+        #[cfg(test)]
+        if test_object_index_faults(&db_path).marker_retirement_failure {
+            record_index_update_failure(msg);
+            tracing::warn!(
+                "Object index updated for {}, but its repair marker '{}' could not be retired: injected object-index repair marker retirement failure",
+                msg.hash,
+                marker_path.display()
+            );
+            continue;
+        }
+        match fs::remove_file(marker_path) {
+            Ok(()) => {
+                if sync_data {
+                    if let Some(parent) = marker_path.parent() {
+                        parents_to_sync
+                            .entry(parent.to_path_buf())
+                            .or_default()
+                            .push(*msg);
+                    } else {
+                        record_index_update_failure(msg);
+                        tracing::warn!(
+                            "Object index repair marker has no parent directory: {}",
+                            marker_path.display()
+                        );
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                record_index_update_failure(msg);
+                tracing::warn!(
+                    "Object index updated for {}, but its repair marker '{}' could not be retired: {}",
+                    msg.hash,
+                    marker_path.display(),
+                    error
+                );
+            }
+        }
+    }
+
+    for (parent, msgs) in parents_to_sync {
+        if let Err(error) = crate::utils::atomic_write::fsync_parent_dir(&parent) {
+            for msg in msgs {
+                record_index_update_failure(msg);
+            }
+            tracing::warn!(
+                "Object index updated, but fsyncing marker directory '{}' failed: {}",
+                parent.display(),
+                error
+            );
         }
     }
 }
@@ -4575,11 +4801,11 @@ fn valid_index_repair_type(value: &str) -> bool {
 /// capture creates it only after its direct local object write succeeds.
 /// Payloads may subsequently be local, packed, alternate-backed, or remote-only;
 /// cloud sync remains responsible for reading and validating them before upload.
-async fn update_object_index_batch(
+async fn update_object_index_batch<T: std::borrow::Borrow<IndexUpdateMsg>>(
     db_conn: &DatabaseConnection,
     db_path: &Path,
     repo_id: &str,
-    updates: &[IndexUpdateMsg],
+    updates: &[T],
 ) -> Result<(), String> {
     if updates.is_empty() {
         return Ok(());
@@ -4592,6 +4818,7 @@ async fn update_object_index_batch(
     );
     let mut values = Vec::with_capacity(updates.len() * 5);
     for (index, update) in updates.iter().enumerate() {
+        let update = update.borrow();
         if index > 0 {
             sql.push_str(", ");
         }
@@ -4673,6 +4900,134 @@ async fn resolve_repo_id_for_index(db_conn: &DatabaseConnection) -> Result<Strin
             "Failed to resolve repo id for object index update: {err}"
         )),
     }
+}
+
+async fn update_object_index_msgs_batch(
+    db_path: &Path,
+    updates: &[&IndexUpdateMsg],
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if test_object_index_faults(db_path).update_failure {
+        return Err("injected object index update failure".to_string());
+    }
+
+    let mut last_err = None;
+    for attempt in 1..=INDEX_UPDATE_MAX_ATTEMPTS {
+        match update_object_index_msgs_batch_once(db_path, updates).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if attempt == INDEX_UPDATE_MAX_ATTEMPTS {
+                    last_err = Some(err);
+                    break;
+                }
+                tracing::debug!(
+                    db_path = %db_path.display(),
+                    batch_len = updates.len(),
+                    attempt,
+                    max_attempts = INDEX_UPDATE_MAX_ATTEMPTS,
+                    error = %err,
+                    "Retrying batched object index update after transient failure"
+                );
+                let delay_ms = 100 * attempt as u64;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "batched object index update failed".to_string()))
+}
+
+async fn update_object_index_msgs_batch_once(
+    db_path: &Path,
+    updates: &[&IndexUpdateMsg],
+) -> Result<(), String> {
+    let backend = match db_path.parent() {
+        Some(storage_dir) if crate::storage::runtime::has_redb_storage_markers(storage_dir) => {
+            crate::storage::runtime::detect_repo_backend(storage_dir)
+                .map_err(|err| format!("failed to detect backend for object index update: {err}"))?
+        }
+        _ => crate::storage::StorageBackendKind::Sqlite,
+    };
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let storage_dir = db_path.parent().ok_or_else(|| {
+                format!(
+                    "cannot resolve repository storage directory for '{}'",
+                    db_path.display()
+                )
+            })?;
+            let config_store =
+                crate::storage::runtime::open_repo_config_store_read_only(storage_dir)
+                    .await
+                    .map_err(|err| {
+                        format!(
+                            "failed to open redb config store {}: {err}",
+                            storage_dir.display()
+                        )
+                    })?;
+            let repo_id =
+                crate::internal::config::ConfigKv::get_with_store(&*config_store, "libra.repoid")
+                    .await
+                    .map_err(|err| format!("failed to read libra.repoid: {err}"))?
+                    .filter(|entry| !entry.value.trim().is_empty())
+                    .map(|entry| entry.value)
+                    .unwrap_or_else(|| "unknown-repo".to_string());
+            let git_store = crate::storage::runtime::open_git_store_read_write(storage_dir)
+                .await
+                .map_err(|err| {
+                    format!(
+                        "failed to open redb git store {}: {err}",
+                        storage_dir.display()
+                    )
+                })?;
+            let created_at = chrono::Utc::now().timestamp();
+            let records: Vec<crate::storage::git_store::ObjectIndexRecord> = updates
+                .iter()
+                .map(|msg| crate::storage::git_store::ObjectIndexRecord {
+                    o_id: msg.hash.clone(),
+                    o_type: msg.obj_type.clone(),
+                    o_size: msg.size,
+                    repo_id: repo_id.clone(),
+                    created_at,
+                    is_synced: false,
+                })
+                .collect();
+            git_store
+                .upsert_object_index_batch(&records)
+                .await
+                .map_err(|err| format!("failed to batch-upsert redb object_index rows: {err}"))?;
+            return Ok(());
+        }
+        crate::storage::StorageBackendKind::Sqlite => {}
+    }
+
+    if !db_path.exists() {
+        return Err(format!(
+            "object-index database is missing while reconciling durable repair: {}",
+            db_path.display()
+        ));
+    }
+    let db_path_str = db_path.to_str().ok_or_else(|| {
+        format!(
+            "database path is not valid UTF-8 for object index update: {}",
+            db_path.display()
+        )
+    })?;
+    let db_conn =
+        db::establish_connection_with_lock_timeout(db_path_str, Duration::from_millis(200))
+            .await
+            .map_err(|err| {
+                format!(
+                    "Failed to connect to object index database {}: {}",
+                    db_path.display(),
+                    err
+                )
+            })?;
+    let repo_id = resolve_repo_id_for_index(&db_conn).await?;
+    update_object_index_batch(&db_conn, db_path, &repo_id, updates).await
 }
 
 /// Insert (or no-op) an entry in the `object_index` table with bounded retries on
