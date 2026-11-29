@@ -718,7 +718,7 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
                     .map_err(|error| CliError::fatal(error.to_string()))?;
                 Ok(())
             } else {
-                let result = legacy::remove_worktree_locked(target, delete_dir, false)
+                let result = legacy::remove_worktree_locked(target, delete_dir, 0)
                     .await
                     .map_err(legacy::WorktreeError::into_cli_error)?;
                 legacy::render_remove_worktree(&result, output)

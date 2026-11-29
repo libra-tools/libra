@@ -194,10 +194,11 @@ pub enum WorktreeSubcommand {
         #[arg(long)]
         delete_dir: bool,
         /// Force the removal: delete a DIRTY worktree's directory anyway
-        /// (Git's `worktree remove -f`). Without `--delete-dir` this only
-        /// affects the dirty-state refusal.
-        #[arg(short = 'f', long = "force")]
-        force: bool,
+        /// (Git's `worktree remove -f`). Repeat `-f -f` to remove a LOCKED
+        /// worktree. Without `--delete-dir` this only affects the dirty-state
+        /// and lock refusals.
+        #[arg(short = 'f', long = "force", action = clap::ArgAction::Count)]
+        force: u8,
     },
     /// Unmount a FUSE task worktree mountpoint.
     #[cfg(unix)]

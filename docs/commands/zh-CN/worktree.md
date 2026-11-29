@@ -279,14 +279,14 @@ libra --machine worktree prune
 
 用 `libra worktree add <NAME>` 重新挂接命名条目；对已分离的无名条目，使用 `libra worktree add <NAME> --path <注册路径>` 命名并重新挂接。命令会验证目录身份和共享存储指针，不执行 checkout，也不覆盖暂存或未暂存工作。此时不能提供 `TARGET`、`-b`、`--detach`；对命名条目指定 `--path` 时，必须等于原保存路径。
 
-用 `--delete-dir` 完成删除。删除前检查未提交更改，并验证目录仍属于注册的 worktree；标准构建中的 `--force` 可绕过未提交更改检查，**`--delete-dir --force` 会删除未提交的修改**。替换目录、符号链接或无效身份均拒绝。只有确定缺失的路径才算不存在，检查错误不授权删除。删除目录后再清理 scoped 状态；清理失败会保留 `tombstone` 条目和名称，由 `libra worktree repair --confirm` 重试。仅当清理完成才释放名称。主工作树、已锁定或有进行中 sequencer 的 worktree 不能移除。
+用 `--delete-dir` 完成删除。删除前检查未提交更改，并验证目录仍属于注册的 worktree；标准构建中的 `--force` 可绕过未提交更改检查，**`--delete-dir --force` 会删除未提交的修改**。替换目录、符号链接或无效身份均拒绝。只有确定缺失的路径才算不存在，检查错误不授权删除。删除目录后再清理 scoped 状态；清理失败会保留 `tombstone` 条目和名称，由 `libra worktree repair --confirm` 重试。仅当清理完成才释放名称。主工作树与有进行中 sequencer 的 worktree 不能移除；已锁定 worktree 需要 `-f -f`（双重 force）。
 
 | 参数 / 标志 | 说明 |
 |-------------|------|
 | `<NAME>` | 注册名称；与 `--path` 互斥。 |
 | `--path <PATH>` | 按实际路径选择已有 worktree。 |
 | `--delete-dir` | 删除通过身份验证的目录和 scoped 状态，再释放注册及名称；未使用 `--force` 时 worktree 必须干净。 |
-| `-f, --force` | 仅标准构建支持：绕过未提交修改检查。与 `--delete-dir` 同用会删除未保存工作；`worktree-fuse` 构建中不提供。 |
+| `-f, --force` | 仅标准构建支持：绕过未提交修改检查；重复 `-f -f` 可移除已锁定 worktree。与 `--delete-dir` 同用会删除未保存工作；`worktree-fuse` 构建中不提供。 |
 
 ```bash
 # 保留文件、暂存状态和名称

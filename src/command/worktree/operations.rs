@@ -2797,7 +2797,7 @@ fn clear_pinned_worktree(
 pub(crate) async fn remove_worktree_locked(
     path: String,
     delete_dir: bool,
-    force: bool,
+    force: u8,
 ) -> WorktreeResult<WorktreeRemoveOutput> {
     let _repository_ref_lease = acquire_worktree_ref_lease().await?;
     let mut state = load_state()?;
@@ -2816,7 +2816,7 @@ pub(crate) async fn remove_worktree_locked(
             path: target.to_string_lossy().to_string(),
         });
     }
-    if entry.locked {
+    if entry.locked && force < 2 {
         return Err(WorktreeError::LockedWorktree {
             action: "remove",
             path: target.to_string_lossy().to_string(),
@@ -2947,7 +2947,7 @@ pub(crate) async fn remove_worktree_locked(
             &target,
             worktree_id_for_gc,
             entry_state,
-            force,
+            force > 0,
         )
         .await
     } else {
@@ -3150,6 +3150,13 @@ async fn remove_worktree_delete_dir(
         _ => true,
     };
 
+    if test_failpoint_enabled("LIBRA_TEST_WORKTREE_REMOVE_AFTER_DIR") {
+        return Err(WorktreeError::IoWrite(format!(
+            "test-injected worktree removal interruption after deleting '{}'",
+            target.display()
+        )));
+    }
+
     let cleanup_failed = if !durable {
         true
     } else if let Some(id) = worktree_id.as_deref() {
@@ -3199,6 +3206,10 @@ async fn remove_worktree_delete_dir(
         detached: false,
         tombstone: cleanup_failed,
     })
+}
+
+fn test_failpoint_enabled(name: &str) -> bool {
+    std::env::var_os("LIBRA_TEST").is_some() && std::env::var_os(name).is_some()
 }
 
 pub(crate) fn render_remove_worktree(
