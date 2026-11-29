@@ -2023,6 +2023,15 @@ async fn test_pull_repository_path_merges() {
         2,
         "V2: the anonymous-path pull produces a merge commit"
     );
+    let refs = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+        &repo_dir,
+    );
+    assert_cli_success(&refs, "V2: list tracking refs");
+    assert!(
+        String::from_utf8_lossy(&refs.stdout).trim().is_empty(),
+        "V2: an anonymous path pull keeps FETCH_HEAD-only semantics and creates no refs/remotes"
+    );
 }
 
 #[tokio::test]
