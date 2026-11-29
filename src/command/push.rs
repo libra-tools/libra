@@ -1771,6 +1771,35 @@ async fn set_upstream_from_push_plan(
         .strip_prefix("refs/heads/")
         .unwrap_or(&plan.update.remote_ref);
     let upstream = format!("{repository}/{remote_branch}");
+    // A local path/URL target is an anonymous remote: there is no configured
+    // `remote.<name>` and no `refs/remotes/<name>` tracking branch for
+    // `branch --set-upstream-to` to validate. Record the same two config keys
+    // Git writes for `push -u <path>`.
+    if repository.contains('/') || repository.contains("://") || repository.starts_with('.') {
+        crate::internal::config::ConfigKv::set(
+            &format!("branch.{local_branch}.remote"),
+            repository,
+            false,
+        )
+        .await
+        .map_err(|error| {
+            PushError::TrackingRefUpdate(format!(
+                "failed to record branch.{local_branch}.remote: {error}"
+            ))
+        })?;
+        crate::internal::config::ConfigKv::set(
+            &format!("branch.{local_branch}.merge"),
+            &format!("refs/heads/{remote_branch}"),
+            false,
+        )
+        .await
+        .map_err(|error| {
+            PushError::TrackingRefUpdate(format!(
+                "failed to record branch.{local_branch}.merge: {error}"
+            ))
+        })?;
+        return Ok(upstream);
+    }
     let silent_output = silent_output_config(output);
     branch::set_upstream_safe_with_output(local_branch, &upstream, &silent_output)
         .await

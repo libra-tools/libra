@@ -362,3 +362,5 @@ host-key 优先，send-pack 第二进程和坏帧保留原语义。输出只含�
 See the user-facing command page for capability-first discovery, `object-format=blake3` negotiation, and mismatch stable codes. Named tests: `parse_discovery_does_not_infer_sha256_from_64_hex`, `blake3_*_round_trip`, `protocol_object_format_mismatch_error_contract`.
 
 - 2026-11-25（issues/480 HP-28）：已配置远端名优先于同名目录；Libra/Git 本地路径目标均按既有本地 push 语义处理，缺失路径零写入。
+
+- 2026-11-25（issues/480 HP-25）：本地路径目标的 `-u` 直接写 `branch.<name>.remote`（路径）与 `branch.<name>.merge`，匿名目标没有 `refs/remotes/<path>` 可供 upstream 校验；非快进默认拒绝且零写入，`--force` 前滚。回归 `push_test::test_push_local_libra_non_ff_force_upstream_and_other_branch`。
