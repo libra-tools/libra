@@ -63,12 +63,26 @@ impl StorageBackendKind {
     /// Compile-time default backend for newly initialized repositories when no
     /// manifest, legacy database, or environment override applies.
     ///
-    /// As of `RB-33` (`REL-RB-03`), defaults to `Redb` whenever `storage-redb`
-    /// is compiled (including official dual-backend releases), and remains
-    /// `Sqlite` in pure `storage-sqlite` builds.
+    /// Defaults to `Sqlite` in pure `storage-sqlite` (`stable` channel) builds
+    /// and `Redb` whenever `storage-redb` (`beta` channel / dual-backend) is
+    /// compiled.
     #[must_use]
     pub const fn compiled_default() -> Self {
         Self::compiled_default_for(has_sqlite_backend(), has_redb_backend())
+    }
+
+    /// Compile-time release channel identifier for the current binary
+    /// (`"stable"` for pure SQLite builds, `"beta"` when `storage-redb` is
+    /// compiled in).
+    #[must_use]
+    pub const fn compiled_release_channel() -> &'static str {
+        Self::compiled_release_channel_for(has_redb_backend())
+    }
+
+    /// Pure helper for [`Self::compiled_release_channel`].
+    #[must_use]
+    pub const fn compiled_release_channel_for(redb_compiled: bool) -> &'static str {
+        if redb_compiled { "beta" } else { "stable" }
     }
 
     /// Parse a `LIBRA_STORAGE_BACKEND` value (`sqlite` or `redb`, case-insensitive).
@@ -1414,6 +1428,49 @@ mod tests {
         run_child("finalized_redb_unset", &finalized_redb_dir, None);
         run_child("legacy_sqlite_unset", &legacy_dir, None);
         run_child("legacy_sqlite_env_redb", &legacy_dir, Some("redb"));
+    }
+
+    #[test]
+    fn compiled_release_channel_reports_beta_when_redb_compiled() {
+        assert_eq!(StorageBackendKind::compiled_release_channel(), "beta");
+        assert_eq!(
+            StorageBackendKind::compiled_release_channel_for(false),
+            "stable"
+        );
+        assert_eq!(
+            StorageBackendKind::compiled_release_channel_for(true),
+            "beta"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "storage-sqlite", not(feature = "storage-redb")))]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn compiled_release_channel_reports_stable_for_sqlite_only() {
+        assert_eq!(StorageBackendKind::compiled_release_channel(), "stable");
+        assert_eq!(
+            StorageBackendKind::compiled_release_channel_for(false),
+            "stable"
+        );
+        assert_eq!(
+            StorageBackendKind::compiled_release_channel_for(true),
+            "beta"
+        );
+        assert_eq!(
+            StorageBackendKind::compiled_default(),
+            StorageBackendKind::Sqlite
+        );
+        let fresh = tempdir().expect("create fresh storage dir");
+        assert_eq!(
+            StorageBackendKind::resolve_from_override(fresh.path(), None)
+                .expect("pure storage-sqlite build must default fresh empty repo to Sqlite"),
+            StorageBackendKind::Sqlite
+        );
     }
 }
 

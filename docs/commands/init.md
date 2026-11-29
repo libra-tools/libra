@@ -11,16 +11,19 @@ libra init [OPTIONS] [DIRECTORY]
 ## Description
 
 `libra init` creates a new Libra repository, initializes its metadata storage
-(Redb by default in official dual-backend releases via `.libra/redb/git.gen-00000001.redb`,
-`.libra/private/capture.gen-00000001.redb`, `.libra/storage-format.json`, and `0400`
-`.libra/private/capture-spool/{tmp,ready,quarantine}` tombstones; or SQLite `.libra/libra.db` when
-`LIBRA_STORAGE_BACKEND=sqlite` is set or in pure `storage-sqlite` builds), configures `HEAD`, and
-optionally imports an existing local Git repository. Existing repositories migrate bidirectionally
-with `libra-migrate --to redb` or `libra-migrate --to sqlite`.
+(SQLite `.libra/libra.db` by default on the `stable` release channel and in
+default `storage-sqlite` source builds; or Redb by default on the `beta`
+dual-backend release channel via `.libra/redb/git.gen-00000001.redb`,
+`.libra/private/capture.gen-00000001.redb`, `.libra/storage-format.json`, and
+`0400` `.libra/private/capture-spool/{tmp,ready,quarantine}` tombstones — where
+`LIBRA_STORAGE_BACKEND=sqlite` still selects SQLite for new repositories and
+existing SQLite repositories remain readable), configures `HEAD`, and optionally
+imports an existing local Git repository. Existing repositories migrate
+bidirectionally with `libra-migrate --to redb` or `libra-migrate --to sqlite`.
 
 Running `libra init` in an existing directory creates a `.libra` subdirectory with the
-object store, metadata database (Redb by default in official releases; SQLite when overridden or
-built SQLite-only), default configuration, HEAD pointing to the initial branch,
+object store, metadata database (SQLite by default on `stable`; Redb by default on
+`beta`, or SQLite when `LIBRA_STORAGE_BACKEND=sqlite` is set), default configuration, HEAD pointing to the initial branch,
 and (by default) a vault-backed PGP signing key. If `DIRECTORY` is given and does not exist,
 it is created first.
 

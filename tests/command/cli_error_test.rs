@@ -86,13 +86,34 @@ fn help_error_codes_topic_prints_error_code_reference() {
 #[test]
 fn version_output_is_not_treated_as_an_error() {
     let temp = tempdir().unwrap();
+    let short_output = run_libra(&["-V"], temp.path());
+    assert_eq!(short_output.status.code(), Some(0));
+    let short_stdout = String::from_utf8_lossy(&short_output.stdout);
+    let short_stderr = String::from_utf8_lossy(&short_output.stderr);
+    let expected_first = format!("libra {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(short_stdout, format!("{expected_first}\n"));
+    assert!(short_stderr.is_empty(), "unexpected stderr: {short_stderr}");
+
     let output = run_libra(&["--version"], temp.path());
     assert_eq!(output.status.code(), Some(0));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let expected = format!("libra {}\n", env!("CARGO_PKG_VERSION"));
-    assert_eq!(stdout, expected);
+    let mut lines = stdout.lines();
+    assert_eq!(lines.next(), Some(expected_first.as_str()));
+    let channel_line = lines.next().expect("--version should report channel line");
+    if cfg!(feature = "storage-redb") {
+        assert!(
+            channel_line.contains("beta") && channel_line.contains("redb"),
+            "expected beta/redb channel line, got: {channel_line}"
+        );
+    } else {
+        assert!(
+            channel_line.contains("stable") && channel_line.contains("sqlite"),
+            "expected stable/sqlite channel line, got: {channel_line}"
+        );
+    }
+    assert!(lines.next().is_none(), "unexpected extra lines: {stdout}");
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
 }
 

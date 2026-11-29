@@ -1,6 +1,8 @@
 //! `tests/agent_bridge_checkpoint_test.rs` — bridge checkpoint create then
 //! list/show round-trip (plan-20260818 LB-05).
 
+#![recursion_limit = "256"]
+
 use libra::{
     internal::{
         ai::agent_bridge::{

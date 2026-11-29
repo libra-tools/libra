@@ -798,11 +798,24 @@ fn strip_empty_leading_dash_c(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi
     argv
 }
 
+#[cfg(feature = "storage-redb")]
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\nchannel: beta (default storage: redb)"
+);
+
+#[cfg(not(feature = "storage-redb"))]
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\nchannel: stable (default storage: sqlite)"
+);
+
 // The Cli struct represents the root of the command line interface.
 #[derive(Parser, Debug)]
 #[command(
     about = "Libra: An AI native version control system for monorepo and trunk-based development.",
     version = env!("CARGO_PKG_VERSION"),
+    long_version = LONG_VERSION,
     after_help = ROOT_AFTER_HELP,
     arg_required_else_help = true,
 )]

@@ -58,271 +58,322 @@ jobs:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Cache cargo build
+      - name: Cache cargo build (stable)
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: target
-          key: ${{ runner.os }}-cargo-build-target-${{ matrix.target.rust }}-${{ hashFiles('**/Cargo.lock') }}
+          path: target-stable
+          key: ${{ runner.os }}-cargo-build-stable-${{ matrix.target.rust }}-${{ hashFiles('**/Cargo.lock') }}
 
-      # plan-20260714 §A.11: release binaries must NEVER enable the
-      # `test-upgrade` feature (its compile-time trust-root/endpoint injection
-      # would let a build override the production trust root). The build below
-      # passes an explicit feature list; this guard fails the release if the
-      # test feature is ever spliced into the release build command.
+      - name: Cache cargo build (beta)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: target-beta
+          key: ${{ runner.os }}-cargo-build-beta-${{ matrix.target.rust }}-${{ hashFiles('**/Cargo.lock') }}
+
+      # plan-20260714 §A.11 / plan-20261129 CH-09: release binaries must NEVER
+      # enable the `test-upgrade` feature (its compile-time trust-root/endpoint
+      # injection would let a build override the production trust root). Every
+      # stable and beta build below passes an explicit feature list; this guard
+      # fails the release if test-upgrade is ever spliced into any build command.
       - name: Reject test-upgrade feature in release build
         shell: bash
         run: |
-          if grep -nE -- '--features[^\n]*test-upgrade' .github/workflows/release.yml; then
+          set -euo pipefail
+          rc=0
+          grep -nE -- '--features[[:space:]=][^[:space:]]*test-upgrade' .github/workflows/release.yml || rc=$?
+          if [ "$rc" -eq 0 ]; then
             echo "::error::release.yml must not build with the test-upgrade feature"
             exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "::error::test-upgrade guard failed with grep exit code ${rc}"
+            exit "$rc"
           fi
 
-      - name: Build Binary (Unix)
+      - name: Build Dual-Channel Binaries (Unix)
         if: matrix.target.os != 'windows'
         shell: bash
         env:
           CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64 -mtune=generic"
         run: |
-          VERSION=${GITHUB_REF_NAME}
+          set -euo pipefail
           BINARY_NAME="${{ matrix.component }}-${{ matrix.target.os }}-${{ matrix.target.arch }}"
 
           if [[ "${{ matrix.target.rust }}" == "x86_64-unknown-linux-gnu" ]]; then
             expected_cflags="-march=x86-64 -mtune=generic"
             if [[ "${CFLAGS_x86_64_unknown_linux_gnu:-}" != "$expected_cflags" ]]; then
-              echo "::error::CFLAGS_x86_64_unknown_linux_gnu must equal '${expected_cflags}' for x86_64-unknown-linux-gnu (got '${CFLAGS_x86_64_unknown_linux_gnu:-<unset>}'). Restore CFLAGS_x86_64_unknown_linux_gnu in Build Binary (Unix) to preserve baseline x86-64 C compatibility." >&2
+              echo "::error::CFLAGS_x86_64_unknown_linux_gnu must equal '${expected_cflags}' for x86_64-unknown-linux-gnu (got '${CFLAGS_x86_64_unknown_linux_gnu:-<unset>}'). Restore CFLAGS_x86_64_unknown_linux_gnu in Build Dual-Channel Binaries (Unix) to preserve baseline x86-64 C compatibility." >&2
               exit 1
             fi
           fi
 
-          echo "Building $BINARY_NAME and libra-migrate for target ${{ matrix.target.rust }}..."
+          echo "Building stable (SQLite) and beta (Redb+SQLite) $BINARY_NAME for target ${{ matrix.target.rust }}..."
 
-          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra --target ${{ matrix.target.rust }}
-          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --features storage-sqlite,storage-redb,storage-queue --bin libra-migrate --target ${{ matrix.target.rust }}
+          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,keyring --bin libra --target ${{ matrix.target.rust }}
+          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra --target ${{ matrix.target.rust }}
 
-          # Create build directory and stage both release binaries with sidecars
-          mkdir -p build
+          # Stage both channels into isolated build directories with sidecars.
+          mkdir -p build-stable build-beta
           stage_unix_binary() {
             local src="$1"
-            local name="$2"
-            cp "$src" "build/$name"
-            chmod +x "build/$name"
+            local out_dir="$2"
+            local name="$3"
+            cp "$src" "${out_dir}/${name}"
+            chmod +x "${out_dir}/${name}"
             if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "build/$name" | awk '{print $1}' > "build/$name.sha256"
+              sha256sum "${out_dir}/${name}" | awk '{print $1}' > "${out_dir}/${name}.sha256"
             else
-              shasum -a 256 "build/$name" | awk '{print $1}' > "build/$name.sha256"
+              shasum -a 256 "${out_dir}/${name}" | awk '{print $1}' > "${out_dir}/${name}.sha256"
             fi
-            wc -c < "build/$name" | tr -d '[:space:]' > "build/$name.size"
-            echo "Built binary: $name"
+            wc -c < "${out_dir}/${name}" | tr -d '[:space:]' > "${out_dir}/${name}.size"
+            echo "Built ${out_dir}/${name}"
           }
 
-          MIGRATE_BINARY_NAME="libra-migrate-${{ matrix.target.os }}-${{ matrix.target.arch }}"
-          stage_unix_binary "target/${{ matrix.target.rust }}/release/${{ matrix.component }}" "$BINARY_NAME"
-          stage_unix_binary "target/${{ matrix.target.rust }}/release/libra-migrate" "$MIGRATE_BINARY_NAME"
+          stage_unix_binary "target-stable/${{ matrix.target.rust }}/release/${{ matrix.component }}" "build-stable" "$BINARY_NAME"
+          stage_unix_binary "target-beta/${{ matrix.target.rust }}/release/${{ matrix.component }}" "build-beta" "$BINARY_NAME"
 
-      - name: Build Binary (Windows)
+      - name: Build Dual-Channel Binaries (Windows)
         if: matrix.target.os == 'windows'
         shell: pwsh
         run: |
-          $version = $env:GITHUB_REF_NAME
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           # This is the public release-contract name, including the separate
           # suffixless object consumed by signed manifests.
           $binaryName = "libra-windows-amd64"
 
-          Write-Output "Building $binaryName and libra-migrate-windows-amd64 for target ${{ matrix.target.rust }}..."
+          Write-Output "Building stable (SQLite) and beta (Redb+SQLite) $binaryName for target ${{ matrix.target.rust }}..."
 
-          $env:RUSTFLAGS = "-C strip=symbols -C link-args=/STACK:0x1000000" 
-          cargo build --locked --release --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra --target ${{ matrix.target.rust }}
-          cargo build --locked --release --features storage-sqlite,storage-redb,storage-queue --bin libra-migrate --target ${{ matrix.target.rust }}
+          $env:RUSTFLAGS = "-C strip=symbols -C link-args=/STACK:0x1000000"
+          cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,keyring --bin libra --target ${{ matrix.target.rust }}
+          if ($LASTEXITCODE -ne 0) { throw "stable cargo build failed with exit code $LASTEXITCODE" }
+          cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra --target ${{ matrix.target.rust }}
+          if ($LASTEXITCODE -ne 0) { throw "beta cargo build failed with exit code $LASTEXITCODE" }
 
-          # Create build directory and copy both binaries with sidecars
-          New-Item -ItemType Directory -Force -Path "build" | Out-Null
+          # Stage both channels into isolated build directories with sidecars.
+          New-Item -ItemType Directory -Force -Path "build-stable" | Out-Null
+          New-Item -ItemType Directory -Force -Path "build-beta" | Out-Null
           function Stage-WindowsBinary {
-            param([string]$SourceBinary, [string]$OutName)
+            param([string]$SourceBinary, [string]$OutDir, [string]$OutName)
             $sourceHash = (Get-FileHash -Algorithm SHA256 $SourceBinary).Hash.ToLowerInvariant()
-            Copy-Item $SourceBinary "build\$OutName.exe"
+            Copy-Item $SourceBinary "$OutDir\$OutName.exe"
             # The signed-manifest URL grammar has no `.exe` suffix. Publish a
             # byte-identical second name and verify both copied release objects.
-            Copy-Item "build\$OutName.exe" "build\$OutName"
-            $exeHash = (Get-FileHash -Algorithm SHA256 "build\$OutName.exe").Hash.ToLowerInvariant()
-            $suffixlessHash = (Get-FileHash -Algorithm SHA256 "build\$OutName").Hash.ToLowerInvariant()
+            Copy-Item "$OutDir\$OutName.exe" "$OutDir\$OutName"
+            $exeHash = (Get-FileHash -Algorithm SHA256 "$OutDir\$OutName.exe").Hash.ToLowerInvariant()
+            $suffixlessHash = (Get-FileHash -Algorithm SHA256 "$OutDir\$OutName").Hash.ToLowerInvariant()
             if ($sourceHash -ne $exeHash -or $sourceHash -ne $suffixlessHash) {
-              throw "Windows release copies for $OutName do not match the built executable"
+              throw "Windows release copies for $OutDir\$OutName do not match the built executable"
             }
-            Set-Content -NoNewline -Path "build\$OutName.sha256" -Value $exeHash
+            Set-Content -NoNewline -Path "$OutDir\$OutName.sha256" -Value $exeHash
             # The upload loop reads "<file>.sha256" per file; give the .exe its
             # own (byte-identical) sidecar so both binaries resolve digests.
-            Set-Content -NoNewline -Path "build\$OutName.exe.sha256" -Value $exeHash
-            Set-Content -NoNewline -Path "build\$OutName.size" -Value ((Get-Item "build\$OutName").Length)
-            Write-Output "Built binary: $OutName"
+            Set-Content -NoNewline -Path "$OutDir\$OutName.exe.sha256" -Value $exeHash
+            Set-Content -NoNewline -Path "$OutDir\$OutName.size" -Value ((Get-Item "$OutDir\$OutName").Length)
+            Write-Output "Built $OutDir\$OutName"
           }
 
-          Stage-WindowsBinary -SourceBinary "target\${{ matrix.target.rust }}\release\${{ matrix.component }}.exe" -OutName $binaryName
-          Stage-WindowsBinary -SourceBinary "target\${{ matrix.target.rust }}\release\libra-migrate.exe" -OutName "libra-migrate-windows-amd64"
+          Stage-WindowsBinary -SourceBinary "target-stable\${{ matrix.target.rust }}\release\${{ matrix.component }}.exe" -OutDir "build-stable" -OutName $binaryName
+          Stage-WindowsBinary -SourceBinary "target-beta\${{ matrix.target.rust }}\release\${{ matrix.component }}.exe" -OutDir "build-beta" -OutName $binaryName
 
-      - name: Upload release objects via the credential broker (Unix)
+      - name: Upload dual-channel release objects via the credential broker (Unix)
         if: matrix.target.os != 'windows'
         shell: bash
         env:
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          # 1. Per-object {key,size,sha256} list for everything in build/.
-          objects="$(cd build && for f in *; do
-            case "$f" in
-              *.sha256|*.size) sha="$( (sha256sum "$f" 2>/dev/null || shasum -a 256 "$f") | awk '{print $1}')" ;;
-              *) sha="$(cat "$f.sha256")" ;;
-            esac
-            [[ "$f" == *.size ]] && continue
-            jq -n --arg key "libra/releases/${GITHUB_REF_NAME}/$f" \
-              --arg sha "$sha" --argjson size "$(wc -c < "$f" | tr -d '[:space:]')" \
-              '{object_key: $key, sha256: $sha, size: $size}'
-          done | jq -s '.')"
+          upload_channel_dir() {
+            local channel="$1"
+            local build_dir="$2"
+            local key_prefix="$3"
 
-          body="$(jq -n --arg tag "$GITHUB_REF_NAME" \
-            --arg run_id "${GITHUB_RUN_ID}" --arg run_attempt "${GITHUB_RUN_ATTEMPT}" \
-            --arg workflow_sha "${GITHUB_WORKFLOW_SHA}" --arg commit_sha "${GITHUB_SHA}" \
-            --argjson objects "$objects" \
-            '{tag: $tag, run_id: $run_id, run_attempt: $run_attempt,
-              workflow_sha: $workflow_sha, commit_sha: $commit_sha, objects: $objects}')"
+            # 1. Per-object {key,size,sha256} list for everything in build_dir/.
+            local objects body response oidc_jwt code attempt
+            objects="$(cd "$build_dir" && for f in *; do
+              case "$f" in
+                *.sha256|*.size) sha="$( (sha256sum "$f" 2>/dev/null || shasum -a 256 "$f") | awk '{print $1}')" ;;
+                *) sha="$(cat "$f.sha256")" ;;
+              esac
+              [[ "$f" == *.size ]] && continue
+              jq -n --arg key "${key_prefix}/$f" \
+                --arg sha "$sha" --argjson size "$(wc -c < "$f" | tr -d '[:space:]')" \
+                '{object_key: $key, sha256: $sha, size: $size}'
+            done | jq -s '.')"
 
-          # 2+3. OIDC mint + credential exchange (design §5.2 broker steps
-          # 1-4), retried on 5xx: each attempt mints a FRESH token — a jti is
-          # one-time, so reusing the previous token would be a replay 401.
-          # 4xx is a real rejection and fails immediately.
-          response=""
-          for attempt in 1 2 3; do
-            oidc_jwt="$(curl -fsSL "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=libra-release-upload" \
-              -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" | jq -r .value)"
-            [ -n "$oidc_jwt" ] && [ "$oidc_jwt" != "null" ]
-            code="$(curl -sS -o credential-response.json -w '%{http_code}' \
-              -X POST "${LIBRA_RELEASE_API_BASE}/api/internal/release/upload-credential" \
-              -H "Authorization: Bearer ${oidc_jwt}" -H "Content-Type: application/json" \
-              --data-binary "$body")" || code=000
-            case "$code" in
-              2??) response="$(cat credential-response.json)"; break ;;
-              5??|000)
-                echo "::warning::credential broker returned HTTP ${code} (attempt ${attempt}/3)"
-                cat credential-response.json 2>/dev/null || true
-                [ "$attempt" -lt 3 ] && sleep $((attempt * 15)) ;;
-              *)
-                echo "::error::credential broker rejected the request with HTTP ${code}"
-                cat credential-response.json 2>/dev/null || true
-                exit 1 ;;
-            esac
-          done
-          [ -n "$response" ] || { echo "::error::credential broker unavailable after 3 attempts"; exit 1; }
+            body="$(jq -n --arg channel "$channel" --arg tag "$GITHUB_REF_NAME" \
+              --arg run_id "${GITHUB_RUN_ID}" --arg run_attempt "${GITHUB_RUN_ATTEMPT}" \
+              --arg workflow_sha "${GITHUB_WORKFLOW_SHA}" --arg commit_sha "${GITHUB_SHA}" \
+              --argjson objects "$objects" \
+              '{channel: $channel, tag: $tag, run_id: $run_id, run_attempt: $run_attempt,
+                workflow_sha: $workflow_sha, commit_sha: $commit_sha, objects: $objects}')"
 
-          # 4. Upload each object with the exact signed headers. A 412 means
-          #    the immutable object already exists: forward-fix with a new tag.
-          echo "$response" | jq -c '.objects[]' | while read -r entry; do
-            key="$(echo "$entry" | jq -r '.object_key')"
-            url="$(echo "$entry" | jq -r '.url')"
-            checksum="$(echo "$entry" | jq -r '.headers["x-amz-checksum-sha256"]')"
-            file="build/$(basename "$key")"
-            code="$(curl -sS -o /tmp/put-response -w '%{http_code}' -X PUT "$url" \
-              -H "If-None-Match: *" -H "x-amz-checksum-sha256: ${checksum}" \
-              -T "$file")"
-            if [ "$code" = "412" ]; then
-              echo "::error::object ${key} already exists (immutable release prefix); publish a NEW tag instead of re-running"
-              exit 1
-            fi
-            if [ "$code" != "200" ]; then
-              echo "::error::upload of ${key} failed with HTTP ${code}"
-              cat /tmp/put-response || true
-              exit 1
-            fi
-            echo "uploaded ${key}"
-          done
+            # 2+3. OIDC mint + credential exchange, retried on 5xx with a FRESH
+            # token per attempt (a jti is one-time; reusing would replay-401).
+            response=""
+            for attempt in 1 2 3; do
+              oidc_jwt="$(curl -fsSL "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=libra-release-upload" \
+                -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" | jq -r .value)"
+              [ -n "$oidc_jwt" ] && [ "$oidc_jwt" != "null" ]
+              code="$(curl -sS -o "credential-response-${channel}.json" -w '%{http_code}' \
+                -X POST "${LIBRA_RELEASE_API_BASE}/api/internal/release/upload-credential" \
+                -H "Authorization: Bearer ${oidc_jwt}" -H "Content-Type: application/json" \
+                --data-binary "$body")" || code=000
+              case "$code" in
+                2??) response="$(cat "credential-response-${channel}.json")"; break ;;
+                5??|000)
+                  echo "::warning::credential broker (${channel}) returned HTTP ${code} (attempt ${attempt}/3)"
+                  cat "credential-response-${channel}.json" 2>/dev/null || true
+                  [ "$attempt" -lt 3 ] && sleep $((attempt * 15)) ;;
+                *)
+                  echo "::error::credential broker (${channel}) rejected the request with HTTP ${code}"
+                  cat "credential-response-${channel}.json" 2>/dev/null || true
+                  exit 1 ;;
+              esac
+            done
+            [ -n "$response" ] || { echo "::error::credential broker (${channel}) unavailable after 3 attempts"; exit 1; }
 
-      - name: Upload release sha256 artifact
+            # 4. Upload each object with the exact signed headers. A 412 means
+            #    the immutable object already exists: forward-fix with a new tag.
+            echo "$response" | jq -c '.objects[]' | while read -r entry; do
+              key="$(echo "$entry" | jq -r '.object_key')"
+              url="$(echo "$entry" | jq -r '.url')"
+              checksum="$(echo "$entry" | jq -r '.headers["x-amz-checksum-sha256"]')"
+              file="${build_dir}/$(basename "$key")"
+              code="$(curl -sS -o /tmp/put-response -w '%{http_code}' -X PUT "$url" \
+                -H "If-None-Match: *" -H "x-amz-checksum-sha256: ${checksum}" \
+                -T "$file")"
+              if [ "$code" = "412" ]; then
+                echo "::error::object ${key} already exists (immutable release prefix); publish a NEW tag instead of re-running"
+                exit 1
+              fi
+              if [ "$code" != "200" ]; then
+                echo "::error::upload of ${key} failed with HTTP ${code}"
+                cat /tmp/put-response || true
+                exit 1
+              fi
+              echo "uploaded ${key}"
+            done
+          }
+
+          upload_channel_dir "stable" "build-stable" "libra/releases/${GITHUB_REF_NAME}"
+          upload_channel_dir "beta" "build-beta" "libra/releases/beta/${GITHUB_REF_NAME}"
+
+      - name: Upload stable release sha256 artifact
         if: matrix.target.os != 'windows'
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: homebrew-sha256-${{ matrix.target.os }}-${{ matrix.target.arch }}
           path: |
-            build/${{ matrix.component }}-${{ matrix.target.os }}-${{ matrix.target.arch }}.sha256
-            build/${{ matrix.component }}-${{ matrix.target.os }}-${{ matrix.target.arch }}.size
+            build-stable/${{ matrix.component }}-${{ matrix.target.os }}-${{ matrix.target.arch }}.sha256
+            build-stable/${{ matrix.component }}-${{ matrix.target.os }}-${{ matrix.target.arch }}.size
           if-no-files-found: error
 
-      - name: Upload Windows release sha256 artifact
+      - name: Upload beta release sha256 artifact
+        if: matrix.target.os != 'windows'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: beta-sha256-${{ matrix.target.os }}-${{ matrix.target.arch }}
+          path: |
+            build-beta/${{ matrix.component }}-${{ matrix.target.os }}-${{ matrix.target.arch }}.sha256
+            build-beta/${{ matrix.component }}-${{ matrix.target.os }}-${{ matrix.target.arch }}.size
+          if-no-files-found: error
+
+      - name: Upload Windows stable release sha256 artifact
         if: matrix.target.os == 'windows'
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: homebrew-sha256-windows-amd64
           path: |
-            build/libra-windows-amd64.sha256
-            build/libra-windows-amd64.size
+            build-stable/libra-windows-amd64.sha256
+            build-stable/libra-windows-amd64.size
           if-no-files-found: error
 
-      - name: Upload release objects via the credential broker (Windows)
+      - name: Upload Windows beta release sha256 artifact
+        if: matrix.target.os == 'windows'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: beta-sha256-windows-amd64
+          path: |
+            build-beta/libra-windows-amd64.sha256
+            build-beta/libra-windows-amd64.size
+          if-no-files-found: error
+
+      - name: Upload dual-channel release objects via the credential broker (Windows)
         if: matrix.target.os == 'windows'
         shell: pwsh
         env:
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
-          $objects = @()
-          foreach ($f in Get-ChildItem build -File) {
-            if ($f.Name.EndsWith(".size")) { continue }
-            if ($f.Name.EndsWith(".sha256")) {
-              $sha = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLowerInvariant()
-            } else {
-              $sha = (Get-Content -Raw "$($f.FullName).sha256").Trim()
-            }
-            $objects += @{ object_key = "libra/releases/$($env:GITHUB_REF_NAME)/$($f.Name)"; sha256 = $sha; size = $f.Length }
-          }
-          $body = @{
-            tag = $env:GITHUB_REF_NAME
-            run_id = "$($env:GITHUB_RUN_ID)"
-            run_attempt = "$($env:GITHUB_RUN_ATTEMPT)"
-            workflow_sha = $env:GITHUB_WORKFLOW_SHA
-            commit_sha = $env:GITHUB_SHA
-            objects = $objects
-          } | ConvertTo-Json -Depth 5
-
-          # OIDC mint + credential exchange, retried on 5xx with a FRESH token
-          # per attempt (a jti is one-time; reusing one would replay-401).
-          $response = $null
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            $oidc = Invoke-RestMethod -Uri "$($env:ACTIONS_ID_TOKEN_REQUEST_URL)&audience=libra-release-upload" `
-              -Headers @{ Authorization = "Bearer $($env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)" }
-            if (-not $oidc.value) { throw "no OIDC token" }
-            try {
-              $response = Invoke-RestMethod -Method Post `
-                -Uri "$($env:LIBRA_RELEASE_API_BASE)/api/internal/release/upload-credential" `
-                -Headers @{ Authorization = "Bearer $($oidc.value)"; "Content-Type" = "application/json" } `
-                -Body $body
-              break
-            } catch {
-              $status = $null
-              if ($_.Exception.Response) { try { $status = [int]$_.Exception.Response.StatusCode } catch {} }
-              if ($status -ge 500 -or $null -eq $status) {
-                Write-Warning "credential broker returned HTTP $status (attempt $attempt/3)"
-                if ($attempt -lt 3) { Start-Sleep -Seconds ($attempt * 15); continue }
+          function Upload-ChannelDir {
+            param([string]$Channel, [string]$BuildDir, [string]$KeyPrefix)
+            $objects = @()
+            foreach ($f in Get-ChildItem $BuildDir -File) {
+              if ($f.Name.EndsWith(".size")) { continue }
+              if ($f.Name.EndsWith(".sha256")) {
+                $sha = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLowerInvariant()
+              } else {
+                $sha = (Get-Content -Raw "$($f.FullName).sha256").Trim()
               }
-              throw
+              $objects += @{ object_key = "$KeyPrefix/$($f.Name)"; sha256 = $sha; size = $f.Length }
             }
-          }
-          if ($null -eq $response) { throw "credential broker unavailable after 3 attempts" }
+            $body = @{
+              channel = $Channel
+              tag = $env:GITHUB_REF_NAME
+              run_id = "$($env:GITHUB_RUN_ID)"
+              run_attempt = "$($env:GITHUB_RUN_ATTEMPT)"
+              workflow_sha = $env:GITHUB_WORKFLOW_SHA
+              commit_sha = $env:GITHUB_SHA
+              objects = $objects
+            } | ConvertTo-Json -Depth 5
 
-          foreach ($entry in $response.objects) {
-            $file = Join-Path "build" (Split-Path $entry.object_key -Leaf)
-            $headers = @{
-              "If-None-Match" = "*"
-              "x-amz-checksum-sha256" = $entry.headers."x-amz-checksum-sha256"
-            }
-            try {
-              Invoke-WebRequest -Method Put -Uri $entry.url -InFile $file -Headers $headers -UseBasicParsing | Out-Null
-            } catch {
-              $status = $null
-              if ($_.Exception.Response) { try { $status = [int]$_.Exception.Response.StatusCode } catch {} }
-              if ($status -eq 412) {
-                throw "object $($entry.object_key) already exists (immutable release prefix); publish a NEW tag instead of re-running"
+            # OIDC mint + credential exchange, retried on 5xx with a FRESH token
+            # per attempt (a jti is one-time; reusing one would replay-401).
+            $response = $null
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              $oidc = Invoke-RestMethod -Uri "$($env:ACTIONS_ID_TOKEN_REQUEST_URL)&audience=libra-release-upload" `
+                -Headers @{ Authorization = "Bearer $($env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)" }
+              if (-not $oidc.value) { throw "no OIDC token" }
+              try {
+                $response = Invoke-RestMethod -Method Post `
+                  -Uri "$($env:LIBRA_RELEASE_API_BASE)/api/internal/release/upload-credential" `
+                  -Headers @{ Authorization = "Bearer $($oidc.value)"; "Content-Type" = "application/json" } `
+                  -Body $body
+                break
+              } catch {
+                $status = $null
+                if ($_.Exception.Response) { try { $status = [int]$_.Exception.Response.StatusCode } catch {} }
+                if ($status -ge 500 -or $null -eq $status) {
+                  Write-Warning "credential broker ($Channel) returned HTTP $status (attempt $attempt/3)"
+                  if ($attempt -lt 3) { Start-Sleep -Seconds ($attempt * 15); continue }
+                }
+                throw
               }
-              throw "upload of $($entry.object_key) failed: $($_.Exception.Message)"
             }
-            Write-Output "uploaded $($entry.object_key)"
+            if ($null -eq $response) { throw "credential broker ($Channel) unavailable after 3 attempts" }
+
+            foreach ($entry in $response.objects) {
+              $file = Join-Path $BuildDir (Split-Path $entry.object_key -Leaf)
+              $headers = @{
+                "If-None-Match" = "*"
+                "x-amz-checksum-sha256" = $entry.headers."x-amz-checksum-sha256"
+              }
+              try {
+                Invoke-WebRequest -Method Put -Uri $entry.url -InFile $file -Headers $headers -UseBasicParsing | Out-Null
+              } catch {
+                $status = $null
+                if ($_.Exception.Response) { try { $status = [int]$_.Exception.Response.StatusCode } catch {} }
+                if ($status -eq 412) {
+                  throw "object $($entry.object_key) already exists (immutable release prefix); publish a NEW tag instead of re-running"
+                }
+                throw "upload of $($entry.object_key) failed: $($_.Exception.Message)"
+              }
+              Write-Output "uploaded $($entry.object_key)"
+            }
           }
+
+          Upload-ChannelDir -Channel "stable" -BuildDir "build-stable" -KeyPrefix "libra/releases/$($env:GITHUB_REF_NAME)"
+          Upload-ChannelDir -Channel "beta" -BuildDir "build-beta" -KeyPrefix "libra/releases/beta/$($env:GITHUB_REF_NAME)"
 
   upload-install-scripts:
     needs: build-and-upload
@@ -685,7 +736,8 @@ jobs:
           brew install libra-tools/libra/libra || fail "Failed to install the release Homebrew formula."
           formula_prefix="$(brew --prefix --installed libra-tools/libra/libra)" || fail "Failed to locate the installed Libra formula."
           [[ -n "$formula_prefix" ]] || fail "The installed Libra formula path is empty."
-          actual_version="$("$formula_prefix/bin/libra" --version)" || fail "The installed Libra binary failed to report its version."
+          version_output="$("$formula_prefix/bin/libra" --version)" || fail "The installed Libra binary failed to report its version."
+          actual_version="${version_output%%$'\n'*}"
           expected_version="libra ${GITHUB_REF_NAME#v}"
           [[ "$actual_version" == "$expected_version" ]] || fail "The installed Libra version does not match this release."
 
@@ -714,7 +766,7 @@ jobs:
       contents: read
     environment: release-publish
     concurrency:
-      group: libra-release-manifest
+      group: libra-release-manifest-stable
       cancel-in-progress: false
     steps:
       # All four per-leg digest artifacts are REQUIRED: a missing platform
@@ -771,11 +823,11 @@ jobs:
               '{platform: $platform, sha256: $sha, size: $size}'
           done | jq -s '.')"
 
-          body="$(jq -n --arg version "$version" --arg tag "$GITHUB_REF_NAME" \
+          body="$(jq -n --arg channel "stable" --arg version "$version" --arg tag "$GITHUB_REF_NAME" \
             --arg run_id "${GITHUB_RUN_ID}" --arg run_attempt "${GITHUB_RUN_ATTEMPT}" \
             --arg workflow_sha "${GITHUB_WORKFLOW_SHA}" --arg commit_sha "${GITHUB_SHA}" \
             --argjson artifacts "$artifacts" \
-            '{version: $version, tag: $tag, artifacts: $artifacts,
+            '{channel: $channel, version: $version, tag: $tag, artifacts: $artifacts,
               run_id: $run_id, run_attempt: $run_attempt,
               workflow_sha: $workflow_sha, commit_sha: $commit_sha}')"
 
@@ -792,7 +844,7 @@ jobs:
               -X POST "${LIBRA_RELEASE_API_BASE}/api/internal/release/publish" \
               -H "Authorization: Bearer ${oidc_jwt}" -H "Content-Type: application/json" \
               --data-binary "$body")" || code=000
-            echo "publish HTTP ${code} (attempt ${attempt}/3)"
+            echo "publish (stable) HTTP ${code} (attempt ${attempt}/3)"
             cat publish-response.json 2>/dev/null || true
             case "$code" in
               2??) break ;;
@@ -803,7 +855,107 @@ jobs:
           case "$code" in
             2??) ;;
             *)
-              echo "::error::publish returned HTTP ${code}; the release is unsigned and clients will not upgrade"
+              echo "::error::stable publish returned HTTP ${code}; the release is unsigned and clients will not upgrade"
+              exit 1
+              ;;
+          esac
+          jq -e '.control_revision and .version and .payload_digest and .signer_key_id' \
+            publish-response.json > /dev/null
+
+  request-beta-manifest:
+    needs: build-and-upload
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # to prove this run's identity to the publish endpoint
+      contents: read
+    environment: release-publish
+    concurrency:
+      group: libra-release-manifest-beta
+      cancel-in-progress: false
+    steps:
+      # All four per-leg beta digest artifacts are REQUIRED: a missing platform
+      # must fail the publish, never sign a partial matrix.
+      - name: Download linux amd64 beta digest artifact
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: beta-sha256-linux-amd64
+          path: digests/linux-amd64
+
+      - name: Download linux arm64 beta digest artifact
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: beta-sha256-linux-arm64
+          path: digests/linux-arm64
+
+      - name: Download darwin arm64 beta digest artifact
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: beta-sha256-darwin-arm64
+          path: digests/darwin-arm64
+
+      - name: Download windows amd64 beta digest artifact
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: beta-sha256-windows-amd64
+          path: digests/windows-amd64
+
+      - name: Request the signed beta manifest
+        shell: bash
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+
+          read_sha() {
+            local value
+            value="$(tr -d '[:space:]' < "$1")"
+            [[ "$value" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::bad sha256 in $1"; exit 1; }
+            printf '%s' "$value"
+          }
+          read_size() {
+            local value
+            value="$(tr -d '[:space:]' < "$1")"
+            [[ "$value" =~ ^[0-9]+$ ]] || { echo "::error::bad size in $1"; exit 1; }
+            printf '%s' "$value"
+          }
+
+          artifacts="$(for platform in linux-amd64 linux-arm64 darwin-arm64 windows-amd64; do
+            jq -n --arg platform "$platform" \
+              --arg sha "$(read_sha "digests/${platform}/libra-${platform}.sha256")" \
+              --argjson size "$(read_size "digests/${platform}/libra-${platform}.size")" \
+              '{platform: $platform, sha256: $sha, size: $size}'
+          done | jq -s '.')"
+
+          body="$(jq -n --arg channel "beta" --arg version "$version" --arg tag "$GITHUB_REF_NAME" \
+            --arg run_id "${GITHUB_RUN_ID}" --arg run_attempt "${GITHUB_RUN_ATTEMPT}" \
+            --arg workflow_sha "${GITHUB_WORKFLOW_SHA}" --arg commit_sha "${GITHUB_SHA}" \
+            --argjson artifacts "$artifacts" \
+            '{channel: $channel, version: $version, tag: $tag, artifacts: $artifacts,
+              run_id: $run_id, run_attempt: $run_attempt,
+              workflow_sha: $workflow_sha, commit_sha: $commit_sha}')"
+
+          code=000
+          for attempt in 1 2 3; do
+            oidc_jwt="$(curl -fsSL "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=libra-release-publish" \
+              -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" | jq -r .value)"
+            [ -n "$oidc_jwt" ] && [ "$oidc_jwt" != "null" ]
+            code="$(curl -sS -o publish-response.json -w '%{http_code}' \
+              -X POST "${LIBRA_RELEASE_API_BASE}/api/internal/release/publish" \
+              -H "Authorization: Bearer ${oidc_jwt}" -H "Content-Type: application/json" \
+              --data-binary "$body")" || code=000
+            echo "publish (beta) HTTP ${code} (attempt ${attempt}/3)"
+            cat publish-response.json 2>/dev/null || true
+            case "$code" in
+              2??) break ;;
+              5??|000) [ "$attempt" -lt 3 ] && sleep $((attempt * 15)) ;;
+              *) break ;;
+            esac
+          done
+          case "$code" in
+            2??) ;;
+            *)
+              echo "::error::beta publish returned HTTP ${code}; the beta release is unsigned and beta clients will not upgrade"
               exit 1
               ;;
           esac

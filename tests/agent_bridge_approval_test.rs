@@ -1,6 +1,8 @@
 //! `tests/agent_bridge_approval_test.rs` — bridge approval gate (fail-closed)
 //! (plan-20260818 LB-05 / 成功定义+ADR-LB dangerous-action approval).
 
+#![recursion_limit = "256"]
+
 use libra::internal::{
     ai::agent_bridge::{
         authorization::{ActionClass, Approval, bind_actor, classify, enforce},

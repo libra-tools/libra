@@ -2,6 +2,8 @@
 //! operation-id idempotency, digest conflict, actor binding, scope
 //! (plan-20260818 LB-05).
 
+#![recursion_limit = "256"]
+
 use libra::{
     internal::{
         ai::agent_bridge::{
