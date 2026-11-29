@@ -35,7 +35,8 @@ A bare directory name is resolved as an anonymous local repository when it is no
 configured remote and it names a Libra repository: the current directory is checked
 first, then its parent (a sibling repository). The fetch then behaves exactly like
 `libra fetch ./<dir>` — it writes only `FETCH_HEAD`, creates no remote-tracking refs
-and no `remote.<name>` configuration. A name that is neither configured nor a Libra
+and no `remote.<name>` configuration. In `--json`, an anonymous fetch reports the
+path/URL in `remotes[].remote` and omits `remotes[].name`. A name that is neither configured nor a Libra
 repository still fails with `remote '<name>' not found` (`LBR-CLI-003`).
 
 only (no tracking ref, no `remote.*` config), matching Git's unnamed-remote

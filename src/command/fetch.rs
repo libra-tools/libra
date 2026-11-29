@@ -2038,6 +2038,31 @@ fn render_fetch_output(
     cli_refspec_present: bool,
 ) -> CliResult<()> {
     if output.is_json() {
+        // An anonymous local path/URL has no configured remote name: its
+        // `remote` field is the URL and `name` is omitted, matching the
+        // repository-argument contract (issues/480 HP-06 V6).
+        if result
+            .requested_remote
+            .as_deref()
+            .is_some_and(crate::internal::protocol::repository_arg::is_anonymous_repository_spec)
+        {
+            let mut value = serde_json::to_value(result).map_err(|error| {
+                CliError::failure(format!("failed to serialize fetch output: {error}"))
+            })?;
+            if let Some(remotes) = value
+                .get_mut("remotes")
+                .and_then(|value| value.as_array_mut())
+            {
+                for remote in remotes {
+                    if let Some(object) = remote.as_object_mut() {
+                        let url = object.get("url").cloned().unwrap_or_default();
+                        object.insert("remote".to_string(), url);
+                        object.remove("name");
+                    }
+                }
+            }
+            return emit_json_data("fetch", &value, output);
+        }
         return emit_json_data("fetch", result, output);
     }
 

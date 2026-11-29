@@ -3740,10 +3740,65 @@ async fn test_fetch_repository_path_and_url_matrix() {
         "V1: anonymous fetch writes FETCH_HEAD"
     );
 
+    let tracking_refs = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+        &repo_dir,
+    );
+    assert_cli_success(&tracking_refs, "list tracking refs");
+    assert!(
+        String::from_utf8_lossy(&tracking_refs.stdout)
+            .trim()
+            .is_empty(),
+        "V1: anonymous path fetch writes no tracking refs"
+    );
+
     // V1: a `file://` URL form works the same way.
     let file_url = format!("file://{}", remote_dir.to_str().unwrap());
     let out2 = run_libra_command(&["fetch", file_url.as_str(), "main"], &repo_dir);
     assert_cli_success(&out2, "fetch file://<path> main");
+    let tracking_refs = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+        &repo_dir,
+    );
+    assert!(
+        String::from_utf8_lossy(&tracking_refs.stdout)
+            .trim()
+            .is_empty(),
+        "V1: file:// fetch writes no tracking refs"
+    );
+
+    // V1: a relative path works and stays FETCH_HEAD-only.
+    let relative = format!("../{}", remote_dir.file_name().unwrap().to_string_lossy());
+    let relative_fetch = run_libra_command(&["fetch", relative.as_str(), "main"], &repo_dir);
+    assert_cli_success(&relative_fetch, "fetch relative path");
+    let tracking_refs = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+        &repo_dir,
+    );
+    assert!(
+        String::from_utf8_lossy(&tracking_refs.stdout)
+            .trim()
+            .is_empty(),
+        "V1: relative fetch writes no tracking refs"
+    );
+
+    // V6: anonymous JSON reports the URL in `remote` and omits `name`.
+    let json = run_libra_command(
+        &["--json", "fetch", remote_dir.to_str().unwrap(), "main"],
+        &repo_dir,
+    );
+    assert_cli_success(&json, "V6: json fetch");
+    let json = parse_json_stdout(&json);
+    let remote = &json["data"]["remotes"][0];
+    assert_eq!(
+        remote["remote"].as_str().unwrap_or_default(),
+        remote_dir.to_str().unwrap(),
+        "V6: anonymous remote field is the URL"
+    );
+    assert!(
+        remote.get("name").is_none() || remote["name"].as_str() == Some(""),
+        "V6: anonymous name is omitted/empty: {remote}"
+    );
 
     // V3: a non-repository path fails cleanly and writes nothing.
     let fetch_head = repo_dir.join(".libra").join("FETCH_HEAD");

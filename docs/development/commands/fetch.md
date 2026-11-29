@@ -446,3 +446,5 @@ See the user-facing `fetch` page for the local-path Git `objectformat=sha256` re
 - 2026-11-25（issues/480 HP-28）：路径不是仓库时 fetch 失败且 `FETCH_HEAD` 不变；已配置远端名优先于同名目录；本地 Libra 源可作为匿名路径参数。回归 `fetch_test::test_fetch_repository_path_and_url_matrix`。
 
 - 2026-11-25（issues/480 HP-05）：`--negotiation-tip` 接受完整/缩写 OID、ref/tag 与 `refs/heads/*` 等 glob；解析到 commit 后按祖先闭包过滤 have，缺失 ref 失败。回归 `fetch_test::test_fetch_negotiation_tip_have_glob_abbrev_and_missing_ref`。
+
+- 2026-11-29（issues/480 HP-06）：匿名路径/`file://`/相对路径 fetch 的 `FETCH_HEAD`-only 行为由同一测试覆盖；匿名 `--json` 的 `remotes[].remote` 为 URL、`name` 省略。pull 的匿名 tracking-ref 谓词仍未完成。
