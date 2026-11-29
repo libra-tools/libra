@@ -375,3 +375,5 @@ merge and pull ff-only print git's diverging advice.
 - 2026-11-25（issues/480 HP-11）：裸 `pull` 使用 `branch.<name>.merge` 时先去掉 `refs/heads/` 前缀再作为 fetch 的单分支与 tracking destination；远端空 advertisement 下的精确单分支请求返回 `couldn't find remote ref <name>`，不再静默 `Already up to date`。回归 `pull_test::test_pull_deleted_upstream_branch_diagnostic`、`test_pull_existing_branch_still_merges`。
 
 - 2026-11-25（issues/480 HP-28）：pull 的仓库参数与 fetch 共用解析：缺失路径失败零写入，已配置远端名优先于同名目录，本地 Libra 源可作为匿名路径。
+
+- 2026-11-29（issues/480 HP-10）：`--allow-unrelated-histories` 与 `--rebase` 组合时从根重放本地历史；与 `--ff-only` 组合时仍拒绝无关历史；结构化错误的 `hints` 含该旗标。回归 `pull_test::test_pull_unrelated_histories_matrix`、`test_pull_allow_unrelated_with_rebase_and_ff_only`。

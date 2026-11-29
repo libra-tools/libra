@@ -1788,8 +1788,17 @@ async fn test_pull_unrelated_histories_matrix() {
         stderr.contains("--allow-unrelated-histories"),
         "N1: refusal carries the --allow-unrelated-histories hint: {stderr}"
     );
+    let (_human, report) = parse_cli_error_stderr(&refused.stderr);
+    assert!(
+        report
+            .hints
+            .iter()
+            .any(|hint| hint.contains("--allow-unrelated-histories")),
+        "N5: JSON hints carry the flag: {:?}",
+        report.hints
+    );
 
-    // N2: with the flag, pull creates a merge commit.
+    // N2/N3: with the flag, pull creates a merge commit.
     let ok = run_libra_command(
         &[
             "pull",
@@ -1810,6 +1819,78 @@ async fn test_pull_unrelated_histories_matrix() {
         commit.parent_commit_ids.len(),
         2,
         "N2: the unrelated-histories pull produces a merge commit with two parents"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_pull_allow_unrelated_with_rebase_and_ff_only() {
+    let repo = create_committed_repo_via_cli();
+    let repo_dir = repo.path().to_path_buf();
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    git(&["init", "--bare", remote_dir.to_str().unwrap()], &repo_dir);
+    git(
+        &["init", "-b", "main", work_dir.to_str().unwrap()],
+        &remote_dir,
+    );
+    git(&["config", "user.name", "Libra Tester"], &work_dir);
+    git(&["config", "user.email", "tester@example.com"], &work_dir);
+    fs::write(work_dir.join("remote.txt"), "remote").unwrap();
+    git(&["add", "remote.txt"], &work_dir);
+    git(&["commit", "-m", "remote root"], &work_dir);
+    git(&["push", remote_dir.to_str().unwrap(), "main"], &work_dir);
+    libra::internal::config::ConfigKv::set(
+        "remote.origin.url",
+        remote_dir.to_str().unwrap(),
+        false,
+    )
+    .await
+    .expect("set remote url");
+
+    // `--ff-only` cannot integrate an unrelated root: it refuses without a merge.
+    let ff_only = run_libra_command(
+        &[
+            "pull",
+            "--ff-only",
+            "--allow-unrelated-histories",
+            "origin",
+            "main",
+        ],
+        &repo_dir,
+    );
+    assert!(
+        !ff_only.status.success(),
+        "N4: --ff-only must refuse unrelated histories"
+    );
+
+    // `--rebase` replays the local root onto the unrelated remote root.
+    let rebased = run_libra_command(
+        &[
+            "pull",
+            "--rebase",
+            "--allow-unrelated-histories",
+            "origin",
+            "main",
+        ],
+        &repo_dir,
+    );
+    assert_cli_success(&rebased, "N4: pull --rebase --allow-unrelated-histories");
+    let head = Head::current_commit_result()
+        .await
+        .expect("read HEAD")
+        .expect("HEAD commit");
+    let commit: Commit = load_object(&head).expect("load HEAD commit");
+    assert_eq!(
+        commit.parent_commit_ids.len(),
+        1,
+        "N4: rebase produces a linear commit"
+    );
+    assert!(
+        repo_dir.join("remote.txt").exists(),
+        "remote content applied"
     );
 }
 
