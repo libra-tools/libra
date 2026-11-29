@@ -7,9 +7,8 @@
 //! reader that goes through `load_object` (`log`, `show`, `rev-parse` peeling,
 //! …) transparently sees the replacement — not just one call site.
 //!
-//! Integrating these loose refs into the SQLite reference table (so `show-ref` /
-//! `for-each-ref` list them) and `--graft` / `--edit` / `--convert-graft-file`
-//! are documented follow-ups.
+//! `--graft`, `--edit`, and `--convert-graft-file` are supported; integrating
+//! the loose refs into `show-ref` / `for-each-ref` remains a follow-up.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -20,10 +19,13 @@ use std::{
 use clap::Parser;
 use git_internal::hash::ObjectHash;
 
-use crate::utils::{
-    error::{CliError, CliResult, StableErrorCode},
-    output::OutputConfig,
-    util,
+use crate::{
+    command::editor,
+    utils::{
+        error::{CliError, CliResult, StableErrorCode},
+        output::OutputConfig,
+        util,
+    },
 };
 
 const REPLACE_REF_DIR: &str = "refs/replace";
@@ -321,11 +323,17 @@ async fn run(args: ReplaceArgs) -> CliResult<()> {
     if args.convert_graft_file {
         return convert_graft_file().await;
     }
-    if args.graft || args.edit {
-        // `--graft <commit> [<parent>...]` / `--edit <commit> [<parent>...]`:
-        // the first positional is the commit, the rest are its new parents.
+    if args.edit {
+        if args.args.len() != 1 {
+            return Err(usage("--edit needs exactly one object to edit"));
+        }
+        return edit_replace(&args.args[0], args.force).await;
+    }
+    if args.graft {
+        // `--graft <commit> [<parent>...]`: the first positional is the
+        // commit, the rest are its new parents.
         if args.args.is_empty() {
-            return Err(usage("--graft/--edit needs a commit to replace"));
+            return Err(usage("--graft needs a commit to replace"));
         }
         let object = args.args[0].clone();
         let parents = args.args[1..].to_vec();
@@ -497,6 +505,12 @@ async fn create_graft(object: &str, parents: &[String], force: bool) -> CliResul
         .map_err(|error| fatal(format!("cannot write the grafted commit: {error}")))?;
     let new_id = grafted.id;
 
+    register_replacement(obj, new_id, force)
+}
+
+/// Persist `refs/replace/<obj> -> new_id`, refusing an existing replacement
+/// unless `force` is set.
+fn register_replacement(obj: ObjectHash, new_id: ObjectHash, force: bool) -> CliResult<()> {
     let dir = replace_dir().ok_or_else(CliError::repo_not_found)?;
     let path = dir.join(obj.to_string());
     if path.exists() && !force {
@@ -509,20 +523,83 @@ async fn create_graft(object: &str, parents: &[String], force: bool) -> CliResul
     Ok(())
 }
 
+/// `replace --edit <object>`: open the commit's raw object text in the
+/// configured editor and register the edited commit as the replacement.
+async fn edit_replace(object: &str, force: bool) -> CliResult<()> {
+    use git_internal::internal::object::{ObjectTrait, commit::Commit, types::ObjectType};
+
+    let obj = resolve_commit_spec(object).await?;
+    let storage = util::objects_storage()?;
+    let bytes = storage
+        .get(&obj)
+        .map_err(|error| fatal(format!("cannot read object {obj}: {error}")))?;
+    let original = String::from_utf8(bytes)
+        .map_err(|_| fatal(format!("object {obj} is not valid UTF-8 text")))?;
+    let editor_cmd = editor::resolve_editor().await.ok_or_else(|| {
+        CliError::failure("no editor configured")
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_hint("set GIT_EDITOR or core.editor")
+    })?;
+    let path = util::request_worktree_gitdir()
+        .map_err(|error| fatal(format!("cannot locate the repository gitdir: {error}")))?
+        .join("REPLACE_EDITMSG");
+    let edited = editor::edit_message(&path, &original, &editor_cmd, true)
+        .await
+        .map_err(|error| {
+            CliError::failure(format!("editing object file failed: {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        });
+    let _ = fs::remove_file(&path);
+    let edited = edited?;
+    let new_id = ObjectHash::from_type_and_data(ObjectType::Commit, edited.as_bytes());
+    if new_id == obj {
+        return Err(fatal(format!(
+            "new object is the same as the old one: '{obj}'"
+        )));
+    }
+    let commit = Commit::from_bytes(edited.as_bytes(), new_id)
+        .map_err(|error| fatal(format!("edited object is not a valid commit: {error}")))?;
+    crate::command::save_object(&commit, &commit.id)
+        .map_err(|error| fatal(format!("cannot write the edited commit: {error}")))?;
+    register_replacement(obj, commit.id, force)
+}
+
 /// `replace --convert-graft-file`: turn each `.libra/info/grafts` line
 /// (`<commit> [<parent>...]`) into a graft replacement, then remove the file
 /// (Git's behavior).
 async fn convert_graft_file() -> CliResult<()> {
-    let grafts = util::try_get_storage_path(None)
+    let libra_grafts = util::try_get_storage_path(None)
         .map_err(|_| CliError::repo_not_found())?
         .join("info")
         .join("grafts");
-    let contents = match fs::read_to_string(&grafts) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(fatal(format!("no graft file at {}", grafts.display())));
+    let git_grafts = util::try_working_dir()
+        .map_err(|_| CliError::repo_not_found())?
+        .join(".git")
+        .join("info")
+        .join("grafts");
+    let (grafts, contents) = match (libra_grafts.exists(), git_grafts.exists()) {
+        (true, true) => {
+            return Err(fatal(format!(
+                "both {} and {} exist; remove one before converting grafts",
+                libra_grafts.display(),
+                git_grafts.display()
+            )));
         }
-        Err(error) => return Err(read_err(error)),
+        (true, false) => match fs::read_to_string(&libra_grafts) {
+            Ok(contents) => (libra_grafts, contents),
+            Err(error) => return Err(read_err(error)),
+        },
+        (false, true) => match fs::read_to_string(&git_grafts) {
+            Ok(contents) => (git_grafts, contents),
+            Err(error) => return Err(read_err(error)),
+        },
+        (false, false) => {
+            return Err(fatal(format!(
+                "no graft file at {} or {}",
+                libra_grafts.display(),
+                git_grafts.display()
+            )));
+        }
     };
     for line in contents.lines() {
         let line = line.trim();
