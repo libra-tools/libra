@@ -261,3 +261,143 @@ fn am_unborn_second_patch_abort_restores_unborn() {
     let (_human, resumed_report) = parse_cli_error_stderr(&resumed.stderr);
     assert_eq!(resumed_report.message, "no am operation is in progress");
 }
+
+#[test]
+#[serial(cwd)]
+fn am_unborn_abort_refuses_user_commit_after_first_pause() {
+    let source = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], source.path()),
+        "source init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], source.path()),
+        "source name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            source.path(),
+        ),
+        "source email",
+    );
+    fs::write(source.path().join("a.txt"), "clean\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], source.path()),
+        "add one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one"], source.path()),
+        "commit one",
+    );
+    fs::write(source.path().join("a.txt"), "changed\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], source.path()),
+        "add two",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two"], source.path()),
+        "commit two",
+    );
+    let patches = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "format-patch",
+                "-1",
+                "-o",
+                patches.path().to_str().unwrap(),
+                "HEAD",
+            ],
+            source.path(),
+        ),
+        "format-patch",
+    );
+    let patch = fs::read_dir(patches.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+
+    let target = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], target.path()),
+        "target init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], target.path()),
+        "target name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            target.path(),
+        ),
+        "target email",
+    );
+    let am = run_libra_command(&["am", patch.to_str().unwrap()], target.path());
+    assert!(!am.status.success(), "{am:?}");
+    let (_human, report) = parse_cli_error_stderr(&am.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-001");
+
+    fs::write(target.path().join("a.txt"), "user root\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], target.path()),
+        "add user",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "user"], target.path()),
+        "commit user",
+    );
+    let user = run_libra_command(&["rev-parse", "HEAD"], target.path());
+    assert_cli_success(&user, "user head");
+    let user = String::from_utf8_lossy(&user.stdout).trim().to_string();
+
+    fs::write(target.path().join("a.txt"), "staged\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], target.path()),
+        "add staged",
+    );
+    fs::write(target.path().join("a.txt"), "unstaged\n").unwrap();
+    let before_index = run_libra_command(&["ls-files", "--stage"], target.path());
+    assert_cli_success(&before_index, "snapshot index");
+    let before_worktree = fs::read(target.path().join("a.txt")).unwrap();
+
+    let abort = run_libra_command(&["am", "--abort"], target.path());
+    assert!(!abort.status.success(), "{abort:?}");
+    let (human, report) = parse_cli_error_stderr(&abort.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-003");
+    let hints: Vec<_> = human
+        .lines()
+        .filter(|line| line.starts_with("Hint: "))
+        .collect();
+    assert_eq!(
+        hints,
+        vec![
+            "Hint: the branch was unborn when am paused, so there is no earlier tip to reset to; save the new commits on another branch first ('libra branch <name>')",
+            "Hint: the new commits stay reachable via the reflog either way",
+        ]
+    );
+    let head = run_libra_command(&["rev-parse", "refs/heads/main"], target.path());
+    assert_cli_success(&head, "branch after refusal");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), user);
+    let symbolic = run_libra_command(&["symbolic-ref", "HEAD"], target.path());
+    assert_cli_success(&symbolic, "symbolic HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&symbolic.stdout).trim(),
+        "refs/heads/main"
+    );
+    let after_index = run_libra_command(&["ls-files", "--stage"], target.path());
+    assert_cli_success(&after_index, "index after refusal");
+    assert_eq!(after_index.stdout, before_index.stdout);
+    assert_eq!(
+        fs::read(target.path().join("a.txt")).unwrap(),
+        before_worktree
+    );
+
+    let cont = run_libra_command(&["am", "--continue"], target.path());
+    assert!(!cont.status.success(), "{cont:?}");
+    let (_human, cont_report) = parse_cli_error_stderr(&cont.stderr);
+    assert_ne!(cont_report.message, "no am operation is in progress");
+}

@@ -389,6 +389,17 @@ async fn skip_am(output: &OutputConfig) -> CliResult<AmOutput> {
     })
 }
 
+fn unborn_abort_refusal() -> CliError {
+    CliError::fatal(
+        "the branch gained commits since am paused; refusing to discard them with a hard reset",
+    )
+    .with_stable_code(StableErrorCode::RepoStateInvalid)
+    .with_hint(
+        "the branch was unborn when am paused, so there is no earlier tip to reset to; save the new commits on another branch first ('libra branch <name>')",
+    )
+    .with_hint("the new commits stay reachable via the reflog either way")
+}
+
 async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
     let state = load_state_or_error().await?;
     ensure_state_branch(&state).await?;
@@ -399,22 +410,34 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
     // restore-to-pre-am behavior.
     let current_head = Head::current_commit_result()
         .await
-        .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?
-        .ok_or_else(|| am_state_error("HEAD disappeared during am".to_string()))?;
-    let expected_head = state.expected_head()?;
-    if current_head != expected_head
-        && crate::internal::merge_base::is_ancestor(&expected_head, &current_head).unwrap_or(false)
-    {
-        return Err(CliError::fatal(
-            "the branch gained commits since am paused; refusing to discard them with a \
-             hard reset",
-        )
-        .with_stable_code(StableErrorCode::RepoStateInvalid)
-        .with_hint(format!(
-            "keep them: move the branch back to the paused tip first ('libra reset --hard {}'), then re-run 'libra am --abort' or '--skip'",
-            short_display_hash(&expected_head.to_string())
-        ))
-        .with_hint("the new commits stay reachable via the reflog either way"));
+        .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?;
+    if state.head_orig.is_none() {
+        // #907 SA-09g: an unborn-start session has no earlier tip to reset to.
+        // Any HEAD that is present but is not the paused tip (the first
+        // applied root, or a later expected commit) is user work this abort
+        // would otherwise discard, so refuse before any write.
+        if current_head.is_some() && current_head != state.expected_head {
+            return Err(unborn_abort_refusal());
+        }
+    } else {
+        let current_head =
+            current_head.ok_or_else(|| am_state_error("HEAD disappeared during am".to_string()))?;
+        let expected_head = state.expected_head()?;
+        if current_head != expected_head
+            && crate::internal::merge_base::is_ancestor(&expected_head, &current_head)
+                .unwrap_or(false)
+        {
+            return Err(CliError::fatal(
+                "the branch gained commits since am paused; refusing to discard them with a \
+                 hard reset",
+            )
+            .with_stable_code(StableErrorCode::RepoStateInvalid)
+            .with_hint(format!(
+                "keep them: move the branch back to the paused tip first ('libra reset --hard {}'), then re-run 'libra am --abort' or '--skip'",
+                short_display_hash(&expected_head.to_string())
+            ))
+            .with_hint("the new commits stay reachable via the reflog either way"));
+        }
     }
     let current_targets = state.payload.patches[state.payload.current].targets.clone();
     let restored_head = state.head_orig.map(|oid| oid.to_string());

@@ -109,7 +109,7 @@ branch tip unchanged and keeps the series resumable:
 Use `--skip` to discard the current patch and continue with the next one, or
 `--abort` to discard the entire series and restore the pre-`am` state.
 
-**Unborn-start `--abort`:** when `am` started on an unborn branch and paused on a later mail, `--abort` has no pre-`am` tip to reset to (Git's missing `ORIG_HEAD` path). It resets the index and tracked worktree to the empty tree, deletes the branch ref created by the first mail, keeps `HEAD` symbolic on that branch (so it is unborn again), preserves unrelated untracked files, and clears the `am` sequencer state. `--continue`/`--skip` after an unborn-start pause remain unsupported (DEFER-SA-20); use `--abort` to exit.
+**Unborn-start `--abort`:** If HEAD is present and is not the paused tip (for example the user committed after the first mail failed), `--abort` refuses with the existing `LBR-REPO-003` protection and two unborn-specific hints instead of deleting the user commit; save it on another branch first. when `am` started on an unborn branch and paused on a later mail, `--abort` has no pre-`am` tip to reset to (Git's missing `ORIG_HEAD` path). It resets the index and tracked worktree to the empty tree, deletes the branch ref created by the first mail, keeps `HEAD` symbolic on that branch (so it is unborn again), preserves unrelated untracked files, and clears the `am` sequencer state. `--continue`/`--skip` after an unborn-start pause remain unsupported (DEFER-SA-20); use `--abort` to exit.
 
 ## Line-ending comparison
 

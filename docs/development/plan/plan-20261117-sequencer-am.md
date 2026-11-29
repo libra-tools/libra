@@ -1919,7 +1919,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09g: unborn 起点会话中 HEAD 已不同于暂停点时拒绝 `libra am --abort`（#907 安全前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`head_orig=None` 会话中当前 HEAD 存在且不等于 `expected_head` 时在任何写入前以 `LBR-REPO-003` 拒绝，使用 unborn 专用两条提示；分支、符号 HEAD、索引、工作树与 am 状态均保留。`am_unborn_abort_refuses_user_commit_after_first_pause` 覆盖 AC1–AC8；am 回归 4/4。偏差：C/D 家族发布门按用户指示暂停；网页仅本地草稿。）
 **Description:** R48 新增、R49–R51 重定义（`REL-SA-02` 家族子卡 6/8，只做本地签名+DCO 提交，由 `REL-SA-02` 合并发布）：`SA-09a`、`SA-09e` 的复原会删除首封生成的分支引用并以空树复原索引与工作区；若暂停后分支已出现用户提交，复原会丢弃它们。既有中止保护只拒绝「当前 HEAD 是 `expected_head` 的后代」（`src/command/am.rs:393-407`），不覆盖 `expected_head=None`（首封暂停）或与暂停点无关的提交。本卡令 `abort_am` 在 `head_orig=None` 的会话中改用统一的 fail-closed 判定：当前 HEAD 存在且不等于 `expected_head`（含首封暂停后用户提交的 root、第二封暂停后的后代或无关提交）即在任何写入前拒绝，沿用既有错误的消息与稳定码（`the branch gained commits since am paused; refusing to discard them with a hard reset`，`RepoStateInvalid`/`LBR-REPO-003`，`src/command/am.rs:397-401`），保留 `am` 状态、用户提交、符号 HEAD、索引与工作区；该会话没有可回退的提交，既有提示（`libra reset --hard <OID>`）改为 [`the branch was unborn when am paused, so there is no earlier tip to reset to; save the new commits on another branch first ('libra branch <name>')`、`the new commits stay reachable via the reflog either way`]（第 11a 条：提示改写以人读判据 AC3 验收）。这与 Git 不同（Git 的 `safe_to_abort` 为假时告警并清除 am 状态、不回退），与 `SA-09a` 的既有有意差异一致，写入 am 三份文档与 `COMPATIBILITY.md`。以首封暂停后用户提交 root 的情形为代表路径全量验收；第二封暂停后用户另行提交的情形（同一判定）的专项验收登记 `DEFER-SA-20`。
 **Out of scope:** 无用户提交时的复原路径（由 `SA-09a`、`SA-09e` 承接）；中断后重试（由 `SA-09h` 承接）；第二封暂停后用户另行提交情形的专项验收与 `--continue`/`--skip`、`ORIG_HEAD`/GC（`DEFER-SA-20`）；`head_orig` 非 `None` 会话的既有保护（行为不变，由共享回归组守护）。
 
@@ -1933,21 +1933,21 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；每个命令都在新进程中运行；fixture（全部在仓库外的隔离 `HOME`、`LIBRA_CONFIG_GLOBAL_DB`、`LIBRA_CONFIG_SYSTEM_DB` 下）：刚 `libra init` 的仓库，当前分支 `main` 为 unborn；两封补丁的 mbox，首封修改空树中不存在的 `a.txt` 而暂停（「首封暂停」，当前 HEAD 缺失）；暂停后写入字节独特的 `a.txt`、`libra add a.txt` 并 `libra commit -m user`（须 exit 0）生成 root 提交 `U`；随后把 `a.txt` 改为另一份字节独特的内容并 `libra add a.txt`（已暂存改动），再把 `a.txt` 改为第三份内容（未暂存改动）；运行 `libra am --abort` 之前记录「中止前快照」：`libra ls-files --stage` 输出与工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定））
 
-- [ ] AC1：「首封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（fixture 的停止确由补丁无法应用造成）。
-- [ ] AC2：用户提交 `U` 并留下改动之后 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（拒绝中止）。
-- [ ] AC3：AC2 的人读 stderr 中以 `Hint: ` 开头的行序列恰为 [`Hint: the branch was unborn when am paused, so there is no earlier tip to reset to; save the new commits on another branch first ('libra branch <name>')`, `Hint: the new commits stay reachable via the reflog either way`]（一次序列比较：改写后的保存建议存在，且不再出现 `libra reset --hard`）。
-- [ ] AC4：AC2 之后 `libra rev-parse refs/heads/main` 等于 `U`（用户 root 提交与分支引用保留）。
-- [ ] AC5：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
-- [ ] AC6：AC2 之后 `libra ls-files --stage` 的输出等于中止前快照（已暂存改动保留）。
-- [ ] AC7：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于中止前快照（未暂存改动保留）。
-- [ ] AC8：AC2 之后 `sequence_state` 中仍有 `kind='am'` 的行（会话未被清除）。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
+- [x] AC1：「首封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（fixture 的停止确由补丁无法应用造成）。
+- [x] AC2：用户提交 `U` 并留下改动之后 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（拒绝中止）。
+- [x] AC3：AC2 的人读 stderr 中以 `Hint: ` 开头的行序列恰为 [`Hint: the branch was unborn when am paused, so there is no earlier tip to reset to; save the new commits on another branch first ('libra branch <name>')`, `Hint: the new commits stay reachable via the reflog either way`]（一次序列比较：改写后的保存建议存在，且不再出现 `libra reset --hard`）。
+- [x] AC4：AC2 之后 `libra rev-parse refs/heads/main` 等于 `U`（用户 root 提交与分支引用保留）。
+- [x] AC5：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
+- [x] AC6：AC2 之后 `libra ls-files --stage` 的输出等于中止前快照（已暂存改动保留）。
+- [x] AC7：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于中止前快照（未暂存改动保留）。
+- [x] AC8：AC2 之后 `sequence_state` 中仍有 `kind='am'` 的行（会话未被清除）。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的错误类（消息与稳定码沿用既有中止保护）。AC1 的暂停命中既有错误类「`am` 补丁无法应用」（`LBR-CONFLICT-001`），AC2 的拒绝命中既有错误类「暂停后出现新提交时拒绝中止」（`LBR-REPO-003`，`src/command/am.rs:393-407`）——本卡把其判定在 `head_orig=None` 的会话中改为「当前 HEAD 存在且不等于 `expected_head`」；两者按第 11c 条各断言稳定码。提示改写按第 11a 条以人读判据 AC3 验收；#907 未要求人读诊断。第二封暂停后用户另行提交情形（同一判定的其余路径）登记 `DEFER-SA-20`。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_first_pause_user_root_blocks_abort)'`（new；AC1–AC8）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_first_pause_user_root_blocks_abort)'`（new；AC1–AC8；2026-11-25 passed）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表 D1–D6。
