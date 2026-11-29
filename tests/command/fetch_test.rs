@@ -3063,6 +3063,96 @@ async fn test_fetch_prune_tags_matrix() {
         tag::find_tag_ref("v1").await.expect("query v1").is_none(),
         "T5: --prune --prune-tags deletes the stale tag"
     );
+
+    let recreate_tag = || {
+        git(
+            &["push", remote_dir.to_str().unwrap(), "--tags"],
+            Some(&work_dir),
+        );
+    };
+    let delete_tag = || {
+        git(
+            &["push", remote_dir.to_str().unwrap(), ":refs/tags/v1"],
+            Some(&work_dir),
+        );
+    };
+
+    // Short `-P` is the same as `--prune-tags`: alone it does not prune.
+    recreate_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &repo_dir),
+        "refetch v1 for -P",
+    );
+    delete_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune", "-P", "origin"], &repo_dir),
+        "fetch --prune -P origin",
+    );
+    assert!(
+        tag::find_tag_ref("v1").await.expect("query v1").is_none(),
+        "T5: -P is equivalent to --prune-tags"
+    );
+
+    // `fetch.pruneTags=true` is the default when `--prune` is given.
+    recreate_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &repo_dir),
+        "refetch v1 for fetch.pruneTags",
+    );
+    ConfigKv::set("fetch.pruneTags", "true", false)
+        .await
+        .expect("set fetch.pruneTags");
+    delete_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune", "origin"], &repo_dir),
+        "fetch --prune with fetch.pruneTags",
+    );
+    assert!(
+        tag::find_tag_ref("v1").await.expect("query v1").is_none(),
+        "T5: fetch.pruneTags default prunes with --prune"
+    );
+    ConfigKv::unset("fetch.pruneTags")
+        .await
+        .expect("unset fetch.pruneTags");
+
+    // `remote.<name>.pruneTags=true` applies after the global default.
+    recreate_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &repo_dir),
+        "refetch v1 for remote.origin.pruneTags",
+    );
+    ConfigKv::set("remote.origin.pruneTags", "true", false)
+        .await
+        .expect("set remote.origin.pruneTags");
+    delete_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune", "origin"], &repo_dir),
+        "fetch --prune with remote.origin.pruneTags",
+    );
+    assert!(
+        tag::find_tag_ref("v1").await.expect("query v1").is_none(),
+        "T5: remote.<name>.pruneTags default prunes with --prune"
+    );
+
+    // A non-empty explicit refspec disables the tag prune even when both the
+    // flag and the remote config ask for it.
+    recreate_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &repo_dir),
+        "refetch v1 for explicit refspec",
+    );
+    delete_tag();
+    assert_cli_success(
+        &run_libra_command(
+            &["fetch", "--prune", "--prune-tags", "origin", "main"],
+            &repo_dir,
+        ),
+        "fetch explicit refspec ignores --prune-tags",
+    );
+    assert!(
+        tag::find_tag_ref("v1").await.expect("query v1").is_some(),
+        "T6: explicit refspec ignores --prune-tags"
+    );
 }
 
 #[tokio::test]
