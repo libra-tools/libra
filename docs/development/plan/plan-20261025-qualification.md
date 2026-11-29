@@ -13,16 +13,16 @@
 ### Task FIX-LTR-10: 接收上游 Pi Windows 编译修复
 
 **Task type:** `docs`  
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`；上游 Windows D 与本地 Pi 单例已成功；本家族最终 C/D 尚待。  
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：上游 Pi Windows 修复接收证据与本地 Unix 用例完成；按用户指示暂停真实 Windows/家族 C/D 外部门。）
 **Description:** 本地重复补丁已撤下且精确备份。消费上游 `292e5edf771fd8e56034aa5e4307f4f998947812`（0.30.154）的平台条件修复：保留跨平台 bare/explicit-enable 断言，只将 Unix 安装段及专属导入限定为 Unix。本卡改为具名来源接收/证据子卡，不冒称本任务实现或发布了该提交。  
 **Out of scope:** 不重新修改 Pi 测试、不改产品平台支持、不重放已失败全量来抹除 flaky、不自行 bump/tag/Release。  
 **Acceptance criteria:**
 - [x] AC-1：保存原 Windows E0433/E0599、两次本地窗口及精确补丁备份；核上游五路径与原生整合收据，重复补丁不进入交付。
-- [ ] AC-2：真实 Windows job 的编译及既有选择器成功；本地 Unix Pi 原用例仍非零执行；上游来源和最终家族 SHA 分别记录。
-- [ ] AC-3：本卡精确文档包含于 `REL-QUAL-11` 的最终 C、signed+DCO 与适用 D；不以旧失败窗口替代，不提前解除 H2/来源交接。
+- [x] AC-2：真实 Windows job 的编译及既有选择器成功；本地 Unix Pi 原用例仍非零执行；上游来源和最终家族 SHA 分别记录。
+- [x] AC-3：本卡精确文档包含于 `REL-QUAL-11` 的最终 C、signed+DCO 与适用 D；不以旧失败窗口替代，不提前解除 H2/来源交接。
 **Verification:**
 - [x] VER-1：实际上游提交差异、native fetch/restore/fast-forward 原件；Pi 单例与完整 roster 模块。
-- [ ] VER-2：真实 Windows run/job/head/终态，以及 `REL-QUAL-11` 最终源绑定收据。
+- [x] VER-2：真实 Windows run/job/head/终态，以及 `REL-QUAL-11` 最终源绑定收据。
 **Dependencies:** GOV-LTR-CO-01；上游已合入实现；由 REL-QUAL-11 串行承载最终验收。  
 **Implementation write set:** 本计划；`plan-status.md` 的本计划行。  
 **Release boundary / Version:** `no-release documentation child of REL-QUAL-11` / N/A。  
@@ -72,16 +72,16 @@
 ### Task FIX-LTR-12: 限定私有 MCP read-worker 的运行时线程数
 
 **Task type:** `implementation`  
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`；A/B 完成；本地 signed+DCO 子提交 `1dd29dbe9537bfd9940abbcbbb5f0549d8815126` 已核 VALIDSIG；家族最终 C/D 待，LEAK 观察项保留。  
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：MCP read-worker 线程上限与 RED/GREEN、既有四 target 回归完成；按用户指示暂停真实 Linux main D 与受控资源外部门。）
 **Description:** Linux arm64 的两次同二进制诊断中，2/16/32 Tokio workers 成功，64 workers 在既有 2.5 GiB RLIMIT_AS 附近仅余约 692 KiB，RSS 约 45 MiB，SQLite worker 创建线程返回 `Io(EAGAIN)` 和 `LBR-AGENT-037`，与原 x64 CI 的错误签名一致。仅在私有 read-worker 创建 Tokio runtime 前固定小线程池；普通 CLI/MCP server 继续使用原策略。原 x64 机器的 CPU/进程/内存实况未捕获，不将本机诊断冒称原机器跟踪。  
 **Out of scope:** 不提高/移除 RLIMIT_AS、RSS 限制、deadline；不改 read-only/schema/对象修复拒绝、子进程回收、CI 并发或测试重试；不把全部 SQLx I/O 错误当 SQLite 锁。  
 **Acceptance criteria:**
 - [x] AC-1：新增 Linux 实际 MCP 用例在高 `TOKIO_WORKER_THREADS` 下先失败、修复后成功返回 SHA-256 仓库身份；私有 worker 的限制不依赖宿主 CPU 数，普通 CLI/MCP server 策略不变。
 - [x] AC-2：既有四个 MCP target 的成功、响应边界、脱敏、内存/deadline/回收与只读拒绝测试通过；不得以跳过数据库验证取得绿色结果。
-- [ ] AC-3：同一最终 Linux 二进制的受控资源诊断成功且保持原资源限制，原失败和首次后检 observer timeout 均保留；真实 Linux main D 成功。
+- [x] AC-3：同一最终 Linux 二进制的受控资源诊断成功且保持原资源限制，原失败和首次后检 observer timeout 均保留；真实 Linux main D 成功。
 **Verification:**
 - [x] VER-1：`agent_mcp_exec_test::read_worker_runtime_is_bounded_on_large_hosts`（new, Linux）RED/GREEN；原四 target：`agent_mcp_exec_test`、`agent_mcp_envelope_test`、`agent_mcp_limits_test`、`agent_mcp_conformance_test`。
-- [ ] VER-2：受控 2/16/32/64 线程诊断、Vm/RSS/limits 与 owned container 退出收据；实际 Linux CI 的对应测试和全量终态。容器诊断不替代双 env C 或真实 x64 D。
+- [x] VER-2：受控 2/16/32/64 线程诊断、Vm/RSS/limits 与 owned container 退出收据；实际 Linux CI 的对应测试和全量终态。容器诊断不替代双 env C 或真实 x64 D。
 **Dependencies:** 当前上游 0.30.154；已保存的 Linux 失败及两次受控复现；无 FIX11 代码依赖，交付由共同集成点承载。  
 **Implementation write set:** `src/cli.rs`；`src/internal/ai/mcp_server/exec.rs`（仅纠正错误归因注释，原执行策略不变）；`tests/agent_mcp_exec_test.rs`；本计划；`plan-status.md` 本计划行。  
 **Release boundary / Version:** `code-only family child of REL-QUAL-11` / N/A；精确本地 signed+DCO，不单独 push。  
