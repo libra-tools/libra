@@ -2186,6 +2186,42 @@ async fn test_pull_with_local_upstream_remote_dot() {
     // failing with the local-upstream refusal.
     let out = run_libra_command(&["pull"], p);
     assert_cli_success(&out, "pull with local upstream");
+
+    // D4: `pull --rebase` on a local `.` upstream replays t1 onto the advanced
+    // local branch instead of merging it.
+    fs::write(p.join("t1.txt"), "t1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "t1.txt"], p), "add t1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "t1 local", "--no-verify"], p),
+        "commit t1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", cur.as_str()], p),
+        "switch cur",
+    );
+    fs::write(p.join("cur2.txt"), "cur2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "cur2.txt"], p), "add cur2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "cur2", "--no-verify"], p),
+        "commit cur2",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "t1"], p), "switch t1");
+    let rebased = run_libra_command(&["pull", "--rebase"], p);
+    assert_cli_success(&rebased, "D4: pull --rebase local upstream");
+    let parents = run_libra_command(&["log", "-1", "--format=%P"], p);
+    assert_cli_success(&parents, "D4 parents");
+    assert_eq!(
+        String::from_utf8_lossy(&parents.stdout)
+            .split_whitespace()
+            .count(),
+        1,
+        "D4: rebase produces a linear single-parent tip"
+    );
+    let subjects = run_libra_command(&["log", "-2", "--format=%s"], p);
+    assert_cli_success(&subjects, "D4 subjects");
+    let subjects = String::from_utf8_lossy(&subjects.stdout);
+    assert!(subjects.contains("t1 local"), "{subjects}");
+    assert!(subjects.contains("cur2"), "{subjects}");
 }
 
 #[tokio::test]
