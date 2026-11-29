@@ -133,5 +133,6 @@ libra check-attr --json filter a.bin
 | From stdin | `libra check-attr filter --stdin` | `git check-attr filter --stdin` |
 
 Libra reads attributes such as `filter`, `diff`, and `export-ignore`, but it
-does not run smudge/clean filters. Git's `--cached`, `--source`, and attributes
-macro expansion are not exposed.
+does not run smudge/clean filters. `--cached` reads attribute files from the
+index and `--source=<tree>` from a tree (mutually exclusive); attribute macro
+expansion is supported.

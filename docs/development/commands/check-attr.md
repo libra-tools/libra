@@ -9,7 +9,7 @@
 - 兼容级别：`partial`。
 - 有意差异（D5）：Libra **不**实现 Git `.gitattributes` 的 smudge/clean filter 桥接；`check-attr` 是对 attributes 的只读查询，不运行 filter。当前支持通用属性状态：`attr`、`attr=value`、`-attr`、`!attr`；`filter=lfs` 会驱动 LFS 跟踪判断，`diff=<driver>` 会驱动 `diff --textconv`，`export-ignore` 会驱动 `archive` 过滤。
 - 已支持：`<attr>... [--] <pathname>...`、`-a/--all`（仅报告已设置属性）、`--stdin`、`-z`（NUL 输入/输出分隔），以及全局 `--json`/`--machine`。
-- 未公开/不适用：Git 的 `--cached` / `--source` 与 attributes 宏展开。
+- `--cached` 读索引、`--source=<tree>` 读树（互斥）；attributes 宏展开已支持。
 
 ## 设计方案
 
@@ -46,7 +46,7 @@
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
 | 有意差异 | Git `.gitattributes` smudge/clean filter 驱动 | D5 拒绝；`check-attr` 仅查询，不运行 filter。 |
-| 兼容差异项 | `--cached` / `--source` 与 attributes 宏展开 | 不公开；默认查询工作树 attributes 来源。 |
+| 兼容差异项 | `--cached` / `--source` 与 attributes 宏展开 | 已公开：`--cached` 读索引、`--source=<tree>` 读树且互斥；宏展开已支持。 |
 
 ## 维护要求
 
