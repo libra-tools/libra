@@ -37,7 +37,7 @@ pub struct MergeBaseArgs {
 
     /// Print the best common ancestor of all the given commits (Git's
     /// `--octopus`).
-    #[clap(long, conflicts_with_all = ["all", "is_ancestor", "independent", "fork_point"])]
+    #[clap(long, conflicts_with_all = ["is_ancestor", "independent", "fork_point"])]
     pub octopus: bool,
 
     /// Print those given commits that do not have another given commit as an
@@ -193,7 +193,11 @@ pub async fn execute_safe(args: MergeBaseArgs, output: &OutputConfig) -> CliResu
             )
         }));
     }
-    if !args.octopus && !args.independent && args.commits.len() != 2 {
+    if !args.octopus
+        && !args.independent
+        && !(args.fork_point && (args.commits.len() == 1 || args.commits.len() == 2))
+        && args.commits.len() != 2
+    {
         return Err(usage(format!(
             "merge-base requires exactly two commits, got {}",
             args.commits.len()
@@ -246,8 +250,16 @@ pub async fn execute_safe(args: MergeBaseArgs, output: &OutputConfig) -> CliResu
     }
 
     if args.fork_point {
-        let a = resolve_commit(&args.commits[0]).await?;
-        let fork = crate::command::merge_base::fork_point_base(&a, &args.commits[1]).await?;
+        // Git's argument order is `<ref> [<commit>]`: the first operand
+        // selects the reflog, the second is the commit to test ancestry
+        // against (HEAD when omitted).
+        let reference = args.commits[0].clone();
+        let commit = if args.commits.len() > 1 {
+            resolve_commit(&args.commits[1]).await?
+        } else {
+            resolve_commit("HEAD").await?
+        };
+        let fork = crate::command::merge_base::fork_point_base(&commit, &reference).await?;
         match fork {
             Some(id) => {
                 emit_bases(&[id.to_string()], output)?;

@@ -59,4 +59,4 @@ libra diff main...feature
 | 所有 merge base | `libra merge-base --all a b` | `git merge-base --all a b` |
 | 祖先测试 | `libra merge-base --is-ancestor a b` | `git merge-base --is-ancestor a b` |
 
-延后（暂未公开）：多于两个提交，以及 `--octopus` / `--independent` / `--fork-point`。`merge`、`rebase`、`am` 与 `diff A...B` 均经该共享 LCA 计算；只剩 `log A...B` 仍有自己的可达集实现，其迁移是已记录的后续项。
+`--octopus` 支持多个提交且可与 `--all` 组合；`--independent` 保留不被其它给定提交到达的 tip；`--fork-point <ref> [<commit>]` 按 `<ref>` reflog 查找 fork point（`<commit>` 默认 `HEAD`）。三模式彼此互斥、与 `--is-ancestor` 互斥。`merge`、`rebase`、`am` 与 `diff A...B` 均经该共享 LCA 计算；只剩 `log A...B` 仍有自己的可达集实现，其迁移是已记录的后续项。
