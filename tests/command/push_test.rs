@@ -2275,6 +2275,7 @@ async fn test_push_ssh_host_key_failure_is_reported() {
             "verify the host fingerprint",
             "trusted provider console",
             "ssh.strictHostKeyChecking",
+            "~/.ssh/known_hosts",
         ] {
             assert!(
                 report.message.contains(expected),
