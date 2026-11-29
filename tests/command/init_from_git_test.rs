@@ -1193,3 +1193,83 @@ fn test_init_from_git_gitdir_file_matrix() {
     assert_eq!(report.error_code, "LBR-CLI-003");
     assert!(!root.path().join("conv3").join(".libra").exists());
 }
+
+#[test]
+fn test_init_from_git_repository_large_history_does_not_hang() {
+    let temp_root = tempdir().unwrap();
+    let git_dir = temp_root.path().join("git-large");
+    fs::create_dir_all(&git_dir).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&git_dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        output
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Libra Tester"]);
+    git(&["config", "user.email", "tester@example.com"]);
+    // 100 commits touching 21 files each: well past the old ~2,000-object
+    // channel-capacity deadlock while staying bounded for L1.
+    for commit in 0..100 {
+        for file in 0..21 {
+            fs::write(
+                git_dir.join(format!("f{file}.txt")),
+                format!("commit {commit} file {file}\n"),
+            )
+            .unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-m", &format!("commit {commit}")]);
+    }
+
+    let dest = temp_root.path().join("libra-dest");
+    let output = run_libra_command(
+        &[
+            "init",
+            "--from-git-repository",
+            git_dir.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ],
+        temp_root.path(),
+    );
+    assert!(
+        output.status.success(),
+        "large init --from-git-repository failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let head = run_libra_command(&["rev-parse", "HEAD"], &dest);
+    assert!(head.status.success(), "converted HEAD is readable");
+    let git_head = git(&["rev-parse", "HEAD"]);
+    assert_eq!(
+        String::from_utf8_lossy(&head.stdout).trim(),
+        String::from_utf8_lossy(&git_head.stdout).trim()
+    );
+
+    // S5: an incremental fetch with another >2,000-object batch completes.
+    for file in 0..2100 {
+        fs::write(
+            git_dir.join(format!("bulk-{file}.txt")),
+            format!("bulk {file}\n"),
+        )
+        .unwrap();
+    }
+    git(&["add", "."]);
+    git(&["commit", "-m", "large increment"]);
+    let new_head = String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    let fetch = run_libra_command(&["fetch", git_dir.to_str().unwrap(), "main"], &dest);
+    assert!(
+        fetch.status.success(),
+        "large incremental fetch failed: {}",
+        String::from_utf8_lossy(&fetch.stderr)
+    );
+    let fetch_head = fs::read_to_string(dest.join(".libra").join("FETCH_HEAD")).unwrap();
+    assert!(
+        fetch_head.contains(&new_head),
+        "FETCH_HEAD records the large increment: {fetch_head}"
+    );
+}
