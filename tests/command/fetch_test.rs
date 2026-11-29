@@ -3220,6 +3220,11 @@ async fn test_fetch_atomic_all_or_nothing_on_non_fast_forward() {
 
     // `--atomic` with a non-fast-forward (unforced) update rejects; the fetch
     // fails closed (no partial tracking-ref update).
+    let fetch_head = repo_dir.join(".libra").join("FETCH_HEAD");
+    let before_fetch_head = fs::read(&fetch_head).expect("read FETCH_HEAD");
+    let before_reflog =
+        run_libra_command(&["reflog", "show", "refs/remotes/origin/main"], &repo_dir);
+    let before_ref = run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &repo_dir);
     let out = run_libra_command(
         &["fetch", "--atomic", "origin", "refs/heads/main"],
         &repo_dir,
@@ -3229,6 +3234,154 @@ async fn test_fetch_atomic_all_or_nothing_on_non_fast_forward() {
         !out.status.success(),
         "non-fast-forward fetch without force must fail: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(&fetch_head).expect("read FETCH_HEAD after"),
+        before_fetch_head,
+        "T2: failed atomic fetch leaves FETCH_HEAD unchanged"
+    );
+    let after_reflog =
+        run_libra_command(&["reflog", "show", "refs/remotes/origin/main"], &repo_dir);
+    assert_eq!(
+        after_reflog.stdout, before_reflog.stdout,
+        "T2: failed atomic fetch appends no reflog entry"
+    );
+    let after_ref = run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &repo_dir);
+    assert_eq!(
+        after_ref.stdout, before_ref.stdout,
+        "T2: failed atomic fetch leaves the tracking ref unchanged"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_fetch_atomic_success_and_metadata() {
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    let repo_dir = temp_root.path().join("libra_repo");
+    let git = |args: &[&str], cwd: Option<&Path>| {
+        let mut cmd = Command::new("git");
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        assert!(
+            cmd.args(args).status().expect("git failed").success(),
+            "git {args:?}"
+        );
+    };
+    git(&["init", "--bare", remote_dir.to_str().unwrap()], None);
+    git(&["init", work_dir.to_str().unwrap()], None);
+    git(&["config", "user.name", "Libra Tester"], Some(&work_dir));
+    git(
+        &["config", "user.email", "tester@example.com"],
+        Some(&work_dir),
+    );
+    fs::write(work_dir.join("README.md"), "v1\n").unwrap();
+    git(&["add", "."], Some(&work_dir));
+    git(&["commit", "-m", "v1"], Some(&work_dir));
+    git(&["branch", "-M", "main"], Some(&work_dir));
+    git(&["branch", "feature"], Some(&work_dir));
+    git(&["tag", "-a", "v1", "-m", "v1"], Some(&work_dir));
+    git(
+        &[
+            "push",
+            remote_dir.to_str().unwrap(),
+            "main",
+            "feature",
+            "--tags",
+        ],
+        Some(&work_dir),
+    );
+
+    fs::create_dir_all(&repo_dir).expect("create repo dir");
+    setup_with_new_libra_in(&repo_dir).await;
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    ConfigKv::set("remote.origin.url", remote_dir.to_str().unwrap(), false)
+        .await
+        .expect("set remote url");
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &repo_dir),
+        "seed fetch",
+    );
+    let old_main = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &repo_dir).stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Advance both branches and add a tag; one `--atomic` fetch updates all.
+    fs::write(work_dir.join("README.md"), "v2\n").unwrap();
+    git(&["add", "."], Some(&work_dir));
+    git(&["commit", "-m", "v2"], Some(&work_dir));
+    git(&["checkout", "feature"], Some(&work_dir));
+    fs::write(work_dir.join("feature.txt"), "f2\n").unwrap();
+    git(&["add", "."], Some(&work_dir));
+    git(&["commit", "-m", "f2"], Some(&work_dir));
+    git(&["tag", "-a", "v2", "-m", "v2"], Some(&work_dir));
+    git(&["checkout", "main"], Some(&work_dir));
+    git(
+        &[
+            "push",
+            remote_dir.to_str().unwrap(),
+            "main",
+            "feature",
+            "--tags",
+        ],
+        Some(&work_dir),
+    );
+
+    let fetch_head = repo_dir.join(".libra").join("FETCH_HEAD");
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--atomic", "--append", "origin"], &repo_dir),
+        "T1/T4: atomic fetch with append",
+    );
+    let new_main = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &repo_dir).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_ne!(new_main, old_main, "T1: main tracking ref advances");
+    assert!(
+        run_libra_command(&["rev-parse", "refs/remotes/origin/feature"], &repo_dir)
+            .status
+            .success(),
+        "T1: feature tracking ref exists after atomic fetch"
+    );
+    assert!(
+        run_libra_command(&["rev-parse", "refs/tags/v2"], &repo_dir)
+            .status
+            .success(),
+        "T1: tag v2 exists after atomic fetch"
+    );
+    let first_fetch_head = fs::read_to_string(&fetch_head).expect("read FETCH_HEAD");
+    assert!(
+        first_fetch_head.lines().any(|line| line.contains("main")),
+        "T4: FETCH_HEAD records main: {first_fetch_head}"
+    );
+    assert!(
+        run_libra_command(&["reflog", "show", "refs/remotes/origin/main"], &repo_dir)
+            .status
+            .success(),
+        "T3: atomic fetch writes the tracking-ref reflog"
+    );
+
+    // A second appended fetch must not truncate the first FETCH_HEAD record.
+    fs::write(work_dir.join("README.md"), "v3\n").unwrap();
+    git(&["add", "."], Some(&work_dir));
+    git(&["commit", "-m", "v3"], Some(&work_dir));
+    git(
+        &["push", remote_dir.to_str().unwrap(), "main"],
+        Some(&work_dir),
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--atomic", "--append", "origin"], &repo_dir),
+        "T4: second atomic append fetch",
+    );
+    let second_fetch_head = fs::read_to_string(&fetch_head).expect("read FETCH_HEAD");
+    assert!(
+        second_fetch_head.lines().count() > first_fetch_head.lines().count(),
+        "T4: --append keeps earlier FETCH_HEAD records: {second_fetch_head}"
     );
 }
 
