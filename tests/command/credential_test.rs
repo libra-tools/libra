@@ -472,3 +472,76 @@ fn credential_user_store_ciphertext_mode_expiry_and_isolation() {
         stdout(&isolated)
     );
 }
+
+#[test]
+fn credential_git_helper_fill_approve_reject() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let home = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let xdg = home.path().join("xdg");
+    let global_db = home.path().join("global.db");
+    let system_db = home.path().join("system.db");
+    let envs = [
+        ("HOME", home.path().to_str().unwrap()),
+        ("USERPROFILE", home.path().to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
+        ("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap()),
+        ("LIBRA_STORAGE_BACKEND", "sqlite"),
+    ];
+    let stored = run_libra_command_with_stdin_and_env(
+        &["credential", "store"],
+        outside.path(),
+        STORE_INPUT,
+        &envs,
+    );
+    assert!(
+        stored.status.success(),
+        "seed helper store: {}",
+        stderr(&stored)
+    );
+    let libra = env!("CARGO_BIN_EXE_libra");
+    let helper = format!("!{libra} credential");
+    let run = |action: &str, input: &str| {
+        let mut child = Command::new("git")
+            .args([
+                "-c",
+                &format!("credential.helper={helper}"),
+                "credential",
+                action,
+            ])
+            .envs(envs)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git credential");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write credential input");
+        child.wait_with_output().expect("git credential")
+    };
+
+    let fill = run(
+        "fill",
+        "protocol=https\nhost=example.com\nusername=alice\n\n",
+    );
+    assert_eq!(fill.status.code(), Some(0), "H4 fill: {:?}", fill);
+    let approve = run(
+        "approve",
+        "protocol=https\nhost=example.com\nusername=alice\npassword=secret\n\n",
+    );
+    assert_eq!(approve.status.code(), Some(0), "H4 approve: {:?}", approve);
+    let reject = run(
+        "reject",
+        "protocol=https\nhost=example.com\nusername=alice\npassword=secret\n\n",
+    );
+    assert_eq!(reject.status.code(), Some(0), "H4 reject: {:?}", reject);
+}
