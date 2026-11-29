@@ -3627,6 +3627,61 @@ async fn test_fetch_negotiation_tip_accepts_commit_and_rejects_missing() {
 
 #[tokio::test]
 #[serial(cwd)]
+async fn test_fetch_negotiation_tip_have_glob_abbrev_and_missing_ref() {
+    let (_temp, repo_dir, current_branch, oid) = setup_local_fetch_cli_fixture().await;
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin", current_branch.as_str()], &repo_dir),
+        "seed fetch for local branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "topic", oid.as_str()], &repo_dir),
+        "create second local branch",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--negotiation-tip",
+                "refs/heads/*",
+                "origin",
+                current_branch.as_str(),
+            ],
+            &repo_dir,
+        ),
+        "G1: glob negotiation tip",
+    );
+    let abbrev = &oid[..7];
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--negotiation-tip",
+                abbrev,
+                "origin",
+                current_branch.as_str(),
+            ],
+            &repo_dir,
+        ),
+        "G1: abbreviated negotiation tip",
+    );
+    let missing = run_libra_command(
+        &[
+            "fetch",
+            "--negotiation-tip",
+            "refs/heads/definitely-missing",
+            "origin",
+            current_branch.as_str(),
+        ],
+        &repo_dir,
+    );
+    assert!(!missing.status.success(), "G1: missing ref must fail");
+    let (human, _report) = parse_cli_error_stderr(&missing.stderr);
+    assert!(human.contains("definitely-missing"), "{human}");
+}
+
+#[tokio::test]
+#[serial(cwd)]
 async fn test_fetch_repository_path_and_url_matrix() {
     let temp_root = tempdir().unwrap();
     let remote_dir = temp_root.path().join("remote.git");

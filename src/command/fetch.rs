@@ -6756,9 +6756,10 @@ async fn narrow_have_by_negotiation_tips(
     let mut reachable: HashSet<String> = HashSet::new();
     let mut queue = std::collections::VecDeque::new();
     for tip in tips {
-        let oid = resolve_negotiation_tip(tip, hash_kind).await?;
-        if reachable.insert(oid.to_string()) {
-            queue.push_back(oid);
+        for oid in resolve_negotiation_tip(tip, hash_kind).await? {
+            if reachable.insert(oid.to_string()) {
+                queue.push_back(oid);
+            }
         }
     }
     while let Some(oid) = queue.pop_front() {
@@ -6785,25 +6786,54 @@ async fn narrow_have_by_negotiation_tips(
 async fn resolve_negotiation_tip(
     tip: &str,
     _hash_kind: HashKind,
-) -> Result<ObjectHash, FetchError> {
-    // Try as a full object id first.
-    if let Ok(oid) = crate::internal::object_format::parse_repo_oid(tip) {
-        return Ok(oid);
-    }
-    // Try as a ref (full or branch short name).
-    let ref_candidates = [
-        tip.to_string(),
-        format!("refs/heads/{tip}"),
-        format!("refs/tags/{tip}"),
-    ];
-    for candidate in ref_candidates {
-        if let Ok(Some(branch)) = Branch::find_branch_result(&candidate, None).await {
-            return Ok(branch.commit);
+) -> Result<Vec<ObjectHash>, FetchError> {
+    // A glob matches local branch names (short or `refs/heads/` form), like
+    // Git's `ref_rev_parse_rules` wildcard expansion.
+    if tip.contains('*') {
+        let branches =
+            Branch::list_branches_result(None)
+                .await
+                .map_err(|error| FetchError::LocalState {
+                    message: format!(
+                        "failed to list local branches for --negotiation-tip: {error}"
+                    ),
+                })?;
+        let matches: Vec<ObjectHash> = branches
+            .into_iter()
+            .filter(|branch| {
+                refspec_pattern_matches(tip, &branch.name)
+                    || refspec_pattern_matches(tip, &format!("refs/heads/{}", branch.name))
+            })
+            .map(|branch| branch.commit)
+            .collect();
+        if matches.is_empty() {
+            return Err(FetchError::LocalState {
+                message: format!("--negotiation-tip '{tip}' does not resolve to a local commit"),
+            });
         }
+        return Ok(matches);
     }
-    Err(FetchError::LocalState {
-        message: format!("--negotiation-tip '{tip}' does not resolve to a local commit"),
-    })
+    // Full or abbreviated OID, ref, or branch/tag short name.
+    let oid = crate::utils::util::resolve_object_spec_typed(tip)
+        .await
+        .map_err(|error| FetchError::LocalState {
+            message: format!(
+                "--negotiation-tip '{tip}' does not resolve to a local commit: {error}"
+            ),
+        })?;
+    let (peeled, kind) = crate::utils::util::peel_to_non_tag_typed(oid, tip).map_err(|error| {
+        FetchError::LocalState {
+            message: format!(
+                "--negotiation-tip '{tip}' does not resolve to a local commit: {error}"
+            ),
+        }
+    })?;
+    if kind != git_internal::internal::object::types::ObjectType::Commit {
+        return Err(FetchError::LocalState {
+            message: format!("--negotiation-tip '{tip}' does not resolve to a local commit"),
+        });
+    }
+    Ok(vec![peeled])
 }
 
 async fn current_have_safe(hash_kind: HashKind) -> Result<Vec<String>, FetchError> {
