@@ -2034,7 +2034,7 @@ async fn resolve_final_message(
     // Empty first (including a comment-only `-t` template after cleanup), then
     // the unedited-template abort, so K5/K6 stay distinct (ADR-HF-06).
     // `--allow-empty-message` bypasses both checks (ADR-HF-07 / M-EMPTY).
-    if !dry_run && resolved.trim().is_empty() && !args.allow_empty_message {
+    if !dry_run && message_is_effectively_empty(&resolved, mode) && !args.allow_empty_message {
         return Err(CommitError::EmptyMessage);
     }
 
@@ -2066,6 +2066,20 @@ async fn resolve_final_message(
     } else {
         Ok(append_trailers(&resolved, &args.trailers))
     }
+}
+
+/// Git's `message_is_empty`: blank lines and `Signed-off-by:` trailers do not
+/// make a message non-empty. `--cleanup=verbatim` keeps any non-empty byte
+/// sequence, including whitespace and trailers, so only a truly empty buffer
+/// is rejected there.
+fn message_is_effectively_empty(message: &str, mode: CleanupMode) -> bool {
+    if mode == CleanupMode::Verbatim {
+        return message.is_empty();
+    }
+    message.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with("Signed-off-by:")
+    })
 }
 
 /// Resolve the commit message template: the `-t`/`--template` file when given,

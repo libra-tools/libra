@@ -169,7 +169,9 @@ libra commit -e -m "Draft message"
 
 ### `--allow-empty-message`
 
-Allow a commit whose message is empty after cleanup. This also bypasses the
+Allow a commit whose message is empty after cleanup. Without this flag, a message
+containing only blank lines and `Signed-off-by:` trailers is treated as empty;
+`--cleanup=verbatim` keeps any non-empty byte sequence. This also bypasses the
 unedited-template abort. It does **not** imply `--allow-empty` (an empty index
 still needs that flag). A `commit-msg` hook can still reject the empty file.
 

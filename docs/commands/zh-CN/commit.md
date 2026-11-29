@@ -113,7 +113,7 @@ libra commit -F message.txt
 
 ### `--allow-empty-message`
 
-允许清理后为空的提交消息，同时绕过未编辑模板中止。不隐含 `--allow-empty`。`commit-msg` hook 仍可拒绝空文件。
+允许清理后为空的提交消息，同时绕过未编辑模板中止。未给此 flag 时，仅含空行与 `Signed-off-by:` trailer 的消息视为空；`--cleanup=verbatim` 下任意非空字节序列都会保留。不隐含 `--allow-empty`。`commit-msg` hook 仍可拒绝空文件。
 
 ### `-t, --template <FILE>`
 

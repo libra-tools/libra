@@ -1785,7 +1785,7 @@
 ### Task CS-12a: 修复 `-F` 仅含空白与 `Signed-off-by` 的空消息校验顺序（#766）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`-F` 仅空白/`Signed-off-by:` 视为空消息；`--allow-empty-message` 与 `--cleanup=verbatim` 按 Git 放行。A 组 62/64，两项失败为既有环境/合并测试且不在本卡断言内；C/D 外部门按用户指示暂停。）
 **Description:** 自 `CS-12` 拆出：按 Git `sequencer.c:1257-1262`（`message_is_empty` 在 `verbatim` 且消息非空时判为非空，否则以 `rest_is_empty` 跳过空白与 `Signed-off-by` 行），非 `verbatim` 清理模式下 `-F <file>` 只含空白与 `Signed-off-by:` trailer 且未传 `--allow-empty-message` 时拒绝提交；`--cleanup=verbatim` 下同一内容照常提交。
 **Out of scope:** `--signoff` 去重（由 `CS-12` 承接）。
 
@@ -1798,17 +1798,17 @@
 **夹具（FX-BASE 之外的差异化条件）:** 文件内容为 `\n\nSigned-off-by: C O <co@example.com>\n  \n`；对照文件在 trailer 前含一行正文。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：该文件经 `libra commit -F` 且未传 `--allow-empty-message` 时以 `LBR-REPO-003` 失败（既有 `CommitError::EmptyMessage` 映射，`src/command/commit.rs:522-524`）。
-- [ ] AC2：同一文件加 `--allow-empty-message` 时生成提交。
-- [ ] AC3：对照文件（含正文）未传 `--allow-empty-message` 时生成提交。
-- [ ] AC4：`libra commit --cleanup=verbatim -F <同一文件>` 生成的提交消息 MSG 与文件去掉至多一个末尾 `\n` 后的字节一致。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：该文件经 `libra commit -F` 且未传 `--allow-empty-message` 时以 `LBR-REPO-003` 失败（既有 `CommitError::EmptyMessage` 映射，`src/command/commit.rs:522-524`）。
+- [x] AC2：同一文件加 `--allow-empty-message` 时生成提交。
+- [x] AC3：对照文件（含正文）未传 `--allow-empty-message` 时生成提交。
+- [x] AC4：`libra commit --cleanup=verbatim -F <同一文件>` 生成的提交消息 MSG 与文件去掉至多一个末尾 `\n` 后的字节一致。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_trailer_only_message_is_empty)'`（V-2；new；覆盖 AC1–AC4）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_trailer_only_message_is_empty)'`；2026-11-29 passed（覆盖 AC1–AC4）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`；2026-11-29 62/64，两项失败为既有 cloud 队列与 merge 冲突退出码测试，不在本卡断言内。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-12`, `DEP-CS-07`

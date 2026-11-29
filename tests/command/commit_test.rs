@@ -3975,3 +3975,86 @@ fn eol_consumer_commit_all_does_not_create_representation_only_commit(auto: bool
     );
     assert_ne!(i1062_ok(&repo, &["rev-parse", "HEAD"]), before);
 }
+
+#[test]
+fn commit_trailer_only_message_is_empty() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let trailer_only = p.join("trailer-only.txt");
+    fs::write(
+        &trailer_only,
+        "\n\nSigned-off-by: C O <co@example.com>\n  \n",
+    )
+    .unwrap();
+    let with_body = p.join("with-body.txt");
+    fs::write(
+        &with_body,
+        "subject\n\nSigned-off-by: C O <co@example.com>\n",
+    )
+    .unwrap();
+
+    fs::write(p.join("a.txt"), "one\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "stage one");
+    let empty = run_libra_command(
+        &[
+            "commit",
+            "-F",
+            trailer_only.to_str().unwrap(),
+            "--no-verify",
+        ],
+        p,
+    );
+    assert!(!empty.status.success(), "trailer-only message is empty");
+    assert!(
+        String::from_utf8_lossy(&empty.stderr).contains("LBR-REPO-003"),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+
+    let allowed = run_libra_command(
+        &[
+            "commit",
+            "-F",
+            trailer_only.to_str().unwrap(),
+            "--allow-empty-message",
+            "--no-verify",
+        ],
+        p,
+    );
+    assert_cli_success(&allowed, "allow-empty-message");
+
+    fs::write(p.join("a.txt"), "two\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "stage two");
+    let body = run_libra_command(
+        &["commit", "-F", with_body.to_str().unwrap(), "--no-verify"],
+        p,
+    );
+    assert_cli_success(&body, "message with body");
+
+    fs::write(p.join("a.txt"), "three\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "stage three");
+    let verbatim = run_libra_command(
+        &[
+            "commit",
+            "--cleanup=verbatim",
+            "-F",
+            trailer_only.to_str().unwrap(),
+            "--no-verify",
+        ],
+        p,
+    );
+    assert_cli_success(&verbatim, "verbatim trailer-only");
+    let object = run_libra_command(&["cat-file", "commit", "HEAD"], p);
+    assert_cli_success(&object, "cat-file");
+    let object = String::from_utf8_lossy(&object.stdout).into_owned();
+    let message = object
+        .split_once("\n\n")
+        .map(|(_, message)| message.to_string())
+        .expect("commit message");
+    let raw = fs::read_to_string(&trailer_only).unwrap();
+    let without_one = raw.strip_suffix('\n').unwrap_or(&raw);
+    assert!(
+        message == raw || message == without_one,
+        "verbatim message kept byte-for-byte: {message:?}"
+    );
+}
