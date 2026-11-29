@@ -3326,6 +3326,112 @@ async fn test_fetch_unshallow_non_shallow_errors() {
 
 #[tokio::test]
 #[serial(cwd)]
+async fn test_fetch_unshallow_local_libra_fail_closed() {
+    let temp_root = tempdir().unwrap();
+    let remote = temp_root.path().join("libra_remote");
+    fs::create_dir_all(&remote).expect("mkdir remote");
+    assert_cli_success(&run_libra_command(&["init"], &remote), "init libra remote");
+    configure_identity_via_cli(&remote);
+    fs::write(remote.join("f.txt"), "x").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &remote), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c", "--no-verify"], &remote),
+        "commit",
+    );
+
+    let local = temp_root.path().join("local");
+    fs::create_dir_all(&local).expect("mkdir local");
+    assert_cli_success(&run_libra_command(&["init"], &local), "init local");
+    {
+        let _guard = ChangeDirGuard::new(&local);
+        ConfigKv::set("remote.origin.url", remote.to_str().unwrap(), false)
+            .await
+            .unwrap();
+    }
+    let out = run_libra_command(&["fetch", "--unshallow", "origin"], &local);
+    assert!(
+        !out.status.success(),
+        "G4: local Libra --unshallow must fail"
+    );
+    let (human, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002");
+    assert!(
+        human.contains("local Libra remotes do not support --depth"),
+        "{human}"
+    );
+    assert!(human.contains("omit --depth"), "{human}");
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_fetch_unshallow_combined_with_depth() {
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    let repo_dir = temp_root.path().join("libra_repo");
+    let git = |args: &[&str], cwd: Option<&Path>| {
+        let mut cmd = Command::new("git");
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        assert!(
+            cmd.args(args).status().expect("git failed").success(),
+            "git {args:?}"
+        );
+    };
+    git(&["init", "--bare", remote_dir.to_str().unwrap()], None);
+    git(&["init", work_dir.to_str().unwrap()], None);
+    git(&["config", "user.name", "Libra Tester"], Some(&work_dir));
+    git(
+        &["config", "user.email", "tester@example.com"],
+        Some(&work_dir),
+    );
+    for (i, name) in ["c1", "c2", "c3"].iter().enumerate() {
+        fs::write(work_dir.join(format!("{name}.txt")), name).expect("write");
+        git(&["add", "."], Some(&work_dir));
+        git(&["commit", "-m", name], Some(&work_dir));
+        if i == 0 {
+            git(&["branch", "-M", "main"], Some(&work_dir));
+        }
+    }
+    git(
+        &["push", remote_dir.to_str().unwrap(), "main"],
+        Some(&work_dir),
+    );
+
+    fs::create_dir_all(&repo_dir).expect("create repo dir");
+    setup_with_new_libra_in(&repo_dir).await;
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    ConfigKv::set("remote.origin.url", remote_dir.to_str().unwrap(), false)
+        .await
+        .expect("set remote url");
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--depth", "1", "origin", "main"], &repo_dir),
+        "fetch --depth 1",
+    );
+    assert!(
+        !libra::internal::shallow::boundary_oids()
+            .expect("read shallow boundaries")
+            .is_empty()
+    );
+    // `--unshallow` wins over a simultaneously supplied `--depth`.
+    assert_cli_success(
+        &run_libra_command(
+            &["fetch", "--depth", "2", "--unshallow", "origin", "main"],
+            &repo_dir,
+        ),
+        "fetch --depth 2 --unshallow",
+    );
+    assert!(
+        libra::internal::shallow::boundary_oids()
+            .expect("read shallow boundaries")
+            .is_empty(),
+        "G5: --unshallow overrides --depth and clears boundaries"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
 async fn test_fetch_negotiation_tip_accepts_commit_and_rejects_missing() {
     let (_temp, repo_dir, current_branch, oid) = setup_local_fetch_cli_fixture().await;
     let _guard = ChangeDirGuard::new(&repo_dir);

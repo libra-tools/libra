@@ -70,7 +70,7 @@ flowchart TD
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
 | 兼容差异项 | `--atomic` / `--prune-tags` | 原始对照：`git fetch --atomic`（`-P`）；当前说明：`--atomic` 已公开——Libra fetch 的本地多 ref 更新本就单事务，该参数为接受并断言全有或全无；`--prune-tags` 已公开——仅在 `--prune` 生效且无显式 refspec 时删除远端不再通告的本地标签（`fetch.pruneTags`/`remote.<name>.pruneTags` 配置默认参与）。 |
-| 兼容差异项 | Git shallow 扩展参数 | 原始对照：`--deepen` / `--shallow-since` / `--shallow-exclude` / `--update-shallow` / `--unshallow` 等；当前说明：不支持——依赖回退过的 `ShallowOptions` 浅边界基础设施。 后续实现时需要补对应回归测试并同步兼容矩阵。 |
+| 兼容差异项 | Git shallow 扩展参数 | 原始对照：`--deepen` / `--shallow-since` / `--shallow-exclude` / `--update-shallow` 等；当前说明：这些未公开。`--unshallow` 已公开：要求仓库确有浅边界，拉取完整历史后清除浅边界；本地 Libra 源拒绝（D20），同时给出 `--depth` 时 unshallow 优先。 |
 
 ## 维护要求
 
