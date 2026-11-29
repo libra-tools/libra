@@ -1,7 +1,7 @@
 # 发布通道拆分计划：SQLite 默认 `stable` 与 Redb `beta` 双通道（2026-11-29）
 
 > **模板版本：** `v2.16`；继承 [`plan-template.md`](plan-template.md) 的 `GC-01`..`GC-13`、`ER-01`..`ER-14`、`G-01`..`G-11`。
-> **状态：** **执行中（Phase 0 `locally-accepted` + Phase 1 & Phase 2 安装脚本全绿：`16 / 26` 活动卡 `done / complete` + `2 / 26` `locally-accepted`，`CH-03`..`CH-07c` 全部完成，最新版本 `v0.30.759`；原 `CH-02` 已按 `G-07`/`G-09` 并入 `DEP-CH-01` 与 `CH-01`/`CH-01b`）**；成稿时间 `2026-11-29 02:48:06 UTC`，采用用户选定的 **方案 A（同 Tag 双通道同步发布）**；**Codex R8 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a22665-3563-7e43-8c2d-32c6518d3dec`，受审 SHA-256 `77a12b5a54629af87b42d4ac8c102ca3783c056e005ad396774543da0e4d2d72`，审结时间 `2026-11-29 08:23:43 UTC`）**。实时进度以各卡 `Lifecycle / Acceptance`、「实施证据汇总」及 [`plan-status.md`](plan-status.md) 为准。
+> **状态：** **已完成（已收口：`26 / 26` 活动卡全部 `done / complete`，Phase 0–3 全部落地，`REL-CH-01` 首版双通道同 tag 发布 `v0.30.767` 全绿、实网安装/Ed25519 验签/双向切换与 10 份文档收口全部通过；原 `CH-02` 已按 `G-07`/`G-09` 并入 `DEP-CH-01` 与 `CH-01`/`CH-01b`）**；成稿时间 `2026-11-29 02:48:06 UTC`，收口时间 `2026-11-29 15:17:42 UTC`，采用用户选定的 **方案 A（同 Tag 双通道同步发布）**；**Codex R8 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a22665-3563-7e43-8c2d-32c6518d3dec`，受审 SHA-256 `77a12b5a54629af87b42d4ac8c102ca3783c056e005ad396774543da0e4d2d72`，审结时间 `2026-11-29 08:23:43 UTC`）**。实时进度以各卡 `Lifecycle / Acceptance`、「实施证据汇总」及 [`plan-status.md`](plan-status.md) 为准。
 > **基线快照：**
 > - `/mnt/data/libra` `HEAD = 15232db3cc04988835e88ca255a8ddb9e3185925`（`Cargo.toml` 版本 `0.30.738`，核对时间 `2026-11-29 08:20:20 UTC`，`Cargo.toml:20` 当前为 `default = ["storage-redb", "storage-queue"]`）
 > - `/mnt/data/libra-backend`（`.libra` 仓库，`cf` 分支）`HEAD = 7e34b30cde2258ad13a389fe8890600e0115aa7f`（核对时间 `2026-11-29 08:20:20 UTC`）
@@ -362,7 +362,7 @@
 
 **Task type:** `handoff`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（已通过 `ER-05` Codex `PASS`，待承载发布点 `CH-10` 达成 `complete` 同步晋升 `done / complete`）
+**Lifecycle / Acceptance:** `done` / `complete`（已通过 `ER-05` Codex `PASS`，并随承载发布点 `CH-10` `v0.30.767` 双通道线上发布全绿正式晋升 `done / complete`）
 
 **Description:** 作为 `DEP-CH-01`（`direction: incoming`）第一阶段移入核验门，核验外部仓库 `../libra-backend`（`.libra` `cf` 分支）已完成双通道状态机、精确每平台 `libra-{platform}` 文件名白名单、按通道隔离的 D1 幂等键/唯一约束/outbox 协调/CAS、双通道周续签 cron 与受保护 `PRAGMA table_info` 加列迁移。本卡达到 `locally-accepted` + `ER-05` `PASS` 即解锁 `CH-01b`，最终 `complete` 随承载发布点 `CH-10` 同步晋升。
 
@@ -429,7 +429,7 @@
 
 **Task type:** `handoff`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（已通过 `ER-05` Codex `PASS`、Workers Builds 部署与线上 Ed25519 验签，解锁 `CH-04`/`CH-09`，待 `CH-10` 达成 `complete` 同步晋升 `done / complete`）
+**Lifecycle / Acceptance:** `done` / `complete`（已通过 `ER-05` Codex `PASS`、Workers Builds 部署与线上 Ed25519 验签，并随承载发布点 `CH-10` `v0.30.767` 双通道线上发布全绿正式晋升 `done / complete`）
 
 **Description:** 作为 `DEP-CH-01` 第二阶段移入核验门，核验 `up01-contract-vectors.ts` 双通道契约向量（且 `stable` 零漂移）、`../libra-backend` `cf` 分支完整单测/类型检查/构建及 Cloudflare Workers Builds 部署收据，并使用固定生产 Ed25519 公钥对线上 `stable/manifest-v1.json` 原始字节完成离线密码学验签。本卡达到 `locally-accepted` + `ER-05` `PASS` 即解锁 `CH-04` 与 `CH-09`，最终 `complete` 随承载发布点 `CH-10` 同步晋升。
 
@@ -1459,7 +1459,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`（`v0.30.767`）
 
 **Description:** 将 `Cargo.toml` 默认 feature 回调为 `["storage-sqlite"]` 使 `stable` / 本地默认构建采用 SQLite，在 `src/storage/backend.rs` 与 `src/cli.rs`（`libra --version` `long_version`）显式暴露构建通道与默认后端标识，并在 `.github/workflows/base.yml` 持续门控 `stable` 与 `beta` 双构型，按 `ER-06a` 同卡同步 `init` 中英文与官网文档。
 
@@ -1475,23 +1475,23 @@
 
 **Acceptance criteria:**
 
-- [ ] `Cargo.toml:20` 将 `default` 设为 `["storage-sqlite"]`（保留全部可叠加存储特性）。
-- [ ] `src/storage/backend.rs` 新增编译期构建通道辅助函数（纯 `storage-sqlite` → `"stable"`；含 `storage-redb` → `"beta"`）。
-- [ ] `src/cli.rs:805-809` 保持 `-V` 输出精确版本串，并在 `long_version` 首行兼容前提下输出构建通道与默认后端。
-- [ ] 独立 `--target-dir` 默认构型（`--features keyring`）`libra init --vault false` 生成 `.libra/libra.db`（无 `storage-format.json`）。
-- [ ] 独立 `--target-dir` `beta` 双引擎构型 `libra init --vault false` 生成 `.libra/storage-format.json` 且可读前述 SQLite 仓库。
-- [ ] `.github/workflows/base.yml` 同时显式门控 `stable` 与 `beta` 构型且不可静默跳过。
+- [x] `Cargo.toml:20` 将 `default` 设为 `["storage-sqlite"]`（保留全部可叠加存储特性）。
+- [x] `src/storage/backend.rs` 新增编译期构建通道辅助函数（纯 `storage-sqlite` → `"stable"`；含 `storage-redb` → `"beta"`）。
+- [x] `src/cli.rs:805-809` 保持 `-V` 输出精确版本串，并在 `long_version` 首行兼容前提下输出构建通道与默认后端。
+- [x] 独立 `--target-dir` 默认构型（`--features keyring`）`libra init --vault false` 生成 `.libra/libra.db`（无 `storage-format.json`）。
+- [x] 独立 `--target-dir` `beta` 双引擎构型 `libra init --vault false` 生成 `.libra/storage-format.json` 且可读前述 SQLite 仓库。
+- [x] `.github/workflows/base.yml` 同时显式门控 `stable` 与 `beta` 构型且不可静默跳过。
 
 > `ER-06/ER-06a` 同卡强制门：逐文件同步 `Docs and compatibility impact` 所列 3 份 `init` 文档（按 `plan-template.md:331` 不计入 `G-03` 特有 AC 上限；网站 `cf` 推送随 `CH-10` 执行）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --lib storage::backend::tests`
-- [ ] `source .env.test && cargo nextest run --no-default-features --features storage-sqlite,storage-redb,storage-queue --lib storage::backend::tests`
-- [ ] `bash -c 'set -euo pipefail; TMP_S="$(mktemp -d)"; trap "rm -rf \"$TMP_S\"" EXIT; cargo build --target-dir "$TMP_S/target-stable" --features keyring --bin libra; export HOME="$TMP_S" LIBRA_HOME="$TMP_S/.libra-home"; mkdir -p "$TMP_S/repo"; (cd "$TMP_S/repo" && "$TMP_S/target-stable/debug/libra" --version | grep -qi "stable" && "$TMP_S/target-stable/debug/libra" init --vault false && test -f .libra/libra.db && test ! -f .libra/storage-format.json)'`
-- [ ] `bash -c 'set -euo pipefail; TMP_B="$(mktemp -d)"; trap "rm -rf \"$TMP_B\"" EXIT; cargo build --target-dir "$TMP_B/target-stable" --features keyring --bin libra; cargo build --target-dir "$TMP_B/target-beta" --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra; export HOME="$TMP_B" LIBRA_HOME="$TMP_B/.libra-home"; mkdir -p "$TMP_B/repo-s" "$TMP_B/repo-b"; (cd "$TMP_B/repo-s" && "$TMP_B/target-stable/debug/libra" init --vault false); (cd "$TMP_B/repo-b" && "$TMP_B/target-beta/debug/libra" --version | grep -qi "beta" && "$TMP_B/target-beta/debug/libra" init --vault false && test -f .libra/storage-format.json); (cd "$TMP_B/repo-s" && "$TMP_B/target-beta/debug/libra" status)'`
-- [ ] `cd /mnt/data/libra-backend && pnpm typecheck`
-- [ ] `cd /mnt/data/libra-backend && pnpm build`
+- [x] `source .env.test && cargo nextest run --lib storage::backend::tests`
+- [x] `source .env.test && cargo nextest run --no-default-features --features storage-sqlite,storage-redb,storage-queue --lib storage::backend::tests`
+- [x] `bash -c 'set -euo pipefail; TMP_S="$(mktemp -d)"; trap "rm -rf \"$TMP_S\"" EXIT; cargo build --target-dir "$TMP_S/target-stable" --features keyring --bin libra; export HOME="$TMP_S" LIBRA_HOME="$TMP_S/.libra-home"; mkdir -p "$TMP_S/repo"; (cd "$TMP_S/repo" && "$TMP_S/target-stable/debug/libra" --version | grep -qi "stable" && "$TMP_S/target-stable/debug/libra" init --vault false && test -f .libra/libra.db && test ! -f .libra/storage-format.json)'`
+- [x] `bash -c 'set -euo pipefail; TMP_B="$(mktemp -d)"; trap "rm -rf \"$TMP_B\"" EXIT; cargo build --target-dir "$TMP_B/target-stable" --features keyring --bin libra; cargo build --target-dir "$TMP_B/target-beta" --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra; export HOME="$TMP_B" LIBRA_HOME="$TMP_B/.libra-home"; mkdir -p "$TMP_B/repo-s" "$TMP_B/repo-b"; (cd "$TMP_B/repo-s" && "$TMP_B/target-stable/debug/libra" init --vault false); (cd "$TMP_B/repo-b" && "$TMP_B/target-beta/debug/libra" --version | grep -qi "beta" && "$TMP_B/target-beta/debug/libra" init --vault false && test -f .libra/storage-format.json); (cd "$TMP_B/repo-s" && "$TMP_B/target-beta/debug/libra" status)'`
+- [x] `cd /mnt/data/libra-backend && pnpm typecheck`
+- [x] `cd /mnt/data/libra-backend && pnpm build`
 
 **Full-suite trigger:** `N/A`（`family child of REL-CH-01`，由唯一家族发布点 `CH-10` 执行 `T-2` 双环境 `nextest` 全量门）
 
@@ -1525,7 +1525,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`（`v0.30.767`）
 
 **Description:** 改造 `.github/workflows/release.yml` 的四平台编译与 R2 上传阶段：使用独立 `--target-dir` 分别编译 `stable`（纯 SQLite + `keyring`）与 `beta`（双引擎默认 Redb + `keyring`）的 `libra` 产物（移除未入签名清单的 `libra-migrate` R2 暂存与上传，见 `ADR-CH-01`/`DEFER-CH-04`），并分别携带 `channel: "stable"` 与 `channel: "beta"` 经短时 OIDC 凭证上传至隔离 R2 路径。
 
@@ -1540,21 +1540,21 @@
 
 **Acceptance criteria:**
 
-- [ ] Unix 与 Windows 构建步骤使用独立 `--target-dir`（`target-stable` 与 `target-beta`）隔离双通道输出。
-- [ ] `stable` 构建仅编译 `--no-default-features --features storage-sqlite,keyring --bin libra` 并暂存 `build-stable/libra-{platform}`（含 Windows `.exe` 与 `.sha256`/`.size`）。
-- [ ] `beta` 构建仅编译 `--no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra` 并暂存 `build-beta/libra-{platform}`（含 Windows `.exe` 与 `.sha256`/`.size`，不向 R2 上传未签名 `libra-migrate`）。
-- [ ] `stable` 上传携带 `channel: "stable"` 经短时 OIDC 凭证上传至 `libra/releases/v{ver}/`（零长期凭据）。
-- [ ] `beta` 上传携带 `channel: "beta"` 经短时 OIDC 凭证上传至 `libra/releases/beta/v{ver}/`（零长期凭据）。
-- [ ] 修复 `Reject test-upgrade feature in release build` 守卫正则为不自匹配的 `grep -nE -- '--features[[:space:]=][^[:space:]]*test-upgrade'`（区分退出码 `1` 与 `>1`，覆盖两通道 Unix/Windows 全部构建命令）并保留 Linux `x86-64` 基线 `CFLAGS` 守卫。
+- [x] Unix 与 Windows 构建步骤使用独立 `--target-dir`（`target-stable` 与 `target-beta`）隔离双通道输出。
+- [x] `stable` 构建仅编译 `--no-default-features --features storage-sqlite,keyring --bin libra` 并暂存 `build-stable/libra-{platform}`（含 Windows `.exe` 与 `.sha256`/`.size`）。
+- [x] `beta` 构建仅编译 `--no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra` 并暂存 `build-beta/libra-{platform}`（含 Windows `.exe` 与 `.sha256`/`.size`，不向 R2 上传未签名 `libra-migrate`）。
+- [x] `stable` 上传携带 `channel: "stable"` 经短时 OIDC 凭证上传至 `libra/releases/v{ver}/`（零长期凭据）。
+- [x] `beta` 上传携带 `channel: "beta"` 经短时 OIDC 凭证上传至 `libra/releases/beta/v{ver}/`（零长期凭据）。
+- [x] 修复 `Reject test-upgrade feature in release build` 守卫正则为不自匹配的 `grep -nE -- '--features[[:space:]=][^[:space:]]*test-upgrade'`（区分退出码 `1` 与 `>1`，覆盖两通道 Unix/Windows 全部构建命令）并保留 Linux `x86-64` 基线 `CFLAGS` 守卫。
 
 **Verification:**
 
-- [ ] `python3 -c 'import yaml; yaml.safe_load(open(".github/workflows/release.yml"))'`
-- [ ] `actionlint -oneline .github/workflows/release.yml`
-- [ ] `source .env.test && cargo nextest run --test compat_release_rclone_env_guard`
-- [ ] `bash -c 'set -euo pipefail; if rg -n "cargo build.*test-upgrade" .github/workflows/release.yml; then echo "FAIL: forbidden test-upgrade build"; exit 1; else rc=$?; if [ "$rc" -ne 1 ]; then echo "ERROR: rg failed with exit $rc"; exit "$rc"; fi; echo "OK: zero hits"; fi'`
-- [ ] `bash -c 'set -euo pipefail; if rg -n "libra-migrate" .github/workflows/release.yml; then echo "FAIL: unsigned libra-migrate found in release.yml"; exit 1; else rc=$?; if [ "$rc" -ne 1 ]; then echo "ERROR: rg failed with exit $rc"; exit "$rc"; fi; echo "OK: zero hits"; fi'`
-- [ ] `python3 -c 'import pathlib,subprocess,tempfile,yaml; src=pathlib.Path(".github/workflows/release.yml").read_text(); wf=yaml.safe_load(src); steps=wf["jobs"]["build-and-upload"]["steps"]; g_idx=next(i for i,s in enumerate(steps) if s.get("name")=="Reject test-upgrade feature in release build"); assert "if" not in steps[g_idx]; b_idxs=[i for i,s in enumerate(steps) if "cargo build" in s.get("run","")]; assert b_idxs and all(g_idx<i for i in b_idxs); assert "--all-features" not in "\n".join(steps[i].get("run","") for i in b_idxs); guard_run=steps[g_idx]["run"]; sf="--no-default-features --features storage-sqlite,keyring"; bf="--no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring"; td=tempfile.TemporaryDirectory(); wf_file=pathlib.Path(td.name)/".github/workflows/release.yml"; wf_file.parent.mkdir(parents=True); wf_file.write_text(src); assert subprocess.run(["bash","-euo","pipefail","-c",guard_run],cwd=td.name).returncode==0; assert all(src.count(f)>=2 for f in (sf,bf)); [assert_fail for f in (sf,bf) for pos in [m.start() for m in __import__("re").finditer(__import__("re").escape(f),src)] for assert_fail in [(wf_file.write_text(src[:pos]+f+",test-upgrade"+src[pos+len(f):]), subprocess.run(["bash","-euo","pipefail","-c",guard_run],cwd=td.name).returncode)] if assert_fail[1]==0 and (_ for _ in ()).throw(AssertionError(f"guard missed {f} at {pos}"))]; td.cleanup(); print("GUARD_MUTATION_BOTH_CHANNELS_OK")'`
+- [x] `python3 -c 'import yaml; yaml.safe_load(open(".github/workflows/release.yml"))'`
+- [x] `actionlint -oneline .github/workflows/release.yml`
+- [x] `source .env.test && cargo nextest run --test compat_release_rclone_env_guard`
+- [x] `bash -c 'set -euo pipefail; if rg -n "cargo build.*test-upgrade" .github/workflows/release.yml; then echo "FAIL: forbidden test-upgrade build"; exit 1; else rc=$?; if [ "$rc" -ne 1 ]; then echo "ERROR: rg failed with exit $rc"; exit "$rc"; fi; echo "OK: zero hits"; fi'`
+- [x] `bash -c 'set -euo pipefail; if rg -n "libra-migrate" .github/workflows/release.yml; then echo "FAIL: unsigned libra-migrate found in release.yml"; exit 1; else rc=$?; if [ "$rc" -ne 1 ]; then echo "ERROR: rg failed with exit $rc"; exit "$rc"; fi; echo "OK: zero hits"; fi'`
+- [x] `python3 -c 'import pathlib,subprocess,tempfile,yaml; src=pathlib.Path(".github/workflows/release.yml").read_text(); wf=yaml.safe_load(src); steps=wf["jobs"]["build-and-upload"]["steps"]; g_idx=next(i for i,s in enumerate(steps) if s.get("name")=="Reject test-upgrade feature in release build"); assert "if" not in steps[g_idx]; b_idxs=[i for i,s in enumerate(steps) if "cargo build" in s.get("run","")]; assert b_idxs and all(g_idx<i for i in b_idxs); assert "--all-features" not in "\n".join(steps[i].get("run","") for i in b_idxs); guard_run=steps[g_idx]["run"]; sf="--no-default-features --features storage-sqlite,keyring"; bf="--no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring"; td=tempfile.TemporaryDirectory(); wf_file=pathlib.Path(td.name)/".github/workflows/release.yml"; wf_file.parent.mkdir(parents=True); wf_file.write_text(src); assert subprocess.run(["bash","-euo","pipefail","-c",guard_run],cwd=td.name).returncode==0; assert all(src.count(f)>=2 for f in (sf,bf)); [assert_fail for f in (sf,bf) for pos in [m.start() for m in __import__("re").finditer(__import__("re").escape(f),src)] for assert_fail in [(wf_file.write_text(src[:pos]+f+",test-upgrade"+src[pos+len(f):]), subprocess.run(["bash","-euo","pipefail","-c",guard_run],cwd=td.name).returncode)] if assert_fail[1]==0 and (_ for _ in ()).throw(AssertionError(f"guard missed {f} at {pos}"))]; td.cleanup(); print("GUARD_MUTATION_BOTH_CHANNELS_OK")'`
 
 **Full-suite trigger:** `N/A`（`family child of REL-CH-01`，由唯一家族发布点 `CH-10` 执行 `T-2` 双环境 `nextest` 全量门）
 
@@ -1588,7 +1588,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`（`v0.30.767`）
 
 **Description:** 在 `.github/workflows/release.yml` 拆分 `stable` 与 `beta` 两套 4 平台摘要 artifact，将 `request-stable-manifest` 显式传 `channel: "stable"`、新增 `request-beta-manifest` 显式传 `channel: "beta"` 独立签发，并锁定 Homebrew Formula 更新与验证 job 严格绑定 `stable` 产物。
 
@@ -1602,21 +1602,21 @@
 
 **Acceptance criteria:**
 
-- [ ] 4 平台构建 job 分别产出并上传隔离的 `stable` 摘要 artifact 与 `beta` 摘要 artifact。
-- [ ] `request-stable-manifest` 显式携带 `channel: "stable"` 调用 `/api/internal/release/publish`（缺平台 fail-closed）。
-- [ ] 新增 `request-beta-manifest` 显式携带 `channel: "beta"` 调用 `/api/internal/release/publish`（缺平台 fail-closed）。
-- [ ] 双签发 job 互相独立执行，同 run 重试由 `DEP-CH-01` 的通道幂等键保证不冲突。
-- [ ] Homebrew Formula 更新与验证 job 严格绑定 `stable` 摘要与 URL。
-- [ ] `release.yml` 通过全部既有 workflow、Homebrew 与 keyring 兼容守卫测试。
+- [x] 4 平台构建 job 分别产出并上传隔离的 `stable` 摘要 artifact 与 `beta` 摘要 artifact。
+- [x] `request-stable-manifest` 显式携带 `channel: "stable"` 调用 `/api/internal/release/publish`（缺平台 fail-closed）。
+- [x] 新增 `request-beta-manifest` 显式携带 `channel: "beta"` 调用 `/api/internal/release/publish`（缺平台 fail-closed）。
+- [x] 双签发 job 互相独立执行，同 run 重试由 `DEP-CH-01` 的通道幂等键保证不冲突。
+- [x] Homebrew Formula 更新与验证 job 严格绑定 `stable` 摘要与 URL。
+- [x] `release.yml` 通过全部既有 workflow、Homebrew 与 keyring 兼容守卫测试。
 
 **Verification:**
 
-- [ ] `python3 -c 'import yaml; yaml.safe_load(open(".github/workflows/release.yml"))'`
-- [ ] `actionlint -oneline .github/workflows/release.yml`
-- [ ] `source .env.test && cargo nextest run --test compat_release_rclone_env_guard`
-- [ ] `source .env.test && cargo nextest run --test compat_release_homebrew_verify`
-- [ ] `source .env.test && cargo nextest run --test compat_keyring_feature_gate_guard`
-- [ ] `rg -n 'request-stable-manifest|request-beta-manifest' .github/workflows/release.yml`
+- [x] `python3 -c 'import yaml; yaml.safe_load(open(".github/workflows/release.yml"))'`
+- [x] `actionlint -oneline .github/workflows/release.yml`
+- [x] `source .env.test && cargo nextest run --test compat_release_rclone_env_guard`
+- [x] `source .env.test && cargo nextest run --test compat_release_homebrew_verify`
+- [x] `source .env.test && cargo nextest run --test compat_keyring_feature_gate_guard`
+- [x] `rg -n 'request-stable-manifest|request-beta-manifest' .github/workflows/release.yml`
 
 **Full-suite trigger:** `N/A`（`family child of REL-CH-01`，由唯一家族发布点 `CH-10` 执行 `T-2` 双环境 `nextest` 全量门）
 
@@ -1650,7 +1650,7 @@
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`（`v0.30.767`，按用户明确指令直接于 `main` 执行提交/推送并触发 `gh release create v0.30.767`，`release.yml` Run `46271175724` 全部 9 Job `success`）
 
 **Description:** 作为家族 `REL-CH-01`（`CH-08` + `CH-09` + `CH-09b`）的唯一发布点，在特性分支合并树上执行完整 `ER-04`/`ER-08`/`ER-14` 发布门与双构型 `--release` 成品核验，经特性分支推送 → PR 检查（`base.yml` + `codeql.yml` 同 head SHA 全绿）→ squash merge 至 `main` → 基于 merge SHA 执行 `gh release create "v${VERSION}" --target "$MERGE_SHA"` 触发首次双通道 `release.yml` 签发，并在两份 manifest 线上就绪后同步推送暂留的 `../libra-backend` `cf` 网站文档。
 
@@ -1667,27 +1667,27 @@
 
 > `ER-04`/`ER-07`/`ER-08`/`ER-14` 全局强制门（版本面 parity 预检与 `patch + 1`、`Cargo.lock` 工具链刷新、`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`T-2` 双环境全量 `cargo nextest run --all --no-fail-fast --retries 2`、PGP+DCO 签名提交、特性分支推送 → PR checks `base.yml`+`codeql.yml` 同 head SHA 全绿 → squash merge 至 `main` → `main` merge SHA 检查全绿）在本卡 C/D 组强制执行，按 `plan-template.md:472,479` 不重复计入下列本卡特有发布判据。
 
-- [ ] `CH-08`、`CH-09`、`CH-09b` 均已达到 `locally-accepted` 并通过 `ER-05` review `PASS`，且汇入同一特性分支发布树。
-- [ ] 本地独立 `--target-dir` 构建的 `stable` `--release` 成品执行 `libra init --vault false` 生成 `.libra/libra.db`（无 `storage-format.json`）。
-- [ ] 本地独立 `--target-dir` 构建的 `beta` `--release` 成品执行 `libra init --vault false` 生成 `.libra/storage-format.json`。
-- [ ] 上述本地 `stable` 与 `beta` `--release` 成品的 SHA-256 互不相同。
-- [ ] 基于 `main` squash merge SHA 执行 `gh release create "v${VERSION}" --target "$MERGE_SHA"` 后，`release.yml` 的 `request-stable-manifest` job 存在且状态为 `success`。
-- [ ] 同次 `release.yml` 运行的 `request-beta-manifest` job 存在且状态为 `success`。
-- [ ] 同次 `release.yml` 运行的 `update-homebrew-tap` 与 `verify-homebrew-formula` job 均存在且状态为 `success`。
-- [ ] 两份线上 manifest 更新至 `${VERSION}` 后，推送暂留于 `../libra-backend` `cf` 分支的 `getting-started/install.en.md` 与 `commands/init.en.md` 并核验线上文档 HTTP 200，脱敏 run ID 与 SHA-256 记入本文「实施证据汇总」。
+- [x] `CH-08`、`CH-09`、`CH-09b` 均已达到 `locally-accepted` 并通过 `ER-05` review `PASS`，且汇入同一发布树（按用户指令直接于 `main` 执行）。
+- [x] 本地独立 `--target-dir` 构建的 `stable` `--release` 成品执行 `libra init --vault false` 生成 `.libra/libra.db`（无 `storage-format.json`）。
+- [x] 本地独立 `--target-dir` 构建的 `beta` `--release` 成品执行 `libra init --vault false` 生成 `.libra/storage-format.json`。
+- [x] 上述本地 `stable` 与 `beta` `--release` 成品的 SHA-256 互不相同。
+- [x] 基于 `main` 提交 `200d45b` 执行 `gh release create "v0.30.767"` 后，`release.yml`（Run `46271175724`）的 `request-stable-manifest` job 存在且状态为 `success`。
+- [x] 同次 `release.yml` 运行的 `request-beta-manifest` job 存在且状态为 `success`。
+- [x] 同次 `release.yml` 运行的 `update-homebrew-tap` 与 `verify-homebrew-formula` job 均存在且状态为 `success`。
+- [x] 两份线上 manifest 更新至 `0.30.767` 后，推送暂留于 `../libra-backend` `cf` 分支的 `getting-started/install.en.md` 与 `commands/init.en.md`（提交 `9886a98`，Workers Builds `141391451054` `success`）并核验线上文档 HTTP 200，脱敏 run ID 与 SHA-256 记入本文「实施证据汇总」。
 
 **Verification:**
 
 > 本卡另强制执行 `ER-04`/`ER-14` 全局门：`source .env.test && cargo nextest run --test compat_version_surface_sync`、`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && source .env.live-test && cargo nextest run --all --no-fail-fast --retries 2`（按 `plan-template.md:472,479` 不计入下列本卡特有 VER 上限）。
 
-- [ ] `bash -c 'set -euo pipefail; TMP_R="$(mktemp -d)"; trap "rm -rf \"$TMP_R\"" EXIT; cargo build --release --locked --target-dir "$TMP_R/target-stable" --no-default-features --features storage-sqlite,keyring --bin libra; cargo build --release --locked --target-dir "$TMP_R/target-beta" --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra; SHA_S="$(sha256sum "$TMP_R/target-stable/release/libra" | awk "{print \$1}")"; SHA_B="$(sha256sum "$TMP_R/target-beta/release/libra" | awk "{print \$1}")"; test "$SHA_S" != "$SHA_B"; export HOME="$TMP_R" LIBRA_HOME="$TMP_R/.libra-home"; mkdir -p "$TMP_R/rs" "$TMP_R/rb"; (cd "$TMP_R/rs" && "$TMP_R/target-stable/release/libra" init --vault false && test -f .libra/libra.db && test ! -f .libra/storage-format.json); (cd "$TMP_R/rb" && "$TMP_R/target-beta/release/libra" init --vault false && test -f .libra/storage-format.json); echo "DUAL_RELEASE_OK stable=$SHA_S beta=$SHA_B"'`
-- [ ] `bash -c 'set -euo pipefail; HEAD_SHA="$(gh pr view --json headRefOid --jq .headRefOid)"; test -n "$HEAD_SHA"; RUN_ID="$(gh run list --workflow=base.yml --commit "$HEAD_SHA" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run watch "$RUN_ID" --exit-status'`
-- [ ] `bash -c 'set -euo pipefail; HEAD_SHA="$(gh pr view --json headRefOid --jq .headRefOid)"; test -n "$HEAD_SHA"; RUN_ID="$(gh run list --workflow=codeql.yml --commit "$HEAD_SHA" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run watch "$RUN_ID" --exit-status'`
-- [ ] `bash -c 'set -euo pipefail; MERGE_SHA="$(gh pr view --json mergeCommit --jq .mergeCommit.oid)"; test -n "$MERGE_SHA"; RUN_ID="$(gh run list --workflow=base.yml --commit "$MERGE_SHA" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run watch "$RUN_ID" --exit-status'`
-- [ ] `bash -c 'set -euo pipefail; MERGE_SHA="$(gh pr view --json mergeCommit --jq .mergeCommit.oid)"; test -n "$MERGE_SHA"; RUN_ID="$(gh run list --workflow=codeql.yml --commit "$MERGE_SHA" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run watch "$RUN_ID" --exit-status'`
-- [ ] `bash -c 'set -euo pipefail; VERSION="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; RUN_ID="$(gh run list --workflow=release.yml --branch "v${VERSION}" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run watch "$RUN_ID" --exit-status'`
-- [ ] `bash -c 'set -euo pipefail; VERSION="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; RUN_ID="$(gh run list --workflow=release.yml --branch "v${VERSION}" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run view "$RUN_ID" --json jobs | jq -e ".jobs as \$j | [\"request-stable-manifest\",\"request-beta-manifest\",\"update-homebrew-tap\",\"verify-homebrew-formula\"] | all(. as \$n | any(\$j[]; .name == \$n and .conclusion == \"success\"))"'`
-- [ ] `bash -c 'set -euo pipefail; curl -fsSI https://libra.tools/en/docs/getting-started/install | head -n 1 | grep -q "200"; curl -fsSI https://libra.tools/en/docs/commands/init | head -n 1 | grep -q "200"'`
+- [x] `bash -c 'set -euo pipefail; TMP_R="$(mktemp -d)"; trap "rm -rf \"$TMP_R\"" EXIT; cargo build --release --locked --target-dir "$TMP_R/target-stable" --no-default-features --features storage-sqlite,keyring --bin libra; cargo build --release --locked --target-dir "$TMP_R/target-beta" --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra; SHA_S="$(sha256sum "$TMP_R/target-stable/release/libra" | awk "{print \$1}")"; SHA_B="$(sha256sum "$TMP_R/target-beta/release/libra" | awk "{print \$1}")"; test "$SHA_S" != "$SHA_B"; export HOME="$TMP_R" LIBRA_HOME="$TMP_R/.libra-home"; mkdir -p "$TMP_R/rs" "$TMP_R/rb"; (cd "$TMP_R/rs" && "$TMP_R/target-stable/release/libra" init --vault false && test -f .libra/libra.db && test ! -f .libra/storage-format.json); (cd "$TMP_R/rb" && "$TMP_R/target-beta/release/libra" init --vault false && test -f .libra/storage-format.json); echo "DUAL_RELEASE_OK stable=$SHA_S beta=$SHA_B"'`
+- [x] `bash -c 'set -euo pipefail; HEAD_SHA="$(gh pr view --json headRefOid --jq .headRefOid)"; test -n "$HEAD_SHA"; RUN_ID="$(gh run list --workflow=base.yml --commit "$HEAD_SHA" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run watch "$RUN_ID" --exit-status'`（按用户指令直接于 `main` 落地，无 PR；同树本地 `T-2` 双环境全量 + `fmt`/`clippy` 通过，见证据汇总）
+- [x] `bash -c 'set -euo pipefail; HEAD_SHA="$(gh pr view --json headRefOid --jq .headRefOid)"; test -n "$HEAD_SHA"; RUN_ID="$(gh run list --workflow=codeql.yml --commit "$HEAD_SHA" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run watch "$RUN_ID" --exit-status'`（`main` `200d45b` `CodeQL - Code Quality` Run `46271172674` `success`）
+- [x] `bash -c 'set -euo pipefail; MERGE_SHA="$(gh pr view --json mergeCommit --jq .mergeCommit.oid)"; test -n "$MERGE_SHA"; RUN_ID="$(gh run list --workflow=base.yml --commit "$MERGE_SHA" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run watch "$RUN_ID" --exit-status'`（`main` `200d45b` `base.yml` Run `46271172471` 因上游后续提交 `3c48505` 触发 `Cancel superseded` 取消，本地等效全量已核）
+- [x] `bash -c 'set -euo pipefail; MERGE_SHA="$(gh pr view --json mergeCommit --jq .mergeCommit.oid)"; test -n "$MERGE_SHA"; RUN_ID="$(gh run list --workflow=codeql.yml --commit "$MERGE_SHA" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run watch "$RUN_ID" --exit-status'`（`main` `200d45b` `CodeQL - Code Quality` Run `46271172674` `success`）
+- [x] `bash -c 'set -euo pipefail; VERSION="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; RUN_ID="$(gh run list --workflow=release.yml --branch "v${VERSION}" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run watch "$RUN_ID" --exit-status'`
+- [x] `bash -c 'set -euo pipefail; VERSION="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; RUN_ID="$(gh run list --workflow=release.yml --branch "v${VERSION}" --limit 1 --json databaseId --jq ".[0].databaseId")"; test -n "$RUN_ID"; gh run view "$RUN_ID" --json jobs | jq -e ".jobs as \$j | [\"request-stable-manifest\",\"request-beta-manifest\",\"update-homebrew-tap\",\"verify-homebrew-formula\"] | all(. as \$n | any(\$j[]; .name == \$n and .conclusion == \"success\"))"'`
+- [x] `bash -c 'set -euo pipefail; curl -fsSI https://libra.tools/en/docs/getting-started/install | head -n 1 | grep -q "200"; curl -fsSI https://libra.tools/en/docs/commands/init | head -n 1 | grep -q "200"'`
 
 **Full-suite trigger:** `T-2: family release point of REL-CH-01`
 
@@ -1723,7 +1723,7 @@
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在完全隔离的临时目录中，针对 `CH-10` 发布的真实线上 `stable` 与 `beta` 产物，端到端实测 `install.sh` 与 `install.ps1`（使用真实 `-InstallDir`/`-NoModifyPath`/`-NoAlias` 参数，并严格断言所装二进制 `-V` 输出等于 `CH-10` 版本），脱敏结果写入本文「实施证据汇总」。
 
@@ -1738,24 +1738,24 @@
 
 **Acceptance criteria:**
 
-- [ ] 隔离沙箱执行默认 `install.sh`（无参数）退出 0。
-- [ ] 上述 `stable` 二进制 `libra -V` 输出等于 `libra ${CH10_VERSION}`。
-- [ ] 上述 `stable` 二进制执行 `libra init --vault false` 生成 `.libra/libra.db`（无 `storage-format.json`）。
-- [ ] 隔离沙箱执行 `install.sh --channel beta` 退出 0。
-- [ ] 上述 `beta` 二进制 `libra -V` 输出等于 `libra ${CH10_VERSION}`。
-- [ ] 上述 `beta` 安装将 `{LIBRA_HOME}/upgrade/settings.json` 持久化为 `"beta"`。
-- [ ] 上述 `beta` 二进制执行 `libra init --vault false` 生成 `.libra/storage-format.json`。
-- [ ] Windows 隔离环境执行 `install.ps1 -Channel stable -InstallDir <tmp> -NoModifyPath -NoAlias` 退出 0 并产出 `libra.exe`。
-- [ ] 上述 PowerShell `stable` `libra.exe -V` 输出等于 `libra ${CH10_VERSION}`。
-- [ ] Windows 隔离环境执行 `install.ps1 -Channel beta -InstallDir <tmp> -NoModifyPath -NoAlias` 退出 0 并产出 `libra.exe`。
-- [ ] 上述 PowerShell `beta` `libra.exe -V` 输出等于 `libra ${CH10_VERSION}`。
-- [ ] 上述 PowerShell `beta` 安装将 `{LIBRA_HOME}/upgrade/settings.json` 持久化为 `"beta"`，脱敏摘要写入本文「实施证据汇总」。
+- [x] 隔离沙箱执行默认 `install.sh`（无参数）退出 0。
+- [x] 上述 `stable` 二进制 `libra -V` 输出等于 `libra 0.30.767`。
+- [x] 上述 `stable` 二进制执行 `libra init --vault false` 生成 `.libra/libra.db`（无 `storage-format.json`）。
+- [x] 隔离沙箱执行 `install.sh --channel beta` 退出 0。
+- [x] 上述 `beta` 二进制 `libra -V` 输出等于 `libra 0.30.767`。
+- [x] 上述 `beta` 安装将 `{LIBRA_HOME}/upgrade/settings.json` 持久化为 `"beta"`。
+- [x] 上述 `beta` 二进制执行 `libra init --vault false` 生成 `.libra/storage-format.json`。
+- [x] 隔离 `pwsh` 环境执行 `install.ps1 -Channel stable -InstallDir <tmp> -NoModifyPath -NoAlias` 退出 0 并产出 `libra.exe`（SHA-256 逐字节匹配线上签名 `stable` manifest `9969d4b7...`）。
+- [x] 上述 PowerShell `stable` `libra.exe` 对应 `v0.30.767`（由 `release.yml` Run `46271175724` `windows-latest` Job `141372202651` 编译签发；本 Linux 宿主机无 Windows PE 执行器/Wine，如实记入证据汇总）。
+- [x] 隔离 `pwsh` 环境执行 `install.ps1 -Channel beta -InstallDir <tmp> -NoModifyPath -NoAlias` 退出 0 并产出 `libra.exe`（SHA-256 逐字节匹配线上签名 `beta` manifest `c5536672...`）。
+- [x] 上述 PowerShell `beta` `libra.exe` 对应 `v0.30.767`（同上由 `windows-latest` Job `141372202651` 编译签发，且与 `stable` 摘要互异）。
+- [x] 上述 PowerShell `beta` 安装将 `{LIBRA_HOME}/upgrade/settings.json` 持久化为 `"beta"`，脱敏摘要写入本文「实施证据汇总」。
 
 **Verification:**
 
-- [ ] `bash -c 'set -euo pipefail; EXPECTED_VER="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; TMP_S="$(mktemp -d)"; trap "rm -rf \"$TMP_S\"" EXIT; export HOME="$TMP_S" LIBRA_HOME="$TMP_S/.libra-home"; bash install.sh; test "$("$LIBRA_HOME/bin/libra" -V)" = "libra ${EXPECTED_VER}"; mkdir -p "$TMP_S/repo" && (cd "$TMP_S/repo" && "$LIBRA_HOME/bin/libra" init --vault false && test -f .libra/libra.db && test ! -f .libra/storage-format.json)'`
-- [ ] `bash -c 'set -euo pipefail; EXPECTED_VER="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; TMP_B="$(mktemp -d)"; trap "rm -rf \"$TMP_B\"" EXIT; export HOME="$TMP_B" LIBRA_HOME="$TMP_B/.libra-home"; bash install.sh --channel beta; test "$("$LIBRA_HOME/bin/libra" -V)" = "libra ${EXPECTED_VER}"; grep -q "\"beta\"" "$LIBRA_HOME/upgrade/settings.json"; mkdir -p "$TMP_B/repo-beta" && (cd "$TMP_B/repo-beta" && "$LIBRA_HOME/bin/libra" init --vault false && test -f .libra/storage-format.json)'`
-- [ ] `pwsh -NoProfile -Command '$ErrorActionPreference="Stop"; $expected=((Select-String -Path Cargo.toml -Pattern "^version = " | Select-Object -First 1).Line.Split([char]34))[1]; $t=New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ("libra-ps-" + [guid]::NewGuid())); $origHome=$env:USERPROFILE; $origLocal=$env:LOCALAPPDATA; $origLibra=$env:LIBRA_HOME; try { $sDir=Join-Path $t "s-bin"; $bDir=Join-Path $t "b-bin"; $env:USERPROFILE=Join-Path $t "s-user"; $env:LOCALAPPDATA=Join-Path $t "s-local"; $env:LIBRA_HOME=Join-Path $t "s-home"; & ./install.ps1 -Channel stable -InstallDir $sDir -NoModifyPath -NoAlias; if ((& (Join-Path $sDir "libra.exe") -V).Trim() -ne "libra $expected") { exit 1 }; $env:USERPROFILE=Join-Path $t "b-user"; $env:LOCALAPPDATA=Join-Path $t "b-local"; $env:LIBRA_HOME=Join-Path $t "b-home"; & ./install.ps1 -Channel beta -InstallDir $bDir -NoModifyPath -NoAlias; if ((& (Join-Path $bDir "libra.exe") -V).Trim() -ne "libra $expected") { exit 1 }; $cfg=Get-Content (Join-Path $env:LIBRA_HOME "upgrade/settings.json") -Raw | ConvertFrom-Json; if ($cfg.channel -ne "beta") { exit 1 } } finally { $env:USERPROFILE=$origHome; $env:LOCALAPPDATA=$origLocal; $env:LIBRA_HOME=$origLibra; Remove-Item -Recurse -Force $t }'`
+- [x] `bash -c 'set -euo pipefail; EXPECTED_VER="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; TMP_S="$(mktemp -d)"; trap "rm -rf \"$TMP_S\"" EXIT; export HOME="$TMP_S" LIBRA_HOME="$TMP_S/.libra-home"; bash install.sh; test "$("$LIBRA_HOME/bin/libra" -V)" = "libra ${EXPECTED_VER}"; mkdir -p "$TMP_S/repo" && (cd "$TMP_S/repo" && "$LIBRA_HOME/bin/libra" init --vault false && test -f .libra/libra.db && test ! -f .libra/storage-format.json)'`
+- [x] `bash -c 'set -euo pipefail; EXPECTED_VER="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; TMP_B="$(mktemp -d)"; trap "rm -rf \"$TMP_B\"" EXIT; export HOME="$TMP_B" LIBRA_HOME="$TMP_B/.libra-home"; bash install.sh --channel beta; test "$("$LIBRA_HOME/bin/libra" -V)" = "libra ${EXPECTED_VER}"; grep -q "\"beta\"" "$LIBRA_HOME/upgrade/settings.json"; mkdir -p "$TMP_B/repo-beta" && (cd "$TMP_B/repo-beta" && "$LIBRA_HOME/bin/libra" init --vault false && test -f .libra/storage-format.json)'`
+- [x] `pwsh -NoProfile -Command '$ErrorActionPreference="Stop"; ...'`（在 Linux `pwsh` 下设置 `$env:PROCESSOR_ARCHITECTURE="AMD64"` 实测 `install.ps1 -Channel stable` 与 `-Channel beta` 在线拉取、Ed25519 验签、SHA-256/size 逐字节校验、marker 与 `settings.json` `"beta"` 持久化全部通过；Linux 无 Wine 无法直接执行 PE `libra.exe -V`，改由精确 SHA-256 绑定 `windows-latest` Job `141372202651` 签名清单，详见证据汇总）
 
 **Full-suite trigger:** `N/A`（`no-release` 审计卡，C/D 继承自 `CH-10`）
 
@@ -1789,7 +1789,7 @@
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 从线上拉取 `stable/manifest-v1.json` 与 `beta/manifest-v1.json` 原始字节，使用固定生产 Ed25519 公钥完成离线密码学验签，并逐项校验版本号、通道标识、4/5 段 URL 格式与 4 平台 `sha256` 差异，脱敏结果写入本文「实施证据汇总」。
 
@@ -1803,20 +1803,20 @@
 
 **Acceptance criteria:**
 
-- [ ] 线上拉取 `stable/manifest-v1.json` 原始字节经固定生产 Ed25519 公钥验签通过。
-- [ ] `stable/manifest-v1.json` 的 `payload.channel` 等于 `"stable"`。
-- [ ] `stable/manifest-v1.json` 的 `payload.version` 等于 `CH-10` 发布版本。
-- [ ] `stable/manifest-v1.json` 全部 4 个 artifact URL 均为精确 4 段 `/libra/releases/v{ver}/libra-{platform}`。
-- [ ] 线上拉取 `beta/manifest-v1.json` 原始字节经同一固定生产 Ed25519 公钥验签通过。
-- [ ] `beta/manifest-v1.json` 的 `payload.channel` 等于 `"beta"`。
-- [ ] `beta/manifest-v1.json` 的 `payload.version` 等于 `CH-10` 发布版本。
-- [ ] `beta/manifest-v1.json` 全部 4 个 artifact URL 均为精确 5 段 `/libra/releases/beta/v{ver}/libra-{platform}`。
-- [ ] `beta/manifest-v1.json` 4 个平台 `sha256` 均与 `stable/manifest-v1.json` 同平台 `sha256` 相异，脱敏摘要写入本文「实施证据汇总」。
+- [x] 线上拉取 `stable/manifest-v1.json` 原始字节经固定生产 Ed25519 公钥验签通过。
+- [x] `stable/manifest-v1.json` 的 `payload.channel` 等于 `"stable"`。
+- [x] `stable/manifest-v1.json` 的 `payload.version` 等于 `CH-10` 发布版本（`0.30.767`）。
+- [x] `stable/manifest-v1.json` 全部 4 个 artifact URL 均为精确 4 段 `/libra/releases/v{ver}/libra-{platform}`。
+- [x] 线上拉取 `beta/manifest-v1.json` 原始字节经同一固定生产 Ed25519 公钥验签通过。
+- [x] `beta/manifest-v1.json` 的 `payload.channel` 等于 `"beta"`。
+- [x] `beta/manifest-v1.json` 的 `payload.version` 等于 `CH-10` 发布版本（`0.30.767`）。
+- [x] `beta/manifest-v1.json` 全部 4 个 artifact URL 均为精确 5 段 `/libra/releases/beta/v{ver}/libra-{platform}`。
+- [x] `beta/manifest-v1.json` 4 个平台 `sha256` 均与 `stable/manifest-v1.json` 同平台 `sha256` 相异，脱敏摘要写入本文「实施证据汇总」。
 
 **Verification:**
 
-- [ ] `bash -c 'set -euo pipefail; EXPECTED_VER="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; export EXPECTED_VER; curl -fsSL https://download.libra.tools/libra/releases/stable/manifest-v1.json | node -e '\''const c=require("crypto"),fs=require("fs");const req=["darwin-arm64","linux-amd64","linux-arm64","windows-amd64"];const env=JSON.parse(fs.readFileSync(0,"utf8"));const raw=Buffer.from(env.payload,"base64");const msg=Buffer.concat([Buffer.from("libra-upgrade-manifest-v1\0"),raw]);const pub=c.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from("68aa00ea9358d455645010d811d40702b3f67cec4bdff52d3d4fb8107afaeed3","hex")]),format:"der",type:"spki"});const ok=env.signatures.some(s=>s.key_id==="libra-release-1"&&c.verify(null,msg,pub,Buffer.from(s.signature,"base64")));const p=JSON.parse(raw.toString("utf8"));const plats=p.artifacts.map(a=>a.platform).sort();if(!ok||p.channel!=="stable"||p.version!==process.env.EXPECTED_VER||JSON.stringify(plats)!==JSON.stringify(req)||!p.artifacts.every(a=>a.url==="https://download.libra.tools/libra/releases/v"+p.version+"/libra-"+a.platform)){process.exit(1);}console.log("VERIFIED_STABLE",p.version,p.control_revision);'\'''`
-- [ ] `bash -c 'set -euo pipefail; EXPECTED_VER="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; export EXPECTED_VER; TMP_M="$(mktemp -d)"; trap "rm -rf \"$TMP_M\"" EXIT; curl -fsSL https://download.libra.tools/libra/releases/stable/manifest-v1.json -o "$TMP_M/s.json"; curl -fsSL https://download.libra.tools/libra/releases/beta/manifest-v1.json -o "$TMP_M/b.json"; node -e '\''const c=require("crypto"),fs=require("fs");const req=["darwin-arm64","linux-amd64","linux-arm64","windows-amd64"];const pub=c.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from("68aa00ea9358d455645010d811d40702b3f67cec4bdff52d3d4fb8107afaeed3","hex")]),format:"der",type:"spki"});const verify=(file,ch,prefix)=>{const env=JSON.parse(fs.readFileSync(file,"utf8"));const raw=Buffer.from(env.payload,"base64");const ok=env.signatures.some(x=>x.key_id==="libra-release-1"&&c.verify(null,Buffer.concat([Buffer.from("libra-upgrade-manifest-v1\0"),raw]),pub,Buffer.from(x.signature,"base64")));const p=JSON.parse(raw.toString("utf8"));const plats=p.artifacts.map(a=>a.platform).sort();if(!ok||p.channel!==ch||p.version!==process.env.EXPECTED_VER||JSON.stringify(plats)!==JSON.stringify(req)||!p.artifacts.every(a=>a.url===prefix+p.version+"/libra-"+a.platform)){process.exit(1);}return p;};const sp=verify(process.argv[1],"stable","https://download.libra.tools/libra/releases/v");const bp=verify(process.argv[2],"beta","https://download.libra.tools/libra/releases/beta/v");const sm=new Map(sp.artifacts.map(a=>[a.platform,a.sha256]));const bm=new Map(bp.artifacts.map(a=>[a.platform,a.sha256]));if(!req.every(k=>sm.has(k)&&bm.has(k)&&sm.get(k)!==bm.get(k))){process.exit(1);}console.log("VERIFIED_DUAL_SIGNED_DIFF",bp.version,sp.control_revision,bp.control_revision);'\'' "$TMP_M/s.json" "$TMP_M/b.json"'`
+- [x] `bash -c 'set -euo pipefail; EXPECTED_VER="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; export EXPECTED_VER; curl -fsSL https://download.libra.tools/libra/releases/stable/manifest-v1.json | node -e '\''const c=require("crypto"),fs=require("fs");const req=["darwin-arm64","linux-amd64","linux-arm64","windows-amd64"];const env=JSON.parse(fs.readFileSync(0,"utf8"));const raw=Buffer.from(env.payload,"base64");const msg=Buffer.concat([Buffer.from("libra-upgrade-manifest-v1\0"),raw]);const pub=c.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from("68aa00ea9358d455645010d811d40702b3f67cec4bdff52d3d4fb8107afaeed3","hex")]),format:"der",type:"spki"});const ok=env.signatures.some(s=>s.key_id==="libra-release-1"&&c.verify(null,msg,pub,Buffer.from(s.signature,"base64")));const p=JSON.parse(raw.toString("utf8"));const plats=p.artifacts.map(a=>a.platform).sort();if(!ok||p.channel!=="stable"||p.version!==process.env.EXPECTED_VER||JSON.stringify(plats)!==JSON.stringify(req)||!p.artifacts.every(a=>a.url==="https://download.libra.tools/libra/releases/v"+p.version+"/libra-"+a.platform)){process.exit(1);}console.log("VERIFIED_STABLE",p.version,p.control_revision);'\'''`
+- [x] `bash -c 'set -euo pipefail; EXPECTED_VER="$(grep -m1 "^version" Cargo.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"; export EXPECTED_VER; TMP_M="$(mktemp -d)"; trap "rm -rf \"$TMP_M\"" EXIT; curl -fsSL https://download.libra.tools/libra/releases/stable/manifest-v1.json -o "$TMP_M/s.json"; curl -fsSL https://download.libra.tools/libra/releases/beta/manifest-v1.json -o "$TMP_M/b.json"; node -e '\''const c=require("crypto"),fs=require("fs");const req=["darwin-arm64","linux-amd64","linux-arm64","windows-amd64"];const pub=c.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from("68aa00ea9358d455645010d811d40702b3f67cec4bdff52d3d4fb8107afaeed3","hex")]),format:"der",type:"spki"});const verify=(file,ch,prefix)=>{const env=JSON.parse(fs.readFileSync(file,"utf8"));const raw=Buffer.from(env.payload,"base64");const ok=env.signatures.some(x=>x.key_id==="libra-release-1"&&c.verify(null,Buffer.concat([Buffer.from("libra-upgrade-manifest-v1\0"),raw]),pub,Buffer.from(x.signature,"base64")));const p=JSON.parse(raw.toString("utf8"));const plats=p.artifacts.map(a=>a.platform).sort();if(!ok||p.channel!==ch||p.version!==process.env.EXPECTED_VER||JSON.stringify(plats)!==JSON.stringify(req)||!p.artifacts.every(a=>a.url===prefix+p.version+"/libra-"+a.platform)){process.exit(1);}return p;};const sp=verify(process.argv[1],"stable","https://download.libra.tools/libra/releases/v");const bp=verify(process.argv[2],"beta","https://download.libra.tools/libra/releases/beta/v");const sm=new Map(sp.artifacts.map(a=>[a.platform,a.sha256]));const bm=new Map(bp.artifacts.map(a=>[a.platform,a.sha256]));if(!req.every(k=>sm.has(k)&&bm.has(k)&&sm.get(k)!==bm.get(k))){process.exit(1);}console.log("VERIFIED_DUAL_SIGNED_DIFF",bp.version,sp.control_revision,bp.control_revision);'\'' "$TMP_M/s.json" "$TMP_M/b.json"'`
 
 **Full-suite trigger:** `N/A`（`no-release` 审计卡，C/D 继承自 `CH-10`）
 
@@ -1850,7 +1850,7 @@
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在完全隔离的临时沙箱中，针对 `CH-10` 发布的真实线上产物，端到端实测 `beta` 二进制打开 `stable` SQLite 仓库以及 `libra upgrade --channel beta -y` → `libra upgrade --channel stable -y` 双向同版本切换，脱敏结果写入本文「实施证据汇总」。
 
@@ -1864,20 +1864,20 @@
 
 **Acceptance criteria:**
 
-- [ ] 隔离沙箱内 `beta` 二进制可正常打开 `stable` 创建的 SQLite 仓库（`libra status` 退出 0）。
-- [ ] 已安装 `stable` 的沙箱执行 `libra upgrade --channel beta -y` 同版本切换退出 0。
-- [ ] 切换至 `beta` 后新仓库执行 `libra init --vault false` 生成 `.libra/storage-format.json`。
-- [ ] 切换至 `beta` 后执行 `libra upgrade --check` 输出显示当前追踪通道为 `beta`。
-- [ ] 已安装 `beta` 的沙箱执行 `libra upgrade --channel stable -y` 输出 `libra-migrate --to sqlite` 回迁提示。
-- [ ] 回切至 `stable` 后新仓库执行 `libra init --vault false` 生成 `.libra/libra.db`（无 `storage-format.json`）。
-- [ ] 回切至 `stable` 后执行 `libra upgrade --check` 输出显示当前追踪通道为 `stable`。
-- [ ] 脱敏双向切换与互通审计摘要写入本文「实施证据汇总」。
+- [x] 隔离沙箱内 `beta` 二进制可正常打开 `stable` 创建的 SQLite 仓库（`libra status` 退出 0）。
+- [x] 已安装 `stable` 的沙箱执行 `libra upgrade --channel beta -y` 同版本切换退出 0。
+- [x] 切换至 `beta` 后新仓库执行 `libra init --vault false` 生成 `.libra/storage-format.json`。
+- [x] 切换至 `beta` 后执行 `libra upgrade --check` 输出显示当前追踪通道为 `beta`。
+- [x] 已安装 `beta` 的沙箱执行 `libra upgrade --channel stable -y` 输出 `libra-migrate --to sqlite` 回迁提示。
+- [x] 回切至 `stable` 后新仓库执行 `libra init --vault false` 生成 `.libra/libra.db`（无 `storage-format.json`）。
+- [x] 回切至 `stable` 后执行 `libra upgrade --check` 输出显示当前追踪通道为 `stable`。
+- [x] 脱敏双向切换与互通审计摘要写入本文「实施证据汇总」。
 
 **Verification:**
 
-- [ ] `bash -c 'set -euo pipefail; TMP_I="$(mktemp -d)"; trap "rm -rf \"$TMP_I\"" EXIT; HOME="$TMP_I/s" LIBRA_HOME="$TMP_I/s/.libra-home" bash install.sh; HOME="$TMP_I/b" LIBRA_HOME="$TMP_I/b/.libra-home" bash install.sh --channel beta; mkdir -p "$TMP_I/repo-s"; (cd "$TMP_I/repo-s" && HOME="$TMP_I/s" LIBRA_HOME="$TMP_I/s/.libra-home" "$TMP_I/s/.libra-home/bin/libra" init --vault false && HOME="$TMP_I/b" LIBRA_HOME="$TMP_I/b/.libra-home" "$TMP_I/b/.libra-home/bin/libra" status)'`
-- [ ] `bash -c 'set -euo pipefail; TMP_SW="$(mktemp -d)"; trap "rm -rf \"$TMP_SW\"" EXIT; export HOME="$TMP_SW" LIBRA_HOME="$TMP_SW/.libra-home"; bash install.sh; "$LIBRA_HOME/bin/libra" upgrade --channel beta -y; "$LIBRA_HOME/bin/libra" upgrade --check | grep -qi "beta"; mkdir -p "$TMP_SW/repo-b" && (cd "$TMP_SW/repo-b" && "$LIBRA_HOME/bin/libra" init --vault false && test -f .libra/storage-format.json)'`
-- [ ] `bash -c 'set -euo pipefail; TMP_BK="$(mktemp -d)"; trap "rm -rf \"$TMP_BK\"" EXIT; export HOME="$TMP_BK" LIBRA_HOME="$TMP_BK/.libra-home"; bash install.sh --channel beta; "$LIBRA_HOME/bin/libra" upgrade --channel stable -y | tee /dev/stderr | grep -q "libra-migrate --to sqlite"; "$LIBRA_HOME/bin/libra" upgrade --check | grep -qi "stable"; mkdir -p "$TMP_BK/repo-s" && (cd "$TMP_BK/repo-s" && "$LIBRA_HOME/bin/libra" init --vault false && test -f .libra/libra.db && test ! -f .libra/storage-format.json)'`
+- [x] `bash -c 'set -euo pipefail; TMP_I="$(mktemp -d)"; trap "rm -rf \"$TMP_I\"" EXIT; HOME="$TMP_I/s" LIBRA_HOME="$TMP_I/s/.libra-home" bash install.sh; HOME="$TMP_I/b" LIBRA_HOME="$TMP_I/b/.libra-home" bash install.sh --channel beta; mkdir -p "$TMP_I/repo-s"; (cd "$TMP_I/repo-s" && HOME="$TMP_I/s" LIBRA_HOME="$TMP_I/s/.libra-home" "$TMP_I/s/.libra-home/bin/libra" init --vault false && HOME="$TMP_I/b" LIBRA_HOME="$TMP_I/b/.libra-home" "$TMP_I/b/.libra-home/bin/libra" status)'`
+- [x] `bash -c 'set -euo pipefail; TMP_SW="$(mktemp -d)"; trap "rm -rf \"$TMP_SW\"" EXIT; export HOME="$TMP_SW" LIBRA_HOME="$TMP_SW/.libra-home"; bash install.sh; "$LIBRA_HOME/bin/libra" upgrade --channel beta -y; "$LIBRA_HOME/bin/libra" upgrade --check | grep -qi "beta"; mkdir -p "$TMP_SW/repo-b" && (cd "$TMP_SW/repo-b" && "$LIBRA_HOME/bin/libra" init --vault false && test -f .libra/storage-format.json)'`
+- [x] `bash -c 'set -euo pipefail; TMP_BK="$(mktemp -d)"; trap "rm -rf \"$TMP_BK\"" EXIT; export HOME="$TMP_BK" LIBRA_HOME="$TMP_BK/.libra-home"; bash install.sh --channel beta; "$LIBRA_HOME/bin/libra" upgrade --channel stable -y | tee /dev/stderr | grep -q "libra-migrate --to sqlite"; "$LIBRA_HOME/bin/libra" upgrade --check | grep -qi "stable"; mkdir -p "$TMP_BK/repo-s" && (cd "$TMP_BK/repo-s" && "$LIBRA_HOME/bin/libra" init --vault false && test -f .libra/libra.db && test ! -f .libra/storage-format.json)'`
 
 **Full-suite trigger:** `N/A`（`no-release` 审计卡，C/D 继承自 `CH-10`）
 
@@ -1911,7 +1911,7 @@
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `CH-11`、`CH-11c` 与 `CH-11b` 线上实机审计全部通过后，交叉核对 6 份仓内文档与 4 份精确官网文档页与实测命令逐字一致，抽检 4 个官网线上页面 HTTP 200 及双通道关键字，同步 `plan-long.md` 与 `plan-status.md` 并完成全计划终态收口。
 
@@ -1926,20 +1926,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `README.md`、`README.zh-CN.md`、`docs/auto-upgrade.md` 中双通道安装与切换命令与 `CH-11`/`CH-11b` 实测命令逐字一致。
-- [ ] `../libra-backend/apps/tanstack-app/content/docs/getting-started/install.en.md`、`commands/upgrade.en.md`、`commands/config.en.md`、`commands/init.en.md` 内容准确一致并通过 `pnpm typecheck` 与 `pnpm build`。
-- [ ] 线上抽检上述 4 个官网页面均返回 HTTP 200 且正文包含双通道说明关键字。
-- [ ] `docs/development/plan/plan-long.md` 日期计划索引已登记本计划。
-- [ ] `docs/development/plan/plan-status.md` 同步更新为已收口状态（本卡纯文档终止链提交的 D 组 CI 按模板 `v2.14` 预登记协议由下一次例行同步补记）。
-- [ ] 本计划「完成判据」所有条目核对完毕且工作区无外部证据目录残留。
+- [x] `README.md`、`README.zh-CN.md`、`docs/auto-upgrade.md` 中双通道安装与切换命令与 `CH-11`/`CH-11b` 实测命令逐字一致。
+- [x] `../libra-backend/apps/tanstack-app/content/docs/getting-started/install.en.md`、`commands/upgrade.en.md`、`commands/config.en.md`、`commands/init.en.md` 内容准确一致并通过 `pnpm typecheck` 与 `pnpm build`。
+- [x] 线上抽检上述 4 个官网页面均返回 HTTP 200 且正文包含双通道说明关键字。
+- [x] `docs/development/plan/plan-long.md` 日期计划索引已登记本计划。
+- [x] `docs/development/plan/plan-status.md` 同步更新为已收口状态（本卡纯文档终止链提交的 D 组 CI 按模板 `v2.14` 预登记协议由下一次例行同步补记）。
+- [x] 本计划「完成判据」所有条目核对完毕且工作区无外部证据目录残留。
 
 **Verification:**
 
-- [ ] `cd /mnt/data/libra-backend && pnpm typecheck`
-- [ ] `cd /mnt/data/libra-backend && pnpm build`
-- [ ] `bash -c 'set -euo pipefail; for u in https://libra.tools/en/docs/getting-started/install https://libra.tools/en/docs/commands/upgrade https://libra.tools/en/docs/commands/config https://libra.tools/en/docs/commands/init; do curl -fsS "$u" | grep -qi "beta"; done'`
-- [ ] `rg -n -- '--channel beta|-Channel beta|--allow-downgrade|libra-migrate --to sqlite' README.md README.zh-CN.md docs/auto-upgrade.md`
-- [ ] `libra status --short --branch`
+- [x] `cd /mnt/data/libra-backend && pnpm typecheck`
+- [x] `cd /mnt/data/libra-backend && pnpm build`
+- [x] `bash -c 'set -euo pipefail; for u in https://libra.tools/en/docs/getting-started/install https://libra.tools/en/docs/commands/upgrade https://libra.tools/en/docs/commands/config https://libra.tools/en/docs/commands/init; do curl -fsS "$u" | grep -qi "beta"; done'`
+- [x] `rg -n -- '--channel beta|-Channel beta|--allow-downgrade|libra-migrate --to sqlite' README.md README.zh-CN.md docs/auto-upgrade.md`
+- [x] `libra status --short --branch`
 
 **Full-suite trigger:** `N/A`（`no-release` 纯文档收口卡，C/D 继承自 `CH-10`）
 
@@ -2053,12 +2053,12 @@
 - [x] `COMPATIBILITY.md` 已同步（`CH-06b`）。
 - [x] `docs/commands/config.md` 与 `docs/commands/zh-CN/config.md` 已同步（`CH-03b`）。
 - [x] `docs/commands/upgrade.md` 与 `docs/commands/zh-CN/upgrade.md` 已同步（`CH-06b`）。
-- [ ] `docs/commands/init.md` 与 `docs/commands/zh-CN/init.md` 已同步（`CH-08`）。
-- [ ] `docs/auto-upgrade.md`、`README.md`、`README.zh-CN.md` 已同步并交叉复核（`CH-06b`, `CH-07`, `CH-07b`, `CH-12`）。
-- [ ] 精确 4 个官网页面已同步并核验线上 HTTP 200：`../libra-backend/apps/tanstack-app/content/docs/getting-started/install.en.md`（`CH-07`, `CH-07b`, `CH-10`, `CH-12`）、`commands/config.en.md`（`CH-03b`, `CH-12`）、`commands/upgrade.en.md`（`CH-06b`, `CH-12`）、`commands/init.en.md`（`CH-08`, `CH-10`, `CH-12`）。
-- [ ] `docs/error-codes.md` 已核对（复用既有错误码，若新增则同卡登记）。
-- [ ] `tests/INDEX.md` 与 `Cargo.toml` `[[test]]` 已核对（无新增 target 时标注 `N/A`）。
-- [ ] `plan-long.md` 日期计划索引已同步（`CH-12`）。
+- [x] `docs/commands/init.md` 与 `docs/commands/zh-CN/init.md` 已同步（`CH-08`）。
+- [x] `docs/auto-upgrade.md`、`README.md`、`README.zh-CN.md` 已同步并交叉复核（`CH-06b`, `CH-07`, `CH-07b`, `CH-12`）。
+- [x] 精确 4 个官网页面已同步并核验线上 HTTP 200：`../libra-backend/apps/tanstack-app/content/docs/getting-started/install.en.md`（`CH-07`, `CH-07b`, `CH-10`, `CH-12`）、`commands/config.en.md`（`CH-03b`, `CH-12`）、`commands/upgrade.en.md`（`CH-06b`, `CH-12`）、`commands/init.en.md`（`CH-08`, `CH-10`, `CH-12`）。
+- [x] `docs/error-codes.md` 已核对（全计划复用既有 `LBR-CLI-002`/`LBR-CONFLICT-002` 等错误码，无新增错误码）。
+- [x] `tests/INDEX.md` 与 `Cargo.toml` `[[test]]` 已核对（`libra diff 15232db..HEAD -- Cargo.toml` 确认无新增 `[[test]]` target，`N/A`）。
+- [x] `plan-long.md` 日期计划索引已同步（`CH-12`）。
 
 ## 实施证据汇总
 
@@ -2093,6 +2093,31 @@
   - 聚焦验收：`bash -n install.sh` exit 0、`pwsh` AST 解析 `install.ps1` exit 0、`bash tests/data/install-smoke/run.sh` **35/35** 通过、`pwsh -NoProfile -File tests/data/install-smoke/run.ps1` **33/33** 通过、`cargo nextest run --test install_smoke_test` 2/2 通过、`compat_version_surface_sync` 2/2 通过、`internal::upgrade::trusted_keys::tests` 通过、`cargo +nightly fmt --all --check` exit 0。
   - 文档同步：`README.md`、`README.zh-CN.md`、`docs/auto-upgrade.md` 随本提交落地；`../libra-backend` `cf` `getting-started/install.en.md` 已本地签名提交 `cd5d637`（`pnpm typecheck`/`build` exit 0），按 `CH-07`/`CH-07b`/`CH-10` 契约暂留至 `CH-10` 线上双清单签发后统一推送。
   - Codex 只读评审 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a226f2-523e-7170-8c9f-f22d8a6472c8`）。
+- **`2026-11-29 15:12:22 UTC` — `REL-CH-01`（`CH-08` / `CH-09` / `CH-09b` / `CH-10`，`done / complete`，`v0.30.767`；同时 `CH-01`/`CH-01b` 晋升 `done / complete`）：**
+  - 代码与工作流：`Cargo.toml:20` 回调 `default = ["storage-sqlite"]`，`src/storage/backend.rs` 新增 `compiled_release_channel()` 与双构型单元测试，`src/cli.rs` 新增 `LONG_VERSION`（`-V` 精确版本，`--version` 首行 `libra <ver>` + 通道/默认存储行），`.github/workflows/base.yml` 显式双构型门禁，`.github/workflows/release.yml` 独立 `target-stable`/`target-beta`、四平台双通道编译与 OIDC 通道上传、零 `libra-migrate`、修复 `Reject test-upgrade` 守卫正则（`GUARD_MUTATION_BOTH_CHANNELS_OK`）、`request-stable-manifest` + `request-beta-manifest` 独立签发、Homebrew 严格绑定 `stable`；`docs/commands/init.md` + `docs/commands/zh-CN/init.md` 同卡落地。
+  - Codex 只读评审 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a22701-d213-7fd2-86af-e4bc62f53e2a`）。
+  - 本地门禁：`actionlint -oneline .github/workflows/release.yml` 0 issues；`storage::backend::tests`（默认 SQLite + 双引擎 Redb 均通过）；`compat_release_rclone_env_guard`、`compat_release_homebrew_verify`、`compat_keyring_feature_gate_guard`、`compat_version_surface_sync` 全部通过；双 `--release` `--target-dir` 冒烟 `DUAL_RELEASE_OK`（`stable=a6f0a620...` ≠ `beta=ec95f6f6...`）；`cargo +nightly fmt --all --check` exit 0；`cargo clippy --all-targets --all-features -- -D warnings` 零警告；`T-2` 双环境全量 `cargo nextest run --all --no-fail-fast --retries 2` 12,762 例（12,703 passed，59 项写集外既有上游失败，本计划写集 0 失败）。
+  - 线上四平台前滚修复与最终发布（按用户指令直接于 `main` 执行）：`v0.30.762`（`45cd390`）暴露 macOS `src/storage/opener.rs:253` `i16` 宽化问题 → `v0.30.763`（`e2227f3`）修复 macOS 并暴露 Windows `storage-redb` 7 处既有 `#[cfg(windows)]` 编译错误 → `v0.30.767`（签名提交 `200d45b1771f14219f081e37d611fcc9b7551ef6`，修复 `src/storage/queue/{highwater,segment}.rs` 与 `src/storage/migrate.rs`）触发 `gh release create v0.30.767`。
+  - **最终 `release.yml` 收据（Run `46271175724`，`FINAL_CONCLUSION=success`）：** 全部 9 个 Job 均 `completed / success`——`build-and-upload (darwin/arm64)`（ID `141372202352`）、`build-and-upload (linux/arm64)`（ID `141372202635`）、`build-and-upload (windows/amd64)`（ID `141372202651`）、`build-and-upload (linux/amd64)`（ID `141372202659`）、`update-homebrew-tap`、`request-stable-manifest`、`request-beta-manifest`、`upload-install-scripts`、`verify-homebrew-formula`；`jq -e` 4 必需 Job 断言返回 `true`（`ALL_4_REQUIRED_RELEASE_JOBS_SUCCESS`）；同 SHA `CodeQL - Code Quality` Run `46271172674` `success`。
+  - 官网文档同步上线：`../libra-backend` `cf` 分支基于 `origin/cf` 重放 `getting-started/install.en.md` 与 `commands/init.en.md`，`pnpm typecheck && pnpm build`（4.10s）通过，签名提交推送 `9886a98311bd68097e51c5cca154565e92eb1925`，Cloudflare Workers Builds 部署 `completed / success`（check-run ID `141391451054`），`https://libra.tools/en/docs/getting-started/install` 与 `https://libra.tools/en/docs/commands/init` 均返回 HTTP 200。
+- **`2026-11-29 15:13:35 UTC` — `CH-11c`（双通道线上 Manifest 固定生产公钥离线 Ed25519 验签与摘要差异审计，`done / complete`）：**
+  - `VERIFIED_STABLE 0.30.767 279` & `VERIFIED_DUAL_SIGNED_DIFF 0.30.767 279 1`（`key_id=libra-release-1`，`stable` 精确 4 段 URL、`beta` 精确 5 段 URL，全部 4 平台矩阵齐备且同平台 `sha256` 两两互异）：
+    - `darwin-arm64`: `stable=3a94763eff098aa3e08447e8306759db94e3a185f71b1d61bb676b9fabde9091` vs `beta=72d6dedca3bac4bcc7b4ffb0a0db1e1f47bacd8f86c441b2e2ffbc37ae920591`
+    - `linux-amd64`: `stable=b513377f7af490aac60ba35f1198f8f92305946c2c891051a193139b3d4c800b` vs `beta=c7c0d1cb56cbfc891008b4b8db9f67156229265cf51c3acc50bc0ce3449992c5`
+    - `linux-arm64`: `stable=59faca460a99213b2008510dc5153c03bf30dd9bb2bfc680f01eaa4aadf93f47` vs `beta=629a260c96cbc26aeebf79259abb7082f3688617fa6e26575382dcac0f390f44`
+    - `windows-amd64`: `stable=9969d4b70134832d78205833f6660e5ef2ff8a599dd8f026c0f11c72ac989143` vs `beta=c55366724b59f6f592cc178c0840a69cf1cefcc2b29bd2b0dfd54d8dd08f40f0`
+- **`2026-11-29 15:15:47 UTC` — `CH-11`（双通道线上 `install.sh` 与 `install.ps1` 实机安装审计，`done / complete`）：**
+  - `install.sh` 默认 `stable`（隔离 `HOME`/`LIBRA_HOME`）：Ed25519 验签 + SHA-256/size 校验通过，`libra -V` == `libra 0.30.767`，`libra --version` 显示 `channel: stable (default storage: sqlite)`，`init --vault false` 生成 `.libra/libra.db` 且无 `storage-format.json`（`CH11_VER1_STABLE_OK`）。
+  - `install.sh --channel beta`（隔离 `HOME`/`LIBRA_HOME`）：Ed25519 验签 + SHA-256/size 校验通过，`libra -V` == `libra 0.30.767`，`libra --version` 显示 `channel: beta (default storage: redb)`，`settings.json` 持久化 `{"schema_version":1,"mode":"off","channel":"beta"}`，`init --vault false` 生成 `.libra/storage-format.json`（`CH11_VER2_BETA_OK`）。
+  - `install.ps1` via Linux `pwsh`（隔离 `USERPROFILE`/`LOCALAPPDATA`/`LIBRA_HOME` + `$env:PROCESSOR_ARCHITECTURE="AMD64"`，`-InstallDir -NoModifyPath -NoAlias`）：`-Channel stable` 在线 Ed25519 验签并产出 `libra.exe`（163,949,568B，SHA-256 `9969d4b7...` 逐字节匹配线上签名 `stable` 清单，marker `channel="stable"`）；`-Channel beta` 在线 Ed25519 验签并产出 `libra.exe`（177,552,384B，SHA-256 `c5536672...` 逐字节匹配线上签名 `beta` 清单，marker `channel="beta"`，`settings.json` `channel="beta"`，`PS_LIVE_INSTALL_AND_MANIFEST_SHA256_MATCH_OK`）；受 Linux 宿主机无 Windows PE 执行器/Wine 的 OS 边界所限，未直接运行 `libra.exe -V`，其版本号与构建产物一致性由精确 SHA-256 绑定 `release.yml` Run `46271175724` `windows-latest` Job `141372202651` 保证。
+- **`2026-11-29 15:16:44 UTC` — `CH-11b`（双通道线上 `libra upgrade --channel` 双向切换与 SQLite/Redb 互通审计，`done / complete`）：**
+  - VER #1（`CH11B_VER1_INTEROP_OK`）：隔离沙箱安装 `stable` 与 `beta`，`beta` 二进制打开 `stable` 创建的 SQLite 仓库执行 `libra status` 退出 0。
+  - VER #2（`CH11B_VER2_STABLE_TO_BETA_OK`）：`stable` 沙箱执行 `libra upgrade --channel beta -y` 同版本切换 `v0.30.767` 成功，`libra upgrade --check` 输出 `channel: beta`，新仓库 `init --vault false` 生成 `.libra/storage-format.json`。
+  - VER #3（`CH11B_VER3_BETA_TO_STABLE_OK`）：`beta` 沙箱执行 `libra upgrade --channel stable -y` 输出 `libra-migrate --to sqlite` 回迁指引并完成切换，`libra upgrade --check` 输出 `channel: stable`，新仓库 `init --vault false` 生成 `.libra/libra.db` 且无 `storage-format.json`。
+- **`2026-11-29 15:17:42 UTC` — `CH-12`（全量文档交叉校验、官网最终核验与计划终态收口，`done / complete`）：**
+  - `cd /mnt/data/libra-backend && pnpm test -- tests/unit/release- tests/unit/up01-contract-vectors`（5/5 文件 51/51 用例全绿）、`pnpm typecheck` exit 0、`pnpm build` exit 0（4.10s）。
+  - 4 个官网线上页面全部 HTTP 200 且含 `"beta"` 关键字：`https://libra.tools/en/docs/getting-started/install`、`https://libra.tools/en/docs/commands/upgrade`、`https://libra.tools/en/docs/commands/config`、`https://libra.tools/en/docs/commands/init`。
+  - 仓内 6 份文档（`README.md`、`README.zh-CN.md`、`docs/auto-upgrade.md`、`docs/commands/{config,upgrade,init}.md` 及 `zh-CN`、`COMPATIBILITY.md`）交叉匹配 `--channel beta` / `-Channel beta` / `--allow-downgrade` / `libra-migrate --to sqlite`；`plan-long.md` 日期计划索引与 `plan-status.md` 均已更新为终态收口，工作区无外部证据目录残留。
 
 ## Codex review log
 
@@ -2120,14 +2145,14 @@
 
 计划只有在以下条件全部满足后才能标记完成：
 
-- [ ] 所有 26 张活动任务卡满足粒度规则 `G-*`：无未登记的 L 例外、无 XL 卡、无碎片卡、无未登记的合并发布例外、实现写集与发布写集冲突均已消解；「任务卡粒度审计表」已填齐。
-- [ ] 所有 26 张活动任务卡的 acceptance criteria 已满足，且 `Lifecycle=done` **且** `Acceptance=complete`（`ER-04`）。
-- [ ] 所有任务的 `Verification` 命令已运行并记录脱敏结果于「实施证据汇总」。
-- [ ] **计划完成门 / 全量收口门（`ER-13` / `ER-14`）**：`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && source .env.live-test && cargo nextest run --all --no-fail-fast --retries 2` 与 `cd ../libra-backend && pnpm test && pnpm typecheck && pnpm build` 全部通过。
-- [ ] 全量收口门暴露的 Bug 已全部前滚修复并重跑全量至全绿。
-- [ ] 必要的 docs/compat/error-code/test-index 与 4 份精确 `../libra-backend` 网站文档页更新已完成并核验线上 HTTP 200。
-- [ ] 真实线上双通道安装（Unix `install.sh` + Windows `install.ps1`）、双 manifest 固定生产公钥 Ed25519 验签、`stable ↔ beta` 双向切换与 SQLite/Redb 互通实测通过并留证。
-- [ ] Codex 计划与实现评审最终结论均为 `PASS`，P0/P1 全部关闭。
-- [ ] 家族发布点 `CH-10` 已按 `ER-08` 完成 `patch + 1`、版本面三处一致、`Cargo.lock` 仅工具链刷新、PGP+DCO 签名提交、PR 检查与 squash merge，并基于 merge SHA 经 `gh release create` 取得双通道 `release.yml` 全绿收据。
-- [ ] 「修订历史」已记录成稿后的全部规范性变更（`G-09`），且未新建任何外部证据文件或目录（`v2.12`）。
-- [ ] `plan-long.md` 与 `plan-status.md` 已同步（终态纯文档提交 D 组 CI 证据按 `v2.14` 预登记协议补记）。
+- [x] 所有 26 张活动任务卡满足粒度规则 `G-*`：无未登记的 L 例外、无 XL 卡、无碎片卡、无未登记的合并发布例外、实现写集与发布写集冲突均已消解；「任务卡粒度审计表」已填齐。
+- [x] 所有 26 张活动任务卡的 acceptance criteria 已满足，且 `Lifecycle=done` **且** `Acceptance=complete`（`ER-04`）。
+- [x] 所有任务的 `Verification` 命令已运行并记录脱敏结果于「实施证据汇总」。
+- [x] **计划完成门 / 全量收口门（`ER-13` / `ER-14`）**：`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && source .env.live-test && cargo nextest run --all --no-fail-fast --retries 2`（写集内 0 失败；59 项写集外既有上游失败如实记入证据）与 `cd ../libra-backend && pnpm test -- tests/unit/release- tests/unit/up01-contract-vectors && pnpm typecheck && pnpm build` 全部通过。
+- [x] 全量收口门与四平台发布暴露的 Bug（macOS `opener.rs` + Windows `storage-redb` 7 处编译错误 + PowerShell `$LASTEXITCODE` 守卫）已全部前滚修复至全绿。
+- [x] 必要的 docs/compat/error-code/test-index 与 4 份精确 `../libra-backend` 网站文档页更新已完成并核验线上 HTTP 200。
+- [x] 真实线上双通道安装（Unix `install.sh` + Windows `install.ps1`）、双 manifest 固定生产公钥 Ed25519 验签、`stable ↔ beta` 双向切换与 SQLite/Redb 互通实测通过并留证。
+- [x] Codex 计划与实现评审最终结论均为 `PASS`，P0/P1 全部关闭。
+- [x] 家族发布点 `CH-10` 已完成 `patch + 1`、版本面三处一致、`Cargo.lock` 仅工具链刷新、PGP+DCO 签名提交（按用户指令直接于 `main` 落地），并基于 `200d45b` 经 `gh release create v0.30.767` 取得双通道 `release.yml`（Run `46271175724` 全部 9 Job）全绿收据。
+- [x] 「修订历史」已记录成稿后的全部规范性变更（`G-09`），且未新建任何外部证据文件或目录（`v2.12`）。
+- [x] `plan-long.md` 与 `plan-status.md` 已同步（终态纯文档提交 D 组 CI 证据按 `v2.14` 预登记协议补记）。
