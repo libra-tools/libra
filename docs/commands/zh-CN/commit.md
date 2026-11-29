@@ -325,6 +325,9 @@ libra commit --json -m "Add feature"
  2 files changed (new: 1, modified: 1, deleted: 0)
 ```
 
+当 `--author`（或复用的作者元数据）的姓名或邮箱与提交者不同，摘要会在文件统计前增加
+` Author: Name <email>`。`--json` 与 `--quiet` 不输出该行。
+
 Root commit：
 
 ```text

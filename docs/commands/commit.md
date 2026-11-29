@@ -648,6 +648,10 @@ Normal commit:
  2 files changed (new: 1, modified: 1, deleted: 0)
 ```
 
+When `--author` (or reused author metadata) differs from the committer identity by name or
+email, the summary adds ` Author: Name <email>` before the file statistics. `--json` and
+`--quiet` do not emit this line.
+
 Root commit:
 
 ```text

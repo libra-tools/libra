@@ -308,3 +308,95 @@ fn reuse_and_reedit_message_reuse_source_author_metadata() {
         "source subject\n\nsource body"
     );
 }
+
+#[test]
+fn commit_output_author_line() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.success(&fixture.repo, &["config", "set", "user.name", "C O"]);
+    fixture.success(
+        &fixture.repo,
+        &["config", "set", "user.email", "co@example.com"],
+    );
+
+    fs::write(fixture.repo.join("a.txt"), "a\n").expect("write a");
+    fixture.success(&fixture.repo, &["add", "a.txt"]);
+    let authored = fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--author=A U <a@example.com>",
+            "-m",
+            "x",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("TZ", "UTC")],
+    );
+    let authored_stdout = String::from_utf8(authored.stdout).expect("utf8");
+    assert!(
+        authored_stdout.contains("\n Author: A U <a@example.com>\n"),
+        "missing Author line:\n{authored_stdout}"
+    );
+
+    fs::write(fixture.repo.join("b.txt"), "b\n").expect("write b");
+    fixture.success(&fixture.repo, &["add", "b.txt"]);
+    let plain = fixture.success(
+        &fixture.repo,
+        &["commit", "-m", "plain", "--no-gpg-sign", "--no-verify"],
+    );
+    assert!(
+        !String::from_utf8_lossy(&plain.stdout).contains(" Author:"),
+        "plain commit must not print Author"
+    );
+
+    fs::write(fixture.repo.join("c.txt"), "c\n").expect("write c");
+    fixture.success(&fixture.repo, &["add", "c.txt"]);
+    let json = fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--json",
+            "--author=A U <a@example.com>",
+            "--date=2010-01-02 03:04:05 +0000",
+            "-m",
+            "y",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    let mut value: serde_json::Value = serde_json::from_slice(&json.stdout).expect("commit JSON");
+    let data = value["data"].as_object_mut().expect("data object");
+    data.remove("commit");
+    data.remove("short_id");
+    assert_eq!(
+        serde_json::Value::Object(data.clone()),
+        serde_json::json!({
+            "amend": false,
+            "branch": "main",
+            "conventional": null,
+            "files_changed": {"deleted": 0, "modified": 0, "new": 1, "total": 1},
+            "head": "main",
+            "root_commit": false,
+            "signed": false,
+            "signoff": false,
+            "subject": "y"
+        })
+    );
+
+    fs::write(fixture.repo.join("d.txt"), "d\n").expect("write d");
+    fixture.success(&fixture.repo, &["add", "d.txt"]);
+    let quiet = fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--quiet",
+            "--author=A U <a@example.com>",
+            "-m",
+            "z",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(quiet.stdout.is_empty(), "--quiet stdout must be empty");
+}

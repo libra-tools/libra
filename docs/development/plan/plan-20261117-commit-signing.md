@@ -3190,7 +3190,7 @@
 ### Task CS-18a: author 与提交者身份不同时在提交摘要输出 `Author:` 行（#776）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：author 与 committer 不同时人类摘要输出 ` Author:`；JSON/quiet 不变。`commit_output_author_line` 与 `commit_json_test` 10/10 通过。C/D 外部门按用户指示暂停。）
 **Description:** 自 `CS-18` 拆出：按 Git `sequencer.c:1465-1480`（`print_commit_summary`），author 身份（姓名与邮箱）与 committer 不同时在提交摘要输出 ` Author: <name> <email>`；`--json` 与 `--quiet` 输出不变。` Date:` 行的显示条件由 `CS-18c` 承接。已拆出 `CS-18c`。
 **Out of scope:** `--amend --author` 日期保留（由 `CS-18` 承接）；` Date:` 行（由 `CS-18c` 承接）。
 
@@ -3204,17 +3204,17 @@
 **夹具（FX-BASE 之外的差异化条件）:** `TZ=UTC`；提交者固定为 `C O <co@example.com>`；对照提交使用与提交者相同的作者身份且无 `--date`。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --author="A U <a@example.com>" -m x` 的人类输出含行 ` Author: A U <a@example.com>`。
-- [ ] AC2：作者与提交者相同且无 `--date` 的普通提交，人类输出不含 ` Author:` 行。
-- [ ] AC3：`libra commit --json --author="A U <a@example.com>" --date=2010-01-02T03:04:05 -m y` 的 stdout JSON 去掉随提交 OID 变化的 `commit`、`short_id` 字段后，与本卡改动前在同一夹具上实测的 JSON 逐字段相等（改动前实测值写入用例常量；本卡不向 JSON 增加字段）。
-- [ ] AC4：`libra commit --quiet --author="A U <a@example.com>" -m z` 的 stdout 为空。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --author="A U <a@example.com>" -m x` 的人类输出含行 ` Author: A U <a@example.com>`。
+- [x] AC2：作者与提交者相同且无 `--date` 的普通提交，人类输出不含 ` Author:` 行。
+- [x] AC3：`libra commit --json --author="A U <a@example.com>" --date=2010-01-02T03:04:05 -m y` 的 stdout JSON 去掉随提交 OID 变化的 `commit`、`short_id` 字段后，与本卡改动前在同一夹具上实测的 JSON 逐字段相等（改动前实测值写入用例常量；本卡不向 JSON 增加字段）。
+- [x] AC4：`libra commit --quiet --author="A U <a@example.com>" -m z` 的 stdout 为空。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=commit_output_author_line)'`（V-2；new；覆盖 AC1–AC4）
+- [x] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=commit_output_author_line)'`；2026-11-29 passed（覆盖 AC1–AC4）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_json_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_json_test::/)'`；2026-11-29 passed（10/10）。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-18b`, `DEP-CS-07`

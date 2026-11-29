@@ -623,6 +623,10 @@ pub struct CommitOutput {
     pub conventional: Option<bool>,
     /// Whether the commit was vault-GPG-signed
     pub signed: bool,
+    /// ` Author: Name <email>` when the commit author differs from the
+    /// committer. Human output only; never serialized.
+    #[serde(skip)]
+    pub author_line: Option<String>,
     /// Pre-rendered porcelain v1 status of the committed state for
     /// `--porcelain` (printed in place of the human summary). Not part of the
     /// JSON envelope.
@@ -2904,6 +2908,9 @@ async fn build_commit_output(
         signoff,
         conventional,
         signed,
+        author_line: (commit.author.name != commit.committer.name
+            || commit.author.email != commit.committer.email)
+            .then(|| format!("{} <{}>", commit.author.name, commit.author.email)),
         porcelain,
         warnings: Vec::new(),
         dry_run_preview: false,
@@ -3082,6 +3089,11 @@ fn render_commit_output(result: &CommitOutput, output: &OutputConfig) -> CliResu
             result.head, result.short_id, result.subject
         )
         .map_err(|e| CliError::io(format!("failed to write commit summary: {e}")))?;
+    }
+
+    if let Some(author) = &result.author_line {
+        writeln!(writer, " Author: {author}")
+            .map_err(|e| CliError::io(format!("failed to write commit author: {e}")))?;
     }
 
     let file_count = result.files_changed.total;
