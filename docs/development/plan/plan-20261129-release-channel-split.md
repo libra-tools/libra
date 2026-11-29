@@ -1,7 +1,7 @@
 # 发布通道拆分计划：SQLite 默认 `stable` 与 Redb `beta` 双通道（2026-11-29）
 
 > **模板版本：** `v2.16`；继承 [`plan-template.md`](plan-template.md) 的 `GC-01`..`GC-13`、`ER-01`..`ER-14`、`G-01`..`G-11`。
-> **状态：** **已排期 · Codex R8 评审 `PASS`（0 / 26 活动卡，全部 `pending`；原 `CH-02` 已按 `G-07`/`G-09` 并入 `DEP-CH-01` 与 `CH-01`/`CH-01b`）**；成稿时间 `2026-11-29 02:48:06 UTC`，采用用户选定的 **方案 A（同 Tag 双通道同步发布）**；**Codex R8 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a22665-3563-7e43-8c2d-32c6518d3dec`，受审 SHA-256 `77a12b5a54629af87b42d4ac8c102ca3783c056e005ad396774543da0e4d2d72`，审结时间 `2026-11-29 08:23:43 UTC`）**。实时进度以各卡 `Lifecycle / Acceptance`、「实施证据汇总」及 [`plan-status.md`](plan-status.md) 为准。
+> **状态：** **执行中（Phase 0 `locally-accepted` + Phase 1 全绿：`11 / 26` 活动卡 `done / complete` + `2 / 26` `locally-accepted`，`CH-03`..`CH-06b` 全部完成，最新客户端版本 `v0.30.758`；原 `CH-02` 已按 `G-07`/`G-09` 并入 `DEP-CH-01` 与 `CH-01`/`CH-01b`）**；成稿时间 `2026-11-29 02:48:06 UTC`，采用用户选定的 **方案 A（同 Tag 双通道同步发布）**；**Codex R8 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a22665-3563-7e43-8c2d-32c6518d3dec`，受审 SHA-256 `77a12b5a54629af87b42d4ac8c102ca3783c056e005ad396774543da0e4d2d72`，审结时间 `2026-11-29 08:23:43 UTC`）**。实时进度以各卡 `Lifecycle / Acceptance`、「实施证据汇总」及 [`plan-status.md`](plan-status.md) 为准。
 > **基线快照：**
 > - `/mnt/data/libra` `HEAD = 15232db3cc04988835e88ca255a8ddb9e3185925`（`Cargo.toml` 版本 `0.30.738`，核对时间 `2026-11-29 08:20:20 UTC`，`Cargo.toml:20` 当前为 `default = ["storage-redb", "storage-queue"]`）
 > - `/mnt/data/libra-backend`（`.libra` 仓库，`cf` 分支）`HEAD = 7e34b30cde2258ad13a389fe8890600e0115aa7f`（核对时间 `2026-11-29 08:20:20 UTC`）
@@ -552,7 +552,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 将 `src/command/config.rs` 的保留 `upgrade.*` 白名单扩展至放行 `upgrade.channel`，接通 `--global` 下的 `set` / `get` / `unset` 文件化读写，并按 `ER-06a` 同卡同步中英文与官网 `config` 文档。
 
@@ -567,22 +567,22 @@
 
 **Acceptance criteria:**
 
-- [ ] `src/command/config.rs:1980-1991` 保留白名单放行大小写无关的精确键 `upgrade.channel`。
-- [ ] 上述白名单继续拒绝含首尾空白或其他未授权的 `upgrade.*` 键。
-- [ ] `libra config set --global upgrade.channel <stable|beta>` 将目标通道写入 `settings.json`。
-- [ ] `libra config set --global upgrade.channel <stable|beta>` 不向 `config_kv` 写入任何行。
-- [ ] `libra config get --global upgrade.channel` 从 `settings.json` 返回当前通道。
-- [ ] `libra config unset --global upgrade.channel` 从 `settings.json` 清除 `channel` 覆盖。
-- [ ] `libra config unset --global upgrade.channel` 保持既有 `upgrade.mode` 不变。
+- [x] `src/command/config.rs:1980-1991` 保留白名单放行大小写无关的精确键 `upgrade.channel`。
+- [x] 上述白名单继续拒绝含首尾空白或其他未授权的 `upgrade.*` 键。
+- [x] `libra config set --global upgrade.channel <stable|beta>` 将目标通道写入 `settings.json`。
+- [x] `libra config set --global upgrade.channel <stable|beta>` 不向 `config_kv` 写入任何行。
+- [x] `libra config get --global upgrade.channel` 从 `settings.json` 返回当前通道。
+- [x] `libra config unset --global upgrade.channel` 从 `settings.json` 清除 `channel` 覆盖。
+- [x] `libra config unset --global upgrade.channel` 保持既有 `upgrade.mode` 不变。
 
 > `ER-06/ER-06a` 同卡强制门：逐文件同步 `Docs and compatibility impact` 所列 3 份 `config` 文档（按 `plan-template.md:331` 不计入 `G-03` 特有 AC 上限）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test upgrade_channel_config_crud`
-- [ ] `source .env.test && cargo nextest run --test command_test upgrade_mode`
-- [ ] `cd /mnt/data/libra-backend && pnpm typecheck`
-- [ ] `cd /mnt/data/libra-backend && pnpm build`
+- [x] `source .env.test && cargo nextest run --test command_test upgrade_channel_config_crud`
+- [x] `source .env.test && cargo nextest run --test command_test upgrade_mode`
+- [x] `cd /mnt/data/libra-backend && pnpm typecheck`
+- [x] `cd /mnt/data/libra-backend && pnpm build`
 
 **Full-suite trigger:** `none`（仅触及 `src/command/config.rs` 保留命名空间分支与对应测试文档）
 
@@ -616,7 +616,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `src/command/config.rs` 与 `tests/command/config_test.rs` 确保 `upgrade.channel` 对 `--local` 与 `--system` 作用域的 `set`、`get`、`unset` 全部按保留命名空间规则 fail-closed 拒绝，绝不回落至仓内或系统数据库。
 
@@ -630,17 +630,17 @@
 
 **Acceptance criteria:**
 
-- [ ] `libra config set --local upgrade.channel beta` fail-closed 拒绝。
-- [ ] `libra config get --local upgrade.channel` fail-closed 拒绝。
-- [ ] `libra config unset --local upgrade.channel` fail-closed 拒绝。
-- [ ] `libra config set --system upgrade.channel beta` fail-closed 拒绝。
-- [ ] `libra config get --system upgrade.channel` fail-closed 拒绝。
-- [ ] `libra config unset --system upgrade.channel` fail-closed 拒绝。
+- [x] `libra config set --local upgrade.channel beta` fail-closed 拒绝。
+- [x] `libra config get --local upgrade.channel` fail-closed 拒绝。
+- [x] `libra config unset --local upgrade.channel` fail-closed 拒绝。
+- [x] `libra config set --system upgrade.channel beta` fail-closed 拒绝。
+- [x] `libra config get --system upgrade.channel` fail-closed 拒绝。
+- [x] `libra config unset --system upgrade.channel` fail-closed 拒绝。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test upgrade_channel_config_scope`
-- [ ] `source .env.test && cargo nextest run --test command_test upgrade_mode`
+- [x] `source .env.test && cargo nextest run --test command_test upgrade_channel_config_scope`
+- [x] `source .env.test && cargo nextest run --test command_test upgrade_mode`
 
 **Full-suite trigger:** `none`（仅触及 `src/command/config.rs` 作用域拒收分支与测试）
 
@@ -674,7 +674,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `src/command/config.rs` 完成 `upgrade.channel` 在 `--list` 与 `--get-regexp` 中的文件化条目投影，并屏蔽 SQLite/Redb 数据库中残留的陈旧 `upgrade.channel` 行。
 
@@ -688,15 +688,15 @@
 
 **Acceptance criteria:**
 
-- [ ] `libra config --list` 投影文件化的 `upgrade.channel` 条目。
-- [ ] `libra config --list` 屏蔽数据库中陈旧的 `upgrade.channel` 行。
-- [ ] `libra config --get-regexp` 匹配时投影文件化的 `upgrade.channel` 条目。
-- [ ] `libra config --get-regexp` 屏蔽数据库中陈旧的 `upgrade.channel` 行。
+- [x] `libra config --list` 投影文件化的 `upgrade.channel` 条目。
+- [x] `libra config --list` 屏蔽数据库中陈旧的 `upgrade.channel` 行。
+- [x] `libra config --get-regexp` 匹配时投影文件化的 `upgrade.channel` 条目。
+- [x] `libra config --get-regexp` 屏蔽数据库中陈旧的 `upgrade.channel` 行。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test upgrade_channel_config_list_regexp`
-- [ ] `source .env.test && cargo nextest run --test command_test upgrade_mode`
+- [x] `source .env.test && cargo nextest run --test command_test upgrade_channel_config_list_regexp`
+- [x] `source .env.test && cargo nextest run --test command_test upgrade_mode`
 
 **Full-suite trigger:** `none`（仅触及 `src/command/config.rs` 列表/正则投影分支与测试）
 
@@ -730,7 +730,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `src/internal/upgrade/manifest.rs` 引入 `BETA_MANIFEST_URL`、`manifest_url_for(channel)` 与 `verify_envelope_bytes_for_channel`，在 Ed25519 验签后严格绑定 `payload.channel == expected_channel`，同时保持旧 `verify_envelope_bytes` 委托至 `Stable` 零回归。
 
@@ -744,18 +744,18 @@
 
 **Acceptance criteria:**
 
-- [ ] `manifest.rs` 定义常量 `BETA_MANIFEST_URL = "https://download.libra.tools/libra/releases/beta/manifest-v1.json"`。
-- [ ] `manifest_url_for(UpgradeChannel::Stable)` 返回原 `MANIFEST_URL`。
-- [ ] `manifest_url_for(UpgradeChannel::Beta)` 返回 `BETA_MANIFEST_URL`。
-- [ ] `VerifiedManifest` 新增 `pub channel: UpgradeChannel` 字段。
-- [ ] 新增 `verify_envelope_bytes_for_channel(bytes, trust, expected_channel)` 返回对应通道的 `VerifiedManifest`。
-- [ ] 既有 `verify_envelope_bytes` 委托至 `verify_envelope_bytes_for_channel(..., UpgradeChannel::Stable)`。
-- [ ] 当 `payload.channel != expected_channel.as_str()` 时 `verify_envelope_bytes_for_channel` fail-closed 拒绝。
+- [x] `manifest.rs` 定义常量 `BETA_MANIFEST_URL = "https://download.libra.tools/libra/releases/beta/manifest-v1.json"`。
+- [x] `manifest_url_for(UpgradeChannel::Stable)` 返回原 `MANIFEST_URL`。
+- [x] `manifest_url_for(UpgradeChannel::Beta)` 返回 `BETA_MANIFEST_URL`。
+- [x] `VerifiedManifest` 新增 `pub channel: UpgradeChannel` 字段。
+- [x] 新增 `verify_envelope_bytes_for_channel(bytes, trust, expected_channel)` 返回对应通道的 `VerifiedManifest`。
+- [x] 既有 `verify_envelope_bytes` 委托至 `verify_envelope_bytes_for_channel(..., UpgradeChannel::Stable)`。
+- [x] 当 `payload.channel != expected_channel.as_str()` 时 `verify_envelope_bytes_for_channel` fail-closed 拒绝。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --lib internal::upgrade::manifest::tests`
-- [ ] `cargo check --no-default-features --features storage-sqlite --lib`
+- [x] `source .env.test && cargo nextest run --lib internal::upgrade::manifest::tests`
+- [x] `cargo check --no-default-features --features storage-sqlite --lib`
 
 **Full-suite trigger:** `none`（仅触及内部 `src/internal/upgrade/manifest.rs`）
 
@@ -789,7 +789,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `src/internal/upgrade/manifest.rs` 按通道严格校验 4 段（`Stable`）与 5 段（`Beta`）artifact URL，并在 `tests/upgrade_publish_contract_test.rs` 接入 `CH-01` 核收的双通道 Ed25519 契约向量回归。
 
@@ -804,17 +804,17 @@
 
 **Acceptance criteria:**
 
-- [ ] `validate_artifact_url` 在 `Stable` 通道接受精确 4 段 `/libra/releases/v{tag}/libra-{platform}`。
-- [ ] `validate_artifact_url` 在 `Stable` 通道拒绝 5 段 `/libra/releases/beta/...` 路径。
-- [ ] `validate_artifact_url` 在 `Beta` 通道接受精确 5 段 `/libra/releases/beta/v{tag}/libra-{platform}`。
-- [ ] `validate_artifact_url` 在 `Beta` 通道拒绝 4 段 `/libra/releases/v{tag}/...` 路径。
-- [ ] `upgrade_publish_contract_test` 通过 `CH-01b` 核收的 `beta` 正向签名契约向量。
-- [ ] `upgrade_publish_contract_test` 拒绝 `CH-01b` 核收的跨通道不匹配契约向量。
+- [x] `validate_artifact_url` 在 `Stable` 通道接受精确 4 段 `/libra/releases/v{tag}/libra-{platform}`。
+- [x] `validate_artifact_url` 在 `Stable` 通道拒绝 5 段 `/libra/releases/beta/...` 路径。
+- [x] `validate_artifact_url` 在 `Beta` 通道接受精确 5 段 `/libra/releases/beta/v{tag}/libra-{platform}`。
+- [x] `validate_artifact_url` 在 `Beta` 通道拒绝 4 段 `/libra/releases/v{tag}/...` 路径。
+- [x] `upgrade_publish_contract_test` 通过 `CH-01b` 核收的 `beta` 正向签名契约向量。
+- [x] `upgrade_publish_contract_test` 拒绝 `CH-01b` 核收的跨通道不匹配契约向量。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --lib internal::upgrade::manifest::tests`
-- [ ] `source .env.test && cargo nextest run --features test-upgrade --test upgrade_publish_contract_test`
+- [x] `source .env.test && cargo nextest run --lib internal::upgrade::manifest::tests`
+- [x] `source .env.test && cargo nextest run --features test-upgrade --test upgrade_publish_contract_test`
 
 **Full-suite trigger:** `none`（仅触及 `src/internal/upgrade/manifest.rs` URL 校验与契约测试）
 
@@ -848,7 +848,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 按 `ADR-CH-03` 在 `src/internal/upgrade/state.rs` 引入 `ChannelControlState` 与 `channels` 映射，实现旧版 v1 单槽 `.libra-upgrade-state.json` 向 v2 平滑迁入 `channels["stable"]`，并确保全局安全地板及全部 3 个既有节流字段零丢失。
 
@@ -862,18 +862,18 @@
 
 **Acceptance criteria:**
 
-- [ ] `UpgradeState` 引入 `ChannelControlState` 与 `channels: BTreeMap<String, ChannelControlState>`。
-- [ ] 读取旧版 v1 单槽 `.libra-upgrade-state.json` 时将历史平面控制字段迁入 `channels["stable"]`。
-- [ ] 顶层 `generation_floor` 在跨通道读写间严格单调不降。
-- [ ] 顶层 `trusted_time_floor` 在跨通道读写间严格单调不降。
-- [ ] v1→v2 迁移与写回完整保留真实节流字段 `next_success_check_not_before`。
-- [ ] v1→v2 迁移与写回完整保留真实节流字段 `backoff_not_before`。
-- [ ] v1→v2 迁移与写回完整保留真实节流字段 `backoff_seconds`。
+- [x] `UpgradeState` 引入 `ChannelControlState` 与 `channels: BTreeMap<String, ChannelControlState>`。
+- [x] 读取旧版 v1 单槽 `.libra-upgrade-state.json` 时将历史平面控制字段迁入 `channels["stable"]`。
+- [x] 顶层 `generation_floor` 在跨通道读写间严格单调不降。
+- [x] 顶层 `trusted_time_floor` 在跨通道读写间严格单调不降。
+- [x] v1→v2 迁移与写回完整保留真实节流字段 `next_success_check_not_before`。
+- [x] v1→v2 迁移与写回完整保留真实节流字段 `backoff_not_before`。
+- [x] v1→v2 迁移与写回完整保留真实节流字段 `backoff_seconds`。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --lib internal::upgrade::state::tests`
-- [ ] `cargo check --no-default-features --features storage-sqlite --lib`
+- [x] `source .env.test && cargo nextest run --lib internal::upgrade::state::tests`
+- [x] `cargo check --no-default-features --features storage-sqlite --lib`
 
 **Full-suite trigger:** `none`（仅触及内部 `src/internal/upgrade/state.rs`）
 
@@ -909,7 +909,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `src/internal/upgrade/state.rs` 将 `evaluate_manifest` 与 `.libra-upgrade-floors.json` 合并逻辑切换至按 `manifest.channel` 读写对应通道控制槽，确保同通道不变量零削弱且双通道互不阻塞。
 
@@ -923,19 +923,19 @@
 
 **Acceptance criteria:**
 
-- [ ] 同通道评估拒绝版本号低于本通道 `max_seen` 的清单。
-- [ ] 同通道评估拒绝 `control_revision` 低于本通道 `max_control_revision` 的清单。
-- [ ] 同通道评估拒绝同 `control_revision` 但摘要不一致的清单。
-- [ ] 同通道评估拒绝同版本但 `artifact_identity` 不一致的清单。
-- [ ] 不同通道之间 `max_seen` 互不阻塞。
-- [ ] 不同通道之间 `max_control_revision` 互不阻塞。
-- [ ] 不同通道之间同版本不同 `artifact_identity`（不同 `sha256`）互不阻塞。
-- [ ] `.libra-upgrade-floors.json` 合并对全局地板、节流状态与各通道控制槽均取单调上界。
+- [x] 同通道评估拒绝版本号低于本通道 `max_seen` 的清单。
+- [x] 同通道评估拒绝 `control_revision` 低于本通道 `max_control_revision` 的清单。
+- [x] 同通道评估拒绝同 `control_revision` 但摘要不一致的清单。
+- [x] 同通道评估拒绝同版本但 `artifact_identity` 不一致的清单。
+- [x] 不同通道之间 `max_seen` 互不阻塞。
+- [x] 不同通道之间 `max_control_revision` 互不阻塞。
+- [x] 不同通道之间同版本不同 `artifact_identity`（不同 `sha256`）互不阻塞。
+- [x] `.libra-upgrade-floors.json` 合并对全局地板、节流状态与各通道控制槽均取单调上界。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --lib internal::upgrade::state::tests`
-- [ ] `cargo check --no-default-features --features storage-sqlite --lib`
+- [x] `source .env.test && cargo nextest run --lib internal::upgrade::state::tests`
+- [x] `cargo check --no-default-features --features storage-sqlite --lib`
 
 **Full-suite trigger:** `none`（仅触及内部 `src/internal/upgrade/state.rs`）
 
@@ -969,7 +969,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 为 `InstallMarker` 增加向后兼容的可选 `channel` 字段，并将 `txn.rs:302` 与 `orchestrator.rs:651` 的提交/最终安装 fence 从单一全局 `max_control_revision` 改为按目标通道比较，同时保留全局 `generation_floor` 否决。
 
@@ -984,18 +984,18 @@
 
 **Acceptance criteria:**
 
-- [ ] `InstallMarker` 新增 `#[serde(default)] pub channel: Option<UpgradeChannel>`，缺失时按 `Stable` 解释。
-- [ ] 官方签名安装写入 `InstallMarker` 时持久化目标 `channel`。
-- [ ] `txn.rs:302` 事务提交 fence 改为比较目标通道的 `max_control_revision`（保持全局 `generation_floor` 否决）。
-- [ ] `orchestrator.rs:651` 最终安装 fence 改为比较目标通道的 `max_control_revision`（保持全局 `generation_floor` 否决）。
-- [ ] 并发陈旧事务单测验证：同一通道更高 `max_control_revision` 否决陈旧提交。
-- [ ] 并发陈旧事务单测验证：另一通道更高 `max_control_revision` 不误否决当前通道提交。
+- [x] `InstallMarker` 新增 `#[serde(default)] pub channel: Option<UpgradeChannel>`，缺失时按 `Stable` 解释。
+- [x] 官方签名安装写入 `InstallMarker` 时持久化目标 `channel`。
+- [x] `txn.rs:302` 事务提交 fence 改为比较目标通道的 `max_control_revision`（保持全局 `generation_floor` 否决）。
+- [x] `orchestrator.rs:651` 最终安装 fence 改为比较目标通道的 `max_control_revision`（保持全局 `generation_floor` 否决）。
+- [x] 并发陈旧事务单测验证：同一通道更高 `max_control_revision` 否决陈旧提交。
+- [x] 并发陈旧事务单测验证：另一通道更高 `max_control_revision` 不误否决当前通道提交。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --lib internal::upgrade::marker::tests`
-- [ ] `source .env.test && cargo nextest run --features test-upgrade --lib internal::upgrade::txn::tests`
-- [ ] `source .env.test && cargo nextest run --lib internal::upgrade::orchestrator::tests`
+- [x] `source .env.test && cargo nextest run --lib internal::upgrade::marker::tests`
+- [x] `source .env.test && cargo nextest run --features test-upgrade --lib internal::upgrade::txn::tests`
+- [x] `source .env.test && cargo nextest run --lib internal::upgrade::orchestrator::tests`
 
 **Full-suite trigger:** `none`（仅触及内部 `src/internal/upgrade/{marker,txn,orchestrator}.rs`）
 
@@ -1031,7 +1031,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `src/internal/upgrade/flow.rs` 与 `src/internal/upgrade/orchestrator.rs` 接通多通道 manifest 拉取、跨通道同版本放行、跨通道落后版本默认拒绝（须显式 `allow_downgrade`）、后台自动升级严格单通道追踪以及 probe 成功后原子持久化通道。
 
@@ -1046,19 +1046,19 @@
 
 **Acceptance criteria:**
 
-- [ ] `DecisionContext`（`flow.rs:94`）新增 `expected_channel`、`installed_channel` 与 `allow_downgrade` 并调用 `verify_envelope_bytes_for_channel`。
-- [ ] 同通道评估保持严格 `manifest.version > installed_version`（否则返回 `SkipReason::NotNewer`）。
-- [ ] 跨通道切换在 `manifest.version >= installed_version` 时放行安装。
-- [ ] 跨通道目标版本低于已安装版本且 `allow_downgrade == false` 时 fail-closed 拒绝。
-- [ ] 跨通道切换且 `allow_downgrade == true` 时允许低版本目标（仍受目标通道与全局地板约束）。
-- [ ] 后台自动升级（`upgrade.mode=auto`）仅拉取配置通道 `manifest_url_for(channel)` 并恒传 `allow_downgrade = false`。
-- [ ] `orchestrator.rs` 仅在原子替换与 probe 全部成功后将 `settings.json` 通道更新为目标通道。
-- [ ] 下载、验签或 probe 失败回滚时 `orchestrator.rs` 保持原 `settings.json` 通道不变。
+- [x] `DecisionContext`（`flow.rs:94`）新增 `expected_channel`、`installed_channel` 与 `allow_downgrade` 并调用 `verify_envelope_bytes_for_channel`。
+- [x] 同通道评估保持严格 `manifest.version > installed_version`（否则返回 `SkipReason::NotNewer`）。
+- [x] 跨通道切换在 `manifest.version >= installed_version` 时放行安装。
+- [x] 跨通道目标版本低于已安装版本且 `allow_downgrade == false` 时 fail-closed 拒绝。
+- [x] 跨通道切换且 `allow_downgrade == true` 时允许低版本目标（仍受目标通道与全局地板约束）。
+- [x] 后台自动升级（`upgrade.mode=auto`）仅拉取配置通道 `manifest_url_for(channel)` 并恒传 `allow_downgrade = false`。
+- [x] `orchestrator.rs` 仅在原子替换与 probe 全部成功后将 `settings.json` 通道更新为目标通道。
+- [x] 下载、验签或 probe 失败回滚时 `orchestrator.rs` 保持原 `settings.json` 通道不变。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --lib internal::upgrade::flow::tests`
-- [ ] `source .env.test && cargo nextest run --lib internal::upgrade::orchestrator::tests`
+- [x] `source .env.test && cargo nextest run --lib internal::upgrade::flow::tests`
+- [x] `source .env.test && cargo nextest run --lib internal::upgrade::orchestrator::tests`
 
 **Full-suite trigger:** `none`（仅触及内部 `src/internal/upgrade/{flow,orchestrator}.rs`）
 
@@ -1092,7 +1092,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `src/command/upgrade.rs` 与 `src/cli.rs` 暴露 `--channel <stable|beta>` 与 `--allow-downgrade` 参数、交互确认（含降级二次确认与 `beta → stable` Redb 回迁告警）及 `--json` 通道字段，补齐 `upgrade_auto_test` 端到端测试，并按 `ER-06a` 同卡同步 `upgrade` 中英文、自动升级文档、兼容矩阵与官网页面。
 
@@ -1107,21 +1107,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `UpgradeArgs`（`src/command/upgrade.rs:319` / `src/cli.rs:998`）新增 `--channel <stable|beta>`，未传入时读取 `upgrade.channel`。
-- [ ] `UpgradeArgs` 新增 `--allow-downgrade`，未同时指定跨通道 `--channel` 时 fail-closed 拒绝。
-- [ ] 人读输出与 `--json` 输出均展示当前通道与目标通道标识。
-- [ ] 跨通道降级（启用 `--allow-downgrade`）时交互提示醒目标注版本号下降并要求显式确认（或 `-y/--yes`）。
-- [ ] 从 `beta` 切回 `stable` 时输出明确的 `libra-migrate --to sqlite` 回迁指引。
-- [ ] `tests/upgrade_auto_test.rs` 全部新增双通道切换、降级门控与跨通道伪造拒收端到端用例通过。
+- [x] `UpgradeArgs`（`src/command/upgrade.rs:319` / `src/cli.rs:998`）新增 `--channel <stable|beta>`，未传入时读取 `upgrade.channel`。
+- [x] `UpgradeArgs` 新增 `--allow-downgrade`，未同时指定跨通道 `--channel` 时 fail-closed 拒绝。
+- [x] 人读输出与 `--json` 输出均展示当前通道与目标通道标识。
+- [x] 跨通道降级（启用 `--allow-downgrade`）时交互提示醒目标注版本号下降并要求显式确认（或 `-y/--yes`）。
+- [x] 从 `beta` 切回 `stable` 时输出明确的 `libra-migrate --to sqlite` 回迁指引。
+- [x] `tests/upgrade_auto_test.rs` 全部新增双通道切换、降级门控与跨通道伪造拒收端到端用例通过。
 
 > `ER-06/ER-06a` 同卡强制门：逐文件同步 `Docs and compatibility impact` 所列 5 份文档（按 `plan-template.md:331` 不计入 `G-03` 特有 AC 上限）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --features test-upgrade --test upgrade_auto_test`
-- [ ] `source .env.test && cargo nextest run --test compat_matrix_alignment compatibility_matrix_matches_cli_commands`
-- [ ] `cd /mnt/data/libra-backend && pnpm typecheck`
-- [ ] `cd /mnt/data/libra-backend && pnpm build`
+- [x] `source .env.test && cargo nextest run --features test-upgrade --test upgrade_auto_test`
+- [x] `source .env.test && cargo nextest run --test compat_matrix_alignment compatibility_matrix_matches_cli_commands`
+- [x] `cd /mnt/data/libra-backend && pnpm typecheck`
+- [x] `cd /mnt/data/libra-backend && pnpm build`
 
 **Full-suite trigger:** `T-1: 触及 src/cli.rs 命令参数注册`
 
@@ -2050,9 +2050,9 @@
 
 ## 兼容与文档收口
 
-- [ ] `COMPATIBILITY.md` 已同步（`CH-06b`）。
-- [ ] `docs/commands/config.md` 与 `docs/commands/zh-CN/config.md` 已同步（`CH-03b`）。
-- [ ] `docs/commands/upgrade.md` 与 `docs/commands/zh-CN/upgrade.md` 已同步（`CH-06b`）。
+- [x] `COMPATIBILITY.md` 已同步（`CH-06b`）。
+- [x] `docs/commands/config.md` 与 `docs/commands/zh-CN/config.md` 已同步（`CH-03b`）。
+- [x] `docs/commands/upgrade.md` 与 `docs/commands/zh-CN/upgrade.md` 已同步（`CH-06b`）。
 - [ ] `docs/commands/init.md` 与 `docs/commands/zh-CN/init.md` 已同步（`CH-08`）。
 - [ ] `docs/auto-upgrade.md`、`README.md`、`README.zh-CN.md` 已同步并交叉复核（`CH-06b`, `CH-07`, `CH-07b`, `CH-12`）。
 - [ ] 精确 4 个官网页面已同步并核验线上 HTTP 200：`../libra-backend/apps/tanstack-app/content/docs/getting-started/install.en.md`（`CH-07`, `CH-07b`, `CH-10`, `CH-12`）、`commands/config.en.md`（`CH-03b`, `CH-12`）、`commands/upgrade.en.md`（`CH-06b`, `CH-12`）、`commands/init.en.md`（`CH-08`, `CH-10`, `CH-12`）。
@@ -2075,6 +2075,19 @@
   - `src/internal/upgrade/settings.rs`：`UPGRADE_CHANNEL_KEY`、`UpgradeChannel::{Stable, Beta}`、严格/宽容读路径、进程互斥锁 + 跨进程 `settings.json.lock` 排他锁读改写、单字段损坏修复独立保留另一合法字段。
   - `source .env.test && cargo nextest run --lib internal::upgrade::settings::tests` 19/19 通过；`cargo check --no-default-features --features storage-sqlite --lib` exit 0；`cargo +nightly fmt --all --check` exit 0；`compat_version_surface_sync` 同步 `0.30.754`。
   - Codex 只读评审 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a22692-0e8f-73d2-9bc1-f20e4c0ccef2`）。
+- **`2026-11-29 10:42:01 UTC` — `CH-03b` / `CH-03c` / `CH-03d`（`done / complete`，`v0.30.758`）：**
+  - `src/command/config.rs` & `tests/command/config_test.rs`：扩展 `upgrade.*` 保留命名空间白名单支持 `upgrade.channel`（大小写无关精确匹配、拒收空白/未授权键与 `--local`/`--system`/`--file`/`--blob`/section 操作），接通 `--global` `set/get/unset` 文件化读写与 `--list`/`--get-regexp` 投影及陈旧 DB 行屏蔽。
+  - 聚焦验收：`source .env.test && cargo nextest run --no-default-features --features storage-sqlite --test command_test` `upgrade_channel_config_crud`、`upgrade_channel_config_scope`、`upgrade_channel_config_list_regexp` 与 `upgrade_mode` 合计 13/13 通过；同步 `docs/commands/config.md`、`docs/commands/zh-CN/config.md` 与 `../libra-backend` `cf` `commands/config.en.md`（提交 `cf33a6e`，`pnpm typecheck`/`build` exit 0）。
+  - Codex 只读评审 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a226b2-0acc-7a33-ba48-bffbd926b792`）。
+- **`2026-11-29 10:42:01 UTC` — `CH-04` / `CH-04b`（`done / complete`，`v0.30.758`）：**
+  - `src/internal/upgrade/manifest.rs`、`tests/upgrade_publish_contract_test.rs`、`tests/data/up01-channel-vectors-v1.json`（与后端夹具逐字节一致 SHA-256 `64687e557b56f0d420ad48af500df30c13f736b730a7f72497024772b8893fa9`）：新增 `BETA_MANIFEST_URL`、`manifest_url_for`、`VerifiedManifest.channel`、`verify_envelope_bytes_for_channel`（强校验 `payload.channel == expected_channel`）及 4/5 段 artifact URL 严格校验。
+  - 聚焦验收：`internal::upgrade::manifest::tests` 14/14 通过；`--features test-upgrade --test upgrade_publish_contract_test` 16/16 通过；`cargo check --no-default-features --features storage-sqlite --lib` exit 0。
+  - Codex 只读评审 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a226ab-ae90-76c3-b628-bdc399295a16`）。
+- **`2026-11-29 10:42:01 UTC` — `CH-05` / `CH-05c` / `CH-05b` / `CH-06` / `CH-06b`（`done / complete`，`v0.30.758`）：**
+  - `src/internal/upgrade/{state,marker,txn,flow,orchestrator}.rs`、`src/command/upgrade.rs`、`tests/upgrade_auto_test.rs`：实现 `.libra-upgrade-state.json` v1→v2 按通道槽隔离（保留全局 `generation_floor`/`trusted_time_floor` 与 3 个真实节流字段）、`InstallMarker.channel`、按通道事务与最终安装 commit fence、决策管线防静默跨通道降级（须显式 `--channel` + `--allow-downgrade`）、probe 成功后持久化通道与 `beta → stable` `libra-migrate --to sqlite` 提示。
+  - 聚焦验收：`state::tests` 24/24、`marker::tests` 6/6、`txn::tests`（`test-upgrade`）19/19、`flow::tests` 9/9、`orchestrator::tests` 16/16、`upgrade_auto_test`（`test-upgrade`）24/24、`command::upgrade` 12/12、`compat_matrix_alignment` 1/1、`cargo check --no-default-features --features storage-sqlite --lib` exit 0、`cargo +nightly fmt --all --check` exit 0。
+  - 文档同步：`docs/commands/upgrade.md`、`docs/commands/zh-CN/upgrade.md`、`docs/auto-upgrade.md`、`COMPATIBILITY.md` 与 `../libra-backend` `cf` `commands/upgrade.en.md`（提交 `96837af`，`pnpm typecheck`/`build` exit 0）。
+  - Codex 只读评审 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a226c7-0e80-7361-aa1f-1541717565ff`）。
 
 ## Codex review log
 

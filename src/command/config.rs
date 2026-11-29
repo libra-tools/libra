@@ -30,8 +30,11 @@ use crate::{
             write_configuration_barrier,
         },
         upgrade::settings::{
-            UPGRADE_MODE_KEY, UpgradeMode, UpgradeSettingsError, read_mode as read_upgrade_mode,
-            settings_path as upgrade_settings_path, write_mode as write_upgrade_mode,
+            UPGRADE_CHANNEL_KEY, UPGRADE_MODE_KEY, UpgradeChannel, UpgradeMode,
+            UpgradeSettingsError, clear_channel as clear_upgrade_channel,
+            read_channel as read_upgrade_channel, read_mode as read_upgrade_mode,
+            read_settings as read_upgrade_settings, settings_path as upgrade_settings_path,
+            write_channel as write_upgrade_channel, write_mode as write_upgrade_mode,
         },
         vault::{
             decrypt_token, describe_public_key, discover_gpg_secret_keys, encrypt_token,
@@ -1779,7 +1782,7 @@ fn upgrade_namespace_usage_error(operation: &str) -> CliError {
     ))
     .with_stable_code(StableErrorCode::CliInvalidArguments)
     .with_hint(
-        "supported operations: libra config set/get/unset --global upgrade.mode <auto|manual|off>",
+        "supported operations: libra config set/get/unset --global upgrade.mode <auto|manual|off> | upgrade.channel <stable|beta>",
     )
 }
 
@@ -1796,13 +1799,18 @@ fn upgrade_settings_cli_error(err: UpgradeSettingsError) -> CliError {
     CliError::fatal(err.to_string()).with_stable_code(code)
 }
 
-/// Whether a `--get-regexp` pattern can reach the reserved key: the same
+/// Whether a `--get-regexp` pattern can reach `upgrade.mode`: the same
 /// `regex::Regex::is_match` semantics as [`ConfigKv::get_regexp_with_conn`].
-/// Such patterns fail closed (§A.3); non-matching patterns proceed, with any
-/// stale SQLite `upgrade.*` rows suppressed from the result as defense in
-/// depth. Invalid patterns fall through to the normal invalid-regex error.
+/// Such patterns fail closed (§A.3); patterns that match only `upgrade.channel`
+/// project the file-backed channel override while suppressing stale DB rows.
+/// Invalid patterns fall through to the normal invalid-regex error.
 fn regexp_reaches_upgrade_mode(pattern: &str) -> bool {
     regex::Regex::new(pattern).is_ok_and(|re| re.is_match(UPGRADE_MODE_KEY))
+}
+
+/// Whether a `--get-regexp` pattern matches `upgrade.channel`.
+fn regexp_reaches_upgrade_channel(pattern: &str) -> bool {
+    regex::Regex::new(pattern).is_ok_and(|re| re.is_match(UPGRADE_CHANNEL_KEY))
 }
 
 /// Raw-spelling preflight, run BEFORE `resolve_command` (which is lossy: it
@@ -1824,13 +1832,23 @@ fn upgrade_namespace_raw_preflight(args: &ConfigArgs) -> CliResult<()> {
                 | ConfigCommand::Get { key, .. }
                 | ConfigCommand::Unset { key, .. }
         ) if is_upgrade_namespace_key(key)
+    ) || matches!(
+        &args.command,
+        Some(ConfigCommand::RemoveSection { name }) if is_upgrade_namespace_key(name)
+    ) || matches!(
+        &args.command,
+        Some(ConfigCommand::RenameSection { old, new })
+            if is_upgrade_namespace_key(old) || is_upgrade_namespace_key(new)
     );
     // With `--get-regexp`, the positional operand is a PATTERN: it reaches the
-    // reserved key when it can match it, not when it spells it literally, and
-    // only when the command reaches the global scope where upgrade.mode lives.
+    // reserved namespace when it can match a reserved key, not when it spells
+    // it literally, and only when the command reaches the global scope where
+    // upgrade settings live.
     let regexp_reserved = args.get_regexp
         && (args.global || !has_explicit_scope(args))
-        && args.key.as_deref().is_some_and(regexp_reaches_upgrade_mode);
+        && args.key.as_deref().is_some_and(|pattern| {
+            regexp_reaches_upgrade_mode(pattern) || regexp_reaches_upgrade_channel(pattern)
+        });
     // `--rename-section <old> <new>` carries its operands in the two
     // positionals; the DESTINATION (valuepattern) must be checked too, or a
     // rename INTO the reserved namespace escapes the router when combined
@@ -1843,6 +1861,9 @@ fn upgrade_namespace_raw_preflight(args: &ConfigArgs) -> CliResult<()> {
                 .is_some_and(is_upgrade_namespace_key));
     if !positional_reserved && !subcommand_reserved && !regexp_reserved && !rename_reserved {
         return Ok(());
+    }
+    if args.file.is_some() || args.blob.is_some() {
+        return Err(upgrade_namespace_usage_error("--file/--blob"));
     }
     if upgrade_conflicting_action_spelling(args) {
         return Err(upgrade_namespace_usage_error(
@@ -1898,14 +1919,16 @@ fn upgrade_conflicting_action_spelling(args: &ConfigArgs) -> bool {
 /// `upgrade.*` namespace. Returns `None` when the command does not touch the
 /// namespace; `Some(result)` when it was fully handled (or rejected).
 ///
-/// Contract (§A.3): only single-value `set`/`get`/`unset` with an explicit
-/// `--global` scope are supported; `unset` resets `mode` to `off` and keeps
-/// the file; every other spelling (local/system scope, `--add`, `--get-all`,
-/// type conversion, encryption, sections, conflicting action-flag combos,
-/// `--get-regexp` patterns matching the reserved key) fails closed. `list`
-/// and non-matching `--get-regexp` patterns are not intercepted here — they
-/// suppress reserved keys read from SQLite and (for `list`) render the
-/// file-backed entry instead.
+/// Contract (§A.3, ADR-CH-04): only single-value `set`/`get`/`unset` with an
+/// explicit `--global` scope are supported for `upgrade.mode` and
+/// `upgrade.channel`; `unset` resets `mode` to `off` (keeping the file) or
+/// clears the explicit `channel` override while preserving `mode`; every other
+/// spelling (local/system scope, `--add`, `--get-all`, type conversion,
+/// encryption, sections, conflicting action-flag combos, `--get-regexp`
+/// patterns matching `upgrade.mode`) fails closed. `list` and `--get-regexp`
+/// patterns that do not match `upgrade.mode` are not intercepted here — they
+/// suppress reserved keys read from the config DB and project file-backed
+/// entries instead.
 async fn route_upgrade_namespace(
     args: &ConfigArgs,
     cmd: &ResolvedCommand,
@@ -1960,12 +1983,16 @@ async fn route_upgrade_namespace(
             key,
             all,
             regexp,
+            value_pattern,
             default,
             null,
             value_type,
             ..
         } if !*regexp && is_upgrade_namespace_key(key) => Some(match guard_conflicts() {
             Err(err) => Err(err),
+            Ok(()) if value_pattern.is_some() => Err(upgrade_namespace_usage_error(
+                "a value-pattern operand on get/unset",
+            )),
             Ok(()) => {
                 handle_upgrade_get(
                     args,
@@ -1979,7 +2006,7 @@ async fn route_upgrade_namespace(
                 .await
             }
         }),
-        // A regexp that can match the reserved key is a spelling that reaches
+        // A regexp that can match `upgrade.mode` is a spelling that reaches
         // it — fail closed instead of pretending an empty result (§A.3).
         ResolvedCommand::Get { key, regexp, .. }
             if *regexp
@@ -1990,12 +2017,18 @@ async fn route_upgrade_namespace(
                 "--get-regexp with a pattern matching the reserved upgrade.mode",
             )))
         }
-        ResolvedCommand::Unset { key, all, .. } if is_upgrade_namespace_key(key) => {
-            Some(match guard_conflicts() {
-                Err(err) => Err(err),
-                Ok(()) => handle_upgrade_unset(args, key, *all, output).await,
-            })
-        }
+        ResolvedCommand::Unset {
+            key,
+            all,
+            value_pattern,
+            ..
+        } if is_upgrade_namespace_key(key) => Some(match guard_conflicts() {
+            Err(err) => Err(err),
+            Ok(()) if value_pattern.is_some() => Err(upgrade_namespace_usage_error(
+                "a value-pattern operand on get/unset",
+            )),
+            Ok(()) => handle_upgrade_unset(args, key, *all, output).await,
+        }),
         ResolvedCommand::RemoveSection { name } if is_upgrade_namespace_key(name) => {
             Some(Err(upgrade_namespace_usage_error("--remove-section")))
         }
@@ -2008,27 +2041,39 @@ async fn route_upgrade_namespace(
     }
 }
 
+/// Supported keys inside the reserved `upgrade.*` namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeReservedKey {
+    Mode,
+    Channel,
+}
+
 /// Reject any scope other than an explicit `--global` for reserved keys.
 fn require_upgrade_global_scope(args: &ConfigArgs, operation: &str) -> CliResult<()> {
-    if args.global {
+    if args.global && !args.local && !args.system && !args.worktree {
         return Ok(());
     }
     Err(CliError::command_usage(format!(
-        "the reserved upgrade.* namespace is per-user only; use: libra config {operation} --global upgrade.mode"
+        "the reserved upgrade.* namespace is per-user only; use: libra config {operation} --global upgrade.<mode|channel>"
     ))
     .with_stable_code(StableErrorCode::CliInvalidArguments)
     .with_hint("upgrade settings live in {LIBRA_HOME}/upgrade/settings.json, not in a repository or system config database"))
 }
 
-/// Reject reserved keys other than `upgrade.mode`. Case-insensitive but with
-/// no whitespace normalization — a padded spelling like `" upgrade.mode"` is
-/// still ROUTED here (detection trims, fail-closed) but rejected as unknown.
-fn require_upgrade_mode_key(key: &str) -> CliResult<()> {
+/// Parse a reserved `upgrade.*` key against the strict allowlist
+/// (`upgrade.mode` and `upgrade.channel`). Case-insensitive but with NO
+/// whitespace normalization — a padded spelling like `" upgrade.mode"` or
+/// `" upgrade.channel"` is still ROUTED here (detection trims, fail-closed)
+/// but rejected as unknown.
+fn parse_upgrade_reserved_key(key: &str) -> CliResult<UpgradeReservedKey> {
     if key.eq_ignore_ascii_case(UPGRADE_MODE_KEY) {
-        return Ok(());
+        return Ok(UpgradeReservedKey::Mode);
+    }
+    if key.eq_ignore_ascii_case(UPGRADE_CHANNEL_KEY) {
+        return Ok(UpgradeReservedKey::Channel);
     }
     Err(CliError::command_usage(format!(
-        "unsupported reserved key '{key}': only {UPGRADE_MODE_KEY} is available"
+        "unsupported reserved key '{key}': only {UPGRADE_MODE_KEY} and {UPGRADE_CHANNEL_KEY} are available"
     ))
     .with_stable_code(StableErrorCode::CliInvalidArguments))
 }
@@ -2056,22 +2101,53 @@ async fn handle_upgrade_set(
         return Err(upgrade_namespace_usage_error("--type conversion"));
     }
     require_upgrade_global_scope(args, "set")?;
-    require_upgrade_mode_key(key)?;
-    let Some(raw) = value else {
-        return Err(CliError::command_usage(
-            "a value is required: libra config set --global upgrade.mode <auto|manual|off>",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint("to read the current mode, use: libra config get --global upgrade.mode"));
-    };
-    let Some(mode) = UpgradeMode::parse(raw) else {
-        return Err(CliError::command_usage(format!(
-            "invalid value '{raw}' for upgrade.mode (allowed: auto, manual, off)"
-        ))
-        .with_stable_code(StableErrorCode::CliInvalidArguments));
-    };
-    write_upgrade_mode(mode).map_err(upgrade_settings_cli_error)?;
-    emit_set_ack("set", ConfigScope::Global, UPGRADE_MODE_KEY, false, output)
+    let reserved_key = parse_upgrade_reserved_key(key)?;
+    match reserved_key {
+        UpgradeReservedKey::Mode => {
+            let Some(raw) = value else {
+                return Err(CliError::command_usage(
+                    "a value is required: libra config set --global upgrade.mode <auto|manual|off>",
+                )
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint(
+                    "to read the current mode, use: libra config get --global upgrade.mode",
+                ));
+            };
+            let Some(mode) = UpgradeMode::parse(raw) else {
+                return Err(CliError::command_usage(format!(
+                    "invalid value '{raw}' for upgrade.mode (allowed: auto, manual, off)"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            };
+            write_upgrade_mode(mode).map_err(upgrade_settings_cli_error)?;
+            emit_set_ack("set", ConfigScope::Global, UPGRADE_MODE_KEY, false, output)
+        }
+        UpgradeReservedKey::Channel => {
+            let Some(raw) = value else {
+                return Err(CliError::command_usage(
+                    "a value is required: libra config set --global upgrade.channel <stable|beta>",
+                )
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint(
+                    "to read the current channel, use: libra config get --global upgrade.channel",
+                ));
+            };
+            let Some(channel) = UpgradeChannel::parse(raw) else {
+                return Err(CliError::command_usage(format!(
+                    "invalid value '{raw}' for upgrade.channel (allowed: stable, beta)"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            };
+            write_upgrade_channel(channel).map_err(upgrade_settings_cli_error)?;
+            emit_set_ack(
+                "set",
+                ConfigScope::Global,
+                UPGRADE_CHANNEL_KEY,
+                false,
+                output,
+            )
+        }
+    }
 }
 
 async fn handle_upgrade_get(
@@ -2091,14 +2167,25 @@ async fn handle_upgrade_get(
     }
     if has_default {
         return Err(upgrade_namespace_usage_error(
-            "--default (a missing upgrade.mode always reads as 'off')",
+            "--default (missing upgrade settings always read as their defaults)",
         ));
     }
     require_upgrade_global_scope(args, "get")?;
-    require_upgrade_mode_key(key)?;
-    let mode = read_upgrade_mode()
-        .map_err(upgrade_settings_cli_error)?
-        .unwrap_or(UpgradeMode::Off);
+    let reserved_key = parse_upgrade_reserved_key(key)?;
+    let (canonical_key, value) = match reserved_key {
+        UpgradeReservedKey::Mode => {
+            let mode = read_upgrade_mode()
+                .map_err(upgrade_settings_cli_error)?
+                .unwrap_or(UpgradeMode::Off);
+            (UPGRADE_MODE_KEY, mode.as_str())
+        }
+        UpgradeReservedKey::Channel => {
+            let channel = read_upgrade_channel()
+                .map_err(upgrade_settings_cli_error)?
+                .unwrap_or(UpgradeChannel::Stable);
+            (UPGRADE_CHANNEL_KEY, channel.as_str())
+        }
+    };
     if output.is_json() {
         let origin = upgrade_settings_path()
             .map(|p| format!("file:{}", p.display()))
@@ -2107,8 +2194,8 @@ async fn handle_upgrade_get(
             "config",
             &serde_json::json!({
                 "action": "get",
-                "key": UPGRADE_MODE_KEY,
-                "value": mode.as_str(),
+                "key": canonical_key,
+                "value": value,
                 "origin": origin,
                 "default_applied": false,
             }),
@@ -2116,9 +2203,9 @@ async fn handle_upgrade_get(
         )?;
     } else if !output.quiet {
         if null {
-            print!("{mode}\0");
+            print!("{value}\0");
         } else {
-            println!("{mode}");
+            println!("{value}");
         }
     }
     Ok(())
@@ -2134,36 +2221,61 @@ async fn handle_upgrade_unset(
         return Err(upgrade_namespace_usage_error("--unset-all"));
     }
     require_upgrade_global_scope(args, "unset")?;
-    require_upgrade_mode_key(key)?;
-    // §A.3: unset writes `mode=off` and keeps the file.
-    write_upgrade_mode(UpgradeMode::Off).map_err(upgrade_settings_cli_error)?;
-    if output.is_json() {
-        emit_json_data(
-            "config",
-            &serde_json::json!({
-                "action": "unset",
-                "scope": "global",
-                "key": UPGRADE_MODE_KEY,
-                "reset_to": UpgradeMode::Off.as_str(),
-            }),
-            output,
-        )?;
-    } else if !output.quiet {
-        println!("Unset global: {UPGRADE_MODE_KEY} (mode reset to off)");
+    let reserved_key = parse_upgrade_reserved_key(key)?;
+    match reserved_key {
+        UpgradeReservedKey::Mode => {
+            // §A.3: unset writes `mode=off` and keeps the file.
+            write_upgrade_mode(UpgradeMode::Off).map_err(upgrade_settings_cli_error)?;
+            if output.is_json() {
+                emit_json_data(
+                    "config",
+                    &serde_json::json!({
+                        "action": "unset",
+                        "scope": "global",
+                        "key": UPGRADE_MODE_KEY,
+                        "reset_to": UpgradeMode::Off.as_str(),
+                    }),
+                    output,
+                )?;
+            } else if !output.quiet {
+                println!("Unset global: {UPGRADE_MODE_KEY} (mode reset to off)");
+            }
+        }
+        UpgradeReservedKey::Channel => {
+            // ADR-CH-04: unset clears the explicit `channel` override while
+            // preserving `upgrade.mode`.
+            clear_upgrade_channel().map_err(upgrade_settings_cli_error)?;
+            if output.is_json() {
+                emit_json_data(
+                    "config",
+                    &serde_json::json!({
+                        "action": "unset",
+                        "scope": "global",
+                        "key": UPGRADE_CHANNEL_KEY,
+                        "reset_to": UpgradeChannel::Stable.as_str(),
+                    }),
+                    output,
+                )?;
+            } else if !output.quiet {
+                println!("Unset global: {UPGRADE_CHANNEL_KEY} (channel reset to stable)");
+            }
+        }
     }
     Ok(())
 }
 
-/// File-backed `upgrade.mode` entry for `list` output, or `None` when the
-/// settings file does not exist. Corrupt files are a hard error, matching
-/// `get` (§A.3).
-fn upgrade_list_entry(
+/// File-backed `upgrade.*` entries for `list` output, or empty when the
+/// settings file does not exist. Always projects `upgrade.mode` when the file
+/// exists, and additionally projects `upgrade.channel` when an explicit
+/// `channel` override is stored. Corrupt files are a hard error, matching
+/// `get` (§A.3, ADR-CH-04).
+fn upgrade_list_entries(
     name_only: bool,
     with_origin: bool,
     with_scope: bool,
-) -> CliResult<Option<ConfigListEntry>> {
-    let Some(mode) = read_upgrade_mode().map_err(upgrade_settings_cli_error)? else {
-        return Ok(None);
+) -> CliResult<Vec<ConfigListEntry>> {
+    let Some(settings) = read_upgrade_settings().map_err(upgrade_settings_cli_error)? else {
+        return Ok(Vec::new());
     };
     let origin = if with_scope {
         Some("global".to_string())
@@ -2176,17 +2288,56 @@ fn upgrade_list_entry(
     } else {
         None
     };
-    Ok(Some(ConfigListEntry {
+    let mut entries = Vec::with_capacity(if settings.channel.is_some() { 2 } else { 1 });
+    entries.push(ConfigListEntry {
         key: UPGRADE_MODE_KEY.to_string(),
         value: if name_only {
             None
         } else {
-            Some(mode.as_str().to_string())
+            Some(settings.mode.as_str().to_string())
         },
         scope: Some("global".to_string()),
-        origin,
+        origin: origin.clone(),
         encrypted: Some(false),
-    }))
+    });
+    if let Some(channel) = settings.channel {
+        entries.push(ConfigListEntry {
+            key: UPGRADE_CHANNEL_KEY.to_string(),
+            value: if name_only {
+                None
+            } else {
+                Some(channel.as_str().to_string())
+            },
+            scope: Some("global".to_string()),
+            origin,
+            encrypted: Some(false),
+        });
+    }
+    Ok(entries)
+}
+
+/// File-backed `upgrade.channel` entry for `--get-regexp` output when
+/// `settings.json` exists and stores an explicit `channel` override.
+/// Returns `Ok(None)` when the settings file is absent or has no `channel`
+/// override; corrupt files surface `LBR-UPGRADE-001`.
+fn upgrade_channel_regexp_entry() -> CliResult<Option<(ConfigKvEntry, ConfigScope, Option<PathBuf>)>>
+{
+    let Some(settings) = read_upgrade_settings().map_err(upgrade_settings_cli_error)? else {
+        return Ok(None);
+    };
+    let Some(channel) = settings.channel else {
+        return Ok(None);
+    };
+    let path = upgrade_settings_path().map_err(upgrade_settings_cli_error)?;
+    Ok(Some((
+        ConfigKvEntry {
+            key: UPGRADE_CHANNEL_KEY.to_string(),
+            value: channel.as_str().to_string(),
+            encrypted: false,
+        },
+        ConfigScope::Global,
+        Some(path),
+    )))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3574,50 +3725,82 @@ async fn handle_get(
         return Err(CliError::silent_exit(1));
     }
     if regexp {
-        regex::Regex::new(key).map_err(|error| {
+        let key_regex = regex::Regex::new(key).map_err(|error| {
             CliError::failure(format!("invalid key pattern '{key}': {error}"))
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_exit_code(6)
         })?;
-        // Regex search across all keys
-        let mut entries: Vec<(ConfigKvEntry, ConfigScope)> = if use_cascade {
+        let matches_upgrade_channel = key_regex.is_match(UPGRADE_CHANNEL_KEY);
+        // Regex search across all keys. The third tuple element carries an
+        // optional file origin override for projected `upgrade.channel` entries
+        // backed by `{LIBRA_HOME}/upgrade/settings.json`.
+        let mut entries: Vec<(ConfigKvEntry, ConfigScope, Option<PathBuf>)> = if use_cascade {
             let mut all_entries = Vec::new();
             for s in ConfigScope::SYSTEM_TO_LOCAL_ORDER {
-                if s != ConfigScope::Local {
-                    let Some(path) = s.get_config_path() else {
-                        continue;
+                let has_db = if s != ConfigScope::Local {
+                    s.get_config_path().is_some_and(|path| path.exists())
+                } else {
+                    true
+                };
+                if has_db {
+                    let scope_entries = match ScopedConfig::get_regexp(s, key).await {
+                        Ok(entries) => entries,
+                        Err(e) if should_skip_config_scope_read_error(s, &e) => Vec::new(),
+                        Err(e) => {
+                            return Err(config_read_cli_error(format!(
+                                "failed to read {} config: {e}",
+                                scope_name(s)
+                            )));
+                        }
                     };
-                    if !path.exists() {
-                        continue;
+                    for e in scope_entries {
+                        // Reserved namespace: `upgrade.*` never legitimately lives
+                        // in the config DB, so suppress any stale DB rows (§A.3).
+                        if is_upgrade_namespace_key(&e.key) {
+                            continue;
+                        }
+                        all_entries.push((e, s, None));
                     }
                 }
-                let scope_entries = match ScopedConfig::get_regexp(s, key).await {
-                    Ok(entries) => entries,
-                    Err(e) if should_skip_config_scope_read_error(s, &e) => continue,
-                    Err(e) => {
-                        return Err(config_read_cli_error(format!(
-                            "failed to read {} config: {e}",
-                            scope_name(s)
-                        )));
-                    }
-                };
-                for e in scope_entries {
-                    all_entries.push((e, s));
+                if s == ConfigScope::Global
+                    && matches_upgrade_channel
+                    && let Some(projected) = upgrade_channel_regexp_entry()?
+                {
+                    all_entries.push(projected);
                 }
             }
             all_entries
         } else {
-            match ScopedConfig::get_regexp(scope, key).await {
-                Ok(entries) => entries.into_iter().map(|e| (e, scope)).collect(),
-                Err(err) => {
+            let mut explicit_not_found: Option<String> = None;
+            let mut explicit_entries: Vec<(ConfigKvEntry, ConfigScope, Option<PathBuf>)> =
+                match ScopedConfig::get_regexp(scope, key).await {
+                    Ok(entries) => entries
+                        .into_iter()
+                        // Reserved namespace: suppress stale DB `upgrade.*` rows.
+                        .filter(|e| !is_upgrade_namespace_key(&e.key))
+                        .map(|e| (e, scope, None))
+                        .collect(),
+                    Err(err)
+                        if scope == ConfigScope::Global
+                            && err.starts_with("NOT_FOUND:")
+                            && matches_upgrade_channel =>
+                    {
+                        explicit_not_found = Some(err);
+                        Vec::new()
+                    }
+                    Err(err) => {
+                        return handle_explicit_read_error(err, default, value_type, null, output);
+                    }
+                };
+            if scope == ConfigScope::Global && matches_upgrade_channel {
+                if let Some(projected) = upgrade_channel_regexp_entry()? {
+                    explicit_entries.push(projected);
+                } else if let Some(err) = explicit_not_found {
                     return handle_explicit_read_error(err, default, value_type, null, output);
                 }
             }
+            explicit_entries
         };
-        // Reserved namespace: `upgrade.*` never legitimately lives in SQLite,
-        // so a pattern match can only hit stale legacy rows — suppress them
-        // (§A.3; exact-key reads are routed to the settings file instead).
-        entries.retain(|(e, _)| !is_upgrade_namespace_key(&e.key));
         // Git's value-pattern operand filters matches by VALUE as well.
         let value_matcher = match value_pattern {
             Some(pattern) => Some(compile_value_matcher(pattern, fixed_value)?),
@@ -3625,9 +3808,9 @@ async fn handle_get(
         };
         if let Some(matcher) = &value_matcher {
             let mut filtered = Vec::with_capacity(entries.len());
-            for (entry, scope) in entries {
+            for (entry, scope, custom_origin) in entries {
                 if entry_matches_value_pattern(&entry, scope, matcher, use_cascade).await? {
-                    filtered.push((entry, scope));
+                    filtered.push((entry, scope, custom_origin));
                 }
             }
             entries = filtered;
@@ -3651,12 +3834,12 @@ async fn handle_get(
 
         // Build display values with decryption support
         let mut display_entries = Vec::new();
-        for (e, s) in &entries {
+        for (e, s, custom_origin) in &entries {
             let val = apply_value_type(
                 render_get_value(e, reveal, *s, use_cascade).await?,
                 value_type,
             )?;
-            display_entries.push((e, s, val));
+            display_entries.push((e, s, custom_origin.as_deref(), val));
         }
 
         if output.is_json() {
@@ -3666,19 +3849,34 @@ async fn handle_get(
                     "action": "get-regexp",
                     "pattern": key,
                     "scope": if use_cascade { "all" } else { scope_name(scope) },
-                    "entries": display_entries.iter().map(|(e, s, val)| serde_json::json!({
-                        "key": e.key,
-                        "value": val,
-                        "scope": scope_name(**s),
-                        "origin": read_record_prefix(**s, true, false),
-                        "encrypted": e.encrypted,
-                    })).collect::<Vec<_>>(),
+                    "entries": display_entries.iter().map(|(e, s, custom_origin, val)| {
+                        let fallback_origin = if custom_origin.is_none() {
+                            scope_origin_path(**s)
+                        } else {
+                            None
+                        };
+                        let origin_path = (*custom_origin).or(fallback_origin.as_deref());
+                        serde_json::json!({
+                            "key": e.key,
+                            "value": val,
+                            "scope": scope_name(**s),
+                            "origin": read_record_prefix_with_path(**s, origin_path, true, false),
+                            "encrypted": e.encrypted,
+                        })
+                    }).collect::<Vec<_>>(),
                 }),
                 output,
             )?;
         } else if !output.quiet {
-            for (e, s, val) in &display_entries {
-                let prefix = read_record_prefix(**s, show_origin, show_scope);
+            for (e, s, custom_origin, val) in &display_entries {
+                let fallback_origin = if custom_origin.is_none() {
+                    scope_origin_path(**s)
+                } else {
+                    None
+                };
+                let origin_path = (*custom_origin).or(fallback_origin.as_deref());
+                let prefix =
+                    read_record_prefix_with_path(**s, origin_path, show_origin, show_scope);
                 if null {
                     // `git config -z --get-regexp`: [origin\0]key\nvalue\0.
                     // If name_only: [origin\0]key\0
@@ -4612,18 +4810,32 @@ fn quote_origin_path(path: &Path) -> String {
     out
 }
 
-fn read_record_prefix(scope: ConfigScope, show_origin: bool, show_scope: bool) -> String {
+fn read_record_prefix_with_path(
+    scope: ConfigScope,
+    origin_path: Option<&Path>,
+    show_origin: bool,
+    show_scope: bool,
+) -> String {
     if show_scope {
         let name = scope_name(scope);
-        if show_origin && let Some(path) = scope_origin_path(scope) {
-            return format!("{name}\tfile:{}", quote_origin_path(&path));
+        if show_origin && let Some(path) = origin_path {
+            return format!("{name}\tfile:{}", quote_origin_path(path));
         }
         return name.to_string();
     }
-    if show_origin && let Some(path) = scope_origin_path(scope) {
-        return format!("file:{}", quote_origin_path(&path));
+    if show_origin && let Some(path) = origin_path {
+        return format!("file:{}", quote_origin_path(path));
     }
     String::new()
+}
+
+fn read_record_prefix(scope: ConfigScope, show_origin: bool, show_scope: bool) -> String {
+    let path = if show_origin {
+        scope_origin_path(scope)
+    } else {
+        None
+    };
+    read_record_prefix_with_path(scope, path.as_deref(), show_origin, show_scope)
 }
 
 /// Database path backing `scope`, for `--show-origin` display only.
@@ -4894,6 +5106,7 @@ async fn handle_list(
 
     let mut entries = Vec::new();
     for &s in scopes {
+        let mut global_not_found_path: Option<String> = None;
         let has_db = match s {
             ConfigScope::Local => !(use_cascade && try_get_storage_path(None).is_err()),
             ConfigScope::Global | ConfigScope::System | ConfigScope::Worktree => {
@@ -4911,11 +5124,16 @@ async fn handle_list(
                 Err(e) if use_cascade && should_skip_config_scope_read_error(s, &e) => Vec::new(),
                 Err(_e) if use_cascade && s == ConfigScope::Local => Vec::new(),
                 Err(e) if !use_cascade && e.starts_with("NOT_FOUND:") => {
-                    let path = e.strip_prefix("NOT_FOUND:").unwrap_or(&e);
-                    return Err(CliError::fatal(format!(
-                        "unable to read config file '{path}': No such file or directory"
-                    ))
-                    .with_stable_code(StableErrorCode::IoReadFailed));
+                    let path = e.strip_prefix("NOT_FOUND:").unwrap_or(&e).to_string();
+                    if s == ConfigScope::Global {
+                        global_not_found_path = Some(path);
+                        Vec::new()
+                    } else {
+                        return Err(CliError::fatal(format!(
+                            "unable to read config file '{path}': No such file or directory"
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed));
+                    }
                 }
                 Err(e) if !use_cascade && e.starts_with("UNREADABLE:") => {
                     let parts: Vec<&str> = e.splitn(3, ':').collect();
@@ -4930,8 +5148,8 @@ async fn handle_list(
             };
             for e in scope_entries {
                 // Reserved namespace: never render `upgrade.*` rows from
-                // SQLite — the file-backed entry below is the only source
-                // of truth (§A.3 "不得再从 SQLite 输出第二份").
+                // SQLite/Redb — the file-backed entries below are the only
+                // source of truth (§A.3 "不得再从 SQLite 输出第二份").
                 if is_upgrade_namespace_key(&e.key) {
                     continue;
                 }
@@ -4980,15 +5198,21 @@ async fn handle_list(
             }
         }
 
-        // File-backed reserved entry (origin `file:{path}`, §A.3). It belongs
-        // to the global (per-user) scope, so an explicit `--local`/`--system`
-        // list must not render it.
-        // ADR-CF-04 item 4: 保留条目：文件承载的 `upgrade.mode` 条目放在 global 作用域条目之后。
-        if s == ConfigScope::Global
-            && (use_cascade || scope == ConfigScope::Global)
-            && let Some(entry) = upgrade_list_entry(name_only, show_origin, show_scope)?
-        {
-            entries.push(entry);
+        // File-backed reserved entries (origin `file:{path}`, §A.3 / ADR-CH-04).
+        // They belong to the global (per-user) scope, so an explicit
+        // `--local`/`--system` list must not render them.
+        // ADR-CF-04 item 4: 保留条目：文件承载的 `upgrade.*` 条目放在 global 作用域条目之后。
+        if s == ConfigScope::Global && (use_cascade || scope == ConfigScope::Global) {
+            let upgrade_entries = upgrade_list_entries(name_only, show_origin, show_scope)?;
+            if upgrade_entries.is_empty()
+                && let Some(path) = global_not_found_path
+            {
+                return Err(CliError::fatal(format!(
+                    "unable to read config file '{path}': No such file or directory"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+            entries.extend(upgrade_entries);
         }
     }
 
@@ -6830,7 +7054,7 @@ async fn import_git_config(scope: ConfigScope) -> Result<ConfigImportSummary, St
     }
     if ignored_reserved > 0 {
         emit_warning(format!(
-            "ignored {ignored_reserved} reserved upgrade.* entries (manage the upgrade mode with: libra config set --global upgrade.mode <auto|manual|off>)"
+            "ignored {ignored_reserved} reserved upgrade.* entries (manage upgrade settings with: libra config set --global upgrade.mode <auto|manual|off> | upgrade.channel <stable|beta>)"
         ));
     }
 

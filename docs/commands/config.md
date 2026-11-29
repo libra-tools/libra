@@ -830,25 +830,31 @@ The auto-upgrade configuration is a reserved namespace stored in
 `{LIBRA_HOME}/upgrade/settings.json` (default `~/.libra/upgrade/settings.json`;
 override the base directory with the `LIBRA_HOME` environment variable — and
 when `LIBRA_CONFIG_GLOBAL_DB` isolates the global config database, the
-settings follow it to that database's directory), never in the SQLite stores.
-Only these single-value, `--global` operations are supported:
+settings follow it to that database's directory), never in `config_kv`.
+Only these single-value, `--global` operations are supported for
+`upgrade.mode` and `upgrade.channel`:
 
 | Operation | Behavior |
 | --- | --- |
-| `set --global upgrade.mode <v>` | Accepts `auto`/`manual`/`off` (case-insensitive); anything else is a usage error. Written atomically. |
+| `set --global upgrade.mode <v>` | Accepts `auto`/`manual`/`off` (case-insensitive); anything else is a usage error. Written atomically while preserving any stored `upgrade.channel`. |
 | `get --global upgrade.mode` | Reads the stored mode; a missing file reads as `off`; a corrupt file is a hard error (`LBR-UPGRADE-001`). |
-| `unset --global upgrade.mode` | Resets `mode` to `off` and **keeps** the file. |
-| `list --global [--show-origin]` | Renders the file-backed entry with origin `file:{path}`. |
+| `unset --global upgrade.mode` | Resets `mode` to `off` and **keeps** the file (preserving any stored `upgrade.channel`). |
+| `set --global upgrade.channel <v>` | Accepts `stable`/`beta` (case-insensitive); anything else is a usage error. Written atomically to `settings.json` while preserving `upgrade.mode` (never written to `config_kv`). |
+| `get --global upgrade.channel` | Reads the stored release channel; a missing or legacy file without `channel` reads as `stable`; a corrupt file is a hard error (`LBR-UPGRADE-001`). |
+| `unset --global upgrade.channel` | Clears the explicit `channel` override (effective channel falls back to `stable`) while preserving `upgrade.mode`. |
+| `list --global [--show-origin]` | Renders file-backed `upgrade.mode` (and `upgrade.channel` when explicitly set) with origin `file:{path}`. |
 
 Every other spelling that could reach the namespace fails closed as a usage
-error (`LBR-CLI-002`, exit 129): local/system scopes, `--add`, `--get-all`,
-`--unset-all`, `--type` conversion, `--encrypt`/`--plaintext`/`--stdin`,
+error (`LBR-CLI-002`, exit 129): local/system/worktree/omitted scopes, `--add`,
+`--get-all`, `--unset-all`, `--type` conversion, `--encrypt`/`--plaintext`/`--stdin`,
 `--remove-section`/`--rename-section`, `--default`, combinations of multiple
 action spellings, padded key/value spellings (no whitespace normalization),
-and `--get-regexp` patterns that can match `upgrade.mode`. `config import`
-skips `upgrade.*` entries with a warning, and `list` plus non-matching
-`--get-regexp` patterns suppress any stale `upgrade.*` rows found in SQLite so
-the settings file stays the single source of truth. A damaged settings file is
+unknown `upgrade.*` keys, and `--get-regexp` patterns that can match
+`upgrade.mode`. `config import` skips `upgrade.*` entries with a warning;
+`list` and `--get-regexp` patterns that do not match `upgrade.mode` suppress
+any stale `upgrade.*` rows found in the config database (projecting the
+file-backed `upgrade.channel` entry when matching and explicitly set) so the
+settings file stays the single source of truth. A damaged settings file is
 `LBR-UPGRADE-001`.
 
 Resolution order for runtime config-backed environment variables is:

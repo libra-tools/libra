@@ -3390,6 +3390,680 @@ async fn test_config_upgrade_mode_isolated_by_global_db_override() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Reserved `upgrade.channel` namespace (plan-20261129 CH-03b / CH-03c / CH-03d)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[serial(cwd, env, hash_kind)]
+async fn test_config_upgrade_channel_config_crud() {
+    let temp = tempdir().unwrap();
+    let p = temp.path();
+
+    // Missing settings file reads as `stable` (including -z/--null).
+    let get = run_libra_command(&["config", "get", "--global", "upgrade.channel"], p);
+    assert_cli_success(&get, "get upgrade.channel before set");
+    assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "stable");
+
+    let get_nul = run_libra_command(&["config", "get", "-z", "--global", "upgrade.channel"], p);
+    assert_cli_success(&get_nul, "get -z upgrade.channel before set");
+    assert_eq!(get_nul.stdout, b"stable\0");
+
+    // Seed `upgrade.mode=auto` first so we can verify channel mutations keep it.
+    let set_mode = run_libra_command(&["config", "set", "--global", "upgrade.mode", "auto"], p);
+    assert_cli_success(&set_mode, "set upgrade.mode auto");
+
+    // Case-insensitive key and value spellings write canonical lowercase `beta`
+    // into `{LIBRA_HOME}/upgrade/settings.json` without creating any config_kv DB.
+    let set = run_libra_command(&["config", "set", "--global", "UPGRADE.CHANNEL", "BETA"], p);
+    assert_cli_success(&set, "set --global UPGRADE.CHANNEL BETA");
+    assert!(
+        String::from_utf8_lossy(&set.stdout).contains("Set global: upgrade.channel"),
+        "ack: {}",
+        String::from_utf8_lossy(&set.stdout)
+    );
+
+    let file = upgrade_settings_file(p);
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("settings.json written"))
+            .unwrap();
+    assert_eq!(doc["schema_version"], 1);
+    assert_eq!(doc["mode"], "auto");
+    assert_eq!(doc["channel"], "beta");
+
+    // Verify no global config database was created by upgrade.channel operations.
+    let home = p.join(".libra-test-home");
+    assert!(
+        !home.join(".libra").join("config.db").exists(),
+        "upgrade.channel must never create legacy global config.db"
+    );
+    assert!(
+        !home
+            .join(".config")
+            .join("libra")
+            .join("config.db")
+            .exists(),
+        "upgrade.channel must never create XDG global config.db"
+    );
+    assert!(
+        !home
+            .join(".config")
+            .join("libra")
+            .join("config.redb")
+            .exists(),
+        "upgrade.channel must never create XDG global config.redb"
+    );
+
+    // Both subcommand and flag-style get read back `beta`.
+    let get = run_libra_command(&["config", "get", "--global", "upgrade.channel"], p);
+    assert_cli_success(&get, "get after set beta");
+    assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "beta");
+
+    let get_flag = run_libra_command(&["config", "--global", "--get", "Upgrade.Channel"], p);
+    assert_cli_success(&get_flag, "--get after set beta");
+    assert_eq!(String::from_utf8_lossy(&get_flag.stdout).trim(), "beta");
+
+    // Also verify zero rows written to an existing SQLite global config_kv table.
+    let global_db = home.join(".libra").join("config.db");
+    std::fs::create_dir_all(global_db.parent().unwrap()).unwrap();
+    let conn = libra::internal::db::create_database(global_db.to_str().unwrap())
+        .await
+        .unwrap();
+    libra::internal::config::ConfigKv::set_with_conn(&conn, "user.name", "Alice", false)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let set_stable = run_libra_command(
+        &["config", "set", "--global", "upgrade.channel", "Stable"],
+        p,
+    );
+    assert_cli_success(&set_stable, "set --global upgrade.channel Stable");
+
+    let conn = libra::internal::db::establish_connection(global_db.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        libra::internal::config::ConfigKv::get_with_conn(&conn, "upgrade.channel")
+            .await
+            .unwrap()
+            .is_none(),
+        "upgrade.channel must never write a row into config_kv"
+    );
+    let all_rows = libra::internal::config::ConfigKv::list_all_with_conn(&conn)
+        .await
+        .unwrap();
+    assert!(
+        all_rows
+            .iter()
+            .all(|row| !row.key.to_ascii_lowercase().starts_with("upgrade.")),
+        "config_kv must contain zero upgrade.* rows: {all_rows:?}"
+    );
+    drop(conn);
+
+    // Reject invalid values, padded keys/values, unknown keys, and unsupported flags.
+    for args in [
+        vec!["config", "set", "--global", "upgrade.channel", "nightly"],
+        vec!["config", "set", "--global", "upgrade.channel", "canary"],
+        vec!["config", "set", "--global", "upgrade.channel", " beta "],
+        vec!["config", "set", "--global", "upgrade.channel", ""],
+        vec!["config", "set", "--global", " upgrade.channel", "beta"],
+        vec!["config", "set", "--global", "upgrade.channel ", "beta"],
+        vec!["config", "set", "--global", "upgrade.unknown", "beta"],
+        vec!["config", "get", "--global", " upgrade.channel"],
+        vec!["config", "get", "--global", "upgrade.unknown"],
+        vec!["config", "unset", "--global", " upgrade.channel"],
+        vec!["config", "unset", "--global", "upgrade.unknown"],
+        vec!["config", "--global", "--add", "upgrade.channel", "beta"],
+        vec!["config", "--global", "--get-all", "upgrade.channel"],
+        vec!["config", "--global", "--unset-all", "upgrade.channel"],
+        vec!["config", "--global", "--bool", "--get", "upgrade.channel"],
+        vec!["config", "get", "--global", "-d", "beta", "upgrade.channel"],
+        vec![
+            "config",
+            "get",
+            "--global",
+            "--value",
+            "beta",
+            "upgrade.channel",
+        ],
+        vec![
+            "config",
+            "unset",
+            "--global",
+            "--value",
+            "beta",
+            "upgrade.channel",
+        ],
+        vec![
+            "config",
+            "--global",
+            "--replace-all",
+            "upgrade.channel",
+            "beta",
+        ],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "{args:?} must fail closed with exit 129: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // `unset --global upgrade.channel` clears `channel` while keeping `upgrade.mode=auto`.
+    let set_beta = run_libra_command(&["config", "set", "--global", "upgrade.channel", "beta"], p);
+    assert_cli_success(&set_beta, "set beta before unset");
+    let unset = run_libra_command(&["config", "unset", "--global", "upgrade.channel"], p);
+    assert_cli_success(&unset, "unset upgrade.channel");
+    assert!(
+        String::from_utf8_lossy(&unset.stdout).contains("upgrade.channel"),
+        "unset ack: {}",
+        String::from_utf8_lossy(&unset.stdout)
+    );
+
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(doc["mode"], "auto", "unset channel must preserve mode");
+    assert!(
+        doc.get("channel").is_none(),
+        "unset channel must remove channel field: {doc}"
+    );
+
+    let get_after_unset = run_libra_command(&["config", "get", "--global", "upgrade.channel"], p);
+    assert_cli_success(&get_after_unset, "get channel after unset");
+    assert_eq!(
+        String::from_utf8_lossy(&get_after_unset.stdout).trim(),
+        "stable"
+    );
+    let get_mode = run_libra_command(&["config", "get", "--global", "upgrade.mode"], p);
+    assert_cli_success(&get_mode, "get mode after channel unset");
+    assert_eq!(String::from_utf8_lossy(&get_mode.stdout).trim(), "auto");
+
+    // JSON spellings for set / get / unset.
+    let json_set = run_libra_command(
+        &[
+            "config",
+            "--json",
+            "set",
+            "--global",
+            "upgrade.channel",
+            "beta",
+        ],
+        p,
+    );
+    assert_cli_success(&json_set, "json set upgrade.channel");
+    let ack: serde_json::Value = serde_json::from_slice(&json_set.stdout).unwrap();
+    assert_eq!(ack["ok"], true, "{ack}");
+    assert_eq!(ack["data"]["key"], "upgrade.channel", "{ack}");
+
+    let json_get = run_libra_command(
+        &["config", "--json", "get", "--global", "upgrade.channel"],
+        p,
+    );
+    assert_cli_success(&json_get, "json get upgrade.channel");
+    let doc: serde_json::Value = serde_json::from_slice(&json_get.stdout).unwrap();
+    assert_eq!(doc["data"]["key"], "upgrade.channel", "{doc}");
+    assert_eq!(doc["data"]["value"], "beta", "{doc}");
+    let origin = doc["data"]["origin"].as_str().unwrap_or_default();
+    assert!(
+        origin.starts_with("file:") && origin.ends_with("settings.json"),
+        "json get origin must point to settings.json: {doc}"
+    );
+
+    let json_unset = run_libra_command(
+        &["config", "--json", "unset", "--global", "upgrade.channel"],
+        p,
+    );
+    assert_cli_success(&json_unset, "json unset upgrade.channel");
+    let doc: serde_json::Value = serde_json::from_slice(&json_unset.stdout).unwrap();
+    assert_eq!(doc["data"]["key"], "upgrade.channel", "{doc}");
+    assert_eq!(doc["data"]["reset_to"], "stable", "{doc}");
+
+    // Corrupt settings.json fails get strictly with LBR-UPGRADE-001.
+    std::fs::write(&file, b"{ corrupt").unwrap();
+    let corrupt_get = run_libra_command(
+        &["config", "--json", "get", "--global", "upgrade.channel"],
+        p,
+    );
+    assert!(!corrupt_get.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&corrupt_get.stderr).unwrap();
+    assert_eq!(envelope["error_code"], "LBR-UPGRADE-001", "{envelope}");
+}
+
+#[test]
+fn test_config_upgrade_channel_config_scope() {
+    let temp = tempdir().unwrap();
+    let p = temp.path();
+    let init = run_libra_command(&["init"], p);
+    assert_cli_success(&init, "init");
+
+    let system_db = p.join("system-config.db");
+    let system_db_str = system_db.to_string_lossy().to_string();
+    let ini_file = p.join("custom-config.ini");
+    let ini_file_str = ini_file.to_string_lossy().to_string();
+    let env = [("LIBRA_CONFIG_SYSTEM_DB", system_db_str.as_str())];
+
+    // All 6 explicit --local / --system combinations plus omitted / --worktree /
+    // --file scopes must fail closed with exit 129 (LBR-CLI-002).
+    for args in [
+        vec!["config", "set", "--local", "upgrade.channel", "beta"],
+        vec!["config", "get", "--local", "upgrade.channel"],
+        vec!["config", "unset", "--local", "upgrade.channel"],
+        vec!["config", "set", "--system", "upgrade.channel", "beta"],
+        vec!["config", "get", "--system", "upgrade.channel"],
+        vec!["config", "unset", "--system", "upgrade.channel"],
+        vec!["config", "set", "upgrade.channel", "beta"],
+        vec!["config", "get", "upgrade.channel"],
+        vec!["config", "unset", "upgrade.channel"],
+        vec!["config", "upgrade.channel"],
+        vec!["config", "set", "--worktree", "upgrade.channel", "beta"],
+        vec!["config", "get", "--worktree", "upgrade.channel"],
+        vec!["config", "unset", "--worktree", "upgrade.channel"],
+        vec![
+            "config",
+            "--file",
+            ini_file_str.as_str(),
+            "set",
+            "upgrade.channel",
+            "beta",
+        ],
+        vec![
+            "config",
+            "--file",
+            ini_file_str.as_str(),
+            "get",
+            "upgrade.channel",
+        ],
+        vec![
+            "config",
+            "--file",
+            ini_file_str.as_str(),
+            "unset",
+            "upgrade.channel",
+        ],
+    ] {
+        let out = run_libra_command_with_env(&args, p, &env);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "{args:?} must fail closed with exit 129: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("reserved"),
+            "{args:?} must name the reserved namespace: {stderr}"
+        );
+    }
+
+    assert!(
+        !upgrade_settings_file(p).exists(),
+        "rejected scope operations must not create settings.json"
+    );
+    assert!(
+        !system_db.exists(),
+        "rejected --system operations must not create system config DB"
+    );
+    assert!(
+        !ini_file.exists(),
+        "rejected --file operations must not create INI file"
+    );
+    let local_list = run_libra_command(&["config", "list", "--local"], p);
+    assert_cli_success(&local_list, "list --local after rejected writes");
+    assert!(
+        !String::from_utf8_lossy(&local_list.stdout).contains("upgrade.channel"),
+        "rejected --local writes must not touch repo config DB"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd, env, hash_kind)]
+async fn test_config_upgrade_channel_config_list_regexp() {
+    let temp = tempdir().unwrap();
+    let p = temp.path();
+    let init = run_libra_command(&["init"], p);
+    assert_cli_success(&init, "init");
+
+    // Seed stale `upgrade.channel` and `upgrade.mode` rows (plus an ordinary
+    // `user.name` row to prove the store itself is read) directly into the
+    // active global config store (Redb or SQLite depending on compiled features).
+    let global_dir = p.join(".libra-test-home").join(".libra");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    match libra::storage::StorageBackendKind::compiled_default() {
+        libra::storage::StorageBackendKind::Redb => {
+            let locked =
+                libra::storage::config_store::open_or_create_locked_config_scope_for_write(
+                    &global_dir,
+                    libra::internal::db::DatabaseRole::GlobalConfig,
+                    libra::storage::StorageBackendKind::Redb,
+                    libra::storage::config_store::DEFAULT_CONFIG_SCOPE_LOCK_TIMEOUT,
+                )
+                .await
+                .unwrap();
+            let store = locked.store_arc();
+            store.set("user.name", "Alice", false).await.unwrap();
+            store
+                .set("upgrade.channel", "stale-db-channel", false)
+                .await
+                .unwrap();
+            store.set("upgrade.mode", "manual", false).await.unwrap();
+        }
+        libra::storage::StorageBackendKind::Sqlite => {
+            let db = global_dir.join("config.db");
+            let conn = libra::internal::db::create_database(db.to_str().unwrap())
+                .await
+                .unwrap();
+            libra::internal::config::ConfigKv::set_with_conn(&conn, "user.name", "Alice", false)
+                .await
+                .unwrap();
+            libra::internal::config::ConfigKv::set_with_conn(
+                &conn,
+                "upgrade.channel",
+                "stale-db-channel",
+                false,
+            )
+            .await
+            .unwrap();
+            libra::internal::config::ConfigKv::set_with_conn(
+                &conn,
+                "upgrade.mode",
+                "manual",
+                false,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    // 1. Without settings.json, both `--list` and `--get-regexp 'upgrade\.channel'`
+    //    must suppress the stale DB `upgrade.channel` row (while still reading `user.name`).
+    let list_global = run_libra_command(&["config", "list", "--global"], p);
+    assert_cli_success(&list_global, "list --global without settings.json");
+    let list_stdout = String::from_utf8_lossy(&list_global.stdout);
+    assert!(
+        list_stdout.contains("user.name=Alice"),
+        "ordinary global key must still be listed: {list_stdout}"
+    );
+    assert!(
+        !list_stdout.contains("upgrade.channel"),
+        "stale DB upgrade.channel must be suppressed in list: {list_stdout}"
+    );
+
+    let regexp_missing = run_libra_command(
+        &["config", "--global", "--get-regexp", r"upgrade\.channel"],
+        p,
+    );
+    assert_eq!(
+        regexp_missing.status.code(),
+        Some(1),
+        "stale DB upgrade.channel must be masked when settings.json is absent"
+    );
+    assert!(
+        String::from_utf8_lossy(&regexp_missing.stdout)
+            .trim()
+            .is_empty(),
+        "stdout must be empty when masked: {}",
+        String::from_utf8_lossy(&regexp_missing.stdout)
+    );
+
+    // 2. With settings.json containing only `mode` (no `channel` override),
+    //    `--list` projects only `upgrade.mode`, and `--get-regexp` still masks
+    //    the stale DB `upgrade.channel` row.
+    let set_mode = run_libra_command(&["config", "set", "--global", "upgrade.mode", "auto"], p);
+    assert_cli_success(&set_mode, "set upgrade.mode auto");
+
+    let list_mode_only = run_libra_command(&["config", "list", "--global"], p);
+    assert_cli_success(&list_mode_only, "list --global with mode only");
+    let stdout = String::from_utf8_lossy(&list_mode_only.stdout);
+    assert!(stdout.contains("upgrade.mode=auto"), "{stdout}");
+    assert!(
+        !stdout.contains("upgrade.channel"),
+        "list must not project unset channel or leak stale DB row: {stdout}"
+    );
+
+    let regexp_no_channel = run_libra_command(
+        &["config", "--global", "--get-regexp", r"upgrade\.channel"],
+        p,
+    );
+    assert_eq!(regexp_no_channel.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&regexp_no_channel.stdout)
+            .trim()
+            .is_empty()
+    );
+
+    // 3. After `set --global upgrade.channel beta`, `--list` and `--get-regexp`
+    //    project the file-backed `upgrade.channel=beta` entry and mask the stale DB row.
+    let set_channel =
+        run_libra_command(&["config", "set", "--global", "upgrade.channel", "beta"], p);
+    assert_cli_success(&set_channel, "set upgrade.channel beta");
+
+    let list_both = run_libra_command(&["config", "list", "--global"], p);
+    assert_cli_success(&list_both, "list --global with mode and channel");
+    let stdout = String::from_utf8_lossy(&list_both.stdout);
+    assert_eq!(stdout.matches("upgrade.channel").count(), 1, "{stdout}");
+    assert!(stdout.contains("upgrade.channel=beta"), "{stdout}");
+    assert!(!stdout.contains("stale-db-channel"), "{stdout}");
+    assert!(stdout.contains("upgrade.mode=auto"), "{stdout}");
+
+    let list_origin = run_libra_command(&["config", "list", "--show-origin", "--global"], p);
+    assert_cli_success(&list_origin, "list --show-origin --global");
+    let origin_stdout = String::from_utf8_lossy(&list_origin.stdout);
+    let channel_line = origin_stdout
+        .lines()
+        .find(|line| line.contains("upgrade.channel"))
+        .unwrap_or_else(|| panic!("upgrade.channel line missing: {origin_stdout}"));
+    assert!(
+        channel_line.contains("file:") && channel_line.contains("settings.json"),
+        "list origin must point to settings.json: {channel_line}"
+    );
+
+    // `--get-regexp 'upgrade\.channel'` (explicit --global and cascaded).
+    let regexp_global = run_libra_command(
+        &["config", "--global", "--get-regexp", r"upgrade\.channel"],
+        p,
+    );
+    assert_cli_success(&regexp_global, "--global --get-regexp upgrade\\.channel");
+    assert_eq!(
+        String::from_utf8_lossy(&regexp_global.stdout).trim(),
+        "upgrade.channel beta"
+    );
+
+    let regexp_cascade = run_libra_command(&["config", "--get-regexp", r"upgrade\.channel"], p);
+    assert_cli_success(&regexp_cascade, "cascaded --get-regexp upgrade\\.channel");
+    assert_eq!(
+        String::from_utf8_lossy(&regexp_cascade.stdout).trim(),
+        "upgrade.channel beta"
+    );
+
+    // `--show-origin`, `--show-scope`, `--name-only`, `-z/--null`, `--json`, and value-pattern.
+    let regexp_origin = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "--show-origin",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_origin, "--show-origin --get-regexp");
+    let out = String::from_utf8_lossy(&regexp_origin.stdout);
+    assert!(
+        out.contains("file:")
+            && out.contains("settings.json")
+            && out.contains("upgrade.channel beta"),
+        "expected settings.json origin: {out}"
+    );
+
+    let regexp_scope = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "--show-scope",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_scope, "--show-scope --get-regexp");
+    assert_eq!(
+        String::from_utf8_lossy(&regexp_scope.stdout).trim(),
+        "global\tupgrade.channel beta"
+    );
+
+    let regexp_name_only = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "--name-only",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_name_only, "--name-only --get-regexp");
+    assert_eq!(
+        String::from_utf8_lossy(&regexp_name_only.stdout).trim(),
+        "upgrade.channel"
+    );
+
+    let regexp_nul = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "-z",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_nul, "-z --get-regexp");
+    assert_eq!(regexp_nul.stdout, b"upgrade.channel\nbeta\0");
+
+    let regexp_json = run_libra_command(
+        &[
+            "config",
+            "--json",
+            "--global",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_json, "--json --get-regexp");
+    let doc: serde_json::Value = serde_json::from_slice(&regexp_json.stdout).unwrap();
+    let entries = doc["data"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{doc}");
+    assert_eq!(entries[0]["key"], "upgrade.channel", "{doc}");
+    assert_eq!(entries[0]["value"], "beta", "{doc}");
+    assert_eq!(entries[0]["scope"], "global", "{doc}");
+    let origin = entries[0]["origin"].as_str().unwrap_or_default();
+    assert!(
+        origin.starts_with("file:") && origin.ends_with("settings.json"),
+        "json regexp origin must point to settings.json: {doc}"
+    );
+
+    let regexp_val_match = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "--get-regexp",
+            r"upgrade\.channel",
+            "^beta$",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_val_match, "--get-regexp with matching value");
+    assert_eq!(
+        String::from_utf8_lossy(&regexp_val_match.stdout).trim(),
+        "upgrade.channel beta"
+    );
+
+    let regexp_val_miss = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "--get-regexp",
+            r"upgrade\.channel",
+            "^stable$",
+        ],
+        p,
+    );
+    assert_eq!(regexp_val_miss.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&regexp_val_miss.stdout)
+            .trim()
+            .is_empty()
+    );
+
+    // Explicit `--local` does not project global `upgrade.channel`.
+    let regexp_local = run_libra_command(
+        &["config", "--local", "--get-regexp", r"upgrade\.channel"],
+        p,
+    );
+    assert_eq!(regexp_local.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&regexp_local.stdout)
+            .trim()
+            .is_empty()
+    );
+
+    // Pattern matching `upgrade.mode` continues to fail closed with exit 129.
+    let regexp_mode = run_libra_command(&["config", "--global", "--get-regexp", "upgrade."], p);
+    assert_eq!(
+        regexp_mode.status.code(),
+        Some(129),
+        "pattern matching upgrade.mode must stay fail-closed"
+    );
+
+    // 4. Fresh home with NO global config.db: `--list --global` and
+    //    `--global --get-regexp 'upgrade\.channel'` still project from settings.json,
+    //    and corrupt settings.json surfaces `LBR-UPGRADE-001`.
+    let fresh = tempdir().unwrap();
+    let fp = fresh.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "--global", "upgrade.channel", "beta"],
+            fp,
+        ),
+        "set upgrade.channel in fresh home",
+    );
+    let fresh_list = run_libra_command(&["config", "list", "--global"], fp);
+    assert_cli_success(&fresh_list, "list --global without config.db");
+    assert!(
+        String::from_utf8_lossy(&fresh_list.stdout).contains("upgrade.channel=beta"),
+        "{}",
+        String::from_utf8_lossy(&fresh_list.stdout)
+    );
+    let fresh_regexp = run_libra_command(
+        &["config", "--global", "--get-regexp", r"upgrade\.channel"],
+        fp,
+    );
+    assert_cli_success(&fresh_regexp, "--get-regexp without config.db");
+    assert_eq!(
+        String::from_utf8_lossy(&fresh_regexp.stdout).trim(),
+        "upgrade.channel beta"
+    );
+
+    std::fs::write(upgrade_settings_file(fp), b"{ corrupt").unwrap();
+    let corrupt_regexp = run_libra_command(
+        &[
+            "config",
+            "--json",
+            "--global",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        fp,
+    );
+    assert!(!corrupt_regexp.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&corrupt_regexp.stderr).unwrap();
+    assert_eq!(envelope["error_code"], "LBR-UPGRADE-001", "{envelope}");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // CT1-01 (plan-20260729): bare `libra config <key>` reads for ordinary keys.
 //
 // Git's `git config <key>` is a read. Libra previously routed a single-positional

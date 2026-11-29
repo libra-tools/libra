@@ -1,0 +1,530 @@
+{
+  "schema_version": 1,
+  "source": "libra-backend cf DEP-CH-01 — libs/release-signing/up01-contract-vectors.ts (regenerate: pnpm exec tsx scripts/generate-up01-vectors.ts)",
+  "signing_domain": "libra-upgrade-manifest-v1\\0 (one trailing NUL byte)",
+  "test_key": {
+    "key_id": "libra-release-test-1",
+    "public_key_hex": "a8a00ded13ddafaad525fabddc13efc717b29ebed50cd6d653196057fa8f8a43",
+    "generation": 1,
+    "not_before": 1767225600,
+    "not_after": 1830297600,
+    "note": "test-only keypair; the private half is committed in up01-contract-vectors.ts and protects nothing"
+  },
+  "vectors_digest_sha256": "3094d17599d1a7a0f22d722ed18c4a4d049cbef648b47664571f16776d5a4abc",
+  "vectors": [
+    {
+      "id": "beta-publish-first-control-revision-1",
+      "operation": "publish",
+      "description": "First beta publish onto an empty beta channel: channel='beta', 5-segment artifact URLs, control_revision=1",
+      "pre_state": null,
+      "input": {
+        "publish": {
+          "channel": "beta",
+          "version": "0.30.1",
+          "artifacts": [
+            {
+              "platform": "linux-amd64",
+              "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "size": 1500000
+            },
+            {
+              "platform": "linux-arm64",
+              "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "size": 1500001
+            },
+            {
+              "platform": "darwin-arm64",
+              "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "size": 1500002
+            },
+            {
+              "platform": "windows-amd64",
+              "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "size": 1500003
+            }
+          ]
+        }
+      },
+      "now_seconds": 1785542400,
+      "expected": {
+        "outcome": "accepted"
+      },
+      "evidence": "tests/unit/release-manifest-transitions.test.ts :: beta channel publish emits channel=beta and 5-segment URLs",
+      "asserts": {
+        "expected_channel": "beta",
+        "linux_amd64_url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-linux-amd64",
+        "linux_amd64_object_key": "libra/releases/beta/v0.30.1/libra-linux-amd64"
+      },
+      "result_payload": {
+        "channel": "beta",
+        "version": "0.30.1",
+        "control_revision": 1,
+        "published_at": "2026-08-01T00:00:00.000Z",
+        "expires_at": "2026-10-30T00:00:00.000Z",
+        "min_key_generation": 1,
+        "paused": false,
+        "revoked_versions": [],
+        "artifacts": [
+          {
+            "platform": "linux-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-linux-amd64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500000
+          },
+          {
+            "platform": "linux-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-linux-arm64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500001
+          },
+          {
+            "platform": "darwin-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-darwin-arm64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500002
+          },
+          {
+            "platform": "windows-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-windows-amd64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500003
+          }
+        ]
+      },
+      "payload_digest_sha256": "c2505a578ed11c01e97982f2ff0bfb0a4aeab55cceac4fae41708926ef3f3d25",
+      "envelope": {
+        "schema_version": 1,
+        "payload": "eyJjaGFubmVsIjoiYmV0YSIsInZlcnNpb24iOiIwLjMwLjEiLCJjb250cm9sX3JldmlzaW9uIjoxLCJwdWJsaXNoZWRfYXQiOiIyMDI2LTA4LTAxVDAwOjAwOjAwLjAwMFoiLCJleHBpcmVzX2F0IjoiMjAyNi0xMC0zMFQwMDowMDowMC4wMDBaIiwibWluX2tleV9nZW5lcmF0aW9uIjoxLCJwYXVzZWQiOmZhbHNlLCJyZXZva2VkX3ZlcnNpb25zIjpbXSwiYXJ0aWZhY3RzIjpbeyJwbGF0Zm9ybSI6ImxpbnV4LWFtZDY0IiwidXJsIjoiaHR0cHM6Ly9kb3dubG9hZC5saWJyYS50b29scy9saWJyYS9yZWxlYXNlcy9iZXRhL3YwLjMwLjEvbGlicmEtbGludXgtYW1kNjQiLCJzaGEyNTYiOiJjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjIiwic2l6ZSI6MTUwMDAwMH0seyJwbGF0Zm9ybSI6ImxpbnV4LWFybTY0IiwidXJsIjoiaHR0cHM6Ly9kb3dubG9hZC5saWJyYS50b29scy9saWJyYS9yZWxlYXNlcy9iZXRhL3YwLjMwLjEvbGlicmEtbGludXgtYXJtNjQiLCJzaGEyNTYiOiJjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjIiwic2l6ZSI6MTUwMDAwMX0seyJwbGF0Zm9ybSI6ImRhcndpbi1hcm02NCIsInVybCI6Imh0dHBzOi8vZG93bmxvYWQubGlicmEudG9vbHMvbGlicmEvcmVsZWFzZXMvYmV0YS92MC4zMC4xL2xpYnJhLWRhcndpbi1hcm02NCIsInNoYTI1NiI6ImNjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2MiLCJzaXplIjoxNTAwMDAyfSx7InBsYXRmb3JtIjoid2luZG93cy1hbWQ2NCIsInVybCI6Imh0dHBzOi8vZG93bmxvYWQubGlicmEudG9vbHMvbGlicmEvcmVsZWFzZXMvYmV0YS92MC4zMC4xL2xpYnJhLXdpbmRvd3MtYW1kNjQiLCJzaGEyNTYiOiJjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjIiwic2l6ZSI6MTUwMDAwM31dfQ==",
+        "signatures": [
+          {
+            "key_id": "libra-release-test-1",
+            "signature": "t3PojaL91OaE974Ohj3GMvg4he7UNMff+08vaoUvIO1wQE6tCMqXb0BTeVyml1yt3GDgSFeInptfisx6Uot/BQ=="
+          }
+        ]
+      }
+    },
+    {
+      "id": "beta-publish-upgrade-inherits-controls",
+      "operation": "publish",
+      "description": "Beta upgrade inherits paused/revoked_versions byte-for-byte while staying on channel='beta'",
+      "pre_state": {
+        "channel": "beta",
+        "version": "0.30.1",
+        "control_revision": 2,
+        "published_at": "2026-08-01T00:00:00.000Z",
+        "expires_at": "2026-10-30T00:00:00.000Z",
+        "min_key_generation": 1,
+        "paused": true,
+        "revoked_versions": [
+          "0.30.0"
+        ],
+        "artifacts": [
+          {
+            "platform": "linux-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-linux-amd64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500000
+          },
+          {
+            "platform": "linux-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-linux-arm64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500001
+          },
+          {
+            "platform": "darwin-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-darwin-arm64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500002
+          },
+          {
+            "platform": "windows-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-windows-amd64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500003
+          }
+        ]
+      },
+      "input": {
+        "publish": {
+          "channel": "beta",
+          "version": "0.30.2",
+          "artifacts": [
+            {
+              "platform": "linux-amd64",
+              "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "size": 2500000
+            },
+            {
+              "platform": "linux-arm64",
+              "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "size": 2500001
+            },
+            {
+              "platform": "darwin-arm64",
+              "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "size": 2500002
+            },
+            {
+              "platform": "windows-amd64",
+              "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "size": 2500003
+            }
+          ]
+        }
+      },
+      "now_seconds": 1786147200,
+      "expected": {
+        "outcome": "accepted"
+      },
+      "evidence": "tests/unit/release-manifest-transitions.test.ts :: beta channel publish emits channel=beta and 5-segment URLs",
+      "asserts": {
+        "expected_channel": "beta"
+      },
+      "result_payload": {
+        "channel": "beta",
+        "version": "0.30.2",
+        "control_revision": 3,
+        "published_at": "2026-08-08T00:00:00.000Z",
+        "expires_at": "2026-11-06T00:00:00.000Z",
+        "min_key_generation": 1,
+        "paused": true,
+        "revoked_versions": [
+          "0.30.0"
+        ],
+        "artifacts": [
+          {
+            "platform": "linux-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-linux-amd64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500000
+          },
+          {
+            "platform": "linux-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-linux-arm64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500001
+          },
+          {
+            "platform": "darwin-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-darwin-arm64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500002
+          },
+          {
+            "platform": "windows-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-windows-amd64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500003
+          }
+        ]
+      },
+      "payload_digest_sha256": "91285d108d4936ff984e7b6e4f89baf5ef9350a1c0e702ad09b80587ff86a2cc",
+      "envelope": {
+        "schema_version": 1,
+        "payload": "eyJjaGFubmVsIjoiYmV0YSIsInZlcnNpb24iOiIwLjMwLjIiLCJjb250cm9sX3JldmlzaW9uIjozLCJwdWJsaXNoZWRfYXQiOiIyMDI2LTA4LTA4VDAwOjAwOjAwLjAwMFoiLCJleHBpcmVzX2F0IjoiMjAyNi0xMS0wNlQwMDowMDowMC4wMDBaIiwibWluX2tleV9nZW5lcmF0aW9uIjoxLCJwYXVzZWQiOnRydWUsInJldm9rZWRfdmVyc2lvbnMiOlsiMC4zMC4wIl0sImFydGlmYWN0cyI6W3sicGxhdGZvcm0iOiJsaW51eC1hbWQ2NCIsInVybCI6Imh0dHBzOi8vZG93bmxvYWQubGlicmEudG9vbHMvbGlicmEvcmVsZWFzZXMvYmV0YS92MC4zMC4yL2xpYnJhLWxpbnV4LWFtZDY0Iiwic2hhMjU2IjoiZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZCIsInNpemUiOjI1MDAwMDB9LHsicGxhdGZvcm0iOiJsaW51eC1hcm02NCIsInVybCI6Imh0dHBzOi8vZG93bmxvYWQubGlicmEudG9vbHMvbGlicmEvcmVsZWFzZXMvYmV0YS92MC4zMC4yL2xpYnJhLWxpbnV4LWFybTY0Iiwic2hhMjU2IjoiZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZCIsInNpemUiOjI1MDAwMDF9LHsicGxhdGZvcm0iOiJkYXJ3aW4tYXJtNjQiLCJ1cmwiOiJodHRwczovL2Rvd25sb2FkLmxpYnJhLnRvb2xzL2xpYnJhL3JlbGVhc2VzL2JldGEvdjAuMzAuMi9saWJyYS1kYXJ3aW4tYXJtNjQiLCJzaGEyNTYiOiJkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIiwic2l6ZSI6MjUwMDAwMn0seyJwbGF0Zm9ybSI6IndpbmRvd3MtYW1kNjQiLCJ1cmwiOiJodHRwczovL2Rvd25sb2FkLmxpYnJhLnRvb2xzL2xpYnJhL3JlbGVhc2VzL2JldGEvdjAuMzAuMi9saWJyYS13aW5kb3dzLWFtZDY0Iiwic2hhMjU2IjoiZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZCIsInNpemUiOjI1MDAwMDN9XX0=",
+        "signatures": [
+          {
+            "key_id": "libra-release-test-1",
+            "signature": "WRcLxGhjmVGVmUNm6w+sD1UKEfdXjWomPteoI6q+6HnjcmTwdEbKqe1C8lXhroWyoDri1MFmovp+VlQTjFIaAw=="
+          }
+        ]
+      }
+    },
+    {
+      "id": "beta-renew-applied-below-60d",
+      "operation": "renew",
+      "description": "Beta renew preserves channel='beta' and 5-segment URLs byte-for-byte while advancing control_revision",
+      "pre_state": {
+        "channel": "beta",
+        "version": "0.30.2",
+        "control_revision": 3,
+        "published_at": "2026-07-15T00:00:00.000Z",
+        "expires_at": "2026-10-13T00:00:00.000Z",
+        "min_key_generation": 1,
+        "paused": false,
+        "revoked_versions": [
+          "0.30.0"
+        ],
+        "artifacts": [
+          {
+            "platform": "linux-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-linux-amd64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500000
+          },
+          {
+            "platform": "linux-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-linux-arm64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500001
+          },
+          {
+            "platform": "darwin-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-darwin-arm64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500002
+          },
+          {
+            "platform": "windows-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-windows-amd64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500003
+          }
+        ]
+      },
+      "input": {
+        "renew": {}
+      },
+      "now_seconds": 1786752000,
+      "expected": {
+        "outcome": "accepted"
+      },
+      "evidence": "tests/unit/release-manifest-transitions.test.ts :: beta renew and emergency preserve channel and reject cross-channel mismatch",
+      "asserts": {
+        "expected_channel": "beta"
+      },
+      "result_payload": {
+        "channel": "beta",
+        "version": "0.30.2",
+        "control_revision": 4,
+        "published_at": "2026-08-15T00:00:00.000Z",
+        "expires_at": "2026-11-13T00:00:00.000Z",
+        "min_key_generation": 1,
+        "paused": false,
+        "revoked_versions": [
+          "0.30.0"
+        ],
+        "artifacts": [
+          {
+            "platform": "linux-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-linux-amd64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500000
+          },
+          {
+            "platform": "linux-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-linux-arm64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500001
+          },
+          {
+            "platform": "darwin-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-darwin-arm64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500002
+          },
+          {
+            "platform": "windows-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.2/libra-windows-amd64",
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "size": 2500003
+          }
+        ]
+      },
+      "payload_digest_sha256": "e50af662d8a7532e3a252eaaeabff5aebe0a71260b51faab4cb50d24cc7b6821",
+      "envelope": {
+        "schema_version": 1,
+        "payload": "eyJjaGFubmVsIjoiYmV0YSIsInZlcnNpb24iOiIwLjMwLjIiLCJjb250cm9sX3JldmlzaW9uIjo0LCJwdWJsaXNoZWRfYXQiOiIyMDI2LTA4LTE1VDAwOjAwOjAwLjAwMFoiLCJleHBpcmVzX2F0IjoiMjAyNi0xMS0xM1QwMDowMDowMC4wMDBaIiwibWluX2tleV9nZW5lcmF0aW9uIjoxLCJwYXVzZWQiOmZhbHNlLCJyZXZva2VkX3ZlcnNpb25zIjpbIjAuMzAuMCJdLCJhcnRpZmFjdHMiOlt7InBsYXRmb3JtIjoibGludXgtYW1kNjQiLCJ1cmwiOiJodHRwczovL2Rvd25sb2FkLmxpYnJhLnRvb2xzL2xpYnJhL3JlbGVhc2VzL2JldGEvdjAuMzAuMi9saWJyYS1saW51eC1hbWQ2NCIsInNoYTI1NiI6ImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGQiLCJzaXplIjoyNTAwMDAwfSx7InBsYXRmb3JtIjoibGludXgtYXJtNjQiLCJ1cmwiOiJodHRwczovL2Rvd25sb2FkLmxpYnJhLnRvb2xzL2xpYnJhL3JlbGVhc2VzL2JldGEvdjAuMzAuMi9saWJyYS1saW51eC1hcm02NCIsInNoYTI1NiI6ImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGQiLCJzaXplIjoyNTAwMDAxfSx7InBsYXRmb3JtIjoiZGFyd2luLWFybTY0IiwidXJsIjoiaHR0cHM6Ly9kb3dubG9hZC5saWJyYS50b29scy9saWJyYS9yZWxlYXNlcy9iZXRhL3YwLjMwLjIvbGlicmEtZGFyd2luLWFybTY0Iiwic2hhMjU2IjoiZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZCIsInNpemUiOjI1MDAwMDJ9LHsicGxhdGZvcm0iOiJ3aW5kb3dzLWFtZDY0IiwidXJsIjoiaHR0cHM6Ly9kb3dubG9hZC5saWJyYS50b29scy9saWJyYS9yZWxlYXNlcy9iZXRhL3YwLjMwLjIvbGlicmEtd2luZG93cy1hbWQ2NCIsInNoYTI1NiI6ImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGQiLCJzaXplIjoyNTAwMDAzfV19",
+        "signatures": [
+          {
+            "key_id": "libra-release-test-1",
+            "signature": "W89KP2Ef6kTOTbM5nPGiFJi7KR0FWf8UiaW9xyR1CCH4tT663+ZA7iRS8rLkgEBIkq56L7hFyffHAfvk1PuxBw=="
+          }
+        ]
+      }
+    },
+    {
+      "id": "beta-publish-reject-stable-pre-state",
+      "operation": "publish",
+      "description": "Cross-channel negative vector: publishing beta on top of a stable pre_state is rejected with channel_mismatch",
+      "pre_state": {
+        "channel": "stable",
+        "version": "0.30.1",
+        "control_revision": 5,
+        "published_at": "2026-08-01T00:00:00.000Z",
+        "expires_at": "2026-10-30T00:00:00.000Z",
+        "min_key_generation": 1,
+        "paused": false,
+        "revoked_versions": [],
+        "artifacts": [
+          {
+            "platform": "linux-amd64",
+            "url": "https://download.libra.tools/libra/releases/v0.30.1/libra-linux-amd64",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 1000000
+          },
+          {
+            "platform": "linux-arm64",
+            "url": "https://download.libra.tools/libra/releases/v0.30.1/libra-linux-arm64",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 1000001
+          },
+          {
+            "platform": "darwin-arm64",
+            "url": "https://download.libra.tools/libra/releases/v0.30.1/libra-darwin-arm64",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 1000002
+          },
+          {
+            "platform": "windows-amd64",
+            "url": "https://download.libra.tools/libra/releases/v0.30.1/libra-windows-amd64",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 1000003
+          }
+        ]
+      },
+      "input": {
+        "publish": {
+          "channel": "beta",
+          "version": "0.30.2",
+          "artifacts": [
+            {
+              "platform": "linux-amd64",
+              "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "size": 2500000
+            },
+            {
+              "platform": "linux-arm64",
+              "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "size": 2500001
+            },
+            {
+              "platform": "darwin-arm64",
+              "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "size": 2500002
+            },
+            {
+              "platform": "windows-amd64",
+              "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "size": 2500003
+            }
+          ]
+        }
+      },
+      "now_seconds": 1786147200,
+      "expected": {
+        "outcome": "rejected",
+        "reason": "channel_mismatch"
+      },
+      "evidence": "tests/unit/release-manifest-transitions.test.ts :: publish rejects cross-channel transitions and invalid channels"
+    },
+    {
+      "id": "stable-publish-reject-beta-pre-state",
+      "operation": "publish",
+      "description": "Cross-channel negative vector: publishing stable on top of a beta pre_state is rejected with channel_mismatch",
+      "pre_state": {
+        "channel": "beta",
+        "version": "0.30.1",
+        "control_revision": 2,
+        "published_at": "2026-08-01T00:00:00.000Z",
+        "expires_at": "2026-10-30T00:00:00.000Z",
+        "min_key_generation": 1,
+        "paused": true,
+        "revoked_versions": [
+          "0.30.0"
+        ],
+        "artifacts": [
+          {
+            "platform": "linux-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-linux-amd64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500000
+          },
+          {
+            "platform": "linux-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-linux-arm64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500001
+          },
+          {
+            "platform": "darwin-arm64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-darwin-arm64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500002
+          },
+          {
+            "platform": "windows-amd64",
+            "url": "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-windows-amd64",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 1500003
+          }
+        ]
+      },
+      "input": {
+        "publish": {
+          "channel": "stable",
+          "version": "0.30.2",
+          "artifacts": [
+            {
+              "platform": "linux-amd64",
+              "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "size": 2000000
+            },
+            {
+              "platform": "linux-arm64",
+              "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "size": 2000001
+            },
+            {
+              "platform": "darwin-arm64",
+              "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "size": 2000002
+            },
+            {
+              "platform": "windows-amd64",
+              "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "size": 2000003
+            }
+          ]
+        }
+      },
+      "now_seconds": 1786147200,
+      "expected": {
+        "outcome": "rejected",
+        "reason": "channel_mismatch"
+      },
+      "evidence": "tests/unit/release-manifest-transitions.test.ts :: publish rejects cross-channel transitions and invalid channels"
+    },
+    {
+      "id": "publish-reject-invalid-channel",
+      "operation": "publish",
+      "description": "Negative vector: an unknown channel outside {stable, beta} is rejected with invalid_channel",
+      "pre_state": null,
+      "input": {
+        "publish": {
+          "channel": "nightly",
+          "version": "0.30.1",
+          "artifacts": [
+            {
+              "platform": "linux-amd64",
+              "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "size": 1000000
+            },
+            {
+              "platform": "linux-arm64",
+              "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "size": 1000001
+            },
+            {
+              "platform": "darwin-arm64",
+              "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "size": 1000002
+            },
+            {
+              "platform": "windows-amd64",
+              "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "size": 1000003
+            }
+          ]
+        }
+      },
+      "now_seconds": 1785542400,
+      "expected": {
+        "outcome": "rejected",
+        "reason": "invalid_channel"
+      },
+      "evidence": "tests/unit/release-manifest-transitions.test.ts :: publish rejects cross-channel transitions and invalid channels"
+    }
+  ]
+}

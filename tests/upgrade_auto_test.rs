@@ -22,6 +22,7 @@ use libra::internal::upgrade::{
         InstallMarker, OFFICIAL_INSTALL_SOURCE, TARGET_BINARY_NAME, official_marker_for_target,
     },
     platform::Platform,
+    settings::UpgradeChannel,
     state::{StateRejection, UpgradeState, evaluate_manifest},
     trusted_keys::{TrustedKey, test_injection},
     txn::{self, CANDIDATE_NAME, OldTarget, TxnError, TxnOutcome},
@@ -139,6 +140,9 @@ fn decision_context<'a>(state: &'a UpgradeState, trust: &'a [TrustedKey]) -> Dec
         platform: Some(Platform::DarwinArm64),
         installed_version: ReleaseVersion::parse("1.0.0").unwrap(),
         installed_at_rfc3339: "2026-07-17T00:00:00Z",
+        expected_channel: UpgradeChannel::Stable,
+        installed_channel: UpgradeChannel::Stable,
+        allow_downgrade: false,
     }
 }
 
@@ -164,6 +168,9 @@ fn upgrade_full_verify_and_decide_installs_newer() {
         platform: Some(Platform::DarwinArm64),
         installed_version: ReleaseVersion::parse("1.0.0").unwrap(),
         installed_at_rfc3339: "2026-07-17T00:00:00Z",
+        expected_channel: UpgradeChannel::Stable,
+        installed_channel: UpgradeChannel::Stable,
+        allow_downgrade: false,
     };
     match decide_from_envelope(&ctx, &env).unwrap() {
         UpgradeDecision::Install(plan) => {
@@ -302,6 +309,9 @@ fn upgrade_windows_is_explicitly_unsupported() {
         platform: Some(Platform::WindowsAmd64),
         installed_version: ReleaseVersion::parse("1.0.0").unwrap(),
         installed_at_rfc3339: "2026-07-17T00:00:00Z",
+        expected_channel: UpgradeChannel::Stable,
+        installed_channel: UpgradeChannel::Stable,
+        allow_downgrade: false,
     };
     assert!(matches!(
         decide_from_envelope(&ctx, &env).unwrap(),
@@ -444,6 +454,7 @@ fn marker_for(version: &str, bytes: &[u8]) -> InstallMarker {
         sha256: hex::encode(sha2::Sha256::digest(bytes)),
         size: bytes.len() as u64,
         manifest_key_id: "test-key-1".into(),
+        channel: Some(UpgradeChannel::Stable),
     }
 }
 
@@ -603,7 +614,10 @@ async fn manual_check_persists_floors_before_offering_the_install() {
     // Floors are already durable, without install() or any decline step.
     let state = read_state(&dir).unwrap();
     assert_eq!(
-        state.max_control_revision, 7,
+        state
+            .channel_state(UpgradeChannel::Stable)
+            .max_control_revision,
+        7,
         "accepted control revision must be durable at Available time"
     );
 }
@@ -650,7 +664,13 @@ async fn manual_install_recheck_honours_a_pause_published_meanwhile() {
         other => panic!("a pause must refuse the stale plan, got {other:?}"),
     }
     // The pause round's floors advanced too.
-    assert_eq!(read_state(&dir).unwrap().max_control_revision, 8);
+    assert_eq!(
+        read_state(&dir)
+            .unwrap()
+            .channel_state(UpgradeChannel::Stable)
+            .max_control_revision,
+        8
+    );
 }
 
 /// With the §A.5 lock held by another process, the manual install reports
@@ -740,4 +760,951 @@ async fn manual_check_maps_paused_and_revoked_to_their_outcomes() {
     .await
     .unwrap();
     assert!(matches!(outcome, ManualCheckOutcome::UpToDate { .. }));
+}
+
+// ── CH-06b: dual-channel CLI switch, downgrade gate, forgery & beta->stable ──
+
+fn channel_payload(
+    channel: UpgradeChannel,
+    version: &str,
+    control: u64,
+    candidate_bytes: &[u8],
+) -> serde_json::Value {
+    channel_payload_with_generation(channel, version, control, 1, candidate_bytes)
+}
+
+fn channel_payload_with_generation(
+    channel: UpgradeChannel,
+    version: &str,
+    control: u64,
+    min_key_generation: u32,
+    candidate_bytes: &[u8],
+) -> serde_json::Value {
+    let sha = hash(candidate_bytes);
+    let size = candidate_bytes.len() as u64;
+    let artifacts: Vec<_> = Platform::RELEASE_MATRIX
+        .iter()
+        .map(|p| {
+            let url = match channel {
+                UpgradeChannel::Stable => {
+                    format!("https://download.libra.tools/libra/releases/v{version}/libra-{p}")
+                }
+                UpgradeChannel::Beta => {
+                    format!("https://download.libra.tools/libra/releases/beta/v{version}/libra-{p}")
+                }
+            };
+            serde_json::json!({
+                "platform": p.as_str(),
+                "url": url,
+                "sha256": sha,
+                "size": size,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "channel": channel.as_str(),
+        "version": version,
+        "control_revision": control,
+        "published_at": "2026-07-01T00:00:00Z",
+        "expires_at": "2026-09-29T00:00:00Z",
+        "min_key_generation": min_key_generation,
+        "paused": false,
+        "revoked_versions": [],
+        "artifacts": artifacts,
+    })
+}
+
+fn seed_official_channel_install(
+    dir: &InstallDir,
+    root: &std::path::Path,
+    platform: Platform,
+    channel: Option<UpgradeChannel>,
+    target_bytes: &[u8],
+) {
+    dir.write_file_atomic(TARGET_BINARY_NAME, target_bytes, 0o755)
+        .unwrap();
+    let marker = InstallMarker {
+        schema_version: 1,
+        installed_at: "2026-07-17T00:00:00Z".into(),
+        install_source: OFFICIAL_INSTALL_SOURCE.into(),
+        platform: platform.as_str().into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        sha256: hash(target_bytes),
+        size: target_bytes.len() as u64,
+        manifest_key_id: "test-key-1".into(),
+        channel,
+    };
+    libra::internal::upgrade::marker::write_marker(dir, &marker).unwrap();
+    assert!(root.join(TARGET_BINARY_NAME).exists());
+}
+
+fn json_output_config() -> libra::utils::output::OutputConfig {
+    libra::utils::output::OutputConfig {
+        json_format: Some(libra::utils::output::JsonFormat::Compact),
+        ..libra::utils::output::OutputConfig::default()
+    }
+}
+
+/// (a) `stable -> beta` same-version switch via CLI + orchestrator updates the
+/// binary, stamps `InstallMarker.channel = Some(Beta)`, and persists
+/// `settings.json` channel = `"beta"` only AFTER post-install probe passes.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn ch06b_stable_to_beta_same_version_switch_persists_channel_after_probe() {
+    use libra::{
+        command::upgrade::{UpgradeArgs, cli_test_hooks},
+        internal::upgrade::{
+            home::LIBRA_HOME_ENV,
+            settings::{UpgradeMode, read_channel, read_mode, write_channel, write_mode},
+        },
+        utils::output::OutputConfig,
+    };
+
+    let trust = install_test_trust();
+    let home = tempfile::tempdir().unwrap();
+    let _env = libra::utils::test::ScopedEnvVar::set(LIBRA_HOME_ENV, home.path());
+    write_mode(UpgradeMode::Manual).unwrap();
+    write_channel(UpgradeChannel::Stable).unwrap();
+
+    let (guard, dir) = owned_dir();
+    let root = guard.path().canonicalize().unwrap();
+    let old_bin = b"#!/bin/sh\n# stable binary\nexit 0\n";
+    let new_bin = b"#!/bin/sh\n# beta binary\nexit 0\n";
+    seed_official_channel_install(
+        &dir,
+        &root,
+        Platform::LinuxAmd64,
+        Some(UpgradeChannel::Stable),
+        old_bin,
+    );
+
+    let same_ver = env!("CARGO_PKG_VERSION");
+    let beta_env = envelope(&channel_payload(UpgradeChannel::Beta, same_ver, 3, new_bin));
+
+    let outcome = manual_test_hooks::manual_check_from_parts_for_channel(
+        &root,
+        Platform::LinuxAmd64,
+        &beta_env,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+        UpgradeChannel::Beta,
+        true,
+        false,
+    )
+    .await
+    .expect("same-version stable -> beta switch must be offered");
+    assert!(matches!(outcome, ManualCheckOutcome::Available(_)));
+
+    // Before install commits, settings.json must remain stable.
+    assert_eq!(read_channel().unwrap(), Some(UpgradeChannel::Stable));
+
+    let beta_env_for_install = beta_env.clone();
+    let trust_for_install = trust.clone();
+    let candidate = new_bin.to_vec();
+    let stdout = cli_test_hooks::run_upgrade_outcome(
+        UpgradeArgs {
+            check: false,
+            yes: true,
+            channel: Some(UpgradeChannel::Beta),
+            allow_downgrade: false,
+        },
+        &OutputConfig::default(),
+        UpgradeChannel::Stable,
+        UpgradeChannel::Beta,
+        outcome,
+        false,
+        |_| panic!("--yes must not prompt"),
+        move |upgrade| {
+            Box::pin(async move {
+                manual_test_hooks::install_with_envelope_and_candidate(
+                    upgrade,
+                    &beta_env_for_install,
+                    Some(GOOD_DATE),
+                    GOOD_DATE,
+                    candidate,
+                    &trust_for_install,
+                )
+                .await
+            })
+        },
+    )
+    .await
+    .expect("stable -> beta install must succeed");
+
+    assert!(
+        stdout.contains("channel: stable -> beta"),
+        "human output must show channel transition: {stdout}"
+    );
+    assert!(
+        !stdout.contains("libra-migrate --to sqlite"),
+        "stable -> beta must not emit beta->stable migration warning: {stdout}"
+    );
+
+    // Binary updated, marker channel stamped, settings.json persisted preserving mode.
+    assert_eq!(
+        dir.read_file(TARGET_BINARY_NAME).unwrap().as_deref(),
+        Some(&new_bin[..])
+    );
+    let marker = official_marker_for_target(&dir, Platform::LinuxAmd64.as_str())
+        .unwrap()
+        .expect("official marker must exist");
+    assert_eq!(marker.channel, Some(UpgradeChannel::Beta));
+    assert_eq!(read_channel().unwrap(), Some(UpgradeChannel::Beta));
+    assert_eq!(read_mode().unwrap(), Some(UpgradeMode::Manual));
+}
+
+/// (b) Cross-channel downgrade blocked by default (target version < installed
+/// version without `--allow-downgrade`) fails closed and leaves `settings.json`
+/// untouched.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn ch06b_cross_channel_downgrade_blocked_by_default_preserves_settings() {
+    use libra::{
+        command::upgrade::manual_error_to_cli,
+        internal::upgrade::{
+            home::LIBRA_HOME_ENV,
+            orchestrator::ManualUpgradeError,
+            settings::{UpgradeMode, read_channel, write_channel, write_mode},
+        },
+        utils::error::StableErrorCode,
+    };
+
+    let trust = install_test_trust();
+    let home = tempfile::tempdir().unwrap();
+    let _env = libra::utils::test::ScopedEnvVar::set(LIBRA_HOME_ENV, home.path());
+    write_mode(UpgradeMode::Auto).unwrap();
+    write_channel(UpgradeChannel::Stable).unwrap();
+
+    let (guard, dir) = owned_dir();
+    let root = guard.path().canonicalize().unwrap();
+    let old_bin = b"#!/bin/sh\nexit 0\n";
+    seed_official_channel_install(
+        &dir,
+        &root,
+        Platform::LinuxAmd64,
+        Some(UpgradeChannel::Stable),
+        old_bin,
+    );
+
+    // 0.0.1 is strictly older than CARGO_PKG_VERSION.
+    let older_beta_env = envelope(&channel_payload(UpgradeChannel::Beta, "0.0.1", 4, old_bin));
+    let err = manual_test_hooks::manual_check_from_parts_for_channel(
+        &root,
+        Platform::LinuxAmd64,
+        &older_beta_env,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+        UpgradeChannel::Beta,
+        true,
+        false,
+    )
+    .await
+    .err()
+    .expect("cross-channel downgrade without --allow-downgrade must fail closed");
+    assert!(matches!(
+        err,
+        ManualUpgradeError::CrossChannelDowngradeBlocked {
+            installed_channel: UpgradeChannel::Stable,
+            target_channel: UpgradeChannel::Beta,
+            manifest: ReleaseVersion(0, 0, 1),
+            ..
+        }
+    ));
+    let cli_err = manual_error_to_cli("upgrade check failed", err);
+    assert_eq!(
+        cli_err.stable_code(),
+        StableErrorCode::ConflictOperationBlocked
+    );
+    assert!(
+        cli_err.message().contains("--allow-downgrade"),
+        "error must explain --allow-downgrade: {}",
+        cli_err.message()
+    );
+    // settings.json channel remains untouched.
+    assert_eq!(read_channel().unwrap(), Some(UpgradeChannel::Stable));
+}
+
+/// (c) Cross-channel downgrade permitted with `--channel <other> --allow-downgrade`
+/// (interactive confirmation warns prominently and defaults to No; `-y` installs),
+/// AND still respects target-channel `max_seen` and global `generation_floor`.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn ch06b_cross_channel_downgrade_with_flag_warns_installs_and_enforces_floors() {
+    use libra::{
+        command::upgrade::{UpgradeArgs, cli_test_hooks},
+        internal::upgrade::{
+            home::LIBRA_HOME_ENV,
+            orchestrator::ManualUpgradeError,
+            settings::{UpgradeMode, read_channel, write_channel, write_mode},
+            state::{StateRejection, write_state},
+        },
+        utils::output::OutputConfig,
+    };
+
+    let trust = install_test_trust();
+    let home = tempfile::tempdir().unwrap();
+    let _env = libra::utils::test::ScopedEnvVar::set(LIBRA_HOME_ENV, home.path());
+    write_mode(UpgradeMode::Manual).unwrap();
+    write_channel(UpgradeChannel::Stable).unwrap();
+
+    let (guard, dir) = owned_dir();
+    let root = guard.path().canonicalize().unwrap();
+    let old_bin = b"#!/bin/sh\n# stable\nexit 0\n";
+    let older_beta_bin = b"#!/bin/sh\n# beta 0.0.2\nexit 0\n";
+    seed_official_channel_install(
+        &dir,
+        &root,
+        Platform::LinuxAmd64,
+        Some(UpgradeChannel::Stable),
+        old_bin,
+    );
+
+    let older_beta_env = envelope(&channel_payload(
+        UpgradeChannel::Beta,
+        "0.0.2",
+        5,
+        older_beta_bin,
+    ));
+
+    // Interactive prompt warns about downgrade and defaults to No; declining keeps settings stable.
+    let outcome_decline = manual_test_hooks::manual_check_from_parts_for_channel(
+        &root,
+        Platform::LinuxAmd64,
+        &older_beta_env,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+        UpgradeChannel::Beta,
+        true,
+        true,
+    )
+    .await
+    .expect("allow_downgrade=true must allow check");
+    let mut saw_downgrade_prompt = false;
+    let declined_out = cli_test_hooks::run_upgrade_outcome(
+        UpgradeArgs {
+            check: false,
+            yes: false,
+            channel: Some(UpgradeChannel::Beta),
+            allow_downgrade: true,
+        },
+        &OutputConfig::default(),
+        UpgradeChannel::Stable,
+        UpgradeChannel::Beta,
+        outcome_decline,
+        true,
+        |prompt| {
+            saw_downgrade_prompt = true;
+            assert!(
+                !prompt.default_yes,
+                "downgrade confirmation prompt must default to No"
+            );
+            let joined = prompt.lines.join("\n");
+            assert!(joined.contains("VERSION DOWNGRADE"), "{joined}");
+            assert!(
+                joined.contains(&format!("v{} -> v0.0.2", env!("CARGO_PKG_VERSION"))),
+                "{joined}"
+            );
+            Ok(false)
+        },
+        |_| panic!("declined downgrade must not install"),
+    )
+    .await
+    .expect("declining returns Ok");
+    assert!(saw_downgrade_prompt);
+    assert!(declined_out.contains("upgrade cancelled"), "{declined_out}");
+    assert_eq!(read_channel().unwrap(), Some(UpgradeChannel::Stable));
+
+    // Accepting with `-y` installs v0.0.2, updates marker & settings.json.
+    let outcome_install = manual_test_hooks::manual_check_from_parts_for_channel(
+        &root,
+        Platform::LinuxAmd64,
+        &older_beta_env,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+        UpgradeChannel::Beta,
+        true,
+        true,
+    )
+    .await
+    .expect("check succeeds");
+    let env_clone = older_beta_env.clone();
+    let trust_clone = trust.clone();
+    let candidate = older_beta_bin.to_vec();
+    let installed_out = cli_test_hooks::run_upgrade_outcome(
+        UpgradeArgs {
+            check: false,
+            yes: true,
+            channel: Some(UpgradeChannel::Beta),
+            allow_downgrade: true,
+        },
+        &OutputConfig::default(),
+        UpgradeChannel::Stable,
+        UpgradeChannel::Beta,
+        outcome_install,
+        false,
+        |_| panic!("--yes must not prompt"),
+        move |upgrade| {
+            Box::pin(async move {
+                manual_test_hooks::install_with_envelope_and_candidate(
+                    upgrade,
+                    &env_clone,
+                    Some(GOOD_DATE),
+                    GOOD_DATE,
+                    candidate,
+                    &trust_clone,
+                )
+                .await
+            })
+        },
+    )
+    .await
+    .expect("downgrade install with -y must succeed");
+    assert!(
+        installed_out.contains("downgraded and switched to v0.0.2 (channel: stable -> beta)"),
+        "{installed_out}"
+    );
+    assert_eq!(read_channel().unwrap(), Some(UpgradeChannel::Beta));
+    let marker = official_marker_for_target(&dir, Platform::LinuxAmd64.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(marker.channel, Some(UpgradeChannel::Beta));
+    assert_eq!(marker.version, "0.0.2");
+
+    // Still subject to target-channel anti-rollback (`max_seen`): a beta v0.0.1
+    // envelope is rejected because beta slot already saw v0.0.2!
+    let (guard2, dir2) = owned_dir();
+    let root2 = guard2.path().canonicalize().unwrap();
+    seed_official_channel_install(
+        &dir2,
+        &root2,
+        Platform::LinuxAmd64,
+        Some(UpgradeChannel::Stable),
+        old_bin,
+    );
+    let mut seeded_state = UpgradeState::default();
+    seeded_state
+        .channel_state_mut(UpgradeChannel::Beta)
+        .max_seen = Some("0.0.2".into());
+    write_state(&dir2, &seeded_state).unwrap();
+    let even_older_beta = envelope(&channel_payload(UpgradeChannel::Beta, "0.0.1", 6, old_bin));
+    let err_slot = manual_test_hooks::manual_check_from_parts_for_channel(
+        &root2,
+        Platform::LinuxAmd64,
+        &even_older_beta,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+        UpgradeChannel::Beta,
+        true,
+        true,
+    )
+    .await
+    .err()
+    .expect("target channel max_seen must still block rollback");
+    assert!(matches!(
+        err_slot,
+        ManualUpgradeError::Verify(FlowError::State(StateRejection::VersionRollback { .. }))
+    ));
+
+    // And still subject to global `generation_floor`!
+    let mut gen_state = UpgradeState {
+        generation_floor: 2,
+        ..Default::default()
+    };
+    gen_state.channel_state_mut(UpgradeChannel::Beta).max_seen = None;
+    write_state(&dir2, &gen_state).unwrap();
+    let err_gen = manual_test_hooks::manual_check_from_parts_for_channel(
+        &root2,
+        Platform::LinuxAmd64,
+        &older_beta_env,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+        UpgradeChannel::Beta,
+        true,
+        true,
+    )
+    .await
+    .err()
+    .expect("global generation_floor must still block lower-gen signer");
+    assert!(matches!(
+        err_gen,
+        ManualUpgradeError::Verify(FlowError::State(
+            StateRejection::SignerGenerationBelowFloor { .. }
+        ))
+    ));
+}
+
+/// (d) `--allow-downgrade` without `--channel`, or with same-channel `--channel`,
+/// or invalid/padded `--channel` values fail closed with `LBR-CLI-002` (exit 129)
+/// across the real `libra` CLI process boundary.
+#[test]
+fn ch06b_cli_allow_downgrade_and_invalid_channel_fail_closed_with_exit_129() {
+    let exe = env!("CARGO_BIN_EXE_libra");
+    let home = tempfile::tempdir().unwrap();
+
+    // 1. --allow-downgrade without --channel -> LBR-CLI-002, exit 129.
+    let out = Command::new(exe)
+        .args(["upgrade", "--allow-downgrade"])
+        .env("LIBRA_HOME", home.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(129));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(combined.contains("LBR-CLI-002"), "got: {combined}");
+
+    // 2. --channel stable --allow-downgrade when already on stable -> LBR-CLI-002, exit 129.
+    let out_same = Command::new(exe)
+        .args(["upgrade", "--channel", "stable", "--allow-downgrade"])
+        .env("LIBRA_HOME", home.path())
+        .output()
+        .unwrap();
+    assert_eq!(out_same.status.code(), Some(129));
+    let combined_same = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out_same.stdout),
+        String::from_utf8_lossy(&out_same.stderr)
+    );
+    assert!(
+        combined_same.contains("LBR-CLI-002"),
+        "got: {combined_same}"
+    );
+
+    // 3. Official install on `beta` (copied real binary + beta marker):
+    //    --channel beta --allow-downgrade -> LBR-CLI-002, exit 129!
+    if let Some(current_platform) = Platform::current() {
+        let (install_guard, install_dir) = owned_dir();
+        let install_root = install_guard.path().canonicalize().unwrap();
+        let bin_bytes = std::fs::read(exe).unwrap();
+        seed_official_channel_install(
+            &install_dir,
+            &install_root,
+            current_platform,
+            Some(UpgradeChannel::Beta),
+            &bin_bytes,
+        );
+        let copied_exe = install_root.join(TARGET_BINARY_NAME);
+        let out_beta_same = Command::new(&copied_exe)
+            .args(["upgrade", "--channel", "beta", "--allow-downgrade"])
+            .env("LIBRA_HOME", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_beta_same.status.code(),
+            Some(129),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_beta_same.stderr)
+        );
+        let combined_beta = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out_beta_same.stdout),
+            String::from_utf8_lossy(&out_beta_same.stderr)
+        );
+        assert!(
+            combined_beta.contains("LBR-CLI-002"),
+            "got: {combined_beta}"
+        );
+    }
+
+    // 4. Unknown or whitespace-padded --channel rejected with exit 129 / LBR-CLI-002.
+    for bad in ["nightly", " beta ", "stable\n", ""] {
+        let out_bad = Command::new(exe)
+            .args(["upgrade", "--channel", bad])
+            .env("LIBRA_HOME", home.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_bad.status.code(),
+            Some(129),
+            "bad channel {bad:?} must exit 129"
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out_bad.stdout),
+            String::from_utf8_lossy(&out_bad.stderr)
+        );
+        assert!(text.contains("LBR-CLI-002"), "bad channel {bad:?}: {text}");
+    }
+}
+
+/// (e) Rollback on verify/pre-probe/post-probe failure preserves original
+/// `settings.json` channel, original binary, and original `InstallMarker.channel`.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn ch06b_rollback_on_probe_or_verify_failure_preserves_settings_channel() {
+    use libra::internal::upgrade::{
+        home::LIBRA_HOME_ENV,
+        settings::{UpgradeMode, read_channel, read_mode, write_channel, write_mode},
+    };
+
+    let trust = install_test_trust();
+    let home = tempfile::tempdir().unwrap();
+    let _env = libra::utils::test::ScopedEnvVar::set(LIBRA_HOME_ENV, home.path());
+    write_mode(UpgradeMode::Auto).unwrap();
+    write_channel(UpgradeChannel::Stable).unwrap();
+
+    let old_bin = b"#!/bin/sh\n# original stable\nexit 0\n";
+    // Passes pre-install probe ($3 == "pre-install"), fails post-install ($3 == "post-install").
+    let failing_post_bin =
+        b"#!/bin/sh\nif [ \"$3\" = \"post-install\" ]; then exit 1; fi\nexit 0\n";
+    let same_ver = env!("CARGO_PKG_VERSION");
+
+    let (guard, dir) = owned_dir();
+    let root = guard.path().canonicalize().unwrap();
+    seed_official_channel_install(
+        &dir,
+        &root,
+        Platform::LinuxAmd64,
+        Some(UpgradeChannel::Stable),
+        old_bin,
+    );
+    let beta_env = envelope(&channel_payload(
+        UpgradeChannel::Beta,
+        same_ver,
+        5,
+        failing_post_bin,
+    ));
+    let ManualCheckOutcome::Available(upgrade) =
+        manual_test_hooks::manual_check_from_parts_for_channel(
+            &root,
+            Platform::LinuxAmd64,
+            &beta_env,
+            Some(GOOD_DATE),
+            GOOD_DATE,
+            &trust,
+            UpgradeChannel::Beta,
+            true,
+            false,
+        )
+        .await
+        .expect("check ok")
+    else {
+        panic!("expected Available");
+    };
+
+    let report = manual_test_hooks::install_with_envelope_and_candidate(
+        *upgrade,
+        &beta_env,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        failing_post_bin.to_vec(),
+        &trust,
+    )
+    .await
+    .expect("post-probe failure maps to RolledBack");
+    assert_eq!(report, ManualInstallReport::RolledBack);
+
+    // Original binary, marker channel, and settings.json (channel + mode) preserved!
+    assert_eq!(
+        dir.read_file(TARGET_BINARY_NAME).unwrap().as_deref(),
+        Some(&old_bin[..])
+    );
+    let restored = official_marker_for_target(&dir, Platform::LinuxAmd64.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.channel, Some(UpgradeChannel::Stable));
+    assert_eq!(read_channel().unwrap(), Some(UpgradeChannel::Stable));
+    assert_eq!(read_mode().unwrap(), Some(UpgradeMode::Auto));
+}
+
+/// (f) Cross-channel forged manifest (e.g. `stable` manifest returned for a
+/// `beta` channel request, or `beta` manifest returned for a `stable` request)
+/// fails closed and leaves `settings.json` untouched.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn ch06b_cross_channel_forged_manifest_fails_closed() {
+    use libra::internal::upgrade::{
+        home::LIBRA_HOME_ENV,
+        manifest::ManifestError,
+        orchestrator::ManualUpgradeError,
+        settings::{read_channel, write_channel},
+    };
+
+    let trust = install_test_trust();
+    let home = tempfile::tempdir().unwrap();
+    let _env = libra::utils::test::ScopedEnvVar::set(LIBRA_HOME_ENV, home.path());
+    write_channel(UpgradeChannel::Stable).unwrap();
+
+    let (guard, dir) = owned_dir();
+    let root = guard.path().canonicalize().unwrap();
+    let bin = b"#!/bin/sh\nexit 0\n";
+    seed_official_channel_install(
+        &dir,
+        &root,
+        Platform::LinuxAmd64,
+        Some(UpgradeChannel::Stable),
+        bin,
+    );
+
+    // Request beta, serve a validly-signed stable manifest -> must fail closed.
+    let stable_env = envelope(&channel_payload(UpgradeChannel::Stable, "99.0.0", 7, bin));
+    let err = manual_test_hooks::manual_check_from_parts_for_channel(
+        &root,
+        Platform::LinuxAmd64,
+        &stable_env,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+        UpgradeChannel::Beta,
+        true,
+        false,
+    )
+    .await
+    .err()
+    .expect("stable manifest returned for beta request must fail closed");
+    assert!(matches!(
+        err,
+        ManualUpgradeError::Verify(FlowError::Manifest(ManifestError::PayloadInvalid(_)))
+    ));
+    assert_eq!(read_channel().unwrap(), Some(UpgradeChannel::Stable));
+
+    // Reverse: request stable, serve a validly-signed beta manifest -> must fail closed.
+    let beta_env = envelope(&channel_payload(UpgradeChannel::Beta, "99.0.0", 7, bin));
+    let err_rev = manual_test_hooks::manual_check_from_parts_for_channel(
+        &root,
+        Platform::LinuxAmd64,
+        &beta_env,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+        UpgradeChannel::Stable,
+        true,
+        false,
+    )
+    .await
+    .err()
+    .expect("beta manifest returned for stable request must fail closed");
+    assert!(matches!(
+        err_rev,
+        ManualUpgradeError::Verify(FlowError::Manifest(ManifestError::PayloadInvalid(_)))
+    ));
+    assert_eq!(read_channel().unwrap(), Some(UpgradeChannel::Stable));
+}
+
+/// (g) `beta -> stable` switch surfaces `libra-migrate --to sqlite` guidance in
+/// `--check`, confirmation prompt, and completion output, AND `--json` includes
+/// `channel`, `current_channel`, and `target_channel` alongside existing keys.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn ch06b_beta_to_stable_surfaces_migration_guidance_and_json_channel_fields() {
+    use libra::{
+        command::upgrade::{UpgradeArgs, cli_test_hooks},
+        internal::upgrade::{
+            home::LIBRA_HOME_ENV,
+            settings::{read_channel, write_channel},
+        },
+        utils::output::OutputConfig,
+    };
+
+    let trust = install_test_trust();
+    let home = tempfile::tempdir().unwrap();
+    let _env = libra::utils::test::ScopedEnvVar::set(LIBRA_HOME_ENV, home.path());
+    write_channel(UpgradeChannel::Beta).unwrap();
+
+    // 1. Real CLI `--json upgrade --check --channel stable` emits channel fields
+    //    and preserves backward-compatible status/installed/latest keys.
+    let exe = env!("CARGO_BIN_EXE_libra");
+    let cli_json = Command::new(exe)
+        .args(["--json", "upgrade", "--check", "--channel", "stable"])
+        .env("LIBRA_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        cli_json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_json.stderr)
+    );
+    let parsed_cli: serde_json::Value =
+        serde_json::from_slice(&cli_json.stdout).expect("valid JSON envelope");
+    assert_eq!(parsed_cli["ok"], true);
+    assert_eq!(parsed_cli["command"], "upgrade");
+    assert!(parsed_cli["data"].get("status").is_some());
+    assert!(parsed_cli["data"].get("installed").is_some());
+    assert!(parsed_cli["data"].get("latest").is_some());
+    assert_eq!(parsed_cli["data"]["channel"], "stable");
+    assert_eq!(parsed_cli["data"]["current_channel"], "beta");
+    assert_eq!(parsed_cli["data"]["target_channel"], "stable");
+
+    // 2. Full `beta -> stable` check (human & JSON), confirmation prompt, and install.
+    let (guard, dir) = owned_dir();
+    let root = guard.path().canonicalize().unwrap();
+    let beta_bin = b"#!/bin/sh\n# beta\nexit 0\n";
+    let stable_bin = b"#!/bin/sh\n# stable\nexit 0\n";
+    seed_official_channel_install(
+        &dir,
+        &root,
+        Platform::LinuxAmd64,
+        Some(UpgradeChannel::Beta),
+        beta_bin,
+    );
+    let same_ver = env!("CARGO_PKG_VERSION");
+    let stable_env = envelope(&channel_payload(
+        UpgradeChannel::Stable,
+        same_ver,
+        4,
+        stable_bin,
+    ));
+
+    // --check human output includes channel transition and `libra-migrate --to sqlite`.
+    let check_outcome = manual_test_hooks::manual_check_from_parts_for_channel(
+        &root,
+        Platform::LinuxAmd64,
+        &stable_env,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+        UpgradeChannel::Stable,
+        true,
+        false,
+    )
+    .await
+    .expect("beta -> stable check must succeed");
+    let check_human = cli_test_hooks::run_upgrade_outcome(
+        UpgradeArgs {
+            check: true,
+            yes: false,
+            channel: Some(UpgradeChannel::Stable),
+            allow_downgrade: false,
+        },
+        &OutputConfig::default(),
+        UpgradeChannel::Beta,
+        UpgradeChannel::Stable,
+        check_outcome,
+        false,
+        |_| panic!("--check must not prompt"),
+        |_| panic!("--check must not install"),
+    )
+    .await
+    .expect("human check ok");
+    assert!(
+        check_human.contains("channel: beta -> stable"),
+        "{check_human}"
+    );
+    assert!(
+        check_human.contains("libra-migrate --to sqlite"),
+        "human --check must warn about Redb migration: {check_human}"
+    );
+
+    // --check --json output includes channel fields + migration_warning cleanly.
+    let check_json_outcome = manual_test_hooks::manual_check_from_parts_for_channel(
+        &root,
+        Platform::LinuxAmd64,
+        &stable_env,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+        UpgradeChannel::Stable,
+        true,
+        false,
+    )
+    .await
+    .expect("check ok");
+    let check_json_raw = cli_test_hooks::run_upgrade_outcome(
+        UpgradeArgs {
+            check: true,
+            yes: false,
+            channel: Some(UpgradeChannel::Stable),
+            allow_downgrade: false,
+        },
+        &json_output_config(),
+        UpgradeChannel::Beta,
+        UpgradeChannel::Stable,
+        check_json_outcome,
+        false,
+        |_| panic!("--check must not prompt"),
+        |_| panic!("--check must not install"),
+    )
+    .await
+    .expect("json check ok");
+    let check_json: serde_json::Value = serde_json::from_str(&check_json_raw).unwrap();
+    assert_eq!(check_json["data"]["status"], "available");
+    assert_eq!(check_json["data"]["installed"], same_ver);
+    assert_eq!(check_json["data"]["latest"], same_ver);
+    assert_eq!(check_json["data"]["channel"], "stable");
+    assert_eq!(check_json["data"]["current_channel"], "beta");
+    assert_eq!(check_json["data"]["target_channel"], "stable");
+    assert!(
+        check_json["data"]["migration_warning"]
+            .as_str()
+            .unwrap()
+            .contains("libra-migrate --to sqlite")
+    );
+
+    // Interactive install: confirmation prompt AND completion output both surface
+    // `libra-migrate --to sqlite`, and settings.json updates to `stable`.
+    let install_outcome = manual_test_hooks::manual_check_from_parts_for_channel(
+        &root,
+        Platform::LinuxAmd64,
+        &stable_env,
+        Some(GOOD_DATE),
+        GOOD_DATE,
+        &trust,
+        UpgradeChannel::Stable,
+        true,
+        false,
+    )
+    .await
+    .expect("check ok");
+    let env_clone = stable_env.clone();
+    let trust_clone = trust.clone();
+    let candidate = stable_bin.to_vec();
+    let mut prompt_warned = false;
+    let install_out = cli_test_hooks::run_upgrade_outcome(
+        UpgradeArgs {
+            check: false,
+            yes: false,
+            channel: Some(UpgradeChannel::Stable),
+            allow_downgrade: false,
+        },
+        &OutputConfig::default(),
+        UpgradeChannel::Beta,
+        UpgradeChannel::Stable,
+        install_outcome,
+        true,
+        |prompt| {
+            let text = prompt.lines.join("\n");
+            assert!(text.contains("channel: beta -> stable"), "{text}");
+            assert!(text.contains("libra-migrate --to sqlite"), "{text}");
+            prompt_warned = true;
+            Ok(true)
+        },
+        move |upgrade| {
+            Box::pin(async move {
+                manual_test_hooks::install_with_envelope_and_candidate(
+                    upgrade,
+                    &env_clone,
+                    Some(GOOD_DATE),
+                    GOOD_DATE,
+                    candidate,
+                    &trust_clone,
+                )
+                .await
+            })
+        },
+    )
+    .await
+    .expect("beta -> stable install must succeed");
+    assert!(prompt_warned);
+    assert!(
+        install_out.contains("switched to") && install_out.contains("channel: beta -> stable"),
+        "{install_out}"
+    );
+    // Both the prompt section and completion section contain `libra-migrate --to sqlite`.
+    assert!(
+        install_out.matches("libra-migrate --to sqlite").count() >= 2,
+        "expected migration guidance in both prompt and completion output: {install_out}"
+    );
+    assert_eq!(read_channel().unwrap(), Some(UpgradeChannel::Stable));
+    let marker = official_marker_for_target(&dir, Platform::LinuxAmd64.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(marker.channel, Some(UpgradeChannel::Stable));
 }

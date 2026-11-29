@@ -22,6 +22,7 @@ use sha2::Digest as _;
 use super::{
     lock::{EntryKind, InstallDir, InstallDirError},
     marker::{InstallMarker, MARKER_FILE_NAME, TARGET_BINARY_NAME, write_marker},
+    settings::UpgradeChannel,
     state::{StateStoreError, UpgradeState, merge_acceptance_floors, read_state, write_state},
 };
 
@@ -283,6 +284,7 @@ fn finish_abort_absent(dir: &InstallDir, txn: &Txn) -> Result<TxnOutcome, TxnErr
 /// by a higher persisted generation/control floor).
 fn default_fence(
     dir: &InstallDir,
+    target_channel: UpgradeChannel,
     txn_state: &UpgradeState,
 ) -> Result<Option<super::lock::UpgradeLock>, TxnError> {
     let mut guard = None;
@@ -301,7 +303,8 @@ fn default_fence(
     };
     let current = read_state(dir).map_err(|e| TxnError::State(e.to_string()))?;
     if current.generation_floor > txn_state.generation_floor
-        || current.max_control_revision > txn_state.max_control_revision
+        || current.channel_state(target_channel).max_control_revision
+            > txn_state.channel_state(target_channel).max_control_revision
     {
         return Ok(None);
     }
@@ -333,9 +336,10 @@ fn probe_and_resolve(
         // unconditional commit. A fence ERROR (lock/state unreadable) must
         // not strand the transaction in CandidateInstalled: roll back FIRST
         // so the previous binary is restored, then surface the error.
+        let target_channel = txn.marker.effective_channel();
         let fence_result = match commit_fence {
             Some(fence) => fence(dir),
-            None => default_fence(dir, &txn.new_state),
+            None => default_fence(dir, target_channel, &txn.new_state),
         };
         let vetoed = match fence_result {
             Ok(Some(guard)) => {
@@ -580,7 +584,11 @@ mod tests {
         hex::encode(sha2::Sha256::digest(bytes))
     }
 
-    fn marker_for(version: &str, bytes: &[u8]) -> InstallMarker {
+    fn marker_for_channel(
+        version: &str,
+        bytes: &[u8],
+        channel: Option<UpgradeChannel>,
+    ) -> InstallMarker {
         InstallMarker {
             schema_version: 1,
             installed_at: "2026-07-17T00:00:00Z".into(),
@@ -590,7 +598,12 @@ mod tests {
             sha256: hash(bytes),
             size: bytes.len() as u64,
             manifest_key_id: "test-key-1".into(),
+            channel,
         }
+    }
+
+    fn marker_for(version: &str, bytes: &[u8]) -> InstallMarker {
+        marker_for_channel(version, bytes, Some(UpgradeChannel::Stable))
     }
 
     fn pass() -> Box<PostProbe<'static>> {
@@ -665,8 +678,9 @@ mod tests {
     }
 
     /// With no custom fence, the DEFAULT policy check still vetoes a
-    /// transaction superseded by a higher persisted control floor — this is
-    /// the crash-recovery guarantee for the CandidateInstalled window.
+    /// transaction superseded by a higher persisted control floor on the SAME
+    /// channel — this is the crash-recovery guarantee for the
+    /// CandidateInstalled window.
     #[test]
     fn default_fence_vetoes_a_superseded_transaction() {
         let (_g, d) = dir();
@@ -674,16 +688,16 @@ mod tests {
             .expect("test fixture operation should succeed");
         d.write_file_atomic(CANDIDATE_NAME, b"NEW", 0o755)
             .expect("test fixture operation should succeed");
-        // A concurrent control decision already persisted revision 9.
-        let newer = UpgradeState {
-            max_control_revision: 9,
-            ..UpgradeState::default()
-        };
+        // A concurrent control decision already persisted revision 9 on stable.
+        let mut newer = UpgradeState::default();
+        newer
+            .channel_state_mut(UpgradeChannel::Stable)
+            .max_control_revision = 9;
         write_state(&d, &newer).expect("test fixture operation should succeed");
-        let txn_state = UpgradeState {
-            max_control_revision: 7,
-            ..UpgradeState::default()
-        };
+        let mut txn_state = UpgradeState::default();
+        txn_state
+            .channel_state_mut(UpgradeChannel::Stable)
+            .max_control_revision = 7;
         let out = run_install(
             &d,
             OldTarget::Present {
@@ -704,6 +718,149 @@ mod tests {
             .expect("test fixture operation should succeed")
             .expect("target present");
         assert_eq!(restored, b"OLD");
+    }
+
+    /// CH-05b: concurrent control-revision advance on the SAME channel vetoes a
+    /// stale transaction, whereas a higher `max_control_revision` on the OTHER
+    /// channel does NOT falsely veto it; a higher global `generation_floor`
+    /// STILL vetoes regardless of channel.
+    #[test]
+    fn per_channel_commit_fence_isolates_control_revisions_but_enforces_global_generation_floor() {
+        // (1) Same-channel (beta) higher control_revision vetoes a stale beta commit.
+        {
+            let (_g, d) = dir();
+            d.write_file_atomic(TARGET_BINARY_NAME, b"OLD", 0o755)
+                .expect("write target");
+            d.write_file_atomic(CANDIDATE_NAME, b"NEW", 0o755)
+                .expect("write candidate");
+            let mut concurrent = UpgradeState::default();
+            concurrent
+                .channel_state_mut(UpgradeChannel::Beta)
+                .max_control_revision = 15;
+            write_state(&d, &concurrent).expect("write concurrent beta state");
+
+            let mut txn_state = UpgradeState::default();
+            txn_state
+                .channel_state_mut(UpgradeChannel::Beta)
+                .max_control_revision = 10;
+            let out = run_install(
+                &d,
+                OldTarget::Present {
+                    hash: hash(b"OLD"),
+                    marker_snapshot: None,
+                },
+                "2.0.0",
+                &hash(b"NEW"),
+                marker_for_channel("2.0.0", b"NEW", Some(UpgradeChannel::Beta)),
+                txn_state,
+                &pass(),
+                None,
+            )
+            .expect("run_install");
+            assert_eq!(out, TxnOutcome::RolledBack);
+            assert_eq!(
+                d.read_file(TARGET_BINARY_NAME).expect("read").as_deref(),
+                Some(&b"OLD"[..])
+            );
+        }
+
+        // (2) Higher control_revision on the OTHER channel (stable rev=50) does
+        //     NOT falsely veto a beta transaction at beta rev=3 (nor vice versa).
+        for (txn_ch, other_ch) in [
+            (UpgradeChannel::Beta, UpgradeChannel::Stable),
+            (UpgradeChannel::Stable, UpgradeChannel::Beta),
+        ] {
+            let (_g, d) = dir();
+            d.write_file_atomic(TARGET_BINARY_NAME, b"OLD", 0o755)
+                .expect("write target");
+            d.write_file_atomic(CANDIDATE_NAME, b"NEW", 0o755)
+                .expect("write candidate");
+            let mut concurrent = UpgradeState {
+                generation_floor: 1,
+                ..UpgradeState::default()
+            };
+            concurrent.channel_state_mut(other_ch).max_control_revision = 50;
+            concurrent.channel_state_mut(txn_ch).max_control_revision = 2;
+            write_state(&d, &concurrent).expect("write other-channel state");
+
+            let mut txn_state = UpgradeState {
+                generation_floor: 1,
+                ..UpgradeState::default()
+            };
+            txn_state.channel_state_mut(txn_ch).max_control_revision = 3;
+            let out = run_install(
+                &d,
+                OldTarget::Present {
+                    hash: hash(b"OLD"),
+                    marker_snapshot: None,
+                },
+                "2.0.0",
+                &hash(b"NEW"),
+                marker_for_channel("2.0.0", b"NEW", Some(txn_ch)),
+                txn_state,
+                &pass(),
+                None,
+            )
+            .expect("run_install");
+            assert_eq!(
+                out,
+                TxnOutcome::Installed,
+                "higher max_control_revision on {other_ch} must not veto {txn_ch}"
+            );
+            assert_eq!(
+                d.read_file(TARGET_BINARY_NAME).expect("read").as_deref(),
+                Some(&b"NEW"[..])
+            );
+            let marker = official_marker_for_target(&d, "darwin-arm64")
+                .expect("read marker")
+                .expect("official marker");
+            assert_eq!(marker.channel, Some(txn_ch));
+        }
+
+        // (3) Higher global generation_floor STILL vetoes even when only the
+        //     other channel advanced it.
+        {
+            let (_g, d) = dir();
+            d.write_file_atomic(TARGET_BINARY_NAME, b"OLD", 0o755)
+                .expect("write target");
+            d.write_file_atomic(CANDIDATE_NAME, b"NEW", 0o755)
+                .expect("write candidate");
+            let mut concurrent = UpgradeState {
+                generation_floor: 4,
+                ..UpgradeState::default()
+            };
+            concurrent
+                .channel_state_mut(UpgradeChannel::Stable)
+                .max_control_revision = 20;
+            write_state(&d, &concurrent).expect("write higher global generation");
+
+            let mut txn_state = UpgradeState {
+                generation_floor: 2,
+                ..UpgradeState::default()
+            };
+            txn_state
+                .channel_state_mut(UpgradeChannel::Beta)
+                .max_control_revision = 5;
+            let out = run_install(
+                &d,
+                OldTarget::Present {
+                    hash: hash(b"OLD"),
+                    marker_snapshot: None,
+                },
+                "2.0.0",
+                &hash(b"NEW"),
+                marker_for_channel("2.0.0", b"NEW", Some(UpgradeChannel::Beta)),
+                txn_state,
+                &pass(),
+                None,
+            )
+            .expect("run_install");
+            assert_eq!(out, TxnOutcome::RolledBack);
+            assert_eq!(
+                d.read_file(TARGET_BINARY_NAME).expect("read").as_deref(),
+                Some(&b"OLD"[..])
+            );
+        }
     }
 
     #[test]
@@ -898,8 +1055,12 @@ mod tests {
             },
         );
         txn.new_state.generation_floor = 3;
-        txn.new_state.max_control_revision = 9;
-        txn.new_state.control_envelope_digest = Some("digest-9".into());
+        txn.new_state
+            .channel_state_mut(UpgradeChannel::Stable)
+            .max_control_revision = 9;
+        txn.new_state
+            .channel_state_mut(UpgradeChannel::Stable)
+            .control_envelope_digest = Some("digest-9".into());
         journal(&d, &txn);
         assert_eq!(
             recover(&d, &fail()).expect("test fixture operation should succeed"),
@@ -907,8 +1068,9 @@ mod tests {
         );
         let state = read_state(&d).expect("test fixture operation should succeed");
         assert_eq!(state.generation_floor, 3);
-        assert_eq!(state.max_control_revision, 9);
-        assert_eq!(state.control_envelope_digest.as_deref(), Some("digest-9"));
+        let stable = state.channel_state(UpgradeChannel::Stable);
+        assert_eq!(stable.max_control_revision, 9);
+        assert_eq!(stable.control_envelope_digest.as_deref(), Some("digest-9"));
 
         // Fresh-install abort: same preservation.
         let (_g2, d2) = dir();

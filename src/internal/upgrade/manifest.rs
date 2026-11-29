@@ -1,16 +1,18 @@
-//! Signed release-manifest verification (plan-20260714 §A.6).
+//! Signed release-manifest verification (plan-20260714 §A.6; plan-20261129
+//! ADR-CH-01 / CH-04 / CH-04b).
 //!
-//! [`verify_envelope_bytes`] is a PURE function: bytes + trust table in,
-//! validated payload out. It performs, in order:
+//! [`verify_envelope_bytes_for_channel`] (and [`verify_envelope_bytes`], which
+//! delegates to `UpgradeChannel::Stable`) is a PURE function: bytes + trust
+//! table + expected channel in, validated payload out. It performs, in order:
 //!
 //! 1. envelope parse (`schema_version`, base64 `payload`, `signatures[]`,
 //!    duplicate `key_id` rejection);
 //! 2. pure Ed25519 verification of `b"libra-upgrade-manifest-v1\0" ||
 //!    payload_bytes` against the compiled trust table;
-//! 3. payload parse and full semantic validation (channel, release SemVer,
-//!    artifact matrix coverage/uniqueness, structural URL validation with
-//!    cross-field `tag == version` / URL-platform == artifact-platform
-//!    binding, size bounds);
+//! 3. payload parse and full semantic validation (strict `payload.channel ==
+//!    expected_channel`, release SemVer, artifact matrix coverage/uniqueness,
+//!    structural channel-bound URL validation with cross-field `tag == version`
+//!    / URL-platform == artifact-platform binding, size bounds);
 //! 4. key-policy checks that need payload fields: rotation-generation floor
 //!    and key-validity windows around `published_at`/`expires_at`.
 //!
@@ -24,15 +26,29 @@ use sha2::{Digest, Sha256};
 
 use super::{
     platform::Platform,
+    settings::UpgradeChannel,
     trusted_keys::{MIN_TRUSTED_KEY_GENERATION, TrustedKey},
 };
 
 /// Domain-separation prefix for signature verification (§A.6 信封).
 pub const SIGNATURE_DOMAIN_PREFIX: &[u8] = b"libra-upgrade-manifest-v1\0";
 
-/// Manifest endpoint (§A.6). Only overridable in `test-upgrade` builds.
+/// Stable manifest endpoint (§A.6). Only overridable in `test-upgrade` builds.
 pub const MANIFEST_URL: &str =
     "https://download.libra.tools/libra/releases/stable/manifest-v1.json";
+
+/// Beta manifest endpoint (plan-20261129 ADR-CH-01 / CH-04). Only overridable
+/// in `test-upgrade` builds.
+pub const BETA_MANIFEST_URL: &str =
+    "https://download.libra.tools/libra/releases/beta/manifest-v1.json";
+
+/// Return the official signed manifest URL for `channel`.
+pub fn manifest_url_for(channel: UpgradeChannel) -> &'static str {
+    match channel {
+        UpgradeChannel::Stable => MANIFEST_URL,
+        UpgradeChannel::Beta => BETA_MANIFEST_URL,
+    }
+}
 
 /// Manifest host every artifact URL must use.
 pub const ARTIFACT_HOST: &str = "download.libra.tools";
@@ -94,6 +110,8 @@ pub struct VerifiedManifest {
     pub payload_digest: [u8; 32],
     /// Key id of the accepted signature (recorded in the install marker).
     pub signer_key_id: String,
+    /// Verified release channel bound by the signed payload and URL grammar.
+    pub channel: UpgradeChannel,
     pub version: ReleaseVersion,
     /// Raw version string exactly as signed (URL tags must match it).
     pub version_raw: String,
@@ -189,11 +207,23 @@ struct ArtifactEntry {
 
 // ── verification ─────────────────────────────────────────────────────────────
 
-/// Verify a raw manifest envelope against `trust` (see module docs for the
-/// exact order). Pure: no clock, no I/O, no state.
+/// Verify a raw manifest envelope against `trust` for the default `stable`
+/// channel (delegates to [`verify_envelope_bytes_for_channel`]). Pure: no
+/// clock, no I/O, no state.
 pub fn verify_envelope_bytes(
     envelope_bytes: &[u8],
     trust: &[TrustedKey],
+) -> Result<VerifiedManifest, ManifestError> {
+    verify_envelope_bytes_for_channel(envelope_bytes, trust, UpgradeChannel::Stable)
+}
+
+/// Verify a raw manifest envelope against `trust` and strictly bind both
+/// `payload.channel` and every artifact URL path to `expected_channel` (see
+/// module docs for the exact order). Pure: no clock, no I/O, no state.
+pub fn verify_envelope_bytes_for_channel(
+    envelope_bytes: &[u8],
+    trust: &[TrustedKey],
+    expected_channel: UpgradeChannel,
 ) -> Result<VerifiedManifest, ManifestError> {
     if envelope_bytes.len() > MAX_MANIFEST_BYTES {
         return Err(ManifestError::TooLarge);
@@ -241,7 +271,7 @@ pub fn verify_envelope_bytes(
     // 2) Payload parse + full semantic validation.
     let payload: PayloadDocument = serde_json::from_slice(&payload_bytes)
         .map_err(|e| ManifestError::PayloadParse(e.to_string()))?;
-    let manifest = validate_payload(&payload, &payload_bytes)?;
+    let manifest = validate_payload(&payload, &payload_bytes, expected_channel)?;
 
     // 3) Key policy that needs payload fields (§A.6): generation floor, then
     //    validity windows around the signed lifetime.
@@ -278,18 +308,21 @@ fn parse_rfc3339(raw: &str, field: &str) -> Result<i64, ManifestError> {
         .map_err(|e| ManifestError::PayloadInvalid(format!("{field} is not RFC3339: {e}")))
 }
 
-/// Full semantic validation of the payload (§A.6 payload/URL 解析/体积).
-/// `signer_key_id` is filled by the caller after key-policy checks.
+/// Full semantic validation of the payload (§A.6 payload/URL 解析/体积;
+/// plan-20261129 CH-04/CH-04b). `signer_key_id` is filled by the caller after
+/// key-policy checks.
 fn validate_payload(
     payload: &PayloadDocument,
     payload_bytes: &[u8],
+    expected_channel: UpgradeChannel,
 ) -> Result<VerifiedManifest, ManifestError> {
     let invalid = |msg: String| ManifestError::PayloadInvalid(msg);
 
-    if payload.channel != "stable" {
+    if payload.channel != expected_channel.as_str() {
         return Err(invalid(format!(
-            "channel '{}' is not 'stable'",
-            payload.channel
+            "channel '{}' does not match expected channel '{}'",
+            payload.channel,
+            expected_channel.as_str()
         )));
     }
     let version = ReleaseVersion::parse(&payload.version).ok_or_else(|| {
@@ -333,7 +366,7 @@ fn validate_payload(
                 "artifact '{platform}' sha256 is not 64 hex characters"
             )));
         }
-        validate_artifact_url(&row.url, &payload.version, platform)?;
+        validate_artifact_url(&row.url, &payload.version, platform, expected_channel)?;
         artifacts.push(VerifiedArtifact {
             platform,
             url: row.url.clone(),
@@ -352,6 +385,7 @@ fn validate_payload(
     Ok(VerifiedManifest {
         payload_digest: Sha256::digest(payload_bytes).into(),
         signer_key_id: String::new(),
+        channel: expected_channel,
         version,
         version_raw: payload.version.clone(),
         control_revision: payload.control_revision,
@@ -364,14 +398,20 @@ fn validate_payload(
     })
 }
 
-/// Structural artifact-URL validation (§A.6 URL 解析): https, pinned host,
-/// default/443 port, exact 4-segment path `/libra/releases/v{tag}/libra-
-/// {platform}`, empty query/fragment, `tag == payload.version`, URL platform
-/// == artifact platform.
+/// Structural artifact-URL validation (§A.6 URL 解析; plan-20261129 ADR-CH-01):
+/// https, pinned host, default/443 port, empty query/fragment, no credentials,
+/// channel-bound path:
+/// - `UpgradeChannel::Stable`: exact 4-segment path
+///   `/libra/releases/v{tag}/libra-{platform}`
+/// - `UpgradeChannel::Beta`: exact 5-segment path
+///   `/libra/releases/beta/v{tag}/libra-{platform}`
+///
+/// Enforces `tag == payload.version` and URL platform == artifact platform.
 fn validate_artifact_url(
     raw: &str,
     version_raw: &str,
     platform: Platform,
+    expected_channel: UpgradeChannel,
 ) -> Result<(), ManifestError> {
     let invalid = |msg: String| ManifestError::PayloadInvalid(msg);
     let url = url::Url::parse(raw).map_err(|e| invalid(format!("artifact url invalid: {e}")))?;
@@ -391,17 +431,37 @@ fn validate_artifact_url(
         return Err(invalid("artifact url must not carry credentials".into()));
     }
     let segments: Vec<&str> = url.path_segments().map(|s| s.collect()).unwrap_or_default();
-    let [seg_libra, seg_releases, seg_tag, seg_artifact] = segments.as_slice() else {
-        return Err(invalid(format!(
-            "artifact url path must have exactly 4 segments, got {}",
-            segments.len()
-        )));
+    let (seg_tag, seg_artifact) = match expected_channel {
+        UpgradeChannel::Stable => {
+            let [seg_libra, seg_releases, seg_tag, seg_artifact] = segments.as_slice() else {
+                return Err(invalid(format!(
+                    "stable artifact url path must have exactly 4 segments, got {}",
+                    segments.len()
+                )));
+            };
+            if *seg_libra != "libra" || *seg_releases != "releases" {
+                return Err(invalid(
+                    "stable artifact url path must start /libra/releases".into(),
+                ));
+            }
+            (*seg_tag, *seg_artifact)
+        }
+        UpgradeChannel::Beta => {
+            let [seg_libra, seg_releases, seg_beta, seg_tag, seg_artifact] = segments.as_slice()
+            else {
+                return Err(invalid(format!(
+                    "beta artifact url path must have exactly 5 segments, got {}",
+                    segments.len()
+                )));
+            };
+            if *seg_libra != "libra" || *seg_releases != "releases" || *seg_beta != "beta" {
+                return Err(invalid(
+                    "beta artifact url path must start /libra/releases/beta".into(),
+                ));
+            }
+            (*seg_tag, *seg_artifact)
+        }
     };
-    if *seg_libra != "libra" || *seg_releases != "releases" {
-        return Err(invalid(
-            "artifact url path must start /libra/releases".into(),
-        ));
-    }
     let Some(tag) = seg_tag.strip_prefix('v') else {
         return Err(invalid(format!(
             "release tag segment '{seg_tag}' lacks 'v'"
@@ -456,18 +516,30 @@ mod tests {
         }]
     }
 
-    fn artifact_json(platform: &str, version: &str) -> serde_json::Value {
+    fn artifact_json_for_channel(
+        platform: &str,
+        version: &str,
+        channel: UpgradeChannel,
+    ) -> serde_json::Value {
+        let url = match channel {
+            UpgradeChannel::Stable => {
+                format!("https://download.libra.tools/libra/releases/v{version}/libra-{platform}")
+            }
+            UpgradeChannel::Beta => format!(
+                "https://download.libra.tools/libra/releases/beta/v{version}/libra-{platform}"
+            ),
+        };
         serde_json::json!({
             "platform": platform,
-            "url": format!("https://download.libra.tools/libra/releases/v{version}/libra-{platform}"),
+            "url": url,
             "sha256": "a".repeat(64),
             "size": 1024,
         })
     }
 
-    fn payload_json(version: &str) -> serde_json::Value {
+    fn payload_json_for_channel(version: &str, channel: UpgradeChannel) -> serde_json::Value {
         serde_json::json!({
-            "channel": "stable",
+            "channel": channel.as_str(),
             "version": version,
             "control_revision": 5,
             "published_at": "2026-07-01T00:00:00Z",
@@ -476,12 +548,16 @@ mod tests {
             "paused": false,
             "revoked_versions": [],
             "artifacts": [
-                artifact_json("linux-amd64", version),
-                artifact_json("linux-arm64", version),
-                artifact_json("darwin-arm64", version),
-                artifact_json("windows-amd64", version),
+                artifact_json_for_channel("linux-amd64", version, channel),
+                artifact_json_for_channel("linux-arm64", version, channel),
+                artifact_json_for_channel("darwin-arm64", version, channel),
+                artifact_json_for_channel("windows-amd64", version, channel),
             ],
         })
+    }
+
+    fn payload_json(version: &str) -> serde_json::Value {
+        payload_json_for_channel(version, UpgradeChannel::Stable)
     }
 
     fn envelope_for(payload: &serde_json::Value) -> Vec<u8> {
@@ -502,15 +578,170 @@ mod tests {
     }
 
     #[test]
+    fn manifest_url_routes_by_channel() {
+        assert_eq!(
+            MANIFEST_URL,
+            "https://download.libra.tools/libra/releases/stable/manifest-v1.json"
+        );
+        assert_eq!(
+            BETA_MANIFEST_URL,
+            "https://download.libra.tools/libra/releases/beta/manifest-v1.json"
+        );
+        assert_eq!(manifest_url_for(UpgradeChannel::Stable), MANIFEST_URL);
+        assert_eq!(manifest_url_for(UpgradeChannel::Beta), BETA_MANIFEST_URL);
+    }
+
+    #[test]
     fn valid_envelope_verifies_end_to_end() {
         let envelope = envelope_for(&payload_json("1.2.3"));
         let manifest = verify_envelope_bytes(&envelope, &test_trust(1))
             .expect("test fixture operation should succeed");
+        assert_eq!(manifest.channel, UpgradeChannel::Stable);
         assert_eq!(manifest.version, ReleaseVersion(1, 2, 3));
         assert_eq!(manifest.signer_key_id, "test-key-1");
         assert_eq!(manifest.control_revision, 5);
         assert_eq!(manifest.artifacts.len(), 4);
         assert!(!manifest.paused);
+    }
+
+    #[test]
+    fn verify_envelope_bytes_for_channel_accepts_matching_and_rejects_cross_channel() {
+        let stable_envelope =
+            envelope_for(&payload_json_for_channel("1.2.3", UpgradeChannel::Stable));
+        let beta_envelope = envelope_for(&payload_json_for_channel("1.2.3", UpgradeChannel::Beta));
+        let trust = test_trust(1);
+
+        // Matching channels succeed and populate `VerifiedManifest.channel`.
+        let stable =
+            verify_envelope_bytes_for_channel(&stable_envelope, &trust, UpgradeChannel::Stable)
+                .expect("stable envelope verifies for Stable");
+        assert_eq!(stable.channel, UpgradeChannel::Stable);
+        assert_eq!(stable.version, ReleaseVersion(1, 2, 3));
+        assert_eq!(
+            stable.artifact_for(Platform::LinuxAmd64).unwrap().url,
+            "https://download.libra.tools/libra/releases/v1.2.3/libra-linux-amd64"
+        );
+
+        let beta = verify_envelope_bytes_for_channel(&beta_envelope, &trust, UpgradeChannel::Beta)
+            .expect("beta envelope verifies for Beta");
+        assert_eq!(beta.channel, UpgradeChannel::Beta);
+        assert_eq!(beta.version, ReleaseVersion(1, 2, 3));
+        assert_eq!(beta.signer_key_id, "test-key-1");
+        assert_eq!(beta.artifacts.len(), 4);
+        assert_eq!(
+            beta.artifact_for(Platform::LinuxAmd64).unwrap().url,
+            "https://download.libra.tools/libra/releases/beta/v1.2.3/libra-linux-amd64"
+        );
+
+        // Cross-channel replay fails closed in both directions.
+        assert!(matches!(
+            verify_envelope_bytes_for_channel(&beta_envelope, &trust, UpgradeChannel::Stable),
+            Err(ManifestError::PayloadInvalid(_))
+        ));
+        assert!(matches!(
+            verify_envelope_bytes(&beta_envelope, &trust),
+            Err(ManifestError::PayloadInvalid(_))
+        ));
+        assert!(matches!(
+            verify_envelope_bytes_for_channel(&stable_envelope, &trust, UpgradeChannel::Beta),
+            Err(ManifestError::PayloadInvalid(_))
+        ));
+
+        // Non-canonical or unknown channel spellings fail closed for both channels.
+        for bad_channel in ["BETA", "Stable", " beta ", "nightly", ""] {
+            let mut p = payload_json_for_channel("1.2.3", UpgradeChannel::Beta);
+            p["channel"] = serde_json::json!(bad_channel);
+            let env = envelope_for(&p);
+            assert!(
+                matches!(
+                    verify_envelope_bytes_for_channel(&env, &trust, UpgradeChannel::Beta),
+                    Err(ManifestError::PayloadInvalid(_))
+                ),
+                "expected Beta rejection for channel '{bad_channel}'"
+            );
+            assert!(
+                matches!(
+                    verify_envelope_bytes_for_channel(&env, &trust, UpgradeChannel::Stable),
+                    Err(ManifestError::PayloadInvalid(_))
+                ),
+                "expected Stable rejection for channel '{bad_channel}'"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_artifact_url_segment_rules_are_enforced() {
+        let trust = test_trust(1);
+
+        // Stable accepts 4-segment URL and rejects 5-segment /libra/releases/beta/... URL.
+        let mut stable_with_beta_url = payload_json_for_channel("1.2.3", UpgradeChannel::Stable);
+        stable_with_beta_url["artifacts"][0]["url"] = serde_json::json!(
+            "https://download.libra.tools/libra/releases/beta/v1.2.3/libra-linux-amd64"
+        );
+        assert!(matches!(
+            verify_envelope_bytes_for_channel(
+                &envelope_for(&stable_with_beta_url),
+                &trust,
+                UpgradeChannel::Stable
+            ),
+            Err(ManifestError::PayloadInvalid(_))
+        ));
+
+        // Beta accepts 5-segment /libra/releases/beta/v{version}/libra-{platform} and rejects
+        // 4-segment, wrong-prefix, extra-segment, and mismatched-field URLs.
+        let beta_cases: [(&str, &str); 9] = [
+            (
+                "https://download.libra.tools/libra/releases/v1.2.3/libra-linux-amd64",
+                "beta with 4-segment stable URL",
+            ),
+            (
+                "https://download.libra.tools/libra/releases/stable/v1.2.3/libra-linux-amd64",
+                "beta with /stable/ 3rd segment",
+            ),
+            (
+                "https://download.libra.tools/extra/libra/releases/beta/v1.2.3/libra-linux-amd64",
+                "beta with 6 path segments",
+            ),
+            (
+                "https://download.libra.tools/libra/releases/beta/v1.2.3/libra-linux-amd64/",
+                "beta with trailing slash",
+            ),
+            (
+                "https://download.libra.tools/libra/releases/beta/v9.9.9/libra-linux-amd64",
+                "beta with tag != version",
+            ),
+            (
+                "https://download.libra.tools/libra/releases/beta/v1.2.3/libra-linux-arm64",
+                "beta with url platform != artifact platform",
+            ),
+            (
+                "https://download.libra.tools/libra/releases/beta/vv1.2.3/libra-linux-amd64",
+                "beta with vv tag",
+            ),
+            (
+                "http://download.libra.tools/libra/releases/beta/v1.2.3/libra-linux-amd64",
+                "beta with http scheme",
+            ),
+            (
+                "https://download.libra.tools/libra/releases/beta/v1.2.3/libra-linux-amd64?x=1",
+                "beta with query",
+            ),
+        ];
+        for (bad_url, label) in beta_cases {
+            let mut p = payload_json_for_channel("1.2.3", UpgradeChannel::Beta);
+            p["artifacts"][0]["url"] = serde_json::json!(bad_url);
+            assert!(
+                matches!(
+                    verify_envelope_bytes_for_channel(
+                        &envelope_for(&p),
+                        &trust,
+                        UpgradeChannel::Beta
+                    ),
+                    Err(ManifestError::PayloadInvalid(_))
+                ),
+                "expected Beta URL rejection for: {label}"
+            );
+        }
     }
 
     #[test]
