@@ -1,30 +1,36 @@
-//! `{LIBRA_HOME}/upgrade/settings.json` — the auto-upgrade mode switch
-//! (plan-20260714 §A.3).
+//! `{LIBRA_HOME}/upgrade/settings.json` — the auto-upgrade mode and release
+//! channel settings (plan-20260714 §A.3; plan-20261129 ADR-CH-04 / CH-03).
 //!
 //! The upgrade configuration is a reserved namespace stored in a standalone
-//! JSON file, never in the SQLite `config_kv` table. Two read paths with
+//! JSON file, never in the SQLite/Redb `config_kv` table. Two read paths with
 //! different failure contracts exist on purpose:
 //!
-//! - [`read_mode`] (strict) backs the `libra config` surface: a missing file
-//!   reads as `off`, but a corrupt or unsupported file is a hard error the
-//!   user must fix.
-//! - [`effective_mode_for_upgrade`] (lenient) backs the auto-upgrade decision
-//!   itself: any unknown or corrupt state degrades to `off` with a
-//!   once-per-process warning, so a damaged settings file can never trigger
-//!   an upgrade — and never breaks unrelated commands either.
+//! - [`read_mode`] / [`read_channel`] / [`read_settings`] (strict) back the
+//!   `libra config` surface: a missing file reads as default (`off` /
+//!   `stable`), but a corrupt or unsupported file is a hard error the user
+//!   must fix.
+//! - [`effective_mode_for_upgrade`] / [`effective_channel_for_upgrade`]
+//!   (lenient) back the auto-upgrade decision itself: any unknown or corrupt
+//!   state degrades safely (`off` / `stable`) with a once-per-process warning,
+//!   so a damaged settings file can never trigger an unintended upgrade or
+//!   break unrelated commands.
 
 use std::{
     fmt, fs, io,
-    path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::home::{LibraHomeError, resolve_libra_home};
 
-/// The single supported config key of the reserved `upgrade.*` namespace.
+/// Supported config keys of the reserved `upgrade.*` namespace.
 pub const UPGRADE_MODE_KEY: &str = "upgrade.mode";
+pub const UPGRADE_CHANNEL_KEY: &str = "upgrade.channel";
 
 /// Schema version this binary reads and writes.
 pub const UPGRADE_SETTINGS_SCHEMA_VERSION: u64 = 1;
@@ -70,16 +76,82 @@ impl fmt::Display for UpgradeMode {
     }
 }
 
+/// The official release channel (`upgrade.channel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpgradeChannel {
+    /// Default SQLite release channel.
+    #[default]
+    Stable,
+    /// Beta Redb release channel.
+    Beta,
+}
+
+impl UpgradeChannel {
+    /// Parse a channel value, case-insensitively. Only the exact two enum
+    /// spellings (`"stable"` and `"beta"`) are accepted — no whitespace
+    /// normalization, so padded or unknown values are rejected.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "stable" => Some(Self::Stable),
+            "beta" => Some(Self::Beta),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+}
+
+impl fmt::Display for UpgradeChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Parsed settings snapshot from `{LIBRA_HOME}/upgrade/settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpgradeSettings {
+    pub mode: UpgradeMode,
+    /// Explicit channel override stored on disk (`None` for legacy files or
+    /// after `unset --global upgrade.channel`).
+    pub channel: Option<UpgradeChannel>,
+}
+
+impl UpgradeSettings {
+    /// Effective channel: explicit override if set, otherwise `Stable`.
+    pub fn effective_channel(self) -> UpgradeChannel {
+        self.channel.unwrap_or(UpgradeChannel::Stable)
+    }
+}
+
 /// On-disk document shape. Unknown fields are ignored for forward
 /// compatibility; an unknown `schema_version` is rejected instead, because it
 /// may change the meaning of known fields. `mode` is required and non-null —
 /// only a missing FILE reads as `off`; an existing file without a valid mode
 /// is damaged state and must surface as an error, not silently as `off`.
+/// `channel` is optional for backward compatibility with legacy files (absent
+/// reads as `UpgradeChannel::Stable`), but if present it must be a valid
+/// channel string (not `null` or unknown).
 #[derive(Deserialize)]
 struct SettingsDocument {
     #[serde(default = "default_schema_version")]
     schema_version: u64,
     mode: String,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    channel: Option<serde_json::Value>,
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 fn default_schema_version() -> u64 {
@@ -119,16 +191,13 @@ pub fn settings_path() -> Result<PathBuf, UpgradeSettingsError> {
     Ok(resolve_libra_home()?.join("upgrade").join("settings.json"))
 }
 
-/// Strict read for the `libra config` surface.
+/// Strict read of the full settings document.
 ///
 /// # Returns
-/// - `Ok(None)` — the settings file does not exist (renders as `off`).
-/// - `Ok(Some(mode))` — the stored mode.
-///
-/// # Errors
-/// Any unreadable, non-JSON, unknown-schema, missing-mode or invalid-mode
-/// file (§A.3: "文件损坏→get 错").
-pub fn read_mode() -> Result<Option<UpgradeMode>, UpgradeSettingsError> {
+/// - `Ok(None)` — the settings file does not exist.
+/// - `Ok(Some(settings))` — the validated settings (`channel == None` when
+///   omitted in legacy files or cleared via `unset`).
+pub fn read_settings() -> Result<Option<UpgradeSettings>, UpgradeSettingsError> {
     let path = settings_path()?;
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -149,25 +218,91 @@ pub fn read_mode() -> Result<Option<UpgradeMode>, UpgradeSettingsError> {
             ),
         });
     }
-    match UpgradeMode::parse(&document.mode) {
-        Some(mode) => Ok(Some(mode)),
-        None => Err(UpgradeSettingsError::Invalid {
-            path,
-            detail: format!("mode '{}' is not one of auto, manual, off", document.mode),
-        }),
-    }
+    let mode = UpgradeMode::parse(&document.mode).ok_or_else(|| UpgradeSettingsError::Invalid {
+        path: path.clone(),
+        detail: format!("mode '{}' is not one of auto, manual, off", document.mode),
+    })?;
+    let channel = match document.channel {
+        None => None,
+        Some(serde_json::Value::String(raw)) => match UpgradeChannel::parse(&raw) {
+            Some(ch) => Some(ch),
+            None => {
+                return Err(UpgradeSettingsError::Invalid {
+                    path,
+                    detail: format!("channel '{}' is not one of stable, beta", raw),
+                });
+            }
+        },
+        Some(other) => {
+            return Err(UpgradeSettingsError::Invalid {
+                path,
+                detail: format!("channel {} is not a valid channel string", other),
+            });
+        }
+    };
+    Ok(Some(UpgradeSettings { mode, channel }))
 }
 
-/// Atomically persist `mode` (used by both `set` and `unset` — `unset` writes
-/// `off` and keeps the file, §A.3).
-///
-/// Creates `{LIBRA_HOME}/upgrade/` as needed. On Unix the directory is
-/// `0700` and the file `0600`, matching the upgrade state-file permission
-/// policy (§A.5).
+/// Strict read for `upgrade.mode` backing the `libra config` surface.
 ///
 /// # Returns
-/// The settings file path.
-pub fn write_mode(mode: UpgradeMode) -> Result<PathBuf, UpgradeSettingsError> {
+/// - `Ok(None)` — the settings file does not exist (renders as `off`).
+/// - `Ok(Some(mode))` — the stored mode.
+///
+/// # Errors
+/// Any unreadable, non-JSON, unknown-schema, missing-mode or invalid-mode
+/// file (§A.3: "文件损坏→get 错").
+pub fn read_mode() -> Result<Option<UpgradeMode>, UpgradeSettingsError> {
+    Ok(read_settings()?.map(|s| s.mode))
+}
+
+/// Strict read for `upgrade.channel` backing the `libra config` surface.
+///
+/// # Returns
+/// - `Ok(None)` — the settings file does not exist.
+/// - `Ok(Some(channel))` — the stored channel, or `UpgradeChannel::Stable`
+///   when deserializing a legacy `settings.json` without a `channel` field.
+pub fn read_channel() -> Result<Option<UpgradeChannel>, UpgradeSettingsError> {
+    Ok(read_settings()?.map(UpgradeSettings::effective_channel))
+}
+
+/// Process-local mutex paired with a cross-process advisory file lock on
+/// `{LIBRA_HOME}/upgrade/settings.json.lock` so concurrent `mode` and `channel`
+/// read-modify-write updates cannot clobber each other.
+static SETTINGS_WRITE_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Best-effort independent extraction of valid `mode` and `channel` fields from
+/// an existing settings file. Used only inside locked read-modify-write paths
+/// so repairing one corrupted field (e.g. `"channel": null`) preserves the
+/// other valid field (e.g. `"mode": "auto"`) instead of resetting it.
+fn read_existing_fields_best_effort(path: &Path) -> (Option<UpgradeMode>, Option<UpgradeChannel>) {
+    let Ok(bytes) = fs::read(path) else {
+        return (None, None);
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    else {
+        return (None, None);
+    };
+    if let Some(version) = map.get("schema_version")
+        && version.as_u64() != Some(UPGRADE_SETTINGS_SCHEMA_VERSION)
+    {
+        return (None, None);
+    }
+    let mode = map
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .and_then(UpgradeMode::parse);
+    let channel = map
+        .get("channel")
+        .and_then(|v| v.as_str())
+        .and_then(UpgradeChannel::parse);
+    (mode, channel)
+}
+
+fn mutate_settings<F>(update: F) -> Result<PathBuf, UpgradeSettingsError>
+where
+    F: FnOnce(Option<UpgradeMode>, Option<UpgradeChannel>) -> (UpgradeMode, Option<UpgradeChannel>),
+{
     let path = settings_path()?;
     let parent = path.parent().ok_or_else(|| UpgradeSettingsError::Invalid {
         path: path.clone(),
@@ -183,10 +318,38 @@ pub fn write_mode(mode: UpgradeMode) -> Result<PathBuf, UpgradeSettingsError> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(write_failed)?;
     }
-    let document = serde_json::json!({
-        "schema_version": UPGRADE_SETTINGS_SCHEMA_VERSION,
-        "mode": mode.as_str(),
-    });
+
+    let _guard = SETTINGS_WRITE_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock_path = parent.join("settings.json.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(write_failed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).map_err(write_failed)?;
+    }
+    lock_file.lock().map_err(write_failed)?;
+
+    let (existing_mode, existing_channel) = read_existing_fields_best_effort(&path);
+    let (mode, channel) = update(existing_mode, existing_channel);
+
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "schema_version".to_string(),
+        serde_json::json!(UPGRADE_SETTINGS_SCHEMA_VERSION),
+    );
+    map.insert("mode".to_string(), serde_json::json!(mode.as_str()));
+    if let Some(ch) = channel {
+        map.insert("channel".to_string(), serde_json::json!(ch.as_str()));
+    }
+    let document = serde_json::Value::Object(map);
     let mut bytes =
         serde_json::to_vec_pretty(&document).map_err(|err| UpgradeSettingsError::Invalid {
             path: path.clone(),
@@ -199,16 +362,48 @@ pub fn write_mode(mode: UpgradeMode) -> Result<PathBuf, UpgradeSettingsError> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(write_failed)?;
     }
+    drop(lock_file);
     Ok(path)
 }
 
-/// Whether the lenient read already warned in this process (warn once, §A.3).
+/// Atomically persist `mode` (used by both `set` and `unset` — `unset` writes
+/// `off` and keeps the file, §A.3), preserving any existing valid `channel`.
+///
+/// Creates `{LIBRA_HOME}/upgrade/` as needed. On Unix the directory is
+/// `0700` and the file `0600`, matching the upgrade state-file permission
+/// policy (§A.5).
+///
+/// # Returns
+/// The settings file path.
+pub fn write_mode(mode: UpgradeMode) -> Result<PathBuf, UpgradeSettingsError> {
+    mutate_settings(|_, existing_channel| (mode, existing_channel))
+}
+
+/// Atomically persist `channel` while preserving any existing valid `mode`
+/// (defaulting to [`UpgradeMode::Off`] if the settings file does not yet exist
+/// or has no valid `mode`).
+pub fn write_channel(channel: UpgradeChannel) -> Result<PathBuf, UpgradeSettingsError> {
+    mutate_settings(|existing_mode, _| (existing_mode.unwrap_or(UpgradeMode::Off), Some(channel)))
+}
+
+/// Atomically remove the explicit `channel` override from `settings.json`
+/// while preserving any existing valid `mode` (used by `unset --global
+/// upgrade.channel`).
+pub fn clear_channel() -> Result<PathBuf, UpgradeSettingsError> {
+    mutate_settings(|existing_mode, _| (existing_mode.unwrap_or(UpgradeMode::Off), None))
+}
+
+/// Whether the lenient mode read already warned in this process (warn once, §A.3).
 static LENIENT_READ_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// Test-only reset of the once-per-process warning latch.
+/// Whether the lenient channel read already warned in this process (warn once).
+static LENIENT_CHANNEL_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Test-only reset of the once-per-process warning latches.
 #[cfg(test)]
 pub(crate) fn reset_lenient_warning_for_tests() {
     LENIENT_READ_WARNED.store(false, Ordering::Relaxed);
+    LENIENT_CHANNEL_WARNED.store(false, Ordering::Relaxed);
 }
 
 /// Lenient read for the auto-upgrade decision path itself.
@@ -228,6 +423,26 @@ pub fn effective_mode_for_upgrade() -> UpgradeMode {
                 ));
             }
             UpgradeMode::Off
+        }
+    }
+}
+
+/// Lenient read for the effective upgrade channel.
+///
+/// Any failure (unresolvable home, unreadable or corrupt file) degrades to
+/// [`UpgradeChannel::Stable`] with a once-per-process warning, so a damaged
+/// settings file never silently switches a user to `beta` or breaks commands.
+pub fn effective_channel_for_upgrade() -> UpgradeChannel {
+    match read_channel() {
+        Ok(Some(channel)) => channel,
+        Ok(None) => UpgradeChannel::Stable,
+        Err(err) => {
+            if !LENIENT_CHANNEL_WARNED.swap(true, Ordering::Relaxed) {
+                crate::utils::error::emit_warning(format!(
+                    "upgrade channel settings invalid (treating upgrade.channel as stable): {err}"
+                ));
+            }
+            UpgradeChannel::Stable
         }
     }
 }
@@ -271,6 +486,33 @@ mod tests {
         // No whitespace normalization: padded values are invalid (§A.3).
         assert_eq!(UpgradeMode::parse(" auto "), None);
         assert_eq!(UpgradeMode::parse("auto\n"), None);
+    }
+
+    #[test]
+    fn channel_parse_is_case_insensitive_and_rejects_whitespace_or_unknown() {
+        assert_eq!(UPGRADE_CHANNEL_KEY, "upgrade.channel");
+        assert_eq!(UpgradeChannel::default(), UpgradeChannel::Stable);
+        assert_eq!(
+            UpgradeChannel::parse("stable"),
+            Some(UpgradeChannel::Stable)
+        );
+        assert_eq!(
+            UpgradeChannel::parse("STABLE"),
+            Some(UpgradeChannel::Stable)
+        );
+        assert_eq!(
+            UpgradeChannel::parse("Stable"),
+            Some(UpgradeChannel::Stable)
+        );
+        assert_eq!(UpgradeChannel::parse("beta"), Some(UpgradeChannel::Beta));
+        assert_eq!(UpgradeChannel::parse("BETA"), Some(UpgradeChannel::Beta));
+        assert_eq!(UpgradeChannel::parse("Beta"), Some(UpgradeChannel::Beta));
+        assert_eq!(UpgradeChannel::parse(" stable"), None);
+        assert_eq!(UpgradeChannel::parse("beta "), None);
+        assert_eq!(UpgradeChannel::parse("beta\n"), None);
+        assert_eq!(UpgradeChannel::parse("nightly"), None);
+        assert_eq!(UpgradeChannel::parse("canary"), None);
+        assert_eq!(UpgradeChannel::parse(""), None);
     }
 
     #[test]
@@ -322,6 +564,39 @@ mod tests {
     }
 
     #[test]
+    #[serial(env, warning_tracker)]
+    fn lenient_channel_read_warns_once_and_falls_back_to_stable() {
+        use crate::utils::output::{reset_warning_tracker, warning_was_emitted};
+        let (_dir, _env) = scoped_home();
+        let path = settings_path().expect("test fixture operation should succeed");
+        fs::create_dir_all(
+            path.parent()
+                .expect("test fixture operation should succeed"),
+        )
+        .expect("test fixture operation should succeed");
+        fs::write(
+            &path,
+            br#"{ "schema_version": 1, "mode": "auto", "channel": "nightly" }"#,
+        )
+        .expect("test fixture operation should succeed");
+
+        reset_lenient_warning_for_tests();
+        reset_warning_tracker();
+        assert_eq!(effective_channel_for_upgrade(), UpgradeChannel::Stable);
+        assert!(
+            warning_was_emitted(),
+            "first lenient channel read of corrupt settings must warn"
+        );
+
+        reset_warning_tracker();
+        assert_eq!(effective_channel_for_upgrade(), UpgradeChannel::Stable);
+        assert!(
+            !warning_was_emitted(),
+            "second lenient channel read must not warn again"
+        );
+    }
+
+    #[test]
     #[serial(env)]
     fn missing_file_reads_as_none() {
         let (_dir, _env) = scoped_home();
@@ -329,6 +604,166 @@ mod tests {
             read_mode().expect("test fixture operation should succeed"),
             None
         );
+        assert_eq!(
+            read_channel().expect("test fixture operation should succeed"),
+            None
+        );
+        assert_eq!(effective_channel_for_upgrade(), UpgradeChannel::Stable);
+    }
+
+    #[test]
+    #[serial(env)]
+    fn legacy_settings_without_channel_reads_as_stable() {
+        let (_dir, _env) = scoped_home();
+        let path = settings_path().expect("test fixture operation should succeed");
+        fs::create_dir_all(
+            path.parent()
+                .expect("test fixture operation should succeed"),
+        )
+        .expect("test fixture operation should succeed");
+        fs::write(&path, br#"{ "schema_version": 1, "mode": "auto" }"#)
+            .expect("test fixture operation should succeed");
+
+        assert_eq!(
+            read_channel().expect("test fixture operation should succeed"),
+            Some(UpgradeChannel::Stable)
+        );
+        let settings = read_settings()
+            .expect("test fixture operation should succeed")
+            .expect("settings present");
+        assert_eq!(settings.mode, UpgradeMode::Auto);
+        assert_eq!(settings.channel, None);
+        assert_eq!(settings.effective_channel(), UpgradeChannel::Stable);
+    }
+
+    #[test]
+    #[serial(env)]
+    fn write_channel_and_write_mode_preserve_each_other_atomically() {
+        let (_dir, _env) = scoped_home();
+        write_mode(UpgradeMode::Auto).expect("write_mode should succeed");
+        write_channel(UpgradeChannel::Beta).expect("write_channel should succeed");
+
+        assert_eq!(
+            read_mode().expect("read_mode should succeed"),
+            Some(UpgradeMode::Auto)
+        );
+        assert_eq!(
+            read_channel().expect("read_channel should succeed"),
+            Some(UpgradeChannel::Beta)
+        );
+
+        // Updating mode preserves channel.
+        write_mode(UpgradeMode::Manual).expect("write_mode should succeed");
+        assert_eq!(
+            read_mode().expect("read_mode should succeed"),
+            Some(UpgradeMode::Manual)
+        );
+        assert_eq!(
+            read_channel().expect("read_channel should succeed"),
+            Some(UpgradeChannel::Beta)
+        );
+
+        // Clearing channel preserves mode and reverts channel to Stable.
+        clear_channel().expect("clear_channel should succeed");
+        assert_eq!(
+            read_mode().expect("read_mode should succeed"),
+            Some(UpgradeMode::Manual)
+        );
+        let settings = read_settings()
+            .expect("read_settings should succeed")
+            .expect("settings present");
+        assert_eq!(settings.channel, None);
+        assert_eq!(settings.effective_channel(), UpgradeChannel::Stable);
+    }
+
+    #[test]
+    #[serial(env)]
+    fn partial_corruption_repair_preserves_other_valid_field() {
+        let (_dir, _env) = scoped_home();
+        let path = settings_path().expect("test fixture operation should succeed");
+        fs::create_dir_all(
+            path.parent()
+                .expect("test fixture operation should succeed"),
+        )
+        .expect("test fixture operation should succeed");
+
+        // Repairing null/invalid channel must NOT reset a valid `mode: auto` to `off`.
+        fs::write(
+            &path,
+            br#"{ "schema_version": 1, "mode": "auto", "channel": null }"#,
+        )
+        .expect("write fixture");
+        write_channel(UpgradeChannel::Beta).expect("write_channel should repair");
+        assert_eq!(read_mode().expect("read_mode"), Some(UpgradeMode::Auto));
+        assert_eq!(
+            read_channel().expect("read_channel"),
+            Some(UpgradeChannel::Beta)
+        );
+
+        // Repairing invalid mode must NOT drop a valid `channel: beta`.
+        fs::write(
+            &path,
+            br#"{ "schema_version": 1, "mode": "broken", "channel": "beta" }"#,
+        )
+        .expect("write fixture");
+        write_mode(UpgradeMode::Manual).expect("write_mode should repair");
+        assert_eq!(read_mode().expect("read_mode"), Some(UpgradeMode::Manual));
+        assert_eq!(
+            read_channel().expect("read_channel"),
+            Some(UpgradeChannel::Beta)
+        );
+    }
+
+    #[test]
+    #[serial(env)]
+    fn concurrent_mode_and_channel_writes_do_not_clobber_each_other() {
+        let (_dir, _env) = scoped_home();
+        write_mode(UpgradeMode::Off).expect("seed settings");
+
+        let t1 = std::thread::spawn(|| {
+            for _ in 0..20 {
+                write_mode(UpgradeMode::Auto).expect("concurrent write_mode");
+            }
+        });
+        let t2 = std::thread::spawn(|| {
+            for _ in 0..20 {
+                write_channel(UpgradeChannel::Beta).expect("concurrent write_channel");
+            }
+        });
+        t1.join().expect("mode thread");
+        t2.join().expect("channel thread");
+
+        assert_eq!(read_mode().expect("read_mode"), Some(UpgradeMode::Auto));
+        assert_eq!(
+            read_channel().expect("read_channel"),
+            Some(UpgradeChannel::Beta)
+        );
+    }
+
+    #[test]
+    #[serial(env)]
+    fn invalid_or_null_channel_on_disk_is_strict_error() {
+        let (_dir, _env) = scoped_home();
+        let path = settings_path().expect("test fixture operation should succeed");
+        fs::create_dir_all(
+            path.parent()
+                .expect("test fixture operation should succeed"),
+        )
+        .expect("test fixture operation should succeed");
+
+        for body in [
+            br#"{ "schema_version": 1, "mode": "auto", "channel": null }"#.as_slice(),
+            br#"{ "schema_version": 1, "mode": "auto", "channel": " beta " }"#.as_slice(),
+            br#"{ "schema_version": 1, "mode": "auto", "channel": "nightly" }"#.as_slice(),
+            br#"{ "schema_version": 1, "mode": "auto", "channel": 42 }"#.as_slice(),
+        ] {
+            fs::write(&path, body).expect("test fixture operation should succeed");
+            assert!(
+                matches!(read_channel(), Err(UpgradeSettingsError::Invalid { .. })),
+                "body {:?} must be a strict error",
+                String::from_utf8_lossy(body)
+            );
+        }
     }
 
     #[test]

@@ -105,6 +105,8 @@
 | 2026-11-29 08:17:08 UTC | Codex R6 计划评审 `FAIL`（`P0=0, P1=0, P2=1`，session `01a2265e-41b5-71e0-85c6-7d09eb8e1dcd`） | 强化 `CH-09` VER #6 守卫校验门：通过实际变异测试（在临时副本中逐个向 Unix/Windows 的 `stable` 与 `beta` 全部 `cargo build` 命令拼接 `,test-upgrade` 并实跑 `Reject test-upgrade feature in release build` 守卫脚本），确认守卫无条件先于所有构建步骤执行、禁用 `--all-features` 且对每一处 `stable`/`beta` 构建命令均实测拦截（原文件返回 0、任一通道注入均返回非零） | 无拆卡 | `CH-09`、`plan-status.md` |
 | 2026-11-29 08:20:20 UTC | Codex R7 计划评审 `FAIL`（`P0=0, P1=0, P2=1`，session `01a22662-8eab-7843-a74f-b347ef5121d8`） | 在 `CH-09` `Current evidence` 与 AC #6 显式纳管既有 `.github/workflows/release.yml:75` 正则缺陷（GNU `grep -E` 下 `--features[^\n]*test-upgrade` 把 `[^\n]` 解释为非 `\` 且非字母 `n`，会漏掉 `keyring,test-upgrade`），要求在 `CH-09` 内将其修复为不自匹配且覆盖含 `n` 特性的 `grep -nE -- '--features[[:space:]=][^[:space:]]*test-upgrade'`（并区分 `rc -ne 1` 退出码），使 `CH-09` VER #6 变异测试实测通过 | 无拆卡 | `CH-09`、`plan-status.md` |
 
+| 2026-11-29 09:05:44 UTC | `DEP-CH-01` Codex 代码复核 P2 澄清（session `01a2268a-113b-7bd2-a9b8-06727e4a9350`）与 `ER-02` 路径核正 | ① 在 `ADR-CH-01`、`DEP-CH-01` 与 `CH-01` 明确 `idx_release_attempt_channel_key` 采用部分唯一索引 `WHERE status IN ('pending', 'applied')` 以兼容 CAS 冲突重试与既有生产 D1 `aborted` 审计历史行；② 按 `ER-02` 将 `CH-01`/`CH-01b` Vitest 路径修正为实际测试路径 `tests/unit/release-*` 与 `tests/unit/up01-contract-vectors` | 无拆卡 | `ADR-CH-01`、`DEP-CH-01`、`CH-01`、`CH-01b` |
+
 ## 已决议设计决策
 
 实现时若需偏离本节，必须先修改计划并说明原因，不得在代码中静默改语义。
@@ -119,7 +121,7 @@
     - `beta` 通道：manifest 为 `libra/releases/beta/manifest-v1.json`；artifact URL 为精确 5 段 `https://download.libra.tools/libra/releases/beta/v{X.Y.Z}/libra-{platform}`；`allowedObjectKey` 对 `beta` 同样仅允许精确每平台 `libra-{platform}` 及其 `.sha256` / Windows `.exe`/`.exe.sha256`。`release.yml` 不再向官方 R2 上传无签名 manifest 覆盖的 `libra-migrate`（其签名分发归入 `DEFER-CH-04`，源码构建与 `base.yml:371` 测试照常保留）。
   - **OIDC 信任边界显式声明：** 方案 A 下，`stable` 与 `beta` **有意共享同一受信任的 GitHub Actions 发布流水线与 OIDC 环境**（`release-artifacts-*` / `release-publish`）及同一生产 Ed25519 签名根；安全边界由受保护的 GitHub workflow OIDC、客户端 `payload.channel == expected_channel` 绑定与精确每平台文件名白名单共同构成。
   - **D1 幂等、Outbox 协调、CAS 与续签严格按通道隔离：**
-    - D1 `release_manifest_attempt` 通过 `PRAGMA table_info(release_manifest_attempt)` 受保护检查：仅当 `channel` 列不存在时执行 `ALTER TABLE release_manifest_attempt ADD COLUMN channel TEXT NOT NULL DEFAULT 'stable'`，对除已核实并发重复列竞态外的任何错误 fail-closed；并创建 `CREATE UNIQUE INDEX IF NOT EXISTS idx_release_attempt_channel_key ON release_manifest_attempt (channel, idempotency_key)`。
+    - D1 `release_manifest_attempt` 通过 `PRAGMA table_info(release_manifest_attempt)` 受保护检查：仅当 `channel` 列不存在时执行 `ALTER TABLE release_manifest_attempt ADD COLUMN channel TEXT NOT NULL DEFAULT 'stable'`，对除已核实并发重复列竞态外的任何错误 fail-closed；并创建部分唯一索引 `CREATE UNIQUE INDEX IF NOT EXISTS idx_release_attempt_channel_key ON release_manifest_attempt (channel, idempotency_key) WHERE status IN ('pending', 'applied')`（在保证同一 `(channel, idempotency_key)` 最多仅有一条活跃/已应用记录的同时，兼容 CAS 冲突重试与既有 `aborted` 审计历史行）。
     - 发布幂等键改为 `publish:${channel}:${claims.run_id}:${claims.run_attempt}`，`replayMatchesRequest` 强制校验 `stored.channel === channel`。
     - 全部 pending 查询（`WHERE channel = ?`）、`reconcileOrphanedPending`、`reconcileOwnPending`、`readCurrentManifest`、R2 CAS `put` 与 `runManifestRenew` 均严格作用域限定到 `manifestKeyForChannel(channel)`。
 - **Alternatives considered:** 方案 B（独立 `vX.Y.Z-beta.N` tag）被拒绝；将未签名的 `libra-migrate` 继续上传至官方 R2 被拒绝（破坏全部 R2 官方制品受 Ed25519 签名保护的不变量）。
@@ -231,7 +233,7 @@
 
 | ID | direction | 类型 | 对象 | Owner | 产物与可用性判据 | 证据 | 超时与失败策略 |
 |---|---|---|---|---|---|---|---|
-| DEP-CH-01 | `incoming` | 外部仓库交付 | `../libra-backend`（`.libra` `cf` 分支）双通道签名发布服务与契约向量交付 | 网站/服务端维护者 | 在 `../libra-backend` `cf` 分支完成并部署：① `ReleaseChannel = "stable" \| "beta"` 状态机与跨通道迁移拒收；② 精确每平台每通道 `libra-{platform}`（含 `.sha256`/Windows `.exe`）R2 文件名白名单（非前缀匹配，不放行无签名 `libra-migrate`）；③ D1 幂等键 `publish:${channel}:${run_id}:${run_attempt}` + `UNIQUE (channel, idempotency_key)` + `replayMatchesRequest` 校验 `stored.channel === channel`；④ 全部 pending 查询（`WHERE channel = ?`）、`reconcileOrphanedPending`/`reconcileOwnPending`/`readCurrentManifest`/R2 CAS `put`/`runManifestRenew` 严格按 `manifestKeyForChannel(channel)` 隔离；⑤ `PRAGMA table_info` 受保护增量列迁移（除并发重复列竞态外 fail-closed）；⑥ 缺省 `channel="stable"` 向后兼容 + `up01-contract-vectors.ts` 新增 `beta` 正/负例且 `stable` 零漂移；⑦ `pnpm test && pnpm typecheck && pnpm build` 全绿并完成 Cloudflare Workers `cf` 生产部署 | `/mnt/data/libra-backend` `HEAD = 7e34b30`；`release-endpoints.ts:56,102-140,269,285,329,523-543,738-776,871,960-990,1206`；`manifest-transitions.ts:45-58`（2026-11-29 核对） | 交付未完成、测试失败或 Cloudflare 部署未 `success` 时，`CH-01` 保持 `blocked`，不得在客户端或 `release.yml` 提前启用 `beta` 端点 |
+| DEP-CH-01 | `incoming` | 外部仓库交付 | `../libra-backend`（`.libra` `cf` 分支）双通道签名发布服务与契约向量交付 | 网站/服务端维护者 | 在 `../libra-backend` `cf` 分支完成并部署：① `ReleaseChannel = "stable" \| "beta"` 状态机与跨通道迁移拒收；② 精确每平台每通道 `libra-{platform}`（含 `.sha256`/Windows `.exe`）R2 文件名白名单（非前缀匹配，不放行无签名 `libra-migrate`）；③ D1 幂等键 `publish:${channel}:${run_id}:${run_attempt}` + `UNIQUE (channel, idempotency_key) WHERE status IN ('pending', 'applied')`（兼容 CAS 重试与既有 `aborted` 审计历史）+ `replayMatchesRequest` 校验 `stored.channel === channel`；④ 全部 pending 查询（`WHERE channel = ?`）、`reconcileLatestPending`/`reconcileOwnPending`/`readCurrentManifest`/R2 CAS `put`/`runManifestRenew` 严格按 `manifestKeyForChannel(channel)` 隔离；⑤ `PRAGMA table_info` 受保护增量列迁移（除并发重复列竞态外 fail-closed）；⑥ 缺省 `channel="stable"` 向后兼容 + `up01-contract-vectors.ts` 新增 `beta` 正/负例且 `stable` 零漂移；⑦ `pnpm test && pnpm typecheck && pnpm build` 全绿并完成 Cloudflare Workers `cf` 生产部署 | `/mnt/data/libra-backend` `HEAD = 7e34b30`；`release-endpoints.ts:56,102-140,269,285,329,523-543,738-776,871,960-990,1206`；`manifest-transitions.ts:45-58`（2026-11-29 核对） | 交付未完成、测试失败或 Cloudflare 部署未 `success` 时，`CH-01` 保持 `blocked`，不得在客户端或 `release.yml` 提前启用 `beta` 端点 |
 | DEP-CH-02 | `incoming` | 外部服务前置 | GitHub Actions Environments（`release-artifacts-*`、`release-publish`）与 `libra.tools` OIDC 配置 | 仓库维护者 | 既有共享 OIDC 环境（`ADR-CH-01`）可向 `DEP-CH-01` 上线后的 `/api/internal/release/upload-credential` 与 `/publish` 分别携带 `channel: "stable"` 与 `channel: "beta"` 完成认证 | `.github/workflows/release.yml:22,715`；`../libra-backend/libs/release-signing/github-oidc.ts:24-35,293,338`（2026-11-29 核对） | OIDC 认证或环境策略异常时暂停 `CH-09`，待仓库维护者修正配置后恢复 |
 | DEP-CH-03 | `incoming` | 外部工具前置 | `cargo-nextest`、`.env.test`/`.env.live-test`、`gh` CLI、`actionlint`、`pwsh`（或 Windows CI runner） | 发布者 / 操作者 | 本机已具备 `cargo-nextest`（`/home/eli/.cargo/bin/cargo-nextest`）、`node`（内置 Ed25519 `crypto.verify`）与 `gh`；执行 `CH-07b`/`CH-07c`/`CH-11` 前就绪 `pwsh`（或 Windows CI 环境），执行 `CH-09`/`CH-09b` 前就绪 `actionlint`，执行 `CH-10` 前就绪 `.env.test` 与 `.env.live-test` | `which cargo-nextest node gh` 核对（2026-11-29 07:22:05 UTC；当前 Linux 宿主暂缺 `pwsh` 与 `actionlint`） | 任一所需工具缺席时对应卡保持 `blocked`，严禁用 `cargo test --all` 替代 `nextest` 或跳过 PowerShell/`actionlint` 门 |
 
@@ -360,7 +362,7 @@
 
 **Task type:** `handoff`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（已通过 `ER-05` Codex `PASS`，待承载发布点 `CH-10` 达成 `complete` 同步晋升 `done / complete`）
 
 **Description:** 作为 `DEP-CH-01`（`direction: incoming`）第一阶段移入核验门，核验外部仓库 `../libra-backend`（`.libra` `cf` 分支）已完成双通道状态机、精确每平台 `libra-{platform}` 文件名白名单、按通道隔离的 D1 幂等键/唯一约束/outbox 协调/CAS、双通道周续签 cron 与受保护 `PRAGMA table_info` 加列迁移。本卡达到 `locally-accepted` + `ER-05` `PASS` 即解锁 `CH-01b`，最终 `complete` 随承载发布点 `CH-10` 同步晋升。
 
@@ -376,24 +378,24 @@
 
 **Acceptance criteria:**
 
-- [ ] `ReleaseChannel` 仅接受 `"stable"` 或 `"beta"`，拒绝其他通道值。
-- [ ] `manifest-transitions.ts` 拒绝任何跨通道状态转换。
-- [ ] `allowedObjectKey` 对 `stable` 仅允许精确每平台 `libra-{platform}` 产物集（拒绝前缀匹配）。
-- [ ] `allowedObjectKey` 对 `beta` 仅允许精确每平台 `libra-{platform}` 产物集（拒绝未签名 `libra-migrate`）。
-- [ ] `allowedObjectKey` 拒绝跨通道对象键请求。
-- [ ] D1 发布幂等键格式为 `publish:${channel}:${claims.run_id}:${claims.run_attempt}`。
-- [ ] D1 表 `release_manifest_attempt` 具备 `(channel, idempotency_key)` 唯一约束。
-- [ ] `replayMatchesRequest` 强制校验 `stored.channel === channel`。
-- [ ] 全部 D1 pending 行查询与 outbox 协调按 `channel` 隔离（`WHERE channel = ?`）。
-- [ ] R2 manifest 读取与 CAS 写入按 `manifestKeyForChannel(channel)` 隔离。
-- [ ] `runManifestRenew` 独立续签 `stable` 与 `beta`（单通道失败不阻断另一通道）。
-- [ ] D1 加列经 `PRAGMA table_info(release_manifest_attempt)` 探测后执行（非并发重复列错误 fail-closed）。
-- [ ] 缺省 `channel` 请求等价于 `"stable"`。
+- [x] `ReleaseChannel` 仅接受 `"stable"` 或 `"beta"`，拒绝其他通道值。
+- [x] `manifest-transitions.ts` 拒绝任何跨通道状态转换。
+- [x] `allowedObjectKey` 对 `stable` 仅允许精确每平台 `libra-{platform}` 产物集（拒绝前缀匹配）。
+- [x] `allowedObjectKey` 对 `beta` 仅允许精确每平台 `libra-{platform}` 产物集（拒绝未签名 `libra-migrate`）。
+- [x] `allowedObjectKey` 拒绝跨通道对象键请求。
+- [x] D1 发布幂等键格式为 `publish:${channel}:${claims.run_id}:${claims.run_attempt}`。
+- [x] D1 表 `release_manifest_attempt` 具备 `(channel, idempotency_key) WHERE status IN ('pending', 'applied')` 唯一约束（兼容 CAS 重试与历史 `aborted` 记录）。
+- [x] `replayMatchesRequest` 强制校验 `stored.channel === channel`。
+- [x] 全部 D1 pending 行查询与 outbox 协调按 `channel` 隔离（`WHERE channel = ?`）。
+- [x] R2 manifest 读取与 CAS 写入按 `manifestKeyForChannel(channel)` 隔离。
+- [x] `runManifestRenew` 独立续签 `stable` 与 `beta`（单通道失败不阻断另一通道）。
+- [x] D1 加列经 `PRAGMA table_info(release_manifest_attempt)` 探测后执行（非并发重复列错误 fail-closed）。
+- [x] 缺省 `channel` 请求等价于 `"stable"`。
 
 **Verification:**
 
-- [ ] `cd /mnt/data/libra-backend && pnpm test -- libs/release-signing/manifest-transitions`
-- [ ] `cd /mnt/data/libra-backend && pnpm test -- libs/release-signing/release-endpoints`
+- [x] `cd /mnt/data/libra-backend && pnpm test -- tests/unit/release-manifest-transitions`
+- [x] `cd /mnt/data/libra-backend && pnpm test -- tests/unit/release-endpoints`
 
 **Full-suite trigger:** `N/A`（`no-release` handoff 卡，C/D 覆盖继承自 `CH-10`）
 
@@ -427,7 +429,7 @@
 
 **Task type:** `handoff`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（已通过 `ER-05` Codex `PASS`、Workers Builds 部署与线上 Ed25519 验签，解锁 `CH-04`/`CH-09`，待 `CH-10` 达成 `complete` 同步晋升 `done / complete`）
 
 **Description:** 作为 `DEP-CH-01` 第二阶段移入核验门，核验 `up01-contract-vectors.ts` 双通道契约向量（且 `stable` 零漂移）、`../libra-backend` `cf` 分支完整单测/类型检查/构建及 Cloudflare Workers Builds 部署收据，并使用固定生产 Ed25519 公钥对线上 `stable/manifest-v1.json` 原始字节完成离线密码学验签。本卡达到 `locally-accepted` + `ER-05` `PASS` 即解锁 `CH-04` 与 `CH-09`，最终 `complete` 随承载发布点 `CH-10` 同步晋升。
 
@@ -442,22 +444,22 @@
 
 **Acceptance criteria:**
 
-- [ ] `up01-contract-vectors.ts` 新增 `beta` 合法签名契约向量。
-- [ ] `up01-contract-vectors.ts` 新增跨通道不匹配负例向量。
-- [ ] `up01-contract-vectors.ts` 既有 `stable` 向量字节零漂移。
-- [ ] `../libra-backend`（`cf`）通过 `pnpm test -- libs/release-signing`（含交错 pending 协调与单通道 renew 失败用例）。
-- [ ] `../libra-backend`（`cf`）通过 `pnpm typecheck`。
-- [ ] `../libra-backend`（`cf`）通过 `pnpm build`。
-- [ ] `DEP-CH-01` 在 Cloudflare Workers Builds 取得 `cf` 分支部署 `completed/success` 收据。
-- [ ] 线上 `https://download.libra.tools/libra/releases/stable/manifest-v1.json` 原始字节经固定生产 Ed25519 公钥验签通过且 `payload.channel == "stable"`，脱敏收据写入本文「实施证据汇总」。
+- [x] `up01-contract-vectors.ts` 新增 `beta` 合法签名契约向量。
+- [x] `up01-contract-vectors.ts` 新增跨通道不匹配负例向量。
+- [x] `up01-contract-vectors.ts` 既有 `stable` 向量字节零漂移。
+- [x] `../libra-backend`（`cf`）通过 `pnpm test -- tests/unit/release- tests/unit/up01-contract-vectors`（含交错 pending 协调与单通道 renew 失败用例）。
+- [x] `../libra-backend`（`cf`）通过 `pnpm typecheck`。
+- [x] `../libra-backend`（`cf`）通过 `pnpm build`。
+- [x] `DEP-CH-01` 在 Cloudflare Workers Builds 取得 `cf` 分支部署 `completed/success` 收据。
+- [x] 线上 `https://download.libra.tools/libra/releases/stable/manifest-v1.json` 原始字节经固定生产 Ed25519 公钥验签通过且 `payload.channel == "stable"`，脱敏收据写入本文「实施证据汇总」。
 
 **Verification:**
 
-- [ ] `cd /mnt/data/libra-backend && pnpm exec tsx scripts/generate-up01-vectors.ts && libra status --short --branch`
-- [ ] `cd /mnt/data/libra-backend && pnpm test -- libs/release-signing`
-- [ ] `cd /mnt/data/libra-backend && pnpm typecheck`
-- [ ] `cd /mnt/data/libra-backend && pnpm build`
-- [ ] `curl -fsSL https://download.libra.tools/libra/releases/stable/manifest-v1.json | node -e 'const c=require("crypto"),fs=require("fs");const env=JSON.parse(fs.readFileSync(0,"utf8"));const raw=Buffer.from(env.payload,"base64");const msg=Buffer.concat([Buffer.from("libra-upgrade-manifest-v1\0"),raw]);const pub=c.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from("68aa00ea9358d455645010d811d40702b3f67cec4bdff52d3d4fb8107afaeed3","hex")]),format:"der",type:"spki"});const ok=env.signatures.some(s=>s.key_id==="libra-release-1"&&c.verify(null,msg,pub,Buffer.from(s.signature,"base64")));const p=JSON.parse(raw.toString("utf8"));const req=["darwin-arm64","linux-amd64","linux-arm64","windows-amd64"];const plats=p.artifacts.map(a=>a.platform).sort();if(!ok||p.channel!=="stable"||JSON.stringify(plats)!==JSON.stringify(req)||!p.artifacts.every(a=>a.url==="https://download.libra.tools/libra/releases/v"+p.version+"/libra-"+a.platform)){process.exit(1);}console.log("VERIFIED",p.channel,p.version,p.control_revision,plats.length);'`
+- [x] `cd /mnt/data/libra-backend && pnpm exec tsx scripts/generate-up01-vectors.ts && libra status --short --branch`
+- [x] `cd /mnt/data/libra-backend && pnpm test -- tests/unit/release- tests/unit/up01-contract-vectors`
+- [x] `cd /mnt/data/libra-backend && pnpm typecheck`
+- [x] `cd /mnt/data/libra-backend && pnpm build`
+- [x] `curl -fsSL https://download.libra.tools/libra/releases/stable/manifest-v1.json | node -e 'const c=require("crypto"),fs=require("fs");const env=JSON.parse(fs.readFileSync(0,"utf8"));const raw=Buffer.from(env.payload,"base64");const msg=Buffer.concat([Buffer.from("libra-upgrade-manifest-v1\0"),raw]);const pub=c.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from("68aa00ea9358d455645010d811d40702b3f67cec4bdff52d3d4fb8107afaeed3","hex")]),format:"der",type:"spki"});const ok=env.signatures.some(s=>s.key_id==="libra-release-1"&&c.verify(null,msg,pub,Buffer.from(s.signature,"base64")));const p=JSON.parse(raw.toString("utf8"));const req=["darwin-arm64","linux-amd64","linux-arm64","windows-amd64"];const plats=p.artifacts.map(a=>a.platform).sort();if(!ok||p.channel!=="stable"||JSON.stringify(plats)!==JSON.stringify(req)||!p.artifacts.every(a=>a.url==="https://download.libra.tools/libra/releases/v"+p.version+"/libra-"+a.platform)){process.exit(1);}console.log("VERIFIED",p.channel,p.version,p.control_revision,plats.length);'`
 
 **Full-suite trigger:** `N/A`（`no-release` handoff 卡，C/D 覆盖继承自 `CH-10`）
 
@@ -491,7 +493,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`（`v0.30.754`）
 
 **Description:** 在 `src/internal/upgrade/settings.rs` 引入闭合枚举 `UpgradeChannel::{Stable, Beta}` 与 `settings.json` 可选 `channel` 字段，保证旧版配置文件向后兼容读取及 `mode`/`channel` 双向原子保留。
 
@@ -505,18 +507,18 @@
 
 **Acceptance criteria:**
 
-- [ ] `settings.rs` 新增常量 `UPGRADE_CHANNEL_KEY = "upgrade.channel"` 与默认值为 `Stable` 的枚举 `UpgradeChannel::{Stable, Beta}`。
-- [ ] `UpgradeChannel` 解析接受大小写无关的精确字符串 `"stable"` 与 `"beta"`。
-- [ ] `UpgradeChannel` 解析拒绝任何含首尾空白或未知取值的字符串。
-- [ ] 反序列化不含 `channel` 字段的旧版 `settings.json` 返回 `UpgradeChannel::Stable`。
-- [ ] 写入 `upgrade.channel` 原子落盘时保留既有 `mode` 值。
-- [ ] 写入 `upgrade.mode` 原子落盘时保留既有 `channel` 值。
-- [ ] `effective_channel_for_upgrade()` 在配置文件损坏或不可读时按 lenient 契约发单次警告并安全降级。
+- [x] `settings.rs` 新增常量 `UPGRADE_CHANNEL_KEY = "upgrade.channel"` 与默认值为 `Stable` 的枚举 `UpgradeChannel::{Stable, Beta}`。
+- [x] `UpgradeChannel` 解析接受大小写无关的精确字符串 `"stable"` 与 `"beta"`。
+- [x] `UpgradeChannel` 解析拒绝任何含首尾空白或未知取值的字符串。
+- [x] 反序列化不含 `channel` 字段的旧版 `settings.json` 返回 `UpgradeChannel::Stable`。
+- [x] 写入 `upgrade.channel` 原子落盘时保留既有 `mode` 值。
+- [x] 写入 `upgrade.mode` 原子落盘时保留既有 `channel` 值。
+- [x] `effective_channel_for_upgrade()` 在配置文件损坏或不可读时按 lenient 契约发单次警告并安全降级。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --lib internal::upgrade::settings::tests`
-- [ ] `cargo check --no-default-features --features storage-sqlite --lib`
+- [x] `source .env.test && cargo nextest run --lib internal::upgrade::settings::tests`
+- [x] `cargo check --no-default-features --features storage-sqlite --lib`
 
 **Full-suite trigger:** `none`（仅触及内部 `src/internal/upgrade/settings.rs`）
 
@@ -1971,7 +1973,7 @@
 
 | 类别 | 必须覆盖 | Target / command |
 |---|---|---|
-| 外部服务端核验（`DEP-CH-01`/`CH-01`/`CH-01b`） | `ReleaseChannel`、精确 `libra-{platform}` 白名单、`publish:${channel}:${run_id}:${run_attempt}` 幂等隔离、按通道 D1/R2 协调与 CAS、双通道 renew、线上 `stable` Ed25519 原始字节验签 | `cd /mnt/data/libra-backend && pnpm test -- libs/release-signing`、`pnpm typecheck`、`pnpm build` + `node` Ed25519 验签命令 |
+| 外部服务端核验（`DEP-CH-01`/`CH-01`/`CH-01b`） | `ReleaseChannel`、精确 `libra-{platform}` 白名单、`publish:${channel}:${run_id}:${run_attempt}` 幂等隔离、按通道 D1/R2 协调与 CAS、双通道 renew、线上 `stable` Ed25519 原始字节验签 | `cd /mnt/data/libra-backend && pnpm test -- tests/unit/release- tests/unit/up01-contract-vectors`、`pnpm typecheck`、`pnpm build` + `node` Ed25519 验签命令 |
 | 客户端单元（`nextest`） | `upgrade.channel` 模型与 `config` 保留命名空间、`manifest_url_for` & 跨通道拒签、4/5 段 URL、v1→v2 分槽防回滚与 3 节流字段保留、`InstallMarker.channel`、按通道 commit fence、`flow` 防静默降级、双构型 `compiled_default` | `source .env.test && cargo nextest run --lib internal::upgrade::`、`source .env.test && cargo nextest run --lib storage::backend::tests` |
 | 客户端集成（`test-upgrade` + `nextest`） | 契约向量双通道往返、`stable ↔ beta` 同版本切换、落后通道默认拒收与 `--allow-downgrade` 放行、失败回滚保原通道、跨通道伪造 manifest 拒收 | `source .env.test && cargo nextest run --features test-upgrade --test upgrade_publish_contract_test`、`source .env.test && cargo nextest run --features test-upgrade --test upgrade_auto_test` |
 | 安装脚本与工作流守卫 | `install.sh`（`run.sh`）与 `install.ps1`（`run.ps1`）双通道 + Beta 无条件 fail-closed + 持久化、`compat_version_surface_sync`、`compat_matrix_alignment`、`compat_release_*`、`compat_keyring_feature_gate_guard`、`actionlint` | 见 `CH-07`、`CH-07d`、`CH-07b`、`CH-07e`、`CH-07c`、`CH-09`、`CH-09b` 各卡 `Verification` |
@@ -1982,7 +1984,7 @@
 
 | 任务 | 来源/证据 | Libra / 外部落点 | 文档/兼容动作 | 指定测试 |
 |---|---|---|---|---|
-| `CH-01` | `GAP-CH-01`, `ADR-CH-01`, `DEP-CH-01` | 外部 `../libra-backend`（`cf`）状态机、白名单与 D1/R2 隔离核验（合并原 `CH-02`） | 本计划证据汇总 | `pnpm test -- libs/release-signing/{manifest-transitions,release-endpoints}` |
+| `CH-01` | `GAP-CH-01`, `ADR-CH-01`, `DEP-CH-01` | 外部 `../libra-backend`（`cf`）状态机、白名单与 D1/R2 隔离核验（合并原 `CH-02`） | 本计划证据汇总 | `pnpm test -- tests/unit/release-manifest-transitions` & `tests/unit/release-endpoints` |
 | `CH-01b` | `GAP-CH-01`, `ADR-CH-01`, `DEP-CH-01` | 外部 `../libra-backend` 契约向量、构建部署收据与线上 `stable` Ed25519 验签 | 本计划证据汇总 | `generate-up01-vectors.ts` + `pnpm test/typecheck/build` + `node` Ed25519 验签 |
 | `CH-03` | `GAP-CH-02`, `ADR-CH-04` | `src/internal/upgrade/settings.rs` | `N/A`（内部模型） | `cargo nextest run --lib internal::upgrade::settings::tests` |
 | `CH-03b` | `GAP-CH-02`, `ADR-CH-04` | `src/command/config.rs`（`set/get/unset` 与白名单） | `docs/commands/config.md`（EN+zh-CN）+ 网站 `config.en.md` | `cargo nextest run --test command_test upgrade_channel_config_crud` |
@@ -2062,7 +2064,17 @@
 
 > 按模板 `v2.12` 规则，本计划所有测试摘要、SHA-256、CI run ID 与实机审计证据统一记录于此，严禁新建外部证据目录。
 
-- 尚无执行证据（计划处于 `已排期 / pending` 状态，待 Codex 计划评审 `PASS` 后自 `CH-01`/`CH-03` 启动）。
+- **`2026-11-29 09:11:46 UTC` — `DEP-CH-01` / `CH-01` / `CH-01b`（Phase 0 移入核收 `locally-accepted` + `ER-05 PASS`）：**
+  - `../libra-backend`（`cf` 分支）签名提交并推送 `0fdeba4100d710917d5d65cf9efeabe2b6cb82eb`（含 `gpgsig` + `Signed-off-by:`）。
+  - Vitest 5/5 文件 51/51 用例全绿（`release-manifest-transitions` 16/16、`release-endpoints` 12/12、`up01-contract-vectors` 6/6、`release-github-oidc` 10/10、`release-manifest-signer` 7/7）；`pnpm typecheck` exit 0；`pnpm build` exit 0（4.72s）。
+  - 契约向量：`up01-transition-vectors-v1.json` 零漂移（SHA-256 `1103cec7b531a3009cc89cc4d05ad13626a666ee1b725006635c5147d36d9239`）；新增 `up01-channel-vectors-v1.json`（SHA-256 `64687e557b56f0d420ad48af500df30c13f736b730a7f72497024772b8893fa9`，含 3 个 `beta` 签名向量 + 3 个跨通道/无效通道负例）；重跑 `generate-up01-vectors.ts` 后 `libra status --short --branch` 干净。
+  - Codex 只读评审 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a2268a-113b-7bd2-a9b8-06727e4a9350`）。
+  - Cloudflare Workers Builds 部署 `completed / success`（check-run ID `141293683446`）。
+  - 线上 `https://download.libra.tools/libra/releases/stable/manifest-v1.json` 固定生产公钥 `libra-release-1` 离线 Ed25519 原始字节验签通过：`VERIFIED stable 0.30.512 278 4`。
+- **`2026-11-29 09:16:29 UTC` — `CH-03`（`done / complete`，`v0.30.754`）：**
+  - `src/internal/upgrade/settings.rs`：`UPGRADE_CHANNEL_KEY`、`UpgradeChannel::{Stable, Beta}`、严格/宽容读路径、进程互斥锁 + 跨进程 `settings.json.lock` 排他锁读改写、单字段损坏修复独立保留另一合法字段。
+  - `source .env.test && cargo nextest run --lib internal::upgrade::settings::tests` 19/19 通过；`cargo check --no-default-features --features storage-sqlite --lib` exit 0；`cargo +nightly fmt --all --check` exit 0；`compat_version_surface_sync` 同步 `0.30.754`。
+  - Codex 只读评审 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a22692-0e8f-73d2-9bc1-f20e4c0ccef2`）。
 
 ## Codex review log
 
