@@ -1896,6 +1896,91 @@ async fn test_pull_allow_unrelated_with_rebase_and_ff_only() {
 
 #[tokio::test]
 #[serial(cwd)]
+async fn test_pull_rebase_unrelated_histories_conflict_abort_and_continue() {
+    let repo = create_committed_repo_via_cli();
+    let repo_dir = repo.path().to_path_buf();
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    let before = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&before, "before head");
+    let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
+
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    git(&["init", "--bare", remote_dir.to_str().unwrap()], &repo_dir);
+    git(
+        &["init", "-b", "main", work_dir.to_str().unwrap()],
+        &remote_dir,
+    );
+    git(&["config", "user.name", "Libra Tester"], &work_dir);
+    git(&["config", "user.email", "tester@example.com"], &work_dir);
+    fs::write(work_dir.join("tracked.txt"), "remote\n").unwrap();
+    git(&["add", "tracked.txt"], &work_dir);
+    git(&["commit", "-m", "remote root"], &work_dir);
+    git(&["push", remote_dir.to_str().unwrap(), "main"], &work_dir);
+    libra::internal::config::ConfigKv::set(
+        "remote.origin.url",
+        remote_dir.to_str().unwrap(),
+        false,
+    )
+    .await
+    .expect("set remote url");
+
+    let conflicted = run_libra_command(
+        &[
+            "pull",
+            "--rebase",
+            "--allow-unrelated-histories",
+            "origin",
+            "main",
+        ],
+        &repo_dir,
+    );
+    assert!(
+        !conflicted.status.success(),
+        "B3: rebase must stop on conflict"
+    );
+    let stderr = String::from_utf8_lossy(&conflicted.stderr);
+    assert!(
+        stderr.to_lowercase().contains("conflict"),
+        "B3: conflict diagnostic: {stderr}"
+    );
+    let aborted = run_libra_command(&["rebase", "--abort"], &repo_dir);
+    assert_cli_success(&aborted, "B3: rebase --abort");
+    let after_abort = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&after_abort, "head after abort");
+    assert_eq!(
+        String::from_utf8_lossy(&after_abort.stdout).trim(),
+        before,
+        "B3: abort restores the pre-pull HEAD"
+    );
+
+    let again = run_libra_command(
+        &[
+            "pull",
+            "--rebase",
+            "--allow-unrelated-histories",
+            "origin",
+            "main",
+        ],
+        &repo_dir,
+    );
+    assert!(!again.status.success(), "B3: second conflict stop");
+    fs::write(repo_dir.join("tracked.txt"), "resolved\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], &repo_dir),
+        "stage",
+    );
+    let continued = run_libra_command(&["rebase", "--continue"], &repo_dir);
+    assert_cli_success(&continued, "B3: rebase --continue");
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("tracked.txt")).unwrap(),
+        "resolved\n"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
 async fn test_pull_repository_path_merges() {
     let repo = create_committed_repo_via_cli();
     let repo_dir = repo.path().to_path_buf();

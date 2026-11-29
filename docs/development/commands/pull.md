@@ -377,3 +377,5 @@ merge and pull ff-only print git's diverging advice.
 - 2026-11-25（issues/480 HP-28）：pull 的仓库参数与 fetch 共用解析：缺失路径失败零写入，已配置远端名优先于同名目录，本地 Libra 源可作为匿名路径。
 
 - 2026-11-29（issues/480 HP-10）：`--allow-unrelated-histories` 与 `--rebase` 组合时从根重放本地历史；与 `--ff-only` 组合时仍拒绝无关历史；结构化错误的 `hints` 含该旗标。回归 `pull_test::test_pull_unrelated_histories_matrix`、`test_pull_allow_unrelated_with_rebase_and_ff_only`。
+
+- 2026-11-29（issues/480 HP-12）：`pull --rebase --allow-unrelated-histories` 无共同祖先时从根重放；冲突停在 rebase，`rebase --abort` 恢复 pre-pull HEAD，解决后 `rebase --continue` 完成。回归 `pull_test::test_pull_rebase_unrelated_histories_conflict_abort_and_continue`。
