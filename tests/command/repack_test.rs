@@ -405,6 +405,56 @@ fn repack_matrix_r2_borrower_refusal_keeps_old_packs_and_loose() {
     assert_eq!(String::from_utf8_lossy(&kind.stdout).trim(), "commit");
 }
 
+/// M-REPACK R2 (deterministic interruption): after the new pack is durable but
+/// before deletion, both packs remain, `fsck` passes, and a rerun converges.
+#[test]
+fn repack_matrix_r2_interrupted_before_old_pack_delete_keeps_fsck_clean() {
+    let repo = repo_with_history();
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a"], repo.path()),
+        "seed repack",
+    );
+    assert_eq!(pack_files(repo.path()).len(), 1);
+    fs::write(repo.path().join("later.txt"), "later\n").expect("write later");
+    assert_cli_success(
+        &run_libra_command(&["add", "later.txt"], repo.path()),
+        "add later",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "later", "--no-verify"], repo.path()),
+        "commit later",
+    );
+    let interrupted = run_libra_command_with_env(
+        &["repack", "-a", "-d"],
+        repo.path(),
+        &[("LIBRA_TEST_REPACK_AFTER_PUBLISH", "1")],
+    );
+    assert!(!interrupted.status.success(), "R2: injected failure");
+    assert!(
+        String::from_utf8_lossy(&interrupted.stderr).contains("test-injected repack interruption"),
+        "{}",
+        String::from_utf8_lossy(&interrupted.stderr)
+    );
+    assert_eq!(
+        pack_files(repo.path()).len(),
+        2,
+        "R2: old and new packs both survive the interruption"
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], repo.path()),
+        "R2: fsck after interruption",
+    );
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a", "-d"], repo.path()),
+        "R2: retry converges",
+    );
+    assert_eq!(pack_files(repo.path()).len(), 1, "R2: one pack after retry");
+    assert_cli_success(
+        &run_libra_command(&["fsck"], repo.path()),
+        "R2: fsck after retry",
+    );
+}
+
 /// M-REPACK R2 (coverage side): an old pack holding an object the new pack
 /// does not contain is NEVER deleted — only fully-covered packs go, and the
 /// uncovered object stays readable.

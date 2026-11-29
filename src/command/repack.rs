@@ -166,6 +166,13 @@ pub async fn execute_safe(args: RepackArgs, output: &OutputConfig) -> CliResult<
     // is ever deleted. Combined with `-a`, fully-covered old packs are deleted
     // too (ADR-MX-08), still only after the new pack + index are durable.
     let pack_path = publication.path.clone();
+    if test_failpoint_enabled("LIBRA_TEST_REPACK_AFTER_PUBLISH") {
+        return Err(CliError::fatal(
+            "test-injected repack interruption after publishing the new pack",
+        )
+        .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed)
+        .with_hint("re-run 'libra repack -a -d' to finish deletion"));
+    }
     let mut loose_removed = 0usize;
     let mut packs_removed = 0usize;
     if args.delete {
@@ -418,6 +425,10 @@ fn idx_entries_fully_covered(
         return false;
     };
     hashes.iter().all(|hash| covered.contains(hash))
+}
+
+fn test_failpoint_enabled(name: &str) -> bool {
+    std::env::var_os("LIBRA_TEST").is_some() && std::env::var_os(name).is_some()
 }
 
 #[cfg(test)]
