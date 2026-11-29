@@ -8768,3 +8768,157 @@ fn signoff_identity_failures() {
     assert!(missing.stdout.is_empty());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("LBR-CLI-003"));
 }
+
+// ---------------------------------------------------------------------------
+// issues/529 FP-04: subject prefix composition
+// ---------------------------------------------------------------------------
+
+fn fp04_repo() -> tempfile::TempDir {
+    repo_with_patch_subjects(&["1", "2", "4", "rename"])
+}
+
+fn fp04_subjects(repo: &tempfile::TempDir, args: &[&str]) -> Vec<String> {
+    let mut argv = vec!["format-patch"];
+    argv.extend_from_slice(args);
+    argv.push("--stdout");
+    let output = run_libra_command(&argv, repo.path());
+    assert_cli_success(&output, &format!("format-patch {args:?}"));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("Subject: "))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn fp04_case(args: &[&str], expected: &[&str]) {
+    let repo = fp04_repo();
+    assert_eq!(
+        fp04_subjects(&repo, args),
+        expected
+            .iter()
+            .map(|value| (*value).to_string())
+            .collect::<Vec<_>>(),
+        "format-patch {args:?}"
+    );
+}
+
+#[test]
+fn fp04_empty_prefix() {
+    fp04_case(&["--subject-prefix=", "-1"], &["rename"]);
+}
+
+#[test]
+fn fp04_empty_prefix_cover() {
+    fp04_case(
+        &["--subject-prefix=", "--cover-letter", "-2"],
+        &["[0/2] *** SUBJECT HERE ***", "[1/2] 4", "[2/2] rename"],
+    );
+}
+
+#[test]
+fn fp04_rfc_cover() {
+    fp04_case(
+        &["--rfc", "--cover-letter", "-2"],
+        &[
+            "[RFC PATCH 0/2] *** SUBJECT HERE ***",
+            "[RFC PATCH 1/2] 4",
+            "[RFC PATCH 2/2] rename",
+        ],
+    );
+}
+
+#[test]
+fn fp04_rfc_reroll_cover() {
+    fp04_case(
+        &["--rfc=WIP", "-v2", "--cover-letter", "-2"],
+        &[
+            "[WIP PATCH v2 0/2] *** SUBJECT HERE ***",
+            "[WIP PATCH v2 1/2] 4",
+            "[WIP PATCH v2 2/2] rename",
+        ],
+    );
+}
+
+#[test]
+fn fp04_dash_rfc() {
+    fp04_case(&["--rfc=-(WIP)", "-1"], &["[PATCH (WIP)] rename"]);
+}
+
+#[test]
+fn fp04_dash_rfc_cover() {
+    fp04_case(
+        &["--rfc=-(WIP)", "--cover-letter", "-2"],
+        &[
+            "[PATCH (WIP) 0/2] *** SUBJECT HERE ***",
+            "[PATCH (WIP) 1/2] 4",
+            "[PATCH (WIP) 2/2] rename",
+        ],
+    );
+}
+
+#[test]
+fn fp04_empty_rfc() {
+    fp04_case(&["--rfc=", "-1"], &["[PATCH] rename"]);
+}
+
+#[test]
+fn fp04_n_prefix() {
+    fp04_case(
+        &["-n", "-1", "--subject-prefix=PREFIX"],
+        &["[PREFIX 1/1] rename"],
+    );
+}
+
+#[test]
+fn fp04_n_rfc() {
+    fp04_case(&["-n", "-1", "--rfc"], &["[RFC PATCH 1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_empty_prefix() {
+    fp04_case(&["-n", "-1", "--subject-prefix="], &["[1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_rfc_no_rfc() {
+    fp04_case(&["-n", "-1", "--rfc", "--no-rfc"], &["[PATCH 1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_repeated_rfc_empty_last() {
+    fp04_case(&["-n", "-1", "--rfc", "--rfc="], &["[PATCH 1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_repeated_rfc_text_last() {
+    fp04_case(
+        &["-n", "-1", "--rfc=A", "--rfc=B"],
+        &["[B PATCH 1/1] rename"],
+    );
+}
+
+#[test]
+fn fp04_n_rfc_wip() {
+    fp04_case(&["-n", "-1", "--rfc=WIP"], &["[WIP PATCH 1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_dash_rfc() {
+    fp04_case(&["-n", "-1", "--rfc=-(WIP)"], &["[PATCH (WIP) 1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_rfc_then_prefix() {
+    fp04_case(
+        &["-n", "-1", "--rfc", "--subject-prefix=PATCH foobar"],
+        &["[RFC PATCH foobar 1/1] rename"],
+    );
+}
+
+#[test]
+fn fp04_n_prefix_then_rfc() {
+    fp04_case(
+        &["-n", "-1", "--subject-prefix=PATCH foobar", "--rfc"],
+        &["[RFC PATCH foobar 1/1] rename"],
+    );
+}
