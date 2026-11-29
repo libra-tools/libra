@@ -18,7 +18,7 @@ INSTALL_DIR="${LIBRA_INSTALL_DIR:-$LIBRA_HOME/bin}"
 # user opts in with LIBRA_ALLOW_FALLBACK=1. Default behaviour is fail-fast so
 # offline installs cannot silently regress to a stale version. Bump this on
 # every release so the opt-in fallback remains useful.
-DEFAULT_VERSION="v0.30.758"
+DEFAULT_VERSION="v0.30.759"
 # Public-only trust anchor for stable-manifest verification. It deliberately
 # has no environment override: the install-smoke harness rewrites these
 # clearly-marked constants in a temporary COPY of this script, never through
@@ -217,15 +217,19 @@ USAGE:
     install.sh [OPTIONS]
 
 OPTIONS:
-    -v, --version <VERSION>    Specify version (default: latest)
+    -v, --version <VERSION>    Specify version (default: latest; stable only)
+        --channel <CHANNEL>    Release channel: stable (default, SQLite) or beta (Redb)
     -d, --dir <PATH>           Installation directory (default: \$HOME/.libra/bin)
         --no-modify-path       Do not touch shell rc files (still writes \$LIBRA_HOME/env)
         --no-alias             Do not create the optional lba -> libra symlink
     -h, --help                 Show this help message
 
 EXAMPLES:
-    # Install latest version (no sudo, lives entirely under \$HOME/.libra)
+    # Install latest stable version (SQLite, no sudo, lives entirely under \$HOME/.libra)
     curl -fsSL https://download.libra.tools/install.sh | sh
+
+    # Install latest beta version (Redb default backend; strict Ed25519 verification, no fallback)
+    curl -fsSL https://download.libra.tools/install.sh | sh -s -- --channel beta
 
     # Install specific version
     curl -fsSL https://download.libra.tools/install.sh | sh -s -- -v v0.1.0
@@ -240,15 +244,15 @@ EXAMPLES:
     curl -fsSL https://download.libra.tools/install.sh | sh -s -- --no-alias
 
 ENVIRONMENT VARIABLES:
-    LIBRA_VERSION              Override version detection
+    LIBRA_CHANNEL              Release channel: stable (default) or beta (--channel wins)
+    LIBRA_VERSION              Override version detection (stable channel only)
     LIBRA_HOME                 Override install root (default: \$HOME/.libra)
     LIBRA_INSTALL_DIR          Override binary directory (default: \$LIBRA_HOME/bin)
     LIBRA_NO_ALIAS=1           Do not create the optional lba -> libra symlink
-    LIBRA_BASE_URL             Override download base URL
+    LIBRA_BASE_URL             Override download base URL (stable channel only)
     LIBRA_REQUIRE_CHECKSUM=1   Fail if mirror does not publish <binary>.sha256
-    LIBRA_ALLOW_FALLBACK=1     If release API is unreachable, install \$DEFAULT_VERSION
-                               instead of erroring out (default: error out — prevents
-                               silent regression to a stale baked-in version)
+    LIBRA_ALLOW_FALLBACK=1     On stable only, allow unverified fallback if manifest is 404
+                               or verifier is unavailable (ignored on beta — beta always fails closed)
     NO_COLOR / LIBRA_NO_TUI    Disable colored / animated output
 EOF
     exit 0
@@ -256,6 +260,7 @@ EOF
 
 parse_args() {
     VERSION="${LIBRA_VERSION:-}"
+    CHANNEL="${LIBRA_CHANNEL:-stable}"
     MODIFY_PATH=1
     CREATE_ALIAS=1
     [ "${LIBRA_NO_ALIAS:-0}" = "1" ] && CREATE_ALIAS=0
@@ -265,6 +270,11 @@ parse_args() {
             -v|--version)
                 [ $# -lt 2 ] && error_exit "missing argument for $1" "args" "expected: -v <version>"
                 VERSION="$2"; shift 2 ;;
+            --channel)
+                [ $# -lt 2 ] && error_exit "missing argument for $1" "args" "expected: --channel <stable|beta>"
+                CHANNEL="$2"; shift 2 ;;
+            --channel=*)
+                CHANNEL="${1#--channel=}"; shift ;;
             -d|--dir)
                 [ $# -lt 2 ] && error_exit "missing argument for $1" "args" "expected: -d <path>"
                 INSTALL_DIR="$2"; shift 2 ;;
@@ -273,6 +283,13 @@ parse_args() {
             *) error_exit "unknown option: $1" "args" "use --help to see supported flags" ;;
         esac
     done
+    case "$CHANNEL" in
+        stable|beta) ;;
+        *)
+            error_exit "invalid release channel '${CHANNEL}' (expected 'stable' or 'beta')" "args" \
+                "pass --channel stable or --channel beta (or set LIBRA_CHANNEL)"
+            ;;
+    esac
 }
 
 # Create the optional short command beside the installed binary. The relative
@@ -531,18 +548,59 @@ write_official_marker() {
         warn_fact "provenance" "'$marker_dst' exists and is not a regular file — official-install marker skipped; remove it and re-run this installer"
         return 0
     fi
-    if printf '{"schema_version":1,"installed_at":"%s","install_source":"official_signed_manifest","platform":"%s","version":"%s","sha256":"%s","size":%s,"manifest_key_id":"%s"}' \
-        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${OS}-${ARCH}" "$STABLE_VERSION" \
+    if printf '{"schema_version":1,"installed_at":"%s","install_source":"official_signed_manifest","channel":"%s","platform":"%s","version":"%s","sha256":"%s","size":%s,"manifest_key_id":"%s"}' \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$CHANNEL" "${OS}-${ARCH}" "$STABLE_VERSION" \
         "$STABLE_SHA256" "$STABLE_SIZE" "$LIBRA_RELEASE_MANIFEST_KEY_ID" > "$marker_dir/marker.json" \
         && chmod 644 "$marker_dir/marker.json" \
         && mv "$marker_dir/marker.json" "$marker_dst" \
         && [ -f "$marker_dst" ] && [ ! -L "$marker_dst" ]; then
         MARKER_WRITTEN=1
-        fact "provenance" "official-install marker written (enables 'libra upgrade')"
+        fact "provenance" "official-install marker written (channel ${CHANNEL}, enables 'libra upgrade')"
     else
         warn_fact "provenance" "could not record the official-install marker — re-run this installer to enable 'libra upgrade'"
     fi
     rm -rf "$marker_dir" 2>/dev/null
+}
+
+# Persist upgrade.channel="beta" in {LIBRA_HOME}/upgrade/settings.json after a
+# verified beta install, preserving any valid existing upgrade.mode (default "off").
+persist_upgrade_channel_settings() {
+    target_ch=$1
+    [ "$target_ch" = "beta" ] || return 0
+    settings_dir="${LIBRA_HOME}/upgrade"
+    settings_file="${settings_dir}/settings.json"
+    if ! mkdir -p "$settings_dir" 2>/dev/null; then
+        warn_fact "channel" "could not create ${settings_dir} — run 'libra config set --global upgrade.channel beta' manually"
+        return 0
+    fi
+    if [ -L "$settings_file" ] || { [ -e "$settings_file" ] && [ ! -f "$settings_file" ]; }; then
+        warn_fact "channel" "'${settings_file}' is not a regular file — skipping channel persistence"
+        return 0
+    fi
+    existing_mode="off"
+    if [ -f "$settings_file" ]; then
+        norm_settings=$(tr -d ' \t\r\n' < "$settings_file" 2>/dev/null || true)
+        parsed_mode=$(printf '%s' "$norm_settings" | sed -n 's/.*"mode":"\([^"]*\)".*/\1/p' | head -n1 | tr '[:upper:]' '[:lower:]')
+        case "$parsed_mode" in
+            auto|manual|off) existing_mode="$parsed_mode" ;;
+        esac
+    fi
+    tmp_settings=$(mktemp "${settings_dir}/.settings.json.tmp.XXXXXX" 2>/dev/null) || {
+        warn_fact "channel" "could not persist ${settings_file} — run 'libra config set --global upgrade.channel beta' manually"
+        return 0
+    }
+    if printf '{"schema_version":1,"mode":"%s","channel":"%s"}\n' "$existing_mode" "$target_ch" > "$tmp_settings"; then
+        chmod 600 "$tmp_settings" 2>/dev/null || true
+        if mv "$tmp_settings" "$settings_file"; then
+            fact "channel" "persisted upgrade.channel=${target_ch} (mode=${existing_mode}) in ${settings_file}"
+        else
+            rm -f "$tmp_settings" 2>/dev/null || true
+            warn_fact "channel" "could not persist ${settings_file} — run 'libra config set --global upgrade.channel beta' manually"
+        fi
+    else
+        rm -f "$tmp_settings" 2>/dev/null || true
+        warn_fact "channel" "could not persist ${settings_file} — run 'libra config set --global upgrade.channel beta' manually"
+    fi
 }
 
 # Print sha256 hex of "$1", or empty string if no hashing tool is available.
@@ -640,11 +698,12 @@ sha256_of_stdin() {
     fi
 }
 
-# Fetch the stable manifest into "$1". Prints one of: ok / missing / error.
+# Fetch the signed manifest for channel "$2" into "$1". Prints one of: ok / missing / error.
 # Redirects are NOT followed: the pinned origin must serve the manifest
 # directly, a 3xx is treated as an error (fail closed), never as content.
-fetch_stable_manifest() {
-    manifest_url="${LIBRA_RELEASE_MANIFEST_ORIGIN}/libra/releases/stable/manifest-v1.json"
+fetch_channel_manifest() {
+    target_ch=${2:-stable}
+    manifest_url="${LIBRA_RELEASE_MANIFEST_ORIGIN}/libra/releases/${target_ch}/manifest-v1.json"
     if [ "$DOWNLOADER" = "curl" ]; then
         http_code=$(curl -sS --max-redirs 0 --max-filesize 1048576 --connect-timeout 10 --max-time 60 \
             -o "$1" -w '%{http_code}' "$manifest_url" 2>/dev/null) || http_code=000
@@ -732,16 +791,17 @@ json_string_field() {
     sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p" "$2" | head -n1
 }
 
-# Verify the signed stable manifest at "$1" and export STABLE_VERSION,
-# STABLE_URL, STABLE_SHA256, STABLE_SIZE for this platform. Any failure here
-# is terminal (fail closed) — callers must NOT fall back to unsigned installs.
-verify_stable_manifest() {
+# Verify the signed manifest at "$1" for expected channel "$2" and export
+# STABLE_VERSION, STABLE_URL, STABLE_SHA256, STABLE_SIZE for this platform.
+# Any failure here is terminal (fail closed) — callers must NOT fall back.
+verify_channel_manifest() {
     manifest_file=$1
+    expected_channel=${2:-stable}
     # Envelope byte cap mirroring the native MAX_MANIFEST_BYTES (1 MiB): a
     # hostile origin cannot force unbounded parsing.
     manifest_bytes=$(wc -c <"$manifest_file" 2>/dev/null | awk '{print $1}')
     if [ -z "$manifest_bytes" ] || [ "$manifest_bytes" -gt 1048576 ]; then
-        error_exit "stable manifest exceeds the 1 MiB limit (${manifest_bytes:-?} bytes)" "verify" "refusing to install"
+        error_exit "${expected_channel} manifest exceeds the 1 MiB limit (${manifest_bytes:-?} bytes)" "verify" "refusing to install"
     fi
     work_dir=$(mktemp -d 2>/dev/null) \
         || error_exit "mktemp failed" "verify" "make sure \$TMPDIR is writable"
@@ -755,7 +815,7 @@ verify_stable_manifest() {
     tr -d ' \t\r\n' < "$manifest_file" > "$norm_file"
 
     schema=$(sed -n 's/.*"schema_version":\([0-9][0-9]*\).*/\1/p' "$norm_file" | head -n1)
-    [ "$schema" = "1" ] || { rm -rf "$work_dir"; error_exit "stable manifest has unsupported schema_version '${schema:-?}'" "verify" \
+    [ "$schema" = "1" ] || { rm -rf "$work_dir"; error_exit "${expected_channel} manifest has unsupported schema_version '${schema:-?}'" "verify" \
         "refusing to install — report at github.com/libra-tools/libra/issues"; }
 
     payload_b64=$(json_string_field payload "$norm_file")
@@ -764,14 +824,14 @@ verify_stable_manifest() {
     sig_b64=$(sed -n "s/.*\"key_id\":\"${LIBRA_RELEASE_MANIFEST_KEY_ID}\",\"signature\":\"\\([^\"]*\\)\".*/\\1/p" "$norm_file" | head -n1)
     if [ -z "$payload_b64" ] || [ -z "$sig_b64" ]; then
         rm -rf "$work_dir"
-        error_exit "stable manifest carries no signature from key '${LIBRA_RELEASE_MANIFEST_KEY_ID}'" "verify" \
+        error_exit "${expected_channel} manifest carries no signature from key '${LIBRA_RELEASE_MANIFEST_KEY_ID}'" "verify" \
             "refusing to install — the download origin may be compromised"
     fi
 
     printf '%s' "$payload_b64" | openssl base64 -d -A > "$work_dir/payload.bin" 2>/dev/null \
-        || { rm -rf "$work_dir"; error_exit "stable manifest payload is not valid base64" "verify" "refusing to install"; }
+        || { rm -rf "$work_dir"; error_exit "${expected_channel} manifest payload is not valid base64" "verify" "refusing to install"; }
     printf '%s' "$sig_b64" | openssl base64 -d -A > "$work_dir/sig.bin" 2>/dev/null \
-        || { rm -rf "$work_dir"; error_exit "stable manifest signature is not valid base64" "verify" "refusing to install"; }
+        || { rm -rf "$work_dir"; error_exit "${expected_channel} manifest signature is not valid base64" "verify" "refusing to install"; }
     printf '%s' "$LIBRA_RELEASE_MANIFEST_PUBLIC_KEY_PEM" > "$work_dir/trust.pem"
     # Domain-separated message: prefix (with one trailing NUL) || payload.
     { printf 'libra-upgrade-manifest-v1\0'; cat "$work_dir/payload.bin"; } > "$work_dir/msg.bin"
@@ -779,7 +839,7 @@ verify_stable_manifest() {
     if ! openssl pkeyutl -verify -pubin -inkey "$work_dir/trust.pem" -rawin \
         -in "$work_dir/msg.bin" -sigfile "$work_dir/sig.bin" >/dev/null 2>&1; then
         rm -rf "$work_dir"
-        error_exit "stable manifest SIGNATURE VERIFICATION FAILED" "verify" \
+        error_exit "${expected_channel} manifest SIGNATURE VERIFICATION FAILED" "verify" \
             "refusing to install — the download origin may be compromised; report at github.com/libra-tools/libra/issues"
     fi
 
@@ -827,7 +887,7 @@ verify_stable_manifest() {
     # explicit boolean check below still keeps extraction fail-closed.
     paused=$(sed -n 's/.*"paused":\([^,]*\),"revoked_versions":.*/\1/p' "$head_file" | head -n1)
 
-    [ "$channel" = "stable" ] || { rm -rf "$work_dir"; error_exit "signed manifest channel '${channel:-?}' is not 'stable'" "verify" "refusing to install"; }
+    [ "$channel" = "$expected_channel" ] || { rm -rf "$work_dir"; error_exit "signed manifest channel '${channel:-?}' does not match expected '${expected_channel}'" "verify" "refusing to install"; }
     [ -n "$STABLE_VERSION" ] || { rm -rf "$work_dir"; error_exit "signed manifest carries no version" "verify" "refusing to install"; }
     if ! is_canonical_semver "$STABLE_VERSION"; then
         rm -rf "$work_dir"
@@ -930,11 +990,16 @@ verify_stable_manifest() {
     STABLE_URL=$(printf '%s' "$artifact_row" | awk '{print $1}')
     STABLE_SHA256=$(printf '%s' "$artifact_row" | awk '{print $2}')
     STABLE_SIZE=$(printf '%s' "$artifact_row" | awk '{print $3}')
-    # Exact URL binding — origin, layout AND the tag derived from the signed
-    # version. A signed row cannot point this version's install at another
-    # tag's bytes, and prefix tricks under the pinned origin are impossible.
-    if [ "$STABLE_URL" != "https://download.libra.tools/libra/releases/v${STABLE_VERSION}/libra-${platform_key}" ]; then
-        error_exit "signed artifact URL does not match the pinned origin/version layout: $STABLE_URL" "verify" \
+    # Exact URL binding — origin, channel layout AND the tag derived from the
+    # signed version. stable uses 4 path segments; beta uses 5 segments under
+    # /libra/releases/beta/v<ver>/libra-<platform>.
+    if [ "$expected_channel" = "beta" ]; then
+        expected_artifact_url="https://download.libra.tools/libra/releases/beta/v${STABLE_VERSION}/libra-${platform_key}"
+    else
+        expected_artifact_url="https://download.libra.tools/libra/releases/v${STABLE_VERSION}/libra-${platform_key}"
+    fi
+    if [ "$STABLE_URL" != "$expected_artifact_url" ]; then
+        error_exit "signed artifact URL does not match the pinned ${expected_channel} origin/version layout: $STABLE_URL" "verify" \
             "refusing to install"
     fi
     # Digest must be exactly 64 lowercase hex; size mirrors the native
@@ -967,35 +1032,47 @@ confirm_unverified_transition() {
         "no signed manifest verification is possible; set LIBRA_ALLOW_FALLBACK=1 (or confirm interactively) to opt in to an UNVERIFIED install"
 }
 
-# Resolve the install through the signed stable channel. On success sets
-# INSTALL_VERIFIED=1 and VERSION. On a transition state (404 / no verifier),
-# gates through confirm_unverified_transition and leaves INSTALL_VERIFIED=0.
-resolve_stable_channel() {
+# Resolve the install through the signed release channel ("stable" or "beta").
+# On success sets INSTALL_VERIFIED=1 and VERSION. On stable transition states
+# (404 / no verifier), gates through confirm_unverified_transition and leaves
+# INSTALL_VERIFIED=0. On beta, ALL failures (404, missing verifier, malformed
+# envelope, bad signature) fail closed unconditionally — LIBRA_ALLOW_FALLBACK=1
+# is ignored.
+resolve_channel() {
+    target_ch=${1:-stable}
     INSTALL_VERIFIED=0
     if ! manifest_verifier_available; then
+        if [ "$target_ch" = "beta" ]; then
+            error_exit "beta channel signature verifier unavailable (need openssl with Ed25519 support and a sha256 tool)" "verify" \
+                "unverified fallback is disabled for the beta channel — install OpenSSL with Ed25519 support and retry"
+        fi
         confirm_unverified_transition \
             "signature verifier unavailable (need openssl with Ed25519 support and a sha256 tool)"
         return 0
     fi
     MANIFEST_TMP=$(mktemp 2>/dev/null) \
         || error_exit "mktemp failed" "verify" "make sure \$TMPDIR is writable"
-    manifest_status=$(fetch_stable_manifest "$MANIFEST_TMP")
+    manifest_status=$(fetch_channel_manifest "$MANIFEST_TMP" "$target_ch")
     case "$manifest_status" in
         ok)
-            verify_stable_manifest "$MANIFEST_TMP"
+            verify_channel_manifest "$MANIFEST_TMP" "$target_ch"
             rm -f "$MANIFEST_TMP"
             VERSION="v${STABLE_VERSION}"
             INSTALL_VERIFIED=1
-            fact "signature" "stable manifest verified (Ed25519, key ${LIBRA_RELEASE_MANIFEST_KEY_ID})"
+            fact "signature" "${target_ch} manifest verified (Ed25519, key ${LIBRA_RELEASE_MANIFEST_KEY_ID})"
             ;;
         missing)
             rm -f "$MANIFEST_TMP"
+            if [ "$target_ch" = "beta" ]; then
+                error_exit "beta manifest not found (HTTP 404)" "verify" \
+                    "unverified fallback is disabled for the beta channel — refusing to install"
+            fi
             confirm_unverified_transition \
                 "the auto-upgrade signature chain is not enabled yet (stable manifest does not exist)"
             ;;
         *)
             rm -f "$MANIFEST_TMP"
-            error_exit "could not fetch the signed stable manifest" "verify" \
+            error_exit "could not fetch the signed ${target_ch} manifest" "verify" \
                 "network problem reaching ${LIBRA_RELEASE_MANIFEST_ORIGIN} — retry; this is NOT the unsigned-fallback case"
             ;;
     esac
@@ -1229,6 +1306,7 @@ screen_install() {
 
     if [ "${INSTALL_VERIFIED:-0}" = "1" ]; then
         write_official_marker
+        persist_upgrade_channel_settings "$CHANNEL"
     else
         # An unverified install must not sit next to a stale official marker.
         rm -f "${INSTALL_DIR}/.libra-official-install.json" 2>/dev/null || true
@@ -1454,12 +1532,15 @@ main() {
     detect_arch
     check_dependencies
 
-    # Default path: the Ed25519-signed stable channel (UP-01 A1-05). An
+    # Default path: the Ed25519-signed channel (UP-01 A1-05 / CH-07). An
     # explicit -v version or a custom mirror (LIBRA_BASE_URL) is an opt-in
-    # UNVERIFIED path and is warned about loudly below.
+    # UNVERIFIED path on stable only; beta always requires signed verification.
     INSTALL_VERIFIED=0
     if [ -z "$VERSION" ] && [ -z "${LIBRA_BASE_URL:-}" ]; then
-        resolve_stable_channel
+        resolve_channel "$CHANNEL"
+    elif [ "$CHANNEL" = "beta" ]; then
+        error_exit "beta channel requires signed manifest verification (-v/--version and LIBRA_BASE_URL unverified paths are disabled for beta)" "verify" \
+            "omit -v and LIBRA_BASE_URL to install the signed beta release"
     elif [ -n "$VERSION" ]; then
         warn_fact "signature" "-v pins a historic version: this path is NOT verified against the signed stable manifest"
     elif [ -n "${LIBRA_BASE_URL:-}" ]; then
@@ -1503,7 +1584,10 @@ main() {
             # manifest digest, so (re)write the official marker — installs
             # made by older script versions carry none, and this no-op branch
             # is exactly where their re-run lands.
-            [ "${INSTALL_VERIFIED:-0}" = "1" ] && write_official_marker
+            if [ "${INSTALL_VERIFIED:-0}" = "1" ]; then
+                write_official_marker
+                persist_upgrade_channel_settings "$CHANNEL"
+            fi
             # Re-running the installer repairs a missing/legacy alias even when
             # the binary itself does not need to be downloaded again.
             ensure_lba_alias

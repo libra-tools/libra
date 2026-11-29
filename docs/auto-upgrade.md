@@ -13,9 +13,16 @@ so it can never break or change the outcome of your normal commands.
 > key-generation floor described below ships with the A1-01 release
 > (`0.22.6` on the merged baseline) — clients released before it enforce
 > only the manifest and compiled floors.
-> The install scripts (`install.sh` / `install.ps1`) currently verify the SAME
-> signed `stable` manifest on their default path before downloading anything;
-> see `docs/installation.md` for the bootstrap trust model.
+> The install scripts (`install.sh` / `install.ps1`) verify the SAME
+> Ed25519-signed release manifest before downloading anything: `stable` by
+> default, or `beta` via `--channel beta` / `LIBRA_CHANNEL=beta` (Unix) and
+> `-Channel beta` / `$env:LIBRA_CHANNEL="beta"` (Windows). On `beta`, any
+> missing manifest (404), unavailable verifier, malformed envelope, or bad
+> signature fails closed unconditionally even when `LIBRA_ALLOW_FALLBACK=1` is
+> set, and a successful `beta` install records `"channel": "beta"` in both the
+> install marker and `{LIBRA_HOME}/upgrade/settings.json` (preserving any
+> existing `upgrade.mode`, defaulting to `"off"`). See `docs/installation.md`
+> for the bootstrap trust model.
 
 ## Enabling it
 

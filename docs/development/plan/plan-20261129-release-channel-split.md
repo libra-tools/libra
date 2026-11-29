@@ -1,7 +1,7 @@
 # 发布通道拆分计划：SQLite 默认 `stable` 与 Redb `beta` 双通道（2026-11-29）
 
 > **模板版本：** `v2.16`；继承 [`plan-template.md`](plan-template.md) 的 `GC-01`..`GC-13`、`ER-01`..`ER-14`、`G-01`..`G-11`。
-> **状态：** **执行中（Phase 0 `locally-accepted` + Phase 1 全绿：`11 / 26` 活动卡 `done / complete` + `2 / 26` `locally-accepted`，`CH-03`..`CH-06b` 全部完成，最新客户端版本 `v0.30.758`；原 `CH-02` 已按 `G-07`/`G-09` 并入 `DEP-CH-01` 与 `CH-01`/`CH-01b`）**；成稿时间 `2026-11-29 02:48:06 UTC`，采用用户选定的 **方案 A（同 Tag 双通道同步发布）**；**Codex R8 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a22665-3563-7e43-8c2d-32c6518d3dec`，受审 SHA-256 `77a12b5a54629af87b42d4ac8c102ca3783c056e005ad396774543da0e4d2d72`，审结时间 `2026-11-29 08:23:43 UTC`）**。实时进度以各卡 `Lifecycle / Acceptance`、「实施证据汇总」及 [`plan-status.md`](plan-status.md) 为准。
+> **状态：** **执行中（Phase 0 `locally-accepted` + Phase 1 & Phase 2 安装脚本全绿：`16 / 26` 活动卡 `done / complete` + `2 / 26` `locally-accepted`，`CH-03`..`CH-07c` 全部完成，最新版本 `v0.30.759`；原 `CH-02` 已按 `G-07`/`G-09` 并入 `DEP-CH-01` 与 `CH-01`/`CH-01b`）**；成稿时间 `2026-11-29 02:48:06 UTC`，采用用户选定的 **方案 A（同 Tag 双通道同步发布）**；**Codex R8 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a22665-3563-7e43-8c2d-32c6518d3dec`，受审 SHA-256 `77a12b5a54629af87b42d4ac8c102ca3783c056e005ad396774543da0e4d2d72`，审结时间 `2026-11-29 08:23:43 UTC`）**。实时进度以各卡 `Lifecycle / Acceptance`、「实施证据汇总」及 [`plan-status.md`](plan-status.md) 为准。
 > **基线快照：**
 > - `/mnt/data/libra` `HEAD = 15232db3cc04988835e88ca255a8ddb9e3185925`（`Cargo.toml` 版本 `0.30.738`，核对时间 `2026-11-29 08:20:20 UTC`，`Cargo.toml:20` 当前为 `default = ["storage-redb", "storage-queue"]`）
 > - `/mnt/data/libra-backend`（`.libra` 仓库，`cf` 分支）`HEAD = 7e34b30cde2258ad13a389fe8890600e0115aa7f`（核对时间 `2026-11-29 08:20:20 UTC`）
@@ -1155,7 +1155,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 扩展 `install.sh` 支持 `--channel <stable|beta>` 与 `LIBRA_CHANNEL`，实现 `beta` 通道 manifest 拉取、Ed25519 验签、`payload.channel` 与 5 段 URL 校验，扩展 `tests/data/install-smoke/run.sh` 正向与非法通道夹具，并按 `ER-06a` 同卡更新 Unix 安装文档。
 
@@ -1170,23 +1170,23 @@
 
 **Acceptance criteria:**
 
-- [ ] `install.sh` 按 `--channel <stable|beta>` 优先于 `LIBRA_CHANNEL` 解析目标通道（均缺省时默认 `stable`）。
-- [ ] 传入任何非 `stable`/`beta` 通道值时 `install.sh` 立即非零退出。
-- [ ] 未传通道参数时 `install.sh` 拉取 `stable/manifest-v1.json` 保持向后兼容。
-- [ ] 选择 `beta` 时 `install.sh` 拉取 `libra/releases/beta/manifest-v1.json` 并经固定生产公钥完成 Ed25519 验签。
-- [ ] 选择 `beta` 时 `install.sh` 强校验 `payload.channel == "beta"`。
-- [ ] 选择 `beta` 时 `install.sh` 强校验 5 段 URL `/libra/releases/beta/v{ver}/libra-{platform}`。
+- [x] `install.sh` 按 `--channel <stable|beta>` 优先于 `LIBRA_CHANNEL` 解析目标通道（均缺省时默认 `stable`）。
+- [x] 传入任何非 `stable`/`beta` 通道值时 `install.sh` 立即非零退出。
+- [x] 未传通道参数时 `install.sh` 拉取 `stable/manifest-v1.json` 保持向后兼容。
+- [x] 选择 `beta` 时 `install.sh` 拉取 `libra/releases/beta/manifest-v1.json` 并经固定生产公钥完成 Ed25519 验签。
+- [x] 选择 `beta` 时 `install.sh` 强校验 `payload.channel == "beta"`。
+- [x] 选择 `beta` 时 `install.sh` 强校验 5 段 URL `/libra/releases/beta/v{ver}/libra-{platform}`。
 
 > `ER-06/ER-06a` 同卡强制门：逐文件同步 `Docs and compatibility impact` 所列 4 份文档的 Unix `--channel beta` / `LIBRA_CHANNEL=beta` 说明（按 `plan-template.md:331` 不计入 `G-03` 特有 AC 上限；`../libra-backend` `cf` 线上推送延至 `CH-10` 首版 `beta` manifest 就绪后执行）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test compat_version_surface_sync`
-- [ ] `source .env.test && cargo nextest run --lib internal::upgrade::trusted_keys::tests`
-- [ ] `bash -n install.sh`
-- [ ] `source .env.test && cargo nextest run --test install_smoke_test install_sh_smoke_scenarios`
-- [ ] `cd /mnt/data/libra-backend && pnpm typecheck`
-- [ ] `cd /mnt/data/libra-backend && pnpm build`
+- [x] `source .env.test && cargo nextest run --test compat_version_surface_sync`
+- [x] `source .env.test && cargo nextest run --lib internal::upgrade::trusted_keys::tests`
+- [x] `bash -n install.sh`
+- [x] `source .env.test && cargo nextest run --test install_smoke_test install_sh_smoke_scenarios`
+- [x] `cd /mnt/data/libra-backend && pnpm typecheck`
+- [x] `cd /mnt/data/libra-backend && pnpm build`
 
 **Full-suite trigger:** `T-1: 触及 install.sh`
 
@@ -1220,7 +1220,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `install.sh` 的 `beta` 通道路径禁用全部 unverified transition，确保遇到 HTTP 404/缺失 manifest、缺失验签器、畸形信封或验签失败时即使设置 `LIBRA_ALLOW_FALLBACK=1` 也无条件非零退出，并在 `tests/data/install-smoke/run.sh` 补充对应四类负例测试。
 
@@ -1234,16 +1234,16 @@
 
 **Acceptance criteria:**
 
-- [ ] `install.sh --channel beta` 遇到 HTTP 404 或缺失 manifest 时即使设置 `LIBRA_ALLOW_FALLBACK=1` 也无条件非零退出。
-- [ ] `install.sh --channel beta` 遇到缺少验签器时即使设置 `LIBRA_ALLOW_FALLBACK=1` 也无条件非零退出。
-- [ ] `install.sh --channel beta` 遇到畸形信封时即使设置 `LIBRA_ALLOW_FALLBACK=1` 也无条件非零退出。
-- [ ] `install.sh --channel beta` 遇到 Ed25519 验签失败时即使设置 `LIBRA_ALLOW_FALLBACK=1` 也无条件非零退出。
+- [x] `install.sh --channel beta` 遇到 HTTP 404 或缺失 manifest 时即使设置 `LIBRA_ALLOW_FALLBACK=1` 也无条件非零退出。
+- [x] `install.sh --channel beta` 遇到缺少验签器时即使设置 `LIBRA_ALLOW_FALLBACK=1` 也无条件非零退出。
+- [x] `install.sh --channel beta` 遇到畸形信封时即使设置 `LIBRA_ALLOW_FALLBACK=1` 也无条件非零退出。
+- [x] `install.sh --channel beta` 遇到 Ed25519 验签失败时即使设置 `LIBRA_ALLOW_FALLBACK=1` 也无条件非零退出。
 
 **Verification:**
 
-- [ ] `bash -n install.sh`
-- [ ] `source .env.test && cargo nextest run --test compat_version_surface_sync`
-- [ ] `source .env.test && cargo nextest run --test install_smoke_test install_sh_smoke_scenarios`
+- [x] `bash -n install.sh`
+- [x] `source .env.test && cargo nextest run --test compat_version_surface_sync`
+- [x] `source .env.test && cargo nextest run --test install_smoke_test install_sh_smoke_scenarios`
 
 **Full-suite trigger:** `T-1: 触及 install.sh`
 
@@ -1277,7 +1277,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 扩展 `install.ps1` 支持 `-Channel <stable|beta>` 与 `$env:LIBRA_CHANNEL`，实现 `beta` 通道 manifest 拉取、Ed25519 验签、`payload.channel` 与 5 段 URL 校验，扩展 `tests/data/install-smoke/run.ps1` 正向与非法通道夹具，并按 `ER-06a` 同卡补齐 Windows 安装文档。
 
@@ -1292,23 +1292,23 @@
 
 **Acceptance criteria:**
 
-- [ ] `install.ps1` 按 `-Channel <stable|beta>` 优先于 `$env:LIBRA_CHANNEL` 解析目标通道（均缺省时默认 `stable`）。
-- [ ] 传入任何非 `stable`/`beta` 通道值时 `install.ps1` 立即抛错退出。
-- [ ] 未传通道参数时 `install.ps1` 拉取 `stable/manifest-v1.json` 保持向后兼容。
-- [ ] 选择 `beta` 时 `install.ps1` 拉取 `libra/releases/beta/manifest-v1.json` 并经固定生产公钥完成 Ed25519 验签。
-- [ ] 选择 `beta` 时 `install.ps1` 强校验 `payload.channel -ceq "beta"`。
-- [ ] 选择 `beta` 时 `install.ps1` 强校验 5 段 URL `/libra/releases/beta/v{ver}/libra-{platform}`。
+- [x] `install.ps1` 按 `-Channel <stable|beta>` 优先于 `$env:LIBRA_CHANNEL` 解析目标通道（均缺省时默认 `stable`）。
+- [x] 传入任何非 `stable`/`beta` 通道值时 `install.ps1` 立即抛错退出。
+- [x] 未传通道参数时 `install.ps1` 拉取 `stable/manifest-v1.json` 保持向后兼容。
+- [x] 选择 `beta` 时 `install.ps1` 拉取 `libra/releases/beta/manifest-v1.json` 并经固定生产公钥完成 Ed25519 验签。
+- [x] 选择 `beta` 时 `install.ps1` 强校验 `payload.channel -ceq "beta"`。
+- [x] 选择 `beta` 时 `install.ps1` 强校验 5 段 URL `/libra/releases/beta/v{ver}/libra-{platform}`。
 
 > `ER-06/ER-06a` 同卡强制门：逐文件同步 `Docs and compatibility impact` 所列 4 份文档的 Windows `-Channel beta` / `$env:LIBRA_CHANNEL` 说明（按 `plan-template.md:331` 不计入 `G-03` 特有 AC 上限；网站 `cf` 线上推送延至 `CH-10`）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test compat_version_surface_sync`
-- [ ] `source .env.test && cargo nextest run --lib internal::upgrade::trusted_keys::tests`
-- [ ] `pwsh -NoProfile -Command '$e=$null; $null=[System.Management.Automation.Language.Parser]::ParseFile("install.ps1",[ref]$null,[ref]$e); if($e){$e; exit 1}'`
-- [ ] `pwsh -NoProfile -File tests/data/install-smoke/run.ps1`
-- [ ] `cd /mnt/data/libra-backend && pnpm typecheck`
-- [ ] `cd /mnt/data/libra-backend && pnpm build`
+- [x] `source .env.test && cargo nextest run --test compat_version_surface_sync`
+- [x] `source .env.test && cargo nextest run --lib internal::upgrade::trusted_keys::tests`
+- [x] `pwsh -NoProfile -Command '$e=$null; $null=[System.Management.Automation.Language.Parser]::ParseFile("install.ps1",[ref]$null,[ref]$e); if($e){$e; exit 1}'`
+- [x] `pwsh -NoProfile -File tests/data/install-smoke/run.ps1`
+- [x] `cd /mnt/data/libra-backend && pnpm typecheck`
+- [x] `cd /mnt/data/libra-backend && pnpm build`
 
 **Full-suite trigger:** `T-1: 触及 install.ps1`
 
@@ -1342,7 +1342,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `install.ps1` 的 `beta` 通道路径禁用 `Confirm-UnverifiedTransition`，确保遇到 HTTP 404/缺失 manifest、缺失验签器、畸形信封或验签失败时即使 `$env:LIBRA_ALLOW_FALLBACK="1"` 也无条件抛错退出，并在 `tests/data/install-smoke/run.ps1` 补充对应四类负例测试。
 
@@ -1356,16 +1356,16 @@
 
 **Acceptance criteria:**
 
-- [ ] `install.ps1 -Channel beta` 遇到 HTTP 404 或缺失 manifest 时即使 `$env:LIBRA_ALLOW_FALLBACK="1"` 也无条件抛错（不调用 `Confirm-UnverifiedTransition`）。
-- [ ] `install.ps1 -Channel beta` 遇到缺少验签器时即使 `$env:LIBRA_ALLOW_FALLBACK="1"` 也无条件抛错（不调用 `Confirm-UnverifiedTransition`）。
-- [ ] `install.ps1 -Channel beta` 遇到畸形信封时即使 `$env:LIBRA_ALLOW_FALLBACK="1"` 也无条件抛错（不调用 `Confirm-UnverifiedTransition`）。
-- [ ] `install.ps1 -Channel beta` 遇到 Ed25519 验签失败时即使 `$env:LIBRA_ALLOW_FALLBACK="1"` 也无条件抛错（不调用 `Confirm-UnverifiedTransition`）。
+- [x] `install.ps1 -Channel beta` 遇到 HTTP 404 或缺失 manifest 时即使 `$env:LIBRA_ALLOW_FALLBACK="1"` 也无条件抛错（不调用 `Confirm-UnverifiedTransition`）。
+- [x] `install.ps1 -Channel beta` 遇到缺少验签器时即使 `$env:LIBRA_ALLOW_FALLBACK="1"` 也无条件抛错（不调用 `Confirm-UnverifiedTransition`）。
+- [x] `install.ps1 -Channel beta` 遇到畸形信封时即使 `$env:LIBRA_ALLOW_FALLBACK="1"` 也无条件抛错（不调用 `Confirm-UnverifiedTransition`）。
+- [x] `install.ps1 -Channel beta` 遇到 Ed25519 验签失败时即使 `$env:LIBRA_ALLOW_FALLBACK="1"` 也无条件抛错（不调用 `Confirm-UnverifiedTransition`）。
 
 **Verification:**
 
-- [ ] `pwsh -NoProfile -Command '$e=$null; $null=[System.Management.Automation.Language.Parser]::ParseFile("install.ps1",[ref]$null,[ref]$e); if($e){$e; exit 1}'`
-- [ ] `source .env.test && cargo nextest run --test compat_version_surface_sync`
-- [ ] `pwsh -NoProfile -File tests/data/install-smoke/run.ps1`
+- [x] `pwsh -NoProfile -Command '$e=$null; $null=[System.Management.Automation.Language.Parser]::ParseFile("install.ps1",[ref]$null,[ref]$e); if($e){$e; exit 1}'`
+- [x] `source .env.test && cargo nextest run --test compat_version_surface_sync`
+- [x] `pwsh -NoProfile -File tests/data/install-smoke/run.ps1`
 
 **Full-suite trigger:** `T-1: 触及 install.ps1`
 
@@ -1399,7 +1399,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `install.sh` 与 `install.ps1` 安装成功提交路径写入含目标 `channel` 的 install marker，并在安装 `beta` 时将 `{LIBRA_HOME}/upgrade/settings.json` 的 `channel` 持久化为 `"beta"`（保留既有 `mode`，缺失时默认 `"off"`），同时在 `tests/data/install-smoke/{run.sh,run.ps1}` 补齐持久化断言。
 
@@ -1413,19 +1413,19 @@
 
 **Acceptance criteria:**
 
-- [ ] `install.sh` 安装成功后在 install marker 中写入目标 `channel`。
-- [ ] `install.sh` 安装 `beta` 成功后将 `{LIBRA_HOME}/upgrade/settings.json` 的 `channel` 置为 `"beta"`。
-- [ ] `install.sh` 更新 `settings.json` 时保留既有 `mode`（缺失时默认 `"off"`）。
-- [ ] `install.ps1` 安装成功后在 install marker 中写入目标 `channel`。
-- [ ] `install.ps1` 安装 `beta` 成功后将 `{LIBRA_HOME}/upgrade/settings.json` 的 `channel` 置为 `"beta"`。
-- [ ] `install.ps1` 更新 `settings.json` 时保留既有 `mode`（缺失时默认 `"off"`）。
+- [x] `install.sh` 安装成功后在 install marker 中写入目标 `channel`。
+- [x] `install.sh` 安装 `beta` 成功后将 `{LIBRA_HOME}/upgrade/settings.json` 的 `channel` 置为 `"beta"`。
+- [x] `install.sh` 更新 `settings.json` 时保留既有 `mode`（缺失时默认 `"off"`）。
+- [x] `install.ps1` 安装成功后在 install marker 中写入目标 `channel`。
+- [x] `install.ps1` 安装 `beta` 成功后将 `{LIBRA_HOME}/upgrade/settings.json` 的 `channel` 置为 `"beta"`。
+- [x] `install.ps1` 更新 `settings.json` 时保留既有 `mode`（缺失时默认 `"off"`）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test compat_version_surface_sync`
-- [ ] `bash tests/data/install-smoke/run.sh`
-- [ ] `pwsh -NoProfile -File tests/data/install-smoke/run.ps1`
-- [ ] `source .env.test && cargo nextest run --test install_smoke_test`
+- [x] `source .env.test && cargo nextest run --test compat_version_surface_sync`
+- [x] `bash tests/data/install-smoke/run.sh`
+- [x] `pwsh -NoProfile -File tests/data/install-smoke/run.ps1`
+- [x] `source .env.test && cargo nextest run --test install_smoke_test`
 
 **Full-suite trigger:** `T-1: 触及 install.sh 与 install.ps1`
 
@@ -2088,6 +2088,11 @@
   - 聚焦验收：`state::tests` 24/24、`marker::tests` 6/6、`txn::tests`（`test-upgrade`）19/19、`flow::tests` 9/9、`orchestrator::tests` 16/16、`upgrade_auto_test`（`test-upgrade`）24/24、`command::upgrade` 12/12、`compat_matrix_alignment` 1/1、`cargo check --no-default-features --features storage-sqlite --lib` exit 0、`cargo +nightly fmt --all --check` exit 0。
   - 文档同步：`docs/commands/upgrade.md`、`docs/commands/zh-CN/upgrade.md`、`docs/auto-upgrade.md`、`COMPATIBILITY.md` 与 `../libra-backend` `cf` `commands/upgrade.en.md`（提交 `96837af`，`pnpm typecheck`/`build` exit 0）。
   - Codex 只读评审 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a226c7-0e80-7361-aa1f-1541717565ff`）。
+- **`2026-11-29 11:02:00 UTC` — `CH-07` / `CH-07d` / `CH-07b` / `CH-07e` / `CH-07c`（`done / complete`，`v0.30.759`）：**
+  - `install.sh` 与 `install.ps1`：新增 `--channel <stable|beta>` / `-Channel <stable|beta>`（优先于 `LIBRA_CHANNEL`，缺省 `stable`，非法值立即拒收），`beta` 通道强校验 `beta/manifest-v1.json` Ed25519 签名、`payload.channel == "beta"` 与 5 段 URL `/libra/releases/beta/v{ver}/libra-{platform}`，四类错误（404、缺验签器、畸形信封、验签失败）无条件 fail-closed 忽略 `LIBRA_ALLOW_FALLBACK=1`；安装成功后写入含 `channel` 的 `.libra-official-install.json`，且 `beta` 持久化 `{LIBRA_HOME}/upgrade/settings.json` `channel="beta"`（保留既有 `mode`，缺省 `"off"`）。
+  - 聚焦验收：`bash -n install.sh` exit 0、`pwsh` AST 解析 `install.ps1` exit 0、`bash tests/data/install-smoke/run.sh` **35/35** 通过、`pwsh -NoProfile -File tests/data/install-smoke/run.ps1` **33/33** 通过、`cargo nextest run --test install_smoke_test` 2/2 通过、`compat_version_surface_sync` 2/2 通过、`internal::upgrade::trusted_keys::tests` 通过、`cargo +nightly fmt --all --check` exit 0。
+  - 文档同步：`README.md`、`README.zh-CN.md`、`docs/auto-upgrade.md` 随本提交落地；`../libra-backend` `cf` `getting-started/install.en.md` 已本地签名提交 `cd5d637`（`pnpm typecheck`/`build` exit 0），按 `CH-07`/`CH-07b`/`CH-10` 契约暂留至 `CH-10` 线上双清单签发后统一推送。
+  - Codex 只读评审 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a226f2-523e-7170-8c9f-f22d8a6472c8`）。
 
 ## Codex review log
 
