@@ -465,7 +465,8 @@ pub async fn execute(args: InitArgs) {
 ///   reference rows.
 /// - Installs default hook and exclude templates unless `--template` supplies
 ///   replacements.
-/// - Creates or updates the root `.libraignore` for non-bare repositories.
+/// - Preserves an existing root `.libraignore`; WT-03/ADR-WT-04 removed the
+///   generated comment-only default, so init no longer creates one.
 /// - Optionally converts objects/refs from an existing Git repository.
 /// - Initializes vault credentials and a PGP signing key unless `--vault false`.
 /// - Emits human or JSON output according to [`OutputConfig`].
