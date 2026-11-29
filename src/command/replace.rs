@@ -460,7 +460,7 @@ async fn resolve_delete_oid(spec: &str) -> Result<ObjectHash, String> {
 async fn create_graft(object: &str, parents: &[String], force: bool) -> CliResult<()> {
     use git_internal::internal::object::{commit::Commit, types::ObjectType};
 
-    let obj = resolve_any(object).await?;
+    let obj = resolve_commit_spec(object).await?;
     let storage = util::objects_storage()?;
     if storage
         .get_object_type(&obj)
@@ -475,7 +475,7 @@ async fn create_graft(object: &str, parents: &[String], force: bool) -> CliResul
         .map_err(|error| fatal(format!("cannot read commit {obj}: {error}")))?;
     let mut new_parents = Vec::with_capacity(parents.len());
     for parent in parents {
-        let resolved = resolve_any(parent).await?;
+        let resolved = resolve_commit_spec(parent).await?;
         if storage
             .get_object_type(&resolved)
             .map_err(|error| fatal(format!("cannot read object {resolved}: {error}")))?
@@ -602,6 +602,13 @@ async fn resolve_any(spec: &str) -> CliResult<ObjectHash> {
     util::get_commit_base(spec)
         .await
         .map_err(|error| fatal(format!("not a valid object '{spec}': {error}")))
+}
+
+/// Resolve a graft target/parent, peeling annotated tags to their commit.
+async fn resolve_commit_spec(spec: &str) -> CliResult<ObjectHash> {
+    util::get_commit_base(spec)
+        .await
+        .map_err(|error| fatal(format!("not a valid commit '{spec}': {error}")))
 }
 
 fn usage(message: &str) -> CliError {

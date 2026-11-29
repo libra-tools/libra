@@ -8,7 +8,7 @@
 
 - 兼容级别：`partial`。
 - 已支持：`replace [-f] <object> <replacement>`（创建，类型须一致除非 `-f`，已存在须 `-f`，禁止自替换）、`-d <object>...`（删除）、`-l [<pattern>]`（列出，默认）。peel 经 `load_object` 覆盖 log/show/rev-parse-peel。
-- **有意差异/延后**：替换存为 `.libra/refs/replace/<oid>` 松散 ref（非 SQLite reference 表），故 `show-ref`/`for-each-ref` 暂不列出；`--edit`/`--graft`/`--convert-graft-file` 未实现。
+- **有意差异/延后**：替换存为 `.libra/refs/replace/<oid>` 松散 ref（非 SQLite reference 表），故 `show-ref`/`for-each-ref` 暂不列出；`--format`、`--graft`（annotated tag 剥离到 commit）、`--edit`、`--convert-graft-file` 已实现。
 
 ## 设计方案
 
@@ -36,7 +36,7 @@
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
 | 存储 | 接入 SQLite reference 表（show-ref/for-each-ref 可见） | 延后；当前松散 ref（避免 CHECK 迁移）。 |
-| 选项 | `--edit`/`--graft`/`--convert-graft-file` | 延后。 |
+| 选项 | `--edit`/`--graft`/`--convert-graft-file` | 已实现；`--graft` 的目标与父提交会剥离 annotated tag。 |
 
 ## 维护要求
 

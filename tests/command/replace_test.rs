@@ -227,6 +227,57 @@ fn replace_formats_graft_and_convert_graft_file() {
         medium.starts_with(&head) && medium.contains(" -> "),
         "--graft registered a replacement: {medium}"
     );
+
+    // P3: an annotated tag is peeled both as a parent and as the replaced
+    // object, and the grafted commit carries the peeled parent.
+    super::assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "graft-parent-tag", "-m", "tag", &parent],
+            root,
+        ),
+        "annotated parent tag",
+    );
+    super::assert_cli_success(
+        &run_libra_command(&["tag", "-a", "graft-head-tag", "-m", "tag", &head], root),
+        "annotated head tag",
+    );
+    let grafted = run_libra_command(
+        &["replace", "--graft", &head, "graft-parent-tag", "-f"],
+        root,
+    );
+    assert!(
+        grafted.status.success(),
+        "--graft with annotated parent failed: {}",
+        String::from_utf8_lossy(&grafted.stderr)
+    );
+    let replacement = String::from_utf8_lossy(
+        &run_libra_command(&["replace", "-l", "--format=medium"], root).stdout,
+    )
+    .trim()
+    .to_string();
+    let replacement = replacement
+        .split(" -> ")
+        .nth(1)
+        .expect("medium line contains replacement")
+        .to_string();
+    let commit_output = run_libra_command(&["cat-file", "-p", &replacement], root);
+    let commit = String::from_utf8_lossy(&commit_output.stdout);
+    assert!(
+        commit.contains(&format!("parent {parent}")),
+        "grafted parent is the peeled commit: {commit}"
+    );
+    let by_tag = run_libra_command(&["replace", "--graft", "graft-head-tag", "-f"], root);
+    assert!(
+        by_tag.status.success(),
+        "--graft by annotated tag failed: {}",
+        String::from_utf8_lossy(&by_tag.stderr)
+    );
+    let listed_output = run_libra_command(&["replace", "-l"], root);
+    let listed = String::from_utf8_lossy(&listed_output.stdout);
+    assert!(
+        listed.lines().any(|line| line == head),
+        "annotated-tag object peeled to the commit ref: {listed}"
+    );
 }
 
 #[test]
