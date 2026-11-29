@@ -340,7 +340,7 @@ Git 允许 `git push origin`（将当前分支推送到同名远程分支），�
 
 ### 为什么继续拒绝本地文件远程？
 
-Libra 仍将本地文件远程 push 视为有意不同的表面。C8 ref update 扩展适用于网络 receive-pack 传输；本地路径远程继续 fail closed，以避免未定义的并发文件系统变更语义。
+本地文件远程 push 已支持（issues/480 HP-07/HP-08）：Libra 目标在单事务内写入对象并 CAS 更新 refs，Git 目标编码 self-contained pack + idx 并通过 `<ref>.lock` 原子更新；网络 receive-pack 的 C8 ref update 扩展同样适用。
 
 ### 为什么集成 LFS push？
 

@@ -3537,13 +3537,54 @@ async fn test_fetch_repository_path_and_url_matrix() {
     let out2 = run_libra_command(&["fetch", file_url.as_str(), "main"], &repo_dir);
     assert_cli_success(&out2, "fetch file://<path> main");
 
-    // V3: a non-repository path fails cleanly.
+    // V3: a non-repository path fails cleanly and writes nothing.
+    let fetch_head = repo_dir.join(".libra").join("FETCH_HEAD");
+    let before_fetch_head = fs::read(&fetch_head).expect("read FETCH_HEAD before V3");
     let missing = run_libra_command(&["fetch", "/tmp/definitely-not-a-repo", "main"], &repo_dir);
     assert!(
         !missing.status.success(),
         "V3: fetching from a missing path must fail: {}",
         String::from_utf8_lossy(&missing.stderr)
     );
+    assert_eq!(
+        fs::read(&fetch_head).expect("read FETCH_HEAD after V3"),
+        before_fetch_head,
+        "V3: a failed repository path leaves FETCH_HEAD unchanged"
+    );
+
+    // V4: a configured remote name wins over a same-named local directory.
+    fs::create_dir_all(repo_dir.join("origin")).expect("create same-named directory");
+    ConfigKv::set("remote.origin.url", remote_dir.to_str().unwrap(), false)
+        .await
+        .expect("set remote url");
+    let named = run_libra_command(&["fetch", "origin", "main"], &repo_dir);
+    assert_cli_success(&named, "V4: configured remote wins over directory");
+
+    // V5: a local Libra repository path is accepted as the anonymous source.
+    let libra_remote = temp_root.path().join("libra_remote");
+    fs::create_dir_all(&libra_remote).expect("mkdir libra remote");
+    assert_cli_success(
+        &run_libra_command(&["init"], &libra_remote),
+        "init libra remote",
+    );
+    configure_identity_via_cli(&libra_remote);
+    fs::write(libra_remote.join("libra.txt"), "libra").expect("write libra file");
+    assert_cli_success(
+        &run_libra_command(&["add", "libra.txt"], &libra_remote),
+        "add libra file",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "libra source", "--no-verify"],
+            &libra_remote,
+        ),
+        "commit libra source",
+    );
+    let from_libra = run_libra_command(
+        &["fetch", libra_remote.to_str().unwrap(), "main"],
+        &repo_dir,
+    );
+    assert_cli_success(&from_libra, "V5: Libra source path");
 }
 
 #[tokio::test]

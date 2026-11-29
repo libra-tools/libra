@@ -373,3 +373,5 @@ merge and pull ff-only print git's diverging advice.
 显式 `. <branch>` 的 rebase 上游直接解析为本地分支，不要求 branch.<name>.remote/merge。
 
 - 2026-11-25（issues/480 HP-11）：裸 `pull` 使用 `branch.<name>.merge` 时先去掉 `refs/heads/` 前缀再作为 fetch 的单分支与 tracking destination；远端空 advertisement 下的精确单分支请求返回 `couldn't find remote ref <name>`，不再静默 `Already up to date`。回归 `pull_test::test_pull_deleted_upstream_branch_diagnostic`、`test_pull_existing_branch_still_merges`。
+
+- 2026-11-25（issues/480 HP-28）：pull 的仓库参数与 fetch 共用解析：缺失路径失败零写入，已配置远端名优先于同名目录，本地 Libra 源可作为匿名路径。

@@ -442,3 +442,5 @@ See the user-facing `fetch` page for the local-path Git `objectformat=sha256` re
 - 2026-11-25（I997-01 / #997）：显式 tag source 支持——`refs/tags/<name>`（或短名 DWIM：同名分支优先，其次 tag，最后广告的完整 OID）可映射到 tag 目的地（写 tag object）或 branch/其它 refs 目的地（写 peeled commit，且 tag object 与目标对象一并下载）；短目的地按 tag source 补全到 `refs/tags/*`；peel 最终非 commit 的 tag 在 branch 目的地 fail-closed 且不写 ref；`pull <tag>:<branch>` 以 peeled commit 进入既有 ff/merge。回归：`fetch_test::tag_refspec_*`（5 条）与 `pull_test::tag_refspec_*`（2 条），`fetch_test`+`pull_test` 135/135。
 
 - 2026-11-25（issues/480 HP-11）：精确单分支请求遇到空 advertisement 时返回 `couldn't find remote ref <name>`；通配 refspec 保持跳过。回归 `fetch_test::test_fetch_missing_remote_ref_diagnostic` 与 `pull_test::test_pull_deleted_upstream_branch_diagnostic`。
+
+- 2026-11-25（issues/480 HP-28）：路径不是仓库时 fetch 失败且 `FETCH_HEAD` 不变；已配置远端名优先于同名目录；本地 Libra 源可作为匿名路径参数。回归 `fetch_test::test_fetch_repository_path_and_url_matrix`。
