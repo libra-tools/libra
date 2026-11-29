@@ -9,14 +9,14 @@
 
 ```
 libra config <subcommand> [options]
-libra config set [--global | --system] [--add | --append] [--all] [--value <pattern>] [--fixed-value] [--encrypt] [--plaintext] [--stdin] <key> [<value>]
-libra config get [--global | --system] [--all] [--reveal] [--regexp] [--value <pattern>] [--fixed-value] [--show-origin] [--show-scope] [-d <default>] <key>
-libra config list [--global | --system] [--name-only] [--show-origin] [--show-scope] [--vault] [--ssh-keys] [--gpg-keys]
-libra config unset [--global | --system] [--all] [--value <pattern>] [--fixed-value] <key>
-libra config rename-section [--global | --system] <old> <new>
-libra config remove-section [--global | --system] <name>
+libra config set [--global | --system | --worktree] [--add | --append] [--all] [--value <pattern>] [--fixed-value] [--encrypt] [--plaintext] [--stdin] <key> [<value>]
+libra config get [--global | --system | --worktree] [--all] [--reveal] [--regexp] [--value <pattern>] [--fixed-value] [--show-origin] [--show-scope] [-d <default>] <key>
+libra config list [--global | --system | --worktree] [--name-only] [--show-origin] [--show-scope] [--vault] [--ssh-keys] [--gpg-keys]
+libra config unset [--global | --system | --worktree] [--all] [--value <pattern>] [--fixed-value] <key>
+libra config rename-section [--global | --system | --worktree] <old> <new>
+libra config remove-section [--global | --system | --worktree] <name>
 libra config import [--global]
-libra config path [--global | --system]
+libra config path [--global | --system | --worktree]
 libra config doctor --global-schema
 libra config generate-ssh-key --remote <name>
 libra config generate-gpg-key [--name <name>] [--email <email>] [--usage <usage>]
@@ -28,14 +28,14 @@ libra config remove-gpg-key [--force]
 Git-compatible flag style is also supported (hidden from help):
 
 ```
-libra config [--get | --get-all | --unset | --unset-all | -l | --add | --import | --get-regexp | --show-origin] [--local | --global | --system] [-z | --null] [--type <t> | --bool | --int | --path] [key] [value] [-d <default>]
+libra config [--get | --get-all | --unset | --unset-all | -l | --add | --import | --get-regexp | --show-origin] [--local | --global | --system | --worktree] [-z | --null] [--type <t> | --bool | --int | --path] [key] [value] [-d <default>]
 libra config --remove-section <name>
 libra config --rename-section <old-name> <new-name>
 ```
 
 ## Description
 
-`libra config` reads and writes configuration values across three scopes: **local** (repository-level, stored in `.libra/libra.db`), **global** (user-level, stored in `<XDG_CONFIG_HOME or ~/.config>/libra/config.db`; an existing legacy `~/.libra/config.db` is copied there automatically on first use and kept as a backup), and **system** (machine-wide, stored in `/etc/libra/config.db`; lowest cascade precedence, plain config only — no vault). Each database uses SQLite with a `config_kv` table.
+`libra config` reads and writes configuration values across four scopes: **worktree** (this worktree only, stored under the worktree gitdir in `config-worktree/`; highest precedence and independent per linked worktree), **local** (repository-level, stored in `.libra/libra.db`), **global** (user-level, stored in `<XDG_CONFIG_HOME or ~/.config>/libra/config.db`; an existing legacy `~/.libra/config.db` is copied there automatically on first use and kept as a backup), and **system** (machine-wide, stored in `/etc/libra/config.db`; lowest cascade precedence, plain config only — no vault). Each database uses SQLite with a `config_kv` table.
 
 Unlike Git's plaintext INI files or jj's TOML files, Libra stores configuration in a transactional database with integrated vault encryption. Sensitive values (API keys, tokens, SSH private keys) are automatically encrypted at rest using AES-256-GCM.
 
@@ -44,7 +44,7 @@ The command supports two invocation styles:
 1. **Subcommand style** (preferred): `libra config set key value`, `libra config get key`
 2. **Git-compatible flag style** (hidden): `libra config --get key`, `libra config key value`
 
-When reading a value with `get`, Libra cascades through scopes in precedence order: local, then global, then system. The first match wins; an unreadable system database is skipped.
+When reading a value with `get`, Libra cascades through scopes in precedence order: worktree, then local, then global, then system. The first match wins; an unreadable system database is skipped. `list without a scope prints every scope in insertion order`: system → global → local → worktree, preserving duplicate keys as separate rows.
 
 ### `core.objectformat` is fixed at init
 
@@ -64,7 +64,7 @@ consumed by repository commands and is unchanged by this guard.
 
 ### Bare `libra config <key>`
 
-A single positional argument with no value is a **read**, matching `git config <key>`. It prints the stored value and exits 0, returns the **last** value of a multi-valued key, cascades local → global → system exactly as `get` does, and renders an encrypted value as `<REDACTED>` (use `config get --reveal` for the plaintext). A key that is not set exits **1** with `LBR-CLI-002`. `-z`/`--null` applies here exactly as it does to `get`, terminating the value with NUL instead of a newline.
+A single positional argument with no value is a **read**, matching `git config <key>`. It prints the stored value and exits 0, returns the **last** value of a multi-valued key, cascades worktree → local → global → system exactly as `get` does, and renders an encrypted value as `<REDACTED>` (use `config get --reveal` for the plaintext). A key that is not set exits **1** with `LBR-CLI-002`. `-z`/`--null` applies here exactly as it does to `get`, terminating the value with NUL instead of a newline.
 
 **Intentional difference from Git:** for a *protected* key — one Libra classifies as a secret (`vault.env.*`, `auth.token.*`, `*.privkey`, or a last segment containing `secret`, `token`, `password`, `credential`, `apikey`, `accesskey`, `privatekey` or `secretkey`) — the bare form keeps Libra's interactive secure-assignment path: it prompts for a **new** value with echo off instead of printing the stored one. With no terminal available it reports `missing value for protected key '<key>' (non-interactive environment)` and exits 2. Read a protected key with `libra config get <key>`, which returns `<REDACTED>`. This divergence is registered in `COMPATIBILITY.md`.
 
@@ -380,7 +380,7 @@ libra config set vault.env.GEMINI_API_KEY
 
 #### `get <key>`
 
-Retrieve a configuration value. Cascades local → global → system scope, returning the first match (an unreadable system database is skipped).
+Retrieve a configuration value. Cascades worktree → local → global → system scope, returning the first match (an unreadable system database is skipped).
 
 | Flag | Description |
 |------|-------------|
@@ -391,7 +391,7 @@ Retrieve a configuration value. Cascades local → global → system scope, retu
 | `--value <pattern>` | Only return values matching this pattern (regexp unless `--fixed-value`) |
 | `--fixed-value` | Treat the value pattern as a literal byte string instead of a regexp |
 | `--show-origin` | Prefix each record with its origin (`file:<database path>`) |
-| `--show-scope` | Prefix each record with its scope (`local`, `global`, or `system`) |
+| `--show-scope` | Prefix each record with its scope (`worktree`, `local`, `global`, or `system`) |
 
 ```bash
 # Simple get
@@ -578,6 +578,7 @@ These flags are global (apply to any subcommand):
 | `--local` | Use repository config (`.libra/libra.db`). This is the default for writes. |
 | `--global` | Use global user config (`<XDG_CONFIG_HOME or ~/.config>/libra/config.db`; a legacy `~/.libra/config.db` is the active fallback until the first access migrates it). |
 | `--system` | Use system-wide config (`/etc/libra/config.db`, overridable via `LIBRA_CONFIG_SYSTEM_DB`). Lowest cascade precedence; writing it usually requires elevated privileges. Vault-encrypted secrets are **not** supported in this scope (see Design Rationale). |
+| `--worktree` | Use this worktree's independent overlay (`<local gitdir>/config-worktree/`). Highest cascade precedence; values are independent for each linked worktree and use the repository vault for encryption/redaction. |
 
 ### Hidden Git-Compatible Flags
 
@@ -925,7 +926,7 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 | Worktree scope | `--worktree` | `--workspace` | Not supported |
 | Arbitrary file | `--file <path>` | No | Not supported |
 | Storage format | INI text files | TOML text files | **SQLite + vault** |
-| Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local** (system: plain config only, no vault; no worktree scope) |
+| Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local/worktree** (system: plain config only, no vault) |
 | Name-only listing | `--name-only` | No | **`--name-only`** |
 | Multi-value add | `--add` | No | **`set --add`** |
 | Stdin input | No | No | **`set --stdin`** |

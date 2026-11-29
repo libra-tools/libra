@@ -8,14 +8,14 @@
 
 ```
 libra config <subcommand> [options]
-libra config set [--global | --system] [--add | --append] [--all] [--value <pattern>] [--fixed-value] [--encrypt] [--plaintext] [--stdin] <key> [<value>]
-libra config get [--global | --system] [--all] [--reveal] [--regexp] [--value <pattern>] [--fixed-value] [--show-origin] [--show-scope] [-d <default>] <key>
-libra config list [--global | --system] [--name-only] [--show-origin] [--show-scope] [--vault] [--ssh-keys] [--gpg-keys]
-libra config unset [--global | --system] [--all] [--value <pattern>] [--fixed-value] <key>
-libra config rename-section [--global | --system] <old> <new>
-libra config remove-section [--global | --system] <name>
+libra config set [--global | --system | --worktree] [--add | --append] [--all] [--value <pattern>] [--fixed-value] [--encrypt] [--plaintext] [--stdin] <key> [<value>]
+libra config get [--global | --system | --worktree] [--all] [--reveal] [--regexp] [--value <pattern>] [--fixed-value] [--show-origin] [--show-scope] [-d <default>] <key>
+libra config list [--global | --system | --worktree] [--name-only] [--show-origin] [--show-scope] [--vault] [--ssh-keys] [--gpg-keys]
+libra config unset [--global | --system | --worktree] [--all] [--value <pattern>] [--fixed-value] <key>
+libra config rename-section [--global | --system | --worktree] <old> <new>
+libra config remove-section [--global | --system | --worktree] <name>
 libra config import [--global]
-libra config path [--global | --system]
+libra config path [--global | --system | --worktree]
 libra config generate-ssh-key --remote <name>
 libra config generate-gpg-key [--name <name>] [--email <email>] [--usage <usage>]
 libra config import-gpg-key [--list] [--key <fpr>] [--file <path>] [--passphrase-file <path>] [--replace]
@@ -26,14 +26,14 @@ libra config remove-gpg-key [--force]
 也支持 Git 兼容的标志风格（从帮助中隐藏）：
 
 ```
-libra config [--get | --get-all | --unset | --unset-all | -l | --add | --import | --get-regexp | --show-origin] [--local | --global | --system] [-z | --null] [--type <t> | --bool | --int | --path] [key] [value] [-d <default>]
+libra config [--get | --get-all | --unset | --unset-all | -l | --add | --import | --get-regexp | --show-origin] [--local | --global | --system | --worktree] [-z | --null] [--type <t> | --bool | --int | --path] [key] [value] [-d <default>]
 libra config --remove-section <name>
 libra config --rename-section <old-name> <new-name>
 ```
 
 ## 说明
 
-`libra config` 跨三个 scope 读写配置值：**local**（仓库级，存储在 `.libra/libra.db`）、**global**（用户级，存储在 `<XDG_CONFIG_HOME 或 ~/.config>/libra/config.db`；既有的 legacy `~/.libra/config.db` 会在首次使用时自动复制过去，并原样保留为备份）和 **system**（机器级，存储在 `/etc/libra/config.db`；级联优先级最低，仅纯配置——无 vault）。各数据库都使用 SQLite 和 `config_kv` 表。
+`libra config` 跨四个 scope 读写配置值：**worktree**（仅当前工作树，存储在该工作树 gitdir 的 `config-worktree/` 下；优先级最高，且各 linked worktree 相互独立）、**local**（仓库级，存储在 `.libra/libra.db`）、**global**（用户级，存储在 `<XDG_CONFIG_HOME 或 ~/.config>/libra/config.db`；既有的 legacy `~/.libra/config.db` 会在首次使用时自动复制过去，并原样保留为备份）和 **system**（机器级，存储在 `/etc/libra/config.db`；级联优先级最低，仅纯配置——无 vault）。各数据库都使用 SQLite 和 `config_kv` 表。
 
 不同于 Git 的明文 INI 文件或 jj 的 TOML 文件，Libra 将配置存储在事务型数据库中，并集成 vault 加密。敏感值（API keys、tokens、SSH 私钥）会使用 AES-256-GCM 自动静态加密。
 
@@ -42,7 +42,7 @@ libra config --rename-section <old-name> <new-name>
 1. **子命令风格**（推荐）：`libra config set key value`、`libra config get key`
 2. **Git 兼容标志风格**（隐藏）：`libra config --get key`、`libra config key value`
 
-使用 `get` 读取值时，Libra 会按优先级 local → global → system 级联查找。第一个匹配项胜出；system 库不可读时会被跳过。
+使用 `get` 读取值时，Libra 会按优先级 worktree → local → global → system 级联查找。`list without a scope prints every scope in insertion order`：按 system → global → local → worktree 输出并保留重复 key。第一个匹配项胜出；system 库不可读时会被跳过。
 
 ### `core.objectformat` 在 init 时固定
 
@@ -60,7 +60,7 @@ libra config --rename-section <old-name> <new-name>
 
 ### 裸读 `libra config <key>`
 
-只给一个位置参数、不给值时是**读取**，与 `git config <key>` 一致：把已存储的值写 stdout 并以 0 退出；多值 key 返回**最后一个**值；级联顺序与 `get` 完全相同（local → global → system）；加密值渲染为 `<REDACTED>`（要明文用 `config get --reveal`）。key 未设置时以 **exit 1** + `LBR-CLI-002` 失败。`-z`/`--null` 与 `get` 上的行为一致：值以 NUL 而非换行结尾。
+只给一个位置参数、不给值时是**读取**，与 `git config <key>` 一致：把已存储的值写 stdout 并以 0 退出；多值 key 返回**最后一个**值；级联顺序与 `get` 完全相同（worktree → local → global → system）；加密值渲染为 `<REDACTED>`（要明文用 `config get --reveal`）。key 未设置时以 **exit 1** + `LBR-CLI-002` 失败。`-z`/`--null` 与 `get` 上的行为一致：值以 NUL 而非换行结尾。
 
 **与 Git 的有意差异**：对**受保护 key**——即 Libra 判定为机密的 key（`vault.env.*`、`auth.token.*`、`*.privkey`，或末段包含 `secret`、`token`、`password`、`credential`、`apikey`、`accesskey`、`privatekey`、`secretkey`）——裸读形式保留 Libra 的交互式安全赋值路径：它会**无回显地提示输入新值**，而不是打印已存储的值。没有终端时报 `missing value for protected key '<key>' (non-interactive environment)` 并以 2 退出。要读取受保护 key 请用 `libra config get <key>`，它返回 `<REDACTED>`。该差异已登记在 `COMPATIBILITY.md`。
 
@@ -291,7 +291,7 @@ libra config set vault.env.GEMINI_API_KEY
 
 #### `get <key>`
 
-获取配置值。按 local → global → system scope 级联，返回第一个匹配项（system 库不可读时跳过）。
+获取配置值。按 worktree → local → global → system scope 级联，返回第一个匹配项（system 库不可读时跳过）。
 
 | 标志 | 说明 |
 |------|------|
@@ -793,7 +793,7 @@ Git 在 key 未找到时以代码 1 退出，这在脚本中与其他错误难�
 | Worktree scope | `--worktree` | `--workspace` | 不支持 |
 | 任意文件 | `--file <path>` | 无 | 不支持 |
 | 存储格式 | INI 文本文件 | TOML 文本文件 | **SQLite + vault** |
-| Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local**（system：仅纯配置，无 vault；无 worktree 作用域） |
+| Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local/worktree**（system：仅纯配置，无 vault） |
 | 只列 key 名 | `--name-only` | 无 | **`--name-only`** |
 | 多值 add | `--add` | 无 | **`set --add`** |
 | Stdin 输入 | 无 | 无 | **`set --stdin`** |

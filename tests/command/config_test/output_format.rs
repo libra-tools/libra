@@ -559,8 +559,9 @@ fn test_cf_04_predicates() {
     let temp = tempdir().unwrap();
     let repo = temp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
+    let backend_env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
     assert_cli_success(
-        &run_libra_command(&["init", "--vault=false"], &repo),
+        &run_libra_command_with_env(&["init", "--vault=false"], &repo, &backend_env),
         "init",
     );
     let home = temp.path().join("home");
@@ -575,6 +576,8 @@ fn test_cf_04_predicates() {
         ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
         ("LIBRA_CONFIG_GLOBAL_DB", global.to_str().unwrap()),
         ("LIBRA_CONFIG_SYSTEM_DB", system.to_str().unwrap()),
+        // Worktree scope is exercised on the SQLite configuration backend.
+        ("LIBRA_STORAGE_BACKEND", "sqlite"),
     ];
     assert_cli_success(
         &run_libra_command_with_env(&["config", "--local", "order.k", "local"], &repo, &envs),
@@ -591,7 +594,7 @@ fn test_cf_04_predicates() {
     let system_repo = temp.path().join("system-repo");
     fs::create_dir_all(&system_repo).unwrap();
     assert_cli_success(
-        &run_libra_command(&["init", "--vault=false"], &system_repo),
+        &run_libra_command_with_env(&["init", "--vault=false"], &system_repo, &backend_env),
         "system init",
     );
     assert_cli_success(
@@ -602,17 +605,177 @@ fn test_cf_04_predicates() {
         ),
         "system",
     );
-    // A no-scope list from the local repository reads all three stores.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--worktree", "order.k", "worktree"],
+            &repo,
+            &envs,
+        ),
+        "worktree",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--worktree", "order.k2", "worktree2"],
+            &repo,
+            &envs,
+        ),
+        "worktree2",
+    );
+    let worktree_only =
+        run_libra_command_with_env(&["config", "--worktree", "--list"], &repo, &envs);
+    assert_cli_success(&worktree_only, "worktree list");
+    let worktree_text = String::from_utf8_lossy(&worktree_only.stdout);
+    assert!(
+        worktree_text.contains("order.k=worktree"),
+        "{worktree_text}"
+    );
+    assert!(!worktree_text.contains("order.k=local"), "{worktree_text}");
+    assert!(!worktree_text.contains("order.k=global"), "{worktree_text}");
+    let cascaded_get = run_libra_command_with_env(&["config", "get", "order.k"], &repo, &envs);
+    assert_cli_success(&cascaded_get, "cascade get");
+    assert_eq!(
+        String::from_utf8_lossy(&cascaded_get.stdout).trim(),
+        "worktree",
+        "worktree must have the highest precedence"
+    );
+    let local_get =
+        run_libra_command_with_env(&["config", "--local", "--get", "order.k"], &repo, &envs);
+    assert_cli_success(&local_get, "local get");
+    assert_eq!(String::from_utf8_lossy(&local_get.stdout).trim(), "local");
+
+    // A no-scope list from the local repository reads all four stores.
     let list = run_libra_command_with_env(&["config", "--list"], &repo, &envs);
     assert_cli_success(&list, "no-scope list");
     let text = String::from_utf8_lossy(&list.stdout);
     assert!(text.contains("order.k=local"), "{text}");
     assert!(text.contains("order.k=global"), "{text}");
     assert!(text.contains("order.k=system"), "{text}");
+    assert!(text.contains("order.k=worktree"), "{text}");
+    let system_pos = text.find("order.k=system").unwrap();
+    let global_pos = text.find("order.k=global").unwrap();
     let local_pos = text.find("order.k=local").unwrap();
+    let cascade_worktree_pos = text.find("order.k=worktree").unwrap();
+    assert!(
+        system_pos < global_pos && global_pos < local_pos && local_pos < cascade_worktree_pos,
+        "scope order: {text}"
+    );
     let local2_pos = text.find("order.k2=local2").unwrap();
     assert!(local_pos < local2_pos, "insertion order: {text}");
+    let worktree_pos = text.find("order.k=worktree").unwrap();
+    let worktree2_pos = text.find("order.k2=worktree2").unwrap();
+    assert!(
+        worktree_pos < worktree2_pos,
+        "worktree insertion order: {text}"
+    );
     for line in text.lines().filter(|line| line.contains("order.")) {
         assert!(line.contains('='), "{line}");
     }
+}
+
+#[test]
+fn test_worktree_scope_is_independent_per_worktree() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let xdg = home.join("xdg");
+    let global_db = temp.path().join("global.db");
+    let system_db = temp.path().join("system.db");
+    let envs = [
+        ("HOME", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
+        ("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap()),
+        ("LIBRA_STORAGE_BACKEND", "sqlite"),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], &repo, &envs),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "T"], &repo, &envs),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "t@example.com"], &repo, &envs),
+        "email",
+    );
+    fs::write(repo.join("f.txt"), "x").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "f.txt"], &repo, &envs),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c"], &repo, &envs),
+        "commit",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--worktree", "wt.only", "main-value"],
+            &repo,
+            &envs,
+        ),
+        "main worktree config",
+    );
+    let linked = temp.path().join("linked");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "worktree",
+                "add",
+                "linked",
+                "--path",
+                linked.to_str().unwrap(),
+            ],
+            &repo,
+            &envs,
+        ),
+        "worktree add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--worktree", "wt.other", "linked-other"],
+            &linked,
+            &envs,
+        ),
+        "linked worktree creates its own overlay",
+    );
+    let linked_list =
+        run_libra_command_with_env(&["config", "--worktree", "--list"], &linked, &envs);
+    assert_cli_success(&linked_list, "linked worktree list");
+    let linked_text = String::from_utf8_lossy(&linked_list.stdout);
+    assert!(
+        !linked_text.contains("wt.only=main-value"),
+        "linked worktree must not see the main worktree overlay: {linked_text}"
+    );
+    assert!(
+        linked_text.contains("wt.other=linked-other"),
+        "{linked_text}"
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--worktree", "wt.only", "linked-value"],
+            &linked,
+            &envs,
+        ),
+        "linked worktree config",
+    );
+    let main_get =
+        run_libra_command_with_env(&["config", "--worktree", "--get", "wt.only"], &repo, &envs);
+    assert_cli_success(&main_get, "main get");
+    assert_eq!(
+        String::from_utf8_lossy(&main_get.stdout).trim(),
+        "main-value"
+    );
+    let linked_get = run_libra_command_with_env(
+        &["config", "--worktree", "--get", "wt.only"],
+        &linked,
+        &envs,
+    );
+    assert_cli_success(&linked_get, "linked get");
+    assert_eq!(
+        String::from_utf8_lossy(&linked_get.stdout).trim(),
+        "linked-value"
+    );
 }

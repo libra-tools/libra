@@ -61,6 +61,10 @@ static GLOBAL_CONFIG_CONN: Lazy<Mutex<Option<(PathBuf, DatabaseConnection)>>> =
 static SYSTEM_CONFIG_CONN: Lazy<Mutex<Option<(PathBuf, DatabaseConnection)>>> =
     Lazy::new(|| Mutex::new(None));
 
+/// Cached database connection for the current worktree's Worktree scope.
+static WORKTREE_CONFIG_CONN: Lazy<Mutex<Option<(PathBuf, DatabaseConnection)>>> =
+    Lazy::new(|| Mutex::new(None));
+
 const EXAMPLES: &str = r#"EXAMPLES:
     libra config set user.name "John Doe"              Set local config value
     libra config get user.name                         Get value (cascade lookup)
@@ -94,6 +98,9 @@ pub enum ConfigScope {
     /// `LIBRA_CONFIG_SYSTEM_DB`). Lowest precedence; writing it usually needs
     /// elevated privileges, like Git's `/etc/gitconfig`.
     System,
+    /// This worktree only, stored in `<local gitdir>/config-worktree/`.
+    /// Highest precedence; independent from the shared local scope.
+    Worktree,
 }
 
 impl ConfigScope {
@@ -102,18 +109,27 @@ impl ConfigScope {
             Self::Local => DatabaseRole::Repository,
             Self::Global => DatabaseRole::GlobalConfig,
             Self::System => DatabaseRole::SystemConfig,
+            Self::Worktree => DatabaseRole::GlobalConfig,
         }
     }
 
     /// Cascade order for reads (highest to lowest precedence): local overrides
     /// global, which overrides system — matching Git.
-    pub const CASCADE_ORDER: [ConfigScope; 3] =
-        [ConfigScope::Local, ConfigScope::Global, ConfigScope::System];
+    pub const CASCADE_ORDER: [ConfigScope; 4] = [
+        ConfigScope::Worktree,
+        ConfigScope::Local,
+        ConfigScope::Global,
+        ConfigScope::System,
+    ];
 
     /// Read/list order (lowest to highest precedence, outer scopes before inner scopes):
     /// system -> global -> local. Matching Git's listing order.
-    pub const SYSTEM_TO_LOCAL_ORDER: [ConfigScope; 3] =
-        [ConfigScope::System, ConfigScope::Global, ConfigScope::Local];
+    pub const SYSTEM_TO_LOCAL_ORDER: [ConfigScope; 4] = [
+        ConfigScope::System,
+        ConfigScope::Global,
+        ConfigScope::Local,
+        ConfigScope::Worktree,
+    ];
 
     /// Get the config database path for this scope.
     pub fn get_config_path(&self) -> Option<PathBuf> {
@@ -125,6 +141,14 @@ impl ConfigScope {
                     return Some(PathBuf::from(p));
                 }
                 Some(PathBuf::from("/etc/libra/config.db"))
+            }
+            ConfigScope::Worktree => {
+                let gitdir = crate::utils::util::request_worktree_gitdir().ok()?;
+                Some(
+                    gitdir
+                        .join("config-worktree")
+                        .join(crate::storage::config_store::CONFIG_SQLITE_FILE_NAME),
+                )
             }
         }
     }
@@ -225,6 +249,15 @@ impl ScopedConfig {
                     &SYSTEM_CONFIG_CONN,
                     scope,
                     "system",
+                    create_if_missing,
+                )
+                .await
+            }
+            ConfigScope::Worktree => {
+                Self::get_or_create_cached_connection(
+                    &WORKTREE_CONFIG_CONN,
+                    scope,
+                    "worktree",
                     create_if_missing,
                 )
                 .await
@@ -373,7 +406,7 @@ impl ScopedConfig {
                     Err(err) => Err(err.to_string()),
                 }
             }
-            ConfigScope::Global | ConfigScope::System => {
+            ConfigScope::Global | ConfigScope::System | ConfigScope::Worktree => {
                 let config_path = match scope {
                     ConfigScope::Global => {
                         crate::internal::config::global_config_path_for_read().await
@@ -387,13 +420,16 @@ impl ScopedConfig {
                     ));
                 };
                 let runtime_backend = config_scope_runtime_backend()?;
-                let use_storage_layer = match runtime_backend {
-                    StorageBackendKind::Redb => true,
-                    StorageBackendKind::Sqlite => {
-                        cfg!(feature = "storage-redb")
-                            && is_standard_config_scope_filename(&config_path)
-                    }
-                };
+                // The storage layer owns a scope DIRECTORY with its manifest
+                // and canonical `config.db`/`config.redb`. An explicit custom
+                // filename (for example `LIBRA_CONFIG_GLOBAL_DB=foo.db`) stays
+                // on the legacy single-file SQLite path so two scopes sharing a
+                // parent directory cannot collide on one manifest.
+                let use_storage_layer = is_standard_config_scope_filename(&config_path)
+                    && match runtime_backend {
+                        StorageBackendKind::Redb => true,
+                        StorageBackendKind::Sqlite => cfg!(feature = "storage-redb"),
+                    };
                 if !use_storage_layer {
                     return Ok(None);
                 }
@@ -444,7 +480,7 @@ impl ScopedConfig {
                     Err(err) => Err(err.to_string()),
                 }
             }
-            ConfigScope::Global | ConfigScope::System => {
+            ConfigScope::Global | ConfigScope::System | ConfigScope::Worktree => {
                 let config_path = match scope {
                     ConfigScope::Global => {
                         crate::internal::config::global_config_path_for_write().await?
@@ -458,13 +494,16 @@ impl ScopedConfig {
                     ));
                 };
                 let runtime_backend = config_scope_runtime_backend()?;
-                let use_storage_layer = match runtime_backend {
-                    StorageBackendKind::Redb => true,
-                    StorageBackendKind::Sqlite => {
-                        cfg!(feature = "storage-redb")
-                            && is_standard_config_scope_filename(&config_path)
-                    }
-                };
+                // The storage layer owns a scope DIRECTORY with its manifest
+                // and canonical `config.db`/`config.redb`. An explicit custom
+                // filename (for example `LIBRA_CONFIG_GLOBAL_DB=foo.db`) stays
+                // on the legacy single-file SQLite path so two scopes sharing a
+                // parent directory cannot collide on one manifest.
+                let use_storage_layer = is_standard_config_scope_filename(&config_path)
+                    && match runtime_backend {
+                        StorageBackendKind::Redb => true,
+                        StorageBackendKind::Sqlite => cfg!(feature = "storage-redb"),
+                    };
                 if !use_storage_layer {
                     return Ok(None);
                 }
@@ -1118,6 +1157,10 @@ pub struct ConfigArgs {
     /// in this scope.
     #[clap(long, global = true, group("scope"))]
     pub system: bool,
+    /// Use this worktree's config overlay (`<local gitdir>/config-worktree`).
+    /// Highest precedence; independent for each linked worktree.
+    #[clap(long, global = true, group("scope"))]
+    pub worktree: bool,
 
     // ── Positional args (Git-compat mode) ────────────────────────────
     /// Configuration key
@@ -4853,7 +4896,7 @@ async fn handle_list(
     for &s in scopes {
         let has_db = match s {
             ConfigScope::Local => !(use_cascade && try_get_storage_path(None).is_err()),
-            ConfigScope::Global | ConfigScope::System => {
+            ConfigScope::Global | ConfigScope::System | ConfigScope::Worktree => {
                 if use_cascade {
                     s.get_config_path().is_some_and(|path| path.exists())
                 } else {
@@ -5829,7 +5872,7 @@ async fn handle_path(scope: ConfigScope, output: &OutputConfig) -> CliResult<()>
                 Ok(crate::storage::StorageBackendKind::Sqlite) | Err(_) => storage.join(DATABASE),
             }
         }
-        ConfigScope::Global | ConfigScope::System => {
+        ConfigScope::Global | ConfigScope::System | ConfigScope::Worktree => {
             let configured = scope.get_config_path().ok_or_else(|| {
                 CliError::from_legacy_string(format!(
                     "error: could not determine {} config path",
@@ -6610,6 +6653,7 @@ async fn import_git_config(scope: ConfigScope) -> Result<ConfigImportSummary, St
         ConfigScope::Local => "--local",
         ConfigScope::Global => "--global",
         ConfigScope::System => "--system",
+        ConfigScope::Worktree => "--worktree",
     };
 
     let mut git_args = vec!["config", git_flag, "--list", "-z"];
@@ -6863,6 +6907,10 @@ fn should_skip_config_scope_read_error(scope: ConfigScope, error: &str) -> bool 
                 || error.starts_with("NOT_FOUND:")
         }
         ConfigScope::System => true,
+        ConfigScope::Worktree => {
+            error.contains("is newer than this Libra binary supports")
+                || error.starts_with("NOT_FOUND:")
+        }
         ConfigScope::Local => false,
     }
 }
@@ -6876,11 +6924,14 @@ fn scope_name(scope: ConfigScope) -> &'static str {
         ConfigScope::Local => "local",
         ConfigScope::Global => "global",
         ConfigScope::System => "system",
+        ConfigScope::Worktree => "worktree",
     }
 }
 
 fn get_scope(args: &ConfigArgs) -> ConfigScope {
-    if args.system {
+    if args.worktree {
+        ConfigScope::Worktree
+    } else if args.system {
         ConfigScope::System
     } else if args.global {
         ConfigScope::Global
@@ -6890,7 +6941,7 @@ fn get_scope(args: &ConfigArgs) -> ConfigScope {
 }
 
 fn has_explicit_scope(args: &ConfigArgs) -> bool {
-    args.local || args.global || args.system
+    args.local || args.global || args.system || args.worktree
 }
 
 fn emit_set_ack(
