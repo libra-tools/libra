@@ -8922,3 +8922,182 @@ fn fp04_n_prefix_then_rfc() {
         &["[RFC PATCH foobar 1/1] rename"],
     );
 }
+
+// ---------------------------------------------------------------------------
+// issues/529 FP-13: --commit-list-format implies a cover letter
+// ---------------------------------------------------------------------------
+
+fn fp13_fixture_s() -> tempfile::TempDir {
+    let repo = repo_with_patch_subjects(&["1", "2", "4", "rename"]);
+    fs::write(repo.path().join("subject.txt"), "subject\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "subject.txt"], repo.path()),
+        "add subject",
+    );
+    let env = [
+        ("GIT_AUTHOR_NAME", "A U Thor"),
+        ("GIT_AUTHOR_EMAIL", "author@example.com"),
+        ("GIT_COMMITTER_NAME", "A U Thor"),
+        ("GIT_COMMITTER_EMAIL", "author@example.com"),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-m", "This is a subject", "--no-verify"],
+            repo.path(),
+            &env,
+        ),
+        "commit subject",
+    );
+    repo
+}
+
+fn fp13_strip_envelope(output: &str) -> String {
+    let mut out = String::new();
+    let mut skip_date = false;
+    for line in output.lines() {
+        if skip_date {
+            skip_date = false;
+            continue;
+        }
+        if line.starts_with("From 0000000000000000000000000000000000000000 ")
+            || (line.starts_with("From ")
+                && line.split_whitespace().nth(1).is_some_and(|oid| {
+                    oid.len() == 40 && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }))
+        {
+            skip_date = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn fp13_modern_implies_cover() {
+    let repo = fp13_fixture_s();
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--commit-list-format=modern",
+            "-o",
+            "patches",
+            "HEAD~1",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "modern implies cover");
+    let cover = fs::read_to_string(repo.path().join("patches/0000-cover-letter.patch")).unwrap();
+    assert!(cover.contains("[1/1] This is a subject"), "{cover}");
+}
+
+#[test]
+fn fp13_shortlog_implies_cover() {
+    let repo = fp13_fixture_s();
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--commit-list-format=shortlog",
+            "-o",
+            "patches",
+            "HEAD~1",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "shortlog implies cover");
+    let cover = fs::read_to_string(repo.path().join("patches/0000-cover-letter.patch")).unwrap();
+    assert!(
+        cover.contains("A U Thor (1):\n  This is a subject"),
+        "{cover}"
+    );
+}
+
+#[test]
+fn fp13_shortlog_matches_default() {
+    let repo = repo_with_patch_subjects(&["1", "2", "4", "rename"]);
+    let default = run_libra_command(
+        &["format-patch", "--cover-letter", "-2", "--stdout"],
+        repo.path(),
+    );
+    assert_cli_success(&default, "default cover");
+    let shortlog = run_libra_command(
+        &[
+            "format-patch",
+            "--cover-letter",
+            "--commit-list-format=shortlog",
+            "-2",
+            "--stdout",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&shortlog, "shortlog cover");
+    assert_eq!(
+        fp13_strip_envelope(&String::from_utf8_lossy(&shortlog.stdout)),
+        fp13_strip_envelope(&String::from_utf8_lossy(&default.stdout))
+    );
+}
+
+#[test]
+fn fp13_no_cover_with_format() {
+    let repo = fp13_fixture_s();
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--no-cover-letter",
+            "--commit-list-format=modern",
+            "-o",
+            "patches",
+            "HEAD~1",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "no cover with format");
+    assert!(!repo.path().join("patches/0000-cover-letter.patch").exists());
+}
+
+#[test]
+fn fp13_implied_cover_once() {
+    let repo = repo_with_patch_subjects(&["1", "2", "4", "rename"]);
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--commit-list-format=modern",
+            "-2",
+            "--stdout",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "implied cover once");
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        body.matches("Subject: [PATCH 0/2] *** SUBJECT HERE ***")
+            .count(),
+        1,
+        "{body}"
+    );
+}
+
+#[test]
+fn fp13_cover_flag_after_no() {
+    let repo = repo_with_patch_subjects(&["1", "2", "4", "rename"]);
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--no-cover-letter",
+            "--cover-letter",
+            "--commit-list-format=modern",
+            "-2",
+            "--stdout",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "cover after no");
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        body.matches("Subject: [PATCH 0/2] *** SUBJECT HERE ***")
+            .count(),
+        1,
+        "{body}"
+    );
+}
