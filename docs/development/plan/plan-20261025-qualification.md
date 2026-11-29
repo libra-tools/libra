@@ -275,7 +275,7 @@
 
 **Task type:** `implementation`（仅测试）
 
-**Lifecycle / Acceptance:** `in-progress` / 空（ER-03 R2 PASS，session `dbbe2623-2a1b-4629-a57f-c3eb62ca2ae6`；VER-1..VER-4 PASS，`fix-ltr07/run-ver/`；ER-05 PASS，session `ce62cf45-699c-4aac-bed8-1102ebd1f6bd`；待 FIX-LTR-06 的 C/D）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：真实已迁移仓库夹具替换 0-byte 标记；replace 模块 4/4 passed（nextest 与进程内 cargo test），serial registry 26/26 通过。按用户指示暂停家族 C/D 外部门。）
 
 **Description:** 单一行为轴：`command::replace::tests::delete_mutation_path_invalidates_the_cache` 的夹具。`repo_fixture()` 只写一个 0 字节的 `libra.db` 标记；该用例先用 `ClientStorage::init(objects).put` 写入对象，触发后台对象索引登记，在空库上执行全部 schema 迁移（strace 下约 150 次带日志的事务、约 2.5 秒）。紧接着 `util::objects_storage()` 读取 `LIBRA_STORAGE_TYPE` 时仓库库仍被占用，200 ms 忙等待超时；按 FIX-LTR-05 的 fail-closed 规则返回被拒绝的客户端，`resolve_any` 退回提交解析并失败。CI 上该用例通过（推断为迁移在 200 ms 内完成）；本机当前稳定失败，0.30.87 时本机通过（推断由旧的告警降级掩盖；0.30.88–0.30.90 的 C 在另一台机器执行，本机无这几个版本的证据）。修复为该用例使用 `crate::utils::test::setup_with_new_libra_in` 建立真实、已迁移的仓库，并把串行车道从 `serial(cwd)` 改为 `serial(cwd, env)`（该 helper 经 `mark_test_process_non_interactive` 写进程环境、init 读环境与全局配置，进程内运行器需要 env 车道），同步 `tests/SRC_SERIAL_REGISTRY.tsv` 与 `tests/SRC_SERIAL_CENSUS.tsv` 的对应行；断言与被测路径（真实 `replace -d`、原始 oid 经仓库存储解析）不变。
 
@@ -294,16 +294,16 @@
 
 **Acceptance criteria:**
 
-- [ ] AC-1: 该用例在本机与 CI 都稳定通过，不依赖等待或重试（修复后后台写入只剩单行索引登记；「约十几毫秒」是由 strace 均值推算的每事务耗时（约 2.5 秒 ÷ 150 ≈ 17 ms），不是在已迁移库上实测的单行登记；本机空载连续 20 次单例运行作补充证据，满载证据由 FIX-LTR-06 合并树的全量与 CI D 提供）。
-- [ ] AC-2: 断言、被测函数与路径不变；只替换夹具建立方式。
-- [ ] AC-3: replace 模块其余用例不受影响。
+- [x] AC-1: 该用例在本机与 CI 都稳定通过，不依赖等待或重试（修复后后台写入只剩单行索引登记；「约十几毫秒」是由 strace 均值推算的每事务耗时（约 2.5 秒 ÷ 150 ≈ 17 ms），不是在已迁移库上实测的单行登记；本机空载连续 20 次单例运行作补充证据，满载证据由 FIX-LTR-06 合并树的全量与 CI D 提供）。
+- [x] AC-2: 断言、被测函数与路径不变；只替换夹具建立方式。
+- [x] AC-3: replace 模块其余用例不受影响。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(command::replace::)' --no-fail-fast --retries 0`（完整模块；修复后全部通过。修复前 RED 不在本卡 VER 合约内，证据为 `fix-ltr06/diag-replace/` A–D、H 与 FIX-LTR-06 GREEN 全量中该用例 3/3 失败（树 8cfcff1d…））。
-- [ ] VER-2: `source .env.test && source .env.live-test && cargo test --lib command::replace::`（进程内并发运行，覆盖 env/cwd 车道）。
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo test --test compat_serial_registry`。
-- [ ] VER-4: `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`。
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(command::replace::)' --no-fail-fast --retries 0`（完整模块；修复后全部通过。修复前 RED 不在本卡 VER 合约内，证据为 `fix-ltr06/diag-replace/` A–D、H 与 FIX-LTR-06 GREEN 全量中该用例 3/3 失败（树 8cfcff1d…））。
+- [x] VER-2: `source .env.test && source .env.live-test && cargo test --lib command::replace::`（进程内并发运行，覆盖 env/cwd 车道）。
+- [x] VER-3: `source .env.test && source .env.live-test && cargo test --test compat_serial_registry`。
+- [x] VER-4: `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`。
 
 **Full-suite trigger:** none（注：合入 FIX-LTR-08 后，本卡 AC-1「不依赖等待或重试」不能在合并树上单独观察；本卡 VER 在只含 FIX-LTR-06+07 的树上执行。仅测试；完整默认套件由 FIX-LTR-06 的 A/C 覆盖，本卡改动包含在其被测树中；`tests/SRC_SERIAL_*.tsv` 属测试基础设施，相关 compat 守卫列入 VER-3）。
 
