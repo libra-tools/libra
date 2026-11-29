@@ -2185,7 +2185,7 @@ R3真实session `82ca0f53-d8f6-4148-af66-13721b381b95`，output SHA256 `8f15fea4
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（A/B及自己的Claude ER-05已实际通过；signed/DCO 5c449bba已推送并经PR636合并b73e98a，PR/main全部适用D实际通过；完整C/D仍待FIX-LTR-03覆盖，不提前done）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：104 条项目 Rustdoc 诊断已修复，A/B/C 与逐字节 help 对比已完成；按用户指示暂停外部 FIX-LTR-03/完整 C/D 门，不再作为本地收口条件。）
 
 **Description:** 用户要求“在 Libra 的下一个提交修复这些 warning”，随后明确排除第三方 `proc-macro-error2 2.0.1` future-incompatibility。只修PR635实际job 121059262116的104条项目Rustdoc诊断：72私有目标链接、28非法HTML占位符、4冗余显式链接。不改依赖、lock、可见性、运行逻辑、CLI输出或lint等级。
 
