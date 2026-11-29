@@ -103,5 +103,5 @@ libra --json maintenance status
 
 ## 另见
 
-- [`libra gc`](./gc.md)（尚未实现）
+- [`libra gc`](./gc.md)
 - [`libra fsck`](./fsck.md)

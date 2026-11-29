@@ -267,6 +267,14 @@ pub async fn execute_safe(args: GcArgs, output: &OutputConfig) -> CliResult<()> 
         Err(error) => return Err(error),
     }
 
+    if test_failpoint_enabled("LIBRA_TEST_GC_BEFORE_PRUNE") {
+        return Err(CliError::fatal(
+            "test-injected gc interruption before unreachable-object pruning",
+        )
+        .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed)
+        .with_hint("re-run 'libra gc' to finish the cleanup"));
+    }
+
     // 4. Unreachable loose-object pruning (reuses the maintenance reachability
     //    inventory + alternates borrow protection; no new traversal).
     match prune_cutoff {
@@ -661,6 +669,10 @@ fn loose_expired(path: &Path, cutoff: ExpireCutoff) -> bool {
             .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
             .is_some_and(|age| (age.as_secs() as i64) <= cutoff_secs),
     }
+}
+
+fn test_failpoint_enabled(name: &str) -> bool {
+    std::env::var_os("LIBRA_TEST").is_some() && std::env::var_os(name).is_some()
 }
 
 #[cfg(test)]
