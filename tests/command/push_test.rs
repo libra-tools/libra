@@ -2889,6 +2889,89 @@ async fn test_push_local_libra_target_updates_ref() {
 
 #[tokio::test]
 #[serial(cwd)]
+async fn test_push_local_libra_hash_mismatch_leaves_refs_unchanged() {
+    let repo = create_committed_repo_via_cli();
+    let repo_dir = repo.path().to_path_buf();
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    let current = run_libra_command(&["branch", "--show-current"], &repo_dir);
+    assert_cli_success(&current, "show current branch");
+    let branch = String::from_utf8_lossy(&current.stdout).trim().to_string();
+
+    let target = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "init",
+                "--bare",
+                "--object-format",
+                "sha256",
+                "--vault",
+                "false",
+                target.path().to_str().unwrap(),
+            ],
+            &repo_dir,
+        ),
+        "init sha256 bare target",
+    );
+
+    fn snapshot_objects(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        fn walk(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
+        ) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if path.is_file() {
+                    out.push((
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        fs::read(&path).unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, &root.join("objects"), &mut out);
+        out.sort();
+        out
+    }
+
+    let before_ls = run_libra_command(&["ls-remote", target.path().to_str().unwrap()], &repo_dir);
+    let before_reflog = run_libra_command(&["reflog", "show", "refs/heads/main"], target.path());
+    let before_objects = snapshot_objects(target.path());
+    let out = run_libra_command(
+        &["push", target.path().to_str().unwrap(), branch.as_str()],
+        &repo_dir,
+    );
+    assert!(!out.status.success(), "P10: hash mismatch must fail");
+    let (human, _report) = parse_cli_error_stderr(&out.stderr);
+    assert!(
+        human.to_lowercase().contains("object format")
+            || human.to_lowercase().contains("object-format")
+            || human.to_lowercase().contains("sha256"),
+        "P10: diagnostic names the format mismatch: {human}"
+    );
+    let after_ls = run_libra_command(&["ls-remote", target.path().to_str().unwrap()], &repo_dir);
+    assert_eq!(after_ls.stdout, before_ls.stdout, "P10: refs unchanged");
+    let after_reflog = run_libra_command(&["reflog", "show", "refs/heads/main"], target.path());
+    assert_eq!(
+        after_reflog.stdout, before_reflog.stdout,
+        "P10: reflog unchanged"
+    );
+    assert_eq!(
+        snapshot_objects(target.path()),
+        before_objects,
+        "P10: objects unchanged"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
 async fn test_push_local_libra_non_ff_force_upstream_and_other_branch() {
     let repo = create_committed_repo_via_cli();
     let repo_dir = repo.path().to_path_buf();
