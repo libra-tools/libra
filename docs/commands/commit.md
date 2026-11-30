@@ -649,8 +649,10 @@ Normal commit:
 ```
 
 When `--author` (or reused author metadata) differs from the committer identity by name or
-email, the summary adds ` Author: Name <email>` before the file statistics. `--json` and
-`--quiet` do not emit this line.
+email, the summary adds ` Author: Name <email>` before the file statistics. When `--date`
+is used, or `-C`/`-c`/`--amend` reuses an author without `--reset-author`, it also adds
+` Date: <Git default author date>` in the author's own timezone offset. `--json` and
+`--quiet` do not emit these lines.
 
 Root commit:
 

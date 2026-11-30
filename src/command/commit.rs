@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use git_internal::{
     hash::ObjectHash,
@@ -627,6 +627,10 @@ pub struct CommitOutput {
     /// committer. Human output only; never serialized.
     #[serde(skip)]
     pub author_line: Option<String>,
+    /// ` Date: ...` when `--date` or reused/amended author metadata makes the
+    /// authored date interesting. Human output only; never serialized.
+    #[serde(skip)]
+    pub author_date_line: Option<String>,
     /// Pre-rendered porcelain v1 status of the committed state for
     /// `--porcelain` (printed in place of the human summary). Not part of the
     /// JSON envelope.
@@ -1397,6 +1401,8 @@ async fn run_commit_with_index(
     } else {
         false
     };
+    let show_author_date =
+        args.date.is_some() || reused_author_applied || (args.amend && !args.reset_author);
 
     // Build the signoff trailer
     let signoff_line = if is_signoff {
@@ -1529,6 +1535,7 @@ async fn run_commit_with_index(
                         None
                     },
                     false,
+                    show_author_date,
                     porcelain_text.take(),
                 )
                 .await,
@@ -1650,6 +1657,7 @@ async fn run_commit_with_index(
                 is_signoff,
                 conventional_result,
                 gpg_sig.is_some(),
+                show_author_date,
                 porcelain_text.take(),
             )
             .await,
@@ -1720,6 +1728,7 @@ async fn run_commit_with_index(
                 None
             },
             false,
+            show_author_date,
             porcelain_text.take(),
         )
         .await;
@@ -1837,6 +1846,7 @@ async fn run_commit_with_index(
             is_signoff,
             conventional_result,
             gpg_sig.is_some(),
+            show_author_date,
             porcelain_text.take(),
         )
         .await,
@@ -2863,6 +2873,35 @@ fn save_commit_object(storage: &ClientStorage, commit: &Commit) -> Result<(), Co
     Ok(())
 }
 
+/// Render Git's default `%ad` (`Sat Jan 2 03:04:05 2010 +0530`) in the
+/// author's own timezone offset.
+fn format_author_date(author: &Signature) -> String {
+    let Some(utc) = DateTime::<Utc>::from_timestamp(author.timestamp as i64, 0) else {
+        return author.timestamp.to_string();
+    };
+    let Some(offset) = parse_signature_offset(&author.timezone) else {
+        return utc.format("%a %b %-d %H:%M:%S %Y %z").to_string();
+    };
+    utc.with_timezone(&offset)
+        .format("%a %b %-d %H:%M:%S %Y %z")
+        .to_string()
+}
+
+fn parse_signature_offset(timezone: &str) -> Option<chrono::FixedOffset> {
+    let bytes = timezone.as_bytes();
+    if bytes.len() != 5 {
+        return None;
+    }
+    let sign = match bytes[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hours: i32 = timezone.get(1..3)?.parse().ok()?;
+    let minutes: i32 = timezone.get(3..5)?.parse().ok()?;
+    chrono::FixedOffset::east_opt(sign * (hours * 3600 + minutes * 60))
+}
+
 /// Build a [`CommitOutput`] from the created commit and flags.
 ///
 /// `user_message` is the commit message as provided by the user (before GPG
@@ -2878,6 +2917,7 @@ async fn build_commit_output(
     signoff: bool,
     conventional: Option<bool>,
     signed: bool,
+    show_author_date: bool,
     porcelain: Option<String>,
 ) -> CommitOutput {
     let (head_label, branch) = match Head::current().await {
@@ -2911,6 +2951,7 @@ async fn build_commit_output(
         author_line: (commit.author.name != commit.committer.name
             || commit.author.email != commit.committer.email)
             .then(|| format!("{} <{}>", commit.author.name, commit.author.email)),
+        author_date_line: show_author_date.then(|| format_author_date(&commit.author)),
         porcelain,
         warnings: Vec::new(),
         dry_run_preview: false,
@@ -3094,6 +3135,10 @@ fn render_commit_output(result: &CommitOutput, output: &OutputConfig) -> CliResu
     if let Some(author) = &result.author_line {
         writeln!(writer, " Author: {author}")
             .map_err(|e| CliError::io(format!("failed to write commit author: {e}")))?;
+    }
+    if let Some(date) = &result.author_date_line {
+        writeln!(writer, " Date: {date}")
+            .map_err(|e| CliError::io(format!("failed to write commit date: {e}")))?;
     }
 
     let file_count = result.files_changed.total;

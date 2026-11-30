@@ -326,7 +326,9 @@ libra commit --json -m "Add feature"
 ```
 
 当 `--author`（或复用的作者元数据）的姓名或邮箱与提交者不同，摘要会在文件统计前增加
-` Author: Name <email>`。`--json` 与 `--quiet` 不输出该行。
+` Author: Name <email>`。使用 `--date`，或 `-C`/`-c`/`--amend` 复用作者且未传
+`--reset-author` 时，还会增加按作者时区偏移渲染的
+` Date: <Git 默认 author date>`。`--json` 与 `--quiet` 不输出这些行。
 
 Root commit：
 

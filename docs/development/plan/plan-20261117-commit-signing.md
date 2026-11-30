@@ -3235,7 +3235,7 @@
 ### Task CS-18c: 提交摘要按 Git `author_date_is_interesting` 输出 `Date:` 行（#771）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`--date` 与复用/amend 作者日期输出 ` Date:`，按作者时区；`--reset-author` 与普通提交不输出。`compat_commit_identity_date` 5/5 通过。cherry-pick 续提差异按 DEFER-CS-07 保留；C/D 外部门暂停。）
 **Description:** 自 `CS-18a` 拆出：按 Git `builtin/commit.c:694-697,1352-1363`，使用 `--date`，或以 `-C`/`-c`/`--amend` 复用原提交作者且未传 `--reset-author`（`author_message || force_date`）时，在提交摘要输出 ` Date: <%ad>`，按 author 头的时区偏移渲染（`sequencer.c:1465-1480`），其余情形不输出。Git 另在 cherry-pick 冲突续提且未传 `--reset-author` 时设置 `author_message`（`builtin/commit.c:1365-1368`）而显示日期；该路径依赖续提复用被拣选提交的作者，属 cherry-pick 行为轴，不在本卡范围，由 `DEFER-CS-07` 承接并登记 `COMPATIBILITY.md` 差异。
 **Out of scope:** ` Author:` 行与 `--json`/`--quiet` 输出（由 `CS-18a` 承接）；`--amend --author` 日期保留（由 `CS-18` 承接）。cherry-pick 冲突续提时的 ` Date:` 行（`DEFER-CS-07`）。
 
@@ -3250,19 +3250,19 @@
 **夹具（FX-BASE 之外的差异化条件）:** `TZ=UTC`；提交者固定为 `C O <co@example.com>`；普通对照提交无 `--date`；另有 author 日期为 `1262381645 +0530`、committer 日期为 `-0700` 的被 amend 提交 P（HEAD）；`GIT_AUTHOR_NAME/EMAIL/DATE` 固定为与 P 不同的值。本机 `git` 实测：`git commit --allow-empty -C HEAD` 的输出含 ` Date:`，`git commit --allow-empty -m plain` 的输出不含。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --amend --no-edit --date=2010-01-02T03:04:05` 的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0000`。
-- [ ] AC2：无 `--date`、非 `-C`/`-c`/`--amend` 的普通提交，人类输出不含 ` Date:` 行。
-- [ ] AC3：`libra commit --allow-empty -C <P>`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`（复用 P 的作者及其日期）。
-- [ ] AC4：`libra commit --amend --no-edit`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`（按 author 头偏移渲染，不转换为 UTC）。
-- [ ] AC5：`libra commit --amend --no-edit --reset-author`（无 `--date`）的人类输出不含 ` Date:` 行（`--reset-author` 不复用原作者，`author_message` 未设置）。
-- [ ] AC6：`GIT_EDITOR=true`（不修改内容）时 `libra commit --allow-empty -c <P>`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --amend --no-edit --date=2010-01-02T03:04:05` 的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0000`。
+- [x] AC2：无 `--date`、非 `-C`/`-c`/`--amend` 的普通提交，人类输出不含 ` Date:` 行。
+- [x] AC3：`libra commit --allow-empty -C <P>`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`（复用 P 的作者及其日期）。
+- [x] AC4：`libra commit --amend --no-edit`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`（按 author 头偏移渲染，不转换为 UTC）。
+- [x] AC5：`libra commit --amend --no-edit --reset-author`（无 `--date`）的人类输出不含 ` Date:` 行（`--reset-author` 不复用原作者，`author_message` 未设置）。
+- [x] AC6：`GIT_EDITOR=true`（不修改内容）时 `libra commit --allow-empty -c <P>`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=commit_output_date_line)'`（V-2；new；覆盖 AC1–AC6）
+- [x] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=commit_output_date_line)'`；2026-11-29 passed（覆盖 AC1–AC6）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test compat_commit_identity_date`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test compat_commit_identity_date`；2026-11-29 passed（5/5）。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-18a`, `DEP-CS-07`

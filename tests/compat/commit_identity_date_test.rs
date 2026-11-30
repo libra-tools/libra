@@ -400,3 +400,138 @@ fn commit_output_author_line() {
     );
     assert!(quiet.stdout.is_empty(), "--quiet stdout must be empty");
 }
+
+#[test]
+fn commit_output_date_line() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.success(&fixture.repo, &["config", "set", "user.name", "C O"]);
+    fixture.success(
+        &fixture.repo,
+        &["config", "set", "user.email", "co@example.com"],
+    );
+
+    fs::write(fixture.repo.join("p.txt"), "p\n").expect("write p");
+    fixture.success(&fixture.repo, &["add", "p.txt"]);
+    fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--author=P A <pa@example.com>",
+            "--date=2010-01-02 03:04:05 +0530",
+            "-m",
+            "p",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+
+    let reuse = fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-C",
+            "HEAD",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("TZ", "UTC")],
+    );
+    let reuse_stdout = String::from_utf8_lossy(&reuse.stdout);
+    assert!(
+        reuse_stdout.contains("\n Date: Sat Jan 2 03:04:05 2010 +0530\n"),
+        "reused author date:\n{reuse_stdout}"
+    );
+
+    let amend = fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&amend.stdout).contains("\n Date: Sat Jan 2 03:04:05 2010 +0530\n"),
+        "amend preserves author date:\n{}",
+        String::from_utf8_lossy(&amend.stdout)
+    );
+
+    let reedit = fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-c",
+            "HEAD",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("GIT_EDITOR", "true"), ("TZ", "UTC")],
+    );
+    assert!(
+        String::from_utf8_lossy(&reedit.stdout)
+            .contains("\n Date: Sat Jan 2 03:04:05 2010 +0530\n"),
+        "-c reused author date:\n{}",
+        String::from_utf8_lossy(&reedit.stdout)
+    );
+
+    let dated = fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--date=2010-01-02 03:04:05 +0000",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&dated.stdout).contains("\n Date: Sat Jan 2 03:04:05 2010 +0000\n"),
+        "--date line:\n{}",
+        String::from_utf8_lossy(&dated.stdout)
+    );
+
+    let reset = fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--reset-author",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[
+            ("GIT_AUTHOR_NAME", "Now Author"),
+            ("GIT_AUTHOR_EMAIL", "now@example.com"),
+            ("GIT_AUTHOR_DATE", "1700000000 +0200"),
+            ("TZ", "UTC"),
+        ],
+    );
+    assert!(
+        !String::from_utf8_lossy(&reset.stdout).contains(" Date:"),
+        "--reset-author must not print Date:\n{}",
+        String::from_utf8_lossy(&reset.stdout)
+    );
+
+    let plain = fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "plain",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(
+        !String::from_utf8_lossy(&plain.stdout).contains(" Date:"),
+        "plain commit must not print Date"
+    );
+}
