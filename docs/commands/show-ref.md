@@ -29,7 +29,10 @@ match `refs/heads/main-2`. `HEAD` is never filtered out by patterns when
 
 Use `-d` / `--dereference` to peel annotated tags. Annotated tags are printed
 twice: once for the tag object itself and once as `refs/tags/<name>^{}` pointing
-at the peeled target. Lightweight tags remain single-line entries.
+at the peeled target. Lightweight tags remain single-line entries. In non-verify
+listing mode, show-ref sorts base refnames and keeps peeled rows adjacent so
+`HEAD` precedes `refs/` entries and `refs/tags/<name>^{}` stays immediately
+after `refs/tags/<name>`.
 
 Use `--abbrev[=<n>]` to shorten displayed object IDs, defaulting to 7 hex
 digits when the value is omitted. `--abbrev=0` keeps full hashes. `--hash=<n>`
@@ -37,7 +40,8 @@ combines hash-only output with the same width control; `--hash` without a value
 keeps the full hash unless `--abbrev` is also supplied.
 
 Use `--verify <ref>` when a script needs an exact refname such as `HEAD` or
-`refs/heads/main`; short names like `main` are rejected. Use `--exists <ref>` to
+`refs/heads/main`; short names like `main` are rejected and verified refs remain
+in command-line order. When combined with `-d`, show-ref --verify -d prints the peeled row after an annotated tag. Use `--exists <ref>` to
 check whether exactly one ref exists without printing a success line.
 
 Use `--exclude-existing[=<pattern>]` as a Git-compatible stdin filter. Each

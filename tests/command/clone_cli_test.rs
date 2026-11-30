@@ -748,16 +748,20 @@ fn successful_clone_initializes_vault() {
         "clone should initialize .libra/vault.db for vault-backed workflows"
     );
 
+    // CS-02a AC2: cloned repository leaves `vault.signing` unset (unsigned by default).
     let signing_output = run_libra_with_home(&["config", "--get", "vault.signing"], &dest, &home);
-    assert_eq!(
-        signing_output.status.code(),
-        Some(0),
-        "failed to read vault.signing: {}",
-        String::from_utf8_lossy(&signing_output.stderr)
+    assert!(
+        !signing_output.status.success(),
+        "CS-02a AC2: vault.signing must be unset after clone, got stdout={:?}",
+        String::from_utf8_lossy(&signing_output.stdout)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&signing_output.stdout).trim(),
-        "true",
+    let cfg_list = run_libra_with_home(&["config", "--list"], &dest, &home);
+    assert_eq!(cfg_list.status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&cfg_list.stdout)
+            .lines()
+            .any(|line| line.starts_with("vault.signing=")),
+        "CS-02a AC2: config --list must not contain vault.signing after clone"
     );
 
     let gpg_output = run_libra_with_home(&["config", "--get", "vault.gpg.pubkey"], &dest, &home);
@@ -766,6 +770,39 @@ fn successful_clone_initializes_vault() {
         !String::from_utf8_lossy(&gpg_output.stdout)
             .trim()
             .is_empty()
+    );
+}
+
+#[test]
+fn clone_default_vault_signing_unset() {
+    let temp = tempdir().unwrap();
+    let remote = create_remote_with_main(temp.path());
+    let dest = temp.path().join("clone-json");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let output = run_libra_with_home(
+        &[
+            "--json",
+            "clone",
+            remote.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ],
+        temp.path(),
+        &home,
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "clone --json failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("parse clone --json output");
+    assert_eq!(
+        parsed["data"]["vault_signing"],
+        serde_json::json!(false),
+        "CS-02a AC1: clone --json must report vault_signing=false, got: {parsed}"
     );
 }
 

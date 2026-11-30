@@ -15,7 +15,7 @@
 
 - 入口与分发：已公开接入 `src/cli.rs::Commands`；已由 `src/command/mod.rs` 导出。CLI 层在 `src/cli.rs` 把解析后的参数交给命令模块，命令模块负责把领域错误转换为 `CliError` / `CliResult`。
 - 源码分层：主要实现文件为 `src/command/show_ref.rs`（由 `src/command/mod.rs` 的 `pub mod show_ref;` 直接声明），annotated tag 展开逻辑位于 `src/command/show_ref_deref.rs` 私有 helper 模块，输出渲染和 hash 缩短逻辑位于 `src/command/show_ref_render.rs` 私有 helper 模块。参数/子命令类型包括：`ShowRefArgs`；输出、错误或状态类型包括：内部 `ShowRefEntry` 和 `ShowRefRenderOptions`，错误通过 `CliResult` / `CliError` 统一传播；主要执行函数包括：`execute`、`execute_safe`、`collect_show_ref_entries`。
-- 执行路径：`execute_safe` 负责 CLI 安全包装、错误映射和输出配置；普通列举路径调用 `collect_show_ref_entries`，`--verify` / `--exists` 走精确 refname 检查路径；`--exclude-existing` 由 `show_ref_exclude_existing` 读取 stdin，按本地 refs 集合过滤已存在 ref，并在 JSON 模式返回过滤结果数组；命令为纯只读，通过 `Branch::list_branches_result`、`tag::list()`、`ConfigKv::all_remote_configs()` 和 `Head::current_commit_result()` 读取 SQLite refs/HEAD 与远端配置；`--dereference` 仅额外读取 annotated tag 指向的对象链以计算 peeled hash；`--abbrev[=<n>]` / `--hash[=<n>]` 只影响渲染出的 hash 字段，不更新 refs、HEAD 或 reflog。
+- 执行路径：`execute_safe` 负责 CLI 安全包装、错误映射和输出配置；普通列举路径调用 `collect_show_ref_entries`（按基础引用名字节序排序：show-ref sorts base refnames and keeps peeled rows adjacent），`--verify` / `--exists` 走精确 refname 检查路径（保持 argv 顺序，且 show-ref --verify -d prints the peeled row after an annotated tag）；`--exclude-existing` 由 `show_ref_exclude_existing` 读取 stdin，按本地 refs 集合过滤已存在 ref，并在 JSON 模式返回过滤结果数组；命令为纯只读，通过 `Branch::list_branches_result`、`tag::list()`、`ConfigKv::all_remote_configs()` 和 `Head::current_commit_result()` 读取 SQLite refs/HEAD 与远端配置；`--dereference` 仅额外读取 annotated tag 指向的对象链以计算 peeled hash；`--abbrev[=<n>]` / `--hash[=<n>]` 只影响渲染出的 hash 字段，不更新 refs、HEAD 或 reflog。
 
 - 流程图：以下流程图按当前源码分层展示主路径和底层对象边界，便于维护者把代码入口、执行函数和副作用范围对应起来。
 

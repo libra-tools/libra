@@ -6414,21 +6414,6 @@ ps02_refusal_gates!(U {
 });
 
 ps02_refusal_gates!(U {
-    msg_fn: ps02_set_upstream_all__msg,
-    code_fn: ps02_set_upstream_all__code,
-    exit_fn: ps02_set_upstream_all__exit,
-    stdout_fn: ps02_set_upstream_all__stdout,
-    state_fn: ps02_set_upstream_all__state,
-    json_fn: ps02_set_upstream_all__json,
-    machine_lines_fn: ps02_set_upstream_all__machine_lines,
-    machine_json_fn: ps02_set_upstream_all__machine_json,
-    argv: &["push", "-u", "--all", "../dst"],
-    severity: "error",
-    prefix: "error: ",
-    msg: "--set-upstream requires exactly one branch refspec",
-});
-
-ps02_refusal_gates!(U {
     msg_fn: ps02_tags_no_repo__msg,
     code_fn: ps02_tags_no_repo__code,
     exit_fn: ps02_tags_no_repo__exit,
@@ -7110,4 +7095,571 @@ fn ps02_git_partial_retry_converges() {
         "retry push --all ../clean",
     );
     assert_eq!(fx.git_refs_map(&fx.clean), expected);
+}
+
+// ===========================================================================
+// Issue #531 PS-03: `-u` / `--set-upstream` with `--all`/`--branches`
+// ===========================================================================
+
+ps02_refusal_gates!(U {
+    msg_fn: ps03_set_upstream_no_repo__msg,
+    code_fn: ps03_set_upstream_no_repo__code,
+    exit_fn: ps03_set_upstream_no_repo__exit,
+    stdout_fn: ps03_set_upstream_no_repo__stdout,
+    state_fn: ps03_set_upstream_no_repo__state,
+    json_fn: ps03_set_upstream_no_repo__json,
+    machine_lines_fn: ps03_set_upstream_no_repo__machine_lines,
+    machine_json_fn: ps03_set_upstream_no_repo__machine_json,
+    argv: &["push", "-u"],
+    severity: "error",
+    prefix: "error: ",
+    msg: "--set-upstream requires a repository unless --all/--branches is given",
+});
+
+ps02_refusal_gates!(U {
+    msg_fn: ps03_all_anonymous__msg,
+    code_fn: ps03_all_anonymous__code,
+    exit_fn: ps03_all_anonymous__exit,
+    stdout_fn: ps03_all_anonymous__stdout,
+    state_fn: ps03_all_anonymous__state,
+    json_fn: ps03_all_anonymous__json,
+    machine_lines_fn: ps03_all_anonymous__machine_lines,
+    machine_json_fn: ps03_all_anonymous__machine_json,
+    argv: &["push", "-u", "--all", "../dst"],
+    severity: "error",
+    prefix: "error: ",
+    msg: "--set-upstream with --all/--branches requires a configured remote",
+});
+
+const PS03_UPSTREAM_TXN_FAIL_MSG: &str = "failed to update local tracking ref: LIBRA_TEST_BRANCH_FAIL_UPSTREAM_WRITE failpoint (branch b2)";
+
+fn ps03_upstream_txn_fail_json() -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-IO-002",
+        "category": "io",
+        "exit_code": 128,
+        "severity": "fatal",
+        "message": PS03_UPSTREAM_TXN_FAIL_MSG,
+    })
+}
+
+fn ps03_upstream_txn_fail_env() -> [(&'static str, &'static str); 2] {
+    [
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_FAIL_UPSTREAM_WRITE", "b2"),
+    ]
+}
+
+fn ps03_branch_config_lines(fx: &Ps02Fixture) -> std::collections::BTreeSet<String> {
+    let out = fx.run_libra(&["config", "--list"], &fx.src, &[]);
+    assert_cli_success(&out, "config --list");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.starts_with("branch."))
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn ps03_expected_all_branch_config_lines() -> std::collections::BTreeSet<String> {
+    [
+        "branch.b1.remote=up",
+        "branch.b1.merge=refs/heads/b1",
+        "branch.b2.remote=up",
+        "branch.b2.merge=refs/heads/b2",
+        "branch.main.remote=up",
+        "branch.main.merge=refs/heads/main",
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect()
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps03_upstream_txn_fails__msg() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let env = ps03_upstream_txn_fail_env();
+    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &env);
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some(format!("fatal: {PS03_UPSTREAM_TXN_FAIL_MSG}").as_str()),
+        "stderr={lines:?}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps03_upstream_txn_fails__code() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let env = ps03_upstream_txn_fail_env();
+    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &env);
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.get(1).map(String::as_str),
+        Some("Error-Code: LBR-IO-002"),
+        "stderr={lines:?}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps03_upstream_txn_fails__exit() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let env = ps03_upstream_txn_fail_env();
+    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &env);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stderr={:?}",
+        ps01_stderr_lines(&out)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps03_upstream_txn_fails__stdout() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let env = ps03_upstream_txn_fail_env();
+    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &env);
+    assert!(out.stdout.is_empty(), "stdout={:?}", out.stdout);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps03_upstream_txn_fails__state() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let before = fx.run_libra(&["config", "--list"], &fx.src, &[]);
+    assert_cli_success(&before, "config --list before");
+    let env = ps03_upstream_txn_fail_env();
+    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &env);
+    assert_eq!(out.status.code(), Some(128));
+    let after = fx.run_libra(&["config", "--list"], &fx.src, &[]);
+    assert_cli_success(&after, "config --list after");
+    assert_eq!(
+        before.stdout, after.stdout,
+        "failed upstream transaction must roll back all branch upstream keys"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps03_upstream_txn_fails__json() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let env = ps03_upstream_txn_fail_env();
+    let out = fx.run_libra(&["--json", "push", "-u", "--all"], &fx.src, &env);
+    let val: serde_json::Value = serde_json::from_slice(&out.stderr).expect("valid json stderr");
+    assert_eq!(val, ps03_upstream_txn_fail_json());
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps03_upstream_txn_fails__machine_lines() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let env = ps03_upstream_txn_fail_env();
+    let out = fx.run_libra(&["--machine", "push", "-u", "--all"], &fx.src, &env);
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(lines.len(), 1, "machine stderr must be 1 line: {lines:?}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps03_upstream_txn_fails__machine_json() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let env = ps03_upstream_txn_fail_env();
+    let out = fx.run_libra(&["--machine", "push", "-u", "--all"], &fx.src, &env);
+    let lines = ps01_stderr_lines(&out);
+    let val: serde_json::Value = serde_json::from_str(&lines[0]).expect("valid machine json");
+    assert_eq!(val, ps03_upstream_txn_fail_json());
+}
+
+#[test]
+fn ps03_all_bare_anonymous_msg() {
+    let fx = Ps02Fixture::new();
+    let bare_dst = fx.src.join("dst");
+    assert!(
+        fx.run_git(&["init", "--bare", bare_dst.to_str().unwrap()], &fx.src)
+            .status
+            .success()
+    );
+    let out = fx.run_libra(&["push", "-u", "--all", "dst"], &fx.src, &[]);
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("error: --set-upstream with --all/--branches requires a configured remote"),
+        "stderr={lines:?}"
+    );
+}
+
+#[test]
+fn ps03_all_upstream_config() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &[]);
+    assert_cli_success(&out, "push -u --all");
+    assert_eq!(
+        ps03_branch_config_lines(&fx),
+        ps03_expected_all_branch_config_lines()
+    );
+}
+
+#[test]
+fn ps03_all_upstream_lines() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &[]);
+    assert_cli_success(&out, "push -u --all");
+    let branch_lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.starts_with("branch '"))
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        branch_lines,
+        vec![
+            "branch 'b1' set up to track 'up/b1'",
+            "branch 'b2' set up to track 'up/b2'",
+            "branch 'main' set up to track 'up/main'",
+        ]
+    );
+}
+
+#[test]
+fn ps03_branches_same_config() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let out = fx.run_libra(&["push", "-u", "--branches"], &fx.src, &[]);
+    assert_cli_success(&out, "push -u --branches");
+    assert_eq!(
+        ps03_branch_config_lines(&fx),
+        ps03_expected_all_branch_config_lines()
+    );
+}
+
+#[test]
+fn ps03_up_to_date_upstream_lines() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    assert_cli_success(
+        &fx.run_libra(&["push", "--all", "up"], &fx.src, &[]),
+        "initial push --all up",
+    );
+    let out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &[]);
+    assert_cli_success(&out, "up-to-date push -u --all");
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "Everything up-to-date",
+            "branch 'b1' set up to track 'up/b1'",
+            "branch 'b2' set up to track 'up/b2'",
+            "branch 'main' set up to track 'up/main'",
+        ]
+    );
+}
+
+#[test]
+fn ps03_quiet_no_upstream_lines() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let out = fx.run_libra(&["push", "-q", "-u", "--all"], &fx.src, &[]);
+    assert_cli_success(&out, "push -q -u --all");
+    assert!(
+        out.stdout.is_empty(),
+        "quiet push -u --all must emit 0 bytes to stdout, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn ps03_up_to_date_json_upstreams_set() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    assert_cli_success(
+        &fx.run_libra(&["push", "--all", "up"], &fx.src, &[]),
+        "initial push --all up",
+    );
+    let out = fx.run_libra(&["--json", "push", "-u", "--all", "up"], &fx.src, &[]);
+    assert_cli_success(&out, "--json push -u --all up (up-to-date)");
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(
+        parsed["data"]["upstreams_set"],
+        serde_json::json!([
+            {"branch": "b1", "upstream": "up/b1"},
+            {"branch": "b2", "upstream": "up/b2"},
+            {"branch": "main", "upstream": "up/main"},
+        ])
+    );
+}
+
+#[test]
+fn ps03_single_up_to_date_renamed_line() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    assert_cli_success(
+        &fx.run_libra(&["push", "up", "main:published"], &fx.src, &[]),
+        "initial push up main:published",
+    );
+    let out = fx.run_libra(&["push", "-u", "up", "main:published"], &fx.src, &[]);
+    assert_cli_success(&out, "up-to-date push -u up main:published");
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "Everything up-to-date",
+            "branch 'main' set up to track 'up/published'",
+        ]
+    );
+}
+
+#[test]
+fn ps03_up_to_date_still_sets() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    assert_cli_success(
+        &fx.run_libra(&["push", "-u", "--all", "up"], &fx.src, &[]),
+        "initial push -u --all up",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["config", "--remove-section", "branch.b1"], &fx.src, &[]),
+        "remove branch.b1 section",
+    );
+    let out = fx.run_libra(&["push", "-u", "--all", "up"], &fx.src, &[]);
+    assert_cli_success(&out, "push -u --all up after remove-section");
+    let cfg = fx.run_libra(&["config", "--list"], &fx.src, &[]);
+    assert_cli_success(&cfg, "config --list");
+    let stdout = String::from_utf8_lossy(&cfg.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "branch.b1.merge=refs/heads/b1"),
+        "expected branch.b1.merge=refs/heads/b1 in config --list, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn ps03_dry_run_writes_nothing() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    // Seed sentinel ref in ../up.git so target is non-empty.
+    let seed = TempDir::new().expect("seed sentinel for up.git");
+    assert!(
+        fx.run_git(&["init", "-b", "sentinel"], seed.path())
+            .status
+            .success()
+    );
+    assert!(
+        fx.run_git(&["config", "user.name", "Seed"], seed.path())
+            .status
+            .success()
+    );
+    assert!(
+        fx.run_git(&["config", "user.email", "seed@example.com"], seed.path())
+            .status
+            .success()
+    );
+    fs::write(seed.path().join("sentinel.txt"), "sentinel\n").expect("write sentinel");
+    assert!(
+        fx.run_git(&["add", "sentinel.txt"], seed.path())
+            .status
+            .success()
+    );
+    assert!(
+        fx.run_git(&["commit", "-m", "sentinel"], seed.path())
+            .status
+            .success()
+    );
+    assert!(
+        fx.run_git(
+            &["push", fx.up_git.to_str().unwrap(), "sentinel"],
+            seed.path()
+        )
+        .status
+        .success()
+    );
+
+    // Pre-populate upstream values that a real push would overwrite.
+    assert_cli_success(
+        &fx.run_libra(
+            &["config", "branch.main.merge", "refs/heads/other"],
+            &fx.src,
+            &[],
+        ),
+        "preset branch.main.merge",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["config", "branch.b1.remote", "up"], &fx.src, &[]),
+        "preset branch.b1.remote",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["config", "branch.b1.merge", "refs/heads/x"], &fx.src, &[]),
+        "preset branch.b1.merge",
+    );
+
+    let before = fx.snapshot(&[fx.up_git.as_path()]);
+    let out = fx.run_libra(&["push", "-u", "--all", "--dry-run", "up"], &fx.src, &[]);
+    assert_cli_success(&out, "push -u --all --dry-run up");
+    let after = fx.snapshot(&[fx.up_git.as_path()]);
+    assert_eq!(before, after, "dry-run push -u --all must write nothing");
+}
+
+#[test]
+fn ps03_json_upstreams_set() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let out = fx.run_libra(&["--json", "push", "-u", "--all", "up"], &fx.src, &[]);
+    assert_cli_success(&out, "--json push -u --all up");
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(
+        parsed["data"]["upstreams_set"],
+        serde_json::json!([
+            {"branch": "b1", "upstream": "up/b1"},
+            {"branch": "b2", "upstream": "up/b2"},
+            {"branch": "main", "upstream": "up/main"},
+        ])
+    );
+}
+
+#[test]
+fn ps03_json_upstream_set_null() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let out = fx.run_libra(&["--json", "push", "-u", "--all", "up"], &fx.src, &[]);
+    assert_cli_success(&out, "--json push -u --all up");
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert!(
+        parsed["data"]["upstream_set"].is_null(),
+        "multi-branch push -u --all must set upstream_set to null, got: {}",
+        parsed["data"]["upstream_set"]
+    );
+}
+
+#[test]
+fn ps03_single_json_upstreams_set() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let out = fx.run_libra(&["--json", "push", "-u", "up", "main"], &fx.src, &[]);
+    assert_cli_success(&out, "--json push -u up main");
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(
+        parsed["data"]["upstreams_set"],
+        serde_json::json!([
+            {"branch": "main", "upstream": "up/main"},
+        ])
+    );
+}
+
+#[test]
+fn ps03_non_ff_writes_no_upstream() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    assert_cli_success(
+        &fx.run_libra(&["push", "--all", "up"], &fx.src, &[]),
+        "initial push --all up",
+    );
+    // Advance b1 in ../up.git via temp Git clone, then diverge b1 locally.
+    let work = TempDir::new().expect("up clone");
+    assert!(
+        fx.run_git(
+            &[
+                "clone",
+                fx.up_git.to_str().unwrap(),
+                work.path().to_str().unwrap(),
+            ],
+            &fx.src,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        fx.run_git(&["config", "user.name", "Remote"], work.path())
+            .status
+            .success()
+    );
+    assert!(
+        fx.run_git(&["config", "user.email", "remote@example.com"], work.path())
+            .status
+            .success()
+    );
+    assert!(
+        fx.run_git(&["checkout", "b1"], work.path())
+            .status
+            .success()
+    );
+    fs::write(work.path().join("remote_b1.txt"), "remote\n").expect("write remote_b1");
+    assert!(
+        fx.run_git(&["add", "remote_b1.txt"], work.path())
+            .status
+            .success()
+    );
+    assert!(
+        fx.run_git(&["commit", "-m", "remote b1"], work.path())
+            .status
+            .success()
+    );
+    assert!(
+        fx.run_git(&["push", "origin", "b1"], work.path())
+            .status
+            .success()
+    );
+
+    assert_cli_success(&fx.run_libra(&["switch", "b1"], &fx.src, &[]), "switch b1");
+    fs::write(fx.src.join("local_b1.txt"), "local\n").expect("write local_b1");
+    assert_cli_success(
+        &fx.run_libra(&["add", "local_b1.txt"], &fx.src, &[]),
+        "add local_b1",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["commit", "-m", "local b1", "--no-verify"], &fx.src, &[]),
+        "commit local b1",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["switch", "main"], &fx.src, &[]),
+        "switch main",
+    );
+
+    let fail_out = fx.run_libra(&["push", "-u", "--all", "up"], &fx.src, &[]);
+    assert!(!fail_out.status.success(), "non-ff push -u --all must fail");
+
+    let cfg = fx.run_libra(&["config", "--list"], &fx.src, &[]);
+    assert_cli_success(&cfg, "config --list");
+    let b_lines: Vec<String> = String::from_utf8_lossy(&cfg.stdout)
+        .lines()
+        .filter(|line| line.starts_with("branch.b"))
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        b_lines.is_empty(),
+        "failed non-ff push -u --all must not write any branch.b* upstream keys, got: {b_lines:?}"
+    );
+}
+
+#[test]
+fn ps03_upstream_txn_retry_converges() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let env = ps03_upstream_txn_fail_env();
+    let fail_out = fx.run_libra(&["push", "-u", "--all"], &fx.src, &env);
+    assert_eq!(fail_out.status.code(), Some(128));
+    let retry = fx.run_libra(&["push", "-u", "--all"], &fx.src, &[]);
+    assert_cli_success(&retry, "retry push -u --all after txn failure");
+    assert_eq!(
+        ps03_branch_config_lines(&fx),
+        ps03_expected_all_branch_config_lines()
+    );
 }

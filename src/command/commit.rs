@@ -275,9 +275,9 @@ pub struct CommitArgs {
     /// --no-gpg-sign`. Explicit CLI signing flags take precedence over
     /// `commit.gpgSign=true|false` (Git-compatible local→global→system
     /// cascade; `true` force-signs with the repository vault key, `false`
-    /// disables signing) > the `vault.signing` Libra default (signs when
-    /// `true` — the `libra init` default — and a vault unseal key is
-    /// available); the last `-S`/`--no-gpg-sign` flag wins.
+    /// disables signing) > explicit `vault.signing=true` (unset on fresh
+    /// `libra init`, so commits are unsigned unless opted in); the last
+    /// `-S`/`--no-gpg-sign` flag wins.
     #[arg(long = "no-gpg-sign", overrides_with = "gpg_sign")]
     pub no_gpg_sign: bool,
 }

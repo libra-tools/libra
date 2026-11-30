@@ -70,7 +70,7 @@ Patterns from `-e`, `-f` (each non-empty line in order), and the positional patt
 | Word regexp | `-w` | `--word-regexp` | Match only lines where the pattern forms a complete word (surrounded by word boundaries). |
 | Invert match | `-v` | `--invert-match` | Select non-matching lines instead of matching lines. |
 | Byte offset | `-b` | `--byte-offset` | Show the 0-based byte offset of the first match on each line. |
-| Column | | `--column` | Show the 1-based byte column of the first match on each line. |
+| Column | | `--column` | Print the 1-based byte column using Git's column rule: atoms under an even number of `--not`s contribute to the positive column (used for normal matches and after-context lines that match an even-depth atom), atoms under an odd number of `--not`s contribute to the inverted column (used for `-v` matches), defaulting to `1` when no atom matched; before-context lines, function headers, `-c`, `-l`, and `-L` omit columns; `-o` reports each matched fragment's actual 1-based start column (leftmost, longest tie-break, stopping on zero-width wins, matching upstream Git tests even where Git 2.54 reports `start` for subsequent `-o` matches). |
 | Max count | `-m` | `--max-count <NUM>` | Stop after NUM matching lines per file. |
 | Only matching | `-o` | `--only-matching` | Print only the matched parts of a line, one match per output line (context lines are suppressed). |
 | Pathspec | | positional (trailing) | Restrict search to files matching the given paths. |
@@ -314,7 +314,8 @@ The `path` fields are worktree-root-relative for repository-mode searches (uncha
       "path": "src/main.rs",
       "line_number": 42,
       "line": "// TODO: refactor this function",
-      "byte_offset": null
+      "byte_offset": null,
+      "column": 4
     }
   ],
   "counts": null,

@@ -919,12 +919,11 @@ async fn test_force_tag() {
 
     // Use CLI path for force update to exercise both CLI and internal logic.
     tag::execute(TagArgs {
-        name: Some("v1.0".into()),
-        target: None,
+        args: vec!["v1.0".into()],
         file: None,
         edit: false,
         annotate: false,
-        list: false,
+        list: 0,
         delete: false,
         message: Some("Updated".into()),
         force: true,
@@ -1052,12 +1051,11 @@ async fn test_delete_tag() {
     assert_tag_exists("to-delete").await;
 
     tag::execute(TagArgs {
-        name: Some("to-delete".into()),
-        target: None,
+        args: vec!["to-delete".into()],
         file: None,
         edit: false,
         annotate: false,
-        list: false,
+        list: 0,
         delete: true,
         message: None,
         force: false,
@@ -1131,12 +1129,11 @@ async fn test_annotation_lines_tag() {
 
     // Make second tag with single line annotation
     tag::execute(TagArgs {
-        name: Some("v1.0.1".into()),
-        target: None,
+        args: vec!["v1.0.1".into()],
         file: None,
         edit: false,
         annotate: false,
-        list: false,
+        list: 0,
         delete: false,
         message: Some("Single line annotation message".into()),
         force: false,
@@ -1197,12 +1194,11 @@ async fn test_annotation_lines_tag() {
 
     // Make third tag with multi line annotation
     tag::execute(TagArgs {
-        name: Some("v1.0.3".into()),
-        target: None,
+        args: vec!["v1.0.3".into()],
         file: None,
         edit: false,
         annotate: false,
-        list: false,
+        list: 0,
         delete: false,
         message: Some("multi\nline\nannotation\ntag".into()),
         force: false,
@@ -3687,52 +3683,6 @@ fn tag_target_delete_mode_extra_positional_e3_exit_code() {
 }
 
 #[test]
-fn tag_target_list_mode_extra_positional_e3_human() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "-l", "a", "b"], p);
-    assert!(error_human(&out.stderr).starts_with("error: the <commit> argument 'b' is only valid when creating a tag\nError-Code: LBR-CLI-002\n"));
-}
-
-#[test]
-fn tag_target_list_mode_extra_positional_e3_json() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["--json", "tag", "-l", "a", "b"], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-002".to_string(),
-            129,
-            "the <commit> argument 'b' is only valid when creating a tag".to_string()
-        )
-    );
-}
-
-#[test]
-fn tag_target_list_mode_extra_positional_e3_machine() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["--machine", "tag", "-l", "a", "b"], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-002".to_string(),
-            129,
-            "the <commit> argument 'b' is only valid when creating a tag".to_string()
-        )
-    );
-}
-
-#[test]
-fn tag_target_list_mode_extra_positional_e3_exit_code() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "-l", "a", "b"], p);
-    assert_eq!(out.status.code(), Some(129));
-}
-
-#[test]
 fn tag_target_verify_mode_extra_positional_e3_human() {
     let fx = tag_target_fixture();
     let p = fx.repo.path();
@@ -3775,55 +3725,6 @@ fn tag_target_verify_mode_extra_positional_e3_exit_code() {
     let fx = tag_target_fixture();
     let p = fx.repo.path();
     let out = run_libra_command(&["tag", "-v", "a", "b"], p);
-    assert_eq!(out.status.code(), Some(129));
-}
-
-#[test]
-fn tag_target_third_positional_e3_human() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "a", "b", "c"], p);
-    assert!(
-        error_human(&out.stderr)
-            .starts_with("error: unexpected argument 'c' found\nError-Code: LBR-CLI-002\n")
-    );
-}
-
-#[test]
-fn tag_target_third_positional_e3_json() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["--json", "tag", "a", "b", "c"], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-002".to_string(),
-            129,
-            "unexpected argument 'c' found".to_string()
-        )
-    );
-}
-
-#[test]
-fn tag_target_third_positional_e3_machine() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["--machine", "tag", "a", "b", "c"], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-002".to_string(),
-            129,
-            "unexpected argument 'c' found".to_string()
-        )
-    );
-}
-
-#[test]
-fn tag_target_third_positional_e3_exit_code() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "a", "b", "c"], p);
     assert_eq!(out.status.code(), Some(129));
 }
 
@@ -4087,29 +3988,11 @@ fn tag_target_delete_mode_extra_positional_e3_no_writes() {
 }
 
 #[test]
-fn tag_target_list_mode_extra_positional_e3_no_writes() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let before = tag_write_snapshot(p);
-    let _out = run_libra_command(&["tag", "-l", "a", "b"], p);
-    assert_eq!(tag_write_snapshot(p), before);
-}
-
-#[test]
 fn tag_target_verify_mode_extra_positional_e3_no_writes() {
     let fx = tag_target_fixture();
     let p = fx.repo.path();
     let before = tag_write_snapshot(p);
     let _out = run_libra_command(&["tag", "-v", "a", "b"], p);
-    assert_eq!(tag_write_snapshot(p), before);
-}
-
-#[test]
-fn tag_target_third_positional_e3_no_writes() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let before = tag_write_snapshot(p);
-    let _out = run_libra_command(&["tag", "a", "b", "c"], p);
     assert_eq!(tag_write_snapshot(p), before);
 }
 
@@ -4278,6 +4161,140 @@ fn tag533_f_broken_chain() -> tempfile::TempDir {
 }
 
 macro_rules! tag_refusal_gates {
+    (
+        U
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_state:ident, $f_sentinel:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident;
+        fixture = $fixture:expr,
+        argv = $argv:expr,
+        extra_tags = $extra:expr,
+        msg = $msg:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_msg() {
+            let repo = $fixture();
+            let out = tag533_run(repo.path(), $argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().next().unwrap_or(""),
+                format!("fatal: {}", $msg),
+                "stderr={stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_code() {
+            let repo = $fixture();
+            let out = tag533_run(repo.path(), $argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().nth(1).unwrap_or(""),
+                "Error-Code: LBR-CLI-002",
+                "stderr={stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_exit() {
+            let repo = $fixture();
+            let out = tag533_run(repo.path(), $argv, &[]);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_stdout() {
+            let repo = $fixture();
+            let out = tag533_run(repo.path(), $argv, &[]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte stdout, got: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_state() {
+            let repo = $fixture();
+            let before = tag533_state(repo.path(), $extra);
+            let _ = tag533_run(repo.path(), $argv, &[]);
+            let after = tag533_state(repo.path(), $extra);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_sentinel() {
+            let repo = $fixture();
+            fs::write(repo.path().join(".libra/TAG_EDITMSG"), "sentinel\n")
+                .expect("write TAG_EDITMSG sentinel");
+            let before = tag533_state(repo.path(), $extra);
+            let _ = tag533_run(repo.path(), $argv, &[]);
+            let after = tag533_state(repo.path(), $extra);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_json() {
+            let repo = $fixture();
+            let mut argv = vec!["--json"];
+            argv.extend_from_slice($argv);
+            let out = tag533_run(repo.path(), &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let actual: Value = serde_json::from_str(&stderr).expect("parse --json stderr");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-CLI-002",
+                "category": "cli",
+                "exit_code": 129,
+                "severity": "fatal",
+                "message": $msg,
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_mlines() {
+            let repo = $fixture();
+            let mut argv = vec!["--machine"];
+            argv.extend_from_slice($argv);
+            let out = tag533_run(repo.path(), &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_mjson() {
+            let repo = $fixture();
+            let mut argv = vec!["--machine"];
+            argv.extend_from_slice($argv);
+            let out = tag533_run(repo.path(), &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let actual: Value = serde_json::from_str(line).expect("parse --machine stderr");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-CLI-002",
+                "category": "cli",
+                "exit_code": 129,
+                "severity": "fatal",
+                "message": $msg,
+            });
+            assert_eq!(actual, expected);
+        }
+    };
     (
         M
         $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
@@ -4732,4 +4749,103 @@ fn tg01_json_names() {
         tag_envelope_names(&out.stdout),
         vec!["nested", "v2.0", "v3.0"]
     );
+}
+
+// ===========================================================================
+// Issue #533 TG-02: positional argument model (multiple patterns + too many arguments)
+// ===========================================================================
+
+tag_refusal_gates!(
+    U tg02_too_many__msg, tg02_too_many__code, tg02_too_many__exit, tg02_too_many__stdout,
+      tg02_too_many__state, tg02_too_many__state_sentinel, tg02_too_many__json,
+      tg02_too_many__machine_lines, tg02_too_many__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "t1", "HEAD", "extra"],
+    extra_tags = &["t1"],
+    msg = "too many arguments"
+);
+
+tag_refusal_gates!(
+    U tg02_too_many_annotated__msg, tg02_too_many_annotated__code, tg02_too_many_annotated__exit,
+      tg02_too_many_annotated__stdout, tg02_too_many_annotated__state,
+      tg02_too_many_annotated__state_sentinel, tg02_too_many_annotated__json,
+      tg02_too_many_annotated__machine_lines, tg02_too_many_annotated__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-m", "m", "t1", "HEAD", "extra"],
+    extra_tags = &["t1"],
+    msg = "too many arguments"
+);
+
+#[test]
+fn tg02_patterns_or() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "-l", "v1*", "v2*"], repo.path());
+    assert_cli_success(&out, "tag -l 'v1*' 'v2*'");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "v1.0\nv2.0\n");
+}
+
+#[test]
+fn tg02_list_repeated() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "-l", "v1*", "-l", "v2*"], repo.path());
+    assert_cli_success(&out, "tag -l 'v1*' -l 'v2*'");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "v1.0\nv2.0\n");
+}
+
+#[test]
+fn tg02_list_twice() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "-l", "-l"], repo.path());
+    assert_cli_success(&out, "tag -l -l");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "lw2\nnested\nv1.0\nv2.0\nv3.0\nv4.0\n"
+    );
+}
+
+#[test]
+fn tg02_exact_names() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "-l", "v1.0", "nested"], repo.path());
+    assert_cli_success(&out, "tag -l v1.0 nested");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "nested\nv1.0\n");
+}
+
+#[test]
+fn tg02_nomatch_pattern() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "-l", "v1*", "nomatch"], repo.path());
+    assert_cli_success(&out, "tag -l 'v1*' nomatch");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "v1.0\n");
+}
+
+#[test]
+fn tg02_filter_patterns() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "--points-at", "HEAD", "v3*", "v4*"], repo.path());
+    assert_cli_success(&out, "tag --points-at HEAD 'v3*' 'v4*'");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "v3.0\nv4.0\n");
+}
+
+#[test]
+fn tg02_create_target() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "t2", "HEAD~1"], repo.path());
+    assert_cli_success(&out, "tag t2 HEAD~1");
+    let t2 = run_libra_command(&["rev-parse", "t2"], repo.path());
+    assert_cli_success(&t2, "rev-parse t2");
+    let expected = run_libra_command(&["rev-parse", "HEAD~1"], repo.path());
+    assert_cli_success(&expected, "rev-parse HEAD~1");
+    assert_eq!(
+        String::from_utf8_lossy(&t2.stdout),
+        String::from_utf8_lossy(&expected.stdout)
+    );
+}
+
+#[test]
+fn tg02_json_patterns() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["--json", "tag", "-l", "v1*", "v2*"], repo.path());
+    assert_cli_success(&out, "--json tag -l 'v1*' 'v2*'");
+    assert_eq!(tag_envelope_names(&out.stdout), vec!["v1.0", "v2.0"]);
 }

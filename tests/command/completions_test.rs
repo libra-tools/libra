@@ -817,3 +817,437 @@ Write-Output ("CLOUDPROF:" + (($r4.CompletionMatches | ForEach-Object {{ $_.Comp
         );
     }
 }
+
+// ============================================================================
+// CP-03: Complete static filesystem hints
+// ============================================================================
+
+#[test]
+fn completions_static_paths_every_file_row_has_file_hint() {
+    use libra::internal::completion::static_metadata::{
+        apply_static_metadata, find_command_by_path, registered_file_path_entries,
+    };
+
+    let dir = tempdir().unwrap();
+    let prepared = apply_static_metadata(libra::cli::build_cli_command())
+        .expect("apply_static_metadata must succeed on live CLI tree");
+
+    let mut file_count = 0usize;
+    for key in registered_file_path_entries() {
+        file_count += 1;
+        let arg_id = key.arg_id.expect("file path key must name an arg_id");
+        let cmd = find_command_by_path(&prepared, key.command_path)
+            .expect("file path command path must exist");
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id().as_str() == arg_id)
+            .expect("file path arg_id must exist");
+        assert_eq!(
+            arg.get_value_hint(),
+            clap::ValueHint::FilePath,
+            "expected FilePath hint for `{}` / `{arg_id}`",
+            key.command_path
+        );
+    }
+    assert!(
+        file_count >= 60,
+        "expected comprehensive file-hint coverage across core + extension commands (got {file_count})"
+    );
+
+    // Bash emits `compopt -o filenames` and newline-safe IFS for FilePath options.
+    let bash_out = run_libra_command(&["completions", "bash"], dir.path());
+    assert_eq!(bash_out.status.code(), Some(0));
+    let bash = String::from_utf8(bash_out.stdout).expect("UTF-8 bash script");
+    assert!(
+        bash.contains("compopt -o filenames"),
+        "bash completion script must emit `compopt -o filenames` for file-hinted options"
+    );
+    assert!(
+        bash.contains("IFS=$'\\n'"),
+        "bash completion script must protect IFS for file-hinted options"
+    );
+
+    // Zsh emits `_files` for file-hinted arguments.
+    let zsh_out = run_libra_command(&["completions", "zsh"], dir.path());
+    assert_eq!(zsh_out.status.code(), Some(0));
+    let zsh = String::from_utf8(zsh_out.stdout).expect("UTF-8 zsh script");
+    assert!(
+        zsh.contains("_files"),
+        "zsh completion script must emit `_files` for file-hinted arguments"
+    );
+
+    // Fish emits `-r -F` for file-hinted options.
+    let fish_out = run_libra_command(&["completions", "fish"], dir.path());
+    assert_eq!(fish_out.status.code(), Some(0));
+    let fish = String::from_utf8(fish_out.stdout).expect("UTF-8 fish script");
+    assert!(
+        fish.contains("-r -F"),
+        "fish completion script must emit `-r -F` for file-hinted options"
+    );
+
+    // PowerShell and Elvish generate cleanly with representative file-taking flags.
+    for shell in ["powershell", "elvish"] {
+        let out = run_libra_command(&["completions", shell], dir.path());
+        assert_eq!(out.status.code(), Some(0));
+        let script = String::from_utf8(out.stdout).expect("UTF-8 completion script");
+        for flag in [
+            "--pathspec-from-file",
+            "--output",
+            "--signature-file",
+            "--index-file",
+            "--token-file",
+        ] {
+            assert!(
+                script.contains(flag),
+                "{shell} completion script missing file-taking option `{flag}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn completions_static_paths_every_dir_row_has_dir_hint() {
+    use libra::internal::completion::static_metadata::{
+        apply_static_metadata, find_command_by_path, registered_dir_path_entries,
+    };
+
+    let dir = tempdir().unwrap();
+    let prepared = apply_static_metadata(libra::cli::build_cli_command())
+        .expect("apply_static_metadata must succeed on live CLI tree");
+
+    let mut dir_count = 0usize;
+    for key in registered_dir_path_entries() {
+        dir_count += 1;
+        let arg_id = key.arg_id.expect("dir path key must name an arg_id");
+        let cmd = find_command_by_path(&prepared, key.command_path)
+            .expect("dir path command path must exist");
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id().as_str() == arg_id)
+            .expect("dir path arg_id must exist");
+        assert_eq!(
+            arg.get_value_hint(),
+            clap::ValueHint::DirPath,
+            "expected DirPath hint for `{}` / `{arg_id}`",
+            key.command_path
+        );
+    }
+    assert!(
+        dir_count >= 20,
+        "expected comprehensive directory-hint coverage across core + extension commands (got {dir_count})"
+    );
+
+    // Bash emits `compopt -o plusdirs` for DirPath options.
+    let bash_out = run_libra_command(&["completions", "bash"], dir.path());
+    assert_eq!(bash_out.status.code(), Some(0));
+    let bash = String::from_utf8(bash_out.stdout).expect("UTF-8 bash script");
+    assert!(
+        bash.contains("compopt -o plusdirs"),
+        "bash completion script must emit `compopt -o plusdirs` for directory-hinted options"
+    );
+
+    // Zsh emits `_files -/` for directory-hinted arguments.
+    let zsh_out = run_libra_command(&["completions", "zsh"], dir.path());
+    assert_eq!(zsh_out.status.code(), Some(0));
+    let zsh = String::from_utf8(zsh_out.stdout).expect("UTF-8 zsh script");
+    assert!(
+        zsh.contains("_files -/"),
+        "zsh completion script must emit `_files -/` for directory-hinted arguments"
+    );
+
+    // Fish emits `__fish_complete_directories` for directory-hinted options.
+    let fish_out = run_libra_command(&["completions", "fish"], dir.path());
+    assert_eq!(fish_out.status.code(), Some(0));
+    let fish = String::from_utf8(fish_out.stdout).expect("UTF-8 fish script");
+    assert!(
+        fish.contains("__fish_complete_directories"),
+        "fish completion script must emit `__fish_complete_directories` for directory-hinted options"
+    );
+
+    // PowerShell and Elvish generate cleanly with representative directory-taking flags.
+    for shell in ["powershell", "elvish"] {
+        let out = run_libra_command(&["completions", shell], dir.path());
+        assert_eq!(out.status.code(), Some(0));
+        let script = String::from_utf8(out.stdout).expect("UTF-8 completion script");
+        for flag in ["--template", "--output-directory", "--directory", "--dir"] {
+            assert!(
+                script.contains(flag),
+                "{shell} completion script missing directory-taking option `{flag}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn completions_static_paths_revision_and_freetext_do_not_acquire_path_only_semantics() {
+    use libra::internal::completion::static_metadata::{
+        NON_PATH_EXCLUDED_ARG_KEYS, StaticMetadataEntry, StaticMetadataHint, apply_static_metadata,
+        find_command_by_path, validate_registrations,
+    };
+
+    let raw = libra::cli::build_cli_command();
+    let prepared = apply_static_metadata(libra::cli::build_cli_command())
+        .expect("apply_static_metadata must succeed");
+
+    for key in NON_PATH_EXCLUDED_ARG_KEYS {
+        let arg_id = key.arg_id.expect("non-path excluded key has arg_id");
+        let cmd = find_command_by_path(&prepared, key.command_path)
+            .expect("non-path excluded command path exists");
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id().as_str() == arg_id)
+            .expect("non-path excluded arg_id exists");
+        assert!(
+            !matches!(
+                arg.get_value_hint(),
+                clap::ValueHint::FilePath | clap::ValueHint::DirPath | clap::ValueHint::AnyPath
+            ),
+            "revision/free-text arg `{arg_id}` on `{}` must not acquire path-only hint (got {:?})",
+            key.command_path,
+            arg.get_value_hint()
+        );
+
+        for forbidden_hint in [StaticMetadataHint::FilePath, StaticMetadataHint::DirPath] {
+            let forbidden = [StaticMetadataEntry {
+                key: key.clone(),
+                hint: forbidden_hint,
+            }];
+            assert!(
+                validate_registrations(&raw, &forbidden).is_err(),
+                "guard must reject path hint on revision/free-text arg `{arg_id}` of `{}`",
+                key.command_path
+            );
+        }
+    }
+
+    // Live CLI still accepts revision expressions and free-text messages unchanged.
+    for argv in [
+        &["libra", "restore", "--source", "HEAD~2", "file.txt"][..],
+        &["libra", "show", "HEAD^:src/main.rs"][..],
+        &["libra", "commit", "-m", "non-path commit message"][..],
+        &["libra", "grep", "-e", "fn\\s+main"][..],
+    ] {
+        raw.clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|err| panic!("live CLI must accept {argv:?}: {err}"));
+    }
+}
+
+#[test]
+fn completions_static_paths_quoted_paths_survive_shell_insertion() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let spaced_file = "my spaced file.txt";
+    let quoted_file = "it's a file.txt";
+    std::fs::write(dir.path().join(spaced_file), "hello\n").unwrap();
+    std::fs::write(dir.path().join(quoted_file), "world\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("my spaced dir")).unwrap();
+
+    // Bash behavioral fixture: FilePath options preserve spaces as single unsplit
+    // COMPREPLY entries via IFS=$'\n' and `compopt -o filenames`.
+    if Command::new("bash").arg("--version").output().is_ok() {
+        let bash_script_out = run_libra_command(&["completions", "bash"], dir.path());
+        assert_eq!(bash_script_out.status.code(), Some(0));
+        let script_path = dir.path().join("libra-paths.bash");
+        std::fs::write(&script_path, &bash_script_out.stdout).unwrap();
+
+        let probe = format!(
+            r#"
+set -eo pipefail
+source "{}"
+# Stub compopt in non-interactive subshell while recording its arguments.
+COMPOPT_LOG=""
+compopt() {{ COMPOPT_LOG+="$*|"; }}
+
+COMP_WORDS=(libra add --pathspec-from-file "my")
+COMP_CWORD=3
+_libra libra "my" "--pathspec-from-file"
+printf 'SPACED_COUNT:%d\n' "${{#COMPREPLY[@]}}"
+for item in "${{COMPREPLY[@]}}"; do
+    printf 'SPACED_ITEM:%s\n' "$item"
+done
+
+COMP_WORDS=(libra add --pathspec-from-file "it")
+COMP_CWORD=3
+_libra libra "it" "--pathspec-from-file"
+printf 'QUOTED_COUNT:%d\n' "${{#COMPREPLY[@]}}"
+for item in "${{COMPREPLY[@]}}"; do
+    printf 'QUOTED_ITEM:%s\n' "$item"
+done
+
+COMP_WORDS=(libra format-patch --output-directory "my")
+COMP_CWORD=3
+_libra libra "my" "--output-directory"
+printf 'DIR_COUNT:%d\n' "${{#COMPREPLY[@]}}"
+printf 'COMPOPT:%s\n' "$COMPOPT_LOG"
+"#,
+            script_path.display()
+        );
+        let res = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &probe])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .expect("run bash quoted-path fixture");
+        assert!(
+            res.status.success(),
+            "bash quoted-path fixture failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains("SPACED_ITEM:my spaced file.txt"),
+            "spaced filename must remain a single unsplit entry:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("QUOTED_COUNT:1") && stdout.contains("QUOTED_ITEM:it's a file.txt"),
+            "filename with quote must survive intact:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("DIR_COUNT:0") && stdout.contains("-o plusdirs"),
+            "DirPath option must delegate to compopt -o plusdirs without duplicate file candidates:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("-o filenames"),
+            "FilePath option must invoke compopt -o filenames:\n{stdout}"
+        );
+    }
+
+    // PowerShell behavioral fixture (isolated -NoProfile -NonInteractive).
+    if Command::new("pwsh").arg("--version").output().is_ok() {
+        let ps_script_out = run_libra_command(&["completions", "powershell"], dir.path());
+        assert_eq!(ps_script_out.status.code(), Some(0));
+        let script_path = dir.path().join("libra-paths.ps1");
+        std::fs::write(&script_path, &ps_script_out.stdout).unwrap();
+
+        let probe = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+. "{}"
+$r1 = TabExpansion2 -inputScript 'libra add --pathspec-' -cursorColumn 21
+Write-Output ("ADD_PSFF:" + (($r1.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) -join ' '))
+$r2 = TabExpansion2 -inputScript 'libra format-patch --output-d' -cursorColumn 29
+Write-Output ("FP_OUTDIR:" + (($r2.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) -join ' '))
+$r3 = TabExpansion2 -inputScript 'libra apply --dir' -cursorColumn 17
+Write-Output ("APPLY_DIR:" + (($r3.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) -join ' '))
+"#,
+            script_path.display()
+        );
+        let res = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &probe])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .expect("run pwsh path-hints fixture");
+        assert!(
+            res.status.success(),
+            "pwsh path-hints fixture failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains("ADD_PSFF:") && stdout.contains("--pathspec-from-file"),
+            "pwsh add stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("FP_OUTDIR:") && stdout.contains("--output-directory"),
+            "pwsh format-patch stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("APPLY_DIR:") && stdout.contains("--directory"),
+            "pwsh apply stdout:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn completions_static_paths_after_double_dash_follow_consuming_grammar() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let live = libra::cli::build_cli_command();
+
+    // Consuming command grammar: tokens after `--` are parsed as positional
+    // pathspecs rather than flags, even when they start with `-`.
+    for (argv, subcmd, arg_id, expected_first) in [
+        (
+            &["libra", "add", "--", "--weird-file"][..],
+            "add",
+            "pathspec",
+            "--weird-file",
+        ),
+        (
+            &["libra", "restore", "--", "--patch"][..],
+            "restore",
+            "pathspec",
+            "--patch",
+        ),
+        (&["libra", "rm", "--", "-f"][..], "rm", "pathspec", "-f"),
+        (
+            &["libra", "diff", "HEAD", "--", "src/main.rs"][..],
+            "diff",
+            "after_dashdash",
+            "src/main.rs",
+        ),
+        (
+            &["libra", "checkout", "HEAD", "--", "README.md"][..],
+            "checkout",
+            "pathspec",
+            "README.md",
+        ),
+    ] {
+        let matches = live
+            .clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|err| panic!("failed parsing {argv:?}: {err}"));
+        let (name, sub) = matches.subcommand().expect("subcommand parsed");
+        assert_eq!(name, subcmd);
+        let vals: Vec<&str> = sub
+            .get_many::<String>(arg_id)
+            .unwrap_or_else(|| panic!("expected `{arg_id}` values for {argv:?}"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(vals, vec![expected_first], "post-`--` grammar for {argv:?}");
+    }
+
+    // Bash completion after `--` with a non-flag word does not offer flag
+    // completions, letting `-o default` fall through to filesystem paths.
+    if Command::new("bash").arg("--version").output().is_ok() {
+        let bash_script_out = run_libra_command(&["completions", "bash"], dir.path());
+        assert_eq!(bash_script_out.status.code(), Some(0));
+        let script_path = dir.path().join("libra-ddash.bash");
+        std::fs::write(&script_path, &bash_script_out.stdout).unwrap();
+
+        let probe = format!(
+            r#"
+source "{}"
+COMP_WORDS=(libra restore -- my)
+COMP_CWORD=3
+_libra libra "my" "--"
+printf 'AFTER_DDASH_COUNT:%d\n' "${{#COMPREPLY[@]}}"
+printf 'AFTER_DDASH_ITEMS:%s\n' "${{COMPREPLY[*]}}"
+"#,
+            script_path.display()
+        );
+        let res = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &probe])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .expect("run bash post-double-dash fixture");
+        assert!(
+            res.status.success(),
+            "bash post-double-dash fixture failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains("AFTER_DDASH_COUNT:0"),
+            "non-flag word after `--` must not emit flags (falls back to bash -o default paths):\n{stdout}"
+        );
+    }
+}

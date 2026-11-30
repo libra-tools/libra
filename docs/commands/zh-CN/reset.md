@@ -26,7 +26,7 @@ libra reset [<target>] --pathspec-from-file=<file> [--pathspec-file-nul]
 
 提供 pathspec 时，命令执行有针对性的 mixed reset：只将命名文件在索引中重置为匹配目标提交，不移动 HEAD。这是取消暂存特定文件的主要方式。与 Git 一样，如果第一个裸位置参数是已知路径且不是 revision，`libra reset src/lib.rs` 会按 `HEAD` 目标的 pathspec reset 处理，等价于 `libra reset HEAD -- src/lib.rs`。如果同一个 token 既是 revision 又是文件名，reset 会拒绝猜测并报歧义；要把它作为目标 revision，请使用 `libra reset <revision> -- <file>`，要把它作为路径，请使用 `libra reset -- <file>`。Pathspec 与 `--soft`、`--hard`、`--merge`、`--keep` 不兼容。当 pathspec reset 从目标提交恢复符号链接时，索引条目会保留 mode `120000`，blob 仍是链接目标字节。普通名称按索引精确路径命中；通配符或 `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)` 规格经共享 pathspec 引擎展开，匹配合目标与当前索引中被其覆盖的每个条目（`--literal-pathspecs` 会将其转为字面）。
 
-无 pathspec 的整树 reset 仅在结果索引已无未合并冲突阶段时结束已停止的序列项：清除已停止的单提交 cherry-pick 或 revert 状态，使下一次 pick 或 revert 可以正常开始。多提交序列保留剩余提交，并记录被停提交已在此结束；用 `libra cherry-pick --skip`（或 `--quit`）或 `libra revert --skip` 在 reset 目标上应用其余提交；`libra revert --abort` 则恢复 revert 前的 HEAD、索引和已跟踪文件，丢弃之后的已跟踪改动。带 pathspec 的 reset 不改动任何序列状态，进行中的 rebase 与 merge 元数据也不受影响。若存在停止的 pick/revert 且 `--soft` 保持冲突阶段或 `--merge` 携带这些阶段，reset 会警告并完整保留停止状态，原操作仍可继续或中止。Libra 保留既有的未合并索引下 soft reset 行为；Git 会拒绝该 soft reset。若 reset 后读不出索引，也警告并保留状态，不回滚已完成的 reset。其他收尾写入失败时，reset 仍然成功，并在 warning 中指明残留状态。 有过关联工作树的仓库（包括已删除的工作树）中，若公共存储里的 revert 侧车无法证明属于主工作树，reset 会原样保留其字节并成功返回，warning 指向 `libra worktree doctor`；不会删除该证据或替它重新标注属主。
+无 pathspec 的整树 reset 仅在结果索引已无未合并冲突阶段时结束已停止的序列项：清除已停止的单提交 cherry-pick 或 revert 状态，使下一次 pick 或 revert 可以正常开始。多提交序列保留剩余提交，并记录被停提交已在此结束；用 `libra cherry-pick --skip`（或 `--quit`）或 `libra revert --skip` 在 reset 目标上应用其余提交；`libra revert --abort` 则恢复 revert 前的 HEAD、索引和已跟踪文件，丢弃之后的已跟踪改动。带 pathspec 的 reset 不改动任何序列状态，进行中的 rebase 与 merge 元数据也不受影响。合并进行中或索引含未合并条目时，整树 `--soft` 与 `--keep` 在任何写入前以 `Cannot do a soft reset in the middle of a merge.` 或 `Cannot do a keep reset in the middle of a merge.`（`LBR-REPO-003`，退出码 128，与 Git 一致）拒绝。若存在停止的 pick/revert 且 `--merge` 携带冲突阶段，reset 会警告并完整保留停止状态，原操作仍可继续或中止。若 reset 后读不出索引，也警告并保留状态，不回滚已完成的 reset。其他收尾写入失败时，reset 仍然成功，并在 warning 中指明残留状态。 有过关联工作树的仓库（包括已删除的工作树）中，若公共存储里的 revert 侧车无法证明属于主工作树，reset 会原样保留其字节并成功返回，warning 指向 `libra worktree doctor`；不会删除该证据或替它重新标注属主。
 
 `libra reset -p` 可交互式逐个选择 hunk 撤销暂存：对 `HEAD` 提示 Unstage，对其它提交/tree 提示 Apply，只改索引。`reset -p` 的无效目标以 129 + `LBR-CLI-003` 结束（Git 为 128）。
 
@@ -253,6 +253,7 @@ Mixed 模式是最安全的通用 reset：它取消暂存更改但不丢弃工�
 | Pathspec 不匹配 | `LBR-CLI-003` | "check the path and try again." |
 | 裸仓库中运行 `--hard`/`--merge`/`--keep`（`this operation must be run in a work tree`） | `LBR-REPO-003` | --（退出码 128，与 Git 一致） |
 | 裸仓库中运行 `--mixed`、无模式或 pathspec 形式（`mixed reset is not allowed in a bare repository`） | `LBR-REPO-003` | --（退出码 128，与 Git 一致） |
+| 合并进行中或索引含未合并条目时运行 `--soft`/`--keep`（`Cannot do a <soft\|keep> reset in the middle of a merge.`） | `LBR-REPO-003` | --（退出码 128，与 Git 一致） |
 | `core.bare` 无法解析为布尔值 | `LBR-CLI-002` | --（退出码 129；Git 为 128） |
 | 读取 `core.bare` 配置失败 | `LBR-IO-001` | --（退出码 128） |
 | 回滚失败 | （主错误码） | （主提示） |

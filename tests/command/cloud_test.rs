@@ -980,3 +980,70 @@ async fn commit_with_index_failure_warns_when_cloud_configured() {
         "expected LBR-WARN-001 on --exit-code-on-warning: {stderr}"
     );
 }
+
+#[test]
+fn repair_pending_warning_is_cloud_neutral_without_configured_cloud() {
+    let repo = tempdir().expect("create temp repo");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    std::fs::write(p.join("tracked.txt"), "hello\n").expect("write fixture");
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], p),
+        "stage fixture",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit fixture",
+    );
+
+    let cleared_cloud_env = [
+        ("LIBRA_D1_ACCOUNT_ID", ""),
+        ("LIBRA_D1_API_TOKEN", ""),
+        ("LIBRA_D1_DATABASE_ID", ""),
+        ("LIBRA_STORAGE_ENDPOINT", ""),
+        ("LIBRA_STORAGE_BUCKET", ""),
+        ("LIBRA_STORAGE_ACCESS_KEY", ""),
+        ("LIBRA_STORAGE_SECRET_KEY", ""),
+    ];
+
+    // Drop a malformed repair marker to trigger preflight replay failure across both SQLite and Redb.
+    let marker_dir = p.join(".libra/object-index-repair");
+    std::fs::create_dir_all(&marker_dir).expect("create repair marker directory");
+    let corrupt_marker = marker_dir.join("0000000000000000000000000000000000000000.json");
+    std::fs::write(&corrupt_marker, "{not valid json").expect("write corrupt marker");
+
+    let status_out = run_libra_command_with_stdin_and_env(
+        &["--exit-code-on-warning", "status", "--short"],
+        p,
+        "",
+        &cleared_cloud_env,
+    );
+    assert_eq!(
+        status_out.status.code(),
+        Some(9),
+        "preflight replay failure must still exit 9 under --exit-code-on-warning even without cloud config; stderr={}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&status_out.stderr);
+    let warning_line = stderr
+        .lines()
+        .find(|line| line.contains("durable object-index repair is still pending"))
+        .unwrap_or_else(|| {
+            panic!("expected cloud-neutral repair pending warning in stderr: {stderr}")
+        });
+    assert!(
+        !warning_line.to_ascii_lowercase().contains("cloud"),
+        "preflight replay warning must be cloud-neutral: {warning_line}"
+    );
+    assert!(
+        warning_line.contains("the next repository command will retry it, and strict sync plus destructive agent cleanup stay fail-closed until repair succeeds"),
+        "preflight replay warning must include shared next-step guidance: {warning_line}"
+    );
+
+    // Clean up corrupt marker and verify `cloud status` still succeeds with zero cloud config.
+    std::fs::remove_file(&corrupt_marker).expect("remove corrupt marker");
+    let cloud_status =
+        run_libra_command_with_stdin_and_env(&["cloud", "status"], p, "", &cleared_cloud_env);
+    assert_cli_success(&cloud_status, "cloud status without cloud config");
+}

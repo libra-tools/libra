@@ -106,6 +106,10 @@ pub struct CheckoutArgs {
     #[clap(long = "no-overlay")]
     no_overlay: bool,
 
+    /// Interactively select hunks to check out from the index or a tree-ish
+    #[clap(short = 'p', long = "patch")]
+    patch: bool,
+
     /// Paths written WITHOUT the `--` separator (`checkout <rev> <path>`),
     /// which Git also accepts. These follow the revision-first grammar, so a
     /// lone token that names a revision keeps its branch meaning; see
@@ -348,7 +352,7 @@ async fn run_checkout(
         args.pathspec = std::mem::take(&mut args.trailing_paths);
     }
 
-    if !args.pathspec.is_empty() {
+    if args.patch || !args.pathspec.is_empty() {
         return restore_checkout_paths(args).await;
     }
 
@@ -722,6 +726,30 @@ async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, Ch
         return Err(CheckoutError::InvalidPathMode("--orphan".to_string()));
     }
 
+    if args.patch {
+        let previous_branch = current_branch_result().await?;
+        let previous_commit = current_commit_string().await?;
+        run_checkout_patch(args.branch, args.pathspec)
+            .await
+            .map_err(CheckoutError::DelegatedCli)?;
+        let was_detached = previous_branch.is_none();
+        return Ok(CheckoutOutput {
+            action: "restore-paths".to_string(),
+            previous_branch: previous_branch.clone(),
+            previous_commit: previous_commit.clone(),
+            branch: previous_branch,
+            commit: previous_commit.clone(),
+            short_commit: previous_commit.as_deref().map(short_oid),
+            switched: false,
+            created: false,
+            pulled: false,
+            already_on: false,
+            detached: was_detached,
+            tracking: None,
+            restore: None,
+        });
+    }
+
     let previous_branch = current_branch_result().await?;
     let previous_commit = current_commit_string().await?;
     let source = args.branch;
@@ -761,6 +789,907 @@ async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, Ch
         tracking: None,
         restore: Some(restore),
     })
+}
+
+struct CheckoutPatchCandidate {
+    file: crate::internal::patch_mode::FileDiff,
+    wt_bytes: Vec<u8>,
+    index_bytes: Vec<u8>,
+}
+
+fn checkout_patch_mode_bits(mode: git_internal::internal::object::tree::TreeItemMode) -> u32 {
+    use git_internal::internal::object::tree::TreeItemMode;
+    match mode {
+        TreeItemMode::Blob => 0o100644,
+        TreeItemMode::BlobExecutable => 0o100755,
+        TreeItemMode::Link => 0o120000,
+        TreeItemMode::Commit => 0o160000,
+        TreeItemMode::Tree => 0o040000,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_checkout_patch_header(
+    path: &str,
+    old_hash: Option<&ObjectHash>,
+    new_hash: Option<&ObjectHash>,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+    added: bool,
+    deleted: bool,
+    binary: bool,
+) -> String {
+    let mut header = format!("diff --git a/{path} b/{path}\n");
+    if added {
+        header.push_str(&format!(
+            "new file mode {:06o}\n",
+            new_mode.unwrap_or(0o100644)
+        ));
+    } else if deleted {
+        header.push_str(&format!(
+            "deleted file mode {:06o}\n",
+            old_mode.unwrap_or(0o100644)
+        ));
+    } else if let (Some(om), Some(nm)) = (old_mode, new_mode)
+        && om != nm
+    {
+        header.push_str(&format!("old mode {om:06o}\nnew mode {nm:06o}\n"));
+    }
+    let old_short = old_hash
+        .map(|h| short_oid(&h.to_string()))
+        .unwrap_or_else(|| "0000000".to_string());
+    let new_short = new_hash
+        .map(|h| short_oid(&h.to_string()))
+        .unwrap_or_else(|| "0000000".to_string());
+    if !added && !deleted && old_mode == new_mode {
+        header.push_str(&format!(
+            "index {old_short}..{new_short} {:06o}\n",
+            new_mode.or(old_mode).unwrap_or(0o100644)
+        ));
+    } else {
+        header.push_str(&format!("index {old_short}..{new_short}\n"));
+    }
+    if binary {
+        header.push_str(&format!("Binary files a/{path} and b/{path} differ\n"));
+        return header;
+    }
+    if added {
+        header.push_str(&format!("--- /dev/null\n+++ b/{path}\n"));
+    } else if deleted {
+        header.push_str(&format!("--- a/{path}\n+++ /dev/null\n"));
+    } else {
+        header.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
+    }
+    header
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_checkout_patch_candidate(
+    path: &str,
+    diff_old_bytes: Vec<u8>,
+    diff_new_bytes: Vec<u8>,
+    wt_bytes: Vec<u8>,
+    index_bytes: Vec<u8>,
+    diff_old_mode: Option<u32>,
+    diff_new_mode: Option<u32>,
+    diff_old_hash: Option<ObjectHash>,
+    diff_new_hash: Option<ObjectHash>,
+    added: bool,
+    deleted: bool,
+) -> CliResult<Option<CheckoutPatchCandidate>> {
+    use crate::{
+        command::diff::{DiffAlgorithm, compute_unified_hunks},
+        internal::patch_mode::{FileDiff, parse_unified_diff},
+    };
+
+    let binary = diff_old_bytes.iter().take(8000).any(|&b| b == 0)
+        || diff_new_bytes.iter().take(8000).any(|&b| b == 0);
+    let header = build_checkout_patch_header(
+        path,
+        diff_old_hash.as_ref(),
+        diff_new_hash.as_ref(),
+        diff_old_mode,
+        diff_new_mode,
+        added,
+        deleted,
+        binary,
+    );
+    if binary {
+        return Ok(Some(CheckoutPatchCandidate {
+            file: FileDiff {
+                path: path.to_string(),
+                header,
+                old_mode: diff_old_mode,
+                new_mode: diff_new_mode,
+                added,
+                deleted,
+                mode_change: diff_old_mode
+                    .zip(diff_new_mode)
+                    .is_some_and(|(a, b)| a != b)
+                    && !added
+                    && !deleted,
+                binary: true,
+                hunks: Vec::new(),
+            },
+            wt_bytes,
+            index_bytes,
+        }));
+    }
+    let old_text = String::from_utf8(diff_old_bytes).ok();
+    let new_text = String::from_utf8(diff_new_bytes).ok();
+    let (Some(old_text), Some(new_text)) = (old_text, new_text) else {
+        return Ok(Some(CheckoutPatchCandidate {
+            file: FileDiff {
+                path: path.to_string(),
+                header,
+                old_mode: diff_old_mode,
+                new_mode: diff_new_mode,
+                added,
+                deleted,
+                mode_change: diff_old_mode
+                    .zip(diff_new_mode)
+                    .is_some_and(|(a, b)| a != b)
+                    && !added
+                    && !deleted,
+                binary: true,
+                hunks: Vec::new(),
+            },
+            wt_bytes,
+            index_bytes,
+        }));
+    };
+    let hunk_body = if old_text == new_text {
+        String::new()
+    } else {
+        compute_unified_hunks(&old_text, &new_text, 3, &DiffAlgorithm::Myers)
+    };
+    if hunk_body.is_empty()
+        && !added
+        && !deleted
+        && diff_old_mode.zip(diff_new_mode).is_none_or(|(a, b)| a == b)
+    {
+        return Ok(None);
+    }
+    let mut patch = header;
+    patch.push_str(&hunk_body);
+    let mut files = parse_unified_diff(&patch).map_err(|source| {
+        CliError::fatal(format!("failed to parse patch for '{path}': {source}"))
+            .with_stable_code(StableErrorCode::InternalInvariant)
+    })?;
+    let Some(mut file) = files.pop() else {
+        return Ok(None);
+    };
+    // Preserve the exact repository-relative path (including spaces) instead of
+    // relying on space-delimited `diff --git a/... b/...` header tokenization.
+    file.path = path.to_string();
+    Ok(Some(CheckoutPatchCandidate {
+        file,
+        wt_bytes,
+        index_bytes,
+    }))
+}
+
+async fn run_checkout_patch(source: Option<String>, pathspec: Vec<String>) -> CliResult<()> {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        env, fs, io,
+        path::Path,
+    };
+
+    use git_internal::internal::{
+        index::{Index, IndexEntry},
+        object::{blob::Blob, tree::Tree},
+    };
+
+    use crate::{
+        internal::patch_mode::{
+            FileDiff, HunkUse, PatchApplyMode, PatchSessionKind, SessionOptions,
+            apply_selected_hunks_to_blob, run_session_with,
+        },
+        utils::{
+            object_ext::{BlobExt, TreeExt},
+            path,
+            pathspec::PathspecSet,
+            util,
+        },
+    };
+
+    if let Head::Branch(current_branch) = Head::current_result()
+        .await
+        .map_err(|error| CliError::from(map_checkout_branch_store_error("resolve HEAD", error)))?
+        && is_ai_managed_branch(&current_branch)
+    {
+        return Err(CliError::from(CheckoutError::CheckingOutBranchBlocked(
+            current_branch,
+        )));
+    }
+
+    if let Some(src) = source.as_deref()
+        && crate::internal::branch::is_locked_revision(src)
+    {
+        return Err(CliError::from(CheckoutError::CheckingOutBranchBlocked(
+            src.to_string(),
+        )));
+    }
+
+    let workdir = util::try_working_dir().map_err(|_| {
+        CliError::fatal("failed to locate repository working tree")
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let current_dir = env::current_dir().map_err(|_| {
+        CliError::fatal("failed to read current working directory")
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let ignore_case = crate::utils::path_case::effective_ignore_case()
+        .await
+        .map_err(|_| {
+            CliError::fatal("failed to read core.ignorecase")
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let pathspecs = PathspecSet::from_workdir_with_default_icase(
+        &pathspec,
+        &current_dir,
+        &workdir,
+        ignore_case,
+    )
+    .map_err(|err| {
+        CliError::command_usage(err.to_string()).with_stable_code(StableErrorCode::CliInvalidTarget)
+    })?;
+
+    let index_path = path::index();
+    let mut index = Index::load(&index_path).map_err(|_| {
+        CliError::fatal("failed to read repository index")
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+
+    let update_index = source.is_some();
+    let is_head_source = source.as_deref() == Some("HEAD");
+    let use_reverse_diff = source.is_none() || is_head_source;
+
+    let mut target_map: BTreeMap<String, (ObjectHash, u32)> = BTreeMap::new();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(src) = source.as_deref() {
+        let tree_id = util::resolve_tree_ish_typed(src)
+            .await
+            .map_err(|_| CliError::from(CheckoutError::InvalidObjectName(src.to_string())))?;
+        let tree = load_object::<Tree>(&tree_id).map_err(|_| {
+            CliError::fatal(format!("failed to load tree object for '{src}'"))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        let items = tree.get_plain_items_with_mode().map_err(|_| {
+            CliError::fatal(format!("failed to read tree entries for '{src}'"))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        for (rel_path, hash, mode) in items {
+            let Some(name) = rel_path.to_str().map(str::to_string) else {
+                continue;
+            };
+            if pathspecs.is_empty() || pathspecs.matches_path(Path::new(&name)) {
+                names.insert(name.clone());
+                target_map.insert(name, (hash, checkout_patch_mode_bits(mode)));
+            }
+        }
+    } else {
+        for entry in index.tracked_entries(0) {
+            if pathspecs.is_empty() || pathspecs.matches_path(Path::new(&entry.name)) {
+                names.insert(entry.name.clone());
+                target_map.insert(entry.name.clone(), (entry.hash, entry.mode));
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for name in names {
+        let Some((target_hash, target_mode_bits)) = target_map.get(&name).copied() else {
+            continue;
+        };
+        let target_bytes = load_object::<Blob>(&target_hash)
+            .map_err(|_| {
+                CliError::fatal(format!("failed to read blob for '{name}'"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?
+            .data;
+        let abs = workdir.join(&name);
+        let wt_exists = abs.exists();
+        let wt_bytes = if wt_exists {
+            fs::read(&abs).map_err(|_| {
+                CliError::fatal(format!("failed to read working tree file '{name}'"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?
+        } else {
+            Vec::new()
+        };
+        let index_entry = index.get(&name, 0);
+        let index_bytes = match index_entry {
+            Some(entry) => {
+                load_object::<Blob>(&entry.hash)
+                    .map_err(|_| {
+                        CliError::fatal(format!("failed to read index blob for '{name}'"))
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?
+                    .data
+            }
+            None => Vec::new(),
+        };
+        if wt_exists
+            && wt_bytes == target_bytes
+            && (!update_index
+                || index_entry.is_some_and(|e| e.hash == target_hash && e.mode == target_mode_bits))
+        {
+            continue;
+        }
+        let target_mode = Some(target_mode_bits);
+        let wt_mode = wt_exists.then_some(target_mode_bits);
+        let wt_hash = wt_exists.then(|| Blob::from_content_bytes(wt_bytes.clone()).id);
+        let candidate = if use_reverse_diff {
+            build_checkout_patch_candidate(
+                &name,
+                target_bytes,
+                wt_bytes.clone(),
+                wt_bytes,
+                index_bytes,
+                target_mode,
+                wt_mode,
+                Some(target_hash),
+                wt_hash,
+                false,
+                !wt_exists,
+            )?
+        } else {
+            build_checkout_patch_candidate(
+                &name,
+                wt_bytes.clone(),
+                target_bytes,
+                wt_bytes,
+                index_bytes,
+                wt_mode,
+                target_mode,
+                wt_hash,
+                Some(target_hash),
+                !wt_exists,
+                false,
+            )?
+        };
+        if let Some(candidate) = candidate {
+            candidates.push(candidate);
+        }
+    }
+
+    let session_kind = if use_reverse_diff {
+        PatchSessionKind::DiscardWorktree
+    } else {
+        PatchSessionKind::ApplyToWorktree
+    };
+    let apply_mode = if use_reverse_diff {
+        PatchApplyMode::ResetHead
+    } else {
+        PatchApplyMode::Stage
+    };
+
+    let mut session_files: Vec<FileDiff> = candidates.iter().map(|c| c.file.clone()).collect();
+    let editor = crate::command::editor::resolve_editor().await;
+    let storage_path = util::try_get_storage_path(None).map_err(|_| CliError::repo_not_found())?;
+    let edit_path = storage_path.join("ADD_EDIT.patch");
+    let index_blobs = candidates.iter().map(|c| c.wt_bytes.clone()).collect();
+    {
+        let stdin = io::stdin();
+        let mut input = stdin.lock();
+        let mut stdout = io::stdout();
+        run_session_with(
+            &mut session_files,
+            &mut input,
+            &mut stdout,
+            SessionOptions {
+                auto_advance: true,
+                editor,
+                edit_path: Some(edit_path.clone()),
+                index_blobs,
+                kind: session_kind,
+            },
+        )
+        .map_err(|source| {
+            CliError::fatal(format!("failed to read patch-mode input: {source}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let _ = fs::remove_file(&edit_path);
+    }
+
+    let mut pending = Vec::new();
+    for (i, file) in session_files.iter().enumerate() {
+        let decided = file
+            .hunks
+            .iter()
+            .any(|hunk| hunk.use_decision == HunkUse::Use);
+        if !decided {
+            continue;
+        }
+        let wt_applied = apply_selected_hunks_to_blob(&candidates[i].wt_bytes, file, apply_mode)
+            .map_err(|source| {
+                CliError::fatal(source.to_string())
+                    .with_stable_code(StableErrorCode::RepoStateInvalid)
+            })?;
+        let idx_applied = if update_index {
+            Some(
+                apply_selected_hunks_to_blob(&candidates[i].index_bytes, file, apply_mode)
+                    .map_err(|source| {
+                        CliError::fatal(source.to_string())
+                            .with_stable_code(StableErrorCode::RepoStateInvalid)
+                    })?,
+            )
+        } else {
+            None
+        };
+        pending.push((file.path.clone(), wt_applied, idx_applied));
+    }
+
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    // Preflight every destination path before mutating the index or worktree so
+    // symlink ancestors/leaves or escaping components fail closed with zero writes.
+    let mut validated_targets = Vec::with_capacity(pending.len());
+    for (rel_path, wt_applied, idx_applied) in pending {
+        let abs = validate_checkout_patch_worktree_path(&workdir, &rel_path)?;
+        validated_targets.push((rel_path, abs, wt_applied, idx_applied));
+    }
+
+    for (rel_path, _abs, wt_applied, idx_applied) in validated_targets {
+        if let Some(applied) = idx_applied {
+            match &applied.bytes {
+                None => {
+                    index.remove(&rel_path, 0);
+                }
+                Some(bytes) => {
+                    let blob = Blob::from_content_bytes(bytes.clone());
+                    blob.try_save().map_err(|source| {
+                        CliError::fatal(format!("failed to save blob for '{rel_path}': {source}"))
+                            .with_stable_code(StableErrorCode::IoWriteFailed)
+                    })?;
+                    let mut entry = IndexEntry::new_from_blob(
+                        rel_path.clone(),
+                        blob.id,
+                        blob.data.len() as u32,
+                    );
+                    if let Some(mode) = applied.mode {
+                        entry.mode = mode;
+                    }
+                    crate::utils::index_ext::update_preserving_flags(&mut index, entry);
+                }
+            }
+        }
+        match &wt_applied.bytes {
+            None => {
+                remove_checkout_patch_file_nofollow(&workdir, &rel_path)?;
+            }
+            Some(bytes) => {
+                write_checkout_patch_file_nofollow(&workdir, &rel_path, bytes)?;
+            }
+        }
+    }
+
+    if update_index {
+        index.save(&index_path).map_err(|_| {
+            CliError::fatal("failed to save repository index")
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    }
+
+    Ok(())
+}
+
+fn validate_checkout_patch_worktree_path(
+    workdir: &std::path::Path,
+    rel_path: &str,
+) -> CliResult<std::path::PathBuf> {
+    use std::{fs, io, path::Component};
+
+    let rel = std::path::Path::new(rel_path);
+    let mut current = workdir.to_path_buf();
+    let mut saw_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                if !saw_normal && part.to_string_lossy().eq_ignore_ascii_case(".libra") {
+                    return Err(CliError::fatal(format!(
+                        "refusing to write inside repository metadata '{rel_path}'"
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed));
+                }
+                saw_normal = true;
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(CliError::fatal(format!(
+                                "refusing to write through symbolic link '{rel_path}'"
+                            ))
+                            .with_stable_code(StableErrorCode::IoWriteFailed));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        return Err(CliError::fatal(format!(
+                            "failed to inspect working tree path '{rel_path}'"
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed));
+                    }
+                }
+            }
+            _ => {
+                return Err(CliError::fatal(format!(
+                    "refusing to write invalid worktree path '{rel_path}'"
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed));
+            }
+        }
+    }
+    if !saw_normal {
+        return Err(CliError::fatal(format!(
+            "refusing to write invalid worktree path '{rel_path}'"
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+    Ok(current)
+}
+
+#[cfg(unix)]
+fn open_checkout_patch_parent_fd(
+    workdir: &std::path::Path,
+    rel_path: &str,
+    create_parents: bool,
+) -> CliResult<Option<(std::os::fd::OwnedFd, std::ffi::CString)>> {
+    use std::{
+        ffi::CString,
+        io,
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+        path::Component,
+    };
+
+    let components: Vec<CString> = std::path::Path::new(rel_path)
+        .components()
+        .map(|comp| match comp {
+            Component::Normal(part) => CString::new(part.as_bytes()).map_err(|_| {
+                CliError::fatal(format!(
+                    "refusing to write invalid worktree path '{rel_path}'"
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            }),
+            _ => Err(CliError::fatal(format!(
+                "refusing to write invalid worktree path '{rel_path}'"
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)),
+        })
+        .collect::<CliResult<Vec<_>>>()?;
+    if components.is_empty()
+        || components[0]
+            .to_string_lossy()
+            .eq_ignore_ascii_case(".libra")
+    {
+        return Err(CliError::fatal(format!(
+            "refusing to write inside repository metadata '{rel_path}'"
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+    let workdir_c = CString::new(workdir.as_os_str().as_bytes()).map_err(|_| {
+        CliError::fatal("invalid working tree path").with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    // SAFETY: `workdir_c` is a valid NUL-terminated path string; returned fd is
+    // checked for >= 0 before wrapping in `OwnedFd`.
+    let root_raw = unsafe {
+        libc::open(
+            workdir_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(CliError::fatal(format!(
+            "failed to open working tree directory for '{rel_path}'"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+    let (leaf, parents) = components
+        .split_last()
+        .ok_or_else(|| CliError::fatal(format!("invalid worktree path '{rel_path}'")))?;
+
+    for parent in parents {
+        if create_parents {
+            // SAFETY: `dir_fd` is an open directory fd and `parent` is a valid CString.
+            let mk = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), parent.as_ptr(), 0o777) };
+            if mk != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(CliError::fatal(format!(
+                        "failed to create parent directory for '{rel_path}'"
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed));
+                }
+            }
+        }
+        // SAFETY: `dir_fd` is an open directory fd and `parent` is a valid CString.
+        // `O_DIRECTORY | O_NOFOLLOW` refuses any symlink component atomically.
+        let next_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                parent.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            let err = io::Error::last_os_error();
+            if !create_parents && err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(CliError::fatal(format!(
+                "refusing to traverse non-directory or symbolic link for '{rel_path}'"
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+
+    Ok(Some((dir_fd, leaf.clone())))
+}
+
+fn remove_checkout_patch_file_nofollow(workdir: &std::path::Path, rel_path: &str) -> CliResult<()> {
+    #[cfg(unix)]
+    {
+        use std::{io, os::fd::AsRawFd};
+
+        let Some((parent_fd, leaf)) = open_checkout_patch_parent_fd(workdir, rel_path, false)?
+        else {
+            return Ok(());
+        };
+        // SAFETY: `parent_fd` is an open directory fd anchored to `workdir` with
+        // every ancestor verified `O_DIRECTORY | O_NOFOLLOW`; `leaf` is a CString.
+        let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), 0) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(CliError::fatal(format!("failed to remove '{rel_path}'"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::{
+            fs::{self, OpenOptions},
+            io,
+            os::windows::fs::{MetadataExt, OpenOptionsExt},
+        };
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let (_pinned_dirs, abs) = pin_windows_checkout_patch_ancestors(workdir, rel_path, false)?;
+        let handle = match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&abs)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => {
+                return Err(CliError::fatal(format!("failed to remove '{rel_path}'"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed));
+            }
+        };
+        let meta = handle.metadata().map_err(|_| {
+            CliError::fatal(format!("failed to inspect '{rel_path}'"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(
+                CliError::fatal(format!("refusing to remove symbolic link '{rel_path}'"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed),
+            );
+        }
+        drop(handle);
+        match fs::remove_file(&abs) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(CliError::fatal(format!("failed to remove '{rel_path}'"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (workdir, rel_path);
+        Err(
+            CliError::fatal("safe no-follow worktree deletion is unsupported on this platform")
+                .with_stable_code(StableErrorCode::Unsupported),
+        )
+    }
+}
+
+#[cfg(windows)]
+fn pin_windows_checkout_patch_ancestors(
+    workdir: &std::path::Path,
+    rel_path: &str,
+    create_parents: bool,
+) -> CliResult<(Vec<std::fs::File>, std::path::PathBuf)> {
+    use std::{
+        fs::{self, OpenOptions},
+        io,
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+        path::Component,
+    };
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_SHARE_READ_WRITE: u32 = 0x0000_0001 | 0x0000_0002;
+
+    let parts: Vec<&std::ffi::OsStr> = std::path::Path::new(rel_path)
+        .components()
+        .map(|comp| match comp {
+            Component::Normal(part) => Ok(part),
+            _ => Err(CliError::fatal(format!(
+                "refusing to write invalid worktree path '{rel_path}'"
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)),
+        })
+        .collect::<CliResult<Vec<_>>>()?;
+    if parts.is_empty() || parts[0].to_string_lossy().eq_ignore_ascii_case(".libra") {
+        return Err(CliError::fatal(format!(
+            "refusing to write inside repository metadata '{rel_path}'"
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+    let (leaf, parents) = parts
+        .split_last()
+        .ok_or_else(|| CliError::fatal(format!("invalid worktree path '{rel_path}'")))?;
+
+    let mut pinned = Vec::with_capacity(parents.len());
+    let mut cur = workdir.to_path_buf();
+    for parent in parents {
+        cur.push(parent);
+        if create_parents {
+            match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(_) => {
+                    return Err(CliError::fatal(format!(
+                        "failed to create parent directory for '{rel_path}'"
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed));
+                }
+            }
+        }
+        // Open without FILE_SHARE_DELETE so this verified ancestor directory
+        // cannot be renamed/swapped for a junction while the handle is held.
+        let dir_handle = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&cur)
+            .map_err(|_| {
+                CliError::fatal(format!(
+                    "refusing to traverse non-directory or symbolic link for '{rel_path}'"
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+        let meta = dir_handle.metadata().map_err(|_| {
+            CliError::fatal(format!(
+                "failed to inspect parent directory for '{rel_path}'"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(CliError::fatal(format!(
+                "refusing to traverse non-directory or symbolic link for '{rel_path}'"
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        pinned.push(dir_handle);
+    }
+    cur.push(leaf);
+    Ok((pinned, cur))
+}
+
+fn write_checkout_patch_file_nofollow(
+    workdir: &std::path::Path,
+    rel_path: &str,
+    bytes: &[u8],
+) -> CliResult<()> {
+    #[cfg(unix)]
+    {
+        use std::{
+            fs::File,
+            io::Write,
+            os::fd::{AsRawFd, FromRawFd},
+        };
+
+        let (parent_fd, leaf) = open_checkout_patch_parent_fd(workdir, rel_path, true)?
+            .ok_or_else(|| {
+                CliError::fatal(format!("failed to open parent directory for '{rel_path}'"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+        // SAFETY: `parent_fd` is an open directory fd anchored to `workdir` with
+        // every ancestor verified `O_DIRECTORY | O_NOFOLLOW`; `O_NOFOLLOW` on
+        // the leaf refuses symlink targets atomically.
+        let raw_fd = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                leaf.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o666,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(
+                CliError::fatal(format!("failed to write working tree file '{rel_path}'"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed),
+            );
+        }
+        let mut file = unsafe { File::from_raw_fd(raw_fd) };
+        file.write_all(bytes).map_err(|_| {
+            CliError::fatal(format!("failed to write working tree file '{rel_path}'"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::{
+            fs::OpenOptions,
+            io::Write,
+            os::windows::fs::{MetadataExt, OpenOptionsExt},
+        };
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        // Pin every ancestor handle (without FILE_SHARE_DELETE) so no parent
+        // directory can be swapped for a junction while we open and write.
+        let (_pinned_dirs, abs) = pin_windows_checkout_patch_ancestors(workdir, rel_path, true)?;
+        // Open WITHOUT truncate first + WITH FILE_FLAG_OPEN_REPARSE_POINT so a
+        // symlink/reparse point is never followed or truncated.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&abs)
+            .map_err(|_| {
+                CliError::fatal(format!("failed to write working tree file '{rel_path}'"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+        let meta = file.metadata().map_err(|_| {
+            CliError::fatal(format!("failed to inspect working tree file '{rel_path}'"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(CliError::fatal(format!(
+                "refusing to write through symbolic link '{rel_path}'"
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        file.set_len(0).map_err(|_| {
+            CliError::fatal(format!("failed to truncate working tree file '{rel_path}'"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        file.write_all(bytes).map_err(|_| {
+            CliError::fatal(format!("failed to write working tree file '{rel_path}'"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (workdir, rel_path, bytes);
+        Err(
+            CliError::fatal("safe no-follow worktree write is unsupported on this platform")
+                .with_stable_code(StableErrorCode::Unsupported),
+        )
+    }
 }
 
 fn map_checkout_branch_store_error(context: &str, error: BranchStoreError) -> CheckoutError {

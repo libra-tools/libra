@@ -48,6 +48,46 @@ fn ls_remote_error_display_pins_each_owned_variant() {
         LsRemoteError::UnsupportedSortKey("unknown".to_string()).to_string(),
         "unsupported ls-remote sort key 'unknown'",
     );
+    assert_eq!(
+        LsRemoteError::InvalidUploadPack(
+            "--upload-pack is only supported for local repositories".to_string()
+        )
+        .to_string(),
+        "--upload-pack is only supported for local repositories",
+    );
+}
+
+#[test]
+fn resolve_local_upload_pack_target_enforces_local_url_boundary() {
+    let tmp = tempdir().unwrap();
+    let bundle = tmp.path().join("repo.bundle");
+    fs::write(&bundle, b"# v2 git bundle\n").unwrap();
+
+    let ssh_err = super::resolve_local_upload_pack_target("ssh://host/repo", "ssh://host/repo")
+        .expect_err("ssh:// URL must be rejected");
+    assert!(matches!(ssh_err, LsRemoteError::InvalidUploadPack(_)));
+
+    let scp_err = super::resolve_local_upload_pack_target("git@host:repo.git", "git@host:repo.git")
+        .expect_err("SCP-style SSH spec must be rejected");
+    assert!(matches!(scp_err, LsRemoteError::InvalidUploadPack(_)));
+
+    let https_err = super::resolve_local_upload_pack_target(
+        "https://example.invalid/repo.git",
+        "https://example.invalid/repo.git",
+    )
+    .expect_err("https:// URL must be rejected");
+    assert!(matches!(https_err, LsRemoteError::InvalidUploadPack(_)));
+
+    let bundle_s = bundle.to_string_lossy().into_owned();
+    let bundle_err = super::resolve_local_upload_pack_target(&bundle_s, &bundle_s)
+        .expect_err("regular bundle file must be rejected");
+    assert!(matches!(bundle_err, LsRemoteError::InvalidUploadPack(_)));
+
+    let canon_dir = fs::canonicalize(tmp.path()).unwrap();
+    let file_url = url::Url::from_file_path(&canon_dir).unwrap().to_string();
+    let resolved = super::resolve_local_upload_pack_target(&file_url, &file_url)
+        .expect("file:// URL to local directory must resolve");
+    assert_eq!(resolved, canon_dir);
 }
 
 fn disc_ref(refname: &str) -> DiscRef {

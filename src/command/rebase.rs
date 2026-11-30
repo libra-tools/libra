@@ -234,6 +234,7 @@ impl ReplayResult {
 pub const REBASE_EXAMPLES: &str = "\
 EXAMPLES:
     libra rebase main             Replay current branch on top of main
+    libra rebase -f main          Force replay even when already up to date with main
     libra rebase --autosquash main Fold fixup!/squash! commits while replaying
     libra rebase --no-autosquash main  Replay without folding fixup!/squash! commits
     libra rebase --root               Replay every commit from the root commit
@@ -311,6 +312,16 @@ pub struct RebaseArgs {
     /// is replayed as a parentless commit; unchanged picks keep their hashes.
     #[clap(long, conflicts_with_all = ["continue_rebase", "abort", "skip"])]
     pub root: bool,
+
+    /// Individually replay all rebased commits even if the current branch is
+    /// already a descendant of `<upstream>` (skips the already-up-to-date
+    /// shortcut and forces fresh commit objects through the signing exit).
+    #[clap(
+        short = 'f',
+        long = "force-rebase",
+        conflicts_with_all = ["continue_rebase", "abort", "skip", "edit_todo"]
+    )]
+    pub force_rebase: bool,
 
     /// Move fixup!/squash! commits next to their targets and fold them while
     /// replaying. Explicit `--autosquash` also skips the already-up-to-date
@@ -973,6 +984,7 @@ pub async fn execute_safe(args: RebaseArgs, output: &OutputConfig) -> CliResult<
                 empty_mode,
                 args.fork_point,
                 start_spec.root,
+                args.force_rebase,
                 output,
             )
             .await
@@ -1909,7 +1921,8 @@ async fn drive_interactive(
                 .back()
                 .copied()
                 .is_some_and(|action| action == RebaseTodoAction::Edit);
-            let replay = continue_replay(state, branch_name, onto_display, false, output).await?;
+            let replay =
+                continue_replay(state, branch_name, onto_display, false, false, output).await?;
             summary.applied_commits.extend(replay.applied_commits);
             summary.dropped_commits.extend(replay.dropped_commits);
             if !RebaseState::is_in_progress()
@@ -2187,7 +2200,7 @@ async fn finish_replay_or_drive(
             .map_err(|error| RebaseError::Finalize(error.to_string()))?;
     } else {
         state.save().await.map_err(RebaseError::StateSave)?;
-        let replay = continue_replay(state, branch, onto_display, false, output).await?;
+        let replay = continue_replay(state, branch, onto_display, false, false, output).await?;
         applied_commits.extend(replay.applied_commits);
         dropped_commits.extend(replay.dropped_commits);
     }
@@ -3607,6 +3620,7 @@ async fn run_rebase_start(
     empty_mode: RebaseEmptyMode,
     fork_point: bool,
     root: bool,
+    force_rebase: bool,
     output: &OutputConfig,
 ) -> Result<RebaseOutput, RebaseError> {
     let current_branch_name = match Head::current().await {
@@ -3861,13 +3875,15 @@ async fn run_rebase_start(
         });
     }
 
-    // Explicit `--autosquash` must still replay (and fold) when upstream is an
-    // ancestor of HEAD. Without the flag, keep Git's already-up-to-date shortcut.
-    // `--root` and an unrelated-history replay never take this shortcut.
+    // Explicit `--autosquash` or `-f`/`--force-rebase` must still replay when
+    // upstream is an ancestor of HEAD. Without them, keep Git's
+    // already-up-to-date shortcut. `--root` and an unrelated-history replay
+    // never take this shortcut.
     if !root
         && onto.is_none()
         && base_id == upstream_id
         && !autosquash
+        && !force_rebase
         && commits_to_replay.is_empty()
     {
         return Ok(RebaseOutput {
@@ -4012,6 +4028,7 @@ async fn run_rebase_start(
         &current_branch_name,
         landing_display,
         false,
+        force_rebase,
         output,
     )
     .await?;
@@ -4083,6 +4100,7 @@ pub(crate) async fn run_rebase_for_pull(
         RebaseEmptyMode::Keep,
         false,
         false,
+        false,
         output,
     )
     .await?;
@@ -4106,6 +4124,7 @@ async fn continue_replay(
     branch_name: &str,
     upstream_display: &str,
     emit_human: bool,
+    force_rebase: bool,
     output: &OutputConfig,
 ) -> Result<RebaseReplaySummary, RebaseError> {
     let rerere_autoupdate = persisted_rerere_autoupdate()?;
@@ -4135,6 +4154,7 @@ async fn continue_replay(
             state.empty_mode,
             rerere_autoupdate,
             persisted_signoff()?.as_deref(),
+            force_rebase,
         )
         .await
         {
@@ -6045,6 +6065,7 @@ async fn replay_commit_with_unified_merge(
     empty_mode: RebaseEmptyMode,
     rerere_autoupdate: Option<bool>,
     signoff: Option<&str>,
+    force_rebase: bool,
 ) -> ReplayResult {
     let index_file = path::index();
     let current_index = match git_internal::internal::index::Index::load(&index_file) {
@@ -6066,7 +6087,8 @@ async fn replay_commit_with_unified_merge(
     // ADR-HF-13). Restore the index/worktree: start detaches HEAD to the
     // landing commit first, so a reuse-only replay would otherwise leave the
     // tree at the pre-rebase tip or the newbase.
-    if action == RebaseTodoAction::Pick
+    if !force_rebase
+        && action == RebaseTodoAction::Pick
         && (commit_to_replay.parent_commit_ids.first() == Some(new_parent_id)
             || commit_to_replay_id == new_parent_id)
     {

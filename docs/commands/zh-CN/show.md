@@ -61,6 +61,22 @@ libra show [OPTIONS] [OBJECT] [-- <PATHS>...]
 
 当 stdout 被管道连接且下游命令提前退出时，`libra show` 会静默正常结束，不打印 panic/backtrace 或 `Broken pipe` 诊断。
 
+### 修订路径与索引 Blob
+
+show normalizes ./ in revision paths before the tree lookup
+
+只有以 `./` 或 `../` 开头的 `<rev>:<path>` 才会按当前工作目录解析并折叠内部 `.`/`..`；不带前缀的中间 `..` 保持字面查树。任何越出工作树的 `./` 或 `../` 路径会在解析修订与查树之前以非零退出失败（`LBR-CLI-003`）且 stdout 为空。
+
+show :path reads the index blob
+
+`:<path>`、`:0:<path>` 与 `:./<path>` 直接读取索引中的暂存 blob。路径缺失、stage 不匹配或越界路径均以 `LBR-CLI-003` 返回真实索引诊断（不再改写为 `bad revision`）；索引加载失败（包括被截断或损坏的 `.libra/index`）统一报告 `LBR-IO-001`（不宣称该路径返回 `LBR-REPO-002`）。
+
+### `--quiet` 与显式格式
+
+show --quiet with --format still prints the format and suppresses the diff
+
+在 `--quiet` 模式下，`libra show` 先完整执行校验（包括补丁/对象检查），校验失败时以非零退出且 stdout 为空；校验通过后，仅当目标为提交且命令行显式给出 `--format`、`--pretty`（含 `--pretty=medium`）或 `--oneline` 时打印格式化提交头并抑制 diff——即便同时指定 `--stat`、`--name-only`、`--name-status`、`--raw` 或 `--patch-with-stat` 也只打印提交头（与 Git 的有意差异：Git 下显式 diff 选项可重新启用 diff 或报错）。无显式格式（含仅配置 `format.pretty`）以及附注标签、树和 blob 在 `--quiet` 下 stdout 均为空。
+
 ### 默认布局
 
 默认头部在 `Date:` 行与缩进的提交消息之间保留一个空行。`--oneline`、`--pretty`、
@@ -150,7 +166,7 @@ libra --json show HEAD              # 结构化 JSON 输出
 - 附注标签：标签元数据，随后是目标对象
 - 树：树条目列表
 - Blob：文本内容或二进制摘要
-- `--quiet`：验证对象引用但抑制人类输出
+- `--quiet`：先验证目标对象；若目标为提交且显式指定 `--format`、`--pretty` 或 `--oneline`，仅打印格式化提交头并抑制 diff；其余情形 stdout 为空
 - 人类输出使用共享分页器策略；传递全局 `--no-pager` 强制直接 stdout
 
 ## 结构化输出（JSON 示例）
@@ -238,7 +254,7 @@ libra --json show HEAD              # 结构化 JSON 输出
 说明：
 
 - Commit JSON `refs` 是 best-effort 装饰元数据；无关分支/标签行不再阻塞 `show`
-- 人类 `--quiet` 仍会验证目标对象，但会抑制 stdout，并且不会初始化分页器
+- 人类 `--quiet` 会先验证目标对象；仅提交配合显式 CLI 格式（`--format`/`--pretty`/`--oneline`）输出提交头并抑制 diff，其余情形（裸 `--quiet`、仅配置 `format.pretty`、附注标签、树、blob）输出为空且不初始化分页器
 - Commit patch / stat 路径保持严格：损坏的历史 blob 会以 `LBR-REPO-002` 失败，而不是回退到工作树内容
 
 ## 设计理由
@@ -269,7 +285,7 @@ libra --json show HEAD              # 结构化 JSON 输出
 | `--patch-with-stat` | 是 | 是 | N/A |
 | `--pretty` / `--format` | 是（命名预设 + `%` 模板） | 是 | 否（使用模板） |
 | `--abbrev-commit` | 是 | 是 | N/A |
-| `--quiet` | 是（仅验证） | 否 | N/A |
+| `--quiet` | 是（先验证；提交配合显式格式仅输出提交头、抑制 diff） | 是（抑制 diff；显式 diff 选项可重新启用或报错） | N/A |
 | JSON 输出 | `--json`，带类型 schema | 无 | 无 |
 | Pathspec 过滤 | 是（尾随 `<PATHS>...`） | 是 | 否（使用 `jj diff --from/--to`） |
 | 感知标签的显示 | 自动检测附注标签 | 自动检测附注标签 | 无标签对象 |

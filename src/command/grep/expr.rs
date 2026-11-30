@@ -153,23 +153,95 @@ pub(crate) fn collect_all_match_requirements(expr: &Expr) -> Vec<&Expr> {
     reqs
 }
 
+/// Result of evaluating a boolean pattern expression against a line (ADR-GP-05).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ExprEvalResult {
+    pub matched: bool,
+    /// 0-based leftmost match start among atoms under an even number of `--not`s.
+    pub col: Option<usize>,
+    /// 0-based leftmost match start among atoms under an odd number of `--not`s.
+    pub icol: Option<usize>,
+}
+
+fn min_opt(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Evaluate `expr` against a single line. When `collect_columns` is true
+/// (`--column`), AND/OR do not short-circuit and both positive (`col`, even
+/// `--not` depth) and inverted (`icol`, odd `--not` depth) leftmost match
+/// offsets are computed per ADR-GP-05.
+pub(crate) fn eval_expression_with_columns(
+    expr: &Expr,
+    matchers: &[GrepMatcher],
+    line: &str,
+    collect_columns: bool,
+) -> CliResult<ExprEvalResult> {
+    match expr {
+        Expr::Operand(index) => match matchers.get(*index) {
+            Some(matcher) if collect_columns => match matcher.find(line)? {
+                Some((start, _)) => Ok(ExprEvalResult {
+                    matched: true,
+                    col: Some(start),
+                    icol: None,
+                }),
+                None => Ok(ExprEvalResult::default()),
+            },
+            Some(matcher) => Ok(ExprEvalResult {
+                matched: matcher.is_match(line)?,
+                col: None,
+                icol: None,
+            }),
+            None => Ok(ExprEvalResult::default()),
+        },
+        Expr::Not(inner) => {
+            let inner_res = eval_expression_with_columns(inner, matchers, line, collect_columns)?;
+            Ok(ExprEvalResult {
+                matched: !inner_res.matched,
+                col: inner_res.icol,
+                icol: inner_res.col,
+            })
+        }
+        Expr::And(left, right) => {
+            let left_res = eval_expression_with_columns(left, matchers, line, collect_columns)?;
+            if !collect_columns && !left_res.matched {
+                return Ok(ExprEvalResult::default());
+            }
+            let right_res = eval_expression_with_columns(right, matchers, line, collect_columns)?;
+            Ok(ExprEvalResult {
+                matched: left_res.matched && right_res.matched,
+                col: min_opt(left_res.col, right_res.col),
+                icol: min_opt(left_res.icol, right_res.icol),
+            })
+        }
+        Expr::Or(left, right) => {
+            let left_res = eval_expression_with_columns(left, matchers, line, collect_columns)?;
+            if !collect_columns && left_res.matched {
+                return Ok(ExprEvalResult {
+                    matched: true,
+                    col: None,
+                    icol: None,
+                });
+            }
+            let right_res = eval_expression_with_columns(right, matchers, line, collect_columns)?;
+            Ok(ExprEvalResult {
+                matched: left_res.matched || right_res.matched,
+                col: min_opt(left_res.col, right_res.col),
+                icol: min_opt(left_res.icol, right_res.icol),
+            })
+        }
+    }
+}
+
 /// Evaluate `expr` against a single line with short-circuiting AND/OR.
 pub(crate) fn eval_expression(
     expr: &Expr,
     matchers: &[GrepMatcher],
     line: &str,
 ) -> CliResult<bool> {
-    Ok(match expr {
-        Expr::Operand(index) => match matchers.get(*index) {
-            Some(matcher) => matcher.is_match(line)?,
-            None => false,
-        },
-        Expr::Not(inner) => !eval_expression(inner, matchers, line)?,
-        Expr::And(left, right) => {
-            eval_expression(left, matchers, line)? && eval_expression(right, matchers, line)?
-        }
-        Expr::Or(left, right) => {
-            eval_expression(left, matchers, line)? || eval_expression(right, matchers, line)?
-        }
-    })
+    Ok(eval_expression_with_columns(expr, matchers, line, false)?.matched)
 }

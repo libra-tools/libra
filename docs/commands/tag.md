@@ -6,7 +6,7 @@ Create, list, or delete tags.
 
 ```
 libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f] [-s]
-libra tag -l [-n <lines>] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]]
+libra tag [-l]... [-n <lines>] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]] [<pattern>...]
 libra tag -v <name>
 libra tag -d <name>
 ```
@@ -25,9 +25,9 @@ List forms (`-l`, `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`
 
 | Flag | Long | Value | Description |
 |------|------|-------|-------------|
-| | `<name>` | positional (optional) | Tag name to create, show, or delete |
-| | `<commit>` | positional (optional) | Object the new tag points at (default: HEAD): any commit-ish, recorded unpeeled — naming an annotated tag points the new tag at that tag object (use `<tag>^{}` for its commit); a target that resolves to a tree or blob is refused. Only valid when creating a tag |
-| `-l` | `--list` | | List all tags |
+| | `<name>` / `<pattern>...` | positional (optional) | Tag name to create, delete, or verify; in list mode, one or more shell-glob patterns (passing more than one pattern lists tags matching any of them — union semantics) |
+| | `<commit>` | positional (optional) | Object the new tag points at (default: HEAD): any commit-ish, recorded unpeeled — naming an annotated tag points the new tag at that tag object (use `<tag>^{}` for its commit); a target that resolves to a tree or blob is refused. Only valid when creating a tag; more than two positional arguments in create mode fail with `too many arguments` |
+| `-l` | `--list` | | List tags matching optional `<pattern>...` (may be repeated; union across patterns) |
 | `-d` | `--delete` | | Delete the named tag |
 | `-a` | `--annotate` | | Create an annotated tag. Alone, opens an editor (empty cleaned message aborts with no ref). Combined with `-m`/`-F`/`-e` it creates an annotated tag; combined with `-d`/`-l`/`-v` it is a usage error. |
 | `-m` | `--message` | `<msg>` | Create an annotated tag with the given message |
@@ -236,8 +236,8 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | HEAD has no commit to tag | `LBR-REPO-003` | "create a commit first before tagging HEAD." |
 | `<commit>` cannot be resolved (unknown name, ambiguous short id, or a full id with no such object): "Failed to resolve '<commit>' as a valid ref." | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." (exit 129; Git exits 128 — with the same line for an unknown name, after listing the candidates for an ambiguous id, and later, with `cannot update ref … nonexistent object` or `bad object type.`, for a full id with no such object) |
 | `<commit>` resolves to a tree or blob: "cannot tag '<commit>': it resolves to a tree object, not a commit" (or `blob`) | `LBR-CLI-003` | "only a commit, or a tag that peels to a commit, can be tagged" (exit 129) |
-| `<commit>` combined with `-l`/`-d`/`-v` or any list-mode flag (`-n`, `--points-at`, `--contains`, `--no-contains`, `--merged`, `--no-merged`, `--sort`, `--column`, `--no-column`): "the <commit> argument '<x>' is only valid when creating a tag" | `LBR-CLI-002` | "list, delete and verify take a single tag name or pattern." (exit 129, checked before the repository is opened) |
-| A third positional argument (`libra tag a b c`): "unexpected argument 'c' found" | `LBR-CLI-002` | clap usage text (exit 129; Git says "too many arguments") |
+| `<commit>` combined with `-d`/`-v`: "the <commit> argument '<x>' is only valid when creating a tag" | `LBR-CLI-002` | "list, delete and verify take a single tag name or pattern." (exit 129, checked before the repository is opened) |
+| More than two positional arguments in create mode (`libra tag a b c`): "too many arguments" | `LBR-CLI-002` | -- (`fatal: too many arguments`, exit 129; Git exits 128) |
 | `<commit>` goes through an unborn HEAD (`HEAD`, `@`, `HEAD~1`): "Cannot create tag: HEAD does not point to a commit" | `LBR-REPO-003` | "create a commit first before tagging HEAD." (exit 128, as in Git) |
 | `<commit>` cannot be read: "failed to resolve '<commit>': the object store could not be read" | `LBR-IO-001` | "check that the repository is readable and retry." (exit 128) |
 | `<commit>`'s object graph is corrupt (e.g. a tag whose target is missing): "failed to resolve '<commit>': its object graph is corrupt or incomplete" | `LBR-REPO-002` | "run 'libra fsck' to inspect missing objects." (exit 128) |

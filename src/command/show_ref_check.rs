@@ -17,13 +17,19 @@ pub(crate) async fn execute_verify(args: &ShowRefArgs, output: &OutputConfig) ->
     let entries = collect_raw_show_ref_entries(true, true, true, args.dereference).await?;
     let mut verified = Vec::new();
     for refname in &args.pattern {
-        let Some(entry) = entries.iter().find(|entry| entry.refname == *refname) else {
+        let Some(index) = entries.iter().position(|entry| entry.refname == *refname) else {
             let exit_code = if output.quiet { 1 } else { 128 };
             return Err(CliError::failure(format!("'{refname}' - not a valid ref"))
                 .with_stable_code(StableErrorCode::CliInvalidTarget)
                 .with_exit_code(exit_code));
         };
-        verified.push(entry.clone());
+        verified.push(entries[index].clone());
+        if args.dereference
+            && let Some(next) = entries.get(index + 1)
+            && next.refname == format!("{refname}^{{}}")
+        {
+            verified.push(next.clone());
+        }
     }
 
     render_show_ref_entries(

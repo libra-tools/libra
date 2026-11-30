@@ -21,7 +21,7 @@ use serial_test::serial;
 
 use super::{
     assert_cli_success, create_committed_repo_via_cli, loose_object_path, parse_cli_error_stderr,
-    parse_json_stdout, run_libra_command,
+    parse_json_stdout, run_libra_command, run_libra_command_with_stdin,
 };
 
 /// Initialize a temporary CLI repository without real-user signing keys.
@@ -1787,4 +1787,363 @@ fn test_show_dirstat() {
     let text = String::from_utf8_lossy(&log.stdout).into_owned();
     assert!(text.contains("\n\n  50.0% dir1/sub/"), "{text}");
     assert!(text.contains("% dir2/"), "{text}");
+}
+
+// ============================================================================
+// Issue #1043: I1043-01 (<rev>:./path, <rev>:../path), I1043-02 (quiet format),
+//              I1043-03 (:<path> index errors & :./path)
+// ============================================================================
+
+/// Helper for I1043-01 AC6–AC8: create a repo whose HEAD commit points to a
+/// nonexistent tree OID so any tree lookup fails with an object-load error,
+/// proving outside-repository rejection runs before tree loading.
+fn setup_issue1043_missing_tree_head_repo() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    let raw_commit = concat!(
+        "tree 1111111111111111111111111111111111111111\n",
+        "author Test User <test@example.com> 1700000000 +0000\n",
+        "committer Test User <test@example.com> 1700000000 +0000\n",
+        "\n",
+        "commit with missing root tree\n",
+    );
+    let hashed = run_libra_command_with_stdin(
+        &[
+            "hash-object",
+            "-w",
+            "--literally",
+            "-t",
+            "commit",
+            "--stdin",
+        ],
+        p,
+        raw_commit,
+    );
+    assert_cli_success(&hashed, "hash-object --literally missing-tree commit");
+    let commit_oid = String::from_utf8_lossy(&hashed.stdout).trim().to_string();
+    assert_eq!(commit_oid.len(), 40, "expected SHA-1 oid, got {commit_oid}");
+
+    let sym = run_libra_command(&["symbolic-ref", "HEAD"], p);
+    assert_cli_success(&sym, "symbolic-ref HEAD");
+    let head_ref = String::from_utf8_lossy(&sym.stdout).trim().to_string();
+    let updated = run_libra_command(&["update-ref", &head_ref, &commit_oid], p);
+    assert_cli_success(&updated, "update-ref current branch to missing-tree commit");
+    repo
+}
+
+/// Helper for I1043-03: commit `first.t` with `"committed\n"`, then stage `"staged\n"`.
+fn setup_issue1043_staged_first_t_repo() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("first.t"), "committed\n").expect("write committed first.t");
+    assert_cli_success(
+        &run_libra_command(&["add", "first.t"], p),
+        "add committed first.t",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add first.t", "--no-verify"], p),
+        "commit first.t",
+    );
+
+    fs::write(p.join("first.t"), "staged\n").expect("write staged first.t");
+    assert_cli_success(
+        &run_libra_command(&["add", "first.t"], p),
+        "stage modified first.t",
+    );
+    repo
+}
+
+#[test]
+fn show_issue1043_outside_repo_failure() {
+    // First verify valid `./` and `../` lookups resolve against cwd cleanly.
+    let valid_repo = setup_issue1043_staged_first_t_repo();
+    let vp = valid_repo.path();
+    let dot = run_libra_command(&["show", "HEAD:./first.t"], vp);
+    assert_cli_success(&dot, "show HEAD:./first.t");
+    assert_eq!(String::from_utf8_lossy(&dot.stdout), "committed\n");
+
+    let sub = vp.join("sub");
+    fs::create_dir_all(&sub).expect("create subdir");
+    let dotdot = run_libra_command(&["show", "HEAD:../first.t"], &sub);
+    assert_cli_success(&dotdot, "show HEAD:../first.t from subdir");
+    assert_eq!(String::from_utf8_lossy(&dotdot.stdout), "committed\n");
+
+    // AC6: On a commit with a missing root tree, outside-repository rejection wins.
+    let repo = setup_issue1043_missing_tree_head_repo();
+    let out = run_libra_command(&["show", "HEAD:../first.t"], repo.path());
+    assert!(!out.status.success(), "expected failure for outside path");
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must stay empty on outside error: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is outside repository"),
+        "expected outside-repository diagnostic before tree load, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("failed to load object"),
+        "must reject before loading missing tree, got: {stderr}"
+    );
+}
+
+#[test]
+fn show_issue1043_quiet_outside_repo() {
+    let repo = setup_issue1043_missing_tree_head_repo();
+    let out = run_libra_command(&["--quiet", "show", "HEAD:../first.t"], repo.path());
+    assert!(
+        !out.status.success(),
+        "expected quiet failure for outside path"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "quiet stdout must stay empty on outside error: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is outside repository"),
+        "expected outside-repository diagnostic in quiet mode, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("failed to load object"),
+        "quiet mode must reject before loading missing tree, got: {stderr}"
+    );
+}
+
+#[test]
+fn show_issue1043_json_outside_repo() {
+    let repo = setup_issue1043_missing_tree_head_repo();
+    let out = run_libra_command(&["--json", "show", "HEAD:../first.t"], repo.path());
+    assert!(
+        !out.status.success(),
+        "expected JSON failure for outside path"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "JSON stdout must stay empty on outside error: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let (_, err) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(err.error_code, "LBR-CLI-003");
+    assert!(
+        err.message.contains("is outside repository"),
+        "expected outside-repository error in JSON envelope, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn show_issue1043_quiet_oneline_one_line() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    // AC2: `--quiet show --oneline HEAD` prints exactly one line.
+    let oneline = run_libra_command(&["--quiet", "show", "--oneline", "HEAD"], p);
+    assert_cli_success(&oneline, "--quiet show --oneline HEAD");
+    let stdout = String::from_utf8_lossy(&oneline.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly one line for --quiet --oneline, got: {stdout:?}"
+    );
+    assert!(
+        lines[0].ends_with(" base"),
+        "expected short hash + subject `base`, got: {:?}",
+        lines[0]
+    );
+
+    // AC1 parity check: `--quiet show --format=%s HEAD` prints subject only.
+    let fmt = run_libra_command(&["--quiet", "show", "--format=%s", "HEAD"], p);
+    assert_cli_success(&fmt, "--quiet show --format=%s HEAD");
+    assert_eq!(String::from_utf8_lossy(&fmt.stdout), "base\n");
+}
+
+#[test]
+fn show_issue1043_quiet_pretty_medium_header() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["--quiet", "show", "--pretty=medium", "HEAD"], repo.path());
+    assert_cli_success(&out, "--quiet show --pretty=medium HEAD");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first_line = stdout.lines().next().unwrap_or("");
+    assert!(
+        first_line.starts_with("commit "),
+        "expected first line to start with `commit `, got: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("diff --git"),
+        "quiet mode must suppress diff even with --pretty=medium: {stdout:?}"
+    );
+}
+
+#[test]
+fn show_issue1043_quiet_config_pretty_empty() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    let cfg = run_libra_command(&["config", "set", "format.pretty", "oneline"], p);
+    assert_cli_success(&cfg, "config set format.pretty oneline");
+
+    let out = run_libra_command(&["--quiet", "show", "HEAD"], p);
+    assert_cli_success(&out, "--quiet show HEAD with format.pretty config");
+    assert!(
+        out.stdout.is_empty(),
+        "format.pretty config must not trigger stdout in --quiet mode: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn show_issue1043_quiet_format_stat_header_only() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(
+        &["--quiet", "show", "--format=%s", "--stat", "HEAD"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--quiet show --format=%s --stat HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "base\n",
+        "quiet with explicit format + --stat must print only the format header"
+    );
+}
+
+#[test]
+fn show_issue1043_quiet_format_annotated_tag_empty() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    let tagged = run_libra_command(&["tag", "-a", "v1.0", "-m", "annotated release"], p);
+    assert_cli_success(&tagged, "create annotated tag v1.0");
+
+    let out = run_libra_command(&["--quiet", "show", "--format=%s", "v1.0"], p);
+    assert_cli_success(&out, "--quiet show --format=%s v1.0");
+    assert!(
+        out.stdout.is_empty(),
+        "annotated tag in --quiet mode must produce empty stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn show_issue1043_quiet_format_validates_patch() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    // Resolve the blob hash of tracked.txt in HEAD via CLI (dual-backend clean, no ChangeDirGuard).
+    let blob_out = run_libra_command(&["rev-parse", "HEAD:tracked.txt"], p);
+    assert_cli_success(&blob_out, "rev-parse HEAD:tracked.txt");
+    let blob_oid = String::from_utf8_lossy(&blob_out.stdout).trim().to_string();
+
+    fs::remove_file(loose_object_path(p, &blob_oid))
+        .expect("remove committed tracked.txt blob object");
+
+    let out = run_libra_command(&["--quiet", "show", "--format=%s", "HEAD"], p);
+    assert!(
+        !out.status.success(),
+        "--quiet show --format=%s HEAD must fail when HEAD's changed blob is missing"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must stay empty when validation fails: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn show_issue1043_index_path_staged() {
+    let repo = setup_issue1043_staged_first_t_repo();
+    let out = run_libra_command(&["show", ":first.t"], repo.path());
+    assert_cli_success(&out, "show :first.t");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "staged\n");
+}
+
+#[test]
+fn show_issue1043_index_stage_zero() {
+    let repo = setup_issue1043_staged_first_t_repo();
+    let out = run_libra_command(&["show", ":0:first.t"], repo.path());
+    assert_cli_success(&out, "show :0:first.t");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "staged\n");
+}
+
+#[test]
+fn show_issue1043_index_dot_slash() {
+    let repo = setup_issue1043_staged_first_t_repo();
+    let out = run_libra_command(&["show", ":./first.t"], repo.path());
+    assert_cli_success(&out, "show :./first.t");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "staged\n");
+}
+
+#[test]
+fn show_issue1043_index_missing_message() {
+    let repo = setup_issue1043_staged_first_t_repo();
+    let out = run_libra_command(&["show", ":missing"], repo.path());
+    assert!(!out.status.success(), "show :missing must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is not in the index"),
+        "expected `is not in the index` in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn show_issue1043_index_missing_not_bad_revision() {
+    let repo = setup_issue1043_staged_first_t_repo();
+    let out = run_libra_command(&["show", ":missing"], repo.path());
+    assert!(!out.status.success(), "show :missing must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("bad revision"),
+        "show :missing must not rewrite error to `bad revision`: {stderr}"
+    );
+}
+
+#[test]
+fn show_issue1043_index_missing_quiet() {
+    let repo = setup_issue1043_staged_first_t_repo();
+    let out = run_libra_command(&["--quiet", "show", ":missing"], repo.path());
+    assert!(!out.status.success(), "--quiet show :missing must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is not in the index"),
+        "expected `is not in the index` in quiet stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn show_issue1043_index_missing_json_message() {
+    let repo = setup_issue1043_staged_first_t_repo();
+    let out = run_libra_command(&["--json", "show", ":missing"], repo.path());
+    assert!(!out.status.success(), "--json show :missing must fail");
+    let (_, err) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(err.error_code, "LBR-CLI-003");
+    assert!(
+        err.message.contains("is not in the index"),
+        "expected `is not in the index` in JSON error message, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn show_issue1043_index_read_failure_io_code() {
+    let repo = setup_issue1043_staged_first_t_repo();
+    let p = repo.path();
+
+    // Truncate `.libra/index` to 3 bytes so Index::load fails to read it.
+    fs::write(p.join(".libra").join("index"), b"DIR").expect("truncate .libra/index");
+
+    let out = run_libra_command(&["--json", "show", ":first.t"], p);
+    assert!(
+        !out.status.success(),
+        "--json show :first.t must fail on truncated index"
+    );
+    let (_, err) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(
+        err.error_code, "LBR-IO-001",
+        "truncated index read failure must map to LBR-IO-001, got: {err:?}"
+    );
 }

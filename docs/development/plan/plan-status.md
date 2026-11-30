@@ -1,3 +1,15 @@
+> **2026-12-01 Wave E（29/29）收口登记：**
+> - **Wave E 全部 29 张卡完成（均 `done / locally-accepted`）**：
+>   - `E1`（6 卡）：`TG-02`（`tag` 多位置 pattern 并集、可重复 `-l`、`too many arguments` 26/26）、`I660-14`（`ResetMode::Keep` 流式快照回滚与延后保存 index 3/3）、`RS-03`（`reset --soft`/`--keep` 合并中拒止 190/190）、`SA-08`（`rebase -f`/`--force-rebase` 2/2）、`CO-03`（worktree 预览零写入审计 6/6）、`BR-04`（`branch --set-upstream-to=refs/heads/<branch>` 与自跟踪告警）。
+>   - `E2`（6 卡）：`FPG-01`（`format.numbered=auto` 默认编号）、`FPG-44`（保序 `--add-header`/`--no-add-header`/`--to`/`--cc`）、`FPG-05`（可重复 `--notes`/`--no-notes` 末次重置）、`DIFF-04`（`diff-files --patch-with-raw` 与 `-s`/`--no-patch` 末次覆盖）、`I1042-01` & `I1042-02`（`check-mailmap --stdin` 位置参数优先、裸邮箱解析与空行保留，**`issues/1042.md` 全部产品卡收口**）。
+>   - `E3`（6 卡）：`CS-02` & `CS-02a`（`libra init`/`clone` 默认不设 `vault.signing`，提交/合并/cherry-pick 默认不签名，完成 `REL-CS-00` 全部子卡）、`PS-03`（`push -u --all`/`--branches` 原子多上游与失败回滚 39/39）、`I1044-03`（`ls-remote --upload-pack` 失败退出 128 与 `-` 开头路径拒绝 8/8）、`I1047-01` & `I1047-02`（`show-ref` 基引用名排序与 `--verify -d` 剥离行紧邻输出，**`issues/1047.md` 全部产品卡收口**）。
+>   - `E4`（6 卡）：`I1063-02`（`LBR-CLOUD-001` 稳定错误码登记）、`I1063-06`（`object-index` 修复告警去云中性化）、`GP-03`（`grep --column` 含 `--not`/`-v` 与共享匹配片段 23/23）、`CSR-02`（D15 解禁并实现 `checkout -p`/`--patch`）、`I1045-01` & `I1045-02`（`switch --orphan` 清空 index 并删除已跟踪工作树文件、`--discard-changes` 有界恢复，**`issues/1045.md` 全部产品卡收口**）。
+>   - `E5`（5 卡）：`CP-03`（静态补全 91 `FilePath` + 24 `DirPath` 路径提示 22/22）、`BM-02`（`private_verifier.py` 双向资格与故障控制全 `go`）、`I1043-01`/`I1043-02`/`I1043-03`（`show` `./` 路径归一化、`--quiet --format` 保留格式输出、`:path` 读取 index blob，**`issues/1043.md` 全部产品卡收口**）。
+> - **共享面与网站同步**：已同步 `COMPATIBILITY.md`、`CLAUDE.md`、`tests/SRC_SERIAL_REGISTRY.tsv`（+2 项 `I660-14` 单测）、`docs/development/commands/_compatibility.md`、`docs/development/commands/README.md`、`tests/compat/README.md`、`tests/INDEX.md` 及 `libra-backend`（`cf`）22 页命令文档并通过 `pnpm typecheck && pnpm build`。
+
+> **2026-11-30 Wave D（`WSM-04` + `WSM-03` + `WSM-05`，`8bb1fc3`）收口登记：**
+> - **`plan-20261122-workspace-crate-split.md` 全部 6/6 卡完成**：`WSM-04`（`crates/libra-ai` 拆分，单进程 rustc 峰值 RSS 降至 4.401 GiB / 6.062 GiB）、`WSM-03`（`crates/libra-gui` 可选特性拆分）、`WSM-05`（25 个重型集成测试二进制聚合为 3 个域套件，ELF 体积 -82.4%，nextest 用例 1:1 双射零漂移）；同时合入并验证 Wave C 全部 CI 修复项。
+
 > **2026-11-30 Wave C（25/25）收口登记：**
 > - **Wave C 全部 25 张卡完成**（24 张 `done / locally-accepted` + `REL-SA-02` 为 `in-progress / remote-pending` 待版本发布收口）：
 >   - `C-Audit`（4 卡）：`BM-01`（`benchmark/memory/platform_spike/source_view.py` Docker 零网络探针 `verdict=go`）、`HW-11`（`#525/#526/#527` 归属核对 15/15 VER）、`FIX-CM-LIVE-GATE`（26/26 VER）、`REL-SA-02`（`in-progress / remote-pending`）。

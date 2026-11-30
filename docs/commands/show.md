@@ -88,6 +88,35 @@ list their entries and blobs print their text content (or a binary summary).
 When stdout is piped and the downstream command exits early, `libra show` exits quietly without
 printing panic/backtrace or `Broken pipe` diagnostics.
 
+### Revision Paths and Index Blobs
+
+show normalizes ./ in revision paths before the tree lookup
+
+Only paths starting with `./` or `../` are resolved relative to the current working directory
+(collapsing internal `.` / `..` segments); unprefixed paths with middle `..` stay literal.
+Any `./` or `../` path that escapes the working tree fails before revision/tree lookup with
+a non-zero exit code (`LBR-CLI-003`) and empty stdout.
+
+show :path reads the index blob
+
+Both `:<path>` / `:0:<path>` and `:./<path>` read the staged blob from the index. Missing
+paths, wrong stages, and outside-repository index paths report `LBR-CLI-003` with the index
+diagnostic (not `bad revision`). Index load failures (including truncated or corrupted
+`.libra/index` files) report `LBR-IO-001` rather than `LBR-REPO-002`.
+
+### Quiet Mode with Explicit Formats
+
+show --quiet with --format still prints the format and suppresses the diff
+
+In `--quiet` mode, `libra show` first runs full validation (including patch/object checks);
+failures exit non-zero with empty stdout. On success, commits with an explicit CLI format
+(`--format`, `--pretty`, or `--oneline`, including `--pretty=medium`) print only the formatted
+header without any diff—even when combined with diff flags such as `--stat`, `--name-only`,
+`--name-status`, `--raw`, or `--patch-with-stat` (an intentional difference from Git, where
+explicit diff flags can re-enable diff output or error with `--quiet`). Commits without an
+explicit CLI format (including when only `format.pretty` is configured) and annotated tags,
+trees, or blobs always produce empty stdout under `--quiet`.
+
 ### Default layout
 
 The default header keeps the blank line between the `Date:` line and the
@@ -188,7 +217,7 @@ Human mode preserves the existing presentation:
 - Annotated tag: tag metadata followed by the target object
 - Tree: list of tree entries
 - Blob: text content or a binary summary
-- `--quiet`: validates the object reference but suppresses human output
+- `--quiet`: validates the target object first; for commits with an explicit `--format`, `--pretty`, or `--oneline`, prints only the formatted header and suppresses the diff; otherwise suppresses stdout
 - Human output uses the shared pager policy; pass global `--no-pager` to force direct stdout
 
 ## Structured Output (JSON examples)
@@ -277,7 +306,7 @@ Human mode preserves the existing presentation:
 Notes:
 
 - Commit JSON `refs` are best-effort decoration metadata; unrelated branch/tag rows no longer block `show`
-- Human `--quiet` still validates the target object but suppresses stdout and does not initialize the pager
+- Human `--quiet` validates the target object first; commits with an explicit CLI format (`--format`/`--pretty`/`--oneline`) print only the header with diff suppressed, while bare `--quiet`, `format.pretty`-only config, tags, trees, and blobs emit empty stdout without initializing the pager
 - Commit patch / stat paths stay strict: corrupt historical blobs fail with `LBR-REPO-002` instead of falling back to working tree contents
 
 ## Design Rationale
@@ -335,7 +364,7 @@ but I expected it" bugs in agent tooling.
 | `--patch-with-stat` | Yes | Yes | N/A |
 | `--pretty` / `--format` | Yes (named presets + `%`-templates) | Yes | No (use templates) |
 | `--abbrev-commit` | Yes | Yes | N/A |
-| `--quiet` | Yes (validates only) | No | N/A |
+| `--quiet` | Yes (validates; explicit CLI format on commits prints header only without diff) | Yes (suppresses diff; explicit diff flags may re-enable or error) | N/A |
 | JSON output | `--json` with typed schema | No | No |
 | Pathspec filter | Yes (trailing `<PATHS>...`) | Yes | No (use `jj diff --from/--to`) |
 | Tag-aware display | Auto-detects annotated tags | Auto-detects annotated tags | No tag objects |

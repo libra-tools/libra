@@ -224,23 +224,11 @@ pub struct FormatPatchArgs {
     #[arg(long = "in-reply-to", value_name = "MESSAGE_ID")]
     pub in_reply_to: Option<String>,
 
-    /// Add a `To:` header with the given address (repeatable).
-    #[arg(long = "to", value_name = "ADDRESS")]
-    pub to: Vec<String>,
-
-    /// Add a `Cc:` header with the given address (repeatable).
-    #[arg(long = "cc", value_name = "ADDRESS")]
-    pub cc: Vec<String>,
-
-    /// Suppress all `To:` headers. Libra has no `format.to` config, so this
-    /// simply omits the `To:` header (there is no config list to reset).
-    #[arg(long = "no-to")]
-    pub no_to: bool,
-
-    /// Suppress all `Cc:` headers. Libra has no `format.cc` config, so this
-    /// simply omits the `Cc:` header (there is no config list to reset).
-    #[arg(long = "no-cc")]
-    pub no_cc: bool,
+    /// Add a `To:`/`Cc:` or arbitrary extra header, or clear earlier headers
+    /// (`--add-header`, `--no-add-header`, `--to`, `--no-to`, `--cc`, `--no-cc`)
+    /// preserving exact command-line appearance order.
+    #[command(flatten)]
+    pub headers_cli: HeaderCliArgs,
 
     /// Use IDENT in the `From:` header (instead of the commit author). With no
     /// value, the committer's configured identity is used. When the identity
@@ -277,11 +265,10 @@ pub struct FormatPatchArgs {
     #[arg(long = "no-signoff", overrides_with = "signoff")]
     pub no_signoff: bool,
 
-    /// Append each commit's notes after the `---` line. With no value the
-    /// default notes ref (`refs/notes/commits`) is used; `--notes=<ref>` reads
-    /// the given ref. Commits without a note are emitted unchanged.
-    #[arg(long = "notes", value_name = "REF", num_args = 0..=1, require_equals = true)]
-    pub notes: Option<Option<String>>,
+    /// Append or suppress commit notes (`--notes[=<REF>]` / `--no-notes`)
+    /// preserving exact command-line appearance order.
+    #[command(flatten)]
+    pub notes_cli: NotesCliArgs,
 
     /// Record the base tree/commit the series applies to (Git's `--base`). Emits
     /// a `base-commit:` trailer (and `prerequisite-patch-id:` lines for commits
@@ -476,6 +463,206 @@ pub struct FormatPatchArgs {
     /// Extra mail headers populated from multi-value `format.headers` config.
     #[arg(skip)]
     pub(crate) config_headers: Vec<String>,
+}
+
+/// Command-line header/recipient event recorded in exact appearance order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HeaderCliEvent {
+    AddHeader(String),
+    NoAddHeader,
+    To(String),
+    NoTo,
+    Cc(String),
+    NoCc,
+}
+
+/// Ordered `--add-header` / `--no-add-header` / `--to` / `--no-to` / `--cc` /
+/// `--no-cc` flags so negations clear only previously accumulated headers and
+/// later flags take effect (matching Git's `header_callback` and list options).
+#[derive(Debug, Default, Clone)]
+pub struct HeaderCliArgs {
+    pub(crate) events: Vec<HeaderCliEvent>,
+}
+
+impl clap::Args for HeaderCliArgs {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd.arg(
+            clap::Arg::new("add_header")
+                .long("add-header")
+                .value_name("HEADER")
+                .action(clap::ArgAction::Append)
+                .help("Add an arbitrary header to the email headers (repeatable)"),
+        )
+        .arg(
+            clap::Arg::new("no_add_header")
+                .long("no-add-header")
+                .action(clap::ArgAction::Count)
+                .help(
+                    "Discard previously accumulated format.headers, --add-header, --to, and --cc headers",
+                ),
+        )
+        .arg(
+            clap::Arg::new("to")
+                .long("to")
+                .value_name("ADDRESS")
+                .action(clap::ArgAction::Append)
+                .help("Add a `To:` header with the given address (repeatable)"),
+        )
+        .arg(
+            clap::Arg::new("cc")
+                .long("cc")
+                .value_name("ADDRESS")
+                .action(clap::ArgAction::Append)
+                .help("Add a `Cc:` header with the given address (repeatable)"),
+        )
+        .arg(
+            clap::Arg::new("no_to")
+                .long("no-to")
+                .action(clap::ArgAction::Count)
+                .help("Discard previously accumulated `To:` headers"),
+        )
+        .arg(
+            clap::Arg::new("no_cc")
+                .long("no-cc")
+                .action(clap::ArgAction::Count)
+                .help("Discard previously accumulated `Cc:` headers"),
+        )
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl clap::FromArgMatches for HeaderCliArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let mut args = Self::default();
+        args.update_from_arg_matches(matches)?;
+        Ok(args)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        let mut indexed: Vec<(usize, HeaderCliEvent)> = Vec::new();
+        if let (Some(indices), Some(values)) = (
+            matches.indices_of("add_header"),
+            matches.get_many::<String>("add_header"),
+        ) {
+            for (idx, val) in indices.zip(values) {
+                indexed.push((idx, HeaderCliEvent::AddHeader(val.clone())));
+            }
+        }
+        if matches.get_count("no_add_header") > 0
+            && let Some(indices) = matches.indices_of("no_add_header")
+        {
+            for idx in indices {
+                indexed.push((idx, HeaderCliEvent::NoAddHeader));
+            }
+        }
+        if let (Some(indices), Some(values)) =
+            (matches.indices_of("to"), matches.get_many::<String>("to"))
+        {
+            for (idx, val) in indices.zip(values) {
+                indexed.push((idx, HeaderCliEvent::To(val.clone())));
+            }
+        }
+        if matches.get_count("no_to") > 0
+            && let Some(indices) = matches.indices_of("no_to")
+        {
+            for idx in indices {
+                indexed.push((idx, HeaderCliEvent::NoTo));
+            }
+        }
+        if let (Some(indices), Some(values)) =
+            (matches.indices_of("cc"), matches.get_many::<String>("cc"))
+        {
+            for (idx, val) in indices.zip(values) {
+                indexed.push((idx, HeaderCliEvent::Cc(val.clone())));
+            }
+        }
+        if matches.get_count("no_cc") > 0
+            && let Some(indices) = matches.indices_of("no_cc")
+        {
+            for idx in indices {
+                indexed.push((idx, HeaderCliEvent::NoCc));
+            }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        self.events = indexed.into_iter().map(|(_, event)| event).collect();
+        Ok(())
+    }
+}
+
+/// Command-line notes event recorded in exact appearance order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotesCliEvent {
+    Notes(String),
+    NoNotes,
+}
+
+/// Ordered `--notes[=<REF>]` / `--no-notes` flags so `--no-notes` clears
+/// previously accumulated notes refs and repeated `--notes=<ref>` entries
+/// preserve first-appearance order.
+#[derive(Debug, Default, Clone)]
+pub struct NotesCliArgs {
+    pub(crate) events: Vec<NotesCliEvent>,
+}
+
+impl clap::Args for NotesCliArgs {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd.arg(
+            clap::Arg::new("notes")
+                .long("notes")
+                .value_name("REF")
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("commits")
+                .action(clap::ArgAction::Append)
+                .help(
+                    "Append each commit's notes after the `---` line. Repeatable; bare `--notes` \
+                     uses `refs/notes/commits`, `--notes=<ref>` reads `<ref>`",
+                ),
+        )
+        .arg(
+            clap::Arg::new("no_notes")
+                .long("no-notes")
+                .action(clap::ArgAction::Count)
+                .help("Do not append notes (clears earlier `--notes` flags; last wins)"),
+        )
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl clap::FromArgMatches for NotesCliArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let mut args = Self::default();
+        args.update_from_arg_matches(matches)?;
+        Ok(args)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        let mut indexed: Vec<(usize, NotesCliEvent)> = Vec::new();
+        if let (Some(indices), Some(values)) = (
+            matches.indices_of("notes"),
+            matches.get_many::<String>("notes"),
+        ) {
+            for (idx, val) in indices.zip(values) {
+                indexed.push((idx, NotesCliEvent::Notes(val.clone())));
+            }
+        }
+        if matches.get_count("no_notes") > 0
+            && let Some(indices) = matches.indices_of("no_notes")
+        {
+            for idx in indices {
+                indexed.push((idx, NotesCliEvent::NoNotes));
+            }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        self.events = indexed.into_iter().map(|(_, event)| event).collect();
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1330,7 +1517,7 @@ async fn format_patch_body(
     if let Some((name, email)) = signoff_identity {
         message_section.push_str(&format!("Signed-off-by: {name} <{email}>\n"));
     }
-    let notes_block = render_notes_block(&args.notes, &commit.id.to_string()).await?;
+    let notes_block = render_notes_block(&args.notes_cli, &commit.id.to_string()).await?;
     // The body and diffstat come from the shared `libra diff` engine so rename
     // detection (and `diff.renames`) applies by default (ADR-FP-03).
     let (stat_text, numstat_text, diff) = diff_engine_patch_parts(commit, args).await?;
@@ -1433,58 +1620,87 @@ async fn format_patch_body(
     Ok(out)
 }
 
-/// Render the `--notes` block for one commit, or `None` when notes are not
-/// requested or the commit has no note on the resolved ref.
+/// Resolve ordered `--notes[=<ref>]` / `--no-notes` CLI events into a
+/// deduplicated list of full `refs/notes/...` refnames in first-appearance order.
+fn resolve_notes_refs(notes_cli: &NotesCliArgs) -> Result<Vec<String>, CliError> {
+    let mut active_raw: Vec<&str> = Vec::new();
+    for event in &notes_cli.events {
+        match event {
+            NotesCliEvent::Notes(raw) => active_raw.push(raw.as_str()),
+            NotesCliEvent::NoNotes => active_raw.clear(),
+        }
+    }
+    let mut resolved = Vec::with_capacity(active_raw.len());
+    for raw_ref in active_raw {
+        let notes_ref = notes::normalize_notes_ref(raw_ref)
+            .map_err(|e| CliError::command_usage(format!("invalid --notes ref: {e}")))?;
+
+        // `normalize_notes_ref` only checks the `refs/notes/` prefix, so a malformed
+        // value (`--notes=`, `--notes='bad ref'`, `--notes=bad..ref`,
+        // `--notes=refs/notes/.hidden`, …) would expand to an invalid ref and then
+        // read as `NotFound`, silently producing an ordinary patch. Reject anything
+        // that fails Git's `check-ref-format` rules as a usage error instead.
+        if !util::is_valid_refname(&notes_ref) {
+            return Err(CliError::command_usage(format!(
+                "invalid --notes ref '{raw_ref}'"
+            )));
+        }
+        if !resolved.contains(&notes_ref) {
+            resolved.push(notes_ref);
+        }
+    }
+    Ok(resolved)
+}
+
+/// Render the `--notes` block(s) for one commit, or `None` when notes are not
+/// requested or the commit has no note on any resolved ref.
 ///
 /// Matches Git's format-patch output exactly: a blank line, a `Notes:` header
 /// (or `Notes (<short-ref>):` for any ref other than the default
 /// `refs/notes/commits`), each note line indented by four spaces (blank lines
-/// become the bare indent, as Git does), then a trailing blank line. The caller
-/// emits this immediately after the `---` separator and before the diffstat.
+/// become the bare indent, as Git does), repeated per ref in first-appearance
+/// order, then a trailing blank line. The caller emits this immediately after
+/// the `---` separator and before the diffstat.
 async fn render_notes_block(
-    notes_arg: &Option<Option<String>>,
+    notes_cli: &NotesCliArgs,
     commit_id: &str,
 ) -> Result<Option<String>, CliError> {
-    // `--notes` not given → nothing; `--notes` (no value) → default ref.
-    let Some(opt) = notes_arg else {
+    let notes_refs = resolve_notes_refs(notes_cli)?;
+    if notes_refs.is_empty() {
         return Ok(None);
-    };
-    let raw_ref = opt.as_deref().unwrap_or("commits");
-    let notes_ref = notes::normalize_notes_ref(raw_ref)
-        .map_err(|e| CliError::command_usage(format!("invalid --notes ref: {e}")))?;
-
-    // `normalize_notes_ref` only checks the `refs/notes/` prefix, so a malformed
-    // value (`--notes=`, `--notes='bad ref'`, `--notes=bad..ref`,
-    // `--notes=refs/notes/.hidden`, …) would expand to an invalid ref and then
-    // read as `NotFound`, silently producing an ordinary patch. Reject anything
-    // that fails Git's `check-ref-format` rules as a usage error instead.
-    if !util::is_valid_refname(&notes_ref) {
-        return Err(CliError::command_usage(format!(
-            "invalid --notes ref '{raw_ref}'"
-        )));
     }
 
-    match notes::show(&notes_ref, Some(commit_id)).await {
-        Ok((_, _, text)) => {
-            let short = notes_ref.strip_prefix("refs/notes/").unwrap_or(&notes_ref);
-            let header = if short == "commits" {
-                "Notes:".to_string()
-            } else {
-                format!("Notes ({short}):")
-            };
-            // Git trims the note's trailing newline, then indents every line
-            // (including blanks) by four spaces.
-            let indented = text
-                .trim_end_matches('\n')
-                .split('\n')
-                .map(|line| format!("    {line}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            Ok(Some(format!("\n{header}\n{indented}\n\n")))
+    let mut block = String::new();
+    for notes_ref in &notes_refs {
+        match notes::show(notes_ref, Some(commit_id)).await {
+            Ok((_, _, text)) => {
+                let short = notes_ref.strip_prefix("refs/notes/").unwrap_or(notes_ref);
+                let header = if short == "commits" {
+                    "Notes:".to_string()
+                } else {
+                    format!("Notes ({short}):")
+                };
+                // Git trims the note's trailing newline, then indents every line
+                // (including blanks) by four spaces.
+                let indented = text
+                    .trim_end_matches('\n')
+                    .split('\n')
+                    .map(|line| format!("    {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                block.push_str(&format!("\n{header}\n{indented}\n"));
+            }
+            // No note for this commit (or the ref is empty) → emit nothing, like Git.
+            Err(notes::NotesError::NotFound { .. }) => {}
+            Err(e) => return Err(CliError::fatal(format!("failed to read notes: {e}"))),
         }
-        // No note for this commit (or the ref is empty) → emit nothing, like Git.
-        Err(notes::NotesError::NotFound { .. }) => Ok(None),
-        Err(e) => Err(CliError::fatal(format!("failed to read notes: {e}"))),
+    }
+
+    if block.is_empty() {
+        Ok(None)
+    } else {
+        block.push('\n');
+        Ok(Some(block))
     }
 }
 
@@ -3313,48 +3529,79 @@ fn strip_header_control_chars(value: &str) -> String {
     value.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// Classify one sanitized header line from `format.headers` or `--add-header`
+/// into `To:`, `Cc:`, or an arbitrary extra header (matching Git's `add_header`).
+fn push_header_entry(
+    raw: &str,
+    extra_headers: &mut Vec<String>,
+    to: &mut Vec<String>,
+    cc: &mut Vec<String>,
+) {
+    let cleaned = strip_header_control_chars(raw);
+    if cleaned.is_empty() {
+        return;
+    }
+    if cleaned
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("to:"))
+    {
+        let addr = cleaned[3..].trim();
+        if !addr.is_empty() {
+            to.push(addr.to_string());
+        }
+    } else if cleaned
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cc:"))
+    {
+        let addr = cleaned[3..].trim();
+        if !addr.is_empty() {
+            cc.push(addr.to_string());
+        }
+    } else {
+        extra_headers.push(cleaned);
+    }
+}
+
 /// Partition `format.headers` values into non-recipient extra headers plus
-/// folded `To:` / `Cc:` recipient lists, then combine with CLI `--to`/`--cc`
-/// (and `--no-to`/`--no-cc`).
+/// folded `To:` / `Cc:` recipient lists, then replay CLI `--add-header` /
+/// `--no-add-header` / `--to` / `--no-to` / `--cc` / `--no-cc` in exact
+/// command-line appearance order.
 fn resolve_extra_and_recipient_headers(
     args: &FormatPatchArgs,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut extra_headers = Vec::new();
-    let mut config_to = Vec::new();
-    let mut config_cc = Vec::new();
+    let mut to = Vec::new();
+    let mut cc = Vec::new();
 
     for raw in &args.config_headers {
-        let cleaned = strip_header_control_chars(raw);
-        if cleaned.is_empty() {
-            continue;
-        }
-        if cleaned.len() >= 3 && cleaned[..3].eq_ignore_ascii_case("to:") {
-            let addr = cleaned[3..].trim();
-            if !addr.is_empty() {
-                config_to.push(addr.to_string());
+        push_header_entry(raw, &mut extra_headers, &mut to, &mut cc);
+    }
+
+    for event in &args.headers_cli.events {
+        match event {
+            HeaderCliEvent::AddHeader(raw) => {
+                push_header_entry(raw, &mut extra_headers, &mut to, &mut cc);
             }
-        } else if cleaned.len() >= 3 && cleaned[..3].eq_ignore_ascii_case("cc:") {
-            let addr = cleaned[3..].trim();
-            if !addr.is_empty() {
-                config_cc.push(addr.to_string());
+            HeaderCliEvent::NoAddHeader => {
+                extra_headers.clear();
+                to.clear();
+                cc.clear();
             }
-        } else {
-            extra_headers.push(cleaned);
+            HeaderCliEvent::To(addr) => {
+                to.push(addr.clone());
+            }
+            HeaderCliEvent::NoTo => {
+                to.clear();
+            }
+            HeaderCliEvent::Cc(addr) => {
+                cc.push(addr.clone());
+            }
+            HeaderCliEvent::NoCc => {
+                cc.clear();
+            }
         }
     }
 
-    let to = if args.no_to {
-        Vec::new()
-    } else {
-        config_to.extend(args.to.iter().cloned());
-        config_to
-    };
-    let cc = if args.no_cc {
-        Vec::new()
-    } else {
-        config_cc.extend(args.cc.iter().cloned());
-        config_cc
-    };
     (extra_headers, to, cc)
 }
 

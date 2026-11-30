@@ -267,7 +267,7 @@ Libra 接受 `conflict`，以及 `true`/`false` 的 Git 兼容布尔拼写（包
 | `--rerere-autoupdate`, `--no-rerere-autoupdate` | 覆盖本次 merge 的 rerere 回放暂存：正向标志会暂存回放解法，负向标志保持未暂存；最后出现的标志生效。两者均省略时继承 `rerere.autoUpdate`。rerere 按规范化 hunk 两侧识别冲突，且只会在三方回放干净时写入。显式选择会写入 merge state，因此后续 `merge --continue` 仍保持它。rerere 禁用时二者均为 no-op。 |
 | `--signoff` | 在最终 merge 消息后追加 `Signed-off-by: <committer name> <committer email>`。初始请求会由 merge state 保留给 `--continue`；已存在相同的末尾 trailer 时不重复追加。`-s` 已用于策略，因此没有 `-s` 短选项。 |
 | `-S`, `--gpg-sign` | 强制用 vault 签名 merge commit；自动、`-s ours`、octopus 和 `--continue` 提交路径都适用。 |
-| `--no-gpg-sign` | 不用 vault 签名 merge commit。它覆盖 `commit.gpgSign` 与 `vault.signing`；和 `-S` 组成 last-one-wins toggle。 |
+| `--no-gpg-sign` | 不用 vault 签名 merge commit。它覆盖 `commit.gpgSign` 与显式 `vault.signing=true`（新仓库默认不签名）；和 `-S` 组成 last-one-wins toggle。 |
 | `--continue` | 在冲突已解决并暂存后完成进行中的非 squash 合并，使用 merge 状态记录的 parent 集合。squash 没有可继续的 merge 状态。 |
 | `--abort` | 恢复进行中的非 squash 合并开始前的 HEAD、索引和工作树。`--squash` 后不可用。 |
 | `--quit` | 忘记进行中的非 squash merge，但不重置 HEAD、索引或工作树。它只删除 merge state，故冲突 stage 与 marker 文件保持原样。held autostash 会转存为可见 stash，不会回贴；`--quit` 不接受分支或其它 merge 选项。 |

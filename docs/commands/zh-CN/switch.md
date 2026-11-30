@@ -73,7 +73,10 @@ libra switch -C fix-123 abc1234        # 从特定提交重置分支
 
 `-c` 或 `-C` 成功后，`HEAD` 会保持为指向创建/重置分支的 symbolic ref（`refs/heads/<name>`），即使提供了 start-point 也是如此。
 
-**`--orphan <name>`**：创建没有父提交历史的 unborn 分支，并把 `HEAD` 切到 `refs/heads/<name>`，但此时尚不创建分支 ref。索引和工作树会保留上一分支的状态，所以 orphan 分支上的首个用户提交会把保留的索引写成无 parent 的 root commit。切换前工作树必须干净；如果同名分支已存在，命令会 fail-closed 拒绝，而不是删除重建。
+**`--orphan <name>`**：创建没有父提交历史的 unborn 分支，并把 `HEAD` 切到 `refs/heads/<name>`，但此时尚不创建分支 ref。
+与 Git 一致，switch --orphan clears the index and removes tracked worktree files（而 `checkout --orphan` 仍保留索引和工作树），新分支的首个用户提交只包含新暂存的文件。
+配合 `-f` / `--discard-changes` 时，switch --discard-changes --orphan clears tracked changes and keeps untracked files（删除前先在 `.libra/switch-orphan-recovery/` 记录受控上限 512 MiB 的恢复快照，中途失败时自动恢复脏字节与原索引）。
+未带 `--discard-changes` 时切换前工作树必须干净；第一段为 `.libra` 的路径、符号链接祖先、非空 gitlink 目录与已有同名分支均会 fail-closed 拒绝。
 
 ```bash
 libra switch --orphan fresh-start      # 创建 unborn 分支；首个提交无 parent

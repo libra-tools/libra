@@ -62,7 +62,7 @@ pub struct SwitchArgs {
     #[clap(long, short = 'C', group = "sub")]
     pub force_create: Option<String>,
 
-    /// Create a new unborn orphan branch with no parents, preserving index/worktree state
+    /// Create a new unborn orphan branch with no parents, clearing the index and tracked worktree files
     #[clap(long, group = "sub")]
     pub orphan: Option<String>,
 
@@ -1325,6 +1325,862 @@ async fn switch_to_tracked_remote_branch(
     })
 }
 
+const MAX_ORPHAN_RECOVERY_BYTES: u64 = 512 * 1024 * 1024;
+const ORPHAN_RECOVERY_DIR_NAME: &str = "switch-orphan-recovery";
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+enum OrphanCapturedEntryKind {
+    Missing,
+    File {
+        blob_file: String,
+        mode: Option<u32>,
+    },
+    Symlink {
+        target: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct OrphanCapturedEntry {
+    path: String,
+    kind: OrphanCapturedEntryKind,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct OrphanRecoveryManifest {
+    previous_branch: Option<String>,
+    previous_commit: Option<String>,
+    index_existed: bool,
+    entries: Vec<OrphanCapturedEntry>,
+}
+
+struct OrphanRecoveryRecord {
+    dir: std::path::PathBuf,
+    entries: Vec<OrphanCapturedEntry>,
+}
+
+fn validate_orphan_tracked_path(rel_path: &str) -> Result<(), SwitchError> {
+    use std::path::{Component, Path};
+
+    let mut components = Path::new(rel_path).components();
+    let Some(first) = components.next() else {
+        return Err(SwitchError::DelegatedCli(
+            CliError::fatal("refusing to clear empty tracked path in index")
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+        ));
+    };
+    let Component::Normal(first_seg) = first else {
+        return Err(SwitchError::DelegatedCli(
+            CliError::fatal(format!(
+                "refusing to clear unsafe tracked path '{rel_path}'"
+            ))
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+        ));
+    };
+    if first_seg.to_string_lossy().eq_ignore_ascii_case(".libra") {
+        return Err(SwitchError::DelegatedCli(
+            CliError::fatal(format!(
+                "refusing to clear tracked path inside repository metadata directory: '{rel_path}'"
+            ))
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+        ));
+    }
+    for comp in components {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(SwitchError::DelegatedCli(
+                CliError::fatal(format!(
+                    "refusing to clear unsafe tracked path '{rel_path}'"
+                ))
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_no_symlink_ancestor(workdir: &std::path::Path, rel_path: &str) -> Result<(), SwitchError> {
+    use std::{
+        fs, io,
+        path::{Component, Path, PathBuf},
+    };
+
+    let comps: Vec<_> = Path::new(rel_path)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
+    if comps.len() <= 1 {
+        return Ok(());
+    }
+    let mut cur = workdir.to_path_buf();
+    let mut rel = PathBuf::new();
+    for seg in &comps[..comps.len() - 1] {
+        cur.push(seg);
+        rel.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SwitchError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "refusing to traverse symbolic link ancestor '{}' while clearing '{}'",
+                            rel.display(),
+                            rel_path
+                        ))
+                        .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(SwitchError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "failed to inspect ancestor '{}' of '{}': {err}",
+                        rel.display(),
+                        rel_path
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_orphan_delete_targets(
+    workdir: &std::path::Path,
+    index: &Index,
+) -> Result<Vec<String>, SwitchError> {
+    use std::{fs, io};
+
+    let mut targets = Vec::new();
+    for entry in index.tracked_entries(0) {
+        validate_orphan_tracked_path(&entry.name)?;
+        check_no_symlink_ancestor(workdir, &entry.name)?;
+
+        let abs = workdir.join(&entry.name);
+        if entry.mode == 0o160000 {
+            match fs::symlink_metadata(&abs) {
+                Ok(meta) if meta.file_type().is_dir() => {
+                    let mut dir_entries = fs::read_dir(&abs).map_err(|err| {
+                        SwitchError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "failed to inspect gitlink directory '{}': {err}",
+                                entry.name
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                        )
+                    })?;
+                    if dir_entries.next().is_some() {
+                        return Err(SwitchError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "refusing to remove non-empty gitlink directory '{}'",
+                                entry.name
+                            ))
+                            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                            .with_hint(
+                                "move or remove nested files inside the gitlink directory before retrying",
+                            ),
+                        ));
+                    }
+                    // Empty gitlink directory: exclude from file deletion set per ADR-I1045-01.
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Ok(_) => {
+                    // Non-directory entry at gitlink path: safe to remove as file/symlink.
+                }
+                Err(err) => {
+                    return Err(SwitchError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "failed to inspect gitlink path '{}': {err}",
+                            entry.name
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                    ));
+                }
+            }
+        }
+
+        targets.push(entry.name.clone());
+    }
+    targets.sort();
+    targets.dedup();
+    Ok(targets)
+}
+
+fn sync_file_if_enabled(path: &std::path::Path) -> std::io::Result<()> {
+    if crate::utils::atomic_write::sync_data_enabled() {
+        let file = std::fs::File::open(path)?;
+        file.sync_data()?;
+    }
+    Ok(())
+}
+
+fn sync_parent_dir_if_enabled(path: &std::path::Path) -> std::io::Result<()> {
+    if crate::utils::atomic_write::sync_data_enabled()
+        && let Some(parent) = path.parent()
+    {
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = parent;
+        }
+    }
+    Ok(())
+}
+
+fn publish_empty_index_atomically(index_path: &std::path::Path) -> std::io::Result<()> {
+    let mut tmp_os = index_path.as_os_str().to_os_string();
+    tmp_os.push(".orphan.tmp");
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+
+    let empty = Index::new();
+    if let Err(err) = empty.save(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(std::io::Error::other(format!(
+            "failed to write temporary empty index '{}': {err}",
+            tmp_path.display()
+        )));
+    }
+    if let Err(err) = sync_file_if_enabled(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, index_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    sync_parent_dir_if_enabled(index_path)?;
+    Ok(())
+}
+
+fn restore_original_index_bytes(
+    index_path: &std::path::Path,
+    orig_index_bytes: Option<&[u8]>,
+) -> std::io::Result<()> {
+    match orig_index_bytes {
+        Some(bytes) => crate::utils::atomic_write::write_atomic(
+            index_path,
+            bytes,
+            crate::utils::atomic_write::sync_data_enabled(),
+        ),
+        None => match std::fs::remove_file(index_path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
+}
+
+fn write_orphan_recovery_record(
+    storage_dir: &std::path::Path,
+    workdir: &std::path::Path,
+    delete_targets: &[String],
+    orig_index_bytes: Option<&[u8]>,
+    previous_branch: Option<&str>,
+    previous_commit: Option<&str>,
+) -> Result<OrphanRecoveryRecord, SwitchError> {
+    use std::{fs, io};
+
+    let base_dir = storage_dir.join(ORPHAN_RECOVERY_DIR_NAME);
+    let run_id = format!(
+        "run-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let run_dir = base_dir.join(run_id);
+    let files_dir = run_dir.join("files");
+
+    let fail_cleanup = |dir: &std::path::Path, msg: String| -> SwitchError {
+        let _ = fs::remove_dir_all(dir);
+        SwitchError::DelegatedCli(
+            CliError::fatal(msg).with_stable_code(StableErrorCode::IoWriteFailed),
+        )
+    };
+
+    fs::create_dir_all(&files_dir).map_err(|err| {
+        SwitchError::DelegatedCli(
+            CliError::fatal(format!(
+                "failed to create orphan recovery directory '{}': {err}",
+                files_dir.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed),
+        )
+    })?;
+
+    if let Some(bytes) = orig_index_bytes {
+        let orig_idx_path = run_dir.join("index.orig");
+        if let Err(err) =
+            fs::write(&orig_idx_path, bytes).and_then(|()| sync_file_if_enabled(&orig_idx_path))
+        {
+            return Err(fail_cleanup(
+                &run_dir,
+                format!("failed to persist original index snapshot: {err}"),
+            ));
+        }
+    }
+
+    let mut total_bytes: u64 = 0;
+    let mut entries = Vec::with_capacity(delete_targets.len());
+
+    for (idx, rel_path) in delete_targets.iter().enumerate() {
+        let abs = workdir.join(rel_path);
+        match fs::symlink_metadata(&abs) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                entries.push(OrphanCapturedEntry {
+                    path: rel_path.clone(),
+                    kind: OrphanCapturedEntryKind::Missing,
+                });
+            }
+            Err(err) => {
+                return Err(fail_cleanup(
+                    &run_dir,
+                    format!("failed to inspect '{rel_path}' for recovery snapshot: {err}"),
+                ));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = match fs::read_link(&abs) {
+                    Ok(t) => t.to_string_lossy().into_owned(),
+                    Err(err) => {
+                        return Err(fail_cleanup(
+                            &run_dir,
+                            format!("failed to read symlink '{rel_path}' for recovery: {err}"),
+                        ));
+                    }
+                };
+                total_bytes = total_bytes.saturating_add(target.len() as u64);
+                if total_bytes > MAX_ORPHAN_RECOVERY_BYTES {
+                    return Err(fail_cleanup(
+                        &run_dir,
+                        format!(
+                            "orphan recovery snapshot exceeded the {MAX_ORPHAN_RECOVERY_BYTES}-byte limit"
+                        ),
+                    ));
+                }
+                entries.push(OrphanCapturedEntry {
+                    path: rel_path.clone(),
+                    kind: OrphanCapturedEntryKind::Symlink { target },
+                });
+            }
+            Ok(meta) => {
+                let bytes = match fs::read(&abs) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        return Err(fail_cleanup(
+                            &run_dir,
+                            format!("failed to read '{rel_path}' for recovery snapshot: {err}"),
+                        ));
+                    }
+                };
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                if total_bytes > MAX_ORPHAN_RECOVERY_BYTES {
+                    return Err(fail_cleanup(
+                        &run_dir,
+                        format!(
+                            "orphan recovery snapshot exceeded the {MAX_ORPHAN_RECOVERY_BYTES}-byte limit"
+                        ),
+                    ));
+                }
+                let blob_file = format!("{idx}.bin");
+                let dest = files_dir.join(&blob_file);
+                if let Err(err) =
+                    fs::write(&dest, &bytes).and_then(|()| sync_file_if_enabled(&dest))
+                {
+                    return Err(fail_cleanup(
+                        &run_dir,
+                        format!("failed to write recovery bytes for '{rel_path}': {err}"),
+                    ));
+                }
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    Some(meta.permissions().mode())
+                };
+                #[cfg(not(unix))]
+                let mode = {
+                    let _ = meta;
+                    None
+                };
+                entries.push(OrphanCapturedEntry {
+                    path: rel_path.clone(),
+                    kind: OrphanCapturedEntryKind::File { blob_file, mode },
+                });
+            }
+        }
+    }
+
+    let manifest = OrphanRecoveryManifest {
+        previous_branch: previous_branch.map(str::to_string),
+        previous_commit: previous_commit.map(str::to_string),
+        index_existed: orig_index_bytes.is_some(),
+        entries: entries.clone(),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| {
+        fail_cleanup(
+            &run_dir,
+            format!("failed to serialize orphan recovery manifest: {err}"),
+        )
+    })?;
+    let manifest_path = run_dir.join("manifest.json");
+    if let Err(err) = fs::write(&manifest_path, &manifest_bytes)
+        .and_then(|()| sync_file_if_enabled(&manifest_path))
+    {
+        return Err(fail_cleanup(
+            &run_dir,
+            format!("failed to write orphan recovery manifest: {err}"),
+        ));
+    }
+    let _ = sync_parent_dir_if_enabled(&manifest_path);
+
+    Ok(OrphanRecoveryRecord {
+        dir: run_dir,
+        entries,
+    })
+}
+
+fn restore_worktree_from_recovery_record(
+    workdir: &std::path::Path,
+    record: &OrphanRecoveryRecord,
+    indices_to_restore: &[usize],
+) -> Result<(), String> {
+    use std::fs;
+
+    let files_dir = record.dir.join("files");
+    for &idx in indices_to_restore {
+        let Some(entry) = record.entries.get(idx) else {
+            continue;
+        };
+        let abs = workdir.join(&entry.path);
+        match &entry.kind {
+            OrphanCapturedEntryKind::Missing => {}
+            OrphanCapturedEntryKind::File { blob_file, mode } => {
+                if let Some(parent) = abs.parent() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        format!("failed to recreate parent dir for '{}': {err}", entry.path)
+                    })?;
+                }
+                let bytes = fs::read(files_dir.join(blob_file)).map_err(|err| {
+                    format!("failed to read recovery blob for '{}': {err}", entry.path)
+                })?;
+                fs::write(&abs, &bytes)
+                    .map_err(|err| format!("failed to restore '{}': {err}", entry.path))?;
+                #[cfg(unix)]
+                if let Some(bits) = mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&abs, fs::Permissions::from_mode(*bits));
+                }
+                #[cfg(not(unix))]
+                let _ = mode;
+            }
+            OrphanCapturedEntryKind::Symlink { target } => {
+                if let Some(parent) = abs.parent() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        format!("failed to recreate parent dir for '{}': {err}", entry.path)
+                    })?;
+                }
+                #[cfg(unix)]
+                {
+                    let _ = fs::remove_file(&abs);
+                    std::os::unix::fs::symlink(target, &abs).map_err(|err| {
+                        format!("failed to restore symlink '{}': {err}", entry.path)
+                    })?;
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = target;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_empty_parent_dirs(workdir: &std::path::Path, file_abs: &std::path::Path) {
+    let mut cur = file_abs.parent();
+    while let Some(dir) = cur {
+        if dir == workdir || !dir.starts_with(workdir) {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+enum CleanStagedKind {
+    Renamed {
+        staged: std::path::PathBuf,
+    },
+    CopiedFile {
+        staged: std::path::PathBuf,
+        modified: Option<std::time::SystemTime>,
+    },
+    Symlink {
+        target: std::path::PathBuf,
+        #[cfg(windows)]
+        is_dir: bool,
+    },
+}
+
+/// Lossless same-filesystem staging dir for non-force `switch --orphan`
+/// rollback. Moving clean files here with `fs::rename` is O(1) zero-copy,
+/// imposes no size cap, and preserves materialized LFS payloads, CRLF bytes,
+/// symlinks, modes, and mtimes byte-for-byte. On cross-device (`EXDEV`)
+/// layouts, regular files preserve their modification time via
+/// `File::set_modified` and symlinks record their raw link target without
+/// ever following the link.
+struct CleanOrphanRollbackStaging {
+    dir: std::path::PathBuf,
+    moved: Vec<(String, CleanStagedKind)>,
+}
+
+impl CleanOrphanRollbackStaging {
+    fn create(storage_dir: &std::path::Path) -> Result<Self, SwitchError> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = storage_dir
+            .join("switch-orphan-staging")
+            .join(format!("{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            SwitchError::DelegatedCli(
+                CliError::fatal(format!(
+                    "failed to create orphan rollback staging dir '{}': {err}",
+                    dir.display()
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+            )
+        })?;
+        Ok(Self {
+            dir,
+            moved: Vec::new(),
+        })
+    }
+
+    fn stage_remove(
+        &mut self,
+        idx: usize,
+        rel_path: &str,
+        abs: &std::path::Path,
+    ) -> std::io::Result<bool> {
+        use std::{fs, io};
+
+        let staged = self.dir.join(format!("{idx:08}.entry"));
+        match fs::rename(abs, &staged) {
+            Ok(()) => {
+                self.moved
+                    .push((rel_path.to_string(), CleanStagedKind::Renamed { staged }));
+                Ok(true)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) if is_cross_device_link(&err) => {
+                // Cross-device fallback (e.g. separate `.libra` mount): inspect
+                // without following symlinks and preserve link target / mtime.
+                let meta = fs::symlink_metadata(abs)?;
+                if meta.file_type().is_symlink() {
+                    let target = fs::read_link(abs)?;
+                    #[cfg(windows)]
+                    let is_dir = {
+                        use std::os::windows::fs::MetadataExt;
+                        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+                        (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+                    };
+                    fs::remove_file(abs)?;
+                    self.moved.push((
+                        rel_path.to_string(),
+                        CleanStagedKind::Symlink {
+                            target,
+                            #[cfg(windows)]
+                            is_dir,
+                        },
+                    ));
+                } else {
+                    let modified = meta.modified().ok();
+                    fs::copy(abs, &staged)?;
+                    fs::remove_file(abs)?;
+                    self.moved.push((
+                        rel_path.to_string(),
+                        CleanStagedKind::CopiedFile { staged, modified },
+                    ));
+                }
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn restore_all(&self, workdir: &std::path::Path) -> Result<(), String> {
+        use std::fs;
+
+        for (rel_path, kind) in self.moved.iter().rev() {
+            let abs = workdir.join(rel_path);
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    format!("failed to recreate parent dir for '{rel_path}': {err}")
+                })?;
+            }
+            match kind {
+                CleanStagedKind::Renamed { staged } => {
+                    fs::rename(staged, &abs)
+                        .map_err(|err| format!("failed to restore '{rel_path}': {err}"))?;
+                }
+                CleanStagedKind::CopiedFile { staged, modified } => {
+                    fs::copy(staged, &abs)
+                        .map_err(|err| format!("failed to restore '{rel_path}': {err}"))?;
+                    if let Some(mtime) = modified {
+                        let file =
+                            fs::OpenOptions::new()
+                                .write(true)
+                                .open(&abs)
+                                .map_err(|err| {
+                                    format!("failed to open restored '{rel_path}' for mtime: {err}")
+                                })?;
+                        file.set_modified(*mtime).map_err(|err| {
+                            format!("failed to restore mtime for '{rel_path}': {err}")
+                        })?;
+                    }
+                    let _ = fs::remove_file(staged);
+                }
+                CleanStagedKind::Symlink {
+                    target,
+                    #[cfg(windows)]
+                    is_dir,
+                } => {
+                    let _ = fs::remove_file(&abs);
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::symlink(target, &abs).map_err(|err| {
+                            format!("failed to restore symlink '{rel_path}': {err}")
+                        })?;
+                    }
+                    #[cfg(windows)]
+                    {
+                        let res = if *is_dir {
+                            std::os::windows::fs::symlink_dir(target, &abs)
+                        } else {
+                            std::os::windows::fs::symlink_file(target, &abs)
+                        };
+                        res.map_err(|err| {
+                            format!("failed to restore symlink '{rel_path}': {err}")
+                        })?;
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    {
+                        let _ = target;
+                        return Err(format!(
+                            "symlink rollback is unsupported on this platform for '{rel_path}'"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup(&self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn is_cross_device_link(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::EXDEV)
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_NOT_SAME_DEVICE = 17
+        err.raw_os_error() == Some(17)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+async fn execute_orphan_clear_and_head_publish<F, Fut>(
+    workdir: &std::path::Path,
+    index_path: &std::path::Path,
+    delete_targets: &[String],
+    orig_index_bytes: Option<&[u8]>,
+    mut clean_staging: Option<CleanOrphanRollbackStaging>,
+    recovery_record: Option<OrphanRecoveryRecord>,
+    publish_head: F,
+) -> Result<(), SwitchError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), SwitchError>>,
+{
+    use std::{fs, io};
+
+    let mut deleted_indices: Vec<usize> = Vec::new();
+    for (idx, rel_path) in delete_targets.iter().enumerate() {
+        let abs = workdir.join(rel_path);
+        let remove_res: io::Result<bool> = if let Some(ref mut staging) = clean_staging {
+            staging.stage_remove(idx, rel_path, &abs)
+        } else {
+            match fs::remove_file(&abs) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(err),
+            }
+        };
+        match remove_res {
+            Ok(true) => {
+                deleted_indices.push(idx);
+                prune_empty_parent_dirs(workdir, &abs);
+            }
+            Ok(false) => {
+                // Already deleted on disk; treat as deleted per ADR-I1045-01.
+            }
+            Err(err) => {
+                let delete_msg = format!("failed to remove tracked file '{rel_path}': {err}");
+                if let Some(ref record) = recovery_record {
+                    match restore_worktree_from_recovery_record(workdir, record, &deleted_indices) {
+                        Ok(()) => {
+                            let _ = fs::remove_dir_all(&record.dir);
+                            return Err(SwitchError::DelegatedCli(
+                                CliError::fatal(delete_msg)
+                                    .with_stable_code(StableErrorCode::IoWriteFailed),
+                            ));
+                        }
+                        Err(restore_err) => {
+                            return Err(SwitchError::DelegatedCli(
+                                CliError::fatal(format!(
+                                    "{delete_msg}; rollback failed ({restore_err}); recovery data kept at '{}'",
+                                    record.dir.display()
+                                ))
+                                .with_stable_code(StableErrorCode::IoWriteFailed),
+                            ));
+                        }
+                    }
+                } else if let Some(ref staging) = clean_staging {
+                    match staging.restore_all(workdir) {
+                        Ok(()) => {
+                            staging.cleanup();
+                        }
+                        Err(restore_err) => {
+                            return Err(SwitchError::DelegatedCli(
+                                CliError::fatal(format!(
+                                    "{delete_msg}; rollback failed ({restore_err}); staged files kept at '{}'",
+                                    staging.dir.display()
+                                ))
+                                .with_stable_code(StableErrorCode::IoWriteFailed),
+                            ));
+                        }
+                    }
+                }
+                return Err(SwitchError::DelegatedCli(
+                    CliError::fatal(delete_msg).with_stable_code(StableErrorCode::IoWriteFailed),
+                ));
+            }
+        }
+    }
+
+    if let Err(err) = publish_empty_index_atomically(index_path) {
+        let idx_msg = format!("failed to publish empty index for orphan switch: {err}");
+        if let Some(ref record) = recovery_record {
+            match restore_worktree_from_recovery_record(workdir, record, &deleted_indices) {
+                Ok(()) => {
+                    let _ = fs::remove_dir_all(&record.dir);
+                    return Err(SwitchError::DelegatedCli(
+                        CliError::fatal(idx_msg).with_stable_code(StableErrorCode::IoWriteFailed),
+                    ));
+                }
+                Err(restore_err) => {
+                    return Err(SwitchError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "{idx_msg}; rollback failed ({restore_err}); recovery data kept at '{}'",
+                            record.dir.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoWriteFailed),
+                    ));
+                }
+            }
+        } else if let Some(ref staging) = clean_staging {
+            match staging.restore_all(workdir) {
+                Ok(()) => {
+                    staging.cleanup();
+                }
+                Err(restore_err) => {
+                    return Err(SwitchError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "{idx_msg}; rollback failed ({restore_err}); staged files kept at '{}'",
+                            staging.dir.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoWriteFailed),
+                    ));
+                }
+            }
+        }
+        return Err(SwitchError::DelegatedCli(
+            CliError::fatal(idx_msg).with_stable_code(StableErrorCode::IoWriteFailed),
+        ));
+    }
+
+    if let Err(head_err) = publish_head().await {
+        let mut rollback_errors: Vec<String> = Vec::new();
+        if let Err(idx_restore_err) = restore_original_index_bytes(index_path, orig_index_bytes) {
+            rollback_errors.push(format!("index restore failed: {idx_restore_err}"));
+        }
+        if let Some(ref record) = recovery_record {
+            if let Err(wt_restore_err) =
+                restore_worktree_from_recovery_record(workdir, record, &deleted_indices)
+            {
+                rollback_errors.push(format!(
+                    "worktree restore failed ({wt_restore_err}); recovery data kept at '{}'",
+                    record.dir.display()
+                ));
+            } else if rollback_errors.is_empty() {
+                let _ = fs::remove_dir_all(&record.dir);
+            }
+        } else if let Some(ref staging) = clean_staging {
+            if let Err(wt_restore_err) = staging.restore_all(workdir) {
+                rollback_errors.push(format!(
+                    "worktree restore failed ({wt_restore_err}); staged files kept at '{}'",
+                    staging.dir.display()
+                ));
+            } else if rollback_errors.is_empty() {
+                staging.cleanup();
+            }
+        }
+        if !rollback_errors.is_empty() {
+            return Err(SwitchError::DelegatedCli(
+                CliError::fatal(format!(
+                    "failed to publish orphan HEAD ({head_err}); {}",
+                    rollback_errors.join("; ")
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+            ));
+        }
+        return Err(head_err);
+    }
+
+    if let Some(record) = recovery_record {
+        let _ = fs::remove_dir_all(&record.dir);
+    }
+    if let Some(staging) = clean_staging {
+        staging.cleanup();
+    }
+
+    Ok(())
+}
+
 pub(crate) async fn switch_to_orphan_branch(
     new_branch_name: String,
     previous_branch: Option<String>,
@@ -1363,14 +2219,80 @@ pub(crate) async fn switch_to_orphan_branch(
             .with_hint("choose a different orphan branch name"),
         ));
     }
-    // `checkout --orphan` never switches the working tree, so Git carries the
-    // dirty state over untouched (and `-f` is irrelevant there). `switch
-    // --orphan` DOES reset the index/worktree to empty, so it keeps Git's
-    // clean-tree requirement — unless `-f` discards the changes (issue #522).
-    if !matches!(navigation_command, NavigationCommand::Checkout) && !force {
-        ensure_clean_status(output).await?;
+
+    if matches!(navigation_command, NavigationCommand::Checkout) {
+        // `checkout --orphan` preserves the index and working tree untouched.
+        switch_head_to_unborn_branch(&new_branch_name, navigation_command).await?;
+    } else {
+        // `switch --orphan` clears the index and removes tracked worktree files
+        // per ADR-I1045-01; without `--discard-changes`/`-f`, require a clean tree.
+        if !force {
+            ensure_clean_status(output).await?;
+        }
+        let workdir = util::try_working_dir().map_err(|err| {
+            SwitchError::DelegatedCli(
+                CliError::fatal(format!("failed to locate working tree: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            )
+        })?;
+        let storage_dir = util::try_get_storage_path(None)
+            .map_err(|_| SwitchError::DelegatedCli(CliError::repo_not_found()))?;
+        let index_path = path::index();
+        let orig_index_bytes = match std::fs::read(&index_path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(SwitchError::DelegatedCli(
+                    CliError::fatal(format!("failed to read index snapshot: {err}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                ));
+            }
+        };
+        let index = if orig_index_bytes.is_some() {
+            Index::load(&index_path).map_err(|err| {
+                SwitchError::DelegatedCli(
+                    CliError::fatal(format!("failed to load index: {err}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            })?
+        } else {
+            Index::new()
+        };
+
+        let delete_targets = collect_orphan_delete_targets(&workdir, &index)?;
+        let (clean_staging, recovery_record) = if force {
+            (
+                None,
+                Some(write_orphan_recovery_record(
+                    &storage_dir,
+                    &workdir,
+                    &delete_targets,
+                    orig_index_bytes.as_deref(),
+                    previous_branch.as_deref(),
+                    previous_commit.as_deref(),
+                )?),
+            )
+        } else if !delete_targets.is_empty() {
+            (
+                Some(CleanOrphanRollbackStaging::create(&storage_dir)?),
+                None,
+            )
+        } else {
+            (None, None)
+        };
+
+        let branch_for_head = new_branch_name.clone();
+        execute_orphan_clear_and_head_publish(
+            &workdir,
+            &index_path,
+            &delete_targets,
+            orig_index_bytes.as_deref(),
+            clean_staging,
+            recovery_record,
+            || async move { switch_head_to_unborn_branch(&branch_for_head, navigation_command).await },
+        )
+        .await?;
     }
-    switch_head_to_unborn_branch(&new_branch_name, navigation_command).await?;
 
     Ok(SwitchOutput {
         previous_branch,
@@ -1981,5 +2903,51 @@ mod tests {
         assert_eq!(levenshtein("main", "main"), 0);
         assert_eq!(levenshtein("main", "maim"), 1);
         assert_eq!(levenshtein("feature", "featur"), 1);
+    }
+
+    #[tokio::test]
+    async fn orphan_head_publish_failure_restores_index() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let workdir = tmp.path();
+        let libra_dir = workdir.join(".libra");
+        std::fs::create_dir_all(&libra_dir).expect("create .libra");
+        let index_path = libra_dir.join("index");
+
+        // Build a non-empty index file and write a tracked file on disk.
+        let mut index = Index::new();
+        let tracked = workdir.join("first.t");
+        std::fs::write(&tracked, b"hello orphan\n").expect("write tracked file");
+        let hash = ObjectHash::from_bytes(&[0x11; 20]).expect("dummy oid");
+        let entry = git_internal::internal::index::IndexEntry::new_from_blob(
+            "first.t".to_string(),
+            hash,
+            13,
+        );
+        index.add(entry);
+        index.save(&index_path).expect("save original index");
+        let orig_bytes = std::fs::read(&index_path).expect("read original index bytes");
+
+        let delete_targets = vec!["first.t".to_string()];
+        let err = execute_orphan_clear_and_head_publish(
+            workdir,
+            &index_path,
+            &delete_targets,
+            Some(&orig_bytes),
+            None,
+            None,
+            || async { Err(SwitchError::HeadUpdate("injected HEAD failure".to_string())) },
+        )
+        .await
+        .expect_err("injected HEAD failure must return error");
+        assert!(
+            err.to_string().contains("injected HEAD failure"),
+            "unexpected error: {err}"
+        );
+
+        let restored_bytes = std::fs::read(&index_path).expect("read restored index bytes");
+        assert_eq!(
+            restored_bytes, orig_bytes,
+            "HEAD publish failure must restore original index bytes byte-for-byte"
+        );
     }
 }

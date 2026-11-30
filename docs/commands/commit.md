@@ -809,15 +809,15 @@ and (2) it enables AI agents (which generate commit messages programmatically) t
 their output without external tooling. The flag is opt-in rather than mandatory, respecting
 teams that use different commit message conventions.
 
-### Vault signing by default instead of manual GPG setup
+### Built-in vault key ready for opt-in signing
 
 In Git, commit signing requires configuring `user.signingkey`, `gpg.program`, and
 `commit.gpgSign` -- a multi-step process that most developers skip. Libra's vault
-automatically generates and manages a PGP signing key at repository initialization, so
-commits are signed by default with zero configuration. This makes signed commits the norm
-rather than the exception, improving supply-chain security for the entire ecosystem. Users
-can use `commit.gpgSign` for a Git-compatible scoped default; when it is unset,
-`vault.signing` remains the Libra default.
+automatically generates and manages a PGP signing key at repository initialization, while
+leaving commit signing disabled by default (`vault.signing` unset, matching Git's unsigned
+default). Users can opt in via `commit.gpgSign=true`, explicit `vault.signing=true`, or
+per-commit `-S`/`--gpg-sign` (precedence: last CLI signing flag > `commit.gpgSign` >
+explicit `vault.signing=true` > unsigned).
 
 ### `--disable-pre` flag
 

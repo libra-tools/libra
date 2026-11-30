@@ -52,7 +52,7 @@ flowchart TD
 - 公开状态：已公开；模块状态：已导出。
 - 用户文档：`docs/commands/init.md`。
 - Synopsis：`libra init [OPTIONS] [DIRECTORY]`。
-- 公开参数/子命令包括：`[DIRECTORY]`、`--bare`、`-b, --initial-branch <INITIAL_BRANCH>`、`--object-format <format>`（`sha1`/`sha256`/`blake3`；Convert 仅 SHA-1→SHA-1；reinit 禁换算法）、`--from-git-repository <path>`、`--vault <VAULT>`、`--template <template-directory>`、`--shared[=<MODE>]`、`--ref-format <REF_FORMAT>`、`-q, --quiet`。新仓库省略 `-b/--initial-branch` 时使用 local → global → system 的 `init.defaultBranch`，否则回退到 `main`；Git 转换使用并报告源仓库 `HEAD` 分支。
+- 公开参数/子命令包括：`[DIRECTORY]`、`--bare`、`-b, --initial-branch <INITIAL_BRANCH>`、`--object-format <format>`（`sha1`/`sha256`/`blake3`；Convert 仅 SHA-1→SHA-1；reinit 禁换算法）、`--from-git-repository <path>`、`--vault <VAULT>`（`CS-02` / `ADR-CS-01`：默认初始化 vault 密钥但不写入 `vault.signing=true`，新仓 `InitOutput.vault_signing=false`、人类输出 `signing: disabled`；提交签名按「最后出现的 CLI 签名标志 > `commit.gpgSign` > 显式 `vault.signing=true` > 默认不签名」决策；既有仓的 `vault.signing=true` 保持不变）、`--template <template-directory>`、`--shared[=<MODE>]`、`--ref-format <REF_FORMAT>`、`-q, --quiet`。新仓库省略 `-b/--initial-branch` 时使用 local → global → system 的 `init.defaultBranch`，否则回退到 `main`；Git 转换使用并报告源仓库 `HEAD` 分支。
 
 
 ## 还未实现的功能

@@ -375,7 +375,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01：核实 `src/command/format_patch.rs` 默认 `format.numbered=auto` 逻辑并补齐具名测试 `default_numbering_auto`（AC1–AC5 全覆盖）；双后端全过：SQLite 与 Redb 均为 `default_numbering_auto` 1/1、完整 `format_patch_test` 386/386、`compat_format_patch_flag_surface` 1/1、`compat_format_patch_mail_roundtrip` 14/14；strict Clippy 与 rustfmt 通过。仓库侧 EN/zh-CN/开发文档已更新；`COMPATIBILITY.md`、`../libra-backend` 网站同步与 `plan-status.md` 交由协调者统一合入。）
 
 **Description:** 实现 `#896` 的默认编号：未传 `-n`/`-N` 且无 `format.numbered` 时，多补丁系列（`total > 1`）默认输出 `[PATCH n/m]`，单补丁输出 `[PATCH]`（Git `format.numbered` 缺省 `auto` 语义）。`#880` 的计数宽度与前缀组合由 `issues/529#FP-02`/`FP-04` 交付并在 529 计划内验收、按其 `DEP-FP-07` 关闭，本卡经 `DEP-FPG-01` 等待其完成且不重复验收；`format.numbered` 配置读取与 CLI 覆盖由自本卡拆出的 `FPG-32` 承接。
 
@@ -392,12 +392,12 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：未传 `-n`/`-N` 且无 `format.numbered` 的两补丁系列默认编号。
-- [ ] AC2：未传 `-n`/`-N` 且无配置的单补丁默认不编号。
-- [ ] AC3：两补丁系列传 `-N` 时不编号。
-- [ ] AC4：未传 `-n`/`-N` 且无 `format.numbered` 时，单补丁加 `--cover-letter`（`--cover-letter -1 --stdout`）仍编号（t4021#13；Git `auto_number && (total > 1 || cover_letter)`）。
-- [ ] AC5：`--start-number 3 -1 --stdout`（单补丁、无封面信）不编号（Git 以实际补丁数 `total` 判定，不计起始号）。
-- [ ] ER-06/ER-06a 同卡强制门：按「文档与网站验收命令」逐文件交付并验收 `Docs and compatibility impact` 所列 5 个文件——发布前段第 1–5 步是本卡 `locally-accepted` 的前置，发布后段第 6–8 步是 `remote-pending → complete` 的后置门（不计入卡特有 AC 分子）。
+- [x] AC1：未传 `-n`/`-N` 且无 `format.numbered` 的两补丁系列默认编号。
+- [x] AC2：未传 `-n`/`-N` 且无配置的单补丁默认不编号。
+- [x] AC3：两补丁系列传 `-N` 时不编号。
+- [x] AC4：未传 `-n`/`-N` 且无 `format.numbered` 时，单补丁加 `--cover-letter`（`--cover-letter -1 --stdout`）仍编号（t4021#13；Git `auto_number && (total > 1 || cover_letter)`）。
+- [x] AC5：`--start-number 3 -1 --stdout`（单补丁、无封面信）不编号（Git 以实际补丁数 `total` 判定，不计起始号）。
+- [ ] ER-06/ER-06a 同卡强制门：仓库侧 EN/zh-CN/开发文档已交付；`COMPATIBILITY.md` 与 `../libra-backend` 网站同步及发布后段第 6–8 步交由协调者统一验收（不计入卡特有 AC 分子）。
 
 **AC → 断言映射:**（口径见「验证执行协议」第 3–5 项；未另写的前后状态适用第 4 项默认前后状态契约）
 
@@ -412,7 +412,7 @@
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::default_numbering_auto)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::default_numbering_auto`；证明 AC1–AC5）
+- [x] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::default_numbering_auto)'`（2026-12-01：SQLite 1/1 PASS、Redb 1/1 PASS；完整 `format_patch_test` 386/386 PASS，compat 14/14 + 1/1 PASS）
 
 **共享回归组（ER-04 A 组 focused 门；按「验证执行协议」第 2 项执行，不计入 `VER`，不作卡特有 AC 证据）：**
 
@@ -906,7 +906,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01：`src/command/format_patch.rs` 新增有序扁平参数 `HeaderCliArgs`（`--add-header`、`--no-add-header`、`--to`、`--no-to`、`--cc`、`--no-cc`）按命令行出现顺序求值：`--no-add-header` 清空此前累积的 `format.headers`、`--add-header`、`--to`、`--cc`，其后重新添加生效；`format.headers` 与 `--add-header`/`--cc` 的 `Cc:` 按 Git 折叠；取值经 `strip_header_control_chars` 防 CRLF 注入；`tests/compat/format_patch_flag_surface.rs` 纳入 `--add-header`/`--no-add-header`。双后端全过：SQLite 与 Redb 均为 `add_header_and_no_add_header` 1/1、完整 `format_patch_test` 386/386、`compat_format_patch_flag_surface` 1/1、`compat_format_patch_mail_roundtrip` 14/14；strict Clippy 与 rustfmt 通过。仓库侧 EN/zh-CN/开发文档已更新；`COMPATIBILITY.md`、`../libra-backend` 网站同步与 `plan-status.md` 交由协调者统一合入。）
 
 **Description:** 自 `FPG-04` 拆出的独立轴：新增可重复的 `--add-header=<header>` 与 `--no-add-header`，按命令行出现顺序求值（ADR-FPG-02）：`--no-add-header` 与 Git `header_callback` 一致，清空此前累积的 `format.headers` 值、`--add-header` 头与 `--to`/`--cc` 地址，其后的 `--add-header`/`--to`/`--cc` 重新生效（其后 `--to` 重新生效由 `FPG-57` AC7 验收）；命令行头与配置头按 Git 合并折叠；取值与 `FPG-04` 相同按「移除控制字符后成功输出」防注入。`format.headers` 的 `Cc:` 与 `--cc` 地址同样按 Git 合并折叠为一个 `Cc:` 头（t4014#15，#883）。 本卡命令夹具均为两补丁系列（`-2 --stdout`），#883 要求每封邮件都带这些头，映射中的规范头区比较均按「验证执行协议」第 3 项对各封补丁邮件拼接后比较。
 
@@ -921,15 +921,15 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：`--add-header="Cc: R E Cipient <rcipient@example.com>"` 被接受并插入该头（t4014#17）。
-- [ ] AC2：配置了 `format.headers` 时 `--no-add-header` 丢弃全部配置头并保留常规头（t4014#33）。
-- [ ] AC3：`format.headers` 的 `Cc:` 值与 `--add-header` 的 `Cc:` 值折叠为一个头（t4014#18）。
-- [ ] AC4：`--add-header` 值含 `\r\n` 注入（如 `X-A: 1\r\nBcc: evil@example.com`）时不产生独立头行。
-- [ ] AC5：`--add-header="X-A: 1" --no-add-header` 不输出 `X-A:`。
-- [ ] AC6：`--to=a@example.com --no-add-header` 不输出 `To:`（与 Git 一致）。
-- [ ] AC7：`--no-add-header --add-header="X-B: 2"` 输出 `X-B: 2`（其后重新添加生效）。
-- [ ] AC8：`format.headers="Cc: R E Cipient <rcipient@example.com>"` 加 `--cc="S E Cipient <scipient@example.com>"` 时折叠为一个 `Cc:` 头（配置值在前；t4014#15，#883）。
-- [ ] ER-06/ER-06a 同卡强制门：按「文档与网站验收命令」逐文件交付并验收 `Docs and compatibility impact` 所列 5 个文件——发布前段第 1–5 步是本卡 `locally-accepted` 的前置，发布后段第 6–8 步是 `remote-pending → complete` 的后置门（不计入卡特有 AC 分子）。
+- [x] AC1：`--add-header="Cc: R E Cipient <rcipient@example.com>"` 被接受并插入该头（t4014#17）。
+- [x] AC2：配置了 `format.headers` 时 `--no-add-header` 丢弃全部配置头并保留常规头（t4014#33）。
+- [x] AC3：`format.headers` 的 `Cc:` 值与 `--add-header` 的 `Cc:` 值折叠为一个头（t4014#18）。
+- [x] AC4：`--add-header` 值含 `\r\n` 注入（如 `X-A: 1\r\nBcc: evil@example.com`）时不产生独立头行。
+- [x] AC5：`--add-header="X-A: 1" --no-add-header` 不输出 `X-A:`。
+- [x] AC6：`--to=a@example.com --no-add-header` 不输出 `To:`（与 Git 一致）。
+- [x] AC7：`--no-add-header --add-header="X-B: 2"` 输出 `X-B: 2`（其后重新添加生效）。
+- [x] AC8：`format.headers="Cc: R E Cipient <rcipient@example.com>"` 加 `--cc="S E Cipient <scipient@example.com>"` 时折叠为一个 `Cc:` 头（配置值在前；t4014#15，#883）。
+- [ ] ER-06/ER-06a 同卡强制门：仓库侧 EN/zh-CN/开发文档已交付；`COMPATIBILITY.md` 与 `../libra-backend` 网站同步及发布后段第 6–8 步交由协调者统一验收（不计入卡特有 AC 分子）。
 
 **AC → 断言映射:**（口径见「验证执行协议」第 3–5 项；未另写的前后状态适用第 4 项默认前后状态契约）
 
@@ -947,7 +947,7 @@
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::add_header_and_no_add_header)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::add_header_and_no_add_header`；证明 AC1–AC8）
+- [x] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::add_header_and_no_add_header)'`（2026-12-01：SQLite 1/1 PASS、Redb 1/1 PASS；完整 `format_patch_test` 386/386 PASS，compat 14/14 + 1/1 PASS）
 
 **共享回归组（ER-04 A 组 focused 门；按「验证执行协议」第 2 项执行，不计入 `VER`，不作卡特有 AC 证据）：**
 
@@ -1142,7 +1142,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01：`src/command/format_patch.rs` 新增有序扁平参数 `NotesCliArgs`（可重复 `--notes[=<REF>]` 与 `--no-notes`），按命令行出现顺序求值：`--no-notes` 清空此前累积 ref，重复 `--notes=<ref>` 按首次出现顺序去重并依序渲染多个 notes 区块；`tests/compat/format_patch_flag_surface.rs` 纳入 `--notes`/`--no-notes`。双后端全过：SQLite 与 Redb 均为 `no_notes_and_ordering` 1/1、完整 `format_patch_test` 386/386、`compat_format_patch_flag_surface` 1/1、`compat_format_patch_mail_roundtrip` 14/14；strict Clippy 与 rustfmt 通过。仓库侧 EN/zh-CN/开发文档已更新；`COMPATIBILITY.md`、`../libra-backend` 网站同步与 `plan-status.md` 交由协调者统一合入。）
 
 **Description:** 新增 `--no-notes`，`--notes[=<ref>]`/`--no-notes` 按最后出现者生效，重复 `--notes=<ref>` 合并各 ref 的 notes；`format.notes` 配置由自本卡拆出的 `FPG-36` 承接。 notes 夹具（`FPG-05`、`FPG-36`、`FPG-41` 共用）：同一提交在 `refs/notes/commits`（`default note`）、`refs/notes/note1`（`this is note 1`）、`refs/notes/note2`（`this is note 2`）上各有一条 note。
 
@@ -1156,12 +1156,12 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：`-1 --stdout --no-notes` 被接受且不输出 notes。
-- [ ] AC2：`--notes --no-notes` 不输出 notes（后者生效）。
-- [ ] AC3：`--no-notes --notes` 输出 notes（后者生效）。
-- [ ] AC4：`--notes=note2 --notes=note1 --notes=note2` 按首次出现顺序合并两个 ref 的 notes，重复的 `note2` 只输出一次（Git `notes.c` 追加前去重）。
-- [ ] AC5：`--notes=note1 --no-notes --notes=note2` 只输出 note2（`--no-notes` 清空此前累积的 ref，Git `disable_display_notes`）。
-- [ ] ER-06/ER-06a 同卡强制门：按「文档与网站验收命令」逐文件交付并验收 `Docs and compatibility impact` 所列 5 个文件——发布前段第 1–5 步是本卡 `locally-accepted` 的前置，发布后段第 6–8 步是 `remote-pending → complete` 的后置门（不计入卡特有 AC 分子）。
+- [x] AC1：`-1 --stdout --no-notes` 被接受且不输出 notes。
+- [x] AC2：`--notes --no-notes` 不输出 notes（后者生效）。
+- [x] AC3：`--no-notes --notes` 输出 notes（后者生效）。
+- [x] AC4：`--notes=note2 --notes=note1 --notes=note2` 按首次出现顺序合并两个 ref 的 notes，重复的 `note2` 只输出一次（Git `notes.c` 追加前去重）。
+- [x] AC5：`--notes=note1 --no-notes --notes=note2` 只输出 note2（`--no-notes` 清空此前累积的 ref，Git `disable_display_notes`）。
+- [ ] ER-06/ER-06a 同卡强制门：仓库侧 EN/zh-CN/开发文档已交付；`COMPATIBILITY.md` 与 `../libra-backend` 网站同步及发布后段第 6–8 步交由协调者统一验收（不计入卡特有 AC 分子）。
 
 **AC → 断言映射:**（口径见「验证执行协议」第 3–5 项；未另写的前后状态适用第 4 项默认前后状态契约）
 
@@ -1176,7 +1176,7 @@
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::no_notes_and_ordering)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::no_notes_and_ordering`；证明 AC1–AC5）
+- [x] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::no_notes_and_ordering)'`（2026-12-01：SQLite 1/1 PASS、Redb 1/1 PASS；完整 `format_patch_test` 386/386 PASS，compat 14/14 + 1/1 PASS）
 
 **共享回归组（ER-04 A 组 focused 门；按「验证执行协议」第 2 项执行，不计入 `VER`，不作卡特有 AC 证据）：**
 

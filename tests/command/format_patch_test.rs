@@ -11010,3 +11010,517 @@ fn format_headers_and_add_header() {
         );
     }
 }
+
+#[test]
+fn default_numbering_auto() {
+    let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+
+    let subjects_from = |args: &[&str]| -> Vec<String> {
+        let output = run_libra_command(args, repo.path());
+        assert_cli_success(&output, &args.join(" "));
+        assert!(
+            output.stderr.is_empty(),
+            "unexpected stderr for {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.starts_with("Subject: "))
+            .map(str::to_string)
+            .collect()
+    };
+
+    // AC1: two-patch series without -n/-N or format.numbered defaults to [PATCH n/m].
+    assert_eq!(
+        subjects_from(&["format-patch", "-2", "--stdout"]),
+        vec![
+            "Subject: [PATCH 1/2] first patch".to_string(),
+            "Subject: [PATCH 2/2] second patch".to_string(),
+        ],
+        "AC1: multi-patch series must be numbered by default"
+    );
+
+    // AC2: single patch without -n/-N or config stays unnumbered [PATCH].
+    assert_eq!(
+        subjects_from(&["format-patch", "-1", "--stdout"]),
+        vec!["Subject: [PATCH] second patch".to_string()],
+        "AC2: single patch must remain unnumbered by default"
+    );
+
+    // AC3: two-patch series with -N suppresses numbering.
+    assert_eq!(
+        subjects_from(&["format-patch", "-N", "-2", "--stdout"]),
+        vec![
+            "Subject: [PATCH] first patch".to_string(),
+            "Subject: [PATCH] second patch".to_string(),
+        ],
+        "AC3: -N must suppress numbering on multi-patch series"
+    );
+
+    // AC4: single patch with --cover-letter is numbered (t4021#13).
+    assert_eq!(
+        subjects_from(&["format-patch", "--cover-letter", "-1", "--stdout"]),
+        vec![
+            "Subject: [PATCH 0/1] *** SUBJECT HERE ***".to_string(),
+            "Subject: [PATCH 1/1] second patch".to_string(),
+        ],
+        "AC4: single patch with --cover-letter must be numbered"
+    );
+
+    // AC5: --start-number 3 -1 --stdout (single patch, no cover letter) stays unnumbered.
+    assert_eq!(
+        subjects_from(&["format-patch", "--start-number", "3", "-1", "--stdout"]),
+        vec!["Subject: [PATCH] second patch".to_string()],
+        "AC5: --start-number on lone patch must not trigger numbering"
+    );
+}
+
+#[test]
+fn add_header_and_no_add_header() {
+    fn split_mails(output: &str) -> Vec<&str> {
+        let mut starts = Vec::new();
+        let mut offset = 0usize;
+        for line in output.split_inclusive('\n') {
+            if let Some(rest) = line.strip_prefix("From ") {
+                let first_word = rest.split_whitespace().next().unwrap_or("");
+                if (first_word.len() == 40 || first_word.len() == 64)
+                    && first_word.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    starts.push(offset);
+                }
+            }
+            offset += line.len();
+        }
+        let mut mails = Vec::with_capacity(starts.len());
+        for (i, &start) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).copied().unwrap_or(output.len());
+            mails.push(&output[start..end]);
+        }
+        mails
+    }
+
+    fn canonical_header_block(mail: &str) -> String {
+        let header_section = mail.split_once("\n\n").map_or(mail, |(h, _)| h);
+        let mut out = Vec::new();
+        let mut skip_cont = false;
+        for (idx, line) in header_section.lines().enumerate() {
+            if idx == 0 {
+                continue;
+            }
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if !skip_cont {
+                    out.push(line);
+                }
+                continue;
+            }
+            skip_cont = line.starts_with("Date:")
+                || line.starts_with("MIME-Version:")
+                || line.starts_with("Content-Type:")
+                || line.starts_with("Content-Transfer-Encoding:");
+            if !skip_cont {
+                out.push(line);
+            }
+        }
+        out.join("\n")
+    }
+
+    fn make_paired_two_patch_repos() -> (tempfile::TempDir, tempfile::TempDir) {
+        let libra_repo = tempdir().expect("libra repo");
+        let git_repo = tempdir().expect("git repo");
+
+        assert_cli_success(
+            &run_libra_command(&["init", "--vault", "false"], libra_repo.path()),
+            "libra init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Author"], libra_repo.path()),
+            "libra name",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "user.email", "author@example.com"],
+                libra_repo.path(),
+            ),
+            "libra email",
+        );
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(git_repo.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Author"]);
+        run_git(&["config", "user.email", "author@example.com"]);
+
+        for (i, (content, msg)) in [
+            ("line0\n", "base commit"),
+            ("line1\n", "first patch"),
+            ("line2\n", "second patch"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("f{i}.txt");
+            fs::write(libra_repo.path().join(&name), content).expect("write libra file");
+            assert_cli_success(
+                &run_libra_command(&["add", &name], libra_repo.path()),
+                "libra add",
+            );
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", msg, "--no-verify"], libra_repo.path()),
+                "libra commit",
+            );
+
+            fs::write(git_repo.path().join(&name), content).expect("write git file");
+            run_git(&["add", &name]);
+            run_git(&["commit", "-q", "-m", msg]);
+        }
+
+        (libra_repo, git_repo)
+    }
+
+    fn run_pair(
+        config_headers: &[&str],
+        libra_extra_args: &[&str],
+        git_extra_args: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
+        let (libra_repo, git_repo) = make_paired_two_patch_repos();
+        for h in config_headers {
+            assert_cli_success(
+                &run_libra_command(
+                    &["config", "set", "--add", "format.headers", h],
+                    libra_repo.path(),
+                ),
+                "libra config --add format.headers",
+            );
+            let out = Command::new("git")
+                .args(["config", "--add", "format.headers", h])
+                .current_dir(git_repo.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git config --add");
+            assert!(out.status.success(), "git config --add failed");
+        }
+
+        let mut libra_args = vec![
+            "format-patch",
+            "-2",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ];
+        libra_args.extend_from_slice(libra_extra_args);
+        let libra_out = run_libra_command(&libra_args, libra_repo.path());
+        assert_cli_success(&libra_out, "libra format-patch");
+        let libra_stdout = String::from_utf8_lossy(&libra_out.stdout).into_owned();
+
+        let mut git_args = vec![
+            "format-patch",
+            "-2",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ];
+        git_args.extend_from_slice(git_extra_args);
+        let git_out = Command::new("git")
+            .args(&git_args)
+            .current_dir(git_repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git format-patch");
+        assert!(
+            git_out.status.success(),
+            "git format-patch failed: {}",
+            String::from_utf8_lossy(&git_out.stderr)
+        );
+        let git_stdout = String::from_utf8_lossy(&git_out.stdout).into_owned();
+
+        let libra_headers_vec: Vec<String> = split_mails(&libra_stdout)
+            .into_iter()
+            .map(canonical_header_block)
+            .collect();
+        let git_headers_vec: Vec<String> = split_mails(&git_stdout)
+            .into_iter()
+            .map(canonical_header_block)
+            .collect();
+        assert_eq!(libra_headers_vec.len(), 2, "expected 2 libra mails");
+        assert_eq!(git_headers_vec.len(), 2, "expected 2 git mails");
+        (libra_headers_vec, git_headers_vec)
+    }
+
+    // AC1: --add-header="Cc: R E Cipient <rcipient@example.com>" (t4014#17).
+    {
+        let cli = &["--add-header=Cc: R E Cipient <rcipient@example.com>"];
+        let (l, g) = run_pair(&[], cli, cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC1 mismatch");
+    }
+
+    // AC2: --no-add-header discards all format.headers while keeping standard headers (t4014#33).
+    {
+        let cfg = &["X-Cfg: one", "To: Old <old@example.com>"];
+        let cli = &["--no-add-header"];
+        let (l, g) = run_pair(cfg, cli, cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC2 mismatch");
+    }
+
+    // AC3: format.headers Cc: folds with --add-header Cc: into a single Cc: header (t4014#18).
+    {
+        let cfg = &["Cc: R E Cipient <rcipient@example.com>"];
+        let cli = &["--add-header=Cc: S E Cipient <scipient@example.com>"];
+        let (l, g) = run_pair(cfg, cli, cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC3 mismatch");
+    }
+
+    // AC4: CRLF injection in --add-header is neutralized by stripping control chars.
+    {
+        let libra_cli = &["--add-header=X-A: 1\r\nBcc: evil@example.com"];
+        let git_cli = &["--add-header=X-A: 1Bcc: evil@example.com"];
+        let (l, g) = run_pair(&[], libra_cli, git_cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC4 mismatch");
+        for mail in &l {
+            assert!(
+                !mail.lines().any(|line| line.starts_with("Bcc:")),
+                "AC4 must not emit injected Bcc header:\n{mail}"
+            );
+        }
+    }
+
+    // AC5: --add-header="X-A: 1" --no-add-header suppresses X-A:.
+    {
+        let cli = &["--add-header=X-A: 1", "--no-add-header"];
+        let (l, g) = run_pair(&[], cli, cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC5 mismatch");
+    }
+
+    // AC6: --to=a@example.com --no-add-header suppresses To:.
+    {
+        let cli = &["--to=a@example.com", "--no-add-header"];
+        let (l, g) = run_pair(&[], cli, cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC6 mismatch");
+    }
+
+    // AC7: --no-add-header --add-header="X-B: 2" clears earlier headers and keeps X-B: 2.
+    {
+        let cfg = &["X-Old: 0"];
+        let cli = &["--no-add-header", "--add-header=X-B: 2"];
+        let (l, g) = run_pair(cfg, cli, cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC7 mismatch");
+    }
+
+    // AC8: format.headers Cc: folds with --cc into one Cc: header (config first; t4014#15).
+    {
+        let cfg = &["Cc: R E Cipient <rcipient@example.com>"];
+        let cli = &["--cc=S E Cipient <scipient@example.com>"];
+        let (l, g) = run_pair(cfg, cli, cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC8 mismatch");
+    }
+}
+
+#[test]
+fn no_notes_and_ordering() {
+    fn extract_notes_section(patch: &str) -> String {
+        let mut after_sep = false;
+        let mut lines = Vec::new();
+        for line in patch.lines() {
+            if !after_sep {
+                if line == "---" {
+                    after_sep = true;
+                }
+                continue;
+            }
+            if (line.starts_with(' ') && line.contains(" | ")) || line.starts_with("diff --git ") {
+                break;
+            }
+            lines.push(line);
+        }
+        while lines.first().is_some_and(|l| l.is_empty()) {
+            lines.remove(0);
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    let libra_repo = tempdir().expect("libra repo");
+    let git_repo = tempdir().expect("git repo");
+
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], libra_repo.path()),
+        "libra init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Author"], libra_repo.path()),
+        "libra name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            libra_repo.path(),
+        ),
+        "libra email",
+    );
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(git_repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.name", "Author"]);
+    run_git(&["config", "user.email", "author@example.com"]);
+
+    for (content, msg) in [("line0\n", "base commit"), ("line1\n", "target commit")] {
+        fs::write(libra_repo.path().join("a.txt"), content).expect("write libra file");
+        assert_cli_success(
+            &run_libra_command(&["add", "a.txt"], libra_repo.path()),
+            "libra add",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], libra_repo.path()),
+            "libra commit",
+        );
+
+        fs::write(git_repo.path().join("a.txt"), content).expect("write git file");
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", msg]);
+    }
+
+    // Shared fixture: default ref, note1, and note2 on HEAD.
+    assert_cli_success(
+        &run_libra_command(
+            &["notes", "add", "-m", "default note", "HEAD"],
+            libra_repo.path(),
+        ),
+        "libra default note",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "notes",
+                "--ref",
+                "note1",
+                "add",
+                "-m",
+                "this is note 1",
+                "HEAD",
+            ],
+            libra_repo.path(),
+        ),
+        "libra note1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "notes",
+                "--ref",
+                "note2",
+                "add",
+                "-m",
+                "this is note 2",
+                "HEAD",
+            ],
+            libra_repo.path(),
+        ),
+        "libra note2",
+    );
+
+    run_git(&["notes", "add", "-m", "default note"]);
+    run_git(&["notes", "--ref=note1", "add", "-m", "this is note 1"]);
+    run_git(&["notes", "--ref=note2", "add", "-m", "this is note 2"]);
+
+    // AC1: -1 --stdout --no-notes emits no note bodies.
+    {
+        let out = run_libra_command(
+            &["format-patch", "-1", "--stdout", "--no-notes"],
+            libra_repo.path(),
+        );
+        assert_cli_success(&out, "AC1 --no-notes");
+        let text = String::from_utf8_lossy(&out.stdout);
+        for body in ["default note", "this is note 1", "this is note 2"] {
+            assert!(
+                !text.contains(body),
+                "AC1 must not contain '{body}':\n{text}"
+            );
+        }
+    }
+
+    // AC2: --notes --no-notes emits no note bodies (last wins).
+    {
+        let out = run_libra_command(
+            &["format-patch", "-1", "--stdout", "--notes", "--no-notes"],
+            libra_repo.path(),
+        );
+        assert_cli_success(&out, "AC2 --notes --no-notes");
+        let text = String::from_utf8_lossy(&out.stdout);
+        for body in ["default note", "this is note 1", "this is note 2"] {
+            assert!(
+                !text.contains(body),
+                "AC2 must not contain '{body}':\n{text}"
+            );
+        }
+    }
+
+    // AC3, AC4, AC5: compare extracted notes section verbatim against Git golden output.
+    for (label, extra) in [
+        ("AC3 --no-notes --notes", vec!["--no-notes", "--notes"]),
+        (
+            "AC4 --notes=note2 --notes=note1 --notes=note2",
+            vec!["--notes=note2", "--notes=note1", "--notes=note2"],
+        ),
+        (
+            "AC5 --notes=note1 --no-notes --notes=note2",
+            vec!["--notes=note1", "--no-notes", "--notes=note2"],
+        ),
+    ] {
+        let mut l_args = vec![
+            "format-patch",
+            "-1",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ];
+        l_args.extend_from_slice(&extra);
+        let l_out = run_libra_command(&l_args, libra_repo.path());
+        assert_cli_success(&l_out, label);
+        let l_notes = extract_notes_section(&String::from_utf8_lossy(&l_out.stdout));
+
+        let mut g_args = vec![
+            "format-patch",
+            "-1",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ];
+        g_args.extend_from_slice(&extra);
+        let g_out = run_git(&g_args);
+        let g_notes = extract_notes_section(&String::from_utf8_lossy(&g_out.stdout));
+
+        assert_eq!(l_notes, g_notes, "{label} notes section mismatch");
+    }
+}

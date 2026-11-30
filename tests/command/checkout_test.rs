@@ -1968,3 +1968,222 @@ fn urm07_remote_branch_short_query_error_no_residue() {
     assert!(!out.status.success());
     urm07_assert_no_residue(p, "new");
 }
+
+// =========================================================================
+// CSR-02 (`libra checkout -p/--patch` core interactive checkout & conflicts)
+// =========================================================================
+
+fn csr02_numbered_lines(overrides: &[(usize, &str)]) -> String {
+    let mut lines: Vec<String> = (1..=20).map(|i| format!("{i}\n")).collect();
+    for &(line_no, text) in overrides {
+        lines[line_no - 1] = format!("{text}\n");
+    }
+    lines.concat()
+}
+
+fn csr02_stage_blob_oid(repo: &std::path::Path, path: &str) -> String {
+    let out = run_libra_command(&["ls-files", "--stage", "--", path], repo);
+    assert_cli_success(&out, "ls-files --stage");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .next()
+        .expect("expected stage entry")
+        .split_whitespace()
+        .nth(1)
+        .expect("expected blob oid")
+        .to_string()
+}
+
+fn csr02_blob_oid_of_content(repo: &std::path::Path, content: &str) -> String {
+    let out = run_libra_command_with_stdin(&["hash-object", "--stdin"], repo, content);
+    assert_cli_success(&out, "hash-object --stdin");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn checkout_patch_mode() {
+    // AC1: `libra checkout -p -- a.txt` restores selected hunk from index to worktree only.
+    {
+        let repo = tempdir().expect("tempdir ac1");
+        let root = repo.path();
+        init_repo_via_cli(root);
+        configure_identity_via_cli(root);
+        let c0_content = csr02_numbered_lines(&[]);
+        fs::write(root.join("a.txt"), &c0_content).expect("write a.txt");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C0", "--no-verify"], root),
+            "commit C0",
+        );
+        let idx_before = csr02_stage_blob_oid(root, "a.txt");
+
+        let wt_dirty = csr02_numbered_lines(&[(3, "X3"), (17, "X17")]);
+        fs::write(root.join("a.txt"), &wt_dirty).expect("dirty a.txt");
+
+        let out = run_libra_command_with_stdin(&["checkout", "-p", "--", "a.txt"], root, "y\nn\n");
+        assert_cli_success(&out, "checkout -p -- a.txt");
+        let expected_wt = csr02_numbered_lines(&[(17, "X17")]);
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).expect("read a.txt"),
+            expected_wt
+        );
+        assert_eq!(
+            csr02_stage_blob_oid(root, "a.txt"),
+            idx_before,
+            "AC1 must not modify index"
+        );
+    }
+
+    // AC2: `libra checkout -p HEAD -- a.txt` updates both index and worktree per answered hunks.
+    {
+        let repo = tempdir().expect("tempdir ac2");
+        let root = repo.path();
+        init_repo_via_cli(root);
+        configure_identity_via_cli(root);
+        let c0_content = csr02_numbered_lines(&[]);
+        fs::write(root.join("a.txt"), &c0_content).expect("write C0");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add C0");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C0", "--no-verify"], root),
+            "commit C0",
+        );
+
+        // Stage X3 in index, then also modify line 17 to X17 in worktree only.
+        let idx_content = csr02_numbered_lines(&[(3, "X3")]);
+        fs::write(root.join("a.txt"), &idx_content).expect("write staged X3");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "stage X3");
+        let wt_content = csr02_numbered_lines(&[(3, "X3"), (17, "X17")]);
+        fs::write(root.join("a.txt"), &wt_content).expect("write wt X17");
+
+        let out = run_libra_command_with_stdin(
+            &["checkout", "-p", "HEAD", "--", "a.txt"],
+            root,
+            "y\nn\n",
+        );
+        assert_cli_success(&out, "checkout -p HEAD -- a.txt");
+        let expected_wt = csr02_numbered_lines(&[(17, "X17")]);
+        let expected_idx_oid = csr02_blob_oid_of_content(root, &c0_content);
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).expect("read wt after AC2"),
+            expected_wt
+        );
+        assert_eq!(
+            csr02_stage_blob_oid(root, "a.txt"),
+            expected_idx_oid,
+            "AC2 index must revert hunk 1 to HEAD (3, 17) without staging X17"
+        );
+    }
+
+    // AC3: `libra checkout -p C0 -- a.txt` (non-HEAD commit) updates both index and worktree.
+    {
+        let repo = tempdir().expect("tempdir ac3");
+        let root = repo.path();
+        init_repo_via_cli(root);
+        configure_identity_via_cli(root);
+        let c0_content = csr02_numbered_lines(&[]);
+        fs::write(root.join("a.txt"), &c0_content).expect("write C0");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add C0");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C0", "--no-verify"], root),
+            "commit C0",
+        );
+        let c0_oid =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+                .trim()
+                .to_string();
+
+        let c1_content = csr02_numbered_lines(&[(3, "H3"), (17, "H17")]);
+        fs::write(root.join("a.txt"), &c1_content).expect("write C1");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add C1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], root),
+            "commit C1",
+        );
+
+        let out = run_libra_command_with_stdin(
+            &["checkout", "-p", &c0_oid, "--", "a.txt"],
+            root,
+            "y\nn\n",
+        );
+        assert_cli_success(&out, "checkout -p C0 -- a.txt");
+        let expected = csr02_numbered_lines(&[(17, "H17")]);
+        let expected_oid = csr02_blob_oid_of_content(root, &expected);
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).expect("read wt after AC3"),
+            expected
+        );
+        assert_eq!(
+            csr02_stage_blob_oid(root, "a.txt"),
+            expected_oid,
+            "AC3 index must match selected hunk from C0"
+        );
+    }
+}
+
+#[test]
+fn checkout_patch_rejects_branch_creation() {
+    let repo = tempdir().expect("tempdir ac4-6");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    let content = csr02_numbered_lines(&[]);
+    fs::write(root.join("a.txt"), &content).expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C0", "--no-verify"], root),
+        "commit C0",
+    );
+    let dirty = csr02_numbered_lines(&[(3, "X3")]);
+    fs::write(root.join("a.txt"), &dirty).expect("dirty a.txt");
+
+    let head_before = String::from_utf8_lossy(
+        &run_libra_command(&["symbolic-ref", "--short", "HEAD"], root).stdout,
+    )
+    .trim()
+    .to_string();
+    let idx_before = csr02_stage_blob_oid(root, "a.txt");
+
+    for (label, args) in [
+        ("AC4 -b", vec!["checkout", "-p", "-b", "x", "--", "a.txt"]),
+        ("AC5 -B", vec!["checkout", "-p", "-B", "x", "--", "a.txt"]),
+        (
+            "AC6 --orphan",
+            vec!["checkout", "-p", "--orphan", "x", "--", "a.txt"],
+        ),
+    ] {
+        let out = run_libra_command_with_stdin(&args, root, "y\n");
+        assert!(
+            !out.status.success(),
+            "{label} must fail; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "{label} must emit LBR-CLI-002; stderr={stderr}"
+        );
+        // Verify repository state unchanged: no branch `x`, HEAD unchanged, worktree & index unchanged.
+        let ref_check = run_libra_command(&["show-ref", "--verify", "refs/heads/x"], root);
+        assert!(
+            !ref_check.status.success(),
+            "{label} must not create refs/heads/x"
+        );
+        let head_after = String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "--short", "HEAD"], root).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(head_after, head_before, "{label} must preserve HEAD");
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).expect("read a.txt"),
+            dirty,
+            "{label} must preserve worktree"
+        );
+        assert_eq!(
+            csr02_stage_blob_oid(root, "a.txt"),
+            idx_before,
+            "{label} must preserve index"
+        );
+    }
+}

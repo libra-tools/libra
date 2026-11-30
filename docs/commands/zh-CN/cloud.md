@@ -50,6 +50,7 @@ D1 初始化之后、第一次远端写入之前，`cloud sync` 用只读的 `sq
 
 - 若仓库**未配置 cloud**（7 个必需的 D1/R2 键均未设置），Libra 仍照常写入本地修复标记供下条命令重试，仅发出一条 `tracing::warn!`（记录失败对象数与是否超时），**不再**向 stderr 打印云后果提示，也不会导致 `--exit-code-on-warning` 返回退出码 9。
 - 若仓库**已配置**或**部分配置** cloud（或只读探针返回 `Unknown` 按 fail-open 处理），Libra 保留原 post-envelope stderr 告警（说明 `libra cloud sync` 在修复成功前会 fail-closed），`--exit-code-on-warning` 仍返回退出码 9。
+- 当后续仓库命令的**预检修复标记回放**失败或仍有剩余标记时，Libra 仍无条件发出不含 cloud 字样的本地 `object-index` 持久性告警（说明下一条仓库命令会重试）；由于这是尚未记账的真实本地信号，`--exit-code-on-warning` 在任何 cloud 配置状态下均仍返回退出码 9。
 
 ## 全局配置 Schema 保护
 

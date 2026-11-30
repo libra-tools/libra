@@ -58,14 +58,17 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `format.headers`（配置） | | 多值附加邮件头，按 Git 顺序（`system` → `global` → `local`，同层保留写入顺序）读取并插入每封补丁与封面信。多个 `To:`/`Cc:` 折叠为逗号结尾加 4 空格续行；尾随换行不产生空行。与 Git 的有意差异：移除 CR/LF 及其它控制字符（同时保留普通空格含连续空格）以防头注入 | — |
 | `--in-reply-to <MESSAGE_ID>` | | 让第一封邮件回复给定 Message-ID | 无 |
 | `--to <ADDRESS>` | | 添加 `To:` header（可重复；多个地址像 git 一样折叠）。放在 MIME headers 之后，应用于每个 patch 和 cover letter | 无 |
-| `--cc <ADDRESS>` | | 添加 `Cc:` header（可重复；像 git 一样折叠） | 无 |
-| `--no-to` / `--no-cc` | | 抑制 `To:` / `Cc:` headers（Libra 没有可重置的 `format.to`/`format.cc` config） | false |
+| `--cc <ADDRESS>` | | 添加 `Cc:` header（可重复；与 `format.headers` / `--add-header` 的 `Cc:` 像 git 一样合并折叠） | 无 |
+| `--no-to` / `--no-cc` | | 按命令行出现顺序清空此前累积的 `To:` / `Cc:` 头 | false |
+| `--add-header <HEADER>` | | 向每封 patch 和 cover letter 插入自定义邮件头（可重复；`To:`/`Cc:` 与 `format.headers` 和 `--to`/`--cc` 合并折叠）；与 `--no-add-header` 按命令行顺序求值，并移除 CR/LF 及控制字符、保留普通空格 | 无 |
+| `--no-add-header` | | 清空此前累积的全部 `format.headers`、`--add-header`、`--to` 与 `--cc` 头（与 Git `header_callback` 一致）；其后再次出现的 `--add-header`/`--to`/`--cc` 重新生效 | false |
 | `--from[=<IDENT>]` | | 在 `From:` header 中使用 `<IDENT>` 而不是 commit author。裸 `--from` 按 Git 规则解析提交者身份：姓名取 `GIT_COMMITTER_NAME`（为空时以 `empty ident name (for <email>) not allowed` 失败），否则 `user.name`；邮箱取 `GIT_COMMITTER_EMAIL`（为空时输出 `<>`），否则 `user.email`，仍无时若未开启 `user.useConfigOnly` 则回退 `EMAIL`（开启时以 `no email was given and auto-detection is disabled` 失败）。忽略 `GIT_AUTHOR_*`，且 Libra 不做系统身份自动探测（缺失时以 `LBR-CLI-003` 失败）。`<IDENT>` 必须是合法 ident 行（`<` 与其后的 `>` 成对；`Name <>` 合法），并在 revision 解析前校验，因此空范围下 `--from=foo` 仍失败。当它不同于 author 时，原 author 会作为正文内 `From:` 行保留，便于 `git am` 还原；未给 CLI flag 时由 `format.from` 提供同值（`true`=提交者身份，`false`=保持作者，其它值=ident 行）。 | author |
 | `--no-from` | | 不改写 `From:` 头；覆盖 `format.from`。`--from` 与 `--no-from` 同时出现时以最后者为准 | 作者 |
 | `--reroll-count <N>` | `-v` | 标记为版本 `N`（把 `[PATCH]` 改为 `[PATCH vN]`） | 无 |
 | `--signoff` | `-s` | 向每个 commit message 追加 `Signed-off-by` trailer，提交者身份解析顺序与裸 `--from` 相同（`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL` → `user.name`/`user.email` → 非 `user.useConfigOnly` 下的 `EMAIL`；忽略 `GIT_AUTHOR_*`；不做系统身份自动探测） | false |
 | `--no-signoff` | | 禁用 signoff，并覆盖 `format.signOff` | false |
-| `--notes[=<REF>]` | | 将每个 commit 的 notes 追加到 `---` 行之后、diffstat 之前。裸 `--notes` 使用默认 ref（`refs/notes/commits`）；`--notes=<ref>` 读取 `<ref>`。渲染为 `Notes:`（默认 ref）或 `Notes (<ref>):`，每行缩进四个空格；没有 note 的 commit 保持不变 | off |
+| `--notes[=<REF>]` | | 将每个 commit 的 notes 追加到 `---` 行之后、diffstat 之前（可重复；重复 ref 按首次出现顺序去重输出）。裸 `--notes` 使用默认 ref（`refs/notes/commits`）；`--notes=<ref>` 读取 `<ref>`。渲染为 `Notes:`（默认 ref）或 `Notes (<ref>):`，每行缩进四个空格；没有 note 的 commit 保持不变；与 `--no-notes` 按命令行顺序求值 | off |
+| `--no-notes` | | 不输出 commit notes；清空此前累积的全部 `--notes` ref（`--notes`/`--no-notes` 按最后出现者生效） | off |
 | `--attach[=<BOUNDARY>]` | | 生成 multipart/mixed，提交日志在正文、补丁作为独立 `attachment` 部分；可选 boundary 变为 `------------<BOUNDARY>`（空格形式会被当作修订参数，boundary 须用 `=`） | 关闭 |
 | `--no-attach` | | 不生成 multipart；覆盖 `format.attach` 与 `--attach`/`--inline` | 关闭 |
 | `--inline[=<BOUNDARY>]` | | 同 `--attach`，但补丁部分使用 `Content-Disposition: inline`；可选 boundary 规则相同 | 关闭 |
@@ -166,8 +169,7 @@ unified diff
 带 `--json` 或 `--machine` 时，`data.patches` 列出每个生成的输出。设置 `--cover-letter` 时，列表会在 commit patch records 前包含 record number `0` 的 cover letter。其文件名为带配置 suffix 的 `0000-cover-letter`（默认 `.patch`），或在 `--numbered-files` 下为 `0`。
 
 `-N` 会取消 commit patch 与 cover-letter Subject 中的 `[PATCH n/m]` 计数，
-文件名仍保留 `NNNN-` 序号前缀。未指定 `-N` 时，请求的 cover letter 会带
-`[PATCH 0/N]` 计数。计数宽度跟随显示的最终编号，也包括 `--start-number`：
+文件名仍保留 `NNNN-` 序号前缀。默认遵循 Git 的 `format.numbered=auto` 语义：多补丁系列（`total > 1`）与带 `--cover-letter` 的系列自动编号（cover letter 为 `[PATCH 0/N]`），单个补丁默认不编号（即使带 `--start-number` 仍保持 `[PATCH]`）。计数宽度跟随显示的最终编号，也包括 `--start-number`：
 单个 patch 为 `[PATCH 1/1]`；从 9 开始的两个 patch，其 cover letter 为
 `[PATCH 00/10]`，两个 patch 分别为 `[PATCH 09/10]` 和 `[PATCH 10/10]`。
 从 1 开始的十个 patch，其 cover letter 也为 `[PATCH 00/10]`。`-n` 不会改变文件名。

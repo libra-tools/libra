@@ -356,6 +356,9 @@ pub enum StableErrorCode {
     CaptureQueueBusy,
     /// Merge shortlog commit scan exceeded the 100,000-commit safety cap (`I977-01`).
     MergeShortlogScanLimitExceeded,
+    /// Cloud backup is not configured because required D1/R2 keys are missing
+    /// from both the environment and `vault.env.*` (`I1063-02`).
+    CloudNotConfigured,
 }
 
 impl Serialize for StableErrorCode {
@@ -433,6 +436,7 @@ impl StableErrorCode {
             Self::CaptureSchemaTooNew => "LBR-AGENT-048",
             Self::CaptureQueueBusy => "LBR-AGENT-049",
             Self::MergeShortlogScanLimitExceeded => "LBR-MERGE-001",
+            Self::CloudNotConfigured => "LBR-CLOUD-001",
         }
     }
 
@@ -454,7 +458,9 @@ impl StableErrorCode {
             | Self::WorktreeScopeCorrupt
             | Self::MemoryProjectionStale
             | Self::MemoryEpisodeNotFound => CliErrorCategory::Repo,
-            Self::ConfigSchemaFuture | Self::UpgradeSettingsInvalid => CliErrorCategory::Config,
+            Self::ConfigSchemaFuture
+            | Self::UpgradeSettingsInvalid
+            | Self::CloudNotConfigured => CliErrorCategory::Config,
             Self::ConflictUnresolved
             | Self::ConflictOperationBlocked
             // Policy refusals ride the Conflict category (no dedicated
@@ -710,6 +716,9 @@ impl StableErrorCode {
             }
             Self::MergeShortlogScanLimitExceeded => {
                 "Merge shortlog commit scan exceeded the maximum scan limit; reduce the merge range and retry."
+            }
+            Self::CloudNotConfigured => {
+                "Cloud backup is not configured; required D1/R2 keys are missing from both the environment and vault.env.*."
             }
         }
     }
@@ -2336,6 +2345,7 @@ mod tests {
                 StableErrorCode::MergeShortlogScanLimitExceeded,
                 "LBR-MERGE-001",
             ),
+            (StableErrorCode::CloudNotConfigured, "LBR-CLOUD-001"),
         ] {
             assert_eq!(variant.as_str(), code);
         }
@@ -2513,6 +2523,33 @@ mod tests {
         assert_eq!(
             StableErrorCode::MergeShortlogScanLimitExceeded.category(),
             CliErrorCategory::Cli
+        );
+        assert_eq!(
+            StableErrorCode::CloudNotConfigured.category(),
+            CliErrorCategory::Config
+        );
+    }
+
+    #[test]
+    fn cloud_not_configured_is_config_category() {
+        let code = StableErrorCode::CloudNotConfigured;
+        assert_eq!(code.as_str(), "LBR-CLOUD-001");
+        assert_eq!(code.category(), CliErrorCategory::Config);
+        assert_eq!(code.exit_code(), super::CliExitCode::Fatal);
+        assert_eq!(code.exit_code().as_i32(), 128);
+        assert_eq!(code.fine_exit_code(), 8);
+        let desc = code.description();
+        assert!(
+            desc.contains("Cloud backup is not configured"),
+            "unexpected description: {desc}"
+        );
+        assert!(
+            desc.contains("D1/R2") && desc.contains("vault.env.*"),
+            "description should name D1/R2 and vault.env.*: {desc}"
+        );
+        assert!(
+            !desc.to_ascii_lowercase().contains("auth"),
+            "description must not frame missing cloud config as an auth error: {desc}"
         );
     }
 }

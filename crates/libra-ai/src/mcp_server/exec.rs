@@ -141,6 +141,10 @@ pub fn execute_read_tool(name: &str, arguments: &Value) -> Result<Value, String>
         command.process_group(0);
         #[cfg(target_os = "linux")]
         {
+            // Keep glibc from reserving 64 MiB virtual arenas per thread across
+            // host CPU counts; unbounded virtual arenas can exhaust `RLIMIT_AS`
+            // on high-core hosts even when resident RSS is well below budget.
+            command.env("MALLOC_ARENA_MAX", "2");
             // `RLIMIT_AS` counts every mapping, including the image and each
             // thread stack. The resident budget alone aborts the worker before
             // `main`, and a ceiling the runtime can fill returns `EAGAIN` from

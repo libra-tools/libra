@@ -264,7 +264,7 @@ Libra's command-line interface is designed with these principles:
 1. **Git compatibility where it makes sense** — Most commands mirror Git's flag names and behavior so existing muscle memory transfers directly.
 2. **Structured output as a first-class citizen** — `--json` and `--machine` are global flags, and structured output is enabled command-by-command as each surface is modernised. Individual command pages document the currently stable machine-readable contract.
 3. **SQLite over flat files** — Refs, config, and metadata are stored in SQLite for transactional consistency and atomic updates.
-4. **Security by default** — Vault-backed signing and secret encryption are enabled by default, not opt-in.
+4. **Security by default** — Vault-backed secret encryption and an initialized repository PGP key are provisioned out of the box (with commit signing opt-in via `-S`/`--gpg-sign`, `commit.gpgSign=true`, or `vault.signing=true`, matching Git's unsigned default).
 5. **Explicit over implicit** — Commands like `clean` require `-f` or `-n`; `status --exit-code` is an explicit opt-in rather than Git's ambiguous exit code behavior.
 6. **Actionable errors** — Every error includes a stable code (`LBR-*`), a human-readable message, and a hint for resolution.
 7. **AI-native development** — External-agent capture (`libra agent`) observes Claude/Codex/OpenCode sessions into versioned checkpoints; read-only `review` / `investigate` run supervised agents (the `libra code` Web UI was removed in 0.23.0).

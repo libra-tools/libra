@@ -3548,3 +3548,437 @@ fn gp02_or_only_positional_pattern() {
     assert_cli_success(&out, "gp02_or_only_positional_pattern");
     assert_eq!(out.stdout, b"refs.txt:see and.txt\n");
 }
+
+// =========================================================================
+// GP-03 (`--column` column numbers and ADR-GP-05 fragment selection)
+// =========================================================================
+
+#[test]
+fn gp03_first_match_column() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--column", "-e", "mmap", "--", "file"], &repo);
+    assert_cli_success(&out, "gp03_first_match_column");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "file:5:foo mmap bar\n\
+         file:5:foo_mmap bar\n\
+         file:5:foo_mmap bar mmap\n\
+         file:5:foo mmap bar_mmap\n\
+         file:5:foo_mmap bar mmap baz\n"
+    );
+}
+
+#[test]
+fn gp03_line_and_column() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--column", "-n", "-e", "mmap", "--", "file"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_line_and_column");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "file:1:5:foo mmap bar\n\
+         file:2:5:foo_mmap bar\n\
+         file:3:5:foo_mmap bar mmap\n\
+         file:4:5:foo mmap bar_mmap\n\
+         file:5:5:foo_mmap bar mmap baz\n"
+    );
+}
+
+#[test]
+fn gp03_only_matching() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--column", "-n", "-o", "-e", "mmap", "--", "file"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_only_matching");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "file:1:5:mmap\n\
+         file:2:5:mmap\n\
+         file:3:5:mmap\n\
+         file:3:14:mmap\n\
+         file:4:5:mmap\n\
+         file:4:14:mmap\n\
+         file:5:5:mmap\n\
+         file:5:14:mmap\n"
+    );
+}
+
+#[test]
+fn gp03_or_not() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--column",
+            "-e",
+            "ll",
+            "--or",
+            "--not",
+            "-e",
+            "_",
+            "--",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_or_not");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello_world:3:Hello world\n\
+         hello_world:1:HeLLo world\n\
+         hello_world:3:Hello_world\n"
+    );
+}
+
+#[test]
+fn gp03_invert_or_not() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--column",
+            "-v",
+            "-e",
+            "ll",
+            "--or",
+            "--not",
+            "-e",
+            "_",
+            "--",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_invert_or_not");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello_world:6:HeLLo_world\n"
+    );
+}
+
+#[test]
+fn gp03_invert_not_and_not() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--column",
+            "--invert-match",
+            "--not",
+            "-e",
+            "_",
+            "--and",
+            "--not",
+            "-e",
+            "ll",
+            "--",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_invert_not_and_not");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello_world:3:Hello world\n\
+         hello_world:3:Hello_world\n\
+         hello_world:6:HeLLo_world\n"
+    );
+}
+
+#[test]
+fn gp03_word_context() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--column", "-w", "-C1", "-e", "mmap", "--", "file"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_word_context");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "file:5:foo mmap bar\n\
+         file-foo_mmap bar\n\
+         file:14:foo_mmap bar mmap\n\
+         file:5:foo mmap bar_mmap\n\
+         file:14:foo_mmap bar mmap baz\n"
+    );
+}
+
+#[test]
+fn gp03_word_leftmost() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "--column", "-w", "-e", "bar", "-e", "mmap", "--", "file",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_word_leftmost");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "file:5:foo mmap bar\n\
+         file:10:foo_mmap bar\n\
+         file:10:foo_mmap bar mmap\n\
+         file:5:foo mmap bar_mmap\n\
+         file:10:foo_mmap bar mmap baz\n"
+    );
+}
+
+#[test]
+fn gp03_invert_and_unmatched() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "--column", "-v", "-e", "bar", "--and", "-e", "nomatch", "--", "file",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_invert_and_unmatched");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "file:1:foo mmap bar\n\
+         file:1:foo_mmap bar\n\
+         file:1:foo_mmap bar mmap\n\
+         file:1:foo mmap bar_mmap\n\
+         file:1:foo_mmap bar mmap baz\n"
+    );
+}
+
+#[test]
+fn gp03_and_not_positive() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "--column", "-e", "o", "--and", "--not", "-e", "zzz", "--", "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_and_not_positive");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "and.txt:2:foo bar baz\n\
+         and.txt:2:foo only\n\
+         and.txt:5:bar only\n"
+    );
+}
+
+#[test]
+fn gp03_anchor_or() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "--column", "-n", "-e", "mmap$", "--or", "-e", "baz", "--", "file",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_anchor_or");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "file:3:14:foo_mmap bar mmap\n\
+         file:4:14:foo mmap bar_mmap\n\
+         file:5:19:foo_mmap bar mmap baz\n"
+    );
+}
+
+#[test]
+fn gp03_rev_prefix() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--column", "-e", "mmap", "HEAD", "--", "file"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_rev_prefix");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "HEAD:file:5:foo mmap bar\n\
+         HEAD:file:5:foo_mmap bar\n\
+         HEAD:file:5:foo_mmap bar mmap\n\
+         HEAD:file:5:foo mmap bar_mmap\n\
+         HEAD:file:5:foo_mmap bar mmap baz\n"
+    );
+}
+
+#[test]
+fn gp03_fragments_leftmost() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "-o", "-e", "bar", "-e", "foo", "--", "and.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_fragments_leftmost");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "and.txt:foo\n\
+         and.txt:bar\n\
+         and.txt:foo\n\
+         and.txt:bar\n"
+    );
+}
+
+#[test]
+fn gp03_fragments_longest_at_same_start() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "-o", "-e", "foo", "-e", "foo mmap", "--", "file"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_fragments_longest_at_same_start");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "file:foo mmap\n\
+         file:foo\n\
+         file:foo\n\
+         file:foo mmap\n\
+         file:foo\n"
+    );
+}
+
+#[test]
+fn gp03_fragments_empty_exit() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-o", "-e", "", "--", "and.txt"], &repo);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn gp03_fragments_empty_stdout() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-o", "-e", "", "--", "and.txt"], &repo);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty(),
+        "expected 0 bytes stdout for -o -e '', got {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn gp03_fragments_zero_width_first() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "-o", "-e", "", "-e", "only", "--", "and.txt"],
+        &repo,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty(),
+        "expected 0 bytes stdout when zero-width wins first, got {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn gp03_fragments_longer_at_same_start() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "-o", "-e", "", "-e", "foo", "--", "and.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_fragments_longer_at_same_start");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "and.txt:foo\nand.txt:foo\n"
+    );
+}
+
+#[test]
+fn gp03_count_unaffected() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--column", "-c", "mmap", "--", "file"], &repo);
+    assert_cli_success(&out, "gp03_count_unaffected");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "file:5\n");
+}
+
+#[test]
+fn gp03_after_context_column() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "--column", "-A1", "-e", "foo", "--and", "-e", "bar", "--", "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_after_context_column");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "and.txt:1:foo bar baz\nand.txt-1-foo only\n"
+    );
+}
+
+#[test]
+fn gp03_before_context_no_column() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "--column", "-B1", "-e", "bar", "--and", "-e", "only", "--", "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_before_context_no_column");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "and.txt-foo only\nand.txt:1:bar only\n"
+    );
+}
+
+#[test]
+fn gp03_byte_offset_unchanged() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "-b", "-v", "-e", "bar", "--and", "-e", "nomatch", "--", "file",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_byte_offset_unchanged");
+    let first_line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(first_line, "file:1:9:foo mmap bar");
+}
+
+#[test]
+fn gp03_json_column() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["--json", "grep", "--column", "-e", "mmap", "--", "file"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp03_json_column");
+    let json = parse_json_stdout(&out);
+    let cols: Vec<u64> = json["data"]["matches"]
+        .as_array()
+        .expect("matches array")
+        .iter()
+        .map(|item| item["column"].as_u64().expect("column field"))
+        .collect();
+    assert_eq!(cols, vec![5, 5, 5, 5, 5]);
+}

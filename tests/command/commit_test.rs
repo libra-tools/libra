@@ -3325,9 +3325,13 @@ fn test_commit_allow_empty_message_matrix() {
     );
     std::fs::remove_file(&hook).unwrap();
 
-    // E9: empty message still signs when vault signing is already on
-    // (`create_committed_repo_via_cli` uses default `init`, which creates
-    // the PGP key — a second `generate-gpg-key` would LBR-CONFLICT-002).
+    // E9: empty message still signs when vault signing is explicitly enabled
+    // (`create_committed_repo_via_cli` uses default `init`, which generates
+    // the PGP key without enabling `vault.signing` by default per CS-02).
+    assert_cli_success(
+        &run_libra_command(&["config", "vault.signing", "true"], p),
+        "enable vault.signing for E9",
+    );
     stage_one(p, "e9.txt", "e9\n");
     let e9 = run_libra_command(
         &[
@@ -3817,6 +3821,121 @@ fn commit_gpg_sign_flag_is_accepted() {
             "last signing toggle must win: {first} {last}"
         );
     }
+}
+
+#[test]
+fn commit_default_unsigned_and_signing_precedence() {
+    let repo = tempdir().expect("tempdir for CS-02 signing precedence");
+    let root = repo.path();
+
+    // Default `libra init` generates a vault PGP key + unseal key without setting `vault.signing`.
+    super::assert_cli_success(&run_libra_command(&["init"], root), "libra init");
+    super::configure_identity_via_cli(root);
+    super::assert_cli_success(
+        &run_libra_command(&["config", "get", "vault.gpg.pubkey"], root),
+        "vault key must be present after default init",
+    );
+    let cfg_list = run_libra_command(&["config", "--list"], root);
+    super::assert_cli_success(&cfg_list, "config --list");
+    assert!(
+        !String::from_utf8_lossy(&cfg_list.stdout)
+            .lines()
+            .any(|line| line.starts_with("vault.signing=")),
+        "vault.signing must start unset after default init"
+    );
+
+    let commit_has_gpgsig = |file: &str, commit_args: &[&str]| -> bool {
+        fs::write(root.join(file), format!("{file}\n")).expect("write staged file");
+        super::assert_cli_success(&run_libra_command(&["add", file], root), "add file");
+        let out = run_libra_command(commit_args, root);
+        super::assert_cli_success(&out, &format!("commit {commit_args:?}"));
+        let raw = run_libra_command(&["cat-file", "-p", "HEAD"], root);
+        super::assert_cli_success(&raw, "cat-file -p HEAD");
+        String::from_utf8_lossy(&raw.stdout).contains("gpgsig ")
+    };
+
+    // AC4: no signing config and no CLI signing flag -> unsigned.
+    assert!(
+        !commit_has_gpgsig("a.txt", &["commit", "-m", "a"]),
+        "AC4: default commit without signing config or flags must not include gpgsig"
+    );
+
+    // AC5: explicit `vault.signing=true` on same fixture -> signed (proves vault key is usable).
+    super::assert_cli_success(
+        &run_libra_command(&["config", "vault.signing", "true"], root),
+        "set vault.signing=true",
+    );
+    assert!(
+        commit_has_gpgsig("b.txt", &["commit", "-m", "b"]),
+        "AC5: explicit vault.signing=true must produce a gpgsig header"
+    );
+
+    // AC6: `commit.gpgSign=false` overrides `vault.signing=true` -> unsigned.
+    super::assert_cli_success(
+        &run_libra_command(&["config", "commit.gpgSign", "false"], root),
+        "set commit.gpgSign=false",
+    );
+    assert!(
+        !commit_has_gpgsig("c.txt", &["commit", "-m", "c"]),
+        "AC6: commit.gpgSign=false must override vault.signing=true"
+    );
+
+    // AC7: with `commit.gpgSign=false`, `--no-gpg-sign -S` (last CLI flag wins) -> signed.
+    assert!(
+        commit_has_gpgsig("d.txt", &["commit", "--no-gpg-sign", "-S", "-m", "d"]),
+        "AC7: --no-gpg-sign -S must sign despite commit.gpgSign=false"
+    );
+
+    // AC8: with `commit.gpgSign=true`, `-S --no-gpg-sign` (last CLI flag wins) -> unsigned.
+    super::assert_cli_success(
+        &run_libra_command(&["config", "commit.gpgSign", "true"], root),
+        "set commit.gpgSign=true",
+    );
+    assert!(
+        !commit_has_gpgsig("e.txt", &["commit", "-S", "--no-gpg-sign", "-m", "e"]),
+        "AC8: -S --no-gpg-sign must leave commit unsigned despite commit.gpgSign=true"
+    );
+}
+
+#[test]
+fn commit_gpg_sign_config_alone_signs() {
+    let repo = tempdir().expect("tempdir for CS-02a AC5");
+    let root = repo.path();
+
+    // Fresh `libra init` has a usable vault key and leaves `vault.signing` unset.
+    super::assert_cli_success(&run_libra_command(&["init"], root), "libra init");
+    super::configure_identity_via_cli(root);
+    super::assert_cli_success(
+        &run_libra_command(&["config", "get", "vault.gpg.pubkey"], root),
+        "vault key must exist after default init",
+    );
+    let cfg_list = run_libra_command(&["config", "--list"], root);
+    super::assert_cli_success(&cfg_list, "config --list");
+    assert!(
+        !String::from_utf8_lossy(&cfg_list.stdout)
+            .lines()
+            .any(|line| line.starts_with("vault.signing=")),
+        "CS-02a AC5: vault.signing must remain unset"
+    );
+
+    // Set `commit.gpgSign=true` without setting `vault.signing` or passing CLI signing flags.
+    super::assert_cli_success(
+        &run_libra_command(&["config", "commit.gpgSign", "true"], root),
+        "set commit.gpgSign=true",
+    );
+    fs::write(root.join("f.txt"), "f\n").expect("write f.txt");
+    super::assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add f.txt");
+    super::assert_cli_success(
+        &run_libra_command(&["commit", "-m", "f"], root),
+        "commit -m f with commit.gpgSign=true",
+    );
+    let raw = run_libra_command(&["cat-file", "-p", "HEAD"], root);
+    super::assert_cli_success(&raw, "cat-file -p HEAD");
+    assert!(
+        String::from_utf8_lossy(&raw.stdout).contains("gpgsig "),
+        "CS-02a AC5: commit.gpgSign=true alone must sign commit without vault.signing:\n{}",
+        String::from_utf8_lossy(&raw.stdout)
+    );
 }
 
 #[test]

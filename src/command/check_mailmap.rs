@@ -21,15 +21,16 @@ EXAMPLES:
     printf 'Bob <bob@old.example>\\n' | libra check-mailmap --stdin
     libra --json check-mailmap 'Bob <bob@x>'       Structured { contacts: [...] }";
 
-/// Resolve `Name <email>` contacts through `.mailmap`.
+/// Resolve `Name <email>` or bare email contacts through `.mailmap`.
 #[derive(Parser, Debug)]
 #[command(after_help = CHECK_MAILMAP_EXAMPLES)]
 pub struct CheckMailmapArgs {
-    /// Read contacts (one `Name <email>` per line) from stdin.
+    /// Read contacts (one per line, `Name <email>` or bare email) from stdin,
+    /// after any positional contacts.
     #[clap(long)]
     pub stdin: bool,
 
-    /// Contacts to resolve, each `Name <email>`.
+    /// Contacts to resolve (`Name <email>` or bare email).
     #[clap(value_name = "CONTACT")]
     pub contacts: Vec<String>,
 }
@@ -67,7 +68,8 @@ pub async fn execute_safe(args: CheckMailmapArgs, output: &OutputConfig) -> CliR
 
     let mailmap = load_mailmap()?;
 
-    let inputs = if args.stdin {
+    let mut inputs = args.contacts.clone();
+    if args.stdin {
         let mut buffer = String::new();
         std::io::stdin()
             .read_to_string(&mut buffer)
@@ -76,24 +78,18 @@ pub async fn execute_safe(args: CheckMailmapArgs, output: &OutputConfig) -> CliR
                     .with_exit_code(128)
                     .with_stable_code(StableErrorCode::IoReadFailed)
             })?;
-        buffer
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-    } else {
-        args.contacts.clone()
-    };
-
-    if inputs.is_empty() {
-        return Err(usage(
-            "no contacts given (pass `Name <email>` arguments or --stdin)".to_string(),
-        ));
+        inputs.extend(
+            buffer
+                .split_inclusive('\n')
+                .map(|line| line.strip_suffix('\n').unwrap_or(line).to_string()),
+        );
+    } else if inputs.is_empty() {
+        return Err(usage("no contacts specified".to_string()));
     }
 
     let mut resolved = Vec::with_capacity(inputs.len());
     for input in &inputs {
-        let (name, email) = parse_contact(input).map_err(usage)?;
+        let (name, email) = parse_contact(input);
         let (out_name, out_email) = resolve(&mailmap, &name, &email);
         resolved.push(format_contact(&out_name, &out_email));
     }
@@ -222,21 +218,21 @@ pub(crate) fn map_identity(entries: &[MailmapEntry], name: &str, email: &str) ->
     resolve(entries, name, email)
 }
 
-/// Parse a `Name <email>` contact.
-fn parse_contact(input: &str) -> Result<(String, String), String> {
-    let open = input
-        .find('<')
-        .ok_or_else(|| format!("invalid contact '{input}': expected `Name <email>`"))?;
-    let close = input[open..]
-        .find('>')
-        .map(|i| i + open)
-        .ok_or_else(|| format!("invalid contact '{input}': missing closing `>`"))?;
-    let name = input[..open].trim().to_string();
-    let email = input[open + 1..close].trim().to_string();
-    if email.is_empty() {
-        return Err(format!("invalid contact '{input}': empty email"));
+/// Parse a contact following Git's `check-mailmap` rules (ADR-I1042-02):
+/// when `<` is followed by `>`, the name is the text before `<` with trailing
+/// whitespace trimmed (leading whitespace preserved) and the email is the
+/// verbatim text between `<` and the first following `>`; otherwise the name
+/// is empty and the entire input is treated verbatim as the email.
+fn parse_contact(input: &str) -> (String, String) {
+    if let Some(open) = input.find('<')
+        && let Some(rel_close) = input[open + 1..].find('>')
+    {
+        let close = open + 1 + rel_close;
+        let name = input[..open].trim_end().to_string();
+        let email = input[open + 1..close].to_string();
+        return (name, email);
     }
-    Ok((name, email))
+    (String::new(), input.to_string())
 }
 
 fn format_contact(name: &str, email: &str) -> String {

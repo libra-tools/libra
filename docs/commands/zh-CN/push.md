@@ -53,7 +53,7 @@ refspec 可含单个 `*` 通配符：`refs/heads/feature/*` 把每个匹配的�
 |-------------|------|------|
 | `<repository>` | 远端名或本地仓库路径/URL（含未配置但在磁盘上存在的裸名）。使用 `--all`/`--branches` 时可省略（回落到 `branch.<当前分支>.remote`）；使用 `<refspec>`、`--tags` 或 `--mirror` 时省略仓库会报 `repository is required when specifying refspecs, --tags, or --mirror`（`LBR-CLI-002`）。 | `libra push origin main` |
 | `<refspec>...` | 本地 ref、`<src>:<dst>` 映射，或 `:<dst>` 删除。多个值作为一个更新集合发送。 | `libra push origin main feature:release` |
-| `-u`, `--set-upstream` | 单分支推送成功后设置上游跟踪分支。 | `libra push -u origin feature-x` |
+| `-u`, `--set-upstream` | 推送成功后设置上游跟踪分支。与 `--all`/`--branches` 同用时为每个分支设置上游（含已最新分支）且可省略 `<repository>`；目标须为已配置远端；全部上游在一个事务内写入，失败则全部不写（Git 逐个写入、失败继续）。全部已最新时在 `Everything up-to-date` 之后仍逐行报告上游，`-q` 时不报告。 | `libra push -u --all` |
 | `-f`, `--force` | 允许覆盖远程历史的非快进更新。 | `libra push --force origin main` |
 | `-d`, `--delete` | 删除命名的远程 ref（每个 `<refspec>` 改写为 `:<ref>` 删除）。至少需要一个 ref；与 `--set-upstream`/`--tags`/`--mirror` 互斥。 | `libra push -d origin feature-x` |
 | `-n`, `--dry-run` | 执行协商和对象收集，但跳过实际上传。报告会推送什么。 | `libra push --dry-run` |
@@ -312,7 +312,8 @@ Dry-run：
 - `objects_pushed` 是生成 pack 中的对象数；新 ref 的目标已被远端通告时可为 `0`
 - `bytes_pushed` 是 pack 数据大小（字节）；dry-run 时为 `0`，真实零对象更新则报告 SHA-1 的 32 字节或 SHA-256 的 44 字节空 pack
 - `lfs_files_uploaded` 统计已传输的 LFS 对象（仅 HTTP 传输）
-- 使用 `-u` / `--set-upstream` 时，`upstream_set` 非 null
+- 仅当 `-u` / `--set-upstream` 恰好写入一个上游时，`upstream_set` 非 null（写入零个或多个时为 `null`）
+- `upstreams_set` 为 `[{"branch": "<本地分支>", "upstream": "<远端>/<远端分支>"}]` 数组，按 refname 顺序列出本次 `-u` / `--set-upstream` 写入的全部上游（未写入或 `--dry-run` 时为空数组，全部已最新时同样列出）
 - `warnings` 包含强制推送警告或其他建议性消息
 
 ## Refspec 语义
@@ -379,6 +380,8 @@ Git LFS 需要单独的二进制（`git-lfs`）和 post-push hook 来上传大�
 | 找不到远程（含未配置且在磁盘上不存在的裸名；Git 退出 128 并报 `does not appear to be a git repository`） | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + 模糊 "did you mean?" |
 | 无效 refspec | `LBR-CLI-002` | 129 | "use '\<name>' or '\<src>:\<dst>'" |
 | `--all`/`--branches` 与 `--delete`/`--tags`/`--mirror` 或 refspec 互斥（Git 退出 128） | `LBR-CLI-002` | 129 | -- |
+| 不带仓库且不带 `--all`/`--branches` 的 `-u`（`--set-upstream requires a repository unless --all/--branches is given`） | `LBR-CLI-002` | 129 | -- |
+| `-u --all`/`--branches` 指向匿名路径/URL/裸名（`--set-upstream with --all/--branches requires a configured remote`） | `LBR-CLI-002` | 129 | -- |
 | 找不到源 ref | `LBR-CLI-003` | 129 | "verify the local branch/ref exists" |
 | 无效远程 URL 或裸名指向非仓库路径 | `LBR-CLI-002` | 129 | "check the remote URL with 'libra remote get-url \<name>'" |
 | 读取远端配置失败 | `LBR-REPO-002` | 128 | "try 'libra status' to verify repository state" |

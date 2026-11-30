@@ -34,6 +34,7 @@ EXAMPLES:
     libra tag -e v1.1                     Compose the annotated-tag message in an editor
     libra tag -e -m \"draft\" v1.1          Open the editor pre-filled with a message to edit
     libra tag -l -n 2                     List tags with up to 2 annotation lines
+    libra tag -l 'v1*' 'v2*'              List tags matching any of the given patterns
     libra tag -d v1.0                     Delete a tag
     libra tag --points-at HEAD            List tags pointing at HEAD's commit
     libra tag -l --column                 List tags laid out in columns
@@ -43,20 +44,15 @@ EXAMPLES:
 #[command(about = "Create, list, delete, or verify a tag object")]
 #[command(after_help = TAG_EXAMPLES)]
 pub struct TagArgs {
-    /// The name of the tag to create, show, or delete
-    #[clap(required = false)]
-    pub name: Option<String>,
+    /// Positional arguments: `<name> [<commit>]` when creating a tag,
+    /// `<pattern>...` when listing tags (union of matches), or `<name>` when
+    /// deleting or verifying.
+    #[clap(value_name = "ARGS")]
+    pub args: Vec<String>,
 
-    /// The object the new tag points at (default: HEAD): any commit-ish. It
-    /// is recorded unpeeled, so naming an annotated tag points the new tag at
-    /// that tag object (use `<tag>^{}` for its commit); an object that
-    /// resolves to a tree or blob is refused. Only valid when creating a tag.
-    #[clap(required = false, value_name = "COMMIT")]
-    pub target: Option<String>,
-
-    /// List all tags
-    #[clap(short, long, group = "action")]
-    pub list: bool,
+    /// List tags (may be repeated; positional arguments act as patterns)
+    #[clap(short, long, group = "action", action = clap::ArgAction::Count)]
+    pub list: u8,
 
     /// Delete a tag
     #[clap(short, long, group = "action")]
@@ -218,11 +214,29 @@ pub(crate) fn validate_cli_args(args: &TagArgs) -> CliResult<()> {
     Ok(())
 }
 
+impl TagArgs {
+    fn create_name(&self) -> Option<&str> {
+        self.args.first().map(String::as_str)
+    }
+
+    fn create_target(&self) -> Option<&str> {
+        self.args.get(1).map(String::as_str)
+    }
+
+    fn patterns(&self) -> &[String] {
+        &self.args
+    }
+
+    fn names(&self) -> &[String] {
+        &self.args
+    }
+}
+
 /// Explicit list-mode flags, shared by [`tag_is_list_mode`] and create-only
 /// validation. Bare `tag` (no name) is a separate list fallthrough and is not
 /// one of these flags, so `tag -m` without a name still fails as a missing name.
 fn tag_requests_list(args: &TagArgs) -> bool {
-    args.list
+    args.list > 0
         || args.n_lines.is_some()
         || !args.points_at.is_empty()
         || args.contains.is_some()
@@ -239,7 +253,7 @@ fn tag_requests_list(args: &TagArgs) -> bool {
 /// Includes `no_column`. The previous condition only tested `column.is_some()`,
 /// so `tag --no-column <pattern>` created a tag instead of listing.
 pub(crate) fn tag_is_list_mode(args: &TagArgs) -> bool {
-    tag_requests_list(args) || args.name.is_none()
+    tag_requests_list(args) || args.args.is_empty()
 }
 
 /// Census predicate: verify and list forms must be `MutationClass::ReadOnly`.
@@ -289,6 +303,9 @@ enum TagError {
 
     #[error("the <commit> argument '{0}' is only valid when creating a tag")]
     TargetRequiresCreate(String),
+
+    #[error("too many arguments")]
+    TooManyArguments,
 
     #[error("Failed to resolve '{0}' as a valid ref.")]
     InvalidTarget(String),
@@ -454,6 +471,9 @@ impl From<TagError> for CliError {
             TagError::TargetRequiresCreate(_) => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("list, delete and verify take a single tag name or pattern."),
+            TagError::TooManyArguments => {
+                CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
+            }
             TagError::InvalidTarget(_) => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::CliInvalidTarget)
                 .with_hint("use 'libra log --oneline' to see available commits."),
@@ -644,20 +664,29 @@ fn clean_tag_message(raw: &str) -> String {
     out.join("\n")
 }
 
-/// `<commit>` names the object a new tag points at, so it only makes sense
-/// when creating a tag. List mode, `-d` and `-v` take a single tag name or
-/// pattern; without this check they would ignore the extra argument.
+/// Validate positional argument counts across modes:
+/// - List mode accepts any number of pattern arguments (union semantics).
+/// - Delete (`-d`) and verify (`-v`) currently take a single tag name.
+/// - Create mode accepts `<name>` and an optional `<commit>`; more than two
+///   positional arguments fail with `too many arguments`.
 fn validate_target_create_only(args: &TagArgs) -> Result<(), TagError> {
-    match args.target.as_deref() {
-        Some(target) if args.delete || args.verify || tag_requests_list(args) => {
-            Err(TagError::TargetRequiresCreate(target.to_string()))
+    if args.delete || args.verify {
+        if let Some(extra) = args.names().get(1) {
+            return Err(TagError::TargetRequiresCreate(extra.clone()));
         }
-        _ => Ok(()),
+        return Ok(());
     }
+    if tag_requests_list(args) {
+        return Ok(());
+    }
+    if args.args.len() > 2 {
+        return Err(TagError::TooManyArguments);
+    }
+    Ok(())
 }
 
 fn validate_named_tag_action(args: &TagArgs) -> Result<(), TagError> {
-    if args.name.is_some() {
+    if !args.args.is_empty() {
         return Ok(());
     }
 
@@ -728,7 +757,7 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
     util::require_repo().map_err(|_| TagError::NotInRepo)?;
 
     if args.verify {
-        let name = args.name.as_deref().ok_or_else(|| {
+        let name = args.names().first().map(String::as_str).ok_or_else(|| {
             TagError::MissingName("tag name is required for --verify".to_string())
         })?;
         let good = tag::verify(name).await.map_err(map_verify_tag_error)?;
@@ -768,12 +797,16 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
             Some(object) => Some(resolve_points_at_object(object).await?),
             None => None,
         };
-        // In list mode a positional name acts as a glob pattern (`tag -l 'v1.*'`).
-        let pattern = args.name.as_deref().map(compile_tag_glob);
+        // In list mode all positional arguments act as glob patterns (union).
+        let patterns: Vec<regex::Regex> = args
+            .patterns()
+            .iter()
+            .map(|p| compile_tag_glob(p))
+            .collect();
         let mut tags = collect_tags(
             args.n_lines.unwrap_or(0),
             points_at.as_ref(),
-            pattern.as_ref(),
+            &patterns,
             contains.as_ref(),
             no_contains.as_ref(),
             merged.as_ref(),
@@ -802,15 +835,16 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
         return Ok(TagOutput::List { tags });
     }
 
-    let name = args.name.as_deref().unwrap_or_default();
     if args.delete {
+        let name = args.names().first().map(String::as_str).unwrap_or_default();
         return run_delete_tag(name).await;
     }
 
+    let name = args.create_name().unwrap_or_default();
     // The target is resolved before the message file is read, the editor
     // opens, or any tag ref or tag object is written, so a bad target
     // leaves neither behind.
-    let target = match args.target.as_deref() {
+    let target = match args.create_target() {
         Some(spec) => Some(resolve_tag_target(spec).await?),
         None => None,
     };
@@ -972,7 +1006,7 @@ fn render_tag_output(
 }
 
 pub async fn render_tags(show_lines: usize) -> Result<String, anyhow::Error> {
-    let tags = collect_tags(show_lines, None, None, None, None, None, None)
+    let tags = collect_tags(show_lines, None, &[], None, None, None, None)
         .await
         .map_err(anyhow::Error::from)?;
     Ok(format_tag_entries(&tags))
@@ -1031,7 +1065,7 @@ async fn run_delete_tag(tag_name: &str) -> Result<TagOutput, TagError> {
 async fn collect_tags(
     show_lines: usize,
     points_at: Option<&HashSet<ObjectHash>>,
-    pattern: Option<&regex::Regex>,
+    patterns: &[regex::Regex],
     contains: Option<&ObjectHash>,
     no_contains: Option<&ObjectHash>,
     merged: Option<&ObjectHash>,
@@ -1046,10 +1080,8 @@ async fn collect_tags(
         contains.is_some() || no_contains.is_some() || merged.is_some() || no_merged.is_some();
     let mut entries = Vec::with_capacity(tags.len());
     for tag in tags {
-        // `tag -l <pattern>` keeps only tags whose name matches the fnmatch glob.
-        if let Some(re) = pattern
-            && !re.is_match(&tag.name)
-        {
+        // `tag -l <pattern>...` keeps tags matching any of the given fnmatch globs.
+        if !patterns.is_empty() && !patterns.iter().any(|re| re.is_match(&tag.name)) {
             continue;
         }
         if let Some(targets) = points_at
@@ -1784,8 +1816,8 @@ mod tests {
     fn parses_points_at_flag() {
         let args = TagArgs::try_parse_from(["tag", "--points-at", "HEAD"]).unwrap();
         assert_eq!(args.points_at, vec!["HEAD"]);
-        assert!(!args.list);
-        assert!(args.name.is_none());
+        assert_eq!(args.list, 0);
+        assert!(args.args.is_empty());
     }
 
     /// An unresolvable `--points-at` revision maps to `CliInvalidTarget`

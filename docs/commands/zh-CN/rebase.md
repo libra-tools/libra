@@ -7,7 +7,7 @@
 ## 概要
 
 ```
-libra rebase [--merge | -m] [--signoff | -s] [--autosquash | --no-autosquash] [--reapply-cherry-picks] [--autostash] [-x <cmd>] [--update-refs] [--fork-point] [--rerere-autoupdate | --no-rerere-autoupdate] [--keep-empty | --no-keep-empty] [--empty=<mode>] <upstream>
+libra rebase [-f | --force-rebase] [--merge | -m] [--signoff | -s] [--autosquash | --no-autosquash] [--reapply-cherry-picks] [--autostash] [-x <cmd>] [--update-refs] [--fork-point] [--rerere-autoupdate | --no-rerere-autoupdate] [--keep-empty | --no-keep-empty] [--empty=<mode>] <upstream>
 libra rebase --onto <newbase> <upstream> [<branch>]
 libra rebase --root [--onto <newbase>] [<branch>]
 libra rebase --continue
@@ -58,6 +58,7 @@ Rebase 状态（剩余和已完成提交列表、原始 HEAD 和目标 base）�
 | `<upstream>` | | 要 rebase 到的 upstream 分支或提交。除非指定 `--continue`、`--abort`、`--skip` 或 `--root`，否则必需。可以是分支名、提交哈希或任何 Git 引用。 |
 | | `--onto <newbase>` | 把 `<upstream>..HEAD` 区间重放到 `<newbase>`，而不是 `<upstream>`。与 `--root` 组合时把全部历史重放到 `<newbase>`。 |
 | | `--root` | `--root` 从根提交起重放全部提交。可选位置参数是 `<branch>`，不是 `<upstream>`。 |
+| `-f` | `--force-rebase` | 即使当前分支已是 `<upstream>` 的后代（跳过「已是最新」捷径），仍逐个重放提交，以新 committer 时间戳并按 `commit.gpgSign` / `vault.signing` 策略重签生成新提交。 |
 | | `--continue` | 在解决冲突后继续 rebase。与 `--abort`、`--skip` 和 `<upstream>` 互斥。 |
 | | `--abort` | 中止当前 rebase，并将原始分支恢复到 rebase 前状态。与 `--continue`、`--skip` 和 `<upstream>` 互斥。 |
 | | `--skip` | 跳过当前冲突提交；exec 失败时则保留已重放提交并跳过剩余命令。与 `--continue`、`--abort` 和 `<upstream>` 互斥。 |

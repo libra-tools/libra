@@ -445,7 +445,7 @@ Git 没有内置提交消息格式验证；团队依赖 commitlint、husky 或 C
 
 ### 默认 vault signing，而不是手动 GPG 设置
 
-在 Git 中，提交签名需要配置 `user.signingkey`、`gpg.program` 和 `commit.gpgSign`，这是多数开发者会跳过的多步流程。Libra 的 vault 在仓库初始化时自动生成并管理 PGP 签名密钥，因此提交默认零配置签名。用户可用 `commit.gpgSign` 设置 Git 兼容的 scope 默认；未设置时继续使用 Libra 的 `vault.signing` 默认值。
+在 Git 中，提交签名需要配置 `user.signingkey`、`gpg.program` 和 `commit.gpgSign`，这是多数开发者会跳过的多步流程。Libra 的 vault 在仓库初始化时自动生成并管理 PGP 签名密钥，但新仓库默认不开启自动签名（`vault.signing` 保持未设置，与 Git 默认不签名对齐）。用户可通过 `commit.gpgSign=true`、显式 `vault.signing=true` 或单次 `-S`/`--gpg-sign` 按需开启（优先级：最后出现的 CLI 签名标志 > `commit.gpgSign` > 显式 `vault.signing=true` > 默认不签名）。
 
 ### `--disable-pre` 标志
 

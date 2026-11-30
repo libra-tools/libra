@@ -274,7 +274,7 @@ libra clone --depth 1 git@github.com:user/repo.git
 Cloned into 'repo'
   remote: origin -> git@github.com:user/repo.git
   branch: main
-  signing: enabled
+  signing: disabled
 
 Tip: using existing SSH key at ~/.ssh/id_ed25519
 ```
@@ -285,7 +285,7 @@ Tip: using existing SSH key at ~/.ssh/id_ed25519
 Cloned into bare repository '/path/to/repo.git'
   remote: origin -> git@github.com:user/repo.git
   branch: main
-  signing: enabled
+  signing: disabled
 ```
 
 空远程：
@@ -293,7 +293,7 @@ Cloned into bare repository '/path/to/repo.git'
 ```text
 Cloned into 'empty'
   remote: origin -> git@github.com:user/empty.git
-  signing: enabled
+  signing: disabled
 
 warning: You appear to have cloned an empty repository.
 ```
@@ -323,7 +323,7 @@ warning: You appear to have cloned an empty repository.
     "branch": "main",
     "object_format": "sha1",
     "repo_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    "vault_signing": true,
+    "vault_signing": false,
     "ssh_key_detected": "/Users/eli/.ssh/id_ed25519",
     "shallow": false,
     "warnings": [],
@@ -348,7 +348,7 @@ warning: You appear to have cloned an empty repository.
     "branch": null,
     "object_format": "sha1",
     "repo_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    "vault_signing": true,
+    "vault_signing": false,
     "ssh_key_detected": null,
     "shallow": false,
     "warnings": [
@@ -379,7 +379,7 @@ Git 的 submodule 系统（`--recurse-submodules`）经常给开发者带来摩�
 
 ### 克隆期间引导 vault
 
-Libra 在 clone 期间复用与 `libra init` 相同的 `run_init()` 路径来初始化由 vault 支撑的签名。这意味着每个克隆出的仓库无需额外设置即可立即生成签名提交。Git 要求用户在克隆后手动配置 GPG/SSH 签名，这意味着大多数克隆仓库默认会产生未签名提交。通过在克隆时引导 vault，Libra 确保克隆仓库的安全姿态与新初始化仓库一致。
+Libra 在 clone 期间复用与 `libra init` 相同的 `run_init()` 路径来初始化仓库 vault 与 PGP 密钥，但不再默认写入 `vault.signing=true`（`vault_signing: false`、`signing: disabled`），因此克隆出的仓库默认生成未签名提交，与 `libra init` 及 Git 对齐。由于密钥已预先就绪，后续按需开启签名只需使用 `-S`/`--gpg-sign`、配置 `commit.gpgSign=true` 或显式配置 `vault.signing=true`。
 
 ### 忽略文件转换
 
@@ -487,7 +487,7 @@ Init 错误会通过 `InitError -> CliError` 透明转发。
 
 - 不支持 `--recurse-submodules`；Libra 不实现 submodule
 - `--reference`/`--reference-if-able` 仍为 no-op；`--shared` 可为本地 Libra 源注册受保护 alternate，`--no-shared`/`--dissociate` 禁止注册。v1 仍拷贝本次获取的所有对象。
-- Clone 始终引导 vault 签名；如有需要，可在克隆后使用 `libra config` 禁用
+- Clone 始终引导 vault 密钥但默认不开启自动提交签名（`vault.signing` 保持未设置）；如需启用自动签名，可在克隆后配置 `commit.gpgSign=true` 或 `vault.signing=true`
 - `--depth` 值必须是正整数；0 或负数会在解析时被拒绝
 - `--no-checkout` 会设置 objects/refs/HEAD 但跳过工作区检出；若想完全不要工作树（无 `.libra` 工作区布局），改用 `--bare`
 

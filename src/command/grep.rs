@@ -378,6 +378,9 @@ pub struct GrepMatch {
     /// The 0-based byte offset of the match start, if --byte-offset was requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub byte_offset: Option<usize>,
+    /// The 1-based byte column of the match, if --column was requested and this line carries one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
     #[serde(skip)]
     pub line_prefix: Option<char>,
     /// True when this line is surrounding context (-A/-B/-C), not an actual match.
@@ -549,10 +552,11 @@ fn has_selected_results(args: &GrepArgs, result: &GrepOutput) -> bool {
             .as_ref()
             .is_some_and(|counts| !counts.is_empty())
     } else {
-        result
-            .matches
-            .as_ref()
-            .is_some_and(|matches| !matches.is_empty())
+        result.total_matches > 0
+            || result
+                .matches
+                .as_ref()
+                .is_some_and(|matches| !matches.is_empty())
     }
 }
 
@@ -565,9 +569,10 @@ fn is_binary(content: &[u8]) -> bool {
     content.iter().take(8000).any(|&b| b == 0)
 }
 
-/// One rendered grep row: line number, text, byte offset, context flag, and
-/// an optional output separator prefix (`=`/`-` for function rows).
-type GrepRow = (usize, String, usize, bool, Option<char>);
+/// One rendered grep row: line number, text, byte offset, context flag,
+/// optional output separator prefix (`=`/`-` for function rows), and optional
+/// 1-based display column (`--column`).
+type GrepRow = (usize, String, usize, bool, Option<char>, Option<usize>);
 
 /// Expand match rows for `-p` (nearest function header) or `-W` (whole
 /// function). Headers are emitted with an `=` separator; non-matching body
@@ -581,50 +586,58 @@ fn apply_function_context(
     use std::collections::BTreeMap;
 
     if args.function_context {
-        let mut rows: BTreeMap<usize, (String, Option<char>)> = BTreeMap::new();
-        for (line_number, line, byte_off, is_context, _) in &entries {
+        let mut rows: BTreeMap<usize, (String, Option<char>, Option<usize>)> = BTreeMap::new();
+        for (line_number, line, byte_off, is_context, _, col) in &entries {
             if *is_context {
                 rows.entry(*line_number)
-                    .or_insert((line.clone(), Some('-')));
+                    .or_insert((line.clone(), Some('-'), *col));
                 continue;
             }
             let index = line_number.saturating_sub(1);
             let (start, end) = crate::utils::funcname::function_range(lines, index);
             for (offset, body) in lines[start..end].iter().enumerate() {
                 let number = start + offset + 1;
-                let prefix = if start + offset == index {
-                    None
+                let (prefix, row_col) = if start + offset == index {
+                    (None, *col)
                 } else if offset == 0 {
-                    Some('=')
+                    (Some('='), None)
                 } else {
-                    Some('-')
+                    (Some('-'), None)
                 };
                 let _ = byte_off;
-                rows.entry(number).or_insert((body.to_string(), prefix));
+                rows.entry(number)
+                    .or_insert((body.to_string(), prefix, row_col));
             }
         }
         return rows
             .into_iter()
-            .map(|(number, (line, prefix))| {
+            .map(|(number, (line, prefix, col))| {
                 let is_context = prefix == Some('-');
-                (number, line, 0, is_context, prefix)
+                (number, line, 0, is_context, prefix, col)
             })
             .collect();
     }
 
     let mut last_header: Option<usize> = None;
     let mut out = Vec::with_capacity(entries.len());
-    for (line_number, line, byte_off, is_context, prefix) in entries {
+    for (line_number, line, byte_off, is_context, prefix, col) in entries {
         if !is_context {
             let index = line_number.saturating_sub(1);
             if let Some(header) = crate::utils::funcname::header_index_with(regex, lines, index)
                 && last_header != Some(header)
             {
-                out.push((header + 1, lines[header].to_string(), 0, false, Some('=')));
+                out.push((
+                    header + 1,
+                    lines[header].to_string(),
+                    0,
+                    false,
+                    Some('='),
+                    None,
+                ));
                 last_header = Some(header);
             }
         }
-        out.push((line_number, line, byte_off, is_context, prefix));
+        out.push((line_number, line, byte_off, is_context, prefix, col));
     }
     out
 }
@@ -1155,28 +1168,23 @@ async fn run_grep(
             } else if args.only_matching {
                 // `-o`: emit each matched substring on its own line; context
                 // lines are dropped (they have no match to extract).
-                for (line_num, line, _byte_off, is_ctx, _prefix) in file_matches {
+                for (line_num, line, _byte_off, is_ctx, _prefix, _col) in file_matches {
                     if is_ctx {
                         continue;
                     }
-                    let mut spans: Vec<(usize, usize, String)> = Vec::new();
-                    for re in &matcher {
-                        for (start, end) in re.find_all(&line)? {
-                            spans.push((start, end, line[start..end].to_string()));
-                        }
-                    }
-                    spans.sort_by_key(|(start, _, _)| *start);
-                    for (start, _end, matched) in spans {
+                    let spans = find_line_match_fragments(&line, &matcher)?;
+                    for (start, end) in spans {
                         matches.push(GrepMatch {
                             path: path_str.clone(),
                             revision: search_file.revision.clone(),
                             line_number: line_num,
-                            line: matched,
+                            line: line[start..end].to_string(),
                             // `byte_off` from `search_in_content` is the first
                             // match's within-line offset; under `-o` each match
                             // reports its own within-line offset (`start`),
                             // consistent with Libra's existing within-line `-b`.
                             byte_offset: args.byte_offset.then_some(start),
+                            column: args.column.then_some(start + 1),
                             is_context: false,
                             line_prefix: None,
                             apply_cwd_display: search_file.apply_cwd_display,
@@ -1192,13 +1200,14 @@ async fn run_grep(
                 } else {
                     file_matches
                 };
-                for (line_num, line, byte_off, is_ctx, prefix) in file_matches {
+                for (line_num, line, byte_off, is_ctx, prefix, col) in file_matches {
                     matches.push(GrepMatch {
                         path: path_str.clone(),
                         revision: search_file.revision.clone(),
                         line_number: line_num,
                         line,
                         byte_offset: (args.byte_offset && !is_ctx).then_some(byte_off),
+                        column: if prefix == Some('=') { None } else { col },
                         is_context: is_ctx,
                         line_prefix: prefix,
                         apply_cwd_display: search_file.apply_cwd_display,
@@ -1394,27 +1403,79 @@ fn build_pattern_expression(args: &GrepArgs) -> CliResult<(Vec<String>, expr::Ex
     Ok((operands, expression))
 }
 
-fn line_matches(
+/// Select non-overlapping matched fragments in `line` per ADR-GP-05:
+/// starting from `cursor`, pick the match across all `matchers` with the
+/// leftmost start (breaking ties by longest end). If the winning match is
+/// zero-width (`start == end`), fragment scanning stops immediately for the line.
+pub(crate) fn find_line_match_fragments(
+    line: &str,
+    matchers: &[GrepMatcher],
+) -> CliResult<Vec<(usize, usize)>> {
+    let mut all_spans: Vec<(usize, usize)> = Vec::new();
+    for matcher in matchers {
+        all_spans.extend(matcher.find_all(line)?);
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    loop {
+        let best = all_spans
+            .iter()
+            .copied()
+            .filter(|(start, _)| *start >= cursor)
+            .min_by(|&(a_start, a_end), &(b_start, b_end)| {
+                a_start.cmp(&b_start).then_with(|| b_end.cmp(&a_end))
+            });
+        let Some((start, end)) = best else {
+            break;
+        };
+        if start == end {
+            break;
+        }
+        out.push((start, end));
+        cursor = end;
+    }
+    Ok(out)
+}
+
+fn eval_line(
     matchers: &[GrepMatcher],
     expr: Option<&expr::Expr>,
-    args: &GrepArgs,
     line: &str,
-) -> CliResult<bool> {
-    let matched = match expr {
-        Some(expr) => expr::eval_expression(expr, matchers, line)?,
+    collect_columns: bool,
+) -> CliResult<expr::ExprEvalResult> {
+    match expr {
+        Some(expr) => expr::eval_expression_with_columns(expr, matchers, line, collect_columns),
         None => {
-            // Legacy implicit form used by unit tests.
-            let mut any = false;
-            for matcher in matchers {
-                if matcher.is_match(line)? {
-                    any = true;
-                    break;
+            if collect_columns {
+                let mut matched = false;
+                let mut col: Option<usize> = None;
+                for matcher in matchers {
+                    if let Some((start, _)) = matcher.find(line)? {
+                        matched = true;
+                        col = Some(col.map_or(start, |prev| prev.min(start)));
+                    }
                 }
+                Ok(expr::ExprEvalResult {
+                    matched,
+                    col,
+                    icol: None,
+                })
+            } else {
+                let mut matched = false;
+                for matcher in matchers {
+                    if matcher.is_match(line)? {
+                        matched = true;
+                        break;
+                    }
+                }
+                Ok(expr::ExprEvalResult {
+                    matched,
+                    col: None,
+                    icol: None,
+                })
             }
-            any
         }
-    };
-    Ok(matched != args.invert_match)
+    }
 }
 
 /// Get the list of files to search, respecting pathspec and ignore rules.
@@ -2269,9 +2330,12 @@ fn context_window(args: &GrepArgs) -> (usize, usize) {
 }
 
 /// Search `content` line by line, returning `(line_number, line, byte_offset,
-/// is_context)` tuples. When `-A`/`-B`/`-C` context is requested, surrounding
-/// lines are included with `is_context = true`; `byte_offset` is only meaningful
-/// for actual match lines.
+/// is_context, line_prefix, column)` tuples. When `-A`/`-B`/`-C` context is
+/// requested, surrounding lines are included with `is_context = true`;
+/// `byte_offset` is only meaningful for actual match lines. Under `--column`,
+/// selected lines carry their 1-based column per ADR-GP-05, and after-context
+/// lines carry a 1-based column only when an even-layer atom (or odd-layer
+/// under `-v`) matched that line.
 fn search_in_content(
     content: &[u8],
     matchers: &[GrepMatcher],
@@ -2281,17 +2345,21 @@ fn search_in_content(
     let content_str = String::from_utf8_lossy(content);
     let lines: Vec<&str> = content_str.lines().collect();
     let (before, after) = context_window(args);
+    let collect_columns = args.column;
 
-    // First pass: collect the 0-based indices of matching lines.
+    // First pass: evaluate each line and collect 0-based indices of matches.
     let mut match_indices = Vec::new();
+    let mut evals = Vec::with_capacity(lines.len());
     for (idx, line) in lines.iter().enumerate() {
-        if line_matches(matchers, expr, args, line)? {
+        let eval = eval_line(matchers, expr, line, collect_columns)?;
+        if eval.matched != args.invert_match {
             match_indices.push(idx);
         }
+        evals.push(eval);
     }
 
     let byte_off_of = |idx: usize| -> usize {
-        if args.byte_offset || args.column {
+        if args.byte_offset {
             matchers
                 .iter()
                 .filter_map(|re| re.find(lines[idx]).ok().flatten())
@@ -2301,6 +2369,19 @@ fn search_in_content(
         } else {
             0
         }
+    };
+
+    let selected_column_of = |idx: usize| -> Option<usize> {
+        if !args.column {
+            return None;
+        }
+        let eval = evals[idx];
+        let zero_based = if args.invert_match {
+            eval.icol
+        } else {
+            eval.col
+        };
+        Some(zero_based.unwrap_or(0) + 1)
     };
 
     // Fast path: no context requested.
@@ -2314,14 +2395,17 @@ fn search_in_content(
                     byte_off_of(idx),
                     false,
                     None,
+                    selected_column_of(idx),
                 )
             })
             .collect());
     }
 
     // Expand each match to its context window, deduping overlapping windows via
-    // an ordered set, then mark which emitted lines are real matches.
+    // an ordered set, then mark which emitted lines are real matches and which
+    // context lines fall in an after-context window.
     let match_set: std::collections::HashSet<usize> = match_indices.iter().copied().collect();
+    let mut after_ctx_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut emit: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let last = lines.len().saturating_sub(1);
     for &idx in &match_indices {
@@ -2330,6 +2414,11 @@ fn search_in_content(
         for i in lo..=hi {
             emit.insert(i);
         }
+        if after > 0 {
+            for i in (idx + 1)..=hi {
+                after_ctx_set.insert(i);
+            }
+        }
     }
 
     Ok(emit
@@ -2337,7 +2426,27 @@ fn search_in_content(
         .map(|idx| {
             let is_match = match_set.contains(&idx);
             let byte_off = if is_match { byte_off_of(idx) } else { 0 };
-            (idx + 1, lines[idx].to_string(), byte_off, !is_match, None)
+            let col = if is_match {
+                selected_column_of(idx)
+            } else if args.column && after_ctx_set.contains(&idx) {
+                let eval = evals[idx];
+                let zero_based = if args.invert_match {
+                    eval.icol
+                } else {
+                    eval.col
+                };
+                zero_based.map(|c| c + 1)
+            } else {
+                None
+            };
+            (
+                idx + 1,
+                lines[idx].to_string(),
+                byte_off,
+                !is_match,
+                None,
+                col,
+            )
         })
         .collect())
 }
@@ -2523,8 +2632,7 @@ fn render_grep_output(
             } else {
                 format!("{displayed}{sep}")
             };
-            let formatted = if args.column && !match_item.is_context {
-                let column = match_item.byte_offset.unwrap_or(0) + 1;
+            let formatted = if let Some(column) = match_item.column {
                 if args.line_number || args.byte_offset {
                     format!(
                         "{prefix}{}{sep}{}{sep}{rendered}",
@@ -2554,21 +2662,12 @@ fn render_grep_output(
     Ok(())
 }
 
-/// Colorize matching portions of a line using the actual matcher spans.
+/// Colorize matching portions of a line using the shared ADR-GP-05 fragment selector.
 fn colorize_match(line: &str, matchers: &[GrepMatcher]) -> String {
-    let mut spans: Vec<(usize, usize)> = matchers
-        .iter()
-        .filter_map(|re| re.find_all(line).ok())
-        .flatten()
-        .collect();
-    spans.sort_unstable();
-
+    let spans = find_line_match_fragments(line, matchers).unwrap_or_default();
     let mut result = String::new();
     let mut last_end = 0;
     for (start, end) in spans {
-        if start < last_end {
-            continue;
-        }
         result.push_str(&line[last_end..start]);
         result.push_str(&line[start..end].red().bold().to_string());
         last_end = end;

@@ -672,3 +672,350 @@ fn urm03_corrupt_remote_head_error() {
     assert_cli_success(&missing, "missing remote HEAD");
     assert!(!String::from_utf8_lossy(&missing.stdout).contains("refs/remotes/origin/HEAD"));
 }
+
+fn setup_issue1047_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir for issue1047");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "--vault=false"], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Issue 1047 Tester"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "issue1047@example.com"], p),
+        "config user.email",
+    );
+    fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial"], p),
+        "commit",
+    );
+    repo
+}
+
+fn show_ref_stdout_refnames(output: &std::process::Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| {
+            line.split_once(' ')
+                .map(|(_, refname)| refname.to_string())
+                .unwrap_or_else(|| panic!("expected '<hash> <refname>' line, got: {line}"))
+        })
+        .collect()
+}
+
+#[test]
+fn show_ref_issue1047_branches_byte_order() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["branch", "side"], p), "branch side");
+    assert_cli_success(&run_libra_command(&["branch", "B"], p), "branch B");
+    assert_cli_success(&run_libra_command(&["branch", "alpha"], p), "branch alpha");
+
+    let output = run_libra_command(&["show-ref", "--branches"], p);
+    assert_cli_success(&output, "show-ref --branches");
+    let refnames = show_ref_stdout_refnames(&output);
+    assert_eq!(
+        refnames,
+        vec![
+            "refs/heads/B",
+            "refs/heads/alpha",
+            "refs/heads/main",
+            "refs/heads/side",
+        ]
+    );
+}
+
+#[test]
+fn show_ref_issue1047_tags_byte_order() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["tag", "z-tag"], p), "tag z-tag");
+    assert_cli_success(&run_libra_command(&["tag", "B-tag"], p), "tag B-tag");
+    assert_cli_success(&run_libra_command(&["tag", "a-tag"], p), "tag a-tag");
+
+    let output = run_libra_command(&["show-ref", "--tags"], p);
+    assert_cli_success(&output, "show-ref --tags");
+    let refnames = show_ref_stdout_refnames(&output);
+    assert_eq!(
+        refnames,
+        vec!["refs/tags/B-tag", "refs/tags/a-tag", "refs/tags/z-tag"]
+    );
+}
+
+#[test]
+fn show_ref_issue1047_peeled_before_sibling() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["tag", "v1.0-rc"], p), "tag v1.0-rc");
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1.0", "-m", "annotated v1.0"], p),
+        "tag -a v1.0",
+    );
+
+    let output = run_libra_command(&["show-ref", "--tags", "-d"], p);
+    assert_cli_success(&output, "show-ref --tags -d");
+    let refnames = show_ref_stdout_refnames(&output);
+    assert_eq!(
+        refnames,
+        vec!["refs/tags/v1.0", "refs/tags/v1.0^{}", "refs/tags/v1.0-rc",]
+    );
+}
+
+#[test]
+fn show_ref_issue1047_head_first() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["branch", "A"], p), "branch A");
+    assert_cli_success(&run_libra_command(&["tag", "A-tag"], p), "tag A-tag");
+
+    let output = run_libra_command(&["show-ref", "--head"], p);
+    assert_cli_success(&output, "show-ref --head");
+    let refnames = show_ref_stdout_refnames(&output);
+    assert_eq!(
+        refnames,
+        vec!["HEAD", "refs/heads/A", "refs/heads/main", "refs/tags/A-tag",]
+    );
+}
+
+#[test]
+fn show_ref_issue1047_verify_keeps_argv_order() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["branch", "B"], p), "branch B");
+    assert_cli_success(&run_libra_command(&["branch", "side"], p), "branch side");
+
+    let output = run_libra_command(
+        &[
+            "show-ref",
+            "--verify",
+            "refs/heads/side",
+            "refs/heads/main",
+            "refs/heads/B",
+        ],
+        p,
+    );
+    assert_cli_success(&output, "show-ref --verify argv order");
+    let refnames = show_ref_stdout_refnames(&output);
+    assert_eq!(
+        refnames,
+        vec!["refs/heads/side", "refs/heads/main", "refs/heads/B"]
+    );
+}
+
+#[test]
+fn show_ref_issue1047_empty_still_errors() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+
+    let output = run_libra_command(&["show-ref", "--tags"], p);
+    assert!(
+        !output.status.success(),
+        "show-ref --tags with no tags must fail"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "empty show-ref error must not print stdout"
+    );
+    let (stderr, report) = parse_cli_error_stderr(&output.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003");
+    assert!(
+        stderr.contains("no matching refs found"),
+        "expected no matching refs error, got: {stderr}"
+    );
+}
+
+#[test]
+fn show_ref_issue1047_structured_order() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["branch", "B"], p), "branch B");
+    assert_cli_success(&run_libra_command(&["tag", "v1.0-rc"], p), "tag v1.0-rc");
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1.0", "-m", "annotated v1.0"], p),
+        "tag -a v1.0",
+    );
+
+    let json_output = run_libra_command(&["--json", "show-ref", "--branches"], p);
+    assert_cli_success(&json_output, "--json show-ref --branches");
+    let json = parse_json_stdout(&json_output);
+    let branch_names: Vec<&str> = json["data"]["entries"]
+        .as_array()
+        .expect("json entries array")
+        .iter()
+        .map(|entry| entry["refname"].as_str().expect("refname str"))
+        .collect();
+    assert_eq!(branch_names, vec!["refs/heads/B", "refs/heads/main"]);
+
+    let machine_output = run_libra_command(&["--machine", "show-ref", "--tags", "-d"], p);
+    assert_cli_success(&machine_output, "--machine show-ref --tags -d");
+    let machine_stdout = String::from_utf8_lossy(&machine_output.stdout);
+    let machine_lines: Vec<&str> = machine_stdout.lines().collect();
+    assert_eq!(machine_lines.len(), 1, "machine output must be single line");
+    let machine_json: serde_json::Value =
+        serde_json::from_str(machine_lines[0]).expect("valid machine JSON");
+    let tag_names: Vec<&str> = machine_json["data"]["entries"]
+        .as_array()
+        .expect("machine entries array")
+        .iter()
+        .map(|entry| entry["refname"].as_str().expect("refname str"))
+        .collect();
+    assert_eq!(
+        tag_names,
+        vec!["refs/tags/v1.0", "refs/tags/v1.0^{}", "refs/tags/v1.0-rc",]
+    );
+}
+
+#[test]
+fn show_ref_issue1047_verify_deref_annotated() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "A", "-m", "annotated A"], p),
+        "tag -a A",
+    );
+
+    let output = run_libra_command(&["show-ref", "--verify", "-d", "refs/tags/A"], p);
+    assert_cli_success(&output, "show-ref --verify -d refs/tags/A");
+    let lines: Vec<(String, String)> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| {
+            let (hash, refname) = line.split_once(' ').expect("hash and refname");
+            (hash.to_string(), refname.to_string())
+        })
+        .collect();
+    assert_eq!(lines.len(), 2, "expected tag and peeled lines: {lines:?}");
+    assert_eq!(lines[0].1, "refs/tags/A");
+    assert_ne!(
+        lines[0].0, head_oid,
+        "tag object hash should differ from commit"
+    );
+    assert_eq!(lines[1].0, head_oid);
+    assert_eq!(lines[1].1, "refs/tags/A^{}");
+}
+
+#[test]
+fn show_ref_issue1047_verify_deref_lightweight() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["tag", "L"], p), "tag L");
+
+    let output = run_libra_command(&["show-ref", "--verify", "-d", "refs/tags/L"], p);
+    assert_cli_success(&output, "show-ref --verify -d refs/tags/L");
+    let refnames = show_ref_stdout_refnames(&output);
+    assert_eq!(refnames, vec!["refs/tags/L"]);
+}
+
+#[test]
+fn show_ref_issue1047_verify_without_deref() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "A", "-m", "annotated A"], p),
+        "tag -a A",
+    );
+
+    let output = run_libra_command(&["show-ref", "--verify", "refs/tags/A"], p);
+    assert_cli_success(&output, "show-ref --verify refs/tags/A");
+    let refnames = show_ref_stdout_refnames(&output);
+    assert_eq!(refnames, vec!["refs/tags/A"]);
+}
+
+#[test]
+fn show_ref_issue1047_verify_deref_keeps_order() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "A", "-m", "annotated A"], p),
+        "tag -a A",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "Z", "-m", "annotated Z"], p),
+        "tag -a Z",
+    );
+
+    let output = run_libra_command(
+        &["show-ref", "--verify", "-d", "refs/tags/Z", "refs/tags/A"],
+        p,
+    );
+    assert_cli_success(&output, "show-ref --verify -d keeps argv order");
+    let refnames = show_ref_stdout_refnames(&output);
+    assert_eq!(
+        refnames,
+        vec![
+            "refs/tags/Z",
+            "refs/tags/Z^{}",
+            "refs/tags/A",
+            "refs/tags/A^{}",
+        ]
+    );
+}
+
+#[test]
+fn show_ref_issue1047_verify_deref_json_peeled() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "A", "-m", "annotated A"], p),
+        "tag -a A",
+    );
+
+    let output = run_libra_command(&["--json", "show-ref", "--verify", "-d", "refs/tags/A"], p);
+    assert_cli_success(&output, "--json show-ref --verify -d refs/tags/A");
+    let json = parse_json_stdout(&output);
+    let entries = json["data"]["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["refname"], "refs/tags/A");
+    assert_eq!(entries[1]["refname"], "refs/tags/A^{}");
+}
+
+#[test]
+fn show_ref_issue1047_verify_deref_machine_peeled() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "A", "-m", "annotated A"], p),
+        "tag -a A",
+    );
+
+    let output = run_libra_command(
+        &["--machine", "show-ref", "--verify", "-d", "refs/tags/A"],
+        p,
+    );
+    assert_cli_success(&output, "--machine show-ref --verify -d refs/tags/A");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let json: serde_json::Value = serde_json::from_str(lines[0]).expect("valid machine json");
+    let entries = json["data"]["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["refname"], "refs/tags/A");
+    assert_eq!(entries[1]["refname"], "refs/tags/A^{}");
+}
+
+#[test]
+fn show_ref_issue1047_verify_deref_all_invalid() {
+    let repo = setup_issue1047_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "A", "-m", "annotated A"], p),
+        "tag -a A",
+    );
+
+    let output = run_libra_command(&["show-ref", "--verify", "-d", "A", "C"], p);
+    assert_eq!(
+        output.status.code(),
+        Some(128),
+        "invalid verify refs must exit 128, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "invalid verify refs must produce empty stdout, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

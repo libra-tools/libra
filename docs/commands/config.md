@@ -536,7 +536,7 @@ Import an existing OpenPGP signing key from the local GnuPG home or an armored f
 | `--passphrase-file <path>` | Read the key passphrase from a file (required for protected keys in non-interactive use) |
 | `--replace` | Replace the active key, archiving the current public key into history first |
 
-**`libra init` already mints an active signing key** (`source: generated`, `vault.signing=true`), so adopting your own key on a default repository requires `--replace`; without it the import fails closed with `LBR-CONFLICT-002` ("an active GPG key already exists; pass `--replace`"). The replaced key's public half is archived, so signatures it already made keep verifying.
+**`libra init` already mints an active vault GPG key** (`source: generated`, with `vault.signing` left unset so commits are unsigned until opted in), so adopting your own key on a default repository requires `--replace`; without it the import fails closed with `LBR-CONFLICT-002` ("an active GPG key already exists; pass `--replace`"). The replaced key's public half is archived, so signatures it already made keep verifying.
 
 ```bash
 libra config import-gpg-key --list                                   # discover candidates (no writes)

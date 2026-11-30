@@ -2056,3 +2056,117 @@ fn diff_files_no_patch_then_patch_shows_patch() {
     assert!(l_ac4.stdout.is_empty());
     assert!(l_ac4.stderr.is_empty());
 }
+
+#[test]
+fn diff_files_patch_with_raw() {
+    use std::process::Command;
+
+    fn run_git(repo: &std::path::Path, args: &[&str]) -> Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    }
+
+    // Fixture F04: committed a.txt="1\n2\n" and b.txt="x\n"; worktree modified to "1\n3\n" and "y\n".
+    let libra_repo = TempDir::new().expect("libra repo");
+    init_repo_via_cli(libra_repo.path());
+    configure_identity_via_cli(libra_repo.path());
+    fs::write(libra_repo.path().join("a.txt"), "1\n2\n").expect("write libra a.txt");
+    fs::write(libra_repo.path().join("b.txt"), "x\n").expect("write libra b.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt"], libra_repo.path()),
+        "libra add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], libra_repo.path()),
+        "libra commit init",
+    );
+    fs::write(libra_repo.path().join("a.txt"), "1\n3\n").expect("modify libra a.txt");
+    fs::write(libra_repo.path().join("b.txt"), "y\n").expect("modify libra b.txt");
+
+    let git_repo = TempDir::new().expect("git repo");
+    assert!(run_git(git_repo.path(), &["init", "-q"]).status.success());
+    assert!(
+        run_git(git_repo.path(), &["config", "user.name", "Test User"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(
+            git_repo.path(),
+            &["config", "user.email", "test@example.com"]
+        )
+        .status
+        .success()
+    );
+    fs::write(git_repo.path().join("a.txt"), "1\n2\n").expect("write git a.txt");
+    fs::write(git_repo.path().join("b.txt"), "x\n").expect("write git b.txt");
+    assert!(
+        run_git(git_repo.path(), &["add", "a.txt", "b.txt"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(git_repo.path(), &["commit", "-q", "-m", "init"])
+            .status
+            .success()
+    );
+    fs::write(git_repo.path().join("a.txt"), "1\n3\n").expect("modify git a.txt");
+    fs::write(git_repo.path().join("b.txt"), "y\n").expect("modify git b.txt");
+
+    // AC1: `--patch-with-raw` outputs raw records, blank line, and unified patch matching Git verbatim.
+    let g_ac1 = run_git(git_repo.path(), &["diff-files", "--patch-with-raw"]);
+    assert!(g_ac1.status.success());
+    let l_ac1 = run_libra_command(&["diff-files", "--patch-with-raw"], libra_repo.path());
+    assert_cli_success(&l_ac1, "AC1 --patch-with-raw");
+    assert!(l_ac1.stderr.is_empty());
+    assert_eq!(out_str(&l_ac1), out_str(&g_ac1));
+
+    // AC2: `--patch-with-raw --no-patch` suppresses all output (last flag wins).
+    let g_ac2 = run_git(
+        git_repo.path(),
+        &["diff-files", "--patch-with-raw", "--no-patch"],
+    );
+    assert!(g_ac2.status.success());
+    assert!(g_ac2.stdout.is_empty());
+    let l_ac2 = run_libra_command(
+        &["diff-files", "--patch-with-raw", "--no-patch"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_ac2, "AC2 --patch-with-raw --no-patch");
+    assert!(l_ac2.stdout.is_empty());
+    assert!(l_ac2.stderr.is_empty());
+
+    // AC3: `--no-patch --patch-with-raw` outputs raw records and patch matching Git verbatim (t4000:85).
+    let g_ac3 = run_git(
+        git_repo.path(),
+        &["diff-files", "--no-patch", "--patch-with-raw"],
+    );
+    assert!(g_ac3.status.success());
+    let l_ac3 = run_libra_command(
+        &["diff-files", "--no-patch", "--patch-with-raw"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_ac3, "AC3 --no-patch --patch-with-raw");
+    assert!(l_ac3.stderr.is_empty());
+    assert_eq!(out_str(&l_ac3), out_str(&g_ac3));
+
+    // AC4: `--patch-with-raw -- a.txt` emits only a.txt raw record and patch (no b.txt).
+    let g_ac4 = run_git(
+        git_repo.path(),
+        &["diff-files", "--patch-with-raw", "--", "a.txt"],
+    );
+    assert!(g_ac4.status.success());
+    let l_ac4 = run_libra_command(
+        &["diff-files", "--patch-with-raw", "--", "a.txt"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_ac4, "AC4 --patch-with-raw -- a.txt");
+    assert!(l_ac4.stderr.is_empty());
+    assert_eq!(out_str(&l_ac4), out_str(&g_ac4));
+    assert!(!out_str(&l_ac4).contains("b.txt"));
+}

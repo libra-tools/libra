@@ -99,7 +99,7 @@ libra cherry-pick -m 1 <merge-commit>
 
 ### `-S`, `--gpg-sign`
 
-使用 libra vault 签名密钥对 cherry-pick 出的提交签名。无论 `vault.signing` 配置默认值如何，显式请求时都会签名。若 vault 无可用签名密钥，则该 pick 失败，而不会产出未签名提交。
+使用 libra vault 签名密钥对 cherry-pick 出的提交签名。未传入 `-S`/`--gpg-sign` 时按 `commit.gpgSign` > 显式 `vault.signing=true` > 默认不签名（新初始化/克隆仓库默认）决策；显式请求时无论配置如何都会签名。若 vault 无可用签名密钥，则该 pick 失败，而不会产出未签名提交。
 
 ### `--allow-empty`
 

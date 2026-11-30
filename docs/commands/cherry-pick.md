@@ -127,7 +127,7 @@ When the picked commit is a single-parent direct child of HEAD and no commit-rew
 
 ### `-S`, `--gpg-sign`
 
-GPG-sign the cherry-picked commit using the libra vault signing key. Signing happens on explicit request regardless of the `vault.signing` config default. If the vault has no signing key available the pick fails rather than producing an unsigned commit.
+GPG-sign the cherry-picked commit using the libra vault signing key. Without `-S`/`--gpg-sign`, signing follows `commit.gpgSign` > explicit `vault.signing=true` > unsigned (the default on fresh `libra init`/`clone` repositories). Signing happens on explicit request regardless of config. If the vault has no signing key available the pick fails rather than producing an unsigned commit.
 
 ### `--allow-empty`
 

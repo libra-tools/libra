@@ -102,7 +102,7 @@ pub struct PushArgs {
     refspecs: Vec<String>,
 
     /// Record the upstream tracking ref so future pushes/pulls default to it
-    #[clap(long, short = 'u', requires("repository"))]
+    #[clap(long, short = 'u')]
     set_upstream: bool,
 
     /// force push to remote repository
@@ -728,6 +728,12 @@ pub struct PushRefUpdate {
     pub forced: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PushUpstreamSet {
+    pub branch: String,
+    pub upstream: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PushOutput {
     /// Push target remote name
@@ -747,8 +753,10 @@ pub struct PushOutput {
     pub dry_run: bool,
     /// Whether everything was already up-to-date
     pub up_to_date: bool,
-    /// Upstream tracking branch set (if --set-upstream)
+    /// Upstream tracking branch set when exactly one upstream was recorded
     pub upstream_set: Option<String>,
+    /// All upstream tracking mappings recorded by `--set-upstream` (in refname order)
+    pub upstreams_set: Vec<PushUpstreamSet>,
     /// Warning messages (e.g. force push)
     pub warnings: Vec<String>,
 }
@@ -1074,6 +1082,11 @@ fn validate_push_args(args: &PushArgs) -> Result<(), PushError> {
             "repository is required when specifying refspecs, --tags, or --mirror".to_string(),
         ));
     }
+    if args.repository.is_none() && args.set_upstream && !args.all {
+        return Err(PushError::InvalidArguments(
+            "--set-upstream requires a repository unless --all/--branches is given".to_string(),
+        ));
+    }
     if args.repository.is_some()
         && args.refspecs.is_empty()
         && !args.all
@@ -1084,7 +1097,7 @@ fn validate_push_args(args: &PushArgs) -> Result<(), PushError> {
             "repository-only push requires a refspec, --tags, or --mirror".to_string(),
         ));
     }
-    if args.set_upstream && (args.refspecs.len() != 1 || args.tags || args.all) {
+    if args.set_upstream && !args.all && (args.refspecs.len() != 1 || args.tags) {
         return Err(PushError::InvalidArguments(
             "--set-upstream requires exactly one branch refspec".to_string(),
         ));
@@ -1151,6 +1164,18 @@ fn should_fail_remote_config_read() -> bool {
     false
 }
 
+#[cfg(debug_assertions)]
+fn should_fail_upstream_write(branch: &str) -> bool {
+    std::env::var_os("LIBRA_TEST").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && std::env::var_os("LIBRA_TEST_BRANCH_FAIL_UPSTREAM_WRITE").as_deref()
+            == Some(std::ffi::OsStr::new(branch))
+}
+
+#[cfg(not(debug_assertions))]
+fn should_fail_upstream_write(_branch: &str) -> bool {
+    false
+}
+
 /// Pure execution entry point. Does NOT render output — returns [`PushOutput`]
 /// on success for the caller to render.
 pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutput, PushError> {
@@ -1184,6 +1209,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             .await
             .map_err(|error| PushError::RepoState(error.to_string()))?
     };
+    let is_configured_remote = configured_remote.is_some();
     let repo_url = match configured_remote {
         Some(cfg) => cfg.url,
         None => {
@@ -1212,6 +1238,12 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             }
         }
     };
+
+    if args.set_upstream && args.all && !is_configured_remote {
+        return Err(PushError::InvalidArguments(
+            "--set-upstream with --all/--branches requires a configured remote".to_string(),
+        ));
+    }
 
     // Local file path remotes are not supported for push
     validate_local_refspecs(&args, &current_branch).await?;
@@ -1443,19 +1475,27 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     };
 
     validate_set_upstream_plan(&args, &plans)?;
-    let upstream_plan = if args.set_upstream && !args.dry_run {
-        plans.first().cloned()
+    let upstream_plans: Vec<RefUpdatePlan> = if args.set_upstream && !args.dry_run {
+        if args.all {
+            plans
+                .iter()
+                .filter(|plan| {
+                    plan.local_kind == Some(LocalRefKind::Branch)
+                        && plan.update.kind == PushRefUpdateKind::Update
+                })
+                .cloned()
+                .collect()
+        } else {
+            plans.first().cloned().into_iter().collect()
+        }
     } else {
-        None
+        Vec::new()
     };
     plans.retain(|plan| plan.update.old_oid.as_deref() != Some(&plan.update.new_oid));
 
     if plans.is_empty() {
-        let upstream_set = if let Some(plan) = upstream_plan.as_ref() {
-            Some(set_upstream_from_push_plan(&repository, plan, output).await?)
-        } else {
-            None
-        };
+        let (upstream_set, upstreams_set) =
+            set_upstreams_from_push_plans(&repository, &upstream_plans, args.all, output).await?;
         return Ok(PushOutput {
             remote: repository.clone(),
             url: repo_url,
@@ -1467,6 +1507,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             dry_run: args.dry_run,
             up_to_date: true,
             upstream_set,
+            upstreams_set,
             warnings,
         });
     }
@@ -1512,6 +1553,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             dry_run: true,
             up_to_date: false,
             upstream_set: None,
+            upstreams_set: Vec::new(),
             warnings,
         });
     }
@@ -1804,11 +1846,8 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
 
     update_remote_tracking_refs(&repository, &plans).await?;
 
-    let upstream_set = if let Some(plan) = upstream_plan.as_ref() {
-        Some(set_upstream_from_push_plan(&repository, plan, output).await?)
-    } else {
-        None
-    };
+    let (upstream_set, upstreams_set) =
+        set_upstreams_from_push_plans(&repository, &upstream_plans, args.all, output).await?;
 
     Ok(PushOutput {
         remote: repository,
@@ -1823,12 +1862,13 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         dry_run: false,
         up_to_date: false,
         upstream_set,
+        upstreams_set,
         warnings,
     })
 }
 
 fn validate_set_upstream_plan(args: &PushArgs, plans: &[RefUpdatePlan]) -> Result<(), PushError> {
-    if !args.set_upstream {
+    if !args.set_upstream || args.all {
         return Ok(());
     }
 
@@ -1846,6 +1886,213 @@ fn validate_set_upstream_plan(args: &PushArgs, plans: &[RefUpdatePlan]) -> Resul
     }
 
     Ok(())
+}
+
+async fn set_upstreams_atomic(entries: &[(String, String, String)]) -> Result<(), PushError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|e| PushError::TrackingRefUpdate(e.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = get_db_conn_instance().await;
+            let owned = entries.to_vec();
+            crate::internal::db::write_transaction(&db, |txn| {
+                Box::pin(async move {
+                    for (branch, remote, merge_short) in owned {
+                        let merge_ref = format!("refs/heads/{merge_short}");
+                        let remote_key = format!("branch.{branch}.remote");
+                        let merge_key = format!("branch.{branch}.merge");
+                        let existing_remote = ConfigKv::get_with_conn(txn, &remote_key)
+                            .await
+                            .map_err(|e| PushError::TrackingRefUpdate(e.to_string()))?
+                            .map(|e| e.value);
+                        let existing_merge = ConfigKv::get_with_conn(txn, &merge_key)
+                            .await
+                            .map_err(|e| PushError::TrackingRefUpdate(e.to_string()))?
+                            .map(|e| e.value);
+                        let should_write = existing_remote.as_deref() != Some(remote.as_str())
+                            || existing_merge.as_deref() != Some(merge_ref.as_str());
+                        if should_write {
+                            ConfigKv::set_with_conn(txn, &remote_key, &remote, false)
+                                .await
+                                .map_err(|e| {
+                                    PushError::TrackingRefUpdate(format!(
+                                        "failed to record {remote_key}: {e}"
+                                    ))
+                                })?;
+                            if should_fail_upstream_write(&branch) {
+                                return Err(PushError::TrackingRefUpdate(format!(
+                                    "LIBRA_TEST_BRANCH_FAIL_UPSTREAM_WRITE failpoint (branch {branch})"
+                                )));
+                            }
+                            ConfigKv::set_with_conn(txn, &merge_key, &merge_ref, false)
+                                .await
+                                .map_err(|e| {
+                                    PushError::TrackingRefUpdate(format!(
+                                        "failed to record {merge_key}: {e}"
+                                    ))
+                                })?;
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|err| match err {
+                sea_orm::TransactionError::Connection(db_err) => {
+                    PushError::TrackingRefUpdate(db_err.to_string())
+                }
+                sea_orm::TransactionError::Transaction(push_err) => push_err,
+            })?;
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|e| PushError::TrackingRefUpdate(e.to_string()))?;
+            let mut backups: Vec<(String, Vec<(String, bool)>)> = Vec::new();
+            let mut write_err: Option<PushError> = None;
+            for (branch, remote, merge_short) in entries {
+                let merge_ref = format!("refs/heads/{merge_short}");
+                let remote_key = format!("branch.{branch}.remote");
+                let merge_key = format!("branch.{branch}.merge");
+                let existing_remote = match store.get(&remote_key).await {
+                    Ok(v) => v.map(|e| e.value),
+                    Err(e) => {
+                        write_err = Some(PushError::TrackingRefUpdate(e.to_string()));
+                        break;
+                    }
+                };
+                let existing_merge = match store.get(&merge_key).await {
+                    Ok(v) => v.map(|e| e.value),
+                    Err(e) => {
+                        write_err = Some(PushError::TrackingRefUpdate(e.to_string()));
+                        break;
+                    }
+                };
+                let should_write = existing_remote.as_deref() != Some(remote.as_str())
+                    || existing_merge.as_deref() != Some(merge_ref.as_str());
+                if !should_write {
+                    continue;
+                }
+                let prior_remote = match store.get_all(&remote_key).await {
+                    Ok(v) => v.into_iter().map(|e| (e.value, e.encrypted)).collect(),
+                    Err(e) => {
+                        write_err = Some(PushError::TrackingRefUpdate(e.to_string()));
+                        break;
+                    }
+                };
+                let prior_merge = match store.get_all(&merge_key).await {
+                    Ok(v) => v.into_iter().map(|e| (e.value, e.encrypted)).collect(),
+                    Err(e) => {
+                        write_err = Some(PushError::TrackingRefUpdate(e.to_string()));
+                        break;
+                    }
+                };
+                backups.push((remote_key.clone(), prior_remote));
+                if let Err(e) =
+                    ConfigKv::set_with_store(store.as_ref(), &remote_key, remote, false).await
+                {
+                    write_err = Some(PushError::TrackingRefUpdate(format!(
+                        "failed to record {remote_key}: {e}"
+                    )));
+                    break;
+                }
+                if should_fail_upstream_write(branch) {
+                    write_err = Some(PushError::TrackingRefUpdate(format!(
+                        "LIBRA_TEST_BRANCH_FAIL_UPSTREAM_WRITE failpoint (branch {branch})"
+                    )));
+                    break;
+                }
+                backups.push((merge_key.clone(), prior_merge));
+                if let Err(e) =
+                    ConfigKv::set_with_store(store.as_ref(), &merge_key, &merge_ref, false).await
+                {
+                    write_err = Some(PushError::TrackingRefUpdate(format!(
+                        "failed to record {merge_key}: {e}"
+                    )));
+                    break;
+                }
+            }
+            if let Some(err) = write_err {
+                for (key, prior) in backups.into_iter().rev() {
+                    let _ = store.unset_all(&key).await;
+                    for (val, encrypted) in prior {
+                        let _ = store.add(&key, &val, encrypted).await;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn set_upstreams_from_push_plans(
+    repository: &str,
+    plans: &[RefUpdatePlan],
+    is_all: bool,
+    output: &OutputConfig,
+) -> Result<(Option<String>, Vec<PushUpstreamSet>), PushError> {
+    if plans.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+
+    if !is_all {
+        let plan = &plans[0];
+        let local_branch = plan
+            .update
+            .local_ref
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&plan.update.local_ref);
+        let upstream = set_upstream_from_push_plan(repository, plan, output).await?;
+        let recorded = vec![PushUpstreamSet {
+            branch: local_branch.to_string(),
+            upstream: upstream.clone(),
+        }];
+        return Ok((Some(upstream), recorded));
+    }
+
+    let mut entries = Vec::with_capacity(plans.len());
+    let mut recorded = Vec::with_capacity(plans.len());
+    for plan in plans {
+        if plan.local_kind != Some(LocalRefKind::Branch)
+            || plan.update.kind != PushRefUpdateKind::Update
+        {
+            continue;
+        }
+        let local_branch = plan
+            .update
+            .local_ref
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&plan.update.local_ref);
+        let remote_branch = plan
+            .update
+            .remote_ref
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&plan.update.remote_ref);
+        let upstream = format!("{repository}/{remote_branch}");
+        entries.push((
+            local_branch.to_string(),
+            repository.to_string(),
+            remote_branch.to_string(),
+        ));
+        recorded.push(PushUpstreamSet {
+            branch: local_branch.to_string(),
+            upstream,
+        });
+    }
+
+    set_upstreams_atomic(&entries).await?;
+    let upstream_set = if recorded.len() == 1 {
+        Some(recorded[0].upstream.clone())
+    } else {
+        None
+    };
+    Ok((upstream_set, recorded))
 }
 
 async fn set_upstream_from_push_plan(
@@ -2972,13 +3219,17 @@ fn render_push_output(
         return render_push_porcelain(result);
     }
 
-    if result.up_to_date {
-        info_println!(output, "Everything up-to-date");
+    if output.quiet {
+        emit_push_warnings(&result.warnings);
         return Ok(());
     }
 
-    if output.quiet {
-        emit_push_warnings(&result.warnings);
+    if result.up_to_date {
+        let stdout = std::io::stdout();
+        let mut w = stdout.lock();
+        writeln!(w, "Everything up-to-date")
+            .map_err(|e| CliError::io(format!("failed to write push output: {e}")))?;
+        write_upstream_lines(&mut w, &result.upstreams_set)?;
         return Ok(());
     }
 
@@ -3095,20 +3346,20 @@ fn render_push_output(
     emit_push_warnings(&result.warnings);
 
     // Print upstream tracking info
-    if let Some(upstream) = &result.upstream_set {
-        let branch_name = result
-            .updates
-            .first()
-            .map(|u| {
-                u.local_ref
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(&u.local_ref)
-            })
-            .unwrap_or("?");
-        writeln!(w, "branch '{}' set up to track '{}'", branch_name, upstream)
-            .map_err(|e| CliError::io(format!("failed to write push output: {e}")))?;
-    }
+    write_upstream_lines(&mut w, &result.upstreams_set)?;
 
+    Ok(())
+}
+
+fn write_upstream_lines<W: Write>(w: &mut W, upstreams: &[PushUpstreamSet]) -> CliResult<()> {
+    for item in upstreams {
+        writeln!(
+            w,
+            "branch '{}' set up to track '{}'",
+            item.branch, item.upstream
+        )
+        .map_err(|e| CliError::io(format!("failed to write push output: {e}")))?;
+    }
     Ok(())
 }
 
@@ -5531,9 +5782,14 @@ mod test {
     #[test]
     /// Tests failure cases for push command argument parsing.
     fn test_parse_args_fail() {
-        let args = vec!["push", "-u"];
-        let args = PushArgs::try_parse_from(args);
-        assert!(args.is_err());
+        // `-u` without repository parses (so `-u --all` can omit repository)
+        // and is rejected by `validate_push_args`.
+        let args = PushArgs::parse_from(["push", "-u"]);
+        assert!(matches!(
+            validate_push_args(&args),
+            Err(PushError::InvalidArguments(message))
+                if message == "--set-upstream requires a repository unless --all/--branches is given"
+        ));
     }
 
     #[test]

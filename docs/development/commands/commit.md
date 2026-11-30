@@ -94,7 +94,7 @@ flowchart TD
 
 ## 当前状态
 
-- 签名默认：`commit.gpgSign=true|false` 按 local→global→system 严格级联读取并优先于 `vault.signing`；显式 `-S[<keyid>]`/`--gpg-sign[=<keyid>]` 强制使用仓库签名来源，`--no-gpg-sign` 强制跳过，最后一个 CLI 签名标志生效。
+- 签名默认（`CS-02`/`CS-02a`）：新仓库默认不写入 `vault.signing`，因此默认不签名；优先级为「最后出现的 CLI 签名标志（`-S[<keyid>]`/`--gpg-sign[=<keyid>]` 强制签名、`--no-gpg-sign` 强制跳过）> `commit.gpgSign=true|false`（local→global→system 严格级联）> 显式 `vault.signing=true` > 默认不签名」。
 - `-S[<keyid>]` 解析、分离守卫与 keyid 选钥（#787, #1006，CS-01 / CS-01a）：`CommitArgs::gpg_sign` 保持 `require_equals = true` 防止裸 `-S <path>` 吞参（`<path>` 保留给位置 `paths`），并由 `rewrite_commit_gpg_sign_args` / `CommitArgs::try_parse_from` 将贴合 `-S<keyid>`（含 `-S"ssh-ed25519 ..."` 与堆叠 `-aS<keyid>`）规范化为 `-S=<keyid>`；`vault::pgp_sign_with_key` 在仓库现有两把签名密钥（vault 生成密钥与 ADR-VG-12 导入密钥）之间按完整 fingerprint 或 16 位 long key id（大小写不敏感）选钥，未知 keyid 以 `LBR-AUTH-001` fail-closed 拒绝，不回退默认密钥。
 - `scissors` 清理与 cut-line（#982，CS-14a）：打开编辑器时 `append_status_section` 与 `build_verbose_template` 使用 `core.commentChar` 插入 `<commentChar> ------------------------ >8 ------------------------` cut-line，`truncate_at_scissors_with_comment_char` 按 `core.commentChar` 截断 cut-line 及以下内容并保留上方注释行；不打开编辑器时（`-F`、`--no-edit` 含 `MERGE_MSG`/`SQUASH_MSG`）退化为 `whitespace` 并保留 cut-line 及以下内容。
 - `--amend` 复制 notes（#777，CS-19）：amend 成功后调用 `notes::rewrite_notes_for_amend`，遵循 `notes.rewrite.amend`（默认 `true`）与 `notes.rewriteRef`（无默认值；`refs/notes/` 之外输出 `Refusing to rewrite notes in <ref> (outside of refs/notes/)` 警告并跳过），无目标 note 时直接复用原 blob OID，目标已有 note 时按 Git 默认 `concatenate` 合并。

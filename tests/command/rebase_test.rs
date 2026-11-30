@@ -8257,3 +8257,295 @@ fn rebase_replay_amend_fixup_keep_signs_openpgp() {
         assert_signed_tip(p, &upstream, &env);
     }
 }
+
+/// SA-08 AC1–AC4 (`t7510#2` / `TC-0911`): `libra rebase -f HEAD^^` forces
+/// replay of an already-up-to-date branch through the vault OpenPGP signing
+/// exit, producing signed commits whose trees match `sixth` and `seventh`.
+#[test]
+fn rebase_force_rebase_signed_openpgp_tc0911() {
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let repo = tempdir().expect("repo");
+    let p = repo.path();
+
+    assert_cli_success(&run_with_env(p, &["init", "-q", "."], &env), "init");
+    assert_cli_success(
+        &run_with_env(p, &["config", "user.name", "t"], &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["config", "user.email", "t@t"], &env),
+        "email",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "false"], &env),
+        "disable signing",
+    );
+
+    // Base commit (will become HEAD^^).
+    std::fs::write(p.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(&run_with_env(p, &["add", "base.txt"], &env), "add base");
+    assert_cli_success(
+        &run_with_env(p, &["commit", "-m", "base", "--no-verify"], &env),
+        "commit base",
+    );
+
+    // `sixth` (unsigned).
+    std::fs::write(p.join("sixth.txt"), "sixth\n").unwrap();
+    assert_cli_success(&run_with_env(p, &["add", "sixth.txt"], &env), "add sixth");
+    assert_cli_success(
+        &run_with_env(p, &["commit", "-m", "sixth", "--no-verify"], &env),
+        "commit sixth",
+    );
+    let sixth_orig = String::from_utf8_lossy(&run_with_env(p, &["rev-parse", "HEAD"], &env).stdout)
+        .trim()
+        .to_string();
+    let sixth_tree =
+        String::from_utf8_lossy(&run_with_env(p, &["rev-parse", "HEAD^{tree}"], &env).stdout)
+            .trim()
+            .to_string();
+
+    // `seventh` (unsigned).
+    std::fs::write(p.join("seventh.txt"), "seventh\n").unwrap();
+    assert_cli_success(
+        &run_with_env(p, &["add", "seventh.txt"], &env),
+        "add seventh",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["commit", "-m", "seventh", "--no-verify"], &env),
+        "commit seventh",
+    );
+    let seventh_orig =
+        String::from_utf8_lossy(&run_with_env(p, &["rev-parse", "HEAD"], &env).stdout)
+            .trim()
+            .to_string();
+    let seventh_tree =
+        String::from_utf8_lossy(&run_with_env(p, &["rev-parse", "HEAD^{tree}"], &env).stdout)
+            .trim()
+            .to_string();
+
+    // Turn signing on and force-rebase the two unsigned commits.
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "true"], &env),
+        "enable signing",
+    );
+    let rebase_out = run_with_env(p, &["rebase", "-f", "HEAD^^"], &env);
+    assert_eq!(
+        rebase_out.status.code(),
+        Some(0),
+        "AC1: rebase -f HEAD^^ failed: {}",
+        String::from_utf8_lossy(&rebase_out.stderr)
+    );
+
+    // AC2: `rev-list --reverse HEAD^^..HEAD` tree sequence equals [sixth_tree, seventh_tree].
+    let rev_list_out = run_with_env(p, &["rev-list", "--reverse", "HEAD^^..HEAD"], &env);
+    assert_cli_success(&rev_list_out, "rev-list --reverse HEAD^^..HEAD");
+    let commits: Vec<String> = String::from_utf8_lossy(&rev_list_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(commits.len(), 2, "AC2: expected 2 replayed commits");
+    let replayed_trees: Vec<String> = commits
+        .iter()
+        .map(|oid| {
+            let t = run_with_env(p, &["rev-parse", &format!("{oid}^{{tree}}")], &env);
+            assert_cli_success(&t, "rev-parse tree");
+            String::from_utf8_lossy(&t.stdout).trim().to_string()
+        })
+        .collect();
+    assert_eq!(replayed_trees, vec![sixth_tree, seventh_tree], "AC2 trees");
+    assert_ne!(commits[0], sixth_orig, "sixth was replayed");
+    assert_ne!(commits[1], seventh_orig, "seventh was replayed");
+
+    // AC3: verify `HEAD^` (sixth-signed) via `merge --ff-only --verify-signatures`.
+    let base_oid = String::from_utf8_lossy(&run_with_env(p, &["rev-parse", "HEAD^^"], &env).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_with_env(p, &["switch", "-c", "verify-sixth", &base_oid], &env),
+        "switch verify-sixth",
+    );
+    let verify_sixth = run_with_env(
+        p,
+        &["merge", "--ff-only", "--verify-signatures", &commits[0]],
+        &env,
+    );
+    assert_eq!(
+        verify_sixth.status.code(),
+        Some(0),
+        "AC3: verify sixth-signed failed: {}",
+        String::from_utf8_lossy(&verify_sixth.stderr)
+    );
+
+    // AC4: verify `HEAD` (seventh-signed) via `merge --ff-only --verify-signatures`.
+    assert_cli_success(
+        &run_with_env(p, &["switch", "-c", "verify-seventh", &commits[0]], &env),
+        "switch verify-seventh",
+    );
+    let verify_seventh = run_with_env(
+        p,
+        &["merge", "--ff-only", "--verify-signatures", &commits[1]],
+        &env,
+    );
+    assert_eq!(
+        verify_seventh.status.code(),
+        Some(0),
+        "AC4: verify seventh-signed failed: {}",
+        String::from_utf8_lossy(&verify_seventh.stderr)
+    );
+}
+
+/// SA-08 AC5–AC8: long form `libra rebase --force-rebase <upstream>` forces
+/// replay of an already-up-to-date branch, producing new commit OIDs with
+/// matching tree sequence and a single-parent linear chain from `<upstream>`.
+#[test]
+fn rebase_force_rebase_long_form_replays_up_to_date_branch() {
+    let home = tempdir().expect("home");
+    let mut env_initial = rebase_signing_env(home.path());
+    env_initial.push((
+        "GIT_COMMITTER_DATE".to_string(),
+        "2020-01-01T00:00:00Z".to_string(),
+    ));
+    env_initial.push((
+        "GIT_AUTHOR_DATE".to_string(),
+        "2020-01-01T00:00:00Z".to_string(),
+    ));
+    let mut env_rebase = rebase_signing_env(home.path());
+    env_rebase.push((
+        "GIT_COMMITTER_DATE".to_string(),
+        "2020-01-02T00:00:00Z".to_string(),
+    ));
+
+    let repo = tempdir().expect("repo");
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_with_env(p, &["init", "-q", "--vault", "false", "."], &env_initial),
+        "init",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["config", "user.name", "t"], &env_initial),
+        "name",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["config", "user.email", "t@t"], &env_initial),
+        "email",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "false"], &env_initial),
+        "disable signing",
+    );
+
+    // Upstream commit on `main`.
+    std::fs::write(p.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(
+        &run_with_env(p, &["add", "base.txt"], &env_initial),
+        "add base",
+    );
+    assert_cli_success(
+        &run_with_env(
+            p,
+            &["commit", "-m", "upstream", "--no-verify"],
+            &env_initial,
+        ),
+        "commit upstream",
+    );
+    let upstream_oid =
+        String::from_utf8_lossy(&run_with_env(p, &["rev-parse", "HEAD"], &env_initial).stdout)
+            .trim()
+            .to_string();
+
+    // Branch `topic` ahead of `main` by F1 and F2 (already a descendant of `main`).
+    assert_cli_success(
+        &run_with_env(p, &["switch", "-c", "topic"], &env_initial),
+        "switch -c topic",
+    );
+    std::fs::write(p.join("f1.txt"), "f1\n").unwrap();
+    assert_cli_success(&run_with_env(p, &["add", "f1.txt"], &env_initial), "add F1");
+    assert_cli_success(
+        &run_with_env(p, &["commit", "-m", "F1", "--no-verify"], &env_initial),
+        "commit F1",
+    );
+    let orig_f1 =
+        String::from_utf8_lossy(&run_with_env(p, &["rev-parse", "HEAD"], &env_initial).stdout)
+            .trim()
+            .to_string();
+    let f1_tree = String::from_utf8_lossy(
+        &run_with_env(p, &["rev-parse", "HEAD^{tree}"], &env_initial).stdout,
+    )
+    .trim()
+    .to_string();
+
+    std::fs::write(p.join("f2.txt"), "f2\n").unwrap();
+    assert_cli_success(&run_with_env(p, &["add", "f2.txt"], &env_initial), "add F2");
+    assert_cli_success(
+        &run_with_env(p, &["commit", "-m", "F2", "--no-verify"], &env_initial),
+        "commit F2",
+    );
+    let orig_f2 =
+        String::from_utf8_lossy(&run_with_env(p, &["rev-parse", "HEAD"], &env_initial).stdout)
+            .trim()
+            .to_string();
+    let f2_tree = String::from_utf8_lossy(
+        &run_with_env(p, &["rev-parse", "HEAD^{tree}"], &env_initial).stdout,
+    )
+    .trim()
+    .to_string();
+
+    // AC5: long form `libra rebase --force-rebase main` exits 0.
+    let out = run_with_env(p, &["rebase", "--force-rebase", "main"], &env_rebase);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC5: rebase --force-rebase main failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // AC6: every replayed commit OID differs from the original at the same position.
+    let rev_list = run_with_env(p, &["rev-list", "--reverse", "main..HEAD"], &env_rebase);
+    assert_cli_success(&rev_list, "rev-list --reverse main..HEAD");
+    let replayed: Vec<String> = String::from_utf8_lossy(&rev_list.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(replayed.len(), 2, "AC7: expected 2 commits");
+    assert_ne!(replayed[0], orig_f1, "AC6: F1 OID must change");
+    assert_ne!(replayed[1], orig_f2, "AC6: F2 OID must change");
+
+    // AC7: tree sequence equals [f1_tree, f2_tree].
+    let trees: Vec<String> = replayed
+        .iter()
+        .map(|oid| {
+            let t = run_with_env(p, &["rev-parse", &format!("{oid}^{{tree}}")], &env_rebase);
+            assert_cli_success(&t, "rev-parse tree");
+            String::from_utf8_lossy(&t.stdout).trim().to_string()
+        })
+        .collect();
+    assert_eq!(trees, vec![f1_tree, f2_tree], "AC7: tree sequence");
+
+    // AC8: single-parent linear chain starting from `<upstream>`.
+    let parents_of = |oid: &str| -> Vec<String> {
+        let cat = run_with_env(p, &["cat-file", "-p", oid], &env_rebase);
+        assert_cli_success(&cat, "cat-file -p");
+        String::from_utf8_lossy(&cat.stdout)
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.strip_prefix("parent "))
+            .map(ToString::to_string)
+            .collect()
+    };
+    assert_eq!(
+        parents_of(&replayed[0]),
+        vec![upstream_oid],
+        "AC8: first commit parent is upstream"
+    );
+    assert_eq!(
+        parents_of(&replayed[1]),
+        vec![replayed[0].clone()],
+        "AC8: second commit parent is first replayed commit"
+    );
+}

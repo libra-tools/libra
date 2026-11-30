@@ -727,3 +727,246 @@ fn ls_remote_issue1044_upload_pack_network_url_rejected() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1044 I1044-03: `--upload-pack` failure contract & argument hygiene
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_missing() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let missing = tmp.path().join("no-such-upload-pack-helper");
+    let flag = format!("--upload-pack={}", missing.display());
+    let out = run_libra_command(&["ls-remote", &flag, bare.to_str().unwrap()], local.path());
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "missing --upload-pack program must exit 128, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_helper_nonzero() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let oid = "3".repeat(40);
+    let adv = format!(
+        "{}{}",
+        pkt_line(&format!("{oid} refs/heads/main\n")),
+        "0000"
+    );
+    let helper = write_executable_helper(
+        tmp.path(),
+        "helper-nonzero.sh",
+        &format!("#!/bin/sh\nprintf '%s' '{adv}'\nexit 3\n"),
+    );
+    let flag = format!("--upload-pack={}", helper.display());
+    let out = run_libra_command(&["ls-remote", &flag, bare.to_str().unwrap()], local.path());
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "helper exiting with status 3 after complete advertisement must exit 128, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_dash_rejected() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let out = run_libra_command(
+        &["ls-remote", "--upload-pack=-x", bare.to_str().unwrap()],
+        local.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "leading-dash --upload-pack program path must exit 129, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_dash_not_spawned() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let marker = tmp.path().join("dash-spawned.marker");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    write_executable_helper(
+        &bin_dir,
+        "-x",
+        &format!("#!/bin/sh\ntouch \"{}\"\nprintf '0000'\n", marker.display()),
+    );
+    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let out = run_libra_command_with_env(
+        &["ls-remote", "--upload-pack=-x", bare.to_str().unwrap()],
+        local.path(),
+        &[("PATH", &path_env)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "leading-dash program must be rejected with 129, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "leading-dash program must never be spawned (marker file must not exist)"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_metachar_literal() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let out = run_libra_command(
+        &[
+            "ls-remote",
+            "--upload-pack=./helper;touch pwned",
+            bare.to_str().unwrap(),
+        ],
+        local.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "missing literal metacharacter program path must exit 128, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_metachar_no_side_effect() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let out = run_libra_command(
+        &[
+            "ls-remote",
+            "--upload-pack=./helper;touch pwned",
+            bare.to_str().unwrap(),
+        ],
+        local.path(),
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert!(
+        !local.path().join("pwned").exists(),
+        "shell metacharacters in --upload-pack must not execute shell commands"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_file_url() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+    let bare_abs = fs::canonicalize(&bare).expect("canonicalize bare repo");
+    let file_url = url::Url::from_file_path(&bare_abs)
+        .expect("convert bare repo path to file:// URL")
+        .to_string();
+
+    let local = create_committed_repo_via_cli();
+    let argv_file = tmp.path().join("file-url-argv.txt");
+    let oid = "4".repeat(40);
+    let adv = format!(
+        "{}{}",
+        pkt_line(&format!("{oid} refs/heads/main\n")),
+        "0000"
+    );
+    let helper = write_executable_helper(
+        tmp.path(),
+        "helper-file-url.sh",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$0\" > \"{}\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s' '{adv}'\n",
+            argv_file.display(),
+            argv_file.display(),
+        ),
+    );
+    let helper_s = helper.to_string_lossy().into_owned();
+    let flag = format!("--upload-pack={helper_s}");
+
+    let out = run_libra_command(&["ls-remote", &flag, &file_url], local.path());
+    assert_cli_success(&out, "ls-remote --upload-pack with file:// URL");
+
+    let recorded: Vec<String> = fs::read_to_string(&argv_file)
+        .expect("read argv file")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![helper_s, bare_abs.to_string_lossy().into_owned()],
+        "helper must receive resolved absolute path for file:// URL"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_ssh_url_rejected() {
+    let tmp = tempdir().unwrap();
+    let local = create_committed_repo_via_cli();
+    let helper = write_executable_helper(tmp.path(), "helper-ssh-unused.sh", "#!/bin/sh\nexit 0\n");
+    let flag = format!("--upload-pack={}", helper.display());
+    let out = run_libra_command(&["ls-remote", &flag, "ssh://host/repo"], local.path());
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "ssh:// URL with --upload-pack must exit 129, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

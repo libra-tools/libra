@@ -22,8 +22,8 @@ Phase 0 编号 0.1）。脚本由 clap 命令树实时生成，始终跟随真�
   结构体解耦。
 - preflight：列入 `command_preflight` 的 `CommandPreflight::none()` 组——不做
   hash-kind preflight、不需要仓库。
-- 源码分层：`src/internal/completion/mod.rs`（静态生成消费者 `build_static_completion_command` / `generate_static_script`）、`src/internal/completion/static_metadata.rs`（静态元数据边界、`StaticMetadataHint::{Grammar, FixedValues}`、`SECRET_EXCLUDED_ARG_KEYS` / `CREATION_NAME_ARG_KEYS` 排除守卫、`validate_registrations` 未知键与禁止附加 fail-closed 覆盖守卫、`apply_static_metadata` 仅面向补全命令树附加 `PossibleValuesParser`、`collect_public_command_nodes` 命令树收集器）、`src/command/completions.rs`（`CompletionsArgs`、`CompletionsOutput`、`execute_safe`）、`src/cli.rs::build_cli_command`。
-- 生成：`internal::completion::generate_static_script(args.shell, cmd)` 先校验静态元数据注册键与实时 clap 命令树一致，并在补全命令树副本上附加经消费端 handler 核实的编译期固定候选值，再调用 `clap_complete::generate(shell, &mut cmd, "libra", &mut buf)`；bin name 恒为 `libra`（与 crate 名无关）；不改变任何运行时 CLI 参数解析行为，且拒绝为密钥或新建名称参数附加固定枚举。
+- 源码分层：`src/internal/completion/mod.rs`（静态生成消费者 `build_static_completion_command` / `generate_static_script`）、`src/internal/completion/static_metadata.rs`（静态元数据边界、`StaticMetadataHint::{Grammar, FixedValues, FilePath, DirPath}`、`SECRET_EXCLUDED_ARG_KEYS` / `CREATION_NAME_ARG_KEYS` / `NON_PATH_EXCLUDED_ARG_KEYS` 排除守卫、`validate_registrations` 未知键/布尔标志/禁止附加 fail-closed 覆盖守卫、`apply_static_metadata` 仅面向补全命令树附加 `PossibleValuesParser` 与 `clap::ValueHint::{FilePath, DirPath}`、`collect_public_command_nodes` 命令树收集器）、`src/command/completions.rs`（`CompletionsArgs`、`CompletionsOutput`、`execute_safe`）、`src/cli.rs::build_cli_command`。
+- 生成：`internal::completion::generate_static_script(args.shell, cmd)` 先校验静态元数据注册键与实时 clap 命令树一致，并在补全命令树副本上附加经消费端 handler 核实的编译期固定候选值与静态文件/目录路径提示（`FilePath` / `DirPath`），再调用 `clap_complete::generate(shell, &mut cmd, "libra", &mut buf)`；bin name 恒为 `libra`（与 crate 名无关）；不改变任何运行时 CLI 参数解析行为，拒绝为密钥或新建名称参数附加固定枚举，拒绝为 revision/自由文本或布尔标志附加路径提示。
 - 输出契约：默认把脚本原样写 stdout（不加/删尾换行，便于重定向或 `eval`）；
   `--json`/`--machine` 走 `emit_json_data("completions", { shell, script })`。
 - 底层操作对象：无。不触碰对象库/index/refs/SQLite/网络。

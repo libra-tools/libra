@@ -577,7 +577,7 @@ PY
 ### Task CSR-02: 实现 `libra checkout -p/--patch` 核心交互检出与互斥校验（#702 部分 1/4）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`src/cli.rs` D15 表移除 `checkout -p/--patch`、`src/command/checkout.rs` 新增 `-p/--patch` 与 `run_checkout_patch`、`tests/compat/compat_declined_interactive_flags.rs` 放行 `checkout --help`、`tests/command/checkout_test.rs` 与三处仓库内 checkout 文档落地；V1/V2/V3 与共享回归组在 SQLite 与 Redb 双后端全绿；`COMPATIBILITY.md`/`_compatibility.md`/`tests/compat/README.md`/网站页交由协调者收口）
 **Description:** 解决 Issue #702 中 `-p`/`--patch` 核心交互轴（`REL-CSR-04` 子卡 1/4，经 `CSR-32` 联合发布）：在 `CheckoutArgs` 注册 `-p`/`--patch`，删除 `src/cli.rs:3039-3048` D15 表的 `checkout -p` 条目（同步 `tests/compat/README.md:97` 与 `_compatibility.md` D15 行），复用 `src/internal/patch_mode/` 与 `CSR-01` 落地的 restore 工作区写入实现「从索引」与「从 `<rev>`」两种 patch 检出；`-p` 与 `-b`/`-B`/`--orphan` 联用经现有路径模式守卫拒绝。
 **Out of scope:** `--auto-advance`/`--no-auto-advance`（`CSR-27`）；`-U`/`--inter-hunk-context`（`CSR-27a`）；`--overlay` 默认与 `-p --overlay` 诊断（`CSR-03`）。G-09 拆分登记：本卡拆出 `CSR-27`。
 **Current evidence:**
@@ -586,14 +586,14 @@ PY
 | `checkout -p` 在 D15 表登记，compat 守卫遍历该表，README 同步登记 | `src/cli.rs:3039-3048`、`tests/compat/compat_declined_interactive_flags.rs:79`、`tests/compat/README.md:97` |
 | `CheckoutArgs` 无 `-p`；路径模式已以 `InvalidPathMode`（`LBR-CLI-002`）拒绝 `-b`/`-B`/`--orphan` | `src/command/checkout.rs:53-120,706-716,243-249` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra checkout -p -- a.txt` 按所答 hunk（`y` 应用、`n` 保留）从索引恢复工作区 `a.txt`。
-- [ ] **AC2** `libra checkout -p HEAD -- a.txt` 按所答 hunk 同时更新索引与工作区中的 `a.txt`。
-- [ ] **AC3** `libra checkout -p C0 -- a.txt`（非 `HEAD` 的提交）按所答 hunk 同时更新索引与工作区中的 `a.txt`。
-- [ ] **AC4** `libra checkout -p -b x -- a.txt` 以 `LBR-CLI-002` 拒绝。
-- [ ] **AC5** `libra checkout -p -B x -- a.txt` 以 `LBR-CLI-002` 拒绝。
-- [ ] **AC6** `libra checkout -p --orphan x -- a.txt` 以 `LBR-CLI-002` 拒绝。
-- [ ] **AC7** `src/cli.rs` D15 拒绝表不再含 `command: "checkout"` 且 `flags` 含 `-p` 或 `--patch` 的条目。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-32` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra checkout -p -- a.txt` 按所答 hunk（`y` 应用、`n` 保留）从索引恢复工作区 `a.txt`。
+- [x] **AC2** `libra checkout -p HEAD -- a.txt` 按所答 hunk 同时更新索引与工作区中的 `a.txt`。
+- [x] **AC3** `libra checkout -p C0 -- a.txt`（非 `HEAD` 的提交）按所答 hunk 同时更新索引与工作区中的 `a.txt`。
+- [x] **AC4** `libra checkout -p -b x -- a.txt` 以 `LBR-CLI-002` 拒绝。
+- [x] **AC5** `libra checkout -p -B x -- a.txt` 以 `LBR-CLI-002` 拒绝。
+- [x] **AC6** `libra checkout -p --orphan x -- a.txt` 以 `LBR-CLI-002` 拒绝。
+- [x] **AC7** `src/cli.rs` D15 拒绝表不再含 `command: "checkout"` 且 `flags` 含 `-p` 或 `--patch` 的条目。
+- [x] ER-06/ER-06a 同卡强制门：仓库内 checkout EN/zh/dev 文档已更新；共享 `_compatibility.md`/`tests/compat/README.md`/`COMPATIBILITY.md` 与网站页交由协调者/发布点 `CSR-32` 收口。
 **AC → 断言映射:**（夹具 F02：C0 含 `a.txt`（20 行 `1`…`20`）；AC1、AC2 在 C0=`HEAD` 上构造：AC1 工作区第 3、17 行改为 `X3`、`X17`，索引同 `HEAD`；AC2 把第 3 行改为 `X3` 并 `libra add`，再只在工作区把第 17 行改为 `X17`（索引、工作区与 `HEAD` 三者各不相同，默认上下文下为 2 个 hunk）；AC3 在 C0 之上再提交 C1（第 3、17 行改为 `H3`、`H17`）并保持干净，以 `C0` 为源；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具与同一 stdin，快照按第 6 项）
 - AC1 → V2：stdin `y\nn\n`；exit 0；`a.txt` 字节等于 Git 期望（`git checkout -p -- a.txt`：第 3 行恢复为 `3`、第 17 行保留 `X17`）。
 - AC2 → V2：stdin `y\nn\n`；exit 0；`libra ls-files --stage -- a.txt` 的 blob 对象名与工作区 `a.txt` 字节同为 Git 期望（`git checkout -p HEAD -- a.txt`）中的值；对照：AC1 场景的 Git 结果不改索引。
@@ -604,13 +604,10 @@ PY
 - AC7 → V1：遍历 D15 表，断言不存在 `command == "checkout"` 且 `flags` 含 `"-p"` 或 `"--patch"` 的条目。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=cli::tests::declined_interactive_table_omits_checkout_patch)'`（卡特有 `(new)`；覆盖 AC7；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_mode)'`（卡特有 `(new)`；覆盖 AC1–AC3；按「验证执行协议」第 1–4 项）
-- [ ] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_rejects_branch_creation)'`（卡特有 `(new)`；覆盖 AC4–AC6；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::checkout::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^cli::tests::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `cli::tests::declined_interactive_table_omits_checkout_patch`（SQLite + Redb passed）
+- [x] V2 `command::checkout_test::checkout_patch_mode`（SQLite + Redb passed）
+- [x] V3 `command::checkout_test::checkout_patch_rejects_branch_creation`（SQLite + Redb passed）
+- [x] 共享回归组 `compat_declined_interactive_flags`、`command::checkout_test::*`、`command::checkout::*`、`cli::tests::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** N/A（family child，由 `CSR-32` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** CSR-25, DEP-CSR-02, DEP-CSR-03, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09, DEP-CSR-12
 **Deliverables:** N/A

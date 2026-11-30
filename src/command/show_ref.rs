@@ -231,12 +231,21 @@ async fn collect_show_ref_entries(args: &ShowRefArgs) -> CliResult<Vec<ShowRefEn
         });
     }
 
+    entries.sort_by(|a, b| show_ref_sort_key(&a.refname).cmp(&show_ref_sort_key(&b.refname)));
+
     if entries.is_empty() {
         return Err(CliError::failure("no matching refs found")
             .with_stable_code(StableErrorCode::CliInvalidTarget));
     }
 
     Ok(entries)
+}
+
+fn show_ref_sort_key(refname: &str) -> (&[u8], bool) {
+    match refname.strip_suffix("^{}") {
+        Some(base) => (base.as_bytes(), true),
+        None => (refname.as_bytes(), false),
+    }
 }
 
 pub(crate) async fn collect_raw_show_ref_entries(

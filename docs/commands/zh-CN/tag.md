@@ -6,7 +6,8 @@
 
 ```
 libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f]
-libra tag -l [-n <lines>] [--column[=<mode>]]
+libra tag [-l]... [-n <lines>] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]] [<pattern>...]
+libra tag -v <name>
 libra tag -d <name>
 ```
 
@@ -24,9 +25,9 @@ libra tag -d <name>
 
 | 标志 | 长选项 | 值 | 说明 |
 |------|------|-------|-------------|
-| | `<name>` | 位置参数（可选） | 要创建、显示或删除的标签名 |
-| | `<commit>` | 位置参数（可选） | 新标签指向的对象（默认 HEAD）：任意 commit-ish，不 peel 地记录——给出附注标签名时新标签指向该标签对象（要其提交用 `<tag>^{}`）；解析到 tree / blob 的目标被拒绝。只在创建标签时有效 |
-| `-l` | `--list` | | 列出所有标签 |
+| | `<name>` / `<pattern>...` | 位置参数（可选） | 创建、删除或验证时的标签名；列表模式下为一个或多个 glob 模式（给出多个模式时取并集，命中任一模式即列出） |
+| | `<commit>` | 位置参数（可选） | 新标签指向的对象（默认 HEAD）：任意 commit-ish，不 peel 地记录——给出附注标签名时新标签指向该标签对象（要其提交用 `<tag>^{}`）；解析到 tree / blob 的目标被拒绝。只在创建标签时有效；创建模式超过两个位置参数时报错 `too many arguments` |
+| `-l` | `--list` | | 列出匹配可选 `<pattern>...` 的标签（可重复给出；多个模式取并集） |
 | `-d` | `--delete` | | 删除具名标签 |
 | `-a` | `--annotate` | | 创建附注标签。单独使用时打开编辑器（清理后为空则中止且不写 ref）。与 `-m`/`-F`/`-e` 组合时创建附注标签；与 `-d`/`-l`/`-v` 组合为用法错误。 |
 | `-m` | `--message` | `<msg>` | 使用给定消息创建附注标签 |
@@ -229,8 +230,8 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | HEAD 没有可打标签的提交 | `LBR-REPO-003` | "create a commit first before tagging HEAD." |
 | `<commit>` 无法解析（名字不存在、短 id 有歧义，或完整 id 对应的对象不存在）："Failed to resolve '<commit>' as a valid ref." | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits."（退出码 129；Git 退出 128——名字不存在时文案相同，短 id 歧义时先列出候选再给同一行，完整 id 对应的对象不存在时则在之后以 `cannot update ref … nonexistent object` 或 `bad object type.` 失败） |
 | `<commit>` 解析到 tree 或 blob："cannot tag '<commit>': it resolves to a tree object, not a commit"（或 `blob`） | `LBR-CLI-003` | "only a commit, or a tag that peels to a commit, can be tagged"（退出码 129） |
-| `<commit>` 与 `-l`/`-d`/`-v` 或任一列表模式旗标（`-n`、`--points-at`、`--contains`、`--no-contains`、`--merged`、`--no-merged`、`--sort`、`--column`、`--no-column`）同用："the <commit> argument '<x>' is only valid when creating a tag" | `LBR-CLI-002` | "list, delete and verify take a single tag name or pattern."（退出码 129，在打开仓库之前检查） |
-| 第三个位置参数（`libra tag a b c`）："unexpected argument 'c' found" | `LBR-CLI-002` | clap 用法文本（退出码 129；Git 报 "too many arguments"） |
+| `<commit>` 与 `-d`/`-v` 同用："the <commit> argument '<x>' is only valid when creating a tag" | `LBR-CLI-002` | "list, delete and verify take a single tag name or pattern."（退出码 129，在打开仓库之前检查） |
+| 创建模式超过两个位置参数（`libra tag a b c`）："too many arguments" | `LBR-CLI-002` | --（`fatal: too many arguments`，退出码 129；Git 退出码 128） |
 | `<commit>` 经由未诞生的 HEAD（`HEAD`、`@`、`HEAD~1`）："Cannot create tag: HEAD does not point to a commit" | `LBR-REPO-003` | "create a commit first before tagging HEAD."（退出码 128，与 Git 相同） |
 | `<commit>` 无法读取："failed to resolve '<commit>': the object store could not be read" | `LBR-IO-001` | "check that the repository is readable and retry."（退出码 128） |
 | `<commit>` 的对象图损坏（如标签的目标缺失）："failed to resolve '<commit>': its object graph is corrupt or incomplete" | `LBR-REPO-002` | "run 'libra fsck' to inspect missing objects."（退出码 128） |

@@ -67,7 +67,7 @@ flowchart TD
 | 兼容矩阵说明 | visible branch compatibility surface plus `checkout <commit>` / `-d`/`--detach` detached HEAD, `-b`/`-B` branch creation, `-t`/`--track` (accepted no-op; Libra always DWIM-tracks remote-tracking checkouts), and explicit `checkout -- <path>` restoration alias with shared pathspec magic; prefer `switch` / `restore` for new code; patch modes still partial | 按当前兼容矩阵保留；实现状态变化时同步 `_compatibility.md` 和测试证据。 |
 | ✅ 已实现 | Path restore shared pathspec magic | 原始对照：git checkout pathspec magic；当前说明：显式 `checkout [<tree-ish>] -- <pathspec>...` 由 restore 编译共享 matcher，支持 plain prefix、wildcard、`top`/`glob`/`literal`/`icase`/`exclude` 等高价值 magic，并继承 `core.ignorecase`。带 compat 测试 `compat_pathspec_magic::checkout_path_mode_honors_shared_pathspec_magic`。 |
 | Orphan start-point | Git `checkout --orphan <branch> [<start-point>]` 可指定 start-point；Libra 当前只支持 `checkout --orphan <branch>`，额外 start-point 会 usage error fail-closed。 | 为避免误用 start-point 破坏“保留 index/worktree 且首个提交无 parent”的 P0-05 语义，先拒绝；后续若实现，需要重新定义 index/worktree 初始化并补 compat 测试。 |
-| 兼容差异项 | Patch mode | 原始对照：`checkout -p`；相关参数/替代：不支持 (use libra restore)；当前说明：按全局 D15 延后/拒绝。 后续实现时需要补对应回归测试并同步兼容矩阵。 |
+| ✅ 已实现 | Patch mode（CSR-02） | `checkout -p`/`--patch` 已从 `src/cli.rs` D15 拒绝表解禁并接入 `internal::patch_mode`：无 `<tree-ish>` 时从索引按 hunk 恢复工作树，带 `<tree-ish>`（`HEAD` 或其他提交）时按 hunk 同时更新索引与工作树；与 `-b`/`-B`/`--orphan` 互斥（`LBR-CLI-002`）。回归：`cli::tests::declined_interactive_table_omits_checkout_patch`、`checkout_test::checkout_patch_mode`、`checkout_test::checkout_patch_rejects_branch_creation`。`--[no-]auto-advance` 与 `-U`/`--inter-hunk-context` 由后续 CSR-27/CSR-27a 承接。 |
 
 ## 维护要求
 

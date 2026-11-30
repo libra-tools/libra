@@ -52,6 +52,7 @@ Local `object_index` bookkeeping and durable repair markers (`.libra/object-inde
 
 - If cloud backup is **not configured** (none of the 7 required D1/R2 keys are set), Libra keeps writing the durable repair markers locally for retry on the next command, emits a single `tracing::warn!` diagnostic (recording failed object count and timeout status), and does **not** print cloud-consequence stderr warnings or cause `--exit-code-on-warning` to exit 9.
 - If cloud backup is **configured** or **partially configured** (or the read-only probe returns `Unknown`, failing open), Libra preserves the post-envelope stderr warning(s) explaining that `libra cloud sync` will fail closed until repair succeeds, and `--exit-code-on-warning` exits 9.
+- When a subsequent repository command's **preflight marker replay** fails or makes partial progress with markers remaining, Libra always emits a cloud-neutral `object-index` durability warning (`durable object-index repair is still pending ...` / `replayed <N> durable object-index repair marker(s), but more remain ...`) stating that the next repository command will retry; because an un-replayed marker is a real local durability signal, `--exit-code-on-warning` still exits 9 regardless of cloud configuration.
 
 ## Global Config Schema Guard
 

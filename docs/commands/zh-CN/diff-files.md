@@ -5,7 +5,7 @@
 ## 用法
 
 ```
-libra diff-files [-p] [-s] [--raw] [--name-only] [--name-status] [--exit-code] [--quiet] [-- <path>...]
+libra diff-files [-p] [-s] [--raw] [--patch-with-raw] [--name-only] [--name-status] [--exit-code] [--quiet] [-- <path>...]
 ```
 
 ## 说明
@@ -28,9 +28,10 @@ plumbing raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），�
 |------|------|------|
 | `-p`, `--patch` | 输出补丁而非 raw 记录。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--no-patch --patch` 输出补丁）。 | `libra diff-files -p` |
 | `--raw` | 强制 raw 记录（默认）。 | `libra diff-files --raw` |
+| `--patch-with-raw` | 同时输出 raw 记录、空行与 unified 补丁（等价于 `-p --raw`）。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--patch-with-raw --no-patch` 抑制输出，`--no-patch --patch-with-raw` 输出 raw + 补丁）。 | `libra diff-files --patch-with-raw` |
 | `--name-only` | 只打印变更路径名。 | `libra diff-files --name-only` |
 | `--name-status` | 为每个变更路径打印状态字母。 | `libra diff-files --name-status` |
-| `-s`, `--no-patch` | 完全抑制 diff 输出体。与 `-p`/`--patch` 遵循命令行后出现优先语义（`--patch --no-patch` 抑制输出，`--no-patch --patch` 输出补丁）。 | `libra diff-files -s` |
+| `-s`, `--no-patch` | 完全抑制 diff 输出体。与 `-p`/`--patch` 及 `--patch-with-raw` 遵循命令行后出现优先语义（`--patch --no-patch` 与 `--patch-with-raw --no-patch` 抑制输出，`--no-patch --patch` 输出补丁，`--no-patch --patch-with-raw` 输出 raw + 补丁）。 | `libra diff-files -s` |
 | `--exit-code` | 有差异时退出 1（默认 0）。 | `libra diff-files --exit-code` |
 | `--quiet` | 不打印任何输出，有差异时退出 1。 | `libra diff-files --quiet` |
 | `-- <path>...` | 将 diff 限定到路径。 | `libra diff-files -- src/` |

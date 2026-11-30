@@ -17,12 +17,17 @@ libra completions <shell>
 `completions` prints a static AOT completion script for the requested shell to stdout. The
 script is generated from Libra's live compiled clap command tree via the static completion
 metadata boundary (`src/internal/completion/`), so every public command path, nested
-subcommand, flag, visible alias, feature-gated command, and compile-time fixed option value
+subcommand, flag, visible alias, feature-gated command, compile-time fixed option value
 (such as `--conflict`, `--algorithm`, `--object-format`, `--type`, `--profile`, `--state`,
-and supported agent slugs) matches the current build without duplicating a parser or
-restricting open-ended CLI inputs. Secret and creation-name parameters do not receive
-enumerated suggestions. (`bash`, `zsh`, and `fish` emit static option-value tables directly;
-`powershell` and `elvish` AOT scripts from `clap_complete` emit subcommands and flags.)
+and supported agent slugs), and static filesystem file/directory hint (across core working-tree,
+plumbing, and Libra extension commands) matches the current build without duplicating a parser
+or restricting open-ended CLI inputs. Secret and creation-name parameters do not receive
+enumerated suggestions, revision and free-text arguments do not acquire path-only hints, and
+static filesystem hints do not claim Git index-aware filtering or repository object discovery.
+(`bash`, `zsh`, and `fish` emit static option-value tables and file/directory hints directly,
+including newline-safe `compopt -o filenames` / `compopt -o plusdirs` in bash, `_files` /
+`_files -/` in zsh, and `-r -F` / `__fish_complete_directories` in fish; `powershell` and
+`elvish` AOT scripts from `clap_complete` emit subcommands and flags.)
 
 The command reads no repository or configuration state and works outside a repository.
 

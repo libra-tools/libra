@@ -12,6 +12,7 @@ libra checkout -b <name> [<start-point>]
 libra checkout -B <name> [<start-point>]
 libra checkout --orphan <name>
 libra checkout [<tree-ish>] [--] <pathspec>...
+libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 ```
 
 ## 说明
@@ -60,6 +61,7 @@ libra checkout [<tree-ish>] [--] <pathspec>...
 | | `--ignore-other-worktrees` | | 为 CLI 兼容而接受，但**不会**绕过 Libra 的 other-worktree 安全保护（有意与 Git 不同）：Libra 绝不允许同一共享分支在两个 worktree 同时 checkout。单 worktree 仓库中为静默 no-op；存在真实冲突时 checkout 仍被拒绝。 |
 | | `--no-progress` | | 不显示进度条。接受式 no-op：Libra 的 checkout 从不渲染进度条。 |
 | | `--no-overlay` | | 不以 overlay 模式检出路径（source 中缺失的路径仍会被移除）。接受式 no-op：Libra 的 checkout 从不处于 overlay 模式，已是 Git 默认。（Git 的 `--overlay` 未实现。） |
+| `-p` | `--patch` | | 交互式按 hunk 检出（`checkout -p`）。不给 `<tree-ish>` 时仅从索引恢复所选 hunk 到工作树；给出 `<tree-ish>`（含 `HEAD` 或任意提交）时同步更新索引与工作树。与 `-b`、`-B`、`--orphan` 互斥（`LBR-CLI-002`）。 |
 | | `[<tree-ish>] [--] <pathspec>...` | 位置参数 | 用共享 pathspec magic 恢复路径。没有 `<tree-ish>` 时，从索引恢复工作树。带 `<tree-ish>` 时，从该来源同时恢复索引和工作树。`--` 分隔符可省略；给出 `--` 时强制按路径解释。 |
 
 ### 标志示例

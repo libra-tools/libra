@@ -445,23 +445,6 @@ fn reset_bare_revision_path_ambiguity_errors_like_git() {
 }
 
 #[test]
-fn reset_soft_revision_does_not_probe_index_for_pathspec_disambiguation() {
-    // Given: a normal repository whose index is unreadable.
-    let repo = create_committed_repo_via_cli();
-    fs::write(
-        repo.path().join(".libra").join("index"),
-        b"corrupted-index-data",
-    )
-    .unwrap();
-
-    // When: reset receives an unambiguous revision target.
-    let output = run_libra_command(&["reset", "--soft", "HEAD"], repo.path());
-
-    // Then: soft reset resolves the revision without probing pathspec state.
-    assert_cli_success(&output, "reset --soft HEAD with corrupt index");
-}
-
-#[test]
 fn test_reset_json_hard_with_pathspec_returns_usage_error() {
     let repo = create_committed_repo_via_cli();
     fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
@@ -2562,7 +2545,8 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
     );
     // A successful reset must not forget a stop while conflict stages remain.
     // Preserve both single-item recovery and a multi-item sequence's options.
-    for mode in ["--soft", "--merge"] {
+    // (`--soft` now refuses in the middle of a merge per RS-03 / ADR-RS-04.)
+    for mode in ["--merge"] {
         for multiple in [false, true] {
             for reverting in [false, true] {
                 let (repo, first, second) = if reverting {
@@ -2812,121 +2796,6 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
             }
         }
     }
-
-    // Structured output keeps one success envelope and visible recovery warnings.
-    // The warning-exit flag changes status only, not the durable reset or state.
-    for output_mode in ["--json", "--machine"] {
-        for exit_on_warning in [false, true] {
-            let (repo, first, _second) = seq_conflict_repo();
-            let p = repo.path();
-            assert_eq!(
-                run_libra_command(&["cherry-pick", &first], p).status.code(),
-                Some(128)
-            );
-            let before = super::cherry_pick_test::repo_table_rows(p, "sequence_state");
-            let target = super::cherry_pick_test::cp_rev_parse(p, "HEAD~1");
-            let mut args = vec![output_mode];
-            if exit_on_warning {
-                args.push("--exit-code-on-warning");
-            }
-            args.extend(["reset", "--soft", &target]);
-            let reset = run_libra_command(&args, p);
-            assert_eq!(
-                reset.status.code(),
-                Some(if exit_on_warning { 9 } else { 0 })
-            );
-            let json = parse_json_stdout(&reset);
-            assert_eq!(json["ok"], true);
-            assert_eq!(json["command"], "reset");
-            assert_eq!(json["data"]["commit"], target);
-            assert!(json["data"].get("warnings").is_none());
-            let warning = String::from_utf8_lossy(&reset.stderr);
-            assert!(
-                warning.contains("index still has unresolved conflicts")
-                    && warning.contains("stopped sequences were preserved"),
-                "{warning}"
-            );
-            assert_eq!(super::cherry_pick_test::cp_rev_parse(p, "HEAD"), target);
-            assert_eq!(
-                super::cherry_pick_test::repo_table_rows(p, "sequence_state"),
-                before
-            );
-            assert_cli_success(
-                &run_libra_command(&["cherry-pick", "--abort"], p),
-                "structured warning retains recovery",
-            );
-        }
-        // An unmerged index alone does not imply a stopped pick or revert.
-        let (repo, first, _second) = seq_conflict_repo();
-        let p = repo.path();
-        assert_eq!(
-            run_libra_command(&["cherry-pick", &first], p).status.code(),
-            Some(128)
-        );
-        assert_cli_success(
-            &run_libra_command(&["cherry-pick", "--quit"], p),
-            "forget pick but retain conflict",
-        );
-        assert!(super::cherry_pick_test::repo_table_rows(p, "sequence_state").is_empty());
-        assert!(!p.join(".libra/revert-state.json").exists());
-        let stages = run_libra_command(&["ls-files", "--unmerged"], p);
-        assert_cli_success(&stages, "conflicts remain after quit");
-        assert!(!stages.stdout.is_empty());
-        let reset = run_libra_command(
-            &[
-                output_mode,
-                "--exit-code-on-warning",
-                "reset",
-                "--soft",
-                "HEAD",
-            ],
-            p,
-        );
-        assert_cli_success(&reset, "no stopped state means no recovery warning");
-        assert_eq!(parse_json_stdout(&reset)["ok"], true);
-        assert!(
-            !String::from_utf8_lossy(&reset.stderr).contains("stopped sequences were preserved")
-        );
-        let after = run_libra_command(&["ls-files", "--unmerged"], p);
-        assert_cli_success(&after, "unowned conflicts remain");
-        assert_eq!(after.stdout, stages.stdout);
-    }
-
-    // A soft reset can move HEAD without reading the index. If the subsequent
-    // conclusion cannot read it, preserve the successful reset and the state.
-    let (repo, first, _second) = seq_conflict_repo();
-    let p = repo.path();
-    assert_eq!(
-        run_libra_command(&["cherry-pick", &first], p).status.code(),
-        Some(128)
-    );
-    let before = super::cherry_pick_test::repo_table_rows(p, "sequence_state");
-    let index_path = p.join(".libra/index");
-    let conflict_index = fs::read(&index_path).expect("recoverable index");
-    fs::write(&index_path, b"not-an-index").expect("unreadable index fixture");
-    let target = super::cherry_pick_test::cp_rev_parse(p, "HEAD~1");
-    let reset = run_libra_command(&["reset", "--soft", &target], p);
-    assert_cli_success(&reset, "post-reset index read failure is a warning");
-    let warning = String::from_utf8_lossy(&reset.stderr);
-    assert!(
-        warning.contains("index could not be read")
-            && warning.contains("stopped sequences were preserved"),
-        "{warning}"
-    );
-    assert_eq!(super::cherry_pick_test::cp_rev_parse(p, "HEAD"), target);
-    assert_eq!(
-        super::cherry_pick_test::repo_table_rows(p, "sequence_state"),
-        before
-    );
-    assert_eq!(
-        fs::read(&index_path).expect("bad index untouched"),
-        b"not-an-index"
-    );
-    fs::write(&index_path, conflict_index).expect("restore saved index");
-    assert_cli_success(
-        &run_libra_command(&["cherry-pick", "--abort"], p),
-        "recovery after index repair",
-    );
 }
 
 /// A repo whose `main` history makes reverting the first two commits conflict on
@@ -4239,6 +4108,134 @@ macro_rules! reset_refusal_gates {
             exit = 128
         );
     };
+    (
+        I
+        $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident;
+        fixture = $fixture:expr, argv = $argv:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_code() {
+            let fx = $fixture();
+            let out = rs_run_argv(&fx.root, $argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let matches = stderr
+                .lines()
+                .filter(|line| *line == "Error-Code: LBR-REPO-002")
+                .count();
+            assert_eq!(
+                matches, 1,
+                "expected exactly one 'Error-Code: LBR-REPO-002' line in stderr:\n{stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_exit() {
+            let fx = $fixture();
+            let out = rs_run_argv(&fx.root, $argv, &[]);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_stdout() {
+            let fx = $fixture();
+            let out = rs_run_argv(&fx.root, $argv, &[]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte stdout, got: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_head() {
+            let fx = $fixture();
+            let before = rs_read_head(&fx.root);
+            let _ = rs_run_argv(&fx.root, $argv, &[]);
+            let after = rs_read_head(&fx.root);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_refs() {
+            let fx = $fixture();
+            let before = rs_read_refs(&fx.root);
+            let _ = rs_run_argv(&fx.root, $argv, &[]);
+            let after = rs_read_refs(&fx.root);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_reflog() {
+            let fx = $fixture();
+            let before = rs_read_reflog(&fx.root);
+            let _ = rs_run_argv(&fx.root, $argv, &[]);
+            let after = rs_read_reflog(&fx.root);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_index() {
+            let fx = $fixture();
+            let before = rs_read_index(&fx.root, fx.bare);
+            let _ = rs_run_argv(&fx.root, $argv, &[]);
+            let after = rs_read_index(&fx.root, fx.bare);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_merge() {
+            let fx = $fixture();
+            let before = rs_read_merge_state(&fx.root, fx.bare);
+            let _ = rs_run_argv(&fx.root, $argv, &[]);
+            let after = rs_read_merge_state(&fx.root, fx.bare);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_revert() {
+            let fx = $fixture();
+            let before = rs_read_revert_state(&fx.root, fx.bare);
+            let _ = rs_run_argv(&fx.root, $argv, &[]);
+            let after = rs_read_revert_state(&fx.root, fx.bare);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_seq() {
+            let fx = $fixture();
+            let before = rs_read_sequence(&fx.root, fx.bare);
+            let _ = rs_run_argv(&fx.root, $argv, &[]);
+            let after = rs_read_sequence(&fx.root, fx.bare);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_tree() {
+            let fx = $fixture();
+            let before = rs_read_tree(&fx.root, fx.bare);
+            let _ = rs_run_argv(&fx.root, $argv, &[]);
+            let after = rs_read_tree(&fx.root, fx.bare);
+            assert_eq!(before, after);
+        }
+    };
 }
 
 const RS02_MSG_WORKTREE: &str = "this operation must be run in a work tree";
@@ -4582,4 +4579,489 @@ fn reset_hard_removes_unmerged_worktree_file() {
             "AC5: status --short must not mention file1, got:\n{status_after}"
         );
     }
+}
+
+// ===========================================================================
+// Issue #660 I660-14: `reset --keep` deferred index.save() & failure rollback
+// ===========================================================================
+
+fn keep_two_commit_repo() -> (tempfile::TempDir, String, String) {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    fs::write(root.join("file1.txt"), b"v1\n").expect("write v1");
+    fs::write(root.join("untouched.txt"), b"base\n").expect("write untouched");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1.txt", "untouched.txt"], root),
+        "add v1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], root),
+        "commit v1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(root.join("file1.txt"), b"v2\n").expect("write v2");
+    assert_cli_success(&run_libra_command(&["add", "file1.txt"], root), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v2", "--no-verify"], root),
+        "commit v2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    (repo, c1, c2)
+}
+
+#[test]
+fn reset_keep_preserves_existing_semantics() {
+    let (repo, c1, _c2) = keep_two_commit_repo();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--keep", &c1], root),
+        "reset --keep to c1",
+    );
+    assert_eq!(
+        fs::read(root.join("file1.txt")).expect("read file1.txt"),
+        b"v1\n"
+    );
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(&diff, "diff-files --name-only after reset --keep");
+    assert!(
+        String::from_utf8_lossy(&diff.stdout).trim().is_empty(),
+        "expected empty diff-files --name-only after reset --keep, got: {}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
+#[test]
+fn reset_keep_injected_failure_restores_index() {
+    let (repo, c1, c2) = keep_two_commit_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &c1], root),
+        "reset back to c1",
+    );
+    let pre_index = fs::read(root.join(".libra/index")).expect("read pre-mutation index");
+
+    let failed = run_libra_command_with_env(
+        &["reset", "--keep", &c2],
+        root,
+        &[("LIBRA_TEST_RESET_FAIL_AFTER_KEEP_WORKTREE", "1")],
+    );
+    assert!(
+        !failed.status.success(),
+        "expected injected keep failure to exit non-zero"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        c1
+    );
+    assert_eq!(
+        fs::read(root.join(".libra/index")).expect("read index after failure"),
+        pre_index,
+        "reset --keep failure must preserve pre-mutation index bytes"
+    );
+}
+
+#[test]
+fn reset_keep_injected_failure_restores_worktree() {
+    let (repo, c1, c2) = keep_two_commit_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &c1], root),
+        "reset back to c1",
+    );
+    let pre_file1 = fs::read(root.join("file1.txt")).expect("read pre-mutation file1");
+    assert_eq!(pre_file1, b"v1\n");
+
+    let failed = run_libra_command_with_env(
+        &["reset", "--keep", &c2],
+        root,
+        &[("LIBRA_TEST_RESET_FAIL_AFTER_KEEP_WORKTREE", "1")],
+    );
+    assert!(
+        !failed.status.success(),
+        "expected injected keep failure to exit non-zero"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        c1
+    );
+    assert_eq!(
+        fs::read(root.join("file1.txt")).expect("read file1 after failure"),
+        pre_file1,
+        "reset --keep failure must restore pre-mutation worktree content"
+    );
+}
+
+// ===========================================================================
+// Issue #536 RS-03: refuse `--soft`/`--keep` in the middle of a merge
+// ===========================================================================
+
+fn rs_f_conflict() -> RsFixture {
+    let temp = create_committed_repo_via_cli();
+    let root = temp.path().to_path_buf();
+    fs::write(root.join("f"), b"base\n").expect("write base f");
+    assert_cli_success(&run_libra_command(&["add", "f"], &root), "add base f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &root),
+        "commit base",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "b1"], &root), "branch b1");
+
+    fs::write(root.join("f"), b"ours\n").expect("write ours f");
+    assert_cli_success(&run_libra_command(&["add", "f"], &root), "add ours f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "ours", "--no-verify"], &root),
+        "commit ours",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "b1"], &root), "switch b1");
+    fs::write(root.join("f"), b"theirs\n").expect("write theirs f");
+    assert_cli_success(&run_libra_command(&["add", "f"], &root), "add theirs f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], &root),
+        "commit theirs",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &root),
+        "switch main",
+    );
+    let merge = run_libra_command(&["merge", "b1"], &root);
+    assert!(!merge.status.success(), "expected merge conflict");
+    RsFixture {
+        _temp: temp,
+        _extra: None,
+        root,
+        bare: false,
+        one: String::new(),
+        two: String::new(),
+    }
+}
+
+fn rs_f_clean_merge() -> RsFixture {
+    let temp = create_committed_repo_via_cli();
+    let root = temp.path().to_path_buf();
+    fs::write(root.join("f"), b"base\n").expect("write base f");
+    fs::write(root.join("g"), b"base\n").expect("write base g");
+    assert_cli_success(&run_libra_command(&["add", "f", "g"], &root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &root),
+        "commit base",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "b1"], &root), "branch b1");
+
+    fs::write(root.join("f"), b"main-f\n").expect("write main f");
+    assert_cli_success(&run_libra_command(&["add", "f"], &root), "add main f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main f", "--no-verify"], &root),
+        "commit main f",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "b1"], &root), "switch b1");
+    fs::write(root.join("g"), b"b1-g\n").expect("write b1 g");
+    assert_cli_success(&run_libra_command(&["add", "g"], &root), "add b1 g");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "b1 g", "--no-verify"], &root),
+        "commit b1 g",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &root),
+        "switch main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-commit", "--no-ff", "b1"], &root),
+        "clean merge --no-commit --no-ff",
+    );
+    RsFixture {
+        _temp: temp,
+        _extra: None,
+        root,
+        bare: false,
+        one: String::new(),
+        two: String::new(),
+    }
+}
+
+fn rs_f_pick() -> RsFixture {
+    let (temp, first, _second) = seq_conflict_repo();
+    let root = temp.path().to_path_buf();
+    assert_eq!(
+        run_libra_command(&["cherry-pick", &first], &root)
+            .status
+            .code(),
+        Some(128)
+    );
+    RsFixture {
+        _temp: temp,
+        _extra: None,
+        root,
+        bare: false,
+        one: String::new(),
+        two: String::new(),
+    }
+}
+
+fn rs_f_multi_pick() -> RsFixture {
+    let (temp, first, second) = seq_conflict_repo();
+    let root = temp.path().to_path_buf();
+    assert_eq!(
+        run_libra_command(&["cherry-pick", &first, &second], &root)
+            .status
+            .code(),
+        Some(128)
+    );
+    RsFixture {
+        _temp: temp,
+        _extra: None,
+        root,
+        bare: false,
+        one: String::new(),
+        two: String::new(),
+    }
+}
+
+fn rs_install_unmerged_revert_stages(
+    root: &std::path::Path,
+    first: &str,
+    original_head: &str,
+    original_content: &[u8],
+) {
+    use git_internal::internal::index::{Index, IndexEntry};
+
+    let file = "a.txt";
+    let base_blob: ObjectHash =
+        super::cherry_pick_test::cp_rev_parse(root, &format!("{first}:{file}"))
+            .parse()
+            .expect("reverted blob id");
+    let ours_blob: ObjectHash =
+        super::cherry_pick_test::cp_rev_parse(root, &format!("{original_head}:{file}"))
+            .parse()
+            .expect("original HEAD blob id");
+    let _hash_guard = set_hash_kind_for_test(base_blob.kind());
+    let index_path = root.join(".libra/index");
+    let mut index = Index::load(&index_path).expect("conflicted revert index");
+    for stage in 0..=3 {
+        index.remove(file, stage);
+    }
+    let base_content = run_libra_command(&["cat-file", "-p", &base_blob.to_string()], root);
+    assert_cli_success(&base_content, "read reverted blob");
+    let base_size = u32::try_from(base_content.stdout.len()).expect("base blob size");
+    let ours_size = u32::try_from(original_content.len()).expect("ours blob size");
+    for (stage, hash, size) in [(1, base_blob, base_size), (2, ours_blob, ours_size)] {
+        let mut entry = IndexEntry::new_from_blob(file.to_string(), hash, size);
+        entry.flags.stage = stage;
+        index.add(entry);
+    }
+    index.save(&index_path).expect("unmerged revert fixture");
+}
+
+fn rs_f_revert_unmerged() -> RsFixture {
+    let (temp, first, _second) = multi_revert_repo();
+    let root = temp.path().to_path_buf();
+    let original_head = super::cherry_pick_test::cp_rev_parse(&root, "HEAD");
+    let original_content = fs::read(root.join("a.txt")).expect("original a.txt");
+    assert_eq!(
+        run_libra_command(&["revert", "--no-edit", &first], &root)
+            .status
+            .code(),
+        Some(128)
+    );
+    rs_install_unmerged_revert_stages(&root, &first, &original_head, &original_content);
+    RsFixture {
+        _temp: temp,
+        _extra: None,
+        root,
+        bare: false,
+        one: String::new(),
+        two: String::new(),
+    }
+}
+
+fn rs_f_multi_revert_unmerged() -> RsFixture {
+    let (temp, first, second) = multi_revert_repo();
+    let root = temp.path().to_path_buf();
+    let original_head = super::cherry_pick_test::cp_rev_parse(&root, "HEAD");
+    let original_content = fs::read(root.join("a.txt")).expect("original a.txt");
+    assert_eq!(
+        run_libra_command(&["revert", "--no-edit", &first, &second], &root)
+            .status
+            .code(),
+        Some(128)
+    );
+    rs_install_unmerged_revert_stages(&root, &first, &original_head, &original_content);
+    RsFixture {
+        _temp: temp,
+        _extra: None,
+        root,
+        bare: false,
+        one: String::new(),
+        two: String::new(),
+    }
+}
+
+fn rs_f_unowned() -> RsFixture {
+    let fx = rs_f_pick();
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--quit"], &fx.root),
+        "cherry-pick --quit",
+    );
+    fx
+}
+
+fn rs_f_corrupt_index_pick() -> RsFixture {
+    let fx = rs_f_pick();
+    fs::write(fx.root.join(".libra/index"), b"not-an-index").expect("corrupt index");
+    fx
+}
+
+const RS03_MSG_SOFT: &str = "Cannot do a soft reset in the middle of a merge.";
+const RS03_MSG_KEEP: &str = "Cannot do a keep reset in the middle of a merge.";
+const RS03_MSG_MERGE_PROBE: &str =
+    "failed to read working tree: test-injected merge-state probe failure";
+
+reset_refusal_gates!(
+    R rs03_conflict_soft__msg, rs03_conflict_soft__code, rs03_conflict_soft__exit, rs03_conflict_soft__stdout,
+      rs03_conflict_soft__head, rs03_conflict_soft__refs, rs03_conflict_soft__reflog, rs03_conflict_soft__index,
+      rs03_conflict_soft__merge_state, rs03_conflict_soft__revert_state, rs03_conflict_soft__sequence, rs03_conflict_soft__tree,
+      rs03_conflict_soft__json, rs03_conflict_soft__machine_lines, rs03_conflict_soft__machine_json;
+    fixture = rs_f_conflict,
+    argv = &["reset", "--soft"],
+    msg = RS03_MSG_SOFT
+);
+reset_refusal_gates!(
+    R rs03_conflict_keep__msg, rs03_conflict_keep__code, rs03_conflict_keep__exit, rs03_conflict_keep__stdout,
+      rs03_conflict_keep__head, rs03_conflict_keep__refs, rs03_conflict_keep__reflog, rs03_conflict_keep__index,
+      rs03_conflict_keep__merge_state, rs03_conflict_keep__revert_state, rs03_conflict_keep__sequence, rs03_conflict_keep__tree,
+      rs03_conflict_keep__json, rs03_conflict_keep__machine_lines, rs03_conflict_keep__machine_json;
+    fixture = rs_f_conflict,
+    argv = &["reset", "--keep", "HEAD"],
+    msg = RS03_MSG_KEEP
+);
+reset_refusal_gates!(
+    R rs03_clean_merge_soft__msg, rs03_clean_merge_soft__code, rs03_clean_merge_soft__exit, rs03_clean_merge_soft__stdout,
+      rs03_clean_merge_soft__head, rs03_clean_merge_soft__refs, rs03_clean_merge_soft__reflog, rs03_clean_merge_soft__index,
+      rs03_clean_merge_soft__merge_state, rs03_clean_merge_soft__revert_state, rs03_clean_merge_soft__sequence, rs03_clean_merge_soft__tree,
+      rs03_clean_merge_soft__json, rs03_clean_merge_soft__machine_lines, rs03_clean_merge_soft__machine_json;
+    fixture = rs_f_clean_merge,
+    argv = &["reset", "--soft", "HEAD"],
+    msg = RS03_MSG_SOFT
+);
+reset_refusal_gates!(
+    R rs03_clean_merge_keep__msg, rs03_clean_merge_keep__code, rs03_clean_merge_keep__exit, rs03_clean_merge_keep__stdout,
+      rs03_clean_merge_keep__head, rs03_clean_merge_keep__refs, rs03_clean_merge_keep__reflog, rs03_clean_merge_keep__index,
+      rs03_clean_merge_keep__merge_state, rs03_clean_merge_keep__revert_state, rs03_clean_merge_keep__sequence, rs03_clean_merge_keep__tree,
+      rs03_clean_merge_keep__json, rs03_clean_merge_keep__machine_lines, rs03_clean_merge_keep__machine_json;
+    fixture = rs_f_clean_merge,
+    argv = &["reset", "--keep", "HEAD"],
+    msg = RS03_MSG_KEEP
+);
+reset_refusal_gates!(
+    R rs03_pick_soft__msg, rs03_pick_soft__code, rs03_pick_soft__exit, rs03_pick_soft__stdout,
+      rs03_pick_soft__head, rs03_pick_soft__refs, rs03_pick_soft__reflog, rs03_pick_soft__index,
+      rs03_pick_soft__merge_state, rs03_pick_soft__revert_state, rs03_pick_soft__sequence, rs03_pick_soft__tree,
+      rs03_pick_soft__json, rs03_pick_soft__machine_lines, rs03_pick_soft__machine_json;
+    fixture = rs_f_pick,
+    argv = &["reset", "--soft", "HEAD~1"],
+    msg = RS03_MSG_SOFT
+);
+reset_refusal_gates!(
+    R rs03_pick_keep__msg, rs03_pick_keep__code, rs03_pick_keep__exit, rs03_pick_keep__stdout,
+      rs03_pick_keep__head, rs03_pick_keep__refs, rs03_pick_keep__reflog, rs03_pick_keep__index,
+      rs03_pick_keep__merge_state, rs03_pick_keep__revert_state, rs03_pick_keep__sequence, rs03_pick_keep__tree,
+      rs03_pick_keep__json, rs03_pick_keep__machine_lines, rs03_pick_keep__machine_json;
+    fixture = rs_f_pick,
+    argv = &["reset", "--keep", "HEAD"],
+    msg = RS03_MSG_KEEP
+);
+reset_refusal_gates!(
+    R rs03_multi_pick_soft__msg, rs03_multi_pick_soft__code, rs03_multi_pick_soft__exit, rs03_multi_pick_soft__stdout,
+      rs03_multi_pick_soft__head, rs03_multi_pick_soft__refs, rs03_multi_pick_soft__reflog, rs03_multi_pick_soft__index,
+      rs03_multi_pick_soft__merge_state, rs03_multi_pick_soft__revert_state, rs03_multi_pick_soft__sequence, rs03_multi_pick_soft__tree,
+      rs03_multi_pick_soft__json, rs03_multi_pick_soft__machine_lines, rs03_multi_pick_soft__machine_json;
+    fixture = rs_f_multi_pick,
+    argv = &["reset", "--soft", "HEAD~1"],
+    msg = RS03_MSG_SOFT
+);
+reset_refusal_gates!(
+    R rs03_revert_soft__msg, rs03_revert_soft__code, rs03_revert_soft__exit, rs03_revert_soft__stdout,
+      rs03_revert_soft__head, rs03_revert_soft__refs, rs03_revert_soft__reflog, rs03_revert_soft__index,
+      rs03_revert_soft__merge_state, rs03_revert_soft__revert_state, rs03_revert_soft__sequence, rs03_revert_soft__tree,
+      rs03_revert_soft__json, rs03_revert_soft__machine_lines, rs03_revert_soft__machine_json;
+    fixture = rs_f_revert_unmerged,
+    argv = &["reset", "--soft", "HEAD~1"],
+    msg = RS03_MSG_SOFT
+);
+reset_refusal_gates!(
+    R rs03_multi_revert_soft__msg, rs03_multi_revert_soft__code, rs03_multi_revert_soft__exit, rs03_multi_revert_soft__stdout,
+      rs03_multi_revert_soft__head, rs03_multi_revert_soft__refs, rs03_multi_revert_soft__reflog, rs03_multi_revert_soft__index,
+      rs03_multi_revert_soft__merge_state, rs03_multi_revert_soft__revert_state, rs03_multi_revert_soft__sequence, rs03_multi_revert_soft__tree,
+      rs03_multi_revert_soft__json, rs03_multi_revert_soft__machine_lines, rs03_multi_revert_soft__machine_json;
+    fixture = rs_f_multi_revert_unmerged,
+    argv = &["reset", "--soft", "HEAD~1"],
+    msg = RS03_MSG_SOFT
+);
+reset_refusal_gates!(
+    R rs03_unowned_soft__msg, rs03_unowned_soft__code, rs03_unowned_soft__exit, rs03_unowned_soft__stdout,
+      rs03_unowned_soft__head, rs03_unowned_soft__refs, rs03_unowned_soft__reflog, rs03_unowned_soft__index,
+      rs03_unowned_soft__merge_state, rs03_unowned_soft__revert_state, rs03_unowned_soft__sequence, rs03_unowned_soft__tree,
+      rs03_unowned_soft__json, rs03_unowned_soft__machine_lines, rs03_unowned_soft__machine_json;
+    fixture = rs_f_unowned,
+    argv = &["reset", "--soft", "HEAD"],
+    msg = RS03_MSG_SOFT
+);
+reset_refusal_gates!(
+    R rs03_unowned_keep__msg, rs03_unowned_keep__code, rs03_unowned_keep__exit, rs03_unowned_keep__stdout,
+      rs03_unowned_keep__head, rs03_unowned_keep__refs, rs03_unowned_keep__reflog, rs03_unowned_keep__index,
+      rs03_unowned_keep__merge_state, rs03_unowned_keep__revert_state, rs03_unowned_keep__sequence, rs03_unowned_keep__tree,
+      rs03_unowned_keep__json, rs03_unowned_keep__machine_lines, rs03_unowned_keep__machine_json;
+    fixture = rs_f_unowned,
+    argv = &["reset", "--keep", "HEAD"],
+    msg = RS03_MSG_KEEP
+);
+reset_refusal_gates!(
+    I rs03_corrupt_index_soft__code, rs03_corrupt_index_soft__exit, rs03_corrupt_index_soft__stdout,
+      rs03_corrupt_index_soft__head, rs03_corrupt_index_soft__refs, rs03_corrupt_index_soft__reflog,
+      rs03_corrupt_index_soft__index, rs03_corrupt_index_soft__merge_state, rs03_corrupt_index_soft__revert_state,
+      rs03_corrupt_index_soft__sequence, rs03_corrupt_index_soft__tree;
+    fixture = rs_f_corrupt_index_pick,
+    argv = &["reset", "--soft", "HEAD~1"]
+);
+reset_refusal_gates!(
+    F rs03_merge_probe_fails__msg, rs03_merge_probe_fails__code, rs03_merge_probe_fails__exit, rs03_merge_probe_fails__stdout,
+      rs03_merge_probe_fails__head, rs03_merge_probe_fails__refs, rs03_merge_probe_fails__reflog,
+      rs03_merge_probe_fails__index, rs03_merge_probe_fails__merge_state, rs03_merge_probe_fails__revert_state,
+      rs03_merge_probe_fails__sequence, rs03_merge_probe_fails__tree;
+    fixture = rs_f_conflict,
+    argv = &["reset", "--soft"],
+    envs = &[("LIBRA_TEST_RESET_FAIL_MERGE_STATE_PROBE", "1")],
+    msg = RS03_MSG_MERGE_PROBE
+);
+
+#[test]
+fn rs03_multi_pick_abort_usable() {
+    let fx = rs_f_multi_pick();
+    let refused = run_libra_command(&["reset", "--soft", "HEAD~1"], &fx.root);
+    assert_eq!(refused.status.code(), Some(128));
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "--abort"], &fx.root),
+        "cherry-pick --abort after refused reset --soft",
+    );
+}
+
+#[test]
+fn rs03_multi_revert_abort_usable() {
+    let fx = rs_f_multi_revert_unmerged();
+    let refused = run_libra_command(&["reset", "--soft", "HEAD~1"], &fx.root);
+    assert_eq!(refused.status.code(), Some(128));
+    assert_cli_success(
+        &run_libra_command(&["revert", "--abort"], &fx.root),
+        "revert --abort after refused reset --soft",
+    );
 }

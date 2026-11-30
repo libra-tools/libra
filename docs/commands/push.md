@@ -133,7 +133,7 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 |-----------------|-------------|---------|
 | `<repository>` | Remote name or local repository path/URL (including an unconfigured bare name that exists on disk). May be omitted with `--all`/`--branches` (falls back to `branch.<current>.remote`); omitting it with `<refspec>`, `--tags`, or `--mirror` fails with `repository is required when specifying refspecs, --tags, or --mirror` (`LBR-CLI-002`). | `libra push origin main` |
 | `<refspec>...` | Local ref, `<src>:<dst>` mapping, or `:<dst>` deletion. Multiple values are sent as one update set. | `libra push origin main feature:release` |
-| `-u`, `--set-upstream` | Set the upstream tracking branch after a successful single branch push. | `libra push -u origin feature-x` |
+| `-u`, `--set-upstream` | Set the upstream tracking branch after a successful push. When combined with `--all`/`--branches`, sets upstream for every selected branch (including already up-to-date branches) and allows omitting `<repository>` (falling back to `branch.<current>.remote`); requires a configured remote. All upstream keys are written atomically in one transaction (on failure nothing is written, unlike Git which writes per-branch and continues on failure). Human output still prints `branch '<b>' set up to track '<remote>/<rb>'` lines after `Everything up-to-date`, suppressed under `-q`. | `libra push -u --all` |
 | `-f`, `--force` | Allow non-fast-forward updates that overwrite remote history. | `libra push --force origin main` |
 | `-d`, `--delete` | Delete the named remote refs (each `<refspec>` is rewritten to a `:<ref>` deletion). Short names resolve against the refs the remote advertises — `refs/heads/<name>` first, then `refs/tags/<name>`; an ambiguous name is refused. Requires at least one ref; conflicts with `--set-upstream`/`--tags`/`--mirror`. | `libra push -d origin feature-x` |
 | `--force-with-lease[=<ref>[:<expect>]]` | Allow a non-fast-forward update only if the remote ref still matches the expected OID (the tracking-ref OID by default, or an explicit `<expect>`). Conflicts with `--force`. | `libra push --force-with-lease origin main` |
@@ -399,7 +399,8 @@ Set upstream:
 - `objects_pushed` counts objects in the generated pack; it can be `0` for a new ref whose target the remote already advertised
 - `bytes_pushed` is the pack data size in bytes; it is `0` for dry-run, while a real zero-object update reports the 32-byte SHA-1 or 44-byte SHA-256 empty pack
 - `lfs_files_uploaded` counts LFS objects transferred (HTTP transport only)
-- `upstream_set` is non-null when `-u` / `--set-upstream` was used
+- `upstream_set` is non-null only when `-u` / `--set-upstream` recorded exactly one upstream (`null` when zero or multiple upstreams were set)
+- `upstreams_set` is an array of `{"branch": "<local>", "upstream": "<remote>/<remote_branch>"}` objects listing every upstream recorded by `-u` / `--set-upstream` in refname order (empty array when `-u` is not used or under `--dry-run`, and populated even when `up_to_date` is `true`)
 - `warnings` contains force push warnings or other advisory messages
 
 ## Porcelain Output
@@ -560,6 +561,8 @@ trigger a fuzzy match suggestion via edit distance.
 | Remote not found (including an unconfigured bare name that does not exist on disk; Git exits 128 `does not appear to be a git repository`) | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + fuzzy "did you mean?" |
 | Invalid refspec | `LBR-CLI-002` | 129 | "use '\<name>' or '\<src>:\<dst>'" |
 | `--all`/`--branches` combined with `--delete`, `--tags`, `--mirror`, or refspecs (Git exits 128) | `LBR-CLI-002` | 129 | -- |
+| `--set-upstream` without `<repository>` and without `--all`/`--branches` (`--set-upstream requires a repository unless --all/--branches is given`) | `LBR-CLI-002` | 129 | -- |
+| `--set-upstream` with `--all`/`--branches` targeting an anonymous path/URL/bare-name (`--set-upstream with --all/--branches requires a configured remote`) | `LBR-CLI-002` | 129 | -- |
 | Source ref not found | `LBR-CLI-003` | 129 | "verify the local branch/ref exists" |
 | Delete target does not exist on remote | `LBR-CLI-003` | 129 | "check the remote's refs with 'libra ls-remote \<remote>'" |
 | Ambiguous delete target | `LBR-CLI-003` | 129 | "qualify the target as refs/heads/\<name> or refs/tags/\<name>" |

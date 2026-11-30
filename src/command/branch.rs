@@ -1624,8 +1624,17 @@ async fn remote_tracking_exists(remote: &str, branch: &str) -> Result<bool, Bran
 /// ADR-HF-08 parse order: configured `remote/branch` (preferring an existing
 /// tracking ref, accepting a fully-qualified `refs/remotes/...` spec and a bare
 /// remote name resolved through its cached HEAD), then a local
-/// `refs/heads/<upstream>`, otherwise missing.
+/// `refs/heads/<upstream>`, otherwise missing. A fully-qualified
+/// `refs/heads/<branch>` spec always resolves as a local branch (BR-04 / #681).
 async fn resolve_upstream_spec(upstream: &str) -> Result<ResolvedUpstream, BranchError> {
+    if let Some(local) = upstream.strip_prefix("refs/heads/") {
+        if local_branch_exists(local).await? {
+            return Ok(ResolvedUpstream::Local {
+                name: local.to_string(),
+            });
+        }
+        return Err(BranchError::UpstreamMissing(upstream.to_string()));
+    }
     let short = upstream.strip_prefix("refs/remotes/").unwrap_or(upstream);
     if let Some((remote, branch)) = split_remote_tracking_name(short) {
         let configured = ConfigKv::remote_config(remote)
@@ -4423,8 +4432,20 @@ mod tests {
                 name: "alpha".to_string(),
             }
         );
+        assert_eq!(
+            resolve_upstream_spec("refs/heads/alpha")
+                .await
+                .expect("refs/heads local"),
+            ResolvedUpstream::Local {
+                name: "alpha".to_string(),
+            }
+        );
         let missing = resolve_upstream_spec("nosuch").await.expect_err("missing");
         assert!(matches!(missing, BranchError::UpstreamMissing(_)));
+        let missing_ref = resolve_upstream_spec("refs/heads/nosuch")
+            .await
+            .expect_err("missing refs/heads");
+        assert!(matches!(missing_ref, BranchError::UpstreamMissing(_)));
     }
 
     #[tokio::test]
@@ -4451,6 +4472,14 @@ mod tests {
             .await
             .expect("self-upstream is a warning, not an error");
         assert!(matches!(outcome, super::SetUpstreamOutcome::Unchanged));
+        let qualified = format!("refs/heads/{current}");
+        let qualified_outcome = set_upstream_impl(&current, &qualified)
+            .await
+            .expect("refs/heads self-upstream is a warning, not an error");
+        assert!(matches!(
+            qualified_outcome,
+            super::SetUpstreamOutcome::Unchanged
+        ));
         assert!(
             crate::internal::config::ConfigKv::get(&format!("branch.{current}.remote"))
                 .await

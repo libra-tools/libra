@@ -8,7 +8,7 @@ Reapply commits on top of another base tip.
 
 ```
 libra rebase <upstream>
-libra rebase [--merge | -m] [--signoff | -s] [--autosquash | --no-autosquash] [--reapply-cherry-picks] [--autostash] [-x <cmd>] [--update-refs] [--fork-point] [--rerere-autoupdate | --no-rerere-autoupdate] [--keep-empty | --no-keep-empty] [--empty=<mode>] <upstream>
+libra rebase [-f | --force-rebase] [--merge | -m] [--signoff | -s] [--autosquash | --no-autosquash] [--reapply-cherry-picks] [--autostash] [-x <cmd>] [--update-refs] [--fork-point] [--rerere-autoupdate | --no-rerere-autoupdate] [--keep-empty | --no-keep-empty] [--empty=<mode>] <upstream>
 libra rebase --onto <newbase> <upstream> [<branch>]
 libra rebase --root [--onto <newbase>] [<branch>]
 libra rebase --continue
@@ -55,6 +55,7 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | `<upstream>` | | The upstream branch or commit to rebase onto. Required unless `--continue`, `--abort`, `--skip`, or `--root` is specified. Can be a branch name, commit hash, or any Git reference. |
 | | `--onto <newbase>` | Replay the `<upstream>..HEAD` range onto `<newbase>` instead of onto `<upstream>`. With `--root`, replay the full history onto `<newbase>`. |
 | | `--root` | Replay every commit from the root commit. The optional positional is `<branch>`, not `<upstream>`. |
+| `-f` | `--force-rebase` | Individually replay all commits even if the current branch is already a descendant of `<upstream>` (bypasses the already-up-to-date shortcut, so commits are rewritten with a fresh committer timestamp and re-signed according to `commit.gpgSign` / `vault.signing`). |
 | | `--continue` | Continue the rebase after resolving conflicts. Mutually exclusive with `--abort`, `--skip`, and `<upstream>`. |
 | | `--abort` | Abort the current rebase and restore the original branch to its pre-rebase state. Mutually exclusive with `--continue`, `--skip`, and `<upstream>`. |
 | | `--skip` | Skip the current conflicting commit, or skip the remaining commands after an exec failure while keeping the replayed commit. Mutually exclusive with `--continue`, `--abort`, and `<upstream>`. |

@@ -1260,7 +1260,7 @@ async fn run_init_internal(
             ref_format: ref_format.as_str().to_string(),
             object_format,
             repo_id,
-            vault_signing: args.vault,
+            vault_signing: false,
             converted_from,
             ssh_key_detected: detect_system_ssh_key(),
             warnings,
@@ -2763,7 +2763,11 @@ async fn init_vault_for_repo(root_dir: &Path, database_path: &Path) -> Result<()
         });
     }
 
-    set_vault_signing_value(root_dir, database_path, true).await
+    // ADR-CS-01 / CS-02: leave `vault.signing` unset on fresh `libra init` so
+    // new repositories default to unsigned commits unless explicitly enabled via
+    // `-S`/`--gpg-sign`, `commit.gpgSign=true`, or `vault.signing=true`.
+    let _ = database_path;
+    Ok(())
 }
 
 async fn set_vault_signing_value(

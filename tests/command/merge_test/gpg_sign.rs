@@ -391,3 +391,49 @@ fn merge_verify_signatures_rejects_foreign_key() {
         "a refused merge must not move HEAD"
     );
 }
+
+#[test]
+fn merge_default_unsigned_with_vault_key() {
+    let repo = tempdir().expect("create fresh repo for CS-02a AC3");
+    let path = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], path), "default libra init");
+    configure_identity_via_cli(path);
+    // Confirm the vault PGP key exists and `vault.signing` is unset.
+    assert_cli_success(
+        &run_libra_command(&["config", "get", "vault.gpg.pubkey"], path),
+        "vault key must exist after default init",
+    );
+    let cfg = run_libra_command(&["config", "--list"], path);
+    assert_cli_success(&cfg, "config --list");
+    assert!(
+        !String::from_utf8_lossy(&cfg.stdout)
+            .lines()
+            .any(|line| line.starts_with("vault.signing=")),
+        "vault.signing must be unset on a fresh repo"
+    );
+
+    commit_file(path, "base.txt", "base\n", "base");
+    assert_cli_success(
+        &run_libra_command(&["branch", "feature"], path),
+        "create feature branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "feature"], path),
+        "checkout feature",
+    );
+    commit_file(path, "feature.txt", "feature\n", "feature commit");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], path),
+        "checkout main",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-ff", "feature"], path),
+        "merge --no-ff feature",
+    );
+    let raw = raw_head_commit(path);
+    assert!(
+        !raw.contains("gpgsig ") && !raw.contains("-----BEGIN PGP SIGNATURE-----"),
+        "CS-02a AC3: default merge without signing config must not contain gpgsig: {raw}"
+    );
+}

@@ -396,7 +396,22 @@ pub async fn execute_safe(mut args: ShowArgs, output: &OutputConfig) -> CliResul
     }
 
     if output.quiet {
-        return validate_show_quiet(&args).await;
+        let has_explicit_format = args.oneline || args.pretty.is_some() || args.format.is_some();
+        let validated_commit = validate_show_quiet(&args).await?;
+        if has_explicit_format && let Some(commit_hash) = validated_commit {
+            let rendered = render_show_quiet_commit_header(
+                &commit_hash,
+                &args,
+                color_enabled_for_output(output),
+            )
+            .await?;
+            if !rendered.is_empty() {
+                let mut pager = Pager::with_config(output)?;
+                pager.write_str(&rendered)?;
+                pager.finish()?;
+            }
+        }
+        return Ok(());
     }
 
     // These are commit-display defaults. Invalid values must not block
@@ -468,6 +483,45 @@ fn is_index_path_spec(object_ref: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
 }
 
+/// Map `util::resolve_object_spec_typed` failures on `:<path>` / `:<n>:<path>`
+/// index specs to stable CLI errors across human, quiet, and JSON paths
+/// (ADR-I1043-03).
+fn map_index_spec_error(object_ref: &str, error: util::CommitBaseError) -> CliError {
+    match error {
+        util::CommitBaseError::InvalidReference(msg) => {
+            CliError::fatal(msg).with_stable_code(StableErrorCode::CliInvalidTarget)
+        }
+        util::CommitBaseError::ReadFailure(msg) => {
+            CliError::fatal(msg).with_stable_code(StableErrorCode::IoReadFailed)
+        }
+        util::CommitBaseError::CorruptReference(msg) => {
+            CliError::fatal(msg).with_stable_code(StableErrorCode::RepoCorrupt)
+        }
+        util::CommitBaseError::Ambiguous { name, candidates } => {
+            util::ambiguous_short_oid_error(&name, &candidates)
+        }
+        util::CommitBaseError::HeadUnborn => show_bad_revision_error(object_ref),
+    }
+}
+
+/// Resolve `./` and `../` prefixes in `show <rev>:<path>` against `cur_dir` and
+/// `worktree` before loading any revision or tree (ADR-I1043-01).
+fn resolve_show_path_prefix(path: &str, cur_dir: &Path, worktree: &Path) -> CliResult<PathBuf> {
+    if path.starts_with("./") || path.starts_with("../") {
+        let absolute = util::normalize_abs_path(&cur_dir.join(path));
+        if !util::is_sub_path(&absolute, worktree) {
+            return Err(CliError::fatal(format!(
+                "'{path}' is outside repository at '{}'",
+                worktree.display()
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        Ok(util::to_relative(&absolute, worktree))
+    } else {
+        Ok(PathBuf::from(path))
+    }
+}
+
 async fn render_show_human(args: &ShowArgs, color_enabled: bool) -> CliResult<String> {
     let object_ref = args.object.as_deref().unwrap_or("HEAD");
 
@@ -475,7 +529,7 @@ async fn render_show_human(args: &ShowArgs, color_enabled: bool) -> CliResult<St
     if is_index_path_spec(object_ref) {
         let hash = util::resolve_object_spec_typed(object_ref)
             .await
-            .map_err(|_| show_bad_revision_error(object_ref))?;
+            .map_err(|err| map_index_spec_error(object_ref, err))?;
         return show_object_by_hash(&hash, object_ref, args, color_enabled).await;
     }
 
@@ -532,21 +586,23 @@ async fn render_show_human(args: &ShowArgs, color_enabled: bool) -> CliResult<St
     Err(show_bad_revision_error(object_ref))
 }
 
-async fn validate_show_quiet(args: &ShowArgs) -> CliResult<()> {
+async fn validate_show_quiet(args: &ShowArgs) -> CliResult<Option<ObjectHash>> {
     let object_ref = args.object.as_deref().unwrap_or("HEAD");
 
     if is_index_path_spec(object_ref) {
         let hash = util::resolve_object_spec_typed(object_ref)
             .await
-            .map_err(|_| show_bad_revision_error(object_ref))?;
-        return validate_object_by_hash(&hash, args).await;
+            .map_err(|err| map_index_spec_error(object_ref, err))?;
+        let _ = validate_object_by_hash(&hash, args).await?;
+        return Ok(None);
     }
 
     if let Some((rev, path)) = object_ref
         .split_once(':')
         .filter(|(rev, _)| !rev.is_empty())
     {
-        return validate_commit_file(rev, path).await;
+        validate_commit_file(rev, path).await?;
+        return Ok(None);
     }
 
     if object_ref.contains("^{") {
@@ -568,10 +624,12 @@ async fn validate_show_quiet(args: &ShowArgs) -> CliResult<()> {
                 } else {
                     commit_hash
                 };
-                return validate_tag_by_hash(&tag_hash, args).await;
+                validate_tag_by_hash(&tag_hash, args).await?;
+                return Ok(None);
             }
             _ => {
-                return validate_commit_output(&commit_hash, args).await;
+                validate_commit_output(&commit_hash, args).await?;
+                return Ok(Some(commit_hash));
             }
         },
         Err(util::CommitBaseError::Ambiguous { name, candidates }) => {
@@ -581,6 +639,32 @@ async fn validate_show_quiet(args: &ShowArgs) -> CliResult<()> {
     }
 
     Err(show_bad_revision_error(object_ref))
+}
+
+/// Render only the commit header for `show --quiet` when an explicit format
+/// (`--format`, `--pretty`, `--oneline`) was requested (ADR-I1043-02).
+async fn render_show_quiet_commit_header(
+    commit_hash: &ObjectHash,
+    args: &ShowArgs,
+    color_enabled: bool,
+) -> CliResult<String> {
+    let commit =
+        load_object::<Commit>(commit_hash).map_err(|e| show_object_load_error(commit_hash, e))?;
+    let note_blocks = show_note_blocks(&commit, args).await;
+    let notes = note_blocks
+        .iter()
+        .map(|(_, text)| text.trim_end_matches('\n'))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!("{notes}\n")
+    };
+    let mut output = String::new();
+    display_commit_info(&mut output, &commit, args, color_enabled, &notes, true);
+    Ok(output)
 }
 
 /// Shows an object by hash after resolving its object type.
@@ -610,7 +694,7 @@ fn show_object_by_hash<'a>(
 fn validate_object_by_hash<'a>(
     hash: &'a ObjectHash,
     args: &'a ShowArgs,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = CliResult<()>> + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = CliResult<Option<ObjectHash>>> + 'a>> {
     Box::pin(async move {
         let storage = ClientStorage::try_init(path::objects())?;
 
@@ -619,10 +703,22 @@ fn validate_object_by_hash<'a>(
             .map_err(|e| show_object_load_error(hash, e))?;
 
         match obj_type {
-            ObjectType::Commit => validate_commit_output(hash, args).await,
-            ObjectType::Tag => validate_tag_by_hash(hash, args).await,
-            ObjectType::Tree => validate_tree(hash),
-            ObjectType::Blob => validate_blob(hash),
+            ObjectType::Commit => {
+                validate_commit_output(hash, args).await?;
+                Ok(Some(*hash))
+            }
+            ObjectType::Tag => {
+                validate_tag_by_hash(hash, args).await?;
+                Ok(None)
+            }
+            ObjectType::Tree => {
+                validate_tree(hash)?;
+                Ok(None)
+            }
+            ObjectType::Blob => {
+                validate_blob(hash)?;
+                Ok(None)
+            }
             _ => Err(show_unsupported_object_type_error(format!("{obj_type:?}"))),
         }
     })
@@ -665,7 +761,7 @@ async fn show_commit(
     } else {
         format!("{notes}\n")
     };
-    display_commit_info(&mut output, &commit, args, color_enabled, &notes);
+    display_commit_info(&mut output, &commit, args, color_enabled, &notes, false);
     let custom_format = args.format.is_some()
         || args
             .pretty
@@ -1014,7 +1110,8 @@ async fn show_tag_by_hash(
 async fn validate_tag_by_hash(hash: &ObjectHash, args: &ShowArgs) -> CliResult<()> {
     match tag::load_object_trait(hash).await {
         Ok(tag::TagObject::Tag(tag_obj)) => {
-            validate_object_by_hash(&tag_obj.object_hash, args).await
+            let _ = validate_object_by_hash(&tag_obj.object_hash, args).await?;
+            Ok(())
         }
         Ok(tag::TagObject::Commit(commit)) => validate_commit_output(&commit.id, args).await,
         Ok(_) => Err(show_unsupported_object_type_error("tag target")),
@@ -1064,6 +1161,10 @@ fn validate_blob(hash: &ObjectHash) -> CliResult<()> {
 
 /// Shows a file from a specific revision.
 async fn show_commit_file(rev: &str, file_path: &str) -> CliResult<String> {
+    // ADR-I1043-01: resolve `./` / `../` prefixes before loading any revision or tree.
+    let target_path = resolve_show_path_prefix(file_path, &util::cur_dir(), &util::working_dir())?;
+    let resolved_owned = target_path.to_string_lossy().replace('\\', "/");
+
     // Resolve the revision before looking up the path.
     let commit_hash = util::get_commit_base(rev)
         .await
@@ -1075,7 +1176,11 @@ async fn show_commit_file(rev: &str, file_path: &str) -> CliResult<String> {
     // ADR-LG-05 item 3: `<rev>:<dir>` renders the subtree exactly like
     // `<rev>^{tree}` does, so walk each path component and keep the object
     // mode instead of only consulting the flattened blob list.
-    let normalized = file_path.trim_end_matches('/');
+    let normalized = if resolved_owned == "." {
+        ""
+    } else {
+        resolved_owned.trim_end_matches('/')
+    };
     let mut tree_hash = commit.tree_id;
     let mut tree =
         load_object::<Tree>(&tree_hash).map_err(|e| show_object_load_error(tree_hash, e))?;
@@ -1107,7 +1212,6 @@ async fn show_commit_file(rev: &str, file_path: &str) -> CliResult<String> {
 
     // `get_plain_items` also covers the empty path (the commit's root tree).
     let items = tree.get_plain_items()?;
-    let target_path = PathBuf::from(file_path);
     if let Some((_, blob_hash)) = items.iter().find(|(path, _)| path == &target_path) {
         show_blob(blob_hash).await
     } else {
@@ -1116,6 +1220,9 @@ async fn show_commit_file(rev: &str, file_path: &str) -> CliResult<String> {
 }
 
 async fn validate_commit_file(rev: &str, file_path: &str) -> CliResult<()> {
+    // ADR-I1043-01: resolve `./` / `../` prefixes before loading any revision or tree.
+    let target_path = resolve_show_path_prefix(file_path, &util::cur_dir(), &util::working_dir())?;
+
     let commit_hash = util::get_commit_base(rev)
         .await
         .map_err(|_| show_bad_revision_error(rev))?;
@@ -1127,7 +1234,6 @@ async fn validate_commit_file(rev: &str, file_path: &str) -> CliResult<()> {
         .map_err(|e| show_object_load_error(commit.tree_id, e))?;
 
     let items = tree.get_plain_items()?;
-    let target_path = PathBuf::from(file_path);
 
     if let Some((_, blob_hash)) = items.iter().find(|(path, _)| path == &target_path) {
         validate_blob(blob_hash)
@@ -1212,6 +1318,7 @@ fn display_commit_info(
     args: &ShowArgs,
     color_enabled: bool,
     notes: &str,
+    suppress_patch: bool,
 ) {
     // `--format` is Git's alias for `--pretty` (mutually exclusive in clap).
     if let Some(pretty) = args
@@ -1236,11 +1343,12 @@ fn display_commit_info(
         };
         output.push_str(&formatter.format(commit, &ctx));
         // SA-06: `format:` has Git's separator semantics — it only ends with a
-        // newline when a patch/stat block follows; with `--no-patch` the format
-        // output is the whole payload, so no extra blank line is appended.
-        // `tformat:` and the implicit templates keep their terminating newline.
+        // newline when a patch/stat block follows; with `--no-patch` (or quiet
+        // header-only mode) the format output is the whole payload, so no extra
+        // blank line is appended. `tformat:` and the implicit templates keep
+        // their terminating newline.
         let is_format = pretty.as_str().starts_with("format:");
-        if !(is_format && args.no_patch) {
+        if !(is_format && (args.no_patch || suppress_patch)) {
             output.push('\n');
         }
         return;
@@ -1471,7 +1579,7 @@ async fn run_show(args: &ShowArgs) -> CliResult<ShowOutput> {
     if is_index_path_spec(object_ref) {
         let hash = util::resolve_object_spec_typed(object_ref)
             .await
-            .map_err(|_| show_bad_revision_error(object_ref))?;
+            .map_err(|err| map_index_spec_error(object_ref, err))?;
         return collect_object_output(&hash, &paths, path_specs.as_ref(), args).await;
     }
 
@@ -1668,6 +1776,9 @@ async fn collect_blob_output(hash: &ObjectHash) -> CliResult<ShowOutput> {
 }
 
 async fn collect_commit_file_output(rev: &str, file_path: &str) -> CliResult<ShowOutput> {
+    // ADR-I1043-01: resolve `./` / `../` prefixes before loading any revision or tree.
+    let target_path = resolve_show_path_prefix(file_path, &util::cur_dir(), &util::working_dir())?;
+
     let commit_hash = util::get_commit_base(rev)
         .await
         .map_err(|_| show_bad_revision_error(rev))?;
@@ -1676,7 +1787,6 @@ async fn collect_commit_file_output(rev: &str, file_path: &str) -> CliResult<Sho
     let tree = load_object::<Tree>(&commit.tree_id)
         .map_err(|e| show_object_load_error(commit.tree_id, e))?;
     let items = tree.get_plain_items()?;
-    let target_path = PathBuf::from(file_path);
 
     if let Some((_, blob_hash)) = items.iter().find(|(path, _)| path == &target_path) {
         collect_blob_output(blob_hash).await
@@ -2017,6 +2127,55 @@ index 1111111..2222222 100644
         assert_eq!(
             tree_item_mode_to_object_type(TreeItemMode::Commit),
             "commit"
+        );
+    }
+
+    #[test]
+    fn show_issue1043_prefix_folds_dot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let resolved =
+            resolve_show_path_prefix("./first.t", root, root).expect("./ prefix should resolve");
+        assert_eq!(resolved, PathBuf::from("first.t"));
+    }
+
+    #[test]
+    fn show_issue1043_prefix_folds_dotdot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let sub = root.join("t");
+        let resolved =
+            resolve_show_path_prefix("../first.t", &sub, root).expect("../ prefix should resolve");
+        assert_eq!(resolved, PathBuf::from("first.t"));
+    }
+
+    #[test]
+    fn show_issue1043_prefix_folds_middle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let resolved = resolve_show_path_prefix("./dir/../first.t", root, root)
+            .expect("./dir/../ should fold");
+        assert_eq!(resolved, PathBuf::from("first.t"));
+    }
+
+    #[test]
+    fn show_issue1043_prefix_literal_and_outside() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // Unprefixed middle `..` stays literal (Git parity).
+        let literal = resolve_show_path_prefix("dir/../first.t", root, root)
+            .expect("unprefixed path should stay literal");
+        assert_eq!(literal, PathBuf::from("dir/../first.t"));
+
+        // Prefixed `../` escaping repository root fails closed with CliInvalidTarget.
+        let err = resolve_show_path_prefix("../first.t", root, root)
+            .expect_err("escaping ../ must fail outside repository");
+        assert_eq!(err.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(
+            err.message().contains("is outside repository"),
+            "unexpected outside error message: {}",
+            err.message()
         );
     }
 }

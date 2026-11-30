@@ -82,3 +82,17 @@ flowchart TD
 - 2026-11-23（LS-34 / #973）：新增 `show --diff-filter`，复用 `DiffFilter::allows`；patch 经 `run_diff_for_service` 的 `--diff-filter` argv 过滤，全部文件被过滤时整条输出为空；name-status 逐条按状态过滤。回归：`show_diff_filter_selects_files`（AC1–AC4）。
 
 - 2026-11-23（SA-06 / #731）：`--pretty=format:`/`--format=format:` 采用 Git 的分隔语义——`--no-patch` 时不再无条件追加结尾换行（`format:` 模板结果即全部输出），有补丁/统计块时保留分隔换行；`tformat:`、隐式模板与命名预设保持终止换行（#731 之外的字节对照登记 `DEFER-SA-15`）。回归：`cherry_pick_empty_drop_show_message_matches_git`（AC1–AC3，`cherry-pick --empty=drop` 后 `show --no-patch --pretty=format:%B` 与 Git 字节一致）；`show_test` + `cherry_pick_test` 132/132。
+
+## Issue #1043 修订路径、Quiet 与索引契约
+
+show normalizes ./ in revision paths before the tree lookup
+
+只有 `./` 与 `../` 前缀由 `resolve_show_path_prefix` 在查树前按 `cur_dir`/`worktree` 解析；越出工作树在加载 revision/tree 前以 `LBR-CLI-003` 非零失败且 stdout 为空，未带前缀的中间 `..` 保持字面。人读（`show_commit_file`）、quiet（`validate_commit_file`）与 JSON（`collect_commit_file_output`）共用同一入口。
+
+show --quiet with --format still prints the format and suppresses the diff
+
+`--quiet` 先完成 `validate_show_quiet`（含补丁/对象校验），再仅对 commit 对象配合显式 CLI `--format`/`--pretty`/`--oneline`（含 `--pretty=medium`）渲染提交头并抑制 diff（即便叠加 `--stat`/`--name-only`/`--name-status`/`--raw`/`--patch-with-stat` 也只输出提交头，登记为与 Git 的有意差异）。裸 `--quiet`、仅配置 `format.pretty` 以及附注标签、树、blob 均输出空 stdout。
+
+show :path reads the index blob
+
+人读、quiet 与 JSON 三条路径共用 `map_index_spec_error`：`InvalidReference` 保持原文映射 `LBR-CLI-003`（不再改写为 `bad revision`）；`ReadFailure`（含截断或损坏的 `.libra/index` 加载失败）映射 `LBR-IO-001`（不宣称该路径返回 `LBR-REPO-002`）；`CorruptReference` 映射 `LBR-REPO-002`。

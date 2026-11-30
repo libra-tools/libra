@@ -12,6 +12,7 @@ libra checkout -b <name> [<start-point>]
 libra checkout -B <name> [<start-point>]
 libra checkout --orphan <name>
 libra checkout [<tree-ish>] [--] <pathspec>...
+libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 ```
 
 ## Description
@@ -67,6 +68,7 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | | `--ignore-other-worktrees` | | Accepted for CLI compatibility, but **does NOT** bypass Libra's other-worktree safety guard (intentionally-different from Git): Libra never allows the same shared branch checked out in two worktrees. It is a silent no-op in a single-worktree repo; against a real collision the checkout is still refused. |
 | | `--no-progress` | | Do not show a progress meter. Accepted as a no-op: Libra's checkout never renders a progress meter. |
 | | `--no-overlay` | | Do not check out paths in overlay mode (paths missing from the source are still removed). Accepted as a no-op: Libra's checkout is never in overlay mode, matching the Git default. (Git's `--overlay` is not implemented.) |
+| `-p` | `--patch` | | Interactively select hunks to check out (`checkout -p`). Without `<tree-ish>`, restores selected hunks from the index to the worktree only; with `<tree-ish>` (including `HEAD` or another commit), updates both index and worktree. Mutually exclusive with `-b`, `-B`, and `--orphan` (`LBR-CLI-002`). |
 | | `[<tree-ish>] [--] <pathspec>...` | positional | Restore paths with shared pathspec magic. Without `<tree-ish>`, restores the worktree from the index. With `<tree-ish>`, restores both index and worktree from that source. The `--` separator is optional; `--` forces path meaning when the token also names a branch. |
 
 ### Flag examples

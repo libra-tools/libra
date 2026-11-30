@@ -91,4 +91,5 @@ flowchart TD
 - 2026-11-13（#478 LG-15，ADR-LG-08 第 1 条）：`-e`/位置模式 + `--and`/`--or`/`--not`/`(` `)` 组成表达式（`ExprToken` 扫描 argv 保序，递归下降解析；优先级 `--not` > `--and` > `--or`，相邻操作数隐式 `--or`；`(`/`)` 从 pathspec 中剔除；`-f` 文件模式退化为隐式 OR）；每个输出行按表达式求值，`-v` 仍否定整体；语法错误为 `LBR-CLI-002` 且零输出。测试：`test_grep_boolean_expressions_matrix`（O1–O4/O6、t7810:715/:736）、`command::grep` 25/25。
 
 - 2026-11-13（#478 LG-16，ADR-LG-08 第 2–4 条）：新增 `src/utils/funcname.rs`（默认规则「以字母/`_`/`$` 开头」+ `.gitattributes` `diff=<driver>` 的 `diff.<driver>.xfuncname`/`funcname`）；`-p` 在匹配前输出最近函数头（`path=header`），`-W` 输出完整函数范围（`=`/`-`/`:` 前缀），`-<n>` 等价 `-C <n>`（按 argv 后者生效）；`diff` 的 hunk 头复用同一规则追加函数后缀。测试：`test_grep_function_and_numeric_context_matrix`（X1–X4）、`test_diff_hunk_header_function_context`（X5）、`utils::funcname` 单测。
+- 2026-11-30（#535 GP-03，ADR-GP-05）：`expr::eval_expression_with_columns` 在 `--column` 时关闭 AND/OR 短路并维护偶数层正列 `col` 与奇数层反列 `icol`（选中行按是否 `-v` 取 `col`/`icol` 默认 1，后文上下文行在有匹配列时输出列号，前文上下文与函数头不带列号，`GrepMatch.column` 在 JSON 输出同步）；新增共享命中片段选择器 `find_line_match_fragments`（最左、同起点最长、非重叠、遇零宽命中即止），统一驱动 `-o`（含 `--column` 实际 1-based 起点）与着色高亮；`-b` 保持现有 0-based 最小起点规则不变。测试：`gp03_*` 23 个集成门与 `gp03_gate_set`。
 

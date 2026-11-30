@@ -259,7 +259,7 @@ Libra 的命令行接口基于以下原则设计：
 1. **在合理处保持 Git 兼容** — 大多数命令复用 Git 的标志名和行为，让既有肌肉记忆可以直接迁移。
 2. **结构化输出是一等能力** — `--json` 和 `--machine` 是全局标志，并且随着每个命令表面现代化逐步启用结构化输出。各命令页面会记录当前稳定的机器可读契约。
 3. **SQLite 优先于扁平文件** — Refs、config 和 metadata 存储在 SQLite 中，以获得事务一致性和原子更新。
-4. **默认安全** — 默认启用 vault-backed signing 和 secret encryption，而不是要求用户显式选择。
+4. **默认安全** — 开箱提供 vault-backed secret encryption 与预置的仓库 PGP 密钥（提交签名按需通过 `-S`/`--gpg-sign`、`commit.gpgSign=true` 或 `vault.signing=true` 开启，与 Git 默认不签名对齐）。
 5. **显式优先于隐式** — `clean` 等命令要求 `-f` 或 `-n`；`status --exit-code` 是显式 opt-in，而不是 Git 中含糊的退出码行为。
 6. **可操作的错误** — 每个错误都包含稳定代码（`LBR-*`）、人类可读消息和解决提示。
 7. **AI 原生开发** — 外部 Agent 捕获（`libra agent`）把 Claude/Codex/OpenCode 会话观测为版本化 checkpoint；只读 `review` / `investigate` 运行受监督的 agent（`libra code` Web UI 已于 0.23.0 移除）。

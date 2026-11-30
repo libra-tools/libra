@@ -731,6 +731,9 @@ enum ResetError {
     #[error("cannot read core.bare to classify this repository: {0}")]
     CoreBareRead(String),
 
+    #[error("Cannot do a {0} reset in the middle of a merge.")]
+    MiddleOfMerge(&'static str),
+
     #[error("{primary}; rollback failed: {rollback}")]
     Rollback {
         primary: Box<ResetError>,
@@ -772,6 +775,7 @@ impl ResetError {
             Self::MixedInBare => StableErrorCode::RepoStateInvalid,
             Self::InvalidCoreBare(_) => StableErrorCode::CliInvalidArguments,
             Self::CoreBareRead(_) => StableErrorCode::IoReadFailed,
+            Self::MiddleOfMerge(_) => StableErrorCode::RepoStateInvalid,
             Self::Rollback { primary, .. } => primary.stable_code(),
         }
     }
@@ -832,7 +836,8 @@ impl ResetError {
             | Self::WorkTreeRequired
             | Self::MixedInBare
             | Self::InvalidCoreBare(_)
-            | Self::CoreBareRead(_) => None,
+            | Self::CoreBareRead(_)
+            | Self::MiddleOfMerge(_) => None,
             Self::Rollback { primary, .. } => primary.hint(),
         }
     }
@@ -1039,6 +1044,7 @@ async fn run_reset(
 
     let target_commit_id = resolve_commit(&request.target).await?;
     reject_bare_repository_for_mode(mode).await?;
+    reject_middle_of_merge_for_mode(mode)?;
 
     // ADR-HF-03 items 1, 4 and 5 (#477 HF-01): a user-invoked reset without
     // pathspecs concludes a stopped cherry-pick/revert. The state is snapshotted
@@ -1489,6 +1495,43 @@ struct IndexSnapshot {
     bytes: Vec<u8>,
 }
 
+fn merge_state_probe_failpoint() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var_os("LIBRA_TEST").is_some()
+            && std::env::var_os("LIBRA_TEST_RESET_FAIL_MERGE_STATE_PROBE").is_some()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// Refuse whole-tree `--soft` and `--keep` resets while a merge is in progress
+/// or the index contains unmerged entries (RS-03 / ADR-RS-04 / Git
+/// `die_if_unmerged_cache`).
+fn reject_middle_of_merge_for_mode(mode: ResetMode) -> Result<(), ResetError> {
+    if !matches!(mode, ResetMode::Soft | ResetMode::Keep) {
+        return Ok(());
+    }
+    if merge_state_probe_failpoint() {
+        return Err(ResetError::WorktreeRead(
+            "test-injected merge-state probe failure".to_string(),
+        ));
+    }
+    let in_merge = crate::command::merge::merge_in_progress().map_err(ResetError::WorktreeRead)?;
+    if in_merge {
+        return Err(ResetError::MiddleOfMerge(mode.as_str()));
+    }
+    let index =
+        Index::load(path::index()).map_err(|error| ResetError::IndexLoad(error.to_string()))?;
+    if !unmerged_paths(&index).is_empty() {
+        return Err(ResetError::MiddleOfMerge(mode.as_str()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 #[derive(Debug)]
 enum WorktreeSnapshotKind {
     Missing,
@@ -1499,6 +1542,7 @@ enum WorktreeSnapshotKind {
     Tracked(ResetIndexValue),
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct WorktreePathSnapshot {
     path: PathBuf,
@@ -1780,6 +1824,7 @@ fn capture_index_snapshot() -> Result<IndexSnapshot, ResetError> {
     }
 }
 
+#[cfg(test)]
 fn capture_worktree_snapshot(
     relative_path: &Path,
     original_value: Option<ResetIndexValue>,
@@ -1877,12 +1922,6 @@ fn write_guarded_worktree_value(
     }
     let mode = index_mode_to_tree_mode(value.mode)?;
     write_worktree_entry(&full_path, mode, &blob.data)
-}
-
-fn apply_guarded_worktree_updates(
-    updates: &[(PathBuf, Option<ResetIndexValue>)],
-) -> Result<ResetStats, ResetError> {
-    apply_guarded_worktree_updates_with_snapshot(updates, None)
 }
 
 fn apply_guarded_worktree_updates_with_snapshot(
@@ -1992,6 +2031,7 @@ fn restore_index_snapshot(snapshot: &IndexSnapshot) -> Result<(), ResetError> {
     }
 }
 
+#[cfg(test)]
 fn restore_worktree_snapshots(snapshots: &[WorktreePathSnapshot]) -> Result<(), ResetError> {
     let mut ordered: Vec<_> = snapshots.iter().collect();
     ordered.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.path.components().count()));
@@ -2104,12 +2144,25 @@ fn maybe_inject_merge_apply_failure() -> Result<(), ResetError> {
     Ok(())
 }
 
-fn rollback_merge_side_effects(
+fn maybe_inject_keep_apply_failure() -> Result<(), ResetError> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("LIBRA_TEST").is_some()
+        && std::env::var_os("LIBRA_TEST_RESET_FAIL_AFTER_KEEP_WORKTREE").is_some()
+    {
+        return Err(ResetError::WorktreeRestore(
+            "test-injected keep failure after worktree updates".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn rollback_guarded_side_effects(
+    mode: ResetMode,
     worktree_snapshot: &HardWorktreeSnapshot,
     index_snapshot: &IndexSnapshot,
     index_written: bool,
 ) -> Result<(), ResetError> {
-    maybe_inject_rollback_failure(ResetMode::Merge)?;
+    maybe_inject_rollback_failure(mode)?;
     let worktree_rollback = worktree_snapshot.restore();
     let index_rollback = if index_written {
         restore_index_snapshot(index_snapshot)
@@ -2155,8 +2208,12 @@ where
     let stats = match apply_result {
         Ok(stats) => stats,
         Err(error) => {
-            let rollback =
-                rollback_merge_side_effects(&worktree_snapshot, &index_snapshot, index_written);
+            let rollback = rollback_guarded_side_effects(
+                ResetMode::Merge,
+                &worktree_snapshot,
+                &index_snapshot,
+                index_written,
+            );
             return Err(merge_reset_failure(error, rollback));
         }
     };
@@ -2170,7 +2227,92 @@ where
         )
         .await
     {
-        let rollback = rollback_merge_side_effects(&worktree_snapshot, &index_snapshot, true);
+        let rollback = rollback_guarded_side_effects(
+            ResetMode::Merge,
+            &worktree_snapshot,
+            &index_snapshot,
+            true,
+        );
+        return Err(merge_reset_failure(error, rollback));
+    }
+    Ok(stats)
+}
+
+async fn perform_keep_reset_with_hook<F>(
+    target_commit_id: ObjectHash,
+    old_oid: ObjectHash,
+    current_head_state: Option<Head>,
+    target_ref_str: &str,
+    post_worktree_check: F,
+) -> Result<ResetStats, ResetError>
+where
+    F: FnOnce() -> Result<(), ResetError>,
+{
+    let current_index =
+        Index::load(path::index()).map_err(|error| ResetError::IndexLoad(error.to_string()))?;
+    let head_index = index_for_commit(&old_oid)?;
+    let target_index = index_for_commit(&target_commit_id)?;
+    let mut plan =
+        build_guarded_reset_plan(ResetMode::Keep, &current_index, &head_index, target_index)?;
+    let index_snapshot = capture_index_snapshot()?;
+    let index_file_mtime = fs::metadata(path::index())
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    let file_mode = crate::internal::config::core_file_mode()
+        .await
+        .unwrap_or(true);
+    let mut worktree_snapshot =
+        HardWorktreeSnapshot::capture_guarded_updates(&plan.worktree_updates)?;
+
+    let mut index_written = false;
+    let apply_result = (|| {
+        let stats = apply_guarded_worktree_updates_with_snapshot(
+            &plan.worktree_updates,
+            Some(&mut worktree_snapshot),
+        )?;
+        crate::command::refresh::refresh_unchanged_tracked(
+            &mut plan.target_index,
+            None,
+            &[],
+            &util::working_dir(),
+            file_mode,
+            index_file_mtime,
+        );
+        post_worktree_check()?;
+        index_written = true;
+        plan.target_index
+            .save(path::index())
+            .map_err(|error| ResetError::IndexSave(error.to_string()))?;
+        Ok(stats)
+    })();
+    let stats = match apply_result {
+        Ok(stats) => stats,
+        Err(error) => {
+            let rollback = rollback_guarded_side_effects(
+                ResetMode::Keep,
+                &worktree_snapshot,
+                &index_snapshot,
+                index_written,
+            );
+            return Err(merge_reset_failure(error, rollback));
+        }
+    };
+
+    if let Some(current_head_state) = current_head_state
+        && let Err(error) = update_reset_reference(
+            current_head_state,
+            old_oid,
+            target_commit_id,
+            target_ref_str,
+        )
+        .await
+    {
+        let rollback = rollback_guarded_side_effects(
+            ResetMode::Keep,
+            &worktree_snapshot,
+            &index_snapshot,
+            true,
+        );
         return Err(merge_reset_failure(error, rollback));
     }
     Ok(stats)
@@ -2193,51 +2335,14 @@ async fn perform_guarded_reset(
         )
         .await;
     }
-
-    let current_index =
-        Index::load(path::index()).map_err(|error| ResetError::IndexLoad(error.to_string()))?;
-    let head_index = index_for_commit(&old_oid)?;
-    let target_index = index_for_commit(&target_commit_id)?;
-    let plan = build_guarded_reset_plan(mode, &current_index, &head_index, target_index)?;
-    let index_snapshot = capture_index_snapshot()?;
-    let current_values = stage_zero_values(&current_index)?;
-    let worktree_snapshots = plan
-        .worktree_updates
-        .iter()
-        .map(|(path, _)| capture_worktree_snapshot(path, current_values.get(path).copied()))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let apply_result = (|| {
-        plan.target_index
-            .save(path::index())
-            .map_err(|error| ResetError::IndexSave(error.to_string()))?;
-        apply_guarded_worktree_updates(&plan.worktree_updates)
-    })();
-    let stats = match apply_result {
-        Ok(stats) => stats,
-        Err(error) => {
-            let worktree_rollback = restore_worktree_snapshots(&worktree_snapshots);
-            let index_rollback = restore_index_snapshot(&index_snapshot);
-            let rollback = worktree_rollback.and(index_rollback);
-            return Err(merge_reset_failure(error, rollback));
-        }
-    };
-
-    if let Some(current_head_state) = current_head_state
-        && let Err(error) = update_reset_reference(
-            current_head_state,
-            old_oid,
-            target_commit_id,
-            target_ref_str,
-        )
-        .await
-    {
-        let worktree_rollback = restore_worktree_snapshots(&worktree_snapshots);
-        let index_rollback = restore_index_snapshot(&index_snapshot);
-        let rollback = worktree_rollback.and(index_rollback);
-        return Err(merge_reset_failure(error, rollback));
-    }
-    Ok(stats)
+    perform_keep_reset_with_hook(
+        target_commit_id,
+        old_oid,
+        current_head_state,
+        target_ref_str,
+        maybe_inject_keep_apply_failure,
+    )
+    .await
 }
 
 /// Perform the actual reset operation based on the specified mode.
@@ -4187,6 +4292,14 @@ mod tests {
             ResetError::CoreBareRead("io failure".to_string()).to_string(),
             "cannot read core.bare to classify this repository: io failure",
         );
+        assert_eq!(
+            ResetError::MiddleOfMerge("soft").to_string(),
+            "Cannot do a soft reset in the middle of a merge.",
+        );
+        assert_eq!(
+            ResetError::MiddleOfMerge("keep").to_string(),
+            "Cannot do a keep reset in the middle of a merge.",
+        );
         // ObjectLoad — three structured fields.
         assert_eq!(
             ResetError::ObjectLoad {
@@ -4344,6 +4457,10 @@ mod tests {
         assert_eq!(
             ResetError::CoreBareRead("ignored".to_string()).stable_code(),
             StableErrorCode::IoReadFailed,
+        );
+        assert_eq!(
+            ResetError::MiddleOfMerge("soft").stable_code(),
+            StableErrorCode::RepoStateInvalid,
         );
         // Rollback delegates to its primary error's stable_code via
         // recursion; pinning the delegation surfaces a future change
@@ -5144,5 +5261,101 @@ mod tests {
             read_err.message(),
             "cannot read core.bare to classify this repository: test-injected core.bare read failure"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn keep_defers_index_save_until_after_refresh() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("file.txt", b"v1\n").expect("write v1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        fs::write("file.txt", b"v2\n").expect("write v2");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        let reset_back =
+            ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        execute_safe(reset_back, &OutputConfig::default())
+            .await
+            .expect("reset back to commit1");
+
+        let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+        let head_state = Some(Head::current().await);
+        let mut saw_post_worktree_check = false;
+
+        let stats = perform_keep_reset_with_hook(
+            commit2,
+            commit1,
+            head_state,
+            &commit2.to_string(),
+            || {
+                saw_post_worktree_check = true;
+                // Worktree has already been updated, but index.save() must still be deferred.
+                assert_eq!(
+                    fs::read("file.txt").expect("read updated file.txt during check"),
+                    b"v2\n"
+                );
+                assert_eq!(
+                    fs::read(path::index()).expect("read index during post-worktree check"),
+                    pre_index,
+                    "Keep must defer index.save() until after worktree/refresh checks complete"
+                );
+                Ok(())
+            },
+        )
+        .await
+        .expect("keep reset should succeed");
+
+        assert!(saw_post_worktree_check);
+        assert_eq!(stats.files_restored, 1);
+        assert_eq!(Head::current_commit().await, Some(commit2));
+        assert_ne!(
+            fs::read(path::index()).expect("read post-keep index"),
+            pre_index,
+            "index.save() should persist updated index after checks complete"
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn keep_rollback_failure_returns_rollback_error() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("file.txt", b"v1\n").expect("write v1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        fs::write("file.txt", b"v2\n").expect("write v2");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        let reset_back =
+            ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        execute_safe(reset_back, &OutputConfig::default())
+            .await
+            .expect("reset back to commit1");
+
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_rollback = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_ROLLBACK", "keep");
+        let _env_apply = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_AFTER_KEEP_WORKTREE", "1");
+
+        let head_state = Some(Head::current().await);
+        let err = perform_guarded_reset(
+            commit2,
+            commit1,
+            head_state,
+            ResetMode::Keep,
+            &commit2.to_string(),
+        )
+        .await
+        .expect_err("keep rollback failure should return ResetError::Rollback");
+
+        assert!(
+            matches!(err, ResetError::Rollback { .. }),
+            "expected ResetError::Rollback, got {err:?}"
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
     }
 }

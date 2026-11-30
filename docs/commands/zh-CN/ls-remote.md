@@ -86,7 +86,8 @@ HTTP(S) 发现也可在本地 Libra 仓库外执行：没有仓库配置时使�
 | 仓库/配置读取失败 | `LBR-IO-001` | 128 | -- |
 | 找不到具名远程、URL 无效或不受支持，或 ref pattern 无效 | `LBR-CLI-003` | 129 | 使用 `libra remote -v` 检查已配置的远程 |
 | 不支持的排序键 | `LBR-CLI-002` | 129 | 使用 `--sort=refname` 或 `--sort=version:refname` |
-| 网络 URL 使用 `--upload-pack` | `LBR-CLI-002` | 129 | `--upload-pack` 仅支持本地路径或 `file://` 仓库 |
+| 网络 URL、bundle 文件、空路径或以 `-` 开头的 `--upload-pack` 程序路径 | `LBR-CLI-002` | 129 | `--upload-pack` 仅支持本地路径或 `file://` 仓库，且启动前拒绝 `-` 开头程序路径 |
+| `--upload-pack` 程序缺失或 helper 非 0 退出 | `LBR-NET-001` | 128 | 检查可执行程序路径与退出状态 |
 | 其它远端认证或授权拒绝 | `LBR-AUTH-002` | 128 | 检查 SSH key / HTTP 凭据与仓库权限 |
 | discovery 期间 SSH 公钥拒绝 | `LBR-AUTH-002` | 128 | 检查实际选择的密钥、SSH agent 与仓库权限；参阅 [SSH 设置指南](https://libra.tools/en/docs/getting-started/ssh) |
 | 网络或传输失败 | `LBR-NET-001` | 128 | 检查远程 URL 与网络连接 |
@@ -102,9 +103,11 @@ HTTP(S) 发现也可在本地 Libra 仓库外执行：没有仓库配置时使�
 - `ls-remote` 只执行协议发现（对本地 Git 仓库等价于 `git-upload-pack --advertise-refs`）。
 - 它不会写入对象、远程跟踪引用、配置或工作树文件。
 - `--heads` 和 `--tags` 可以组合使用，以同时显示分支和标签引用，同时排除 `HEAD`。
-- `--upload-pack=<program>` 仅对本地路径或 `file://` 仓库生效（网络 URL 以 `LBR-CLI-002` 退出 `129`）。Libra 直接以参数向量 `[<program>, <绝对仓库路径>]` 启动程序，不经 shell（与 Git 经 shell 执行 `<prog> '<path>'` 不同），并先向子进程 stdin 写入 `0000` flush 且关闭 stdin 再读取广告（与 Git 读完广告再写 flush 的顺序不同）；广告上限 16 MiB（`16777216` 字节），超限或坏 pkt-line 以 `LBR-NET-002` 退出 `128`。
+- `--upload-pack=<program>` 仅对本地路径或 `file://` 仓库生效（网络 URL 如 `https://`、`ssh://` 与 bundle 文件以 `LBR-CLI-002` 退出 `129`）。Libra 直接以参数向量 `[<program>, <绝对仓库路径>]` 启动程序，不经 shell（shell 元字符按字面量对待；与 Git 经 shell 执行 `<prog> '<path>'` 不同），并先向子进程 stdin 写入 `0000` flush 且关闭 stdin 再读取广告（与 Git 读完广告再写 flush 的顺序不同）；广告上限 16 MiB（`16777216` 字节），超限或坏 pkt-line 以 `LBR-NET-002` 退出 `128`，程序不存在或 helper 非 0 退出以 `LBR-NET-001` 退出 `128`，以 `-` 开头的程序路径在启动前以 `LBR-CLI-002` 退出 `129`。与 Git 的两处有意差异：Git 的 `connect.c` 仅拒绝 `-` 开头的仓库路径而不检查 `--upload-pack` 程序路径；当 helper 输出完整广告后非 0 退出时，Git 在 `disconnect_git` 中丢弃返回值并退出 `0`，而 Libra 退出 `128`。
 
 upload-pack is a program path plus the resolved repository, not a shell command
+
+upload-pack failures exit 128 and a program path starting with a dash is rejected
 
 ## 畸形 HTTP(S) discovery 响应
 

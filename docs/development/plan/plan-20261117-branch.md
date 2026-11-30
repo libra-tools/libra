@@ -535,7 +535,7 @@
 ### Task BR-04: 修复 `--set-upstream-to` 支持 `refs/heads/<branch>` 并核对自追踪警告（#681）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30T20:44:54Z Wave-E E1：`resolve_upstream_spec` 支持剥离 `refs/heads/` 解析为本地上游分支并沿用既有自追踪警告与零写入路径；扩展 `resolve_upstream_spec_prefers_remote_then_local` 与 `set_upstream_impl_warns_on_self_upstream` 单元测试；新增双后端 SNAP 集成测试 `set_upstream_refs_heads`（AC1–AC6）；更新 EN/zh-CN/dev `branch.md`。验证：SQLite `branch_test` 66/66、Redb `branch_test` 65/65（1 项为 `#[cfg(feature = "storage-sqlite")]`）、`--lib` 88/88（SQLite & Redb）、`rustfmt +nightly --edition 2024 --check` 通过、`clippy -D warnings`（SQLite）与 `--no-deps`（Redb）0 告警。`COMPATIBILITY.md`、`plan-status.md` 与 `../libra-backend/.../branch.en.md` 交由协调器统一收口。）
 **Description:** 解决 Issue #681：`resolve_upstream_spec` 支持 `refs/heads/<branch>` 作为上游本地分支引用，并确保自追踪时输出 `not setting branch '<b>' as its own upstream` 警告而不写入配置。
 **Out of scope:** `--unset-upstream` 无上游报错（由 `BR-05` 承接）。
 **Current evidence:**
@@ -544,13 +544,13 @@
 | `resolve_upstream_spec` 仅剥离 `refs/remotes/`，未剥离 `refs/heads/` | `src/command/branch.rs:1400-1432` |
 | `set_upstream_impl` 自追踪分支检查需覆盖 `refs/heads/<self>` 入口 | `src/command/branch.rs:1507-1510` |
 **Acceptance criteria:**
-- [ ] 当前分支 `main` 上 `libra branch --set-upstream-to=refs/heads/other` 后 `branch.main.remote` 的值为 `.`（执行条件：退出码 0）。
-- [ ] 同一命令后 `branch.main.merge` 的值为 `refs/heads/other`。
-- [ ] `libra branch --set-upstream-to=refs/heads/main`（指向自身）的 stderr 含 `warning: not setting branch 'main' as its own upstream`（执行条件：退出码 0）（pinned Git 实测同为退出 0 + 同文案）。
-- [ ] `libra branch --set-upstream-to=main`（短名指向自身）的 stderr 含同一警告（执行条件：退出码 0）。
-- [ ] AC3 命令执行前后 SNAP 相等（不写入任何配置，预置值保持）。
-- [ ] AC4 命令执行前后 SNAP 相等。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 当前分支 `main` 上 `libra branch --set-upstream-to=refs/heads/other` 后 `branch.main.remote` 的值为 `.`（执行条件：退出码 0）。
+- [x] 同一命令后 `branch.main.merge` 的值为 `refs/heads/other`。
+- [x] `libra branch --set-upstream-to=refs/heads/main`（指向自身）的 stderr 含 `warning: not setting branch 'main' as its own upstream`（执行条件：退出码 0）（pinned Git 实测同为退出 0 + 同文案）。
+- [x] `libra branch --set-upstream-to=main`（短名指向自身）的 stderr 含同一警告（执行条件：退出码 0）。
+- [x] AC3 命令执行前后 SNAP 相等（不写入任何配置，预置值保持）。
+- [x] AC4 命令执行前后 SNAP 相等。
+- [x] 仓库内 EN/zh-CN/dev `branch.md` 已更新并验收；`COMPATIBILITY.md` 与网站 `branch.en.md` 交由协调器同步。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；分支 `main`（当前）与 `other`。AC3–AC6 在先以 `libra config branch.main.remote origin`、`libra config branch.main.merge refs/heads/keep` 预置配置的仓库执行；AC1、AC2 另建同形仓库（无预置）。
 - AC1、AC2 → `command::branch_test::set_upstream_refs_heads`：运行命令后以 `libra config get branch.main.remote` / `libra config get branch.main.merge` 读取；判据分别等于 `.` 与 `refs/heads/other`。
@@ -558,8 +558,8 @@
 - AC5、AC6 → 同一用例：对应命令前后各取 SNAP；判据两次 SNAP 相等。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::set_upstream_refs_heads)'`（卡特有用例，new；覆盖 AC1–AC6）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::set_upstream_refs_heads)'`（SQLite & Redb 通过；覆盖 AC1–AC6）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（SQLite & Redb 通过）
 **Full-suite trigger:** T-1: 本卡 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13；C 组第④步在 bump 后跑双环境完整 nextest）（执行阶段只跑本卡 focused 测试）
 **Dependencies:** BR-03, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A

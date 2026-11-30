@@ -1598,7 +1598,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-08: `libra rebase -f` / `--force-rebase`（#780）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30T20:44:54Z Wave-E E1：`RebaseArgs` 新增 `-f`/`--force-rebase` 并贯穿 `run_rebase_start` → `continue_replay` → `replay_commit_with_unified_merge`，同时绕过「已是最新」短路与未变更 pick 复用短路，确保经签名出口重新生成提交；新增 `rebase_force_rebase_signed_openpgp_tc0911`（AC1–AC4）与 `rebase_force_rebase_long_form_replays_up_to_date_branch`（AC5–AC8）；更新 EN/zh-CN/dev `rebase.md` 与 `REBASE_EXAMPLES`。验证：SQLite `rebase_test` 99/99、Redb `rebase_test` 99/99、`--lib` 88/88（SQLite & Redb）、`compat_help_examples_banner` + `compat_command_docs_examples_section` 通过、`rustfmt +nightly --edition 2024 --check` 通过、`clippy -D warnings`（SQLite）与 `--no-deps`（Redb）0 告警。`COMPATIBILITY.md`、`plan-status.md` 与 `$LIBRA_BACKEND/.../rebase.en.md` 交由协调器统一收口。）
 **Description:** 已拆出 `SA-08a`（`SA-08a` 又拆出 `SA-08b`、`SA-08g`、`SA-08h`、`SA-08j`，`SA-08b` 又拆出 `SA-08m`），六者经 `REL-SA-01` 发布。在 `RebaseArgs` 新增 `-f`/`--force-rebase`（同一 clap 参数的短、长形式）：当前分支已是上游后代（现有「已是最新」短路）时仍逐个重放（经签名出口），使 `t7510#2`（`TC-0911`）的 `rebase -f HEAD^^` 在 `commit.gpgSign=true` 下生成重签的 `sixth-signed`、`seventh-signed`（#780 验收项 1、2）。R43 按用户 2026-11-19 05:17:51 UTC 决定收窄到 #780 的验收项：`-f` 与 `--onto`（`TC-2289` 的 merge 后端形态）、`--force-rebase --autosquash`（`TC-2488`）、`gpg.format=ssh`（`TC-0931`、`TC-2974`）及 `t7030#2`（`TC-2972`）的组合沿用既有路径，其专项验收登记 `DEFER-SA-19`；Libra 无 apply 后端：`--apply` 仍按现有诊断以 `LBR-UNSUPPORTED` 拒绝（`DEFER-SA-03`）。
 **Out of scope:** 签名出口、SSH 格式、重放后改写与签名失败恢复（由 `SA-08a`、`SA-08b`、`SA-08m`、`SA-08g`、`SA-08h`、`SA-08j` 经 `REL-SA-01` 承接）；`-f` 与 `--onto`/`--autosquash`/SSH 签名组合的专项验收（`DEFER-SA-19`）；`-r`/`-s recursive`（`DEFER-SA-02`）；apply 后端（`--apply`）、`--show-current-patch` 与 `backup-git-rebase-todo`（`DEFER-SA-03`）。
 
@@ -1612,22 +1612,22 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；AC1–AC4 的 fixture 为 `t7510#2` 形态：vault OpenPGP，`commit.gpgSign=false` 下依次提交 `sixth`、`seventh`（均无签名、`HEAD^^` 是二者的上游，分支相对 `HEAD^^` 已是最新）后设 `commit.gpgSign=true`；AC5–AC8 的 fixture：分支已是上游后代（`<upstream>` 之上恰有 2 个提交 `F1`、`F2`），运行时 `GIT_COMMITTER_DATE` 与原提交不同）
 
-- [ ] AC1：`t7510#2`（`TC-0911`）`libra rebase -f HEAD^^` exit 0（#780 验收项 1）。
-- [ ] AC2：AC1 之后 `libra rev-list --reverse HEAD^^..HEAD` 的树序列等于 `sixth`、`seventh` 的树序列（含个数相同；`sixth-signed`、`seventh-signed` 是这两个提交的重放结果）。
-- [ ] AC3：AC1 之后 `HEAD^`（`sixth-signed`）：在以该提交父为起点的临时分支上 `libra merge --ff-only --verify-signatures <提交>` exit 0（原提交无签名，故同时证明已重放）。
-- [ ] AC4：AC1 之后 `HEAD`（`seventh-signed`）：在以该提交父为起点的临时分支上 `libra merge --ff-only --verify-signatures <提交>` exit 0。
-- [ ] AC5：长形式 `libra rebase --force-rebase <upstream>` exit 0。
-- [ ] AC6：AC5 之后 `libra rev-list --reverse <upstream>..HEAD` 列出的每个提交的 OID 都不同于原分支同位置的提交（长形式在「已是最新」路径上同样强制重放）。
-- [ ] AC7：AC5 之后该列表的树序列等于 `F1`、`F2` 的树序列（含个数相同，排除空列表或丢提交时 AC6 的空真）。
-- [ ] AC8：AC5 之后该列表构成以 `<upstream>` 为起点的单父线性链。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：逐文件按「文档与网站验收命令」第 1（含 1d）、2、3 步交付验收（无需改动的文件按第 1a 步的无变化路径记录）。
+- [x] AC1：`t7510#2`（`TC-0911`）`libra rebase -f HEAD^^` exit 0（#780 验收项 1）。
+- [x] AC2：AC1 之后 `libra rev-list --reverse HEAD^^..HEAD` 的树序列等于 `sixth`、`seventh` 的树序列（含个数相同；`sixth-signed`、`seventh-signed` 是这两个提交的重放结果）。
+- [x] AC3：AC1 之后 `HEAD^`（`sixth-signed`）：在以该提交父为起点的临时分支上 `libra merge --ff-only --verify-signatures <提交>` exit 0（原提交无签名，故同时证明已重放）。
+- [x] AC4：AC1 之后 `HEAD`（`seventh-signed`）：在以该提交父为起点的临时分支上 `libra merge --ff-only --verify-signatures <提交>` exit 0。
+- [x] AC5：长形式 `libra rebase --force-rebase <upstream>` exit 0。
+- [x] AC6：AC5 之后 `libra rev-list --reverse <upstream>..HEAD` 列出的每个提交的 OID 都不同于原分支同位置的提交（长形式在「已是最新」路径上同样强制重放）。
+- [x] AC7：AC5 之后该列表的树序列等于 `F1`、`F2` 的树序列（含个数相同，排除空列表或丢提交时 AC6 的空真）。
+- [x] AC8：AC5 之后该列表构成以 `<upstream>` 为起点的单父线性链。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库内 EN/zh-CN/dev `rebase.md` 已更新并验收；`COMPATIBILITY.md` 与网站 `rebase.en.md` 交由协调器同步。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的错误类，也没有失败路径（`--apply` 的既有 `LBR-UNSUPPORTED` 拒绝不变）。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_force_rebase_signed_openpgp_tc0911)'`（new；AC1–AC4）
-- [ ] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_force_rebase_long_form_replays_up_to_date_branch)'`（new；AC5–AC8）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_force_rebase_signed_openpgp_tc0911)'`（SQLite & Redb 通过；AC1–AC4）
+- [x] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_force_rebase_long_form_replays_up_to_date_branch)'`（SQLite & Redb 通过；AC5–AC8）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::rebase_test::/) | test(/^command::rebase_interactive_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_noninteractive_history_controls`。
 **D 组:** 「发布分组与并发窗口」的 D 组登记表 D1–D6。

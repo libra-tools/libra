@@ -12,7 +12,7 @@ libra completions <shell>
 
 ## 说明
 
-`completions` 将请求 shell 的静态 AOT completion 脚本打印到 stdout。脚本通过静态补全元数据边界（`src/internal/completion/`）直接基于 Libra 当前编译的 clap 命令树生成，因此所有公开命令路径、嵌套子命令、标志、可见别名、按特性编译的命令以及编译期固定可选值（如 `--conflict`、`--algorithm`、`--object-format`、`--type`、`--profile`、`--state` 与受支持的 agent 名称）都与当前构建完全一致，且不会维护第二套解析器或收紧开放式字符串参数的运行时解析。密钥参数与新建名称参数不会附加枚举候选项。（`bash`、`zsh`、`fish` 直接输出静态选项值表；`clap_complete` 的 `powershell` 与 `elvish` AOT 脚本输出子命令与标志名。）
+`completions` 将请求 shell 的静态 AOT completion 脚本打印到 stdout。脚本通过静态补全元数据边界（`src/internal/completion/`）直接基于 Libra 当前编译的 clap 命令树生成，因此所有公开命令路径、嵌套子命令、标志、可见别名、按特性编译的命令、编译期固定可选值（如 `--conflict`、`--algorithm`、`--object-format`、`--type`、`--profile`、`--state` 与受支持的 agent 名称）以及静态文件/目录路径提示（覆盖核心工作区、底层 plumbing 与 Libra 扩展命令）都与当前构建完全一致，且不会维护第二套解析器或收紧开放式字符串参数的运行时解析。密钥参数与新建名称参数不会附加枚举候选项，revision 与自由文本参数不会获得纯路径提示，静态路径提示也不宣称 Git index 感知过滤或仓库对象发现。（`bash`、`zsh`、`fish` 直接输出静态选项值表与文件/目录提示，包括 bash 的 `compopt -o filenames` / `compopt -o plusdirs`、zsh 的 `_files` / `_files -/` 与 fish 的 `-r -F` / `__fish_complete_directories`；`clap_complete` 的 `powershell` 与 `elvish` AOT 脚本输出子命令与标志名。）
 
 该命令不读取仓库或配置状态，也可在仓库外工作。
 

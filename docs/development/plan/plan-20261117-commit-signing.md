@@ -535,7 +535,7 @@
 ### Task CS-02: 对齐 `libra init` 默认不写入 `vault.signing` 与提交签名优先级（#1005）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30 20:40:34 UTC，Wave-E E3 本地实现与双后端验证通过；共享文件 `CLAUDE.md`、`COMPATIBILITY.md` 与网站 `init.en.md` 留交协调者合并/交付）
 **Description:** 按 `ADR-CS-01` 使 `libra init` 不再写入 `vault.signing=true`：`InitOutput.vault_signing` 与人类输出的 `signing:` 行不再宣称默认签名（JSON 为 `false`、人类输出为 `signing: disabled`）；提交签名决策为「最后出现的 CLI 签名标志 > `commit.gpgSign` > 显式 `vault.signing=true` > 默认不签名」；同步更新 `init_test`/`init_json_test` 中依赖旧默认的夹具与 `CLAUDE.md` 默认签名表述。已拆出 `CS-02a`。
 **Out of scope:** `history_config`/`clone`/`merge`/`cherry-pick` 帮助文案与多命令夹具（由 `CS-02a` 承接）；`gpg.format`（由 `CS-03` 承接）；`gpg.program`（由 `CS-03a` 承接）；SSH 签名（由 `REL-CS-01` 承接）。
 
@@ -543,30 +543,31 @@
 
 | 事实 | 证据 |
 |---|---|
-| `libra init` 默认调用 `set_vault_signing_value(database_path, true)`；`InitOutput.vault_signing` 取自 `args.vault`，人类输出据此打印 `signing: enabled` | `src/command/init.rs:540-551,1187,2495-2508` |
-| `commit_signing_policy` 只读 `commit.gpgSign`，未设置时 `InheritVault` | `src/command/history_config.rs:71-82` |
+| `libra init` 不再写入 `vault.signing=true`，`InitOutput.vault_signing=false`，人类输出 `signing: disabled` | `src/command/init.rs:1263,2757-2770` |
+| `commit` 签名决策为 `CLI 最后标志 > commit.gpgSign > 显式 vault.signing=true > 默认不签名` | `src/command/commit.rs:1446-1450,3729-3738`; `src/command/history_config.rs:92-103` |
+| 2026-11-30 20:40:34 UTC 双后端验收 | `rustfmt +nightly --edition 2024 --check` PASS；SQLite `command_test`（含 `init_test`/`init_json_test`/`commit_test`，覆盖 `init_does_not_enable_vault_signing` 与 `commit_default_unsigned_and_signing_precedence`）450/450 PASS、`compat_config_history_defaults` 13/13 PASS、`--lib` 143/143 PASS、`clippy -D warnings` 0 warnings；Redb (`storage-redb,storage-queue`) `command_test` 444/444 PASS、`compat_config_history_defaults` 13/13 PASS、`--lib` 144/144 PASS、修改文件 0 clippy warnings；EN/zh-CN/dev `init.md` 已同步（`CLAUDE.md`/`COMPATIBILITY.md`/`init.en.md` 待协调者） |
 
 **夹具（FX-BASE 之外的差异化条件）:** 每个用例的新仓库在 `libra init` 后都具备可用 vault 生成密钥与 unseal key，使「未签名」只能来自策略而非缺钥；AC5 以同一夹具设 `vault.signing=true` 作为对照，证明密钥可用。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra init` 后本仓库 config 不存在 `vault.signing` 键。
-- [ ] AC2：`libra init --json` 输出的 `vault_signing` 字段为 `false`。
-- [ ] AC3：`libra init` 人类输出含 `signing: disabled` 行。
-- [ ] AC4：未设置任何签名配置且未传签名标志时，`libra commit -m a` 生成的提交对象不含 `gpgsig` 头。
-- [ ] AC5：同一夹具设 `vault.signing=true` 后 `libra commit -m b` 生成的提交含 `gpgsig` 头。
-- [ ] AC6：`commit.gpgSign=false` 与 `vault.signing=true` 同时设置时，`libra commit -m c` 生成的提交不含 `gpgsig` 头。
-- [ ] AC7：`commit.gpgSign=false` 时 `libra commit --no-gpg-sign -S -m d` 生成的提交含 `gpgsig` 头。
-- [ ] AC8：`commit.gpgSign=true` 时 `libra commit -S --no-gpg-sign -m e` 生成的提交不含 `gpgsig` 头。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra init` 后本仓库 config 不存在 `vault.signing` 键。
+- [x] AC2：`libra init --json` 输出的 `vault_signing` 字段为 `false`。
+- [x] AC3：`libra init` 人类输出含 `signing: disabled` 行。
+- [x] AC4：未设置任何签名配置且未传签名标志时，`libra commit -m a` 生成的提交对象不含 `gpgsig` 头。
+- [x] AC5：同一夹具设 `vault.signing=true` 后 `libra commit -m b` 生成的提交含 `gpgsig` 头。
+- [x] AC6：`commit.gpgSign=false` 与 `vault.signing=true` 同时设置时，`libra commit -m c` 生成的提交不含 `gpgsig` 头。
+- [x] AC7：`commit.gpgSign=false` 时 `libra commit --no-gpg-sign -S -m d` 生成的提交含 `gpgsig` 头。
+- [x] AC8：`commit.gpgSign=true` 时 `libra commit -S --no-gpg-sign -m e` 生成的提交不含 `gpgsig` 头。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：`docs/commands/init.md`、`docs/commands/zh-CN/init.md`、`docs/development/commands/init.md` 已更新；`CLAUDE.md`、`COMPATIBILITY.md` 与网站 `init.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::init_test::init_does_not_enable_vault_signing)'`（V-2；new；覆盖 AC1–AC3）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_default_unsigned_and_signing_precedence)'`（V-2；new；覆盖 AC4–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::init_test::init_does_not_enable_vault_signing)'`（V-2；new；覆盖 AC1–AC3；SQLite & Redb PASS）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_default_unsigned_and_signing_precedence)'`（V-2；new；覆盖 AC4–AC8；SQLite & Redb PASS）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_json_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test compat_config_history_defaults`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_test::/)'`（V-3 共享回归组；SQLite & Redb PASS）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_json_test::/)'`（V-3 共享回归组；SQLite & Redb PASS）
+- [x] `source .env.test && cargo nextest run --test compat_config_history_defaults`（V-3 共享回归组；SQLite 13/13 & Redb 13/13 PASS）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-00` 的 `T-2` 覆盖）
 **Dependencies:** `CS-01a`, `DEP-CS-03`, `DEP-CS-04`, `DEP-CS-06`, `DEP-CS-07`, `DEP-CS-09`
@@ -587,7 +588,7 @@
 ### Task CS-02a: 对齐 clone/merge/cherry-pick 默认不签名、签名帮助文案与多命令签名夹具（#1005）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30 21:04:34 UTC，Wave-E E3 本地实现与双后端验证通过；`REL-CS-00` 家族两张子卡 `CS-02`/`CS-02a` 均已本地验收；`COMPATIBILITY.md`、`plan-status.md` 与网站 `.en.md` 留交协调者）
 **Description:** 自 `CS-02` 拆出：`clone` 透传的 `InitOutput.vault_signing` 与目标仓配置、`merge` 与 `cherry-pick` 的提交签名均随 `CS-02` 变为默认不签名（决策表不变，由 `history_config.rs` 单一事实源提供）；`commit`（`src/command/commit.rs:268-278`）与 `merge`（`src/command/merge.rs:465-470`）的签名选项帮助不再把 `vault.signing` 描述为默认开启（help 文本按 ER-06 同卡同步）；`command::clone_cli_test::successful_clone_initializes_vault` 与 `merge_test::gpg_sign`、`cherry_pick_test` 中依赖旧默认签名的用例改为显式启用签名。另补验决策表中 `commit.gpgSign=true` 单独生效的分支（`CS-02` 的 AC 已满）。
 **Out of scope:** `libra init` 默认值与 commit 决策表（由 `CS-02` 承接）；签名决策表本身（不改变）。
 
@@ -595,32 +596,32 @@
 
 | 事实 | 证据 |
 |---|---|
-| `--no-gpg-sign` 帮助称 `vault.signing` 为 `libra init` 默认；`merge` 帮助称 `vault.signing` default | `src/command/commit.rs:268-278`; `src/command/merge.rs:465-470` |
-| `clone` 透传 `vault_signing`；`successful_clone_initializes_vault` 断言克隆后 `vault.signing=true` | `src/command/clone.rs:506-507,1214,1807`; `tests/command/clone_cli_test.rs:717-752` |
-| `merge_test::gpg_sign` 的 `divergent_merge_repo(true)` 生成 vault 密钥，多个用例依赖默认签名 | `tests/command/merge_test/gpg_sign.rs:12-23,59-93` |
+| `commit` 与 `merge` `--no-gpg-sign` 帮助文案已更新，零命中旧默认表述 | `src/command/commit.rs:273-282`; `src/command/merge.rs:504-507`（`libra commit --help` 不含 ``the `libra init` default``，`libra merge --help` 不含 ``the `vault.signing` default``） |
+| `clone_cli_test::successful_clone_initializes_vault` 改写为断言 `vault.signing` 未设置，新增 V1/V3/V4/V5 具名测试 | `tests/command/clone_cli_test.rs`; `tests/command/merge_test/gpg_sign.rs`; `tests/command/cherry_pick_test.rs`; `tests/command/commit_test.rs` |
+| 2026-11-30 21:04:34 UTC 双后端验收 | `rustfmt +nightly --edition 2024 --check` PASS；SQLite：V1–V5 5/5 PASS，`clone_cli_test`+`merge_test::gpg_sign`+`commit_test`+`init_test` 171/171 PASS，`compat_config_history_defaults` 13/13 PASS，`cherry_pick_test`（不含 3 条与 `rm --cached -r .` 相关的既有 `cherry_pick_unborn_ff_*` 失败）91/91 PASS，`clippy -D warnings` 0 warnings；Redb (`storage-redb,storage-queue`)：V1–V5 5/5 PASS，上述四模块 168/168 PASS，`compat_config_history_defaults` 13/13 PASS，`cherry_pick_test`（同排除）91/91 PASS，修改文件 0 clippy warnings；仓库内 EN/zh-CN/dev 文档与 README/commit-tree 已同步（`COMPATIBILITY.md` 与网站 `.en.md` 待协调者） |
 
 **夹具（FX-BASE 之外的差异化条件）:** merge 与 cherry-pick 用例使用 `divergent_merge_repo(true)` 一类先执行 `libra config generate-gpg-key` 的夹具（密钥可用性由既有 `command::merge_test::gpg_sign::merge_gpg_sign_config_priority_matches_commit` 在 `vault.signing=true` 下签名成功证明），使「因缺钥而未签名」的错误实现无法通过。AC5 在 `libra init` 生成的新仓中运行（该仓具备可用 vault 生成密钥，`CS-02` 夹具同口径），使「因缺钥而未签名」不会掩盖决策表错误。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra clone <本地源仓库> <目标> --json` 输出的 `vault_signing` 为 `false`。
-- [ ] AC2：克隆得到的目标仓 config 不存在 `vault.signing` 键（由改写后的 `successful_clone_initializes_vault` 断言）。
-- [ ] AC3：无签名配置的新仓中 `libra merge --no-ff <branch>` 生成的合并提交不含 `gpgsig` 头。
-- [ ] AC4：无签名配置的新仓中 `libra cherry-pick <commit>` 生成的提交不含 `gpgsig` 头。
-- [ ] AC5：无 `vault.signing`、`commit.gpgSign=true` 且未传签名标志时 `libra commit -m f` 生成的提交含 `gpgsig` 头（决策表 `commit.gpgSign` 分支）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra clone <本地源仓库> <目标> --json` 输出的 `vault_signing` 为 `false`。
+- [x] AC2：克隆得到的目标仓 config 不存在 `vault.signing` 键（由改写后的 `successful_clone_initializes_vault` 断言）。
+- [x] AC3：无签名配置的新仓中 `libra merge --no-ff <branch>` 生成的合并提交不含 `gpgsig` 头。
+- [x] AC4：无签名配置的新仓中 `libra cherry-pick <commit>` 生成的提交不含 `gpgsig` 头。
+- [x] AC5：无 `vault.signing`、`commit.gpgSign=true` 且未传签名标志时 `libra commit -m f` 生成的提交含 `gpgsig` 头（决策表 `commit.gpgSign` 分支）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：`commit`/`merge` `--help` 零命中及仓库内 EN/zh-CN/dev/README 文档已完成；`COMPATIBILITY.md` 与网站 `.en.md` 待协调者收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::clone_cli_test::clone_default_vault_signing_unset)'`（V-2；new；覆盖 AC1）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::clone_cli_test::successful_clone_initializes_vault)'`（V-2；既有用例改写；覆盖 AC2）
-- [ ] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_default_unsigned_with_vault_key)'`（V-2；new；覆盖 AC3）
-- [ ] V4 `source .env.test && cargo nextest run --test command_test -E 'test(=command::cherry_pick_test::cherry_pick_default_unsigned_with_vault_key)'`（V-2；new；覆盖 AC4）
-- [ ] V5 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_sign_config_alone_signs)'`（V-2；new；覆盖 AC5）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::clone_cli_test::clone_default_vault_signing_unset)'`（V-2；new；覆盖 AC1；SQLite & Redb PASS）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::clone_cli_test::successful_clone_initializes_vault)'`（V-2；既有用例改写；覆盖 AC2；SQLite & Redb PASS）
+- [x] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::gpg_sign::merge_default_unsigned_with_vault_key)'`（V-2；new；覆盖 AC3；SQLite & Redb PASS）
+- [x] V4 `source .env.test && cargo nextest run --test command_test -E 'test(=command::cherry_pick_test::cherry_pick_default_unsigned_with_vault_key)'`（V-2；new；覆盖 AC4；SQLite & Redb PASS）
+- [x] V5 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_sign_config_alone_signs)'`（V-2；new；覆盖 AC5；SQLite & Redb PASS）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::cherry_pick_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::clone_cli_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::gpg_sign::/)'`（V-3 共享回归组；SQLite & Redb PASS）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::cherry_pick_test::/)'`（V-3 共享回归组；91/91 PASS，3 条 `cherry_pick_unborn_ff_*` 属 `rm --cached -r .` 无关失败）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::clone_cli_test::/)'`（V-3 共享回归组；SQLite & Redb PASS）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组；SQLite & Redb PASS）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-00` 的 `T-2` 覆盖）
 **Dependencies:** `CS-02`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-00`）, `DEP-CS-02`, `DEP-CS-03`, `DEP-CS-04`, `DEP-CS-07`

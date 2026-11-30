@@ -326,7 +326,7 @@ Success output uses past tense:
 ```text
 Initialized empty Libra repository in /path/to/repo/.libra
   branch: main
-  signing: enabled
+  signing: disabled
 ```
 
 `--quiet` suppresses both progress and the final success summary.
@@ -353,7 +353,7 @@ Example:
     "object_format": "sha1",
     "ref_format": "strict",
     "repo_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    "vault_signing": true,
+    "vault_signing": false,
     "converted_from": null,
     "ssh_key_detected": "/Users/alice/.ssh/id_ed25519",
     "warnings": [],
@@ -485,9 +485,11 @@ Every `InitError` variant maps to an explicit `StableErrorCode`.
 
 ## Vault And Identity
 
-- Vault-backed signing is enabled by default
+- `libra init` initializes the repository vault and PGP key by default, but does not enable automatic commit signing (`vault.signing` is left unset, JSON reports `"vault_signing": false`, and human output prints `signing: disabled`)
+- To enable automatic commit signing, set `libra config commit.gpgSign true` or `libra config vault.signing true`, or sign individual commits with `libra commit -S` / `--gpg-sign` (precedence: last CLI signing flag > `commit.gpgSign` > explicit `vault.signing=true` > unsigned)
 - `--vault false` skips vault setup and writes `vault.signing=false`
-- When vault signing is enabled, Libra resolves identity from:
+- Existing repositories that already have `vault.signing=true` keep that setting on re-initialization
+- When initializing the vault PGP key, Libra resolves identity from:
   1. target repository local config
   2. global config
   3. `GIT_COMMITTER_*`, `GIT_AUTHOR_*`, `EMAIL`, `LIBRA_COMMITTER_*`

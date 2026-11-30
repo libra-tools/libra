@@ -199,7 +199,7 @@ libra init --shared group shared-repo
 ```text
 Initialized empty Libra repository in /path/to/repo/.libra
   branch: main
-  signing: enabled
+  signing: disabled
 ```
 
 `--quiet` 会抑制进度和最终成功摘要。
@@ -226,7 +226,7 @@ Initialized empty Libra repository in /path/to/repo/.libra
     "object_format": "sha1",
     "ref_format": "strict",
     "repo_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    "vault_signing": true,
+    "vault_signing": false,
     "converted_from": null,
     "ssh_key_detected": "/Users/alice/.ssh/id_ed25519",
     "warnings": [],
@@ -318,9 +318,11 @@ jj（`jj git init`）包装 Git 后端，不创建自己的对象存储；它将
 
 ## Vault 和身份
 
-- 默认启用 vault-backed signing
+- `libra init` 默认初始化仓库 vault 与 PGP 密钥，但不再自动开启提交签名（`vault.signing` 保持未设置，JSON 输出 `"vault_signing": false`，人类可读输出打印 `signing: disabled`）
+- 如需开启提交签名，可配置 `libra config commit.gpgSign true` 或 `libra config vault.signing true`，或在单次提交使用 `libra commit -S` / `--gpg-sign`（优先级：最后出现的 CLI 签名标志 > `commit.gpgSign` > 显式 `vault.signing=true` > 默认不签名）
 - `--vault false` 跳过 vault 设置并写入 `vault.signing=false`
-- 启用 vault signing 时，Libra 按以下顺序解析身份：
+- 已存在仓库中原有的 `vault.signing=true` 在重新初始化时保持不变
+- 初始化 vault PGP 密钥时，Libra 按以下顺序解析身份：
   1. 目标仓库本地配置
   2. 全局配置
   3. `GIT_COMMITTER_*`、`GIT_AUTHOR_*`、`EMAIL`、`LIBRA_COMMITTER_*`

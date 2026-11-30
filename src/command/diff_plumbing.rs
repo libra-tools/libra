@@ -158,11 +158,17 @@ pub struct DiffFilesArgs {
         overrides_with_all = ["patch", "no_patch"]
     )]
     pub patch: bool,
+    /// Emit both raw records and a unified patch (`--patch-with-raw`).
+    #[clap(
+        long = "patch-with-raw",
+        overrides_with_all = ["patch_with_raw", "no_patch"]
+    )]
+    pub patch_with_raw: bool,
     /// Suppress the diff body (raw/patch) entirely.
     #[clap(
         short = 's',
         long = "no-patch",
-        overrides_with_all = ["patch", "no_patch"]
+        overrides_with_all = ["patch", "patch_with_raw", "no_patch"]
     )]
     pub no_patch: bool,
     /// Force the raw record (the default when no output-mode flag is given).
@@ -1018,6 +1024,50 @@ pub async fn execute_files(args: DiffFilesArgs) {
 }
 
 pub async fn execute_files_safe(args: DiffFilesArgs, output: &OutputConfig) -> CliResult<()> {
+    // Combined `--patch-with-raw`: run the shared diff engine in patch mode
+    // with `--plumbing-stat-only` so raw records retain the stat-based zero
+    // worktree OID while the patch `index` header gets the real worktree blob
+    // OID (matching `git diff-files --patch-with-raw`).
+    if args.patch_with_raw && !args.no_patch && !args.quiet && !args.name_only && !args.name_status
+    {
+        let mut argv = vec![
+            "diff".to_string(),
+            "--no-renames".to_string(),
+            "--plumbing-stat-only".to_string(),
+        ];
+        push_paths(&mut argv, &args.paths);
+        let diff_args = DiffArgs::try_parse_from(argv).map_err(|error| {
+            CliError::command_usage(format!("invalid diff request: {error}"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+        let result = crate::command::diff::run_diff_for_service(diff_args)
+            .await
+            .map_err(CliError::from)?;
+        if output.is_json() {
+            crate::utils::output::emit_json_data("diff", &result, output)?;
+            if args.exit_code && result.files_changed > 0 {
+                return Err(CliError::silent_exit(1));
+            }
+            return Ok(());
+        }
+        let raw = crate::command::diff::render::format_diff_raw(&result, false, true);
+        let patch = crate::command::diff::render::format_unified_diff(&result);
+        let rendered = match (raw.is_empty(), patch.is_empty()) {
+            (true, _) => patch,
+            (_, true) => raw,
+            (false, false) => format!("{raw}\n\n{patch}"),
+        };
+        if !rendered.is_empty() {
+            let mut pager = crate::utils::pager::Pager::with_config(output)?;
+            pager.write_str(&format!("{rendered}\n"))?;
+            pager.finish()?;
+        }
+        if args.exit_code && result.files_changed > 0 {
+            return Err(CliError::silent_exit(1));
+        }
+        return Ok(());
+    }
+
     // The default `diff` already compares the index to the working tree.
     let mut argv = vec!["diff".to_string()];
     push_output_mode(
@@ -1030,7 +1080,7 @@ pub async fn execute_files_safe(args: DiffFilesArgs, output: &OutputConfig) -> C
         args.name_status,
     );
     argv.push("--plumbing-raw".to_string());
-    if args.raw && args.patch {
+    if args.raw && args.patch && !args.no_patch && !args.quiet {
         argv.push("--plumbing-raw-with-patch".to_string());
     }
     push_paths(&mut argv, &args.paths);

@@ -502,7 +502,7 @@ pub struct MergeArgs {
     pub gpg_sign: bool,
 
     /// Do not vault-sign the merge commit. This takes precedence over
-    /// `commit.gpgSign` and the `vault.signing` default.
+    /// `commit.gpgSign` and explicit `vault.signing=true`.
     #[arg(long = "no-gpg-sign", overrides_with = "gpg_sign", conflicts_with_all = ["abort", "restart", "squash", "dry_run"])]
     pub no_gpg_sign: bool,
 

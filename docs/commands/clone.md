@@ -535,7 +535,7 @@ Success output:
 Cloned into 'repo'
   remote: origin -> git@github.com:user/repo.git
   branch: main
-  signing: enabled
+  signing: disabled
 
 Tip: using existing SSH key at ~/.ssh/id_ed25519
 ```
@@ -546,7 +546,7 @@ Bare clone:
 Cloned into bare repository '/path/to/repo.git'
   remote: origin -> git@github.com:user/repo.git
   branch: main
-  signing: enabled
+  signing: disabled
 ```
 
 Empty remote:
@@ -554,7 +554,7 @@ Empty remote:
 ```text
 Cloned into 'empty'
   remote: origin -> git@github.com:user/empty.git
-  signing: enabled
+  signing: disabled
 
 warning: You appear to have cloned an empty repository.
 ```
@@ -584,7 +584,7 @@ Example:
     "branch": "main",
     "object_format": "sha1",
     "repo_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    "vault_signing": true,
+    "vault_signing": false,
     "ssh_key_detected": "/Users/eli/.ssh/id_ed25519",
     "shallow": false,
     "warnings": [],
@@ -609,7 +609,7 @@ Empty remote returns `"branch": null` and a warning:
     "branch": null,
     "object_format": "sha1",
     "repo_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    "vault_signing": true,
+    "vault_signing": false,
     "ssh_key_detected": null,
     "shallow": false,
     "warnings": [
@@ -645,12 +645,11 @@ repositories within repositories. This keeps the clone operation simple and pred
 
 ### Vault bootstrapping during clone
 
-Libra initializes vault-backed signing during clone by reusing the same `run_init()` path
-as `libra init`. This means every cloned repository is immediately ready for signed commits
-without additional setup. Git requires users to manually configure GPG/SSH signing after
-cloning, which means most cloned repositories produce unsigned commits by default. By
-bootstrapping the vault at clone time, Libra ensures that the security posture of a cloned
-repository matches that of a freshly initialized one.
+Libra initializes the repository vault and PGP key during clone by reusing the same
+`run_init()` path as `libra init`, while leaving `vault.signing` unset (`vault_signing: false`,
+`signing: disabled`) so cloned repositories default to unsigned commits just like `libra init`
+and Git. Because the vault key is already provisioned, enabling signing later only requires
+`-S`/`--gpg-sign`, `libra config commit.gpgSign true`, or `libra config vault.signing true`.
 
 ### Ignore file conversion
 

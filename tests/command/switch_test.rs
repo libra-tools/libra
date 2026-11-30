@@ -176,6 +176,10 @@ fn test_switch_orphan_keeps_head_unborn_until_first_commit() {
         "orphan HEAD should be unborn before the first user commit"
     );
 
+    std::fs::write(repo.path().join("orphan-root.txt"), "root\n").expect("write orphan file");
+    let output = run_libra_command(&["add", "orphan-root.txt"], repo.path());
+    assert_cli_success(&output, "stage new file on orphan branch");
+
     let output = run_libra_command(&["commit", "-m", "fresh root", "--no-verify"], repo.path());
     assert_cli_success(&output, "first orphan commit should succeed");
 
@@ -1282,4 +1286,392 @@ fn eol_consumer_switch_accepts_clean_representation_and_preserves_real_edits(aut
             assert!(repo.join("upstream.txt").is_file());
         }
     }
+}
+
+// =========================================================================
+// Issue #1045 (`I1045-01` & `I1045-02`): `switch --orphan` index/worktree clear
+// =========================================================================
+
+fn create_issue1045_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create issue1045 tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    std::fs::write(p.join("first.t"), "initial tracked\n").expect("write first.t");
+    assert_cli_success(&run_libra_command(&["add", "first.t"], p), "add first.t");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit initial",
+    );
+    repo
+}
+
+#[test]
+fn switch_issue1045_orphan_empties_index() {
+    let repo = create_issue1045_repo();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "fresh"], p),
+        "switch --orphan fresh",
+    );
+    let ls = run_libra_command(&["ls-files"], p);
+    assert_cli_success(&ls, "ls-files after orphan switch");
+    assert!(
+        ls.stdout.is_empty(),
+        "expected empty ls-files stdout after switch --orphan, got {:?}",
+        String::from_utf8_lossy(&ls.stdout)
+    );
+}
+
+#[test]
+fn switch_issue1045_orphan_removes_tracked() {
+    let repo = create_issue1045_repo();
+    let p = repo.path();
+    assert!(p.join("first.t").exists());
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "fresh"], p),
+        "switch --orphan fresh",
+    );
+    assert!(
+        !p.join("first.t").exists(),
+        "tracked file first.t must be removed after switch --orphan"
+    );
+}
+
+#[test]
+fn switch_issue1045_libra_metadata_path_refused() {
+    let repo = create_issue1045_repo();
+    let p = repo.path();
+    let index_path = p.join(".libra/index");
+    let mut index = git_internal::internal::index::Index::load(&index_path).expect("load index");
+    let existing_hash = index.get("first.t", 0).expect("first.t in index").hash;
+    let bad_entry = git_internal::internal::index::IndexEntry::new_from_blob(
+        ".libra/metadata-escape".to_string(),
+        existing_hash,
+        16,
+    );
+    index.add(bad_entry);
+    index.save(&index_path).expect("save crafted index");
+    let index_before = std::fs::read(&index_path).expect("read index before");
+
+    let out = run_libra_command(&["switch", "--discard-changes", "--orphan", "fresh"], p);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stage-0 path starting with .libra must be refused with exit 128; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&index_path).expect("read index after"),
+        index_before,
+        "refused switch must not modify index"
+    );
+    assert!(
+        p.join("first.t").exists(),
+        "refused switch must not delete files"
+    );
+}
+
+#[test]
+fn switch_issue1045_checkout_orphan_keeps_index() {
+    let repo = create_issue1045_repo();
+    let p = repo.path();
+    let ls_before = run_libra_command(&["ls-files"], p);
+    assert_cli_success(&ls_before, "ls-files before checkout --orphan");
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "fresh"], p),
+        "checkout --orphan fresh",
+    );
+    let ls_after = run_libra_command(&["ls-files"], p);
+    assert_cli_success(&ls_after, "ls-files after checkout --orphan");
+    assert_eq!(
+        ls_after.stdout, ls_before.stdout,
+        "checkout --orphan must preserve index"
+    );
+    assert!(
+        p.join("first.t").exists(),
+        "checkout --orphan must preserve tracked worktree files"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn switch_issue1045_symlink_ancestor_refused() {
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    std::fs::create_dir_all(p.join("sub")).expect("mkdir sub");
+    std::fs::write(p.join("sub/file.txt"), "tracked\n").expect("write sub/file.txt");
+    assert_cli_success(&run_libra_command(&["add", "sub/file.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit",
+    );
+
+    let outside = tempdir().expect("outside dir");
+    std::fs::write(outside.path().join("file.txt"), "outside secret\n").expect("write outside");
+    std::fs::remove_dir_all(p.join("sub")).expect("remove real sub");
+    std::os::unix::fs::symlink(outside.path(), p.join("sub")).expect("symlink sub -> outside");
+
+    let out = run_libra_command(&["switch", "--discard-changes", "--orphan", "fresh"], p);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "symlink ancestor must be refused with exit 128; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("file.txt")).expect("read outside"),
+        "outside secret\n",
+        "external file behind symlink must not be deleted"
+    );
+}
+
+#[test]
+fn switch_issue1045_nonempty_gitlink_refused() {
+    let repo = create_issue1045_repo();
+    let p = repo.path();
+    let gitlink_oid = "0123456789abcdef0123456789abcdef01234567";
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{gitlink_oid},sub"),
+            ],
+            p,
+        ),
+        "register gitlink sub",
+    );
+    std::fs::create_dir_all(p.join("sub")).expect("mkdir sub");
+    std::fs::write(p.join("sub/user.txt"), "precious\n").expect("write nested file");
+
+    let out = run_libra_command(&["switch", "--discard-changes", "--orphan", "fresh"], p);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "non-empty gitlink directory must be refused with exit 128 even with --discard-changes; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("sub/user.txt")).expect("read nested file"),
+        "precious\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn switch_issue1045_delete_failure_keeps_index() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    std::fs::create_dir_all(p.join("ro")).expect("mkdir ro");
+    std::fs::write(p.join("ro/locked.txt"), "keep me\n").expect("write locked.txt");
+    assert_cli_success(&run_libra_command(&["add", "ro/locked.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit",
+    );
+
+    let index_path = p.join(".libra/index");
+    let index_before = std::fs::read(&index_path).expect("read index before");
+
+    std::fs::set_permissions(p.join("ro"), std::fs::Permissions::from_mode(0o555))
+        .expect("chmod ro 0555");
+    let out = run_libra_command(&["switch", "--orphan", "fresh"], p);
+    // Restore permissions before assertions so tempdir cleanup always succeeds.
+    let _ = std::fs::set_permissions(p.join("ro"), std::fs::Permissions::from_mode(0o755));
+
+    assert!(
+        !out.status.success(),
+        "deletion failure in read-only parent directory must fail"
+    );
+    assert_eq!(
+        std::fs::read(&index_path).expect("read index after"),
+        index_before,
+        "delete failure must leave .libra/index byte-for-byte identical"
+    );
+}
+
+#[test]
+fn switch_issue1045_discard_changes_removes_modified() {
+    let repo = create_issue1045_repo();
+    let p = repo.path();
+    std::fs::write(p.join("first.t"), "modified content\n").expect("modify first.t");
+
+    let out = run_libra_command(&["switch", "--discard-changes", "--orphan", "fresh"], p);
+    assert_cli_success(&out, "switch --discard-changes --orphan fresh");
+    assert!(
+        !p.join("first.t").exists(),
+        "modified tracked file first.t must be removed"
+    );
+    let ls = run_libra_command(&["ls-files"], p);
+    assert_cli_success(&ls, "ls-files");
+    assert!(ls.stdout.is_empty(), "index must be empty");
+}
+
+#[cfg(unix)]
+#[test]
+fn switch_issue1045_discard_failure_restores_dirty_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    std::fs::write(p.join("first.t"), "clean v1\n").expect("write first.t");
+    std::fs::create_dir_all(p.join("ro")).expect("mkdir ro");
+    std::fs::write(p.join("ro/z.txt"), "locked\n").expect("write ro/z.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "first.t", "ro/z.txt"], p),
+        "add files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit",
+    );
+
+    // Dirty first.t; alphabetically `first.t` is deleted before `ro/z.txt` fails.
+    let dirty_bytes = b"unsaved dirty user bytes\n";
+    std::fs::write(p.join("first.t"), dirty_bytes).expect("dirty first.t");
+    let index_path = p.join(".libra/index");
+    let index_before = std::fs::read(&index_path).expect("read index before");
+
+    std::fs::set_permissions(p.join("ro"), std::fs::Permissions::from_mode(0o555))
+        .expect("chmod ro 0555");
+    let out = run_libra_command(&["switch", "--discard-changes", "--orphan", "fresh"], p);
+    let _ = std::fs::set_permissions(p.join("ro"), std::fs::Permissions::from_mode(0o755));
+
+    assert!(
+        !out.status.success(),
+        "mid-deletion failure must fail --discard-changes --orphan"
+    );
+    assert_eq!(
+        std::fs::read(p.join("first.t")).expect("read restored first.t"),
+        dirty_bytes,
+        "mid-deletion failure must restore dirty bytes of first.t"
+    );
+    assert_eq!(
+        std::fs::read(&index_path).expect("read index after"),
+        index_before,
+        "mid-deletion failure must preserve index"
+    );
+}
+
+#[test]
+fn switch_issue1045_dirty_without_force_refused() {
+    let repo = create_issue1045_repo();
+    let p = repo.path();
+    std::fs::write(p.join("first.t"), "dirty change\n").expect("modify first.t");
+
+    let out = run_libra_command(&["switch", "--orphan", "fresh"], p);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "dirty worktree without --discard-changes must exit 128; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("first.t")).expect("read first.t"),
+        "dirty change\n"
+    );
+}
+
+#[test]
+fn switch_issue1045_discard_changes_keeps_untracked() {
+    let repo = create_issue1045_repo();
+    let p = repo.path();
+    std::fs::write(p.join("first.t"), "dirty\n").expect("dirty first.t");
+    std::fs::write(p.join("foo.txt"), "untracked user file\n").expect("write foo.txt");
+
+    let out = run_libra_command(&["switch", "--discard-changes", "--orphan", "fresh"], p);
+    assert_cli_success(&out, "switch --discard-changes --orphan fresh");
+    assert!(
+        p.join("foo.txt").exists(),
+        "untracked file foo.txt must still exist"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("foo.txt")).expect("read foo.txt"),
+        "untracked user file\n"
+    );
+    assert!(!p.join("first.t").exists());
+}
+
+#[test]
+fn switch_issue1045_discard_changes_switch_main_exits_0() {
+    let repo = create_issue1045_repo();
+    let p = repo.path();
+    std::fs::write(p.join("first.t"), "dirty\n").expect("dirty first.t");
+    std::fs::write(p.join("foo.txt"), "keep untracked\n").expect("write foo.txt");
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "--discard-changes", "--orphan", "fresh"], p),
+        "switch --discard-changes --orphan fresh",
+    );
+    let back = run_libra_command(&["switch", "main"], p);
+    assert_eq!(
+        back.status.code(),
+        Some(0),
+        "switching back to main after --discard-changes --orphan must exit 0; stderr={}",
+        String::from_utf8_lossy(&back.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("first.t")).expect("read restored first.t"),
+        "initial tracked\n"
+    );
+    assert!(p.join("foo.txt").exists());
+}
+
+#[test]
+fn switch_issue1045_recovery_record_failure_keeps_index() {
+    let repo = create_issue1045_repo();
+    let p = repo.path();
+    std::fs::write(p.join("first.t"), "dirty bytes\n").expect("dirty first.t");
+    let index_path = p.join(".libra/index");
+    let index_before = std::fs::read(&index_path).expect("read index before");
+
+    // Block creation of `.libra/switch-orphan-recovery/` by placing a regular file there.
+    std::fs::write(p.join(".libra/switch-orphan-recovery"), b"blocker")
+        .expect("write recovery blocker file");
+
+    let out = run_libra_command(&["switch", "--discard-changes", "--orphan", "fresh"], p);
+    assert!(
+        !out.status.success(),
+        "recovery record write failure must fail before deleting or changing index"
+    );
+    assert_eq!(
+        std::fs::read(&index_path).expect("read index after"),
+        index_before,
+        "recovery record failure must leave .libra/index byte-for-byte identical"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("first.t")).expect("read first.t"),
+        "dirty bytes\n",
+        "recovery record failure must not delete tracked files"
+    );
+}
+
+#[test]
+fn switch_issue1045_discard_changes_missing_ok() {
+    let repo = create_issue1045_repo();
+    let p = repo.path();
+    std::fs::remove_file(p.join("first.t")).expect("pre-remove tracked file");
+
+    let out = run_libra_command(&["switch", "--discard-changes", "--orphan", "fresh"], p);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "missing tracked file must be treated as already deleted; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files"], p);
+    assert_cli_success(&ls, "ls-files");
+    assert!(ls.stdout.is_empty());
 }

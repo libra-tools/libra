@@ -3589,6 +3589,26 @@ fn command_requires_complete_object_index(command: &Commands) -> bool {
         )
 }
 
+const OBJECT_INDEX_REPAIR_NEXT_STEP: &str = "the next repository command will retry it, and strict sync plus destructive agent cleanup stay fail-closed until repair succeeds";
+
+enum RepairPendingWarning<'a> {
+    Partial { repaired: usize },
+    Failed { error: &'a str },
+}
+
+fn format_repair_pending_warning(kind: RepairPendingWarning<'_>) -> String {
+    match kind {
+        RepairPendingWarning::Partial { repaired } => format!(
+            "replayed {repaired} durable object-index repair marker(s), but more remain; {OBJECT_INDEX_REPAIR_NEXT_STEP}"
+        ),
+        RepairPendingWarning::Failed { error } => {
+            format!(
+                "durable object-index repair is still pending: {error}; {OBJECT_INDEX_REPAIR_NEXT_STEP}"
+            )
+        }
+    }
+}
+
 async fn repair_pending_object_index_updates_before_command(
     storage: &Path,
     require_complete: bool,
@@ -3622,9 +3642,10 @@ async fn repair_pending_object_index_updates_before_command(
         // remaining queue is retried by the next command; warning on silent
         // status exits (e.g. grep exit 1) would corrupt Git-compatible stderr.
         Ok(Some(outcome)) if outcome.remaining && outcome.repaired > 0 => {
-            utils::error::emit_warning(format!(
-                "replayed {} durable cloud object-index repair marker(s), but more remain for the next repository command; cloud operations and destructive agent cleanup stay fail-closed until the queue is empty",
-                outcome.repaired
+            utils::error::emit_warning(format_repair_pending_warning(
+                RepairPendingWarning::Partial {
+                    repaired: outcome.repaired,
+                },
             ));
             Ok(())
         }
@@ -3642,8 +3663,8 @@ async fn repair_pending_object_index_updates_before_command(
         .with_stable_code(utils::error::StableErrorCode::IoWriteFailed)
         .with_hint("resolve the repository database or repair-marker error, then rerun the command.")),
         Err(error) => {
-            utils::error::emit_warning(format!(
-                "durable cloud object-index repair is still pending: {error}; the next repository command will retry it, and cloud operations plus destructive agent cleanup will fail closed until it succeeds"
+            utils::error::emit_warning(format_repair_pending_warning(
+                RepairPendingWarning::Failed { error: &error },
             ));
             Ok(())
         }
@@ -4031,17 +4052,6 @@ pub const DECLINED_INTERACTIVE_FLAGS: &[DeclinedInteractiveFlag] = &[
         hints: &[
             "see D15 in docs/development/commands/_compatibility.md",
             "stage paths with 'libra add <pathspec>' then commit",
-        ],
-        docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
-        command: "checkout",
-        nested: None,
-        flags: &["-p", "--patch"],
-        message: "patch mode is not supported for checkout",
-        hints: &[
-            "see D15 in docs/development/commands/_compatibility.md",
-            "use 'libra checkout <pathspec>' or 'libra restore <pathspec>'",
         ],
         docs_anchor: "D15",
     },
@@ -6343,6 +6353,40 @@ mod tests {
     }
 
     #[test]
+    fn repair_pending_partial_warning_is_cloud_neutral_with_shared_next_step() {
+        let msg = format_repair_pending_warning(RepairPendingWarning::Partial { repaired: 5 });
+        assert_eq!(
+            msg,
+            format!(
+                "replayed 5 durable object-index repair marker(s), but more remain; {OBJECT_INDEX_REPAIR_NEXT_STEP}"
+            )
+        );
+        assert!(
+            !msg.to_ascii_lowercase().contains("cloud"),
+            "partial replay warning must not mention cloud: {msg}"
+        );
+        assert!(msg.contains(OBJECT_INDEX_REPAIR_NEXT_STEP));
+    }
+
+    #[test]
+    fn repair_pending_failure_warning_is_cloud_neutral_with_shared_next_step() {
+        let msg = format_repair_pending_warning(RepairPendingWarning::Failed {
+            error: "corrupt marker",
+        });
+        assert_eq!(
+            msg,
+            format!(
+                "durable object-index repair is still pending: corrupt marker; {OBJECT_INDEX_REPAIR_NEXT_STEP}"
+            )
+        );
+        assert!(
+            !msg.to_ascii_lowercase().contains("cloud"),
+            "failure replay warning must not mention cloud: {msg}"
+        );
+        assert!(msg.contains(OBJECT_INDEX_REPAIR_NEXT_STEP));
+    }
+
+    #[test]
     fn drain_warning_plan_timeout_kept_when_cloud_configured() {
         use command::cloud::CloudBackupConfiguration;
 
@@ -7364,6 +7408,17 @@ mod tests {
                     && (entry.flags.contains(&"-p") || entry.flags.contains(&"--patch"))
             }),
             "restore -p/--patch must no longer appear in DECLINED_INTERACTIVE_FLAGS"
+        );
+    }
+
+    #[test]
+    fn declined_interactive_table_omits_checkout_patch() {
+        assert!(
+            !DECLINED_INTERACTIVE_FLAGS.iter().any(|entry| {
+                entry.command == "checkout"
+                    && (entry.flags.contains(&"-p") || entry.flags.contains(&"--patch"))
+            }),
+            "checkout -p/--patch must no longer appear in DECLINED_INTERACTIVE_FLAGS"
         );
     }
 

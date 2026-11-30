@@ -7653,6 +7653,29 @@ pub async fn checkpoint_reasoning_artifact_proofs(
     verify_reasoning_artifact_checkpoints(repo_path, checkpoints, Some(deadline))
 }
 
+/// In-process counterpart of [`checkpoint_reasoning_artifact_proofs`] for unit
+/// tests in downstream workspace crates (`libra --lib`) where `libra-ai` is
+/// compiled with `cfg(not(test))` and no CLI helper executable is registered.
+#[doc(hidden)]
+pub async fn checkpoint_reasoning_artifact_proofs_in_process(
+    repo_path: &Path,
+    checkpoints: &[ReasoningArtifactCheckpointSpec],
+    deadline: Instant,
+) -> Result<Vec<ReasoningArtifactCheckpointProof>> {
+    if Instant::now() >= deadline
+        || checkpoints.len() > CHECKPOINT_DURABILITY_MAX_REACHABLE_COMMITS
+        || checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.checkpoint_id.len() > 64 || checkpoint.tree_oid.len() > 64)
+    {
+        bail!("checkpoint lifecycle verification exceeds its deadline or input limits");
+    }
+    if checkpoints.is_empty() {
+        return Ok(Vec::new());
+    }
+    verify_reasoning_artifact_checkpoints(repo_path, checkpoints, Some(deadline))
+}
+
 fn verify_reasoning_artifact_checkpoints(
     repo_path: &Path,
     checkpoints: &[ReasoningArtifactCheckpointSpec],

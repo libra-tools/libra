@@ -103,6 +103,8 @@ HTTP(S) discovery also works outside a local Libra repository: without repositor
 | Repository/config read failure | `LBR-IO-001` | 128 | -- |
 | Named remote not found, invalid or unsupported URL, or invalid ref pattern | `LBR-CLI-003` | 129 | Use `libra remote -v` to inspect configured remotes |
 | Unsupported sort key | `LBR-CLI-002` | 129 | Use `--sort=refname` or `--sort=version:refname` |
+| `--upload-pack` with network URL, bundle file, empty path, or leading `-` program path | `LBR-CLI-002` | 129 | `--upload-pack` only supports local directory paths and `file://` URLs, and rejects program paths starting with `-` |
+| `--upload-pack` helper missing or exiting non-zero | `LBR-NET-001` | 128 | Check that the helper executable exists and succeeds |
 | Other remote authentication or authorization rejection | `LBR-AUTH-002` | 128 | Check SSH key / HTTP credentials and repository access rights |
 | SSH public-key rejection during discovery | `LBR-AUTH-002` | 128 | Check the selected key, SSH agent and repository access; see the [SSH setup guide](https://libra.tools/en/docs/getting-started/ssh) |
 | Network or transport failure | `LBR-NET-001` | 128 | Check the remote URL and network connectivity |
@@ -119,9 +121,11 @@ HTTP(S) discovery also works outside a local Libra repository: without repositor
 - `ls-remote` performs only protocol discovery (the in-process equivalent of `git-upload-pack --advertise-refs` for local Git repositories — Libra reads their refs directly).
 - It does not write objects, remote-tracking refs, config, or working-tree files.
 - `--heads` and `--tags` can be combined to show both branch and tag refs while excluding `HEAD`.
-- `--upload-pack=<program>` applies only to local repository paths and `file://` URLs (network URLs such as `https://` or `ssh://` exit `129` with `LBR-CLI-002`). Unlike Git, which runs `<prog> '<path>'` through a shell and reads the advertisement before writing flush, Libra executes the helper directly with an argument vector (no shell) and writes the `0000` flush packet and closes stdin before reading up to 16 MiB (`16777216` bytes) of pkt-line advertisement (exceeding the limit or malformed pkt-line exits `128` with `LBR-NET-002`).
+- `--upload-pack=<program>` applies only to local repository paths and `file://` URLs (network URLs such as `https://` or `ssh://` and bundle files exit `129` with `LBR-CLI-002`). Unlike Git, which runs `<prog> '<path>'` through a shell and reads the advertisement before writing flush, Libra executes the helper directly with an argument vector (no shell, so shell metacharacters are treated literally) and writes the `0000` flush packet and closes stdin before reading up to 16 MiB (`16777216` bytes) of pkt-line advertisement (exceeding the limit or malformed pkt-line exits `128` with `LBR-NET-002`). Missing helper programs and helpers that exit non-zero after printing a complete advertisement both fail with `LBR-NET-001` (exit `128`), and program paths starting with `-` are rejected before spawning with `LBR-CLI-002` (exit `129`). Intentional differences from Git: Git's `connect.c` only rejects leading `-` on repository paths rather than `--upload-pack` program paths, and Git's `disconnect_git` ignores a non-zero helper exit status when a complete advertisement was received.
 
 upload-pack is a program path plus the resolved repository, not a shell command
+
+upload-pack failures exit 128 and a program path starting with a dash is rejected
 - `--get-url` exits before protocol discovery and prints the same redacted URL form used by remote diagnostics.
 - `--exit-code` is a silent script signal: no matches returns status 2 without rendering an error.
 - `--symref` prints a `ref: <target>\t<name>` line above a symbolic ref's own OID line when its name survives the active filters. Advertised `symref=` capabilities remain authoritative. If a transport omits that capability (notably a local Libra source), Libra derives `HEAD` from the advertised HEAD OID and branch tips using the same deterministic resolver as fetch (OID match, then `main`, `master`, first branch). JSON reports the same result in `symrefs[]`.

@@ -6,7 +6,7 @@ point that reuses the one `diff` engine (see [`diff`](diff.md)).
 ## Synopsis
 
 ```
-libra diff-files [-p] [-s] [--raw] [--name-only] [--name-status] [--exit-code] [--quiet] [-- <path>...]
+libra diff-files [-p] [-s] [--raw] [--patch-with-raw] [--name-only] [--name-status] [--exit-code] [--quiet] [-- <path>...]
 ```
 
 ## Description
@@ -46,9 +46,10 @@ Plumbing raw records use full-width object ids (40-hex SHA-1 / 64-hex SHA-256) a
 |--------|-------------|---------|
 | `-p`, `--patch` | Emit a patch instead of raw records. Follows command-line last-wins order with `-s`/`--no-patch` (`--no-patch --patch` emits a patch). | `libra diff-files -p` |
 | `--raw` | Force raw records (the default). | `libra diff-files --raw` |
+| `--patch-with-raw` | Emit raw records, a blank line, and a unified patch (same as `-p --raw`). Follows command-line last-wins order with `-s`/`--no-patch` (`--patch-with-raw --no-patch` suppresses output; `--no-patch --patch-with-raw` emits raw + patch). | `libra diff-files --patch-with-raw` |
 | `--name-only` | Print changed path names only. | `libra diff-files --name-only` |
 | `--name-status` | Print the status letter for each changed path. | `libra diff-files --name-status` |
-| `-s`, `--no-patch` | Suppress the diff body entirely. Follows command-line last-wins order with `-p`/`--patch` (`--patch --no-patch` suppresses output; `--no-patch --patch` shows the patch). | `libra diff-files -s` |
+| `-s`, `--no-patch` | Suppress the diff body entirely. Follows command-line last-wins order with `-p`/`--patch` and `--patch-with-raw` (`--patch --no-patch` and `--patch-with-raw --no-patch` suppress output; `--no-patch --patch` shows the patch; `--no-patch --patch-with-raw` shows raw + patch). | `libra diff-files -s` |
 | `--exit-code` | Exit 1 when there are differences instead of the default 0. | `libra diff-files --exit-code` |
 | `--quiet` | Print nothing and exit 1 when there are differences. | `libra diff-files --quiet` |
 | `-- <path>...` | Limit the diff to paths. | `libra diff-files -- src/` |

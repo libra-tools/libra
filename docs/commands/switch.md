@@ -74,7 +74,10 @@ libra switch -C fix-123 abc1234        # Reset fix-123 to specific commit
 
 After `-c` or `-C` succeeds, `HEAD` remains a symbolic reference to the created/reset branch (`refs/heads/<name>`), including when a start-point was provided.
 
-**`--orphan <name>`**: Creates an unborn branch with no parent history, then switches `HEAD` to `refs/heads/<name>` without creating a branch ref yet. The index and working tree are preserved from the previous branch, so the first user commit on the orphan branch records the retained index as a root commit with no parents. The working tree must be clean before the switch, and an existing branch name is rejected fail-closed.
+**`--orphan <name>`**: Creates an unborn branch with no parent history, then switches `HEAD` to `refs/heads/<name>` without creating a branch ref yet.
+switch --orphan clears the index and removes tracked worktree files (while `checkout --orphan` still preserves the index and worktree), so the first user commit starts from an empty index after you stage new files.
+With `-f` / `--discard-changes`, switch --discard-changes --orphan clears tracked changes and keeps untracked files (capturing a bounded recovery snapshot under `.libra/switch-orphan-recovery/` before deletion so mid-flight failures restore dirty bytes and the original index).
+Without `--discard-changes`, the working tree must be clean before the switch; unsafe paths (such as `.libra/*`), symlink ancestors, non-empty gitlink directories, and existing branch names are rejected fail-closed.
 
 ```bash
 libra switch --orphan fresh-start      # Unborn branch; first commit has no parents

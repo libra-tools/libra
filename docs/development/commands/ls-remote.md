@@ -52,6 +52,10 @@ flowchart TD
 
 upload-pack is a program path plus the resolved repository, not a shell command
 
+upload-pack failures exit 128 and a program path starting with a dash is rejected
+
+`I1044-03` 失败合同与参数卫生：程序不存在与 helper 非 0 退出映射 `LBR-NET-001`（退出 128），广告超限与坏 pkt-line 映射 `LBR-NET-002`（退出 128），`-` 开头程序路径及网络 URL（含 `ssh://`、`https://`）或 bundle 文件在启动前以 `LBR-CLI-002`（退出 129）拒绝，程序路径中的 shell 元字符按字面量传递给 `Command::new`。与 Git 的有意差异：① Git `connect.c:1484-1485` 仅拒绝 `-` 开头的仓库路径，Libra 额外在启动前拒绝 `-` 开头的 `--upload-pack` 程序路径；② helper 输出完整广告后非 0 退出时，Git `transport.c:1029` 在 `disconnect_git` 丢弃 `finish_connect` 返回值并退出 0，Libra 仍以 128 失败。
+
 
 ## 还未实现的功能
 

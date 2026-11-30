@@ -101,7 +101,7 @@ impl CliFixture {
         stdout_trim(&output)
     }
 
-    fn assert_orphan_first_commit(&self, branch: &str, message: &str) {
+    fn assert_orphan_first_commit(&self, branch: &str, message: &str, expect_cleared: bool) {
         assert_eq!(
             self.symbolic_head(),
             format!("refs/heads/{branch}"),
@@ -114,11 +114,26 @@ impl CliFixture {
             String::from_utf8_lossy(&unborn_head.stdout),
             String::from_utf8_lossy(&unborn_head.stderr)
         );
-        assert_eq!(
-            fs::read_to_string(self.repo.join("file.txt")).expect("read retained worktree file"),
-            "base\n",
-            "orphan switch should preserve the working tree"
-        );
+        if expect_cleared {
+            assert!(
+                !self.repo.join("file.txt").exists(),
+                "switch --orphan should remove tracked worktree files"
+            );
+            let ls = self.success(&self.repo, &["ls-files"]);
+            assert!(
+                ls.stdout.is_empty(),
+                "switch --orphan should clear the index"
+            );
+            fs::write(self.repo.join("orphan.txt"), "fresh\n").expect("write orphan file");
+            self.success(&self.repo, &["add", "orphan.txt"]);
+        } else {
+            assert_eq!(
+                fs::read_to_string(self.repo.join("file.txt"))
+                    .expect("read retained worktree file"),
+                "base\n",
+                "checkout --orphan should preserve the working tree"
+            );
+        }
 
         self.success(&self.repo, &["commit", "-s", "-m", message]);
 
@@ -158,7 +173,7 @@ fn switch_orphan_keeps_unborn_head_until_first_root_commit() {
 
     fixture.success(&fixture.repo, &["switch", "--orphan", "fresh"]);
 
-    fixture.assert_orphan_first_commit("fresh", "fresh root");
+    fixture.assert_orphan_first_commit("fresh", "fresh root", true);
 }
 
 #[test]
@@ -167,7 +182,7 @@ fn checkout_orphan_uses_same_unborn_root_semantics() {
 
     fixture.success(&fixture.repo, &["checkout", "--orphan", "fresh"]);
 
-    fixture.assert_orphan_first_commit("fresh", "checkout root");
+    fixture.assert_orphan_first_commit("fresh", "checkout root", false);
 }
 
 #[test]

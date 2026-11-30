@@ -4514,3 +4514,151 @@ fn color_branch_never_and_pipe_no_ansi() {
         String::from_utf8_lossy(&piped.stdout)
     );
 }
+
+// ===========================================================================
+// BR-04 (#681): `--set-upstream-to=refs/heads/<branch>` & self-tracking warning
+// ===========================================================================
+
+fn br04_repo_snap(
+    repo_root: &std::path::Path,
+) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+    let storage_dir = repo_root.join(".libra");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime for br04 snap");
+    runtime.block_on(async {
+        let git_store = libra::storage::runtime::open_git_store_read_only(&storage_dir)
+            .await
+            .expect("open git store read-only");
+        let mut refs: Vec<String> = git_store
+            .list_refs(None)
+            .await
+            .expect("list refs")
+            .into_iter()
+            .map(|r| format!("{r:?}"))
+            .collect();
+        refs.sort();
+
+        let mut reflogs: Vec<String> = git_store
+            .list_all_reflogs()
+            .await
+            .expect("list reflogs")
+            .into_iter()
+            .map(|r| format!("{r:?}"))
+            .collect();
+        reflogs.sort();
+
+        let config_store = libra::storage::runtime::open_repo_config_store_read_only(&storage_dir)
+            .await
+            .expect("open config store read-only");
+        let mut configs: Vec<String> = config_store
+            .list_all()
+            .await
+            .expect("list config entries")
+            .into_iter()
+            .map(|c| format!("{c:?}"))
+            .collect();
+        configs.sort();
+
+        let meta_store = libra::storage::runtime::open_repo_metadata_store_read_only(&storage_dir)
+            .await
+            .expect("open metadata store read-only");
+        let mut metadata: Vec<String> = meta_store
+            .list_metadata_scope("branch")
+            .await
+            .expect("list branch metadata")
+            .into_iter()
+            .map(|m| format!("{m:?}"))
+            .collect();
+        metadata.sort();
+
+        (refs, reflogs, configs, metadata)
+    })
+}
+
+#[test]
+fn set_upstream_refs_heads() {
+    // AC1 & AC2: `libra branch --set-upstream-to=refs/heads/other` writes
+    // `branch.main.remote=.` and `branch.main.merge=refs/heads/other`.
+    let repo_pos = create_committed_repo_via_cli();
+    let p_pos = repo_pos.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], p_pos),
+        "branch other",
+    );
+    let set_out = run_libra_command(&["branch", "--set-upstream-to=refs/heads/other"], p_pos);
+    assert_eq!(
+        set_out.status.code(),
+        Some(0),
+        "AC1/AC2 command failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let remote_val = run_libra_command(&["config", "get", "branch.main.remote"], p_pos);
+    assert_cli_success(&remote_val, "config get branch.main.remote");
+    assert_eq!(
+        String::from_utf8_lossy(&remote_val.stdout).trim(),
+        ".",
+        "AC1: branch.main.remote must be '.'"
+    );
+    let merge_val = run_libra_command(&["config", "get", "branch.main.merge"], p_pos);
+    assert_cli_success(&merge_val, "config get branch.main.merge");
+    assert_eq!(
+        String::from_utf8_lossy(&merge_val.stdout).trim(),
+        "refs/heads/other",
+        "AC2: branch.main.merge must be 'refs/heads/other'"
+    );
+
+    // AC3–AC6: self-tracking via `refs/heads/main` and short `main` both emit
+    // `warning: not setting branch 'main' as its own upstream`, exit 0, and
+    // leave SNAP (including pre-configured upstream values) unchanged.
+    let repo_self = create_committed_repo_via_cli();
+    let p_self = repo_self.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], p_self),
+        "branch other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], p_self),
+        "preset branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/keep"], p_self),
+        "preset branch.main.merge",
+    );
+
+    // AC3 & AC5: qualified `refs/heads/main`
+    let before_ac3 = br04_repo_snap(p_self);
+    let self_qualified =
+        run_libra_command(&["branch", "--set-upstream-to=refs/heads/main"], p_self);
+    assert_eq!(
+        self_qualified.status.code(),
+        Some(0),
+        "AC3 exit code must be 0, stderr={}",
+        String::from_utf8_lossy(&self_qualified.stderr)
+    );
+    let stderr_ac3 = String::from_utf8_lossy(&self_qualified.stderr);
+    assert!(
+        stderr_ac3.contains("warning: not setting branch 'main' as its own upstream"),
+        "AC3 expected self-tracking warning, got: {stderr_ac3}"
+    );
+    let after_ac3 = br04_repo_snap(p_self);
+    assert_eq!(before_ac3, after_ac3, "AC5: SNAP must stay unchanged");
+
+    // AC4 & AC6: short name `main`
+    let before_ac4 = br04_repo_snap(p_self);
+    let self_short = run_libra_command(&["branch", "--set-upstream-to=main"], p_self);
+    assert_eq!(
+        self_short.status.code(),
+        Some(0),
+        "AC4 exit code must be 0, stderr={}",
+        String::from_utf8_lossy(&self_short.stderr)
+    );
+    let stderr_ac4 = String::from_utf8_lossy(&self_short.stderr);
+    assert!(
+        stderr_ac4.contains("warning: not setting branch 'main' as its own upstream"),
+        "AC4 expected self-tracking warning, got: {stderr_ac4}"
+    );
+    let after_ac4 = br04_repo_snap(p_self);
+    assert_eq!(before_ac4, after_ac4, "AC6: SNAP must stay unchanged");
+}

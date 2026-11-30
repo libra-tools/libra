@@ -16,7 +16,7 @@ GIT_INDEX_FILE 等价物）合成离线修订组合环路。发布走 `update-re
   resolver，支持 commit/tag/ref 与 `^{tree}` 等 typed peel（Libra 超集）。
 - 有意差异：空消息拒绝（D-empty-message 全库规则；git plumbing 接受——
   重放含空消息的外部历史暂不可行，已注明）；v1 恒不签名（git 此处尊重
-  commit.gpgsign——vault 签名为后续项；注意 libra init 默认 vault.signing=true
+  commit.gpgsign——vault 签名为后续项；注意 `CS-02` 起 `libra init` 不再默认写入 `vault.signing=true`，新仓库默认不签名
   下 porcelain 全签而 plumbing 不签的不对称已文档化）；不支持
   GIT_AUTHOR_DATE/GIT_COMMITTER_DATE（OID 跨运行不可复现——后续项）；
   TTY 无消息源即 usage 错误（agent 安全：绝不挂起等输入）。

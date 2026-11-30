@@ -2589,6 +2589,59 @@ fn cherry_pick_unsupported_strategy_rejected() {
 /// since the code path errors when the vault yields no signature, a clean exit
 /// proves the commit was actually signed; the commit carries a signature block.
 #[test]
+fn cherry_pick_default_unsigned_with_vault_key() {
+    let repo = tempdir().expect("create fresh repo for CS-02a AC4");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "default libra init");
+    configure_identity_via_cli(p);
+    // Confirm the vault PGP key exists and `vault.signing` is unset.
+    assert_cli_success(
+        &run_libra_command(&["config", "get", "vault.gpg.pubkey"], p),
+        "vault key must exist after default init",
+    );
+    let cfg = run_libra_command(&["config", "--list"], p);
+    assert_cli_success(&cfg, "config --list");
+    assert!(
+        !String::from_utf8_lossy(&cfg.stdout)
+            .lines()
+            .any(|line| line.starts_with("vault.signing=")),
+        "vault.signing must be unset on a fresh repo"
+    );
+
+    std::fs::write(p.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "feature"], p),
+        "switch -c feature",
+    );
+    std::fs::write(p.join("feat.txt"), "feat\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "feat.txt"], p), "add feat");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "feature change", "--no-verify"], p),
+        "commit feat",
+    );
+    let feat = cp_rev_parse(p, "HEAD");
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], p),
+        "switch back to main",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", &feat], p),
+        "cherry-pick feature commit without signing config",
+    );
+    let body = cp_raw_head_commit(p);
+    assert!(
+        !body.contains("gpgsig ") && !body.contains("-----BEGIN PGP SIGNATURE-----"),
+        "CS-02a AC4: default cherry-pick without signing config must not contain gpgsig: {body}"
+    );
+}
+
+#[test]
 fn cherry_pick_gpg_sign_via_vault_succeeds() {
     let (repo, feat) = repo_with_feature_commit("f.txt", "feat\n", "feature work");
     assert_cli_success(
@@ -5511,11 +5564,7 @@ fn cherry_pick_unborn_ff_refuses_staged_entries() {
         &run_libra_command(&["switch", "--orphan", "unborn"], p),
         "switch --orphan",
     );
-    assert_cli_success(
-        &run_libra_command(&["rm", "--cached", "-r", "."], p),
-        "unstage",
-    );
-    let _ = std::fs::remove_file(p.join("tracked.txt"));
+    // I1045-01: `switch --orphan` already clears the index and removes tracked worktree files.
     std::fs::write(p.join("s.txt"), "staged-unique\n").unwrap();
     assert_cli_success(&run_libra_command(&["add", "s.txt"], p), "add s.txt");
 
@@ -5608,11 +5657,7 @@ fn unborn_ff_fixture() -> (tempfile::TempDir, String) {
         &run_libra_command(&["switch", "--orphan", "unborn"], repo.path()),
         "orphan",
     );
-    assert_cli_success(
-        &run_libra_command(&["rm", "--cached", "-r", "."], repo.path()),
-        "unstage",
-    );
-    let _ = std::fs::remove_file(repo.path().join("file1"));
+    // I1045-01: `switch --orphan` already clears the index and removes tracked worktree files.
     (repo, first)
 }
 
