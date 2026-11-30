@@ -12,9 +12,9 @@ libra completions <shell>
 
 ## 说明
 
-`completions` 将请求 shell 的 completion 脚本打印到 stdout。脚本由 Libra 当前 clap 命令树生成，因此总是反映当前子命令和标志表面，不需要手动维护表格。
+`completions` 将请求 shell 的静态 AOT completion 脚本打印到 stdout。脚本通过静态补全元数据边界（`src/internal/completion/`）直接基于 Libra 当前编译的 clap 命令树生成，因此所有公开命令路径、嵌套子命令、标志、可见别名及按特性编译的命令都与当前构建完全一致，无需维护第二套解析器。
 
-该命令不读取仓库状态，也可在仓库外工作。
+该命令不读取仓库或配置状态，也可在仓库外工作。
 
 安装方式是把脚本重定向到 shell 会加载 completions 的位置，或用 `eval` 将其加载到当前 shell 做一次性会话使用。
 

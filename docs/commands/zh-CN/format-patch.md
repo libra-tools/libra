@@ -41,10 +41,11 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `--no-base` | | 不输出 `base-commit:` 尾注，覆盖 `--base`（Libra 没有 `format.useAutoBase` 配置可重置） | 关闭 |
 | `--start-number <N>` | | 从 `N` 开始编号 | 1 |
 | `--subject-prefix <PREFIX>` | | 在 Subject: 行使用 `PREFIX` 而不是 `PATCH`；空值在关闭编号时去掉空方括号，cover letter 与补丁共享组合后的标签 | `PATCH` |
-| `--interdiff <REV>` | | 在封面信输出 `Interdiff against v<n-1>:`（无 `-v` 时为 `Interdiff:`），直接比较 `<REV>` 的树与末个补丁的树；多补丁系列会隐含封面信；单补丁且无封面信时区块位于补丁 diff 之后、签名之前并缩进两空格，有封面信时补丁不重复输出 | 关闭 |
+| `--interdiff <REV>` | | 在封面信输出 `Interdiff against v<n-1>:`（无 `-v` 时为 `Interdiff:`），直接比较 `<REV>` 的树与末个补丁的树；多补丁系列默认隐含封面信，但显式禁用封面信（`--no-cover-letter` 或 `format.coverLetter=false/no/off/0`）时以 `--interdiff requires --cover-letter or single patch`（`LBR-CLI-002`，退出 129）拒绝；单补丁且无封面信时区块位于补丁 diff 之后、签名之前并缩进两空格，有封面信时补丁不重复输出 | 关闭 |
+| `--range-diff <REV>`（不支持） | | 先按 Git 三态规则检查封面信前置条件（多补丁且显式禁用封面信时以 `--range-diff requires --cover-letter or single patch`、`LBR-CLI-002`/129 拒绝），前置条件满足时以 `LBR-UNSUPPORTED-001`（退出 128，提示指向 `#898`）拒绝 | 关闭 |
 | `--cover-from-description <MODE>` | | 分支描述如何进入封面信：`default`/`message` 整段写入正文，`subject` 把首段（空格拼接）写入 `Subject:`、其余写入正文，`none` 保留占位符，`auto` 仅在格式化首段不超过 100 字节时用 subject；非法模式即使没有 `--cover-letter` 也拒绝 | `default` |
-| `--cover-letter` | | 生成 cover-letter 模板（`0000-cover-letter<suffix>`，或 `--numbered-files` 下的 `0`） | false  覆盖 `format.coverLetter=false`；未给 `--from`/`format.from` 时，封面信 `From:` 默认取执行时提交者身份（`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`，否则 `user.name`/`user.email`）；补丁仍用提交作者。 `format.coverLetter=true|false|auto` 提供默认值（`auto` 仅在多补丁系列生成），`--commit-list-format` 隐含封面信（`--no-cover-letter` 可关闭）。 |
-| `--no-cover-letter` | | 不生成封面信；覆盖 `format.coverLetter` 以及 `--commit-list-format` 隐含的封面信（与 `--cover-letter` 以最后者为准） | — |
+| `--cover-letter` | | 生成 cover-letter 模板（`0000-cover-letter<suffix>`，或 `--numbered-files` 下的 `0`） | false  覆盖 `format.coverLetter=false/no/off/0` 与 `--no-cover-letter`（CLI 最后者优先）；未给 `--from`/`format.from` 时，封面信 `From:` 默认取执行时提交者身份（`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`，否则 `user.name`/`user.email`）；补丁仍用提交作者。 `format.coverLetter=true|false|auto` 提供默认值（`auto` 仅在多补丁系列生成），`--commit-list-format` 隐含封面信（`--no-cover-letter` 可关闭）。 |
+| `--no-cover-letter` | | 显式禁用封面信；覆盖 `format.coverLetter`（含 `auto`/`true`）以及 `--commit-list-format` 隐含的封面信，并在多补丁 `--interdiff`/`--range-diff` 下触发封面信前置条件错误（与 `--cover-letter` 以最后者为准） | — |
 | `--thread[=<STYLE>]` | | 添加生成的 `Message-ID`/`In-Reply-To`/`References` headers（默认关闭）。裸 `--thread` 或 `--thread=shallow` 使每封补丁回复封面信/首补丁；`--thread=deep` 使每封补丁回复前一封，`References` 指向线程根 | false |
 | `--no-thread` | | 禁用生成的 threading headers；显式 `--in-reply-to` 仍会为每封邮件添加外部父邮件头 | false |
 | `format.filenameMaxLength`（配置） | | 文件名整体字节预算默认值（Git 默认 64，含 `NNNN-` 前缀、slug、后缀与 `v<N>-` reroll 前缀）；`--filename-max-length` 优先 | `64` |
@@ -183,6 +184,8 @@ unified diff
 | `-k` 与 `-n`、非空 `--rfc` 或显式 `--subject-prefix` 冲突 | `LBR-CLI-002`（退出 129；Git 退出 128），诊断列出冲突参数，不写入补丁 |
 | `--output` 与 `--stdout` 互斥，或 `--output` 与 `-o`/`--output-directory` 互斥 | `LBR-CLI-002`（退出 129；Git 退出 128），在打开或截断任何输出文件前拒绝 |
 | `--stdout` 与 `-o`/`--output-directory` 互斥 | `LBR-CLI-002`（退出 129；Git 退出 128），在写入前拒绝 |
+| 多补丁 `--interdiff` 或 `--range-diff` 且封面信被显式禁用（`--no-cover-letter` 或 `format.coverLetter=false/no/off/0`） | `LBR-CLI-002`（退出 129；Git 退出 128），在写入前报 `--interdiff requires --cover-letter or single patch` / `--range-diff requires --cover-letter or single patch` |
+| `--range-diff`（前置条件满足，不支持） | `LBR-UNSUPPORTED-001`（退出 128） |
 | `--base` 不是 series 的祖先 | `LBR-CLI-003`（退出 128） |
 | `--base=auto`（不支持） | `LBR-CLI-002`（退出 129） |
 | 无法打开或原子替换 `--output` 目标（父目录缺失或目标为目录） | `LBR-IO-002`（退出 128），保留原目标不变并清理临时文件 |

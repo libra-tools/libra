@@ -413,7 +413,7 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
     }
 
     let resolver = resolve_local_base_blob;
-    let prepared = prepare_patch_opts(
+    let prepared = prepare_patch_for_apply(
         &patch_text,
         args.strip,
         &workdir,
@@ -447,7 +447,7 @@ pub async fn execute_safe(args: ApplyArgs, output: &OutputConfig) -> CliResult<(
     }
 
     // Re-prepare (the previous `Ok` value was consumed by `targets()`).
-    let prepared = prepare_patch_opts(
+    let prepared = prepare_patch_for_apply(
         &patch_text,
         args.strip,
         &workdir,
@@ -1072,6 +1072,8 @@ fn stage_conflict_sides(sides: &HashMap<String, ConflictSides>) -> CliResult<()>
     let storage = util::objects_storage()
         .map_err(|error| CliError::fatal(format!("failed to open the object store: {error}")))?;
     for (target, (base, ours, theirs)) in sides {
+        // Remove any stage-0 entry so the path is purely unmerged (stages 1/2/3 only).
+        index.remove(target, 0);
         for (stage, bytes) in [(1u8, base), (2u8, ours), (3u8, theirs)] {
             let blob = Blob::from_content_bytes(bytes.clone());
             blob.try_save().map_err(|error| {
@@ -1199,11 +1201,41 @@ pub(crate) type BaseBlobResolver<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 /// old blob locally, ours/base/theirs are merged instead — a clean merge
 /// applies silently, a conflicting one keeps conflict markers in the
 /// prepared content and records the target in `conflicted`.
+///
+/// Payloadless full-index binary sections stay on direct-apply semantics here
+/// so shared callers like `am -3` are unaffected (WC-09b / DEFER-WC-04).
 pub(crate) fn prepare_patch_opts(
     patch_text: &str,
     strip: u32,
     workdir: &Path,
     resolve_base: Option<BaseBlobResolver<'_>>,
+) -> Result<PreparedPatch, PatchPreparationError> {
+    prepare_patch_with_options(patch_text, strip, workdir, resolve_base, false)
+}
+
+/// `apply`-dedicated entry point that enables three-way fallback on payloadless
+/// full-index binary sections when `resolve_base` is provided (WC-09b).
+pub(crate) fn prepare_patch_for_apply(
+    patch_text: &str,
+    strip: u32,
+    workdir: &Path,
+    resolve_base: Option<BaseBlobResolver<'_>>,
+) -> Result<PreparedPatch, PatchPreparationError> {
+    prepare_patch_with_options(
+        patch_text,
+        strip,
+        workdir,
+        resolve_base,
+        resolve_base.is_some(),
+    )
+}
+
+fn prepare_patch_with_options(
+    patch_text: &str,
+    strip: u32,
+    workdir: &Path,
+    resolve_base: Option<BaseBlobResolver<'_>>,
+    allow_binary_threeway: bool,
 ) -> Result<PreparedPatch, PatchPreparationError> {
     let invalid = PatchPreparationError::Invalid;
     let mut order: Vec<String> = Vec::new();
@@ -1302,25 +1334,53 @@ pub(crate) fn prepare_patch_opts(
                 .map_err(|error| invalid(error.to_string()))?;
             let post_oid = crate::internal::object_format::parse_repo_oid(post)
                 .map_err(|error| invalid(error.to_string()))?;
-            let current_oid =
-                git_internal::internal::object::blob::Blob::from_content_bytes(current).id;
-            if current_oid != pre_oid {
-                return Err(PatchPreparationError::DoesNotApply(format!(
-                    "binary patch preimage for '{target}' does not match the current file"
-                )));
-            }
             let kind = git_internal::hash::get_hash_kind();
-            let content = if post_oid.to_string() == git_internal::hash::ObjectHash::zero_str(kind)
-            {
-                None
+            let zero_oid = git_internal::hash::ObjectHash::zero_str(kind);
+            let current_oid =
+                git_internal::internal::object::blob::Blob::from_content_bytes(current.clone()).id;
+            let content = if current_oid == pre_oid {
+                if post_oid.to_string() == zero_oid {
+                    None
+                } else {
+                    let blob: git_internal::internal::object::blob::Blob =
+                        crate::command::load_object(&post_oid).map_err(|error| {
+                            PatchPreparationError::DoesNotApply(format!(
+                                "binary patch postimage for '{target}' is not available: {error}"
+                            ))
+                        })?;
+                    Some(blob.data)
+                }
+            } else if allow_binary_threeway && let Some(resolver) = resolve_base {
+                let Some(base_bytes) = resolver(pre) else {
+                    return Err(PatchPreparationError::DoesNotApply(format!(
+                        "binary patch preimage for '{target}' is not available for three-way merge"
+                    )));
+                };
+                if post_oid.to_string() == zero_oid {
+                    return Err(PatchPreparationError::DoesNotApply(format!(
+                        "binary patch preimage for '{target}' does not match the current contents"
+                    )));
+                }
+                let Some(post_bytes) = resolver(post) else {
+                    return Err(PatchPreparationError::DoesNotApply(format!(
+                        "binary patch postimage for '{target}' is not available for three-way merge"
+                    )));
+                };
+                if current == post_bytes {
+                    clean_merges.push(target.clone());
+                    Some(current)
+                } else {
+                    // Binary content conflict: keep ours in worktree and record
+                    // base/ours/theirs for index stages 1/2/3.
+                    conflicted.push(target.clone());
+                    conflict_side_map
+                        .insert(target.clone(), (base_bytes, current.clone(), post_bytes));
+                    Some(current)
+                }
             } else {
-                let blob: git_internal::internal::object::blob::Blob =
-                    crate::command::load_object(&post_oid).map_err(|error| {
-                        PatchPreparationError::DoesNotApply(format!(
-                            "binary patch postimage for '{target}' is not available: {error}"
-                        ))
-                    })?;
-                Some(blob.data)
+                return Err(PatchPreparationError::DoesNotApply(format!(
+                    "binary patch preimage for '{target}' does not match the current contents"
+                )));
             };
             if !results.contains_key(&target) {
                 order.push(target.clone());
@@ -2210,10 +2270,14 @@ pub(crate) fn patch_index_old_ids(patch_text: &str, strip: u32) -> Vec<String> {
 pub(crate) fn resolve_local_base_blob(oid_prefix: &str) -> Option<Vec<u8>> {
     let storage = util::try_get_storage_path(None).ok()?;
     let full = resolve_loose_object_prefix(&storage, oid_prefix)?;
-    let (bytes, truncated) =
+    if let Ok((bytes, truncated)) =
         crate::utils::object::read_git_object_bounded(&storage, &full, MAX_PATCH_BYTES as u64)
-            .ok()?;
-    (!truncated).then_some(bytes)
+    {
+        return (!truncated).then_some(bytes);
+    }
+    let blob: git_internal::internal::object::blob::Blob =
+        crate::command::load_object(&full).ok()?;
+    (blob.data.len() <= MAX_PATCH_BYTES).then_some(blob.data)
 }
 
 fn resolve_loose_object_prefix(
@@ -2390,4 +2454,74 @@ fn reject_symlink_components(target: &str, workdir: &Path) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use git_internal::internal::object::blob::Blob;
+
+    use super::*;
+
+    #[test]
+    fn default_entry_keeps_binary_threeway_disabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let v1 = b"v1\0\n".to_vec();
+        let v2 = b"v2\0\n".to_vec();
+        let v3 = b"v3\0\n".to_vec();
+        let v1_oid = Blob::from_content_bytes(v1.clone()).id.to_string();
+        let v2_oid = Blob::from_content_bytes(v2.clone()).id.to_string();
+
+        let bin_path = dir.path().join("bin.png");
+        fs::write(&bin_path, &v3).expect("write v3");
+
+        let patch = format!(
+            "diff --git a/bin.png b/bin.png\n\
+             index {v1_oid}..{v2_oid} 100644\n\
+             Binary files a/bin.png and b/bin.png differ\n"
+        );
+        let resolver = |oid: &str| -> Option<Vec<u8>> {
+            if oid == v1_oid {
+                Some(v1.clone())
+            } else if oid == v2_oid {
+                Some(v2.clone())
+            } else {
+                None
+            }
+        };
+
+        // Default shared entry (`am` path) must keep binary three-way fallback disabled.
+        let default_err = prepare_patch_opts(
+            &patch,
+            1,
+            dir.path(),
+            Some(&resolver as BaseBlobResolver<'_>),
+        )
+        .expect_err("default entry must reject mismatched binary preimage");
+        match &default_err {
+            PatchPreparationError::DoesNotApply(msg) | PatchPreparationError::Invalid(msg) => {
+                assert!(
+                    msg.contains("does not match the current contents"),
+                    "unexpected error message: {msg}"
+                );
+            }
+        }
+        assert_eq!(
+            fs::read(&bin_path).expect("read bin.png after default entry"),
+            v3
+        );
+
+        // Control: `apply`-dedicated entry enables binary three-way fallback and records conflict.
+        let prepared = prepare_patch_for_apply(
+            &patch,
+            1,
+            dir.path(),
+            Some(&resolver as BaseBlobResolver<'_>),
+        )
+        .expect("apply entry must produce three-way binary conflict");
+        assert_eq!(prepared.conflicted(), &["bin.png".to_string()]);
+        assert_eq!(
+            prepared.conflict_sides().get("bin.png"),
+            Some(&(v1, v3, v2))
+        );
+    }
 }

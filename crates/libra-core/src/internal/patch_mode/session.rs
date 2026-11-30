@@ -22,13 +22,15 @@ pub enum StagePrompt {
     ModeChange,
 }
 
-/// Which patch-mode verb the session uses (`add -p` vs `reset -p`).
+/// Which patch-mode verb the session uses (`add -p`, `reset -p`, `restore -p`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PatchSessionKind {
     #[default]
     Stage,
     Unstage,
     ApplyToIndex,
+    DiscardWorktree,
+    ApplyToWorktree,
 }
 
 impl StagePrompt {
@@ -46,6 +48,18 @@ impl StagePrompt {
             (PatchSessionKind::ApplyToIndex, Self::Deletion) => "Apply deletion to index",
             (PatchSessionKind::ApplyToIndex, Self::Addition) => "Apply addition to index",
             (PatchSessionKind::ApplyToIndex, Self::ModeChange) => "Apply mode change to index",
+            (PatchSessionKind::DiscardWorktree, Self::Hunk) => "Discard this hunk from worktree",
+            (PatchSessionKind::DiscardWorktree, Self::Deletion) => "Discard deletion from worktree",
+            (PatchSessionKind::DiscardWorktree, Self::Addition) => "Discard addition from worktree",
+            (PatchSessionKind::DiscardWorktree, Self::ModeChange) => {
+                "Discard mode change from worktree"
+            }
+            (PatchSessionKind::ApplyToWorktree, Self::Hunk) => "Apply this hunk to worktree",
+            (PatchSessionKind::ApplyToWorktree, Self::Deletion) => "Apply deletion to worktree",
+            (PatchSessionKind::ApplyToWorktree, Self::Addition) => "Apply addition to worktree",
+            (PatchSessionKind::ApplyToWorktree, Self::ModeChange) => {
+                "Apply mode change to worktree"
+            }
         }
     }
 
@@ -209,6 +223,20 @@ pub fn help_text_for(letters: &str, kind: PatchSessionKind) -> String {
         PatchSessionKind::ApplyToIndex => (
             "apply this hunk to index",
             "do not apply this hunk to index",
+            "quit; do not apply this hunk or any of the remaining ones",
+            "apply this hunk and all later hunks in the file",
+            "do not apply this hunk or any of the later hunks in the file",
+        ),
+        PatchSessionKind::DiscardWorktree => (
+            "discard this hunk from worktree",
+            "do not discard this hunk from worktree",
+            "quit; do not discard this hunk or any of the remaining ones",
+            "discard this hunk and all later hunks in the file",
+            "do not discard this hunk or any of the later hunks in the file",
+        ),
+        PatchSessionKind::ApplyToWorktree => (
+            "apply this hunk to worktree",
+            "do not apply this hunk to worktree",
             "quit; do not apply this hunk or any of the remaining ones",
             "apply this hunk and all later hunks in the file",
             "do not apply this hunk or any of the later hunks in the file",

@@ -22,10 +22,8 @@ Phase 0 编号 0.1）。脚本由 clap 命令树实时生成，始终跟随真�
   结构体解耦。
 - preflight：列入 `command_preflight` 的 `CommandPreflight::none()` 组——不做
   hash-kind preflight、不需要仓库。
-- 源码分层：`src/command/completions.rs`：`CompletionsArgs`（`shell: Shell`，
-  `value_enum`）、`CompletionsOutput`（`shell`/`script`）、`execute_safe`。
-- 生成：`clap_complete::generate(shell, &mut cmd, "libra", &mut buf)`；bin name
-  恒为 `libra`（与 crate 名无关）；脚本按 UTF-8 lossy 转换。
+- 源码分层：`src/internal/completion/mod.rs`（静态生成消费者 `build_static_completion_command` / `generate_static_script`）、`src/internal/completion/static_metadata.rs`（静态元数据边界、`validate_registrations` 未知键 fail-closed 覆盖守卫、`collect_public_command_nodes` 命令树收集器）、`src/command/completions.rs`（`CompletionsArgs`、`CompletionsOutput`、`execute_safe`）、`src/cli.rs::build_cli_command`。
+- 生成：`internal::completion::generate_static_script(args.shell, cmd)` 先校验静态元数据注册键与实时 clap 命令树一致，再调用 `clap_complete::generate(shell, &mut cmd, "libra", &mut buf)`；bin name 恒为 `libra`（与 crate 名无关）；不改变任何 CLI 参数解析行为。
 - 输出契约：默认把脚本原样写 stdout（不加/删尾换行，便于重定向或 `eval`）；
   `--json`/`--machine` 走 `emit_json_data("completions", { shell, script })`。
 - 底层操作对象：无。不触碰对象库/index/refs/SQLite/网络。

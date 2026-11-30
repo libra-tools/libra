@@ -354,6 +354,8 @@ pub enum StableErrorCode {
     /// Another process held the capture queue lock for the hook's whole
     /// wait window; the hook queued nothing.
     CaptureQueueBusy,
+    /// Merge shortlog commit scan exceeded the 100,000-commit safety cap (`I977-01`).
+    MergeShortlogScanLimitExceeded,
 }
 
 impl Serialize for StableErrorCode {
@@ -430,6 +432,7 @@ impl StableErrorCode {
             Self::CaptureDatabaseBusy => "LBR-AGENT-047",
             Self::CaptureSchemaTooNew => "LBR-AGENT-048",
             Self::CaptureQueueBusy => "LBR-AGENT-049",
+            Self::MergeShortlogScanLimitExceeded => "LBR-MERGE-001",
         }
     }
 
@@ -466,7 +469,7 @@ impl StableErrorCode {
                 CliErrorCategory::Internal
             }
             Self::WarningEmitted => CliErrorCategory::Warning,
-            Self::AddNothingStaged => CliErrorCategory::Cli,
+            Self::AddNothingStaged | Self::MergeShortlogScanLimitExceeded => CliErrorCategory::Cli,
             Self::BisectNotActive | Self::BisectNoCandidates => CliErrorCategory::Repo,
             // Obliteration: not-found/packed are object-state (Repo); the
             // confirmation refusal is a Conflict-style block against an
@@ -704,6 +707,9 @@ impl StableErrorCode {
             }
             Self::MemoryEpisodeNotFound => {
                 "The requested memory episode id is absent from the current window projection."
+            }
+            Self::MergeShortlogScanLimitExceeded => {
+                "Merge shortlog commit scan exceeded the maximum scan limit; reduce the merge range and retry."
             }
         }
     }
@@ -2326,6 +2332,10 @@ mod tests {
             (StableErrorCode::CaptureDatabaseBusy, "LBR-AGENT-047"),
             (StableErrorCode::CaptureSchemaTooNew, "LBR-AGENT-048"),
             (StableErrorCode::CaptureQueueBusy, "LBR-AGENT-049"),
+            (
+                StableErrorCode::MergeShortlogScanLimitExceeded,
+                "LBR-MERGE-001",
+            ),
         ] {
             assert_eq!(variant.as_str(), code);
         }
@@ -2498,6 +2508,10 @@ mod tests {
         }
         assert_eq!(
             StableErrorCode::AgentSchemaVersionUnsupported.category(),
+            CliErrorCategory::Cli
+        );
+        assert_eq!(
+            StableErrorCode::MergeShortlogScanLimitExceeded.category(),
             CliErrorCategory::Cli
         );
     }

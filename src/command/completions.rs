@@ -47,16 +47,16 @@ struct CompletionsOutput {
 ///   `{ shell, script }` envelope, otherwise the raw script is written to stdout.
 pub fn execute_safe(
     args: CompletionsArgs,
-    mut cmd: clap::Command,
+    cmd: clap::Command,
     output: &OutputConfig,
 ) -> crate::utils::error::CliResult<()> {
-    // The tool is always invoked as `libra`, independent of the crate name.
-    const BIN_NAME: &str = "libra";
-
-    let mut buffer: Vec<u8> = Vec::new();
-    clap_complete::generate(args.shell, &mut cmd, BIN_NAME, &mut buffer);
-    // Completion scripts are valid UTF-8; lossy conversion is a safe fallback.
-    let script = String::from_utf8_lossy(&buffer).into_owned();
+    let script =
+        crate::internal::completion::generate_static_script(args.shell, cmd).map_err(|detail| {
+            crate::utils::error::CliError::fatal(format!(
+                "static completion metadata validation failed: {detail}"
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+        })?;
 
     if output.is_json() {
         emit_json_data(

@@ -134,17 +134,13 @@ libra add --ignore-errors src/
 
 从 `<file>` 读取 pathspec（每行一个）；命令行不得同时给出 pathspec。文件中的条目使用与位置 pathspec 相同的共享匹配器和 magic 形式。值为 `-` 时从 stdin 读取（绝不打开工作树里字面名为 `-` 的文件）。换行模式按 `\n` 分割并去掉每行末尾的一个 `\r`，因此 CRLF 列表可用；空行会被忽略。列表为 NUL 分隔（例如其它工具的 `-z` 输出）时配合 `--pathspec-file-nul`——NUL 模式保留每个字节（含 CR）。
 
-内容非 UTF-8 或文件无法读取时为致命 `LBR-IO-001`（exit 128），零写入。空列表按用法错误处理
-（`nothing specified, nothing added`，exit 129）——Git 把空列表视为零操作，属有意差异。
+内容非 UTF-8 或文件无法读取时为致命 `LBR-IO-001`（exit 128），零写入。空列表（且未带 `-A`/`-u` 等整树模式时）是带诊断的成功 no-op（exit 0、stdout 为空、stderr 输出 `Nothing specified, nothing added.`），与 Git 对齐。
 
 换行模式下，以 `"` 开头的行按 Git C-style 引号字符串解码（`\n`、`\t`、`\"`、`\\`、八进制转义等），
 因此含空格或引号的路径可正确传入；未加引号的行按字面使用。引号格式错误（未闭合、闭合引号后有多余
 字节、未知转义）为致命 `LBR-IO-001`（exit 128），零写入。NUL 模式不解码。
 
-`--pathspec-from-file` 不能与 `-p`/`--patch`、`--edit`、`--interactive` 或命令行 pathspec 参数共用
-（Git 的 `cannot be used together` 契约）：每种组合都是用法错误（`LBR-CLI-002`，exit 129）、零写入。
-（Git 对同样组合以 exit 128 拒绝；Libra 的 129 是其用法错误码——属有意差异。
-`--interactive` 保留其自身的 declined-flag 拒绝：exit 128 + `LBR-UNSUPPORTED-001`。）
+`--pathspec-from-file` 不能与 `-p`/`--patch`、`-i`/`--interactive`、`--edit` 或命令行 pathspec 参数共用：每种组合都是用法错误（`LBR-CLI-002`，exit 129）、零写入，并输出 Git 冲突诊断（`options '--pathspec-from-file' and '--interactive/--patch' cannot be used together`、`options '--pathspec-from-file' and '--edit' cannot be used together` 或 `'--pathspec-from-file' and pathspec arguments cannot be used together`）。单独 `-i`/`--interactive` 仍在解析阶段以 `LBR-UNSUPPORTED-001`（exit 128）拒绝，单独 `--edit` 仍是未知选项用法错误（`LBR-CLI-002`，exit 129），均在访问索引前 fail-closed。
 
 ```bash
 libra add --pathspec-from-file paths.txt
@@ -154,7 +150,7 @@ libra add --pathspec-from-file paths.bin --pathspec-file-nul
 
 ### `--pathspec-file-nul`
 
-将 `--pathspec-from-file` 输入视为 NUL 分隔，而不是换行分隔。必须与 `--pathspec-from-file` 一起使用；单独使用是用法错误。
+将 `--pathspec-from-file` 输入视为 NUL 分隔，而不是换行分隔。必须与 `--pathspec-from-file` 一起使用；单独使用报 `LBR-CLI-002`（exit 129）及 `the option '--pathspec-file-nul' requires '--pathspec-from-file'.`。
 
 ### `--chmod=(+|-)x`
 

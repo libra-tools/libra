@@ -335,13 +335,26 @@ pub struct BranchArgs {
     #[command(subcommand)]
     pub subcommand: Option<BranchSubcommand>,
 
-    /// new branch name
-    #[clap(group = "action")]
+    /// New branch name, or the first wildcard pattern when listing (`--list` / `-l`)
+    #[clap(conflicts_with_all = [
+        "delete",
+        "delete_safe",
+        "unset_upstream",
+        "edit_description",
+        "show_current",
+        "rename",
+        "copy",
+        "copy_force",
+    ])]
     pub new_branch: Option<String>,
 
-    /// base branch name or commit hash
+    /// Base branch name or commit hash, or the second wildcard pattern when listing
     #[clap(requires = "new_branch")]
     pub commit_hash: Option<String>,
+
+    /// Additional wildcard patterns when listing branches (`--list <pattern>...`)
+    #[clap(requires = "commit_hash", value_name = "PATTERN")]
+    pub list_patterns: Vec<String>,
 
     /// Reset `<new_branch>` to `<start-point>` even when it already exists
     /// (Git's `-f` / `--force`). Without it an existing name is refused.
@@ -505,6 +518,34 @@ pub struct BranchArgs {
     /// `[<upstream>: ahead N, behind M]` for branches with a configured upstream.
     #[clap(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
     pub verbose: u8,
+}
+
+impl BranchArgs {
+    /// True when flags explicitly or implicitly request branch listing.
+    fn implies_list_mode(&self) -> bool {
+        self.list
+            || !self.contains.is_empty()
+            || !self.no_contains.is_empty()
+            || self.points_at.is_some()
+            || self.merged.is_some()
+            || self.no_merged.is_some()
+            || self.sort.is_some()
+            || self.no_sort
+            || self.format.is_some()
+    }
+
+    /// Positional arguments interpreted as wildcard patterns in list mode.
+    fn positional_list_patterns(&self) -> Vec<&str> {
+        let mut patterns = Vec::new();
+        if let Some(first) = self.new_branch.as_deref() {
+            patterns.push(first);
+        }
+        if let Some(second) = self.commit_hash.as_deref() {
+            patterns.push(second);
+        }
+        patterns.extend(self.list_patterns.iter().map(String::as_str));
+        patterns
+    }
 }
 /// Fire-and-forget entry: prints the rendered error to stderr but does not
 /// signal exit code.
@@ -1021,7 +1062,13 @@ pub async fn execute_safe(args: BranchArgs, output: &OutputConfig) -> CliResult<
     // (`branch -v diff`, `branch --no-column diff main`, …), the `diff` token
     // lands in `new_branch` — refuse rather than silently create a branch
     // literally named `diff` (documented; escape hatch: `libra switch -c diff`).
-    if let Some(verb @ ("diff" | "reset")) = args.new_branch.as_deref() {
+    // List mode treats positionals as wildcard patterns, so `branch --list diff`
+    // is allowed.
+    if !args.implies_list_mode()
+        && !args.remotes
+        && !args.all
+        && let Some(verb @ ("diff" | "reset")) = args.new_branch.as_deref()
+    {
         return Err(CliError::command_usage(format!(
             "`{verb}` is a reserved branch verb here (`libra branch {verb} …`) and branch \
              flags cannot be combined with it"
@@ -1030,6 +1077,14 @@ pub async fn execute_safe(args: BranchArgs, output: &OutputConfig) -> CliResult<
         .with_hint(format!(
             "to create a branch literally named `{verb}`: `libra switch -c {verb}`"
         )));
+    }
+    if (args.remotes || args.all) && !args.implies_list_mode() && args.new_branch.is_some() {
+        return Err(CliError::fatal(
+            "the -a, and -r, options to 'libra branch' do not take a branch name",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128)
+        .with_hint("did you mean to use: -a|-r --list <pattern>?"));
     }
     // Validate the `--column` mode up front so an invalid mode is rejected
     // regardless of output path; the enable decision is recomputed at render.
@@ -1167,6 +1222,9 @@ enum BranchError {
 
     #[error("too many arguments")]
     RenameTooManyArgs,
+
+    #[error("too many arguments")]
+    CreateTooManyArgs,
 
     #[error(transparent)]
     DelegatedCli(#[from] CliError),
@@ -1359,6 +1417,9 @@ impl From<BranchError> for CliError {
             BranchError::RenameTooManyArgs => CliError::command_usage("too many arguments")
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("usage: libra branch -m [old-name] new-name"),
+            BranchError::CreateTooManyArgs => CliError::command_usage("too many arguments")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint("usage: libra branch <new-branch> [<start-point>]"),
             BranchError::DelegatedCli(cli_error) => cli_error,
         }
     }
@@ -1736,6 +1797,9 @@ pub(crate) fn branch_mode_structural(args: &BranchArgs) -> BranchMode {
             upstream,
             idempotent: false,
         };
+    }
+    if args.implies_list_mode() || args.remotes || args.all {
+        return BranchMode::List;
     }
     if args.new_branch.is_some() {
         return BranchMode::Create;
@@ -2778,6 +2842,21 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
     Ok(BranchOutput::Copy { old_name, new_name })
 }
 
+/// Return `true` if `name` matches any Git-style wildcard pattern in `patterns`
+/// (`wildmatch` with flags = 0, optionally folded when `ignore_case` is set).
+fn matches_any_branch_pattern(name: &str, patterns: &[&str], ignore_case: bool) -> bool {
+    if ignore_case {
+        let folded_name = name.to_lowercase();
+        patterns.iter().any(|pattern| {
+            crate::command::log::decorate_filter::wildmatch(&pattern.to_lowercase(), &folded_name)
+        })
+    } else {
+        patterns
+            .iter()
+            .any(|pattern| crate::command::log::decorate_filter::wildmatch(pattern, name))
+    }
+}
+
 /// Body of `libra branch -l` / `-r` / `-a` (with optional commit filters).
 ///
 /// Functional scope:
@@ -2795,16 +2874,22 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
     } else {
         BranchListMode::Local
     };
+    let list_patterns = args.positional_list_patterns();
     let has_commit_filters = !args.contains.is_empty()
         || !args.no_contains.is_empty()
         || args.points_at.is_some()
         || args.merged.is_some()
         || args.no_merged.is_some()
-        || (args.sort.is_some() && !args.no_sort);
-    let (head_name, detached_head) = match Head::current().await {
+        || (args.sort.is_some() && !args.no_sort)
+        || !list_patterns.is_empty();
+    let (head_name, mut detached_head) = match Head::current().await {
         Head::Branch(name) => (Some(name), None),
         Head::Detached(commit_hash) => (None, Some(commit_hash.to_string())),
     };
+    if !list_patterns.is_empty() {
+        // Git omits the detached HEAD pseudo-entry when filtering by pattern.
+        detached_head = None;
+    }
 
     let mut local_branches = match list_mode {
         BranchListMode::Local | BranchListMode::All => Branch::list_branches_result(None)
@@ -2846,6 +2931,15 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
         if let Some(set) = &no_merged_set {
             branches.retain(|branch| !set.contains(&branch.commit));
         }
+    }
+    if !list_patterns.is_empty() {
+        local_branches.retain(|branch| {
+            matches_any_branch_pattern(&branch.name, &list_patterns, args.ignore_case)
+        });
+        remote_branches.retain(|branch| {
+            let short_name = plain_branch_display_name(branch);
+            matches_any_branch_pattern(&short_name, &list_patterns, args.ignore_case)
+        });
     }
     let local_branches_empty = local_branches.is_empty();
 
@@ -2904,6 +2998,16 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
             };
             match remote_head {
                 Ok(Some(Head::Branch(target))) => {
+                    if !list_patterns.is_empty() {
+                        let remote_head_short = format!("{}/HEAD", remote.name);
+                        if !matches_any_branch_pattern(
+                            &remote_head_short,
+                            &list_patterns,
+                            args.ignore_case,
+                        ) {
+                            continue;
+                        }
+                    }
                     let target_ref = remote_tracking_refname(&remote.name, &target);
                     let Some(target_branch) = remote_branches.iter().find(|branch| {
                         remote_tracking_refname(&remote.name, &branch.name) == target_ref
@@ -3008,7 +3112,7 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
             upstream,
             idempotent: _,
         } => {
-            if args.commit_hash.is_some() {
+            if args.commit_hash.is_some() || !args.list_patterns.is_empty() {
                 return Err(BranchError::TooManyUpstreamArgs);
             }
             let branch = match branch {
@@ -3028,6 +3132,9 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
             }
         }
         BranchMode::Create => {
+            if !args.list_patterns.is_empty() {
+                return Err(BranchError::CreateTooManyArgs);
+            }
             let new_branch = args
                 .new_branch
                 .clone()
@@ -3550,6 +3657,7 @@ pub async fn list_branches(
         no_column: false,
         new_branch: None,
         commit_hash: None,
+        list_patterns: vec![],
         force: false,
         create_reflog: false,
         no_sort: false,
@@ -4015,6 +4123,14 @@ mod tests {
             (&["branch", "--no-column"], BranchMode::List, true),
             (&["branch", "--ignore-case"], BranchMode::List, true),
             (&["branch", "feature"], BranchMode::Create, false),
+            (&["branch", "--list", "feat/*"], BranchMode::List, true),
+            (
+                &["branch", "--list", "feat/*", "fix/*", "docs/*"],
+                BranchMode::List,
+                true,
+            ),
+            (&["branch", "-l", "-a", "*main"], BranchMode::List, true),
+            (&["branch", "-l", "-r", "origin/*"], BranchMode::List, true),
             (&["branch", "-d", "feature"], BranchMode::DeleteSafe, false),
             (&["branch", "-D", "feature"], BranchMode::DeleteForce, false),
             (&["branch", "-m", "old", "new"], BranchMode::Rename, false),

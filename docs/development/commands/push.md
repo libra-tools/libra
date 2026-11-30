@@ -344,7 +344,7 @@ framing of the advertisement buffer before calling the shared parser.
 
 ## Issue #477 notes
 
-本地 upstream（remote=.）fail-closed
+早期关于本地 upstream（`remote=.`）的拒绝策略已由 issues/480 HP-16 取代。
 
 ## Issue #577 SSH 公钥拒绝诊断
 
@@ -362,6 +362,7 @@ host-key 优先，send-pack 第二进程和坏帧保留原语义。输出只含�
 See the user-facing command page for capability-first discovery, `object-format=blake3` negotiation, and mismatch stable codes. Named tests: `parse_discovery_does_not_infer_sha256_from_64_hex`, `blake3_*_round_trip`, `protocol_object_format_mismatch_error_contract`.
 
 - 2026-11-25（issues/480 HP-28）：已配置远端名优先于同名目录；Libra/Git 本地路径目标均按既有本地 push 语义处理，缺失路径零写入。
+- 2026-11-30（issues/531 PS-01 / ADR-PS-01）：仓库参数解析改用 `ConfigKv::remote_config` 以区分「未配置（`Ok(None)`）」与「读取失败（`Err` → `PushError::RepoState` / `LBR-REPO-002`，退出 128，不做路径回退）」，并保留仅 debug 构建的 `LIBRA_TEST=1` + `LIBRA_TEST_PUSH_FAIL_REMOTE_CONFIG_READ=1` 失败注入缝；未配置时经 `repository_arg::is_anonymous_repository_spec` 与新增的 `repository_arg::is_existing_local_repository_arg`（`Path::new(spec).exists()`）把磁盘上存在的裸名原样交由本地传输打开（非仓库目录沿用 `InvalidRemoteUrl` / `LBR-CLI-002`，不存在的裸名保持 `RemoteNotFound` / `LBR-CLI-003`）；匿名目标仍沿用既有 `refs/remotes/<参数原文>/<b>` 跟踪行写入（与 Git 差异登记 DEFER-PS-10）。回归：`tests/command/push_test.rs` 的 32 个 `ps01_*` 门（含 `refusal_gates!` 宏与逻辑状态快照自证门）。
 
 - 2026-11-25（issues/480 HP-25）：本地路径目标的 `-u` 直接写 `branch.<name>.remote`（路径）与 `branch.<name>.merge`，匿名目标没有 `refs/remotes/<path>` 可供 upstream 校验；非快进默认拒绝且零写入，`--force` 前滚。回归 `push_test::test_push_local_libra_non_ff_force_upstream_and_other_branch`。
 

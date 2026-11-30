@@ -50,6 +50,10 @@ pub struct DiffTreeArgs {
     /// Emit a patch instead of the default raw record.
     #[clap(short = 'p', long = "patch")]
     pub patch: bool,
+    /// Generate a diffstat (`--stat`). Combined with `-p`, emits the diffstat,
+    /// a blank line, and the patch from a single diff pass.
+    #[clap(long = "stat")]
+    pub stat: bool,
     /// Suppress the diff body (raw/patch) entirely.
     #[clap(short = 's', long = "no-patch")]
     pub no_patch: bool,
@@ -85,9 +89,20 @@ pub struct DiffTreeArgs {
     /// supported; the only accepted preset is `oneline`.
     #[clap(long = "format", visible_alias = "pretty", value_name = "FORMAT")]
     pub format: Option<String>,
+    /// Detect renames (`-M[<n>]` / `--find-renames[=<n>]`). Plumbing disables
+    /// rename detection by default regardless of `diff.renames`.
+    #[clap(
+        short = 'M',
+        long = "find-renames",
+        value_name = "n",
+        num_args = 0..=1,
+        default_missing_value = "50",
+        allow_hyphen_values = false
+    )]
+    pub find_renames: Option<String>,
     /// The "old" tree-ish, or the commit to diff against its first parent.
-    #[clap(value_name = "TREE-A")]
-    pub tree_a: String,
+    #[clap(value_name = "TREE-A", required = false)]
+    pub tree_a: Option<String>,
     /// The "new" tree-ish. Omitted for the single-commit form.
     #[clap(value_name = "TREE-B", required = false)]
     pub tree_b: Option<String>,
@@ -164,10 +179,11 @@ pub struct DiffFilesArgs {
 
 /// Append the output-mode flags shared by the diff plumbing wrappers. Git's
 /// plumbing default is raw, so raw is selected unless an explicit mode flag
-/// asks for patch, names, or no output at all.
+/// asks for patch, stat, names, or no output at all.
 fn push_output_mode(
     argv: &mut Vec<String>,
     patch: bool,
+    stat: bool,
     no_patch: bool,
     raw: bool,
     name_only: bool,
@@ -179,6 +195,8 @@ fn push_output_mode(
         argv.push("--name-status".to_string());
     } else if no_patch {
         argv.push("--no-patch".to_string());
+    } else if stat && !patch {
+        argv.push("--stat".to_string());
     } else if patch || raw {
         // Patch is the shared engine's default. An explicit `--raw` is appended
         // once below, including when it is combined with `-p`.
@@ -204,10 +222,16 @@ async fn run_via_diff(
     differences_exit_one: bool,
     stat_only: bool,
     plumbing_quiet: bool,
+    find_renames: Option<&str>,
 ) -> CliResult<()> {
     // `diff.renames` is porcelain-only in Git. Keep the shared engine's default
-    // rename detection out of plumbing, and bypass invalid porcelain config.
-    argv.insert(1, "--no-renames".to_string());
+    // rename detection out of plumbing unless `-M` / `--find-renames` was
+    // explicitly requested, and bypass invalid porcelain config.
+    if let Some(score) = find_renames {
+        argv.insert(1, format!("--find-renames={score}"));
+    } else {
+        argv.insert(1, "--no-renames".to_string());
+    }
     if differences_exit_one {
         argv.insert(1, "--exit-code".to_string());
     }
@@ -355,22 +379,52 @@ pub async fn execute_tree(args: DiffTreeArgs) {
     }
 }
 
-pub async fn execute_tree_safe(args: DiffTreeArgs, output: &OutputConfig) -> CliResult<()> {
+pub async fn execute_tree_safe(mut args: DiffTreeArgs, output: &OutputConfig) -> CliResult<()> {
     let header_format = match args.format.as_deref() {
         Some(value) => Some(parse_diff_tree_header_format(value)?),
         None => None,
     };
-    let recursive = args.recurse || args.tree_entries || args.patch;
-    if args.patch || args.name_only || args.name_status {
-        return execute_tree_delegated(args, recursive, output, header_format.as_ref()).await;
+    let tree_a = normalize_diff_tree_args(&mut args).await?;
+    let recursive = args.recurse || args.tree_entries || args.patch || args.stat;
+    if args.patch || args.stat || args.name_only || args.name_status {
+        return execute_tree_delegated(args, tree_a, recursive, output, header_format.as_ref())
+            .await;
     }
-    execute_tree_raw(args, recursive, output, header_format.as_ref()).await
+    execute_tree_raw(args, tree_a, recursive, output, header_format.as_ref()).await
 }
 
-/// Delegating tail for patch/name output: the shared diff engine renders the
-/// body, and the single-commit form adds Git's commit id line.
+/// Disambiguate bare `-M <tree-a> [<tree-b>]` from `-M<score> <tree-a> [<tree-b>]`
+/// and validate any explicit rename threshold before running the diff.
+async fn normalize_diff_tree_args(args: &mut DiffTreeArgs) -> CliResult<String> {
+    if let Some(candidate) = args.find_renames.clone() {
+        if args.tree_a.is_none() {
+            args.tree_a = Some(candidate);
+            args.find_renames = Some("50".to_string());
+        } else if args.tree_b.is_none()
+            && !candidate.ends_with('%')
+            && (crate::command::diff::options::parse_rename_score(&candidate).is_err()
+                || resolve_tree_id(&candidate).await.is_ok())
+        {
+            let second = args.tree_a.take();
+            args.tree_a = Some(candidate);
+            args.tree_b = second;
+            args.find_renames = Some("50".to_string());
+        }
+    }
+    if let Some(raw) = args.find_renames.as_deref() {
+        crate::command::diff::options::parse_rename_score(raw).map_err(CliError::from)?;
+    }
+    args.tree_a.clone().ok_or_else(|| {
+        CliError::command_usage("the following required arguments were not provided:\n  <TREE-A>")
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })
+}
+
+/// Delegating tail for patch/stat/name output: the shared diff engine renders
+/// the body, and the single-commit form adds Git's commit id line.
 async fn execute_tree_delegated(
     args: DiffTreeArgs,
+    tree_a: String,
     recursive: bool,
     output: &OutputConfig,
     header_format: Option<&DiffTreeHeaderFormat>,
@@ -379,13 +433,13 @@ async fn execute_tree_delegated(
     let header = match &args.tree_b {
         Some(tree_b) => {
             argv.push("--old".to_string());
-            argv.push(args.tree_a.clone());
+            argv.push(tree_a);
             argv.push("--new".to_string());
             argv.push(tree_b.clone());
             None
         }
         None => {
-            let commit = resolve_commit(&args.tree_a).await?;
+            let commit = resolve_commit(&tree_a).await?;
             let header = if !args.no_commit_id && (!args.quiet || header_format.is_some()) {
                 Some(match header_format {
                     Some(format) => render_diff_tree_header(format, &commit),
@@ -405,7 +459,19 @@ async fn execute_tree_delegated(
                 None => {
                     // A root commit has no parent; without `--root` Git shows
                     // only the header, and `-p` prints nothing.
-                    if !args.no_patch
+                    if output.is_json() && !args.quiet {
+                        let empty = crate::command::diff::DiffOutput {
+                            old_ref: String::new(),
+                            new_ref: commit.id.to_string(),
+                            files: Vec::new(),
+                            files_changed: 0,
+                            total_insertions: 0,
+                            total_deletions: 0,
+                            external_diff_applied: false,
+                            binary_patch: false,
+                        };
+                        crate::utils::output::emit_json_data("diff", &empty, output)?;
+                    } else if !args.no_patch
                         && let Some(header) = header
                     {
                         print!("{header}");
@@ -416,16 +482,79 @@ async fn execute_tree_delegated(
         }
     };
     let _ = recursive;
+
+    // Combined `--stat -p`: run the shared diff engine once, then render
+    // diffstat, a blank line, and the unified patch (t4150 / FIX-FP-DTR).
+    if args.stat && args.patch && !args.no_patch && !args.name_only && !args.name_status {
+        if let Some(score) = args.find_renames.as_deref() {
+            argv.insert(1, format!("--find-renames={score}"));
+        } else {
+            argv.insert(1, "--no-renames".to_string());
+        }
+        push_paths(&mut argv, &args.paths);
+        let diff_args = DiffArgs::try_parse_from(argv).map_err(|error| {
+            CliError::command_usage(format!("invalid diff request: {error}"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+        let result = crate::command::diff::run_diff_for_service(diff_args)
+            .await
+            .map_err(CliError::from)?;
+        if args.quiet {
+            if !output.is_json()
+                && header_format.is_some()
+                && let Some(header) = header
+            {
+                print!("{header}");
+            }
+            if result.files_changed > 0 {
+                return Err(CliError::silent_exit(1));
+            }
+            return Ok(());
+        }
+        if output.is_json() {
+            crate::utils::output::emit_json_data("diff", &result, output)?;
+            if args.exit_code && result.files_changed > 0 {
+                return Err(CliError::silent_exit(1));
+            }
+            return Ok(());
+        }
+        let stat = crate::command::diff::render::format_diff_stat_output(&result);
+        let patch = crate::command::diff::render::format_unified_diff(&result);
+        let rendered = match (stat.is_empty(), patch.is_empty()) {
+            (true, _) => patch,
+            (_, true) => stat,
+            (false, false) => format!("{stat}\n\n{patch}"),
+        };
+        if let Some(header) = header {
+            print!("{header}");
+            if header_format.is_some_and(diff_tree_header_blank_line) {
+                println!();
+            }
+        }
+        if !rendered.is_empty() {
+            let mut pager = crate::utils::pager::Pager::with_config(output)?;
+            pager.write_str(&format!("{rendered}\n"))?;
+            pager.finish()?;
+        }
+        if args.exit_code && result.files_changed > 0 {
+            return Err(CliError::silent_exit(1));
+        }
+        return Ok(());
+    }
+
     push_output_mode(
         &mut argv,
         args.patch,
+        args.stat,
         args.no_patch || args.quiet,
         args.raw,
         args.name_only,
         args.name_status,
     );
     push_paths(&mut argv, &args.paths);
-    if let Some(header) = header {
+    if !output.is_json()
+        && let Some(header) = header
+    {
         print!("{header}");
         if header_format.is_some_and(diff_tree_header_blank_line) && !args.no_patch && !args.quiet {
             println!();
@@ -437,6 +566,7 @@ async fn execute_tree_delegated(
         args.exit_code || args.quiet,
         false,
         args.quiet,
+        args.find_renames.as_deref(),
     )
     .await
 }
@@ -535,8 +665,153 @@ fn raw_tree_record(
     ))
 }
 
+fn raw_tree_rename_record(
+    old_path: &str,
+    new_path: &str,
+    old: (u32, git_internal::hash::ObjectHash),
+    new: (u32, git_internal::hash::ObjectHash),
+    percent: u32,
+) -> String {
+    format!(
+        ":{:06o} {:06o} {} {} R{:03}\t{old_path}\t{new_path}\n",
+        old.0, new.0, old.1, new.1, percent
+    )
+}
+
+struct RawTreeRenames {
+    consumed_old: std::collections::BTreeSet<String>,
+    by_new: std::collections::BTreeMap<String, (String, u32)>,
+}
+
+fn detect_raw_tree_renames(
+    old_entries: &std::collections::BTreeMap<String, (u32, git_internal::hash::ObjectHash)>,
+    new_entries: &std::collections::BTreeMap<String, (u32, git_internal::hash::ObjectHash)>,
+    raw_score: &str,
+) -> CliResult<RawTreeRenames> {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        path::{Path, PathBuf},
+        rc::Rc,
+    };
+
+    use git_internal::internal::object::blob::Blob;
+
+    use crate::command::rename_detect::{
+        BlobEvidence, BlobKind, BlobRef, ContentOutcome, RenameContentSource, RenameDetectConfig,
+        RenameSnapshot, SkipReason, match_pairs,
+    };
+
+    const DEFAULT_RENAME_SCORE: u32 = 30_000;
+    const DEFAULT_RENAME_LIMIT: usize = 1000;
+
+    let parsed =
+        crate::command::diff::options::parse_rename_score(raw_score).map_err(CliError::from)?;
+    let threshold = if parsed == 0 {
+        DEFAULT_RENAME_SCORE
+    } else {
+        parsed
+    };
+    let empty_oid = Blob::from_content_bytes(Vec::new()).id;
+
+    let mut snapshot = RenameSnapshot::default();
+    for (path, &(mode, oid)) in old_entries {
+        if mode == 0o040000 || new_entries.contains_key(path) {
+            continue;
+        }
+        snapshot.old_map.insert(
+            PathBuf::from(path),
+            BlobRef {
+                kind: BlobKind::from_mode(mode),
+                mode,
+                size: (oid == empty_oid).then_some(0),
+                evidence: BlobEvidence::KnownObjectId { oid },
+            },
+        );
+    }
+    for (path, &(mode, oid)) in new_entries {
+        if mode == 0o040000 || old_entries.contains_key(path) {
+            continue;
+        }
+        snapshot.new_map.insert(
+            PathBuf::from(path),
+            BlobRef {
+                kind: BlobKind::from_mode(mode),
+                mode,
+                size: (oid == empty_oid).then_some(0),
+                evidence: BlobEvidence::KnownObjectId { oid },
+            },
+        );
+    }
+    if snapshot.old_map.is_empty() || snapshot.new_map.is_empty() {
+        return Ok(RawTreeRenames {
+            consumed_old: BTreeSet::new(),
+            by_new: BTreeMap::new(),
+        });
+    }
+
+    struct TreeBlobContentSource<'a> {
+        old_entries: &'a BTreeMap<String, (u32, git_internal::hash::ObjectHash)>,
+        new_entries: &'a BTreeMap<String, (u32, git_internal::hash::ObjectHash)>,
+    }
+
+    impl TreeBlobContentSource<'_> {
+        fn read(
+            path: &Path,
+            entries: &BTreeMap<String, (u32, git_internal::hash::ObjectHash)>,
+        ) -> ContentOutcome {
+            let Some(key) = path.to_str() else {
+                return ContentOutcome::Skipped(SkipReason::ObjectMissing);
+            };
+            let Some(&(_, oid)) = entries.get(key) else {
+                return ContentOutcome::Skipped(SkipReason::ObjectMissing);
+            };
+            match crate::command::load_object::<Blob>(&oid) {
+                Ok(blob) => ContentOutcome::Content(Rc::new(blob.data)),
+                Err(_) => ContentOutcome::Skipped(SkipReason::ObjectMissing),
+            }
+        }
+    }
+
+    impl RenameContentSource for TreeBlobContentSource<'_> {
+        fn old_content(&mut self, path: &Path, _blob: &BlobRef) -> ContentOutcome {
+            Self::read(path, self.old_entries)
+        }
+
+        fn new_content(&mut self, path: &Path, _blob: &BlobRef) -> ContentOutcome {
+            Self::read(path, self.new_entries)
+        }
+    }
+
+    let mut source = TreeBlobContentSource {
+        old_entries,
+        new_entries,
+    };
+    let config = RenameDetectConfig {
+        threshold,
+        rename_limit: DEFAULT_RENAME_LIMIT,
+        comparison_budget: None,
+    };
+    let outcome = match_pairs(&snapshot, &config, &mut source);
+    let mut consumed_old = BTreeSet::new();
+    let mut renames_by_new = BTreeMap::new();
+    for matched in outcome.matches {
+        if let (Some(old_path), Some(new_path)) = (matched.old.to_str(), matched.new.to_str()) {
+            consumed_old.insert(old_path.to_string());
+            renames_by_new.insert(
+                new_path.to_string(),
+                (old_path.to_string(), matched.internal_score / 600),
+            );
+        }
+    }
+    Ok(RawTreeRenames {
+        consumed_old,
+        by_new: renames_by_new,
+    })
+}
+
 async fn execute_tree_raw(
     args: DiffTreeArgs,
+    tree_a: String,
     recursive: bool,
     _output: &OutputConfig,
     header_format: Option<&DiffTreeHeaderFormat>,
@@ -558,13 +833,13 @@ async fn execute_tree_raw(
 
     let (old_tree, new_tree, root_commit, header) = match &args.tree_b {
         Some(tree_b) => (
-            Some(resolve_tree_id(&args.tree_a).await?),
+            Some(resolve_tree_id(&tree_a).await?),
             Some(resolve_tree_id(tree_b).await?),
             false,
             None,
         ),
         None => {
-            let commit = resolve_commit(&args.tree_a).await?;
+            let commit = resolve_commit(&tree_a).await?;
             let header = if !args.no_commit_id && (!args.quiet || header_format.is_some()) {
                 Some(match header_format {
                     Some(format) => render_diff_tree_header(format, &commit),
@@ -611,8 +886,38 @@ async fn execute_tree_raw(
         if let Some(tree) = new_tree {
             collect_tree_entries(tree, recursive, args.tree_entries, "", &mut new_entries)?;
         }
+        let raw_renames = if let Some(raw_score) = args.find_renames.as_deref() {
+            detect_raw_tree_renames(&old_entries, &new_entries, raw_score)?
+        } else {
+            RawTreeRenames {
+                consumed_old: BTreeSet::new(),
+                by_new: BTreeMap::new(),
+            }
+        };
         let names: BTreeSet<&String> = old_entries.keys().chain(new_entries.keys()).collect();
         for name in names {
+            if raw_renames.consumed_old.contains(name) {
+                continue;
+            }
+            if let Some((old_path, percent)) = raw_renames.by_new.get(name) {
+                if let Some(specs) = &path_specs
+                    && !specs.matches_path(name)
+                    && !specs.matches_path(old_path)
+                {
+                    continue;
+                }
+                if let (Some(&old_entry), Some(&new_entry)) =
+                    (old_entries.get(old_path), new_entries.get(name))
+                {
+                    differences = true;
+                    if show_diff {
+                        body.push_str(&raw_tree_rename_record(
+                            old_path, name, old_entry, new_entry, *percent,
+                        ));
+                    }
+                }
+                continue;
+            }
             if let Some(specs) = &path_specs
                 && !specs.matches_path(name)
             {
@@ -675,6 +980,7 @@ pub async fn execute_index_safe(args: DiffIndexArgs, output: &OutputConfig) -> C
     push_output_mode(
         &mut argv,
         args.patch,
+        false,
         args.no_patch || args.quiet,
         args.raw,
         args.name_only,
@@ -691,6 +997,7 @@ pub async fn execute_index_safe(args: DiffIndexArgs, output: &OutputConfig) -> C
         args.exit_code || args.quiet,
         !args.cached,
         args.quiet,
+        None,
     )
     .await
 }
@@ -708,6 +1015,7 @@ pub async fn execute_files_safe(args: DiffFilesArgs, output: &OutputConfig) -> C
     push_output_mode(
         &mut argv,
         args.patch,
+        false,
         args.no_patch || args.quiet,
         args.raw,
         args.name_only,
@@ -718,7 +1026,15 @@ pub async fn execute_files_safe(args: DiffFilesArgs, output: &OutputConfig) -> C
         argv.push("--plumbing-raw-with-patch".to_string());
     }
     push_paths(&mut argv, &args.paths);
-    run_via_diff(argv, output, args.exit_code || args.quiet, true, args.quiet).await
+    run_via_diff(
+        argv,
+        output,
+        args.exit_code || args.quiet,
+        true,
+        args.quiet,
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]

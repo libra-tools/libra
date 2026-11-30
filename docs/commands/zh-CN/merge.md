@@ -248,7 +248,7 @@ Libra 接受 `conflict`，以及 `true`/`false` 的 Git 兼容布尔拼写（包
 | `-s <strategy>`, `--strategy=<strategy>` | 选择 `ort`（单目标默认）、其 `recursive` 别名、保守的 `resolve` 或 `ours`。单目标下可重复：依次尝试，第一个干净结果胜出；否则重放 Git `evaluate_result` 最低分结果（同分时后一个胜出）。多个目标只支持自动 octopus（无 `-s`）或一个 `-s ours`。不能与 `-X` 组合。 |
 | `-X <option>`, `--strategy-option=<option>` | 接受 `ours`、`theirs`、`ignore-space-change`、`ignore-all-space`、`ignore-space-at-eol`、`ignore-cr-at-eol`、`renormalize` 或 `no-renormalize`。可重复；favor 与 renormalize toggle 各自 last-one-wins，空白模式选择最强规则；不能与 `-s` 组合。 |
 | `--allow-unrelated-histories` | 以虚拟空 merge base 允许没有共同祖先的历史；非 squash 冲突的 `--restart` 会保留此许可。 |
-| `--log[=<N>]` | 向 merge 消息追加最多 N 条目标侧 subject；bare `--log` 为 20。覆盖 `merge.log`，并可追加到显式 `-m`；与 `--no-log` last-one-wins。 |
+| `--log[=<N>]` | 向 merge 消息追加最多 N 条目标侧 subject；bare `--log` 为 20。覆盖 `merge.log`，并可追加到显式 `-m`；与 `--no-log` last-one-wins。当目标侧去重提交数大于 N 触发截断时，标头输出 `* <upstream>: (<total> commits)` 并在末尾追加 `  ...` 行；未截断时保持 `* <upstream>:` 且无省略号。目标侧提交扫描超过 100,000 条上限时以 `LBR-MERGE-001`（退出码 128，提示 `reduce the merge range and retry`）fail-closed 拒绝合成。 |
 | `--no-log` | 禁用 merge 消息 shortlog，覆盖 `merge.log` 和更早的 `--log`。 |
 | `--squash` | 生成合并后的索引/工作树，但不创建提交、不移动 HEAD、不记录 merge 状态，即使发生冲突也如此。解决并暂存冲突后，用普通 `libra commit` 创建单亲提交；`--continue`、`--abort`、`--restart` 均报 `no merge in progress`。 |
 | `--no-commit` | 执行合并但停在提交之前。干净 octopus 状态保留全部目标供 `--continue`/`--abort`；octopus 冲突原子拒绝且不创建状态。单头冲突仍保留可解决状态。 |

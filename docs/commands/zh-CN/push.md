@@ -11,7 +11,7 @@ libra push [OPTIONS] [<repository> [<refspec>...]]
 
 ## 说明
 
-`libra push` 将提交、树、blob 和标签从本地仓库传输到远程。无参数调用时，它会把当前分支推送到已配置的上游远程。已配置的本地 upstream（`branch.<name>.remote=.`）会在任何网络写入前被拒绝（`LBR-CLI-003`，退出 129；Git `push` 为 128，属有意差异）。本地 upstream 上的网络操作延后到 [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480)。显式仓库参数 `.` 仍走现有的 `remote '.' not found`。给出 `repository` 和一个或多个 `refspec` 值时，所有 refspec 会在任何网络写入前完成校验，然后作为一个 receive-pack 请求发送。`--tags` 推送所有本地标签，`--mirror` 将本地分支/标签 refs 镜像到远程，包括删除远程独有 refs。
+`libra push` 将提交、树、blob 和标签从本地仓库传输到远程。无参数调用时，它会把当前分支推送到已配置的上游远程，包括本地 upstream（`branch.<name>.remote=.`，由 [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480) 交付）。`<repository>` 参数可以是已配置的远端名称、URL、本地仓库路径（含 `.`），或未配置为远端但在磁盘上存在的裸名（已配置的同名远端始终优先；若读取远端配置失败，命令直接以 `LBR-REPO-002` 失败，不做路径回退）。匿名目标推送后仍会在本地数据库写入 `refs/remotes/<参数原文>/<branch>` 跟踪行（与 Git 不为匿名远端写跟踪分支的行为不同）。给出 `repository` 和一个或多个 `refspec` 值时，所有 refspec 会在任何网络写入前完成校验，然后作为一个 receive-pack 请求发送。`--tags` 推送所有本地标签，`--mirror` 将本地分支/标签 refs 镜像到远程，包括删除远程独有 refs。
 
 该命令会与远程协商以确定缺失对象，把它们打包为单个 pack 文件，并随 ref-update 请求一起发送。如果远程 ref 已分叉（非快进），除非使用 `--force`，否则推送会被拒绝。
 
@@ -51,7 +51,7 @@ refspec 可含单个 `*` 通配符：`refs/heads/feature/*` 把每个匹配的�
 
 | 标志 / 参数 | 说明 | 示例 |
 |-------------|------|------|
-| `<repository>` | 远程名称（例如 `origin`）。使用 `<refspec>`、`--tags` 或 `--mirror` 时必需。 | `libra push origin main` |
+| `<repository>` | 远端名或本地仓库路径/URL（含未配置但在磁盘上存在的裸名）。使用 `<refspec>`、`--tags` 或 `--mirror` 时必需。 | `libra push origin main` |
 | `<refspec>...` | 本地 ref、`<src>:<dst>` 映射，或 `:<dst>` 删除。多个值作为一个更新集合发送。 | `libra push origin main feature:release` |
 | `-u`, `--set-upstream` | 单分支推送成功后设置上游跟踪分支。 | `libra push -u origin feature-x` |
 | `-f`, `--force` | 允许覆盖远程历史的非快进更新。 | `libra push --force origin main` |
@@ -373,12 +373,11 @@ Git LFS 需要单独的二进制（`git-lfs`）和 post-push hook 来上传大�
 |------|--------|------|------|
 | HEAD 已分离 | `LBR-REPO-003` | 128 | "checkout a branch before pushing" |
 | 未配置远程 | `LBR-REPO-003` | 128 | "use 'libra remote add' to configure a remote" |
-| 找不到远程 | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + 模糊 "did you mean?" |
-| 已配置本地 upstream（`branch.<name>.remote=.`） | `LBR-CLI-003` | 129 | 用 `libra branch --unset-upstream` 清除；网络支持见 issues/480 HP-16（Git `push` 为 128，属有意差异） |
+| 找不到远程（含未配置且在磁盘上不存在的裸名；Git 退出 128 并报 `does not appear to be a git repository`） | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + 模糊 "did you mean?" |
 | 无效 refspec | `LBR-CLI-002` | 129 | "use '\<name>' or '\<src>:\<dst>'" |
 | 找不到源 ref | `LBR-CLI-003` | 129 | "verify the local branch/ref exists" |
-| 本地文件远程 | `LBR-CLI-003` | 129 | "push supports network remotes only" |
-| 无效远程 URL | `LBR-CLI-002` | 129 | "check the remote URL" |
+| 无效远程 URL 或裸名指向非仓库路径 | `LBR-CLI-002` | 129 | "check the remote URL with 'libra remote get-url \<name>'" |
+| 读取远端配置失败 | `LBR-REPO-002` | 128 | "try 'libra status' to verify repository state" |
 | 认证失败 | `LBR-AUTH-001` | 128 | "check SSH key or HTTP credentials" |
 | discovery 期间 SSH 公钥拒绝 | `LBR-AUTH-002` | 128 | 检查实际选择的密钥、SSH agent 与仓库权限；参阅 [SSH 设置指南](https://libra.tools/en/docs/getting-started/ssh) |
 | Discovery 失败 | `LBR-NET-001` | 128 | "check the remote URL and network connectivity" |
@@ -544,4 +543,4 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 
 ## Issue #477 notes
 
-拒绝对本地 upstream（`remote=.`）执行
+早期关于本地 upstream（`remote=.`）的拒绝策略已由 issues/480 HP-16 取代；本地 upstream 现已作为匿名本地目标直接推送。

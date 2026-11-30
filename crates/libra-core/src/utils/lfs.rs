@@ -112,6 +112,56 @@ pub fn generate_pointer_file_bounded(
     Ok((Some((format_pointer_string(&oid, size), oid)), bytes_read))
 }
 
+/// Failure from [`generate_pointer_from_reader`].
+#[derive(Debug)]
+pub enum LfsPointerReadError {
+    /// Underlying read failure.
+    Io(io::Error),
+    /// Stream exceeded the raw byte limit.
+    TooLarge {
+        /// Bytes actually read from the handle before stopping.
+        bytes_read: u64,
+    },
+}
+
+impl From<io::Error> for LfsPointerReadError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Stream SHA-256 and byte count from an already-open reader and format an LFS
+/// pointer, stopping once more than `lfs_hash_limit` raw bytes have been read.
+///
+/// Reads at most `lfs_hash_limit.saturating_add(1)` bytes from `reader`.
+/// Returns `(pointer_content, oid, bytes_read)` on success, or
+/// [`LfsPointerReadError::TooLarge`] with the exact `bytes_read` consumed.
+pub fn generate_pointer_from_reader<R: Read>(
+    mut reader: R,
+    lfs_hash_limit: u64,
+) -> Result<(String, String, u64), LfsPointerReadError> {
+    let max = lfs_hash_limit.saturating_add(1);
+    let mut hash = Context::new(&SHA256);
+    let mut buffer = [0u8; 65536];
+    let mut total: u64 = 0;
+    while total < max {
+        let room = usize::try_from(max - total).unwrap_or(usize::MAX);
+        let want = room.min(buffer.len());
+        let read = reader.read(&mut buffer[..want])?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        if total > lfs_hash_limit {
+            return Err(LfsPointerReadError::TooLarge { bytes_read: total });
+        }
+        hash.update(&buffer[..read]);
+    }
+    let oid = hex::encode(hash.finish().as_ref());
+    let pointer = format_pointer_string(&oid, total);
+    Ok((pointer, oid, total))
+}
+
 pub fn format_pointer_string(oid: &str, size: u64) -> String {
     format!("version {LFS_VERSION}\noid {LFS_HASH_ALGO}:{oid}\nsize {size}\n")
 }

@@ -9138,3 +9138,470 @@ fn git_alias_expansion() {
     assert!(String::from_utf8_lossy(&shell.stderr).contains("LBR-CLI-002"));
     assert!(!String::from_utf8_lossy(&shell.stdout).contains("hi"));
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #817 (I817-01): positional hyphen-prefixed values
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn assert_config_set_exits_zero(key: &str, value: &str) {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let set = run_libra_command(&["config", key, value], repo.path());
+    assert_cli_success(&set, &format!("config {key} {value}"));
+}
+
+fn assert_config_get_returns_exact(key: &str, value: &str) {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let set = run_libra_command(&["config", key, value], repo.path());
+    assert_cli_success(&set, &format!("config {key} {value}"));
+    let get = run_libra_command(&["config", "--get", key], repo.path());
+    assert_cli_success(&get, &format!("config --get {key}"));
+    assert_eq!(
+        String::from_utf8_lossy(&get.stdout).trim_end_matches('\n'),
+        value
+    );
+}
+
+#[test]
+fn set_indent_with_non_tab_exits_zero() {
+    assert_config_set_exits_zero("core.whitespace", "-indent-with-non-tab");
+}
+
+#[test]
+fn get_indent_with_non_tab_returns_exact() {
+    assert_config_get_returns_exact("core.whitespace", "-indent-with-non-tab");
+}
+
+#[test]
+fn set_tab_in_indent_exits_zero() {
+    assert_config_set_exits_zero("core.whitespace", "-tab-in-indent");
+}
+
+#[test]
+fn get_tab_in_indent_returns_exact() {
+    assert_config_get_returns_exact("core.whitespace", "-tab-in-indent");
+}
+
+#[test]
+fn set_blank_at_eol_exits_zero() {
+    assert_config_set_exits_zero("core.whitespace", "-blank-at-eol");
+}
+
+#[test]
+fn get_blank_at_eol_returns_exact() {
+    assert_config_get_returns_exact("core.whitespace", "-blank-at-eol");
+}
+
+#[test]
+fn set_remote_tagopt_no_tags_exits_zero() {
+    assert_config_set_exits_zero("remote.remote_one.tagopt", "--no-tags");
+}
+
+#[test]
+fn get_remote_tagopt_no_tags_returns_exact() {
+    assert_config_get_returns_exact("remote.remote_one.tagopt", "--no-tags");
+}
+
+#[test]
+fn set_branch_mergeoptions_dash_n_exits_zero() {
+    assert_config_set_exits_zero("branch.main.mergeoptions", "-n");
+}
+
+#[test]
+fn get_branch_mergeoptions_dash_n_returns_exact() {
+    assert_config_get_returns_exact("branch.main.mergeoptions", "-n");
+}
+
+#[test]
+fn set_branch_mergeoptions_stat_exits_zero() {
+    assert_config_set_exits_zero("branch.main.mergeoptions", "--stat");
+}
+
+#[test]
+fn get_branch_mergeoptions_stat_returns_exact() {
+    assert_config_get_returns_exact("branch.main.mergeoptions", "--stat");
+}
+
+#[test]
+fn set_tag_sort_refname_exits_zero() {
+    assert_config_set_exits_zero("tag.sort", "-refname");
+}
+
+#[test]
+fn get_tag_sort_refname_returns_exact() {
+    assert_config_get_returns_exact("tag.sort", "-refname");
+}
+
+#[test]
+fn set_versionsort_prerelease_suffix_rc_exits_zero() {
+    assert_config_set_exits_zero("versionsort.prereleaseSuffix", "-rc");
+}
+
+#[test]
+fn get_versionsort_prerelease_suffix_rc_returns_exact() {
+    assert_config_get_returns_exact("versionsort.prereleaseSuffix", "-rc");
+}
+
+#[test]
+fn subcommand_set_accepts_hyphen_value_exits_zero() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let set = run_libra_command(&["config", "set", "x.y", "--no-ff"], repo.path());
+    assert_cli_success(&set, "config set x.y --no-ff");
+}
+
+#[test]
+fn subcommand_set_accepts_hyphen_value_reads_back() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let set = run_libra_command(&["config", "set", "x.y", "--no-ff"], repo.path());
+    assert_cli_success(&set, "config set x.y --no-ff");
+    let get = run_libra_command(&["config", "--get", "x.y"], repo.path());
+    assert_cli_success(&get, "config --get x.y");
+    assert_eq!(
+        String::from_utf8_lossy(&get.stdout).trim_end_matches('\n'),
+        "--no-ff"
+    );
+}
+
+#[test]
+fn get_flag_behavior_unchanged() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["config", "demo.key", "plain-value"], repo.path()),
+        "set demo.key",
+    );
+    let get = run_libra_command(&["config", "--get", "demo.key"], repo.path());
+    assert_cli_success(&get, "get demo.key");
+    assert_eq!(String::from_utf8_lossy(&get.stdout), "plain-value\n");
+    let missing = run_libra_command(&["config", "--get", "demo.missing"], repo.path());
+    assert_eq!(missing.status.code(), Some(1));
+}
+
+#[test]
+fn list_output_unchanged() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["config", "demo.listkey", "--no-ff"], repo.path()),
+        "set demo.listkey",
+    );
+    let list = run_libra_command(&["config", "--list"], repo.path());
+    assert_cli_success(&list, "config --list");
+    let stdout = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        stdout.lines().any(|line| line == "demo.listkey=--no-ff"),
+        "expected demo.listkey=--no-ff in list output:\n{stdout}"
+    );
+}
+
+#[test]
+fn unset_behavior_unchanged() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["config", "demo.unsetkey", "--no-ff"], repo.path()),
+        "set demo.unsetkey",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "--unset", "demo.unsetkey"], repo.path()),
+        "unset demo.unsetkey",
+    );
+    let get = run_libra_command(&["config", "--get", "demo.unsetkey"], repo.path());
+    assert_eq!(get.status.code(), Some(1));
+}
+
+#[test]
+fn dashdash_escape_still_works_exit() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let set = run_libra_command(&["config", "x.y", "--", "--no-ff"], repo.path());
+    assert_cli_success(&set, "config x.y -- --no-ff");
+}
+
+#[test]
+fn dashdash_escape_still_works_reads_back() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["config", "x.y", "--", "--no-ff"], repo.path()),
+        "config x.y -- --no-ff",
+    );
+    let get = run_libra_command(&["config", "--get", "x.y"], repo.path());
+    assert_cli_success(&get, "config --get x.y");
+    assert_eq!(
+        String::from_utf8_lossy(&get.stdout).trim_end_matches('\n'),
+        "--no-ff"
+    );
+}
+
+#[test]
+fn sensitive_key_requires_interactive_input() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let out = run_libra_command(&["config", "user.password"], repo.path());
+    assert!(
+        !out.status.success(),
+        "sensitive key without value must fail in non-interactive env"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("missing value for protected key"),
+        "expected protected key prompt error, got: {stderr}"
+    );
+}
+
+#[test]
+fn sensitive_key_rejects_raw_value() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    // Raw hyphen value combined with --stdin on a sensitive key is rejected with LBR-CLI-002.
+    let stdin_conflict = run_libra_command(
+        &["config", "set", "--stdin", "user.password", "-secret"],
+        repo.path(),
+    );
+    assert!(!stdin_conflict.status.success());
+    let stderr_stdin = String::from_utf8_lossy(&stdin_conflict.stderr);
+    assert!(
+        stderr_stdin.contains("LBR-CLI-002"),
+        "expected LBR-CLI-002 for --stdin + raw hyphen value, got: {stderr_stdin}"
+    );
+    // Raw hyphen value for a sensitive key in --system scope is rejected with LBR-CLI-002.
+    let system_db = repo.path().join("system-config.db");
+    let sys_out = run_libra_command_with_env(
+        &["config", "--system", "user.password", "-secret"],
+        repo.path(),
+        &[("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap())],
+    );
+    assert!(!sys_out.status.success());
+    let stderr_sys = String::from_utf8_lossy(&sys_out.stderr);
+    assert!(
+        stderr_sys.contains("LBR-CLI-002"),
+        "expected LBR-CLI-002 for sensitive key in --system scope, got: {stderr_sys}"
+    );
+}
+
+#[test]
+fn set_remote_two_tagopt_tags_exits_zero() {
+    assert_config_set_exits_zero("remote.remote_two.tagopt", "--tags");
+}
+
+#[test]
+fn get_remote_two_tagopt_tags_returns_exact() {
+    assert_config_get_returns_exact("remote.remote_two.tagopt", "--tags");
+}
+
+#[test]
+fn set_versionsort_prerelease_suffix_before_exits_zero() {
+    assert_config_set_exits_zero("versionsort.prereleaseSuffix", "-before");
+}
+
+#[test]
+fn get_versionsort_prerelease_suffix_before_returns_exact() {
+    assert_config_get_returns_exact("versionsort.prereleaseSuffix", "-before");
+}
+
+#[test]
+fn set_versionsort_prerelease_suffix_bar_exits_zero() {
+    assert_config_set_exits_zero("versionsort.prereleaseSuffix", "-bar");
+}
+
+#[test]
+fn get_versionsort_prerelease_suffix_bar_returns_exact() {
+    assert_config_get_returns_exact("versionsort.prereleaseSuffix", "-bar");
+}
+
+#[test]
+fn set_versionsort_prerelease_suffix_pre_exits_zero() {
+    assert_config_set_exits_zero("versionsort.prereleaseSuffix", "-pre");
+}
+
+#[test]
+fn get_versionsort_prerelease_suffix_pre_returns_exact() {
+    assert_config_get_returns_exact("versionsort.prereleaseSuffix", "-pre");
+}
+
+#[test]
+fn set_versionsort_suffix_alpha_exits_zero() {
+    assert_config_set_exits_zero("versionsort.suffix", "-alpha");
+}
+
+#[test]
+fn get_versionsort_suffix_alpha_returns_exact() {
+    assert_config_get_returns_exact("versionsort.suffix", "-alpha");
+}
+
+#[test]
+fn set_versionsort_suffix_before_exits_zero() {
+    assert_config_set_exits_zero("versionsort.suffix", "-before");
+}
+
+#[test]
+fn get_versionsort_suffix_before_returns_exact() {
+    assert_config_get_returns_exact("versionsort.suffix", "-before");
+}
+
+#[test]
+fn set_versionsort_prerelease_suffix_long_exits_zero() {
+    assert_config_set_exits_zero(
+        "versionsort.prereleaseSuffix",
+        "-very-looooooooooooooooooooooooong-prerelease-suffix",
+    );
+}
+
+#[test]
+fn get_versionsort_prerelease_suffix_long_returns_exact() {
+    assert_config_get_returns_exact(
+        "versionsort.prereleaseSuffix",
+        "-very-looooooooooooooooooooooooong-prerelease-suffix",
+    );
+}
+
+#[test]
+fn local_scope_set_exits_zero() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let set = run_libra_command(&["config", "--local", "x.y", "--no-ff"], repo.path());
+    assert_cli_success(&set, "config --local x.y --no-ff");
+}
+
+#[test]
+fn local_scope_get_returns_exact() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "x.y", "--no-ff"], repo.path()),
+        "config --local x.y --no-ff",
+    );
+    let get = run_libra_command(&["config", "--get", "x.y"], repo.path());
+    assert_cli_success(&get, "config --get x.y");
+    assert_eq!(
+        String::from_utf8_lossy(&get.stdout).trim_end_matches('\n'),
+        "--no-ff"
+    );
+}
+
+#[test]
+fn global_scope_set_exits_zero() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let set = run_libra_command(&["config", "--global", "x.y", "--no-ff"], repo.path());
+    assert_cli_success(&set, "config --global x.y --no-ff");
+}
+
+#[test]
+fn global_scope_get_returns_exact() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["config", "--global", "x.y", "--no-ff"], repo.path()),
+        "config --global x.y --no-ff",
+    );
+    let get = run_libra_command(&["config", "--get", "x.y"], repo.path());
+    assert_cli_success(&get, "config --get x.y");
+    assert_eq!(
+        String::from_utf8_lossy(&get.stdout).trim_end_matches('\n'),
+        "--no-ff"
+    );
+}
+
+#[test]
+fn system_scope_set_exits_zero_with_isolated_db() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let system_db = repo.path().join("isolated-system.db");
+    let set = run_libra_command_with_env(
+        &["config", "--system", "x.y", "--no-ff"],
+        repo.path(),
+        &[("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap())],
+    );
+    assert_cli_success(&set, "config --system x.y --no-ff");
+}
+
+#[test]
+fn system_scope_get_returns_exact_with_isolated_db() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let system_db = repo.path().join("isolated-system.db");
+    let env = [("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap())];
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "--system", "x.y", "--no-ff"], repo.path(), &env),
+        "config --system x.y --no-ff",
+    );
+    let get = run_libra_command_with_env(&["config", "--get", "x.y"], repo.path(), &env);
+    assert_cli_success(&get, "config --get x.y");
+    assert_eq!(
+        String::from_utf8_lossy(&get.stdout).trim_end_matches('\n'),
+        "--no-ff"
+    );
+}
+
+#[test]
+fn set_branch_mergeoptions_squash_exits_zero() {
+    assert_config_set_exits_zero("branch.main.mergeoptions", "--squash");
+}
+
+#[test]
+fn get_branch_mergeoptions_squash_returns_exact() {
+    assert_config_get_returns_exact("branch.main.mergeoptions", "--squash");
+}
+
+#[test]
+fn same_name_option_after_key_is_value_exits_zero() {
+    assert_config_set_exits_zero("x.y", "--get");
+}
+
+#[test]
+fn same_name_option_after_key_reads_back() {
+    assert_config_get_returns_exact("x.y", "--get");
+}
+
+#[test]
+fn excess_operands_are_rejected() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let out = run_libra_command(&["config", "x.y", "a", "b"], repo.path());
+    assert!(
+        !out.status.success(),
+        "3 positional operands without --replace-all must be rejected"
+    );
+}
+
+#[test]
+fn excess_operands_report_cli_arguments_code() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let out = run_libra_command(&["config", "x.y", "a", "b"], repo.path());
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-CLI-002"),
+        "expected LBR-CLI-002 for excess operands, got: {stderr}"
+    );
+}
+
+#[test]
+fn get_regexp_rejects_third_operand() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let out = run_libra_command(&["config", "--get-regexp", "n", "p", "extra"], repo.path());
+    assert!(
+        !out.status.success(),
+        "--get-regexp with 3 operands must be rejected"
+    );
+}
+
+#[test]
+fn get_regexp_excess_operand_reports_cli_arguments_code() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let out = run_libra_command(&["config", "--get-regexp", "n", "p", "extra"], repo.path());
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-CLI-002"),
+        "expected LBR-CLI-002 for --get-regexp excess operand, got: {stderr}"
+    );
+}

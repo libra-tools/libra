@@ -186,9 +186,9 @@ unsupported 子面。
 
 ### D15：跨命令 patch mode
 
-- 状态：部分重开。`add -p`/`reset -p` 已实现（`reset -p` 已实现（HF-20））；其余入口（`add -i`、`commit -p/--interactive`、`restore`/`checkout`/`stash -p`、`checkout`/`stash push --[no-]auto-advance`）仍延后，解析失败时映射为 `LBR-UNSUPPORTED-001`（128），并给出非交互替代写法；表外未知参数仍为 `LBR-CLI-002`。`add -p` 与 `--json`/`--machine`/`--dry-run` 组合为用法错误（129，`LBR-CLI-002`）。`reset -p` 与 `--json` 或 `--soft/--mixed/--hard/--merge/--keep` 组合同样为用法错误（129）。
-- 原因：#477 交付可测试的 hunk 编辑模型、JSON/机器输出边界和端到端回归；其余 patch 入口仍缺会话编排。
-- 重启条件：`restore`/`checkout`/`stash -p` 与 `add -i` 另立计划后再开放。
+- 状态：部分重开。`add -p`/`reset -p`/`restore -p` 已实现（`reset -p` 见 HF-20；`restore -p/--patch` 见 CSR-01，`Discard this hunk from worktree` 与 `--staged` 交互及 `--pathspec-from-file` 互斥）；其余入口（`add -i`、`commit -p/--interactive`、`checkout`/`stash -p`、`checkout`/`stash push --[no-]auto-advance`）仍延后，解析失败时映射为 `LBR-UNSUPPORTED-001`（128），并给出非交互替代写法；表外未知参数仍为 `LBR-CLI-002`。`add --pathspec-from-file` 与 `-i`/`--interactive` 或 `-e`/`--edit` 组合时先返回 Git 选项互斥诊断（`LBR-CLI-002`/129），而独立 `add -i`/`--interactive` 保持 D15 拒绝（`I669-01`）。`add -p` 与 `--json`/`--machine`/`--dry-run` 组合为用法错误（129，`LBR-CLI-002`）。`reset -p` 与 `--json` 或 `--soft/--mixed/--hard/--merge/--keep` 组合同样为用法错误（129）。
+- 原因：#477 与 CSR-01 交付可测试的 hunk 编辑模型、JSON/机器输出边界和端到端回归；其余 patch 入口仍缺会话编排。
+- 重启条件：`checkout`/`stash -p` 与 `add -i` 另立计划后再开放。
 
 ### D16：交互式 rebase 和 todo 编辑
 

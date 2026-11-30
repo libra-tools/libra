@@ -198,9 +198,9 @@ Pair with `--pathspec-file-nul` when the list is NUL-separated (e.g. produced by
 another tool's `-z` output) — NUL mode keeps every byte, including a CR.
 
 A payload that is not valid UTF-8, or a file that cannot be read, is a fatal
-`LBR-IO-001` error (exit 128) with zero writes. An empty list is a usage error
-(`nothing specified, nothing added`, exit 129); Git accepts an empty list as a
-no-op, an intentional difference.
+`LBR-IO-001` error (exit 128) with zero writes. An empty list (without whole-tree
+flags such as `-A`/`-u`) is a successful no-op (exit 0, empty stdout, and
+`Nothing specified, nothing added.` on stderr), matching Git.
 
 In newline mode a line that starts with `"` is decoded as one Git C-style quoted
 string (`\n`, `\t`, `\"`, `\\`, octal escapes, …), so paths containing spaces
@@ -208,13 +208,9 @@ or quotes survive; an unquoted line is used verbatim. Malformed quoting
 (unterminated, trailing bytes after the closing quote, or an unknown escape) is a
 fatal `LBR-IO-001` error (exit 128) with zero writes. NUL mode never decodes.
 
-`--pathspec-from-file` cannot be combined with `-p`/`--patch`, `--edit`,
-`--interactive`, or command-line pathspec arguments (Git's
-`cannot be used together` contract): each combination is a usage error
-(`LBR-CLI-002`, exit 129) that writes nothing. (Git refuses the same combinations
-with exit 128; Libra's 129 is its usage-error code — an intentional difference.
-`--interactive` keeps its own declined-flag refusal, exit 128 +
-`LBR-UNSUPPORTED-001`.)
+`--pathspec-from-file` cannot be combined with `-p`/`--patch`, `-i`/`--interactive`,
+`--edit`, or command-line pathspec arguments: each combination is a usage error
+(`LBR-CLI-002`, exit 129) with Git's conflict diagnostics (`options '--pathspec-from-file' and '--interactive/--patch' cannot be used together`, `options '--pathspec-from-file' and '--edit' cannot be used together`, or `'--pathspec-from-file' and pathspec arguments cannot be used together`) and zero writes. Standalone `-i`/`--interactive` remains declined at parse time (`LBR-UNSUPPORTED-001`, exit 128) and standalone `--edit` remains an unknown option usage error (`LBR-CLI-002`, exit 129), both failing closed before index access.
 
 ```bash
 libra add --pathspec-from-file paths.txt
@@ -225,7 +221,8 @@ libra add --pathspec-from-file paths.bin --pathspec-file-nul
 ### `--pathspec-file-nul`
 
 Treat the `--pathspec-from-file` input as NUL-separated rather than newline-separated.
-Requires `--pathspec-from-file`; using it alone is a usage error.
+Requires `--pathspec-from-file`; using it alone fails with `LBR-CLI-002` (exit 129)
+and `the option '--pathspec-file-nul' requires '--pathspec-from-file'.`.
 
 ### `--chmod=(+|-)x`
 

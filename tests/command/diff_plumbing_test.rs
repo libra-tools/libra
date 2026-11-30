@@ -1544,3 +1544,429 @@ fn diff_tree_format_delegated_and_quiet_interactions() {
     assert_cli_success(&empty_s, "empty -s --format=%s");
     assert!(out_str(&empty_s).is_empty(), "{}", out_str(&empty_s));
 }
+
+fn dtr03_expected_stat() -> &'static str {
+    " tracked.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n"
+}
+
+fn dtr03_expected_patch() -> &'static str {
+    "diff --git a/tracked.txt b/tracked.txt\n\
+     index 93a9e06..fa9efe1 100644\n\
+     --- a/tracked.txt\n\
+     +++ b/tracked.txt\n\
+     @@ -1 +1 @@\n\
+     -tracked\n\
+     +second-content\n"
+}
+
+fn dtr03_expected_json_value(c1: &str, c2: &str) -> serde_json::Value {
+    serde_json::json!({
+        "command": "diff",
+        "data": {
+            "files": [
+                {
+                    "deletions": 1,
+                    "hunks": [
+                        {
+                            "lines": ["-tracked", "+second-content"],
+                            "new_lines": 1,
+                            "new_start": 1,
+                            "old_lines": 1,
+                            "old_start": 1
+                        }
+                    ],
+                    "insertions": 1,
+                    "path": "tracked.txt",
+                    "status": "modified"
+                }
+            ],
+            "files_changed": 1,
+            "new_ref": c2,
+            "old_ref": c1,
+            "total_deletions": 1,
+            "total_insertions": 1
+        },
+        "exit_code": 0,
+        "ok": true
+    })
+}
+
+#[test]
+fn dtr03_stat_only() {
+    let (repo, _c1, c2) = repo_with_two_commits();
+    let out = run_libra_command(&["diff-tree", "--stat", &c2], repo.path());
+    assert_cli_success(&out, "diff-tree --stat <commit>");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr must be empty: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = out_str(&out);
+    let expected = format!("{c2}\n{}", dtr03_expected_stat());
+    assert_eq!(stdout, expected);
+    assert!(!stdout.contains(":100644"), "stat-only must omit raw lines");
+    assert!(
+        !stdout.contains("diff --git "),
+        "stat-only must omit patch body"
+    );
+}
+
+#[test]
+fn dtr03_stat_then_patch_single() {
+    let (repo, _c1, c2) = repo_with_two_commits();
+    let out = run_libra_command(&["diff-tree", "--stat", "-p", &c2], repo.path());
+    assert_cli_success(&out, "diff-tree --stat -p <commit>");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr must be empty: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected = format!(
+        "{c2}\n{}\n{}",
+        dtr03_expected_stat(),
+        dtr03_expected_patch()
+    );
+    assert_eq!(out_str(&out), expected);
+}
+
+#[test]
+fn dtr03_stat_then_patch_two_trees() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let out = run_libra_command(&["diff-tree", "--stat", "-p", &c1, &c2], repo.path());
+    assert_cli_success(&out, "diff-tree --stat -p <c1> <c2>");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr must be empty: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected = format!("{}\n{}", dtr03_expected_stat(), dtr03_expected_patch());
+    assert_eq!(out_str(&out), expected);
+    assert!(
+        !out_str(&out).starts_with(&c2),
+        "two-tree form must not emit commit id header"
+    );
+}
+
+#[test]
+fn dtr03_cited_no_commit_id_stat_patch() {
+    let (repo, _c1, c2) = repo_with_two_commits();
+    let out = run_libra_command(
+        &["diff-tree", "--no-commit-id", "--stat", "-p", &c2],
+        repo.path(),
+    );
+    assert_cli_success(&out, "diff-tree --no-commit-id --stat -p <commit>");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr must be empty: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected = format!("{}\n{}", dtr03_expected_stat(), dtr03_expected_patch());
+    assert_eq!(out_str(&out), expected);
+}
+
+#[test]
+fn dtr03_porcelain_diff_stat_unchanged() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let out = run_libra_command(&["diff", "--stat", &c1, &c2], repo.path());
+    assert_cli_success(&out, "porcelain diff --stat");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr must be empty: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out_str(&out), dtr03_expected_stat());
+}
+
+#[test]
+fn dtr03_json_stat_matches_baseline_snapshot() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let expected_value = dtr03_expected_json_value(&c1, &c2);
+    let expected_pretty = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&expected_value).expect("pretty json")
+    );
+
+    for args in [
+        vec!["--json", "diff-tree", "--stat", &c2],
+        vec!["--json", "diff-tree", "--stat", "-p", &c2],
+    ] {
+        let out = run_libra_command(&args, repo.path());
+        assert_cli_success(&out, &format!("{args:?}"));
+        assert!(
+            out.stderr.is_empty(),
+            "stderr must be empty for {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid JSON stdout");
+        assert_eq!(parsed, expected_value, "JSON value mismatch for {args:?}");
+        let normalized_pretty = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&parsed).expect("normalize pretty json")
+        );
+        assert_eq!(
+            normalized_pretty, expected_pretty,
+            "pretty JSON mismatch for {args:?}"
+        );
+        assert!(
+            out_str(&out).lines().count() > 1,
+            "--json must emit pretty multi-line JSON for {args:?}"
+        );
+    }
+}
+
+#[test]
+fn dtr03_machine_stat_matches_baseline_snapshot() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let expected_value = dtr03_expected_json_value(&c1, &c2);
+    let expected_ndjson = format!(
+        "{}\n",
+        serde_json::to_string(&expected_value).expect("compact json")
+    );
+
+    for args in [
+        vec!["--machine", "diff-tree", "--stat", &c2],
+        vec!["--machine", "diff-tree", "--stat", "-p", &c2],
+    ] {
+        let out = run_libra_command(&args, repo.path());
+        assert_cli_success(&out, &format!("{args:?}"));
+        assert!(
+            out.stderr.is_empty(),
+            "stderr must be empty for {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = out_str(&out);
+        assert_eq!(
+            stdout.lines().count(),
+            1,
+            "machine mode must emit a single NDJSON line for {args:?}"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("valid NDJSON line");
+        assert_eq!(parsed, expected_value, "NDJSON value mismatch for {args:?}");
+        let normalized_ndjson = format!(
+            "{}\n",
+            serde_json::to_string(&parsed).expect("normalize compact json")
+        );
+        assert_eq!(
+            normalized_ndjson, expected_ndjson,
+            "NDJSON bytes mismatch for {args:?}"
+        );
+    }
+}
+
+#[test]
+fn diff_tree_find_renames() {
+    use std::process::Command;
+
+    fn run_git(repo: &std::path::Path, args: &[&str]) -> Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("spawn git")
+    }
+
+    let twenty_lines: String = (1..=20).map(|i| format!("l{i}\n")).collect();
+    let modified_lines: String = (1..=20)
+        .map(|i| {
+            if i >= 17 {
+                format!("L{i}\n")
+            } else {
+                format!("l{i}\n")
+            }
+        })
+        .collect();
+
+    // Build identical F02 fixtures in both Libra and Git.
+    let libra_repo = TempDir::new().expect("libra tempdir");
+    init_repo_via_cli(libra_repo.path());
+    configure_identity_via_cli(libra_repo.path());
+    fs::write(libra_repo.path().join("old.txt"), &twenty_lines).unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "old.txt"], libra_repo.path()),
+        "libra add c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], libra_repo.path()),
+        "libra commit c1",
+    );
+    let lc1 = rev_parse(&libra_repo, "HEAD");
+
+    fs::remove_file(libra_repo.path().join("old.txt")).unwrap();
+    fs::write(libra_repo.path().join("new.txt"), &twenty_lines).unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "-A"], libra_repo.path()),
+        "libra stage c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], libra_repo.path()),
+        "libra commit c2",
+    );
+    let lc2 = rev_parse(&libra_repo, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &lc1], libra_repo.path()),
+        "libra detach to c1",
+    );
+    fs::remove_file(libra_repo.path().join("old.txt")).unwrap();
+    fs::write(libra_repo.path().join("new.txt"), &modified_lines).unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "-A"], libra_repo.path()),
+        "libra stage c3",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], libra_repo.path()),
+        "libra commit c3",
+    );
+    let lc3 = rev_parse(&libra_repo, "HEAD");
+
+    let git_repo = TempDir::new().expect("git tempdir");
+    assert!(run_git(git_repo.path(), &["init", "-q"]).status.success());
+    assert!(
+        run_git(git_repo.path(), &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(git_repo.path(), &["config", "user.email", "t@e"])
+            .status
+            .success()
+    );
+    fs::write(git_repo.path().join("old.txt"), &twenty_lines).unwrap();
+    assert!(
+        run_git(git_repo.path(), &["add", "old.txt"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(git_repo.path(), &["commit", "-q", "-m", "c1"])
+            .status
+            .success()
+    );
+    let gc1 = out_str(&run_git(git_repo.path(), &["rev-parse", "HEAD"]))
+        .trim()
+        .to_string();
+
+    assert!(
+        run_git(git_repo.path(), &["mv", "old.txt", "new.txt"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(git_repo.path(), &["commit", "-q", "-m", "c2"])
+            .status
+            .success()
+    );
+    let gc2 = out_str(&run_git(git_repo.path(), &["rev-parse", "HEAD"]))
+        .trim()
+        .to_string();
+
+    assert!(
+        run_git(git_repo.path(), &["checkout", "-q", &gc1])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(git_repo.path(), &["mv", "old.txt", "new.txt"])
+            .status
+            .success()
+    );
+    fs::write(git_repo.path().join("new.txt"), &modified_lines).unwrap();
+    assert!(
+        run_git(git_repo.path(), &["add", "new.txt"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(git_repo.path(), &["commit", "-q", "-m", "c3"])
+            .status
+            .success()
+    );
+    let gc3 = out_str(&run_git(git_repo.path(), &["rev-parse", "HEAD"]))
+        .trim()
+        .to_string();
+
+    // AC1: `-M -r C1 C2` -> R100 rename record matching Git verbatim.
+    let g_ac1 = run_git(git_repo.path(), &["diff-tree", "-M", "-r", &gc1, &gc2]);
+    let l_ac1 = run_libra_command(&["diff-tree", "-M", "-r", &lc1, &lc2], libra_repo.path());
+    assert_cli_success(&l_ac1, "AC1 -M -r C1 C2");
+    assert!(l_ac1.stderr.is_empty());
+    assert_eq!(out_str(&l_ac1), out_str(&g_ac1));
+    assert!(out_str(&l_ac1).contains("R100\told.txt\tnew.txt"));
+
+    // AC2: `-M90% -r C1 C3` does not pair (~77% similarity); control `-M -r C1 C3` pairs as R077.
+    let g_ac2 = run_git(git_repo.path(), &["diff-tree", "-M90%", "-r", &gc1, &gc3]);
+    let g_ac2_ctrl = run_git(git_repo.path(), &["diff-tree", "-M", "-r", &gc1, &gc3]);
+    assert_ne!(
+        out_str(&g_ac2),
+        out_str(&g_ac2_ctrl),
+        "fixture control must differ"
+    );
+    let l_ac2 = run_libra_command(&["diff-tree", "-M90%", "-r", &lc1, &lc3], libra_repo.path());
+    assert_cli_success(&l_ac2, "AC2 -M90% -r C1 C3");
+    assert!(l_ac2.stderr.is_empty());
+    assert_eq!(out_str(&l_ac2), out_str(&g_ac2));
+
+    let l_ac2_ctrl = run_libra_command(&["diff-tree", "-M", "-r", &lc1, &lc3], libra_repo.path());
+    assert_cli_success(&l_ac2_ctrl, "AC2 control -M -r C1 C3");
+    assert!(l_ac2_ctrl.stderr.is_empty());
+    assert_eq!(out_str(&l_ac2_ctrl), out_str(&g_ac2_ctrl));
+
+    // AC3: without `-M`, even `diff.renames=true` emits A+D (plumbing default).
+    assert_cli_success(
+        &run_libra_command(&["config", "diff.renames", "true"], libra_repo.path()),
+        "set diff.renames=true",
+    );
+    let g_ac3 = run_git(
+        git_repo.path(),
+        &["-c", "diff.renames=true", "diff-tree", "-r", &gc1, &gc2],
+    );
+    let l_ac3 = run_libra_command(&["diff-tree", "-r", &lc1, &lc2], libra_repo.path());
+    assert_cli_success(&l_ac3, "AC3 -r C1 C2 with diff.renames=true");
+    assert!(l_ac3.stderr.is_empty());
+    assert_eq!(out_str(&l_ac3), out_str(&g_ac3));
+
+    // AC4: `-M C1 C2` treats C1 as tree-a, not as `-M` threshold.
+    let g_ac4 = run_git(git_repo.path(), &["diff-tree", "-M", &gc1, &gc2]);
+    let l_ac4 = run_libra_command(&["diff-tree", "-M", &lc1, &lc2], libra_repo.path());
+    assert_cli_success(&l_ac4, "AC4 -M C1 C2");
+    assert!(l_ac4.stderr.is_empty());
+    assert_eq!(out_str(&l_ac4), out_str(&g_ac4));
+
+    // AC5: `--find-renames -r C1 C2` -> R100 matching Git verbatim (differs from no `-M`).
+    let g_ac5 = run_git(
+        git_repo.path(),
+        &["diff-tree", "--find-renames", "-r", &gc1, &gc2],
+    );
+    assert_ne!(out_str(&g_ac5), out_str(&g_ac3), "AC5 control must differ");
+    let l_ac5 = run_libra_command(
+        &["diff-tree", "--find-renames", "-r", &lc1, &lc2],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_ac5, "AC5 --find-renames -r C1 C2");
+    assert!(l_ac5.stderr.is_empty());
+    assert_eq!(out_str(&l_ac5), out_str(&g_ac5));
+
+    // AC6: `--find-renames=90% -r C1 C3` -> A+D matching Git verbatim (differs from `--find-renames`).
+    let g_ac6 = run_git(
+        git_repo.path(),
+        &["diff-tree", "--find-renames=90%", "-r", &gc1, &gc3],
+    );
+    let g_ac6_ctrl = run_git(
+        git_repo.path(),
+        &["diff-tree", "--find-renames", "-r", &gc1, &gc3],
+    );
+    assert_ne!(
+        out_str(&g_ac6),
+        out_str(&g_ac6_ctrl),
+        "AC6 control must differ"
+    );
+    let l_ac6 = run_libra_command(
+        &["diff-tree", "--find-renames=90%", "-r", &lc1, &lc3],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_ac6, "AC6 --find-renames=90% -r C1 C3");
+    assert!(l_ac6.stderr.is_empty());
+    assert_eq!(out_str(&l_ac6), out_str(&g_ac6));
+}

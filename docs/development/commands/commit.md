@@ -94,12 +94,14 @@ flowchart TD
 
 ## 当前状态
 
-- 签名默认：`commit.gpgSign=true|false` 按 local→global→system 严格级联读取并优先于 `vault.signing`；`--no-gpg-sign` 再覆盖两者。Git 正向 `-S`/`--gpg-sign` 仍未公开。
+- 签名默认：`commit.gpgSign=true|false` 按 local→global→system 严格级联读取并优先于 `vault.signing`；显式 `-S[<keyid>]`/`--gpg-sign[=<keyid>]` 强制使用仓库签名来源，`--no-gpg-sign` 强制跳过，最后一个 CLI 签名标志生效。
+- `-S[<keyid>]` 解析与分离守卫（#787, #1006，CS-01）：`CommitArgs::gpg_sign` 保持 `require_equals = true` 防止裸 `-S <path>` 吞参（`<path>` 保留给位置 `paths`），并由 `rewrite_commit_gpg_sign_args` / `CommitArgs::try_parse_from` 将贴合 `-S<keyid>`（含 `-S"ssh-ed25519 ..."` 与堆叠 `-aS<keyid>`）规范化为 `-S=<keyid>`；当前阶段 keyid 尚不参与选钥，仍使用仓库默认签名密钥。
+- 消息清理与 `core.commentChar`（#794，CS-14）：未指定 `--cleanup` 与 `commit.cleanup` 时默认为 `CleanupMode::Default`（使用编辑器时等同 `strip`，否则等同 `whitespace`）；`stripspace` 统一去除行尾空白与首尾空行并合并连续空行为一行，`whitespace` 保留全部注释行，`strip` 按 `core.commentChar`（local→global→system 级联读取，默认 `#`；`auto` 暂未排期）删除注释行而非替换为空行，编辑器模板中的 status/verbose 注释前缀同步使用该注释字符。
 
 - 公开状态：已公开；模块状态：已导出。
 - 用户文档：`docs/commands/commit.md`。
 - Synopsis：`libra commit [OPTIONS] (-m <MESSAGE> | -F <FILE> | -C <COMMIT> | -c <COMMIT> | --fixup <COMMIT> | --squash <COMMIT> | --amend --no-edit)`。
-- 公开参数/子命令包括：`-m, --message <MESSAGE>`、`-F, --file <FILE>`、`--amend`、`--no-edit`、`--conventional`、`-a, --all`、`-s, --signoff`、`--author <AUTHOR>`、`--date <DATE>`、`--allow-empty`、`--disable-pre`（只跳过 `.libra/hooks/pre-commit[.sh|.ps1]`）、`--no-verify`（跳过全部 `.libra/hooks` 生命周期及消息校验；不启用 `.git/hooks` bridge）、`--cleanup <MODE>`、`--dry-run`、`--fixup <COMMIT>`、`--squash <COMMIT>`、`-C/--reuse-message <COMMIT>`、`-c/--reedit-message <COMMIT>`、`--trailer <TRAILER>`、`--reset-author`、`-e/--edit`、`-v/--verbose`、`-t/--template <FILE>`（初始模板，回落 `commit.template` 配置）、`--porcelain`、`--status`/`--no-status`（last-wins 切换；`--status` 把工作树 status 以注释行注入编辑器模板）、`--no-gpg-sign`（抑制本次提交的 vault GPG 签名：在 `run_commit` 的 amend 与普通提交两条路径中，`args.no_gpg_sign` 为真时跳过 `vault_sign_commit`（`gpg_sig = None`），覆盖 `vault.signing=true` 配置；仅当本就不会签名时才是 no-op。Git 正向 `-S`/`--gpg-sign` 未公开——签名由 `vault.signing` 配置驱动）等。
+- 公开参数/子命令包括：`-m, --message <MESSAGE>`、`-F, --file <FILE>`、`--amend`、`--no-edit`、`--conventional`、`-a, --all`、`-s, --signoff`、`--author <AUTHOR>`、`--date <DATE>`、`--allow-empty`、`--disable-pre`（只跳过 `.libra/hooks/pre-commit[.sh|.ps1]`）、`--no-verify`（跳过全部 `.libra/hooks` 生命周期及消息校验；不启用 `.git/hooks` bridge）、`--cleanup <MODE>`、`--dry-run`、`--fixup <COMMIT>`、`--squash <COMMIT>`、`-C/--reuse-message <COMMIT>`、`-c/--reedit-message <COMMIT>`、`--trailer <TRAILER>`、`--reset-author`、`-e/--edit`、`-v/--verbose`、`-t/--template <FILE>`（初始模板，回落 `commit.template` 配置）、`--porcelain`、`--status`/`--no-status`（last-wins 切换；`--status` 把工作树 status 以注释行注入编辑器模板）、`--no-gpg-sign`（抑制本次提交的 vault GPG 签名：在 `run_commit` 的 amend 与普通提交两条路径中，`args.no_gpg_sign` 为真时跳过 `vault_sign_commit`（`gpg_sig = None`），覆盖 `vault.signing=true` 与 `commit.gpgSign=true` 配置；与 `-S[<keyid>]`/`--gpg-sign[=<keyid>]` 联用时最后一个标志生效）等。
 
 
 ## 还未实现的功能

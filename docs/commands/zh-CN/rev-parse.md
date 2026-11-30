@@ -18,7 +18,7 @@ libra rev-parse [OPTIONS] [SPEC]...
 
 它还支持 `--show-toplevel`，用于打印工作树的绝对仓库根目录。未提供 `<SPEC>` 时默认为 `HEAD`；提供多个 `<SPEC>` 时各自单独成行解析。输出过滤标志（`--flags`/`--no-flags`/`--revs-only`/`--no-revs`）则把每个参数分类为 flag、revision 或 path，并打印过滤后的子集。
 
-共享的严格对象 spec 解析器支持：`@` 作为 `HEAD`、完整 tag ref、`^N`/`~N`、`^{commit|tree|blob|tag|object}` 与递归 `^{}` peel、数字 reflog selector（`main@{1}`、`HEAD@{0}`，以及表示当前分支的 `@{1}`）和 `<tree-ish>:<path>`。解析必须消费完整输入，非法后缀不会静默退化到另一个对象。reflog 日期 selector、`@{-N}`、`@{upstream}`/`@{push}` 与相对 `./`/`../` tree path 仍不支持，并会明确失败。
+共享的严格对象 spec 解析器支持：`@` 作为 `HEAD`、完整 tag ref、`^N`/`~N`、`^{commit|tree|blob|tag|object}` 与递归 `^{}` peel、数字 reflog selector（`main@{1}`、`HEAD@{0}`，以及表示当前分支的 `@{1}`）和 `<tree-ish>:<path>`。解析必须消费完整输入，非法后缀不会静默退化到另一个对象。reflog 日期 selector、`@{-N}`、`@{upstream}`/`@{push}` 与相对 `./`/`../` tree path 仍不支持，并会明确失败。Git 的 `--all`、`--exclude`、`--exclude-hidden`、`--git-path` 选项尚未支持，会被当作无法解析的修订拒绝（退出码 129），分别由 #947、#1053 跟踪。既未给 `<SPEC>` 也未给模式选项时，Libra 打印 `HEAD` 的对象 ID，Git 则不输出任何内容（#1054）。
 
 Index path spec 解析当前 worktree 的 index：`:<path>` 读取 stage-0 条目，`:<n>:<path>`（n = 0–3）读取对应 merge stage（`:0:p` ≡ `:p`）；以 `./` 或 `../` 开头时相对当前目录解析，其它路径按仓库相对路径处理。路径不在 index、所请求 stage 缺失但其它 stage 存在、以及 `./`/`../` 越出工作树时均以 `LBR-CLI-003`（退出 129）失败。
 

@@ -70,7 +70,8 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 
 | Option | Short | Long | Description |
 |--------|-------|------|-------------|
-| Pathspec | | positional (optional with `--pathspec-from-file`) | One or more files or directories to restore. Supports shared pathspec magic. Use `.` for all files. |
+| Pathspec | | positional (optional with `--pathspec-from-file` or `-p`/`--patch`) | One or more files or directories to restore. Supports shared pathspec magic. Use `.` for all files. |
+| Patch | `-p` | `--patch` | Interactively select hunks to discard from the worktree (prompting `Discard this hunk from worktree`, supporting `y`/`n`/`q` and hunk controls) or, with `--staged`, unstage hunks from the index. Mutually exclusive with `--pathspec-from-file` (`LBR-CLI-002`, exit 129). |
 | Source | `-s` | `--source <tree-ish>` | Restore from the specified commit or tree-ish instead of the default source. When omitted, the default source depends on the mode: index for worktree restore, HEAD for staged restore. |
 | Staged | `-S` | `--staged` | Restore the index (unstage files). Defaults the source to HEAD if `--source` is not given. |
 | Worktree | `-W` | `--worktree` | Restore the working tree. This is the default when `--staged` is not given. |
@@ -149,7 +150,18 @@ A plain `libra restore` over an unmerged path refuses to act and reports `path '
 libra restore --ignore-unmerged --source HEAD .
 ```
 
-> **Not yet supported:** Git's line-level 3-way conflict markers and the `zdiff3` style (Libra rebuilds whole-file `ours`/`theirs` markers from the index stages — unlike `libra merge`/`cherry-pick`, which now write line-level markers), and `-p` / `--patch`, are deferred. See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+> **Not yet supported:** Git's line-level 3-way conflict markers and the `zdiff3` style (Libra rebuilds whole-file `ours`/`theirs` markers from the index stages — unlike `libra merge`/`cherry-pick`, which now write line-level markers) are deferred. See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+
+### Interactive patch mode (`restore -p` / `--patch`)
+
+Use `libra restore -p` to interactively choose hunks to discard from the working tree (or `libra restore -p --staged` to interactively unstage hunks from the index):
+
+```bash
+libra restore -p -- a.txt
+libra restore -p --staged -- a.txt
+```
+
+`-p`/`--patch` is mutually exclusive with `--pathspec-from-file` (failing with `LBR-CLI-002` / exit 129 and `options '--pathspec-from-file' and '--patch' cannot be used together`).
 
 ## Common Commands
 
@@ -263,7 +275,7 @@ Unlike `git restore` which can operate on the entire worktree with `--worktree`,
 | Overlay mode | `--overlay` / `--no-overlay` (last wins; default is no-overlay = remove absent paths) | `--overlay` / `--no-overlay` | N/A |
 | Conflict resolution | `--ours` / `-2`, `--theirs` / `-3`, `--merge`, `--conflict=merge\|diff3` (worktree-only; whole-file markers) | `--ours` / `--theirs` / `--merge` / `--conflict` | `--restore-descendants` |
 | Skip unmerged | `--ignore-unmerged` | `--ignore-unmerged` | N/A |
-| Patch mode | Not supported | `-p` / `--patch` | N/A |
+| Patch mode | `-p` / `--patch` (worktree discard & `--staged` unstage; mutually exclusive with `--pathspec-from-file`) | `-p` / `--patch` | N/A |
 | No progress meter | `--no-progress` (no-op; never renders one) | `--no-progress` | N/A |
 | Progress meter | Not supported | `--progress` | N/A |
 | Target revision | Not supported | N/A | `--to <revision>` |
@@ -272,8 +284,6 @@ Unlike `git restore` which can operate on the entire worktree with `--worktree`,
 | Quiet mode | `--quiet` | Not supported | N/A |
 
 Note: jj's `restore` operates on revisions rather than a staging area, restoring the content of one revision into another. It does not distinguish between staged and unstaged changes.
-
-Remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001` (`-p`/`--patch`, D15). Use `libra restore <pathspec>` or `libra restore --staged <pathspec>`.
 
 ## Error Handling
 

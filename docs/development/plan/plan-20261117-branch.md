@@ -416,7 +416,7 @@
 ### Task BR-02: 支持 `libra branch --list` 接收位置模式参数（#679）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：解除 `BranchArgs.new_branch` 与 `query` 组冲突并新增额外位置模式 `list_patterns`，复用 `log::decorate_filter::wildmatch` 实现单/多模式并集过滤，支持 `-l`/`--list`/`-r`/`-a`/`-v` 组合及未带 `--list` 创建语义保留并拒绝不带 `--list` 的 `-a`/`-r <name>`；新增 `branch_test::list_pattern` 覆盖 AC1–AC8；`branch_test` 61/61、`command::branch::tests` 20/20、`rustfmt +nightly --edition 2024 --check` 通过；已同步 `docs/commands/{,zh-CN/}branch.md` 与 `docs/development/commands/branch.md`；`COMPATIBILITY.md` 单行更新与网站同步留交协调者串行收口。）
 **Description:** 解决 Issue #679：修复 `new_branch`（`action` 组）与 `--list`（`query` 组）在 clap 层的冲突，使 `libra branch --list <pattern>...` 支持单个及多个通配符位置模式过滤分支列表。
 **Out of scope:** `-i`/`--ignore-case` 短标志别名（由 `BR-14` 承接）；`--forked`（由 `BR-17` 承接）。
 **Current evidence:**
@@ -424,23 +424,23 @@
 |---|---|
 | `BranchArgs` 将 `new_branch` 放入 `group = "action"` 且 `ArgGroup("action").conflicts_with("query")`，导致 `--list <pattern>` 在 clap 解析阶段即被拒绝 | `src/command/branch.rs:320-365` |
 **Acceptance criteria:**
-- [ ] `libra branch --list 'feat/*'` 的 stdout 各行去掉行首两列标记（`* ` 或两个空格）后的名称集合恰为 `{feat/a, feat/b}`（执行条件：退出码 0）。
-- [ ] `libra branch --list 'feat/*' 'fix/*'` 的名称集合恰为 `{feat/a, feat/b, fix/c}`（多个通配符取并集）（执行条件：退出码 0）。
-- [ ] `libra branch -l 'feat/*'` 的 stdout 与 AC1 命令的 stdout 字节相同（执行条件：退出码 0）。
-- [ ] `libra branch --list -r 'origin/*'` 的名称集合恰为 `{origin/main}`（执行条件：退出码 0）。
-- [ ] `libra branch --list -a '*main'` 的名称集合恰为 `{main, remotes/origin/main}`（pinned Git 实测同集合）（执行条件：退出码 0）。
-- [ ] `libra branch --list 'nomatch*'` 的 stdout 为空（执行条件：退出码 0）。
-- [ ] 未带 `--list` 的 `libra branch newb other` 按创建语义执行：之后 `libra rev-parse newb` 与 `libra rev-parse other` 输出同一提交 ID（`other` 与当前 HEAD 指向不同提交，可区分忽略 start-point 的实现；执行条件：三条命令退出 0，且两条 `rev-parse` 的 stdout 为非空 40 位十六进制）。
-- [ ] 仓库 T（`t3203` 形态：`main` 上提交 `one`、`two`，`branch-one` 在 `two`、`branch-two` 在 `one`）中 `libra branch --list -v 'branch*'` 各行最后一个空白分隔字段的序列恰为 `[two, one]`（只列出两个匹配分支且摘要正确；`#679` Acceptance 2、3）（执行条件：退出码 0）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra branch --list 'feat/*'` 的 stdout 各行去掉行首两列标记（`* ` 或两个空格）后的名称集合恰为 `{feat/a, feat/b}`（执行条件：退出码 0）。（`branch_test::list_pattern`）
+- [x] `libra branch --list 'feat/*' 'fix/*'` 的名称集合恰为 `{feat/a, feat/b, fix/c}`（多个通配符取并集）（执行条件：退出码 0）。（`branch_test::list_pattern`）
+- [x] `libra branch -l 'feat/*'` 的 stdout 与 AC1 命令的 stdout 字节相同（执行条件：退出码 0）。（`branch_test::list_pattern`）
+- [x] `libra branch --list -r 'origin/*'` 的名称集合恰为 `{origin/main}`（执行条件：退出码 0）。（`branch_test::list_pattern`）
+- [x] `libra branch --list -a '*main'` 的名称集合恰为 `{main, remotes/origin/main}`（pinned Git 实测同集合）（执行条件：退出码 0）。（`branch_test::list_pattern`）
+- [x] `libra branch --list 'nomatch*'` 的 stdout 为空（执行条件：退出码 0）。（`branch_test::list_pattern`）
+- [x] 未带 `--list` 的 `libra branch newb other` 按创建语义执行：之后 `libra rev-parse newb` 与 `libra rev-parse other` 输出同一提交 ID（`other` 与当前 HEAD 指向不同提交，可区分忽略 start-point 的实现；执行条件：三条命令退出 0，且两条 `rev-parse` 的 stdout 为非空 40 位十六进制）。（`branch_test::list_pattern`）
+- [x] 仓库 T（`t3203` 形态：`main` 上提交 `one`、`two`，`branch-one` 在 `two`、`branch-two` 在 `one`）中 `libra branch --list -v 'branch*'` 各行最后一个空白分隔字段的序列恰为 `[two, one]`（只列出两个匹配分支且摘要正确；`#679` Acceptance 2、3）（执行条件：退出码 0）。（`branch_test::list_pattern`）
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子；仓内 EN/zh-CN/开发文档已更新，`COMPATIBILITY.md` 与网站同步交协调者串行执行）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；`main`（当前）上提交 `c1`、`c2`（`main` 在 `c2`）；另建 `feat/a`、`feat/b`、`fix/c` 于 `c2`，`other` 于 `c1`；FR 生成 `refs/remotes/origin/main`（前置：`libra branch -r` 的名称集合恰为 `{origin/main}`）。
 - 仓库 T：F0；`main` 上依次提交 `one`、`two`（说明即为提交信息）；`libra branch branch-one`（在 `two`）、`libra branch branch-two <one 的提交>`。
 - AC1–AC8 → `command::branch_test::list_pattern`：逐条运行 AC 所列命令；AC1、AC2、AC4、AC5 判据名称集合相等；AC3 判据两次 stdout 字节相等；AC6 判据 stdout 长度为 0；AC7 判据两条 `rev-parse` 的 stdout 相等；AC8 在仓库 T 运行，判据末字段序列相等。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::list_pattern)'`（卡特有用例，new；覆盖 AC1–AC8）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::list_pattern)'`（卡特有用例，new；覆盖 AC1–AC8，1/1 通过；全模块 `command::branch_test` 61/61 通过）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER；20/20 通过）
 **Full-suite trigger:** T-1: 本卡 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13；C 组第④步在 bump 后跑双环境完整 nextest）（执行阶段只跑本卡 focused 测试）
 **Dependencies:** BR-01, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A

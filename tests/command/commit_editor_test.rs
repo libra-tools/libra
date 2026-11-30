@@ -1183,3 +1183,216 @@ fn commit_verbatim_unedited_template_commits() {
         String::from_utf8_lossy(&default.stderr)
     );
 }
+
+fn head_commit_msg_normalized(repo: &Path, extra_env: &[(&str, &str)]) -> String {
+    let raw = run_libra_env(&["cat-file", "commit", "HEAD"], repo, extra_env);
+    assert!(
+        raw.status.success(),
+        "cat-file commit HEAD failed: {}",
+        String::from_utf8_lossy(&raw.stderr)
+    );
+    let object = String::from_utf8_lossy(&raw.stdout).into_owned();
+    let body = object
+        .split_once("\n\n")
+        .map(|(_, body)| body)
+        .expect("commit object has a message body");
+    body.strip_suffix('\n').unwrap_or(body).to_string()
+}
+
+/// CS-14 (#794): `--cleanup=whitespace`, `commit.cleanup=whitespace`,
+/// `core.commentChar`, and `default` cleanup semantics (strip when edited,
+/// whitespace when non-interactive).
+///
+/// Expected MSG byte constants measured against `git version 2.56.0` on the
+/// exact same input (`"\n\n  lead line  \n\n\n# y  \n; x  \n\n\nend line \t \n\n"`):
+/// - `git commit --cleanup=whitespace -F msg.txt` -> `b"  lead line\n\n# y\n; x\n\nend line\n"`
+/// - `git -c core.commentChar=';' commit --cleanup=strip -F msg.txt` -> `b"  lead line\n\n# y\n\nend line\n"`
+/// - `git commit --cleanup=strip -F msg.txt` -> `b"  lead line\n\n; x\n\nend line\n"`
+///
+/// Normalized to MSG by stripping at most one trailing `\n`.
+#[test]
+fn commit_cleanup_whitespace_and_comment_char() {
+    const INPUT: &str = "\n\n  lead line  \n\n\n# y  \n; x  \n\n\nend line \t \n\n";
+    const EXPECTED_WHITESPACE: &str = "  lead line\n\n# y\n; x\n\nend line";
+    const EXPECTED_STRIP_SEMICOLON: &str = "  lead line\n\n# y\n\nend line";
+    const EXPECTED_STRIP_HASH: &str = "  lead line\n\n; x\n\nend line";
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let sys_db = temp.path().join("system-config.db");
+    let sys_db_str = sys_db.to_string_lossy().into_owned();
+    let base_env: Vec<(&str, &str)> = vec![
+        ("LIBRA_CONFIG_SYSTEM_DB", &sys_db_str),
+        ("LIBRA_COMMITTER_NAME", "Test User"),
+        ("LIBRA_COMMITTER_EMAIL", "test@example.com"),
+        ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+        ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+    ];
+
+    init_repo(&repo);
+    let msg_path = temp.path().join("msg.txt");
+    fs::write(&msg_path, INPUT).unwrap();
+    let msg_arg = msg_path.to_str().unwrap();
+
+    // AC1: `--cleanup=whitespace -F <msg>` keeps `# y` and `; x`, trims
+    // leading/trailing blank lines, strips trailing spaces, collapses consecutive blanks.
+    stage_file(&repo, "ac1.txt", "1\n");
+    let out = run_libra_env(
+        &["commit", "--cleanup=whitespace", "-F", msg_arg],
+        &repo,
+        &base_env,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC1 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        head_commit_msg_normalized(&repo, &base_env),
+        EXPECTED_WHITESPACE,
+        "AC1 MSG mismatch"
+    );
+
+    // AC2: `commit.cleanup=whitespace` with `-F <msg>` matches AC1.
+    assert!(
+        run_libra_env(
+            &["config", "commit.cleanup", "whitespace"],
+            &repo,
+            &base_env
+        )
+        .status
+        .success()
+    );
+    stage_file(&repo, "ac2.txt", "2\n");
+    let out = run_libra_env(&["commit", "-F", msg_arg], &repo, &base_env);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC2 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        head_commit_msg_normalized(&repo, &base_env),
+        EXPECTED_WHITESPACE,
+        "AC2 MSG mismatch"
+    );
+    assert!(
+        run_libra_env(&["config", "--unset", "commit.cleanup"], &repo, &base_env)
+            .status
+            .success()
+    );
+
+    // AC3: `core.commentChar=;` + `--cleanup=strip` removes `; x` and keeps `# y`.
+    assert!(
+        run_libra_env(&["config", "core.commentChar", ";"], &repo, &base_env)
+            .status
+            .success()
+    );
+    stage_file(&repo, "ac3.txt", "3\n");
+    let out = run_libra_env(
+        &["commit", "--cleanup=strip", "-F", msg_arg],
+        &repo,
+        &base_env,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC3 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        head_commit_msg_normalized(&repo, &base_env),
+        EXPECTED_STRIP_SEMICOLON,
+        "AC3 MSG mismatch"
+    );
+
+    // AC4: `core.commentChar=;` + default cleanup + editor writes back the same content -> matches AC3.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let editor_path = temp.path().join("copy-msg.sh");
+        fs::write(
+            &editor_path,
+            format!("#!/bin/sh\ncp '{}' \"$1\"\n", msg_path.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&editor_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&editor_path, perms).unwrap();
+        let editor_str = editor_path.to_string_lossy().into_owned();
+        let mut ed_env = base_env.clone();
+        ed_env.push(("EDITOR", &editor_str));
+
+        stage_file(&repo, "ac4.txt", "4\n");
+        let out = run_libra_env(&["commit"], &repo, &ed_env);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "AC4 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            head_commit_msg_normalized(&repo, &base_env),
+            EXPECTED_STRIP_SEMICOLON,
+            "AC4 MSG mismatch"
+        );
+    }
+
+    // AC7: `core.commentChar=;` + default cleanup + non-editor (`-F`) keeps both `# y` and `; x`.
+    stage_file(&repo, "ac7.txt", "7\n");
+    let out = run_libra_env(&["commit", "-F", msg_arg], &repo, &base_env);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC7 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        head_commit_msg_normalized(&repo, &base_env),
+        EXPECTED_WHITESPACE,
+        "AC7 MSG mismatch"
+    );
+
+    // Unset `core.commentChar` for AC5 and AC6.
+    assert!(
+        run_libra_env(&["config", "--unset", "core.commentChar"], &repo, &base_env)
+            .status
+            .success()
+    );
+
+    // AC5: unset `core.commentChar` + default cleanup + non-editor (`-F`) matches AC1.
+    stage_file(&repo, "ac5.txt", "5\n");
+    let out = run_libra_env(&["commit", "-F", msg_arg], &repo, &base_env);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC5 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        head_commit_msg_normalized(&repo, &base_env),
+        EXPECTED_WHITESPACE,
+        "AC5 MSG mismatch"
+    );
+
+    // AC6: unset `core.commentChar` + `--cleanup=strip` removes `# y` and keeps `; x`.
+    stage_file(&repo, "ac6.txt", "6\n");
+    let out = run_libra_env(
+        &["commit", "--cleanup=strip", "-F", msg_arg],
+        &repo,
+        &base_env,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC6 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        head_commit_msg_normalized(&repo, &base_env),
+        EXPECTED_STRIP_HASH,
+        "AC6 MSG mismatch"
+    );
+}

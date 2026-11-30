@@ -875,3 +875,201 @@ fn apply_full_index_binary_without_payload() {
     assert!(!rejected.status.success(), "mismatched preimage rejected");
     assert_eq!(fs::read(root.join("binary")).unwrap(), b"wrong preimage");
 }
+
+#[test]
+fn apply_threeway_binary_fallback() {
+    let v1: &[u8] = b"v1\0\n";
+    let v2: &[u8] = b"v2\0\n";
+    let v3: &[u8] = b"v3\0\n";
+
+    let configure_repo = |root: &std::path::Path| {
+        assert_cli_success(
+            &run_libra_command(&["init", "--vault=false"], root),
+            "init repo",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Tester"], root),
+            "config user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "tester@example.com"], root),
+            "config user.email",
+        );
+    };
+
+    // Helper repo to produce the payloadless `--full-index` v1 -> v2 patch and record OIDs.
+    let helper = tempdir().expect("helper repo");
+    let hp = helper.path();
+    configure_repo(hp);
+    fs::write(hp.join("bin.png"), v1).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "bin.png"], hp), "helper add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], hp),
+        "helper commit v1",
+    );
+    let v1_oid =
+        String::from_utf8_lossy(&run_libra_command(&["hash-object", "bin.png"], hp).stdout)
+            .trim()
+            .to_string();
+
+    fs::write(hp.join("bin.png"), v2).unwrap();
+    let v2_oid =
+        String::from_utf8_lossy(&run_libra_command(&["hash-object", "bin.png"], hp).stdout)
+            .trim()
+            .to_string();
+    let diff_out = run_libra_command(&["diff", "--full-index"], hp);
+    assert_cli_success(&diff_out, "helper diff --full-index");
+    let bin_diff = String::from_utf8(diff_out.stdout).expect("utf-8 diff");
+    assert!(
+        bin_diff.contains("Binary files")
+            && bin_diff.contains(&format!("index {v1_oid}..{v2_oid}")),
+        "unexpected full-index binary diff:\n{bin_diff}"
+    );
+
+    fs::write(hp.join("bin.png"), v3).unwrap();
+    let v3_oid =
+        String::from_utf8_lossy(&run_libra_command(&["hash-object", "bin.png"], hp).stdout)
+            .trim()
+            .to_string();
+
+    // AC1 + AC2 + AC3: both pre (v1) and post (v2) blobs exist, target is v3.
+    let conflict_repo = tempdir().expect("conflict repo");
+    let cp = conflict_repo.path();
+    configure_repo(cp);
+    fs::write(cp.join("bin.png"), v1).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "bin.png"], cp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], cp),
+        "commit v1",
+    );
+    // Preload v2 blob into the object store.
+    fs::write(cp.join("bin.png"), v2).unwrap();
+    let h2 = run_libra_command(&["hash-object", "-w", "bin.png"], cp);
+    assert_cli_success(&h2, "hash-object -w v2");
+    assert_eq!(String::from_utf8_lossy(&h2.stdout).trim(), v2_oid);
+    // Set worktree and index to v3 (ours).
+    fs::write(cp.join("bin.png"), v3).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "bin.png"], cp), "stage v3");
+    fs::write(cp.join("bin.diff"), &bin_diff).unwrap();
+
+    let conflict = run_libra_command(&["apply", "--3way", "--index", "bin.diff"], cp);
+    assert!(
+        !conflict.status.success(),
+        "AC1: binary three-way conflict must exit non-zero"
+    );
+    let conflict_stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_stderr.contains("bin.png")
+            && conflict_stderr.to_ascii_lowercase().contains("conflict"),
+        "AC1: stderr must report conflict in bin.png, got: {conflict_stderr}"
+    );
+
+    // AC2: index has exactly 3 lines for bin.png: stage 1=v1, stage 2=v3, stage 3=v2.
+    let ls = run_libra_command(&["ls-files", "-s", "bin.png"], cp);
+    assert_cli_success(&ls, "AC2 ls-files -s bin.png");
+    let ls_lines: Vec<String> = String::from_utf8_lossy(&ls.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        ls_lines.len(),
+        3,
+        "AC2 expected 3 stages, got: {ls_lines:?}"
+    );
+    let stages: Vec<(String, String)> = ls_lines
+        .iter()
+        .map(|line| {
+            let mut parts = line.split_whitespace();
+            let _mode = parts.next().unwrap();
+            let oid = parts.next().unwrap().to_string();
+            let stage = parts.next().unwrap().to_string();
+            (stage, oid)
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        vec![
+            ("1".to_string(), v1_oid.clone()),
+            ("2".to_string(), v3_oid.clone()),
+            ("3".to_string(), v2_oid.clone()),
+        ],
+        "AC2 stages mismatch: {ls_lines:?}"
+    );
+
+    // AC3: worktree keeps ours (v3).
+    assert_eq!(
+        fs::read(cp.join("bin.png")).unwrap(),
+        v3,
+        "AC3: worktree file must remain ours (v3)"
+    );
+
+    // AC4 + AC6: missing pre blob (v1) -> rejected with zero worktree/index mutations.
+    let missing_pre_repo = tempdir().expect("missing pre repo");
+    let mp = missing_pre_repo.path();
+    configure_repo(mp);
+    fs::write(mp.join("bin.png"), v3).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "bin.png"], mp), "add v3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v3", "--no-verify"], mp),
+        "commit v3",
+    );
+    // Preload v2 only; v1 is absent from the object store.
+    fs::write(mp.join("tmp_v2"), v2).unwrap();
+    assert_cli_success(
+        &run_libra_command(&["hash-object", "-w", "tmp_v2"], mp),
+        "hash-object -w v2",
+    );
+    fs::remove_file(mp.join("tmp_v2")).unwrap();
+    fs::write(mp.join("bin.diff"), &bin_diff).unwrap();
+
+    let pre_worktree_before = fs::read(mp.join("bin.png")).unwrap();
+    let pre_index_before = run_libra_command(&["ls-files", "-s"], mp).stdout;
+    let missing_pre = run_libra_command(&["apply", "--3way", "--index", "bin.diff"], mp);
+    assert!(
+        !missing_pre.status.success(),
+        "AC4: missing preimage blob must fail"
+    );
+    assert_eq!(
+        fs::read(mp.join("bin.png")).unwrap(),
+        pre_worktree_before,
+        "AC6: worktree must be unchanged after missing-pre refusal"
+    );
+    assert_eq!(
+        run_libra_command(&["ls-files", "-s"], mp).stdout,
+        pre_index_before,
+        "AC6: index must be unchanged after missing-pre refusal"
+    );
+
+    // AC5 + AC6: missing post blob (v2) -> rejected with zero worktree/index mutations.
+    let missing_post_repo = tempdir().expect("missing post repo");
+    let mq = missing_post_repo.path();
+    configure_repo(mq);
+    fs::write(mq.join("bin.png"), v1).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "bin.png"], mq), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], mq),
+        "commit v1",
+    );
+    fs::write(mq.join("bin.png"), v3).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "bin.png"], mq), "stage v3");
+    fs::write(mq.join("bin.diff"), &bin_diff).unwrap();
+
+    let post_worktree_before = fs::read(mq.join("bin.png")).unwrap();
+    let post_index_before = run_libra_command(&["ls-files", "-s"], mq).stdout;
+    let missing_post = run_libra_command(&["apply", "--3way", "--index", "bin.diff"], mq);
+    assert!(
+        !missing_post.status.success(),
+        "AC5: missing postimage blob must fail"
+    );
+    assert_eq!(
+        fs::read(mq.join("bin.png")).unwrap(),
+        post_worktree_before,
+        "AC6: worktree must be unchanged after missing-post refusal"
+    );
+    assert_eq!(
+        run_libra_command(&["ls-files", "-s"], mq).stdout,
+        post_index_before,
+        "AC6: index must be unchanged after missing-post refusal"
+    );
+}

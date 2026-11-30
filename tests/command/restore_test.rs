@@ -2210,3 +2210,134 @@ fn restore_source_main_succeeds() {
         "tracked\n"
     );
 }
+
+fn setup_restore_patch_f01() -> (tempfile::TempDir, String, String, String) {
+    let repo = tempdir().expect("tempdir");
+    init_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+
+    let base_lines: Vec<String> = (1..=20).map(|i| format!("{i}\n")).collect();
+    let base = base_lines.concat();
+    std::fs::write(repo.path().join("a.txt"), &base).expect("write base a.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], repo.path()),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], repo.path()),
+        "commit base",
+    );
+
+    let mut modified_lines = base_lines.clone();
+    modified_lines[2] = "X3\n".to_string();
+    modified_lines[16] = "X17\n".to_string();
+    let modified = modified_lines.concat();
+
+    let mut partial_lines = base_lines;
+    partial_lines[16] = "X17\n".to_string();
+    let partial = partial_lines.concat();
+
+    std::fs::write(repo.path().join("a.txt"), &modified).expect("write modified a.txt");
+    (repo, base, modified, partial)
+}
+
+#[test]
+fn restore_patch_mode() {
+    // AC2, AC3, AC5: y on hunk 1, n on hunk 2 -> discards hunk 1, keeps hunk 2, prompt matches.
+    let (repo, _base, _modified, partial) = setup_restore_patch_f01();
+    let out =
+        run_libra_command_with_stdin(&["restore", "-p", "--", "a.txt"], repo.path(), "y\nn\n");
+    assert_cli_success(&out, "restore -p y/n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let prompt_line = stdout
+        .lines()
+        .find(|line| line.contains("Discard this hunk from worktree"))
+        .unwrap_or_else(|| panic!("expected Discard prompt in stdout:\n{stdout}"));
+    assert!(
+        prompt_line.contains("(1/2) Discard this hunk from worktree ["),
+        "unexpected prompt line: {prompt_line}"
+    );
+    let after = std::fs::read_to_string(repo.path().join("a.txt")).expect("read a.txt");
+    assert_eq!(
+        after, partial,
+        "hunk 1 discarded (line 3 = 3), hunk 2 kept (line 17 = X17)"
+    );
+
+    // AC4: q on hunk 1 leaves worktree and index completely untouched.
+    let (repo_q, _base_q, modified_q, _partial_q) = setup_restore_patch_f01();
+    let index_before = std::fs::read(repo_q.path().join(".libra/index")).expect("index before");
+    let out_q =
+        run_libra_command_with_stdin(&["restore", "-p", "--", "a.txt"], repo_q.path(), "q\n");
+    assert_cli_success(&out_q, "restore -p q");
+    assert_eq!(
+        std::fs::read_to_string(repo_q.path().join("a.txt")).expect("read a.txt after q"),
+        modified_q
+    );
+    assert_eq!(
+        std::fs::read(repo_q.path().join(".libra/index")).expect("index after q"),
+        index_before
+    );
+
+    // AC6: --staged updates index per hunk decisions (y, n).
+    let (repo_s, _base_s, modified_s, partial_s) = setup_restore_patch_f01();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], repo_s.path()),
+        "stage both hunks",
+    );
+    let out_s = run_libra_command_with_stdin(
+        &["restore", "-p", "--staged", "--", "a.txt"],
+        repo_s.path(),
+        "y\nn\n",
+    );
+    assert_cli_success(&out_s, "restore -p --staged y/n");
+    let expected_oid =
+        git_internal::internal::object::blob::Blob::from_content_bytes(partial_s.into_bytes())
+            .id
+            .to_string();
+    let ls = run_libra_command(&["ls-files", "--stage", "--", "a.txt"], repo_s.path());
+    assert_cli_success(&ls, "ls-files --stage");
+    let ls_out = String::from_utf8_lossy(&ls.stdout);
+    let actual_oid = ls_out
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing oid in ls-files output: {ls_out}"));
+    assert_eq!(
+        actual_oid, expected_oid,
+        "index blob oid must match partial unstage"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_s.path().join("a.txt")).expect("worktree untouched"),
+        modified_s,
+        "--staged must not touch worktree"
+    );
+}
+
+#[test]
+fn restore_patch_rejects_pathspec_from_file() {
+    let (repo, _base, modified, _partial) = setup_restore_patch_f01();
+    let outside = tempdir().expect("outside tempdir");
+    let list_file = outside.path().join("paths.txt");
+    std::fs::write(&list_file, "a.txt\n").expect("write paths.txt");
+    let index_before = std::fs::read(repo.path().join(".libra/index")).expect("index before");
+
+    let flag = format!("--pathspec-from-file={}", list_file.display());
+    let out = run_libra_command(&["restore", "-p", &flag], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Error-Code: LBR-CLI-002"),
+        "expected LBR-CLI-002 in stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("options '--pathspec-from-file' and '--patch' cannot be used together"),
+        "expected Git conflict diagnostic in stderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("a.txt")).expect("worktree unchanged"),
+        modified
+    );
+    assert_eq!(
+        std::fs::read(repo.path().join(".libra/index")).expect("index unchanged"),
+        index_before
+    );
+}

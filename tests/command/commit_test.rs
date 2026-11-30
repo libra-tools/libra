@@ -4119,3 +4119,122 @@ fn commit_signoff_dedup_and_placement() {
         assert_eq!(actual, expected, "case {index}");
     }
 }
+
+/// CS-01 (#787, #1006): `-S<keyid>` attached parsing, `--gpg-sign=<keyid>`,
+/// bare `-S`/`--gpg-sign`, and separated-argument guard (`-S file` leaves
+/// `file` in `paths`).
+#[test]
+fn commit_gpg_sign_keyid_parse_forms() {
+    use clap::Parser;
+
+    // AC1: `-Skey` -> `Some(Some("key"))`
+    let args = CommitArgs::try_parse_from(["commit", "-Skey"]).expect("parse -Skey");
+    assert_eq!(args.gpg_sign, Some(Some("key".to_string())));
+
+    // AC3: `-S"ssh-ed25519 AAAA…"` -> `Some(Some("ssh-ed25519 AAAA…"))`
+    let ssh_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial";
+    let attached_ssh = format!("-S{ssh_key}");
+    let args = CommitArgs::try_parse_from(["commit", &attached_ssh]).expect("parse -S<ssh>");
+    assert_eq!(args.gpg_sign, Some(Some(ssh_key.to_string())));
+
+    // AC4: `--gpg-sign=K2` -> `Some(Some("K2"))`
+    let args =
+        CommitArgs::try_parse_from(["commit", "--gpg-sign=K2"]).expect("parse --gpg-sign=K2");
+    assert_eq!(args.gpg_sign, Some(Some("K2".to_string())));
+
+    // AC5: bare `-S` -> `Some(None)`
+    let args = CommitArgs::try_parse_from(["commit", "-S"]).expect("parse bare -S");
+    assert_eq!(args.gpg_sign, Some(None));
+
+    // AC6: bare `--gpg-sign` -> `Some(None)`
+    let args = CommitArgs::try_parse_from(["commit", "--gpg-sign"]).expect("parse bare --gpg-sign");
+    assert_eq!(args.gpg_sign, Some(None));
+
+    // AC7 & AC8: `-S file` does not swallow `file`; `gpg_sign == Some(None)` and `paths == ["file"]`.
+    let args = CommitArgs::try_parse_from(["commit", "-S", "file"]).expect("parse -S file");
+    assert_eq!(args.gpg_sign, Some(None));
+    assert_eq!(args.paths, vec!["file".to_string()]);
+}
+
+/// CS-01 AC2 (#787, #1006): `libra commit -S<F> -m e2e` via the `libra` binary
+/// where `F` is the full fingerprint of `vault.gpg.pubkey` computed with the
+/// `pgp` crate, producing a commit whose `gpgsig` verifies with that pubkey.
+#[test]
+fn commit_gpg_sign_attached_keyid_e2e() {
+    use pgp::{
+        composed::{Deserializable, DetachedSignature, SignedPublicKey},
+        types::KeyDetails,
+    };
+
+    let repo = commit_fixture();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "vault.signing", "true"], root),
+        "enable vault.signing",
+    );
+
+    let pubkey_out = run_libra_command(&["config", "get", "vault.gpg.pubkey"], root);
+    assert_cli_success(&pubkey_out, "read vault.gpg.pubkey");
+    let pubkey_armor = String::from_utf8_lossy(&pubkey_out.stdout).into_owned();
+    let (pubkey, _) =
+        SignedPublicKey::from_armor_single(pubkey_armor.as_bytes()).expect("parse vault pubkey");
+    let fingerprint = format!("{:X}", pubkey.primary_key.fingerprint());
+    assert!(
+        !fingerprint.is_empty(),
+        "vault.gpg.pubkey must yield a non-empty fingerprint"
+    );
+
+    fs::write(root.join("e2e_signed.txt"), "signed content\n").expect("write staged file");
+    assert_cli_success(
+        &run_libra_command(&["add", "e2e_signed.txt"], root),
+        "stage e2e_signed.txt",
+    );
+
+    let attached_flag = format!("-S{fingerprint}");
+    let out = run_libra_command(&["commit", &attached_flag, "-m", "e2e"], root);
+    assert_cli_success(&out, "libra commit -S<F> -m e2e");
+
+    let raw_out = run_libra_command(&["cat-file", "commit", "HEAD"], root);
+    assert_cli_success(&raw_out, "cat-file commit HEAD");
+    let raw_commit = String::from_utf8_lossy(&raw_out.stdout).into_owned();
+    let (headers, body) = raw_commit
+        .split_once("\n\n")
+        .expect("commit object has headers and body");
+
+    let mut unsigned_headers: Vec<&str> = Vec::new();
+    let mut armor_lines: Vec<&str> = Vec::new();
+    let mut in_gpgsig = false;
+    for line in headers.lines() {
+        if let Some(first) = line.strip_prefix("gpgsig ") {
+            in_gpgsig = true;
+            armor_lines.push(first);
+        } else if in_gpgsig {
+            if let Some(cont) = line.strip_prefix(' ') {
+                armor_lines.push(cont);
+            } else {
+                in_gpgsig = false;
+                unsigned_headers.push(line);
+            }
+        } else {
+            unsigned_headers.push(line);
+        }
+    }
+    assert!(
+        !armor_lines.is_empty(),
+        "commit must contain a gpgsig header:\n{raw_commit}"
+    );
+
+    let armor = format!("{}\n", armor_lines.join("\n"));
+    let payload = format!("{}\n\n{}", unsigned_headers.join("\n"), body);
+    let (sig, _) = DetachedSignature::from_armor_single(armor.as_bytes())
+        .expect("parse embedded gpgsig armor");
+    let verified = sig.verify(&pubkey, payload.as_bytes()).is_ok()
+        || pubkey
+            .public_subkeys
+            .iter()
+            .any(|sub| sig.verify(sub, payload.as_bytes()).is_ok());
+    assert!(
+        verified,
+        "gpgsig must verify against the repository default vault.gpg.pubkey"
+    );
+}

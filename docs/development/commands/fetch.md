@@ -448,3 +448,5 @@ See the user-facing `fetch` page for the local-path Git `objectformat=sha256` re
 - 2026-11-25（issues/480 HP-05）：`--negotiation-tip` 接受完整/缩写 OID、ref/tag 与 `refs/heads/*` 等 glob；解析到 commit 后按祖先闭包过滤 have，缺失 ref 失败。回归 `fetch_test::test_fetch_negotiation_tip_have_glob_abbrev_and_missing_ref`。
 
 - 2026-11-29（issues/480 HP-06）：匿名路径/`file://`/相对路径 fetch 的 `FETCH_HEAD`-only 行为由同一测试覆盖；匿名 `--json` 的 `remotes[].remote` 为 URL、`name` 省略。pull 的匿名 tracking-ref 谓词仍未完成。
+
+- 2026-11-30（issues/976 I976-01）：`FETCH_HEAD` 可合并候选行（ADR-I976-01/02/03）——`FetchHeadRecord` 新增 `merge_candidate: bool` 并在 `build_fetch_head_records` 依据命令行显式 refspec 赋值（`--all`、配置 refspec 展开与自动跟随 tag 保持 `false`）；`format_fetch_head` 仅按 `record.merge_candidate` 渲染（`true` 输出 `<oid>\t\t<desc>`，`false` 输出 `<oid>\tnot-for-merge\t<desc>`），不再在渲染层从 `result.refspec` 二次推断；原 `format_fetch_head_marks_every_ref_not_for_merge` 改写为 `format_fetch_head_marks_config_refs_not_for_merge` 并补齐 AC1–AC16 单元/集成测试，`pseudo_ref::fetch_head` 保持优先可合并行、无候选时回退首个 advertised head 的双路径。

@@ -77,8 +77,9 @@ pub struct LsRemoteArgs {
     #[clap(long)]
     pub symref: bool,
 
-    /// Remote name, URL, or local repository path
-    pub repository: String,
+    /// Remote name, URL, or local repository path (defaults to the sole
+    /// configured remote or `origin`)
+    pub repository: Option<String>,
 
     /// Optional ref patterns. Plain names match full refs or path components.
     pub patterns: Vec<String>,
@@ -115,6 +116,10 @@ struct LsRemoteOutput {
     /// derived from advertised branch tips (notably for local Libra sources).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     symrefs: Vec<LsRemoteSymref>,
+    /// True when the repository argument was omitted and resolved via the
+    /// default remote rule (controls stderr `From <url>` emission).
+    #[serde(skip)]
+    defaulted_repository: bool,
 }
 
 /// Parse `symref=<from>:<to>` capability tokens advertised by `git-upload-pack`
@@ -183,6 +188,8 @@ fn resolve_output_symrefs(
 enum LsRemoteError {
     #[error("failed to read remote configuration: {0}")]
     ConfigRead(String),
+    #[error("No remote configured to list refs from.")]
+    NoRemoteConfigured,
     #[error("invalid remote '{spec}': {reason}")]
     InvalidRemote { spec: String, reason: String },
     #[error("invalid ref pattern '{pattern}': {reason}")]
@@ -199,6 +206,8 @@ impl From<LsRemoteError> for CliError {
             LsRemoteError::ConfigRead(_) => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
+            LsRemoteError::NoRemoteConfigured => CliError::fatal(error.to_string())
+                .with_stable_code(StableErrorCode::RepoStateInvalid),
             LsRemoteError::InvalidRemote { .. } | LsRemoteError::InvalidPattern { .. } => {
                 CliError::command_usage(error.to_string())
                     .with_stable_code(StableErrorCode::CliInvalidTarget)
@@ -268,7 +277,11 @@ async fn run_ls_remote(
     args: LsRemoteArgs,
     output: &OutputConfig,
 ) -> Result<LsRemoteOutput, LsRemoteError> {
-    let (remote_display, remote_url, remote_name) = resolve_remote(&args.repository).await?;
+    let defaulted_repository = args.repository.is_none();
+    let (remote_display, remote_url, remote_name) = match args.repository.as_deref() {
+        Some(repository) => resolve_remote(repository).await?,
+        None => resolve_default_remote().await?,
+    };
     let visible_remote = visible_remote_display(&remote_display, remote_name.as_deref());
     if args.get_url {
         return Ok(LsRemoteOutput {
@@ -283,6 +296,7 @@ async fn run_ls_remote(
             patterns: args.patterns,
             entries: Vec::new(),
             symrefs: Vec::new(),
+            defaulted_repository,
         });
     }
 
@@ -347,7 +361,29 @@ async fn run_ls_remote(
         patterns: args.patterns,
         entries,
         symrefs,
+        defaulted_repository,
     })
+}
+
+async fn resolve_default_remote() -> Result<(String, String, Option<String>), LsRemoteError> {
+    if util::try_get_storage_path(None).is_err() {
+        return Err(LsRemoteError::NoRemoteConfigured);
+    }
+
+    let remotes = ConfigKv::all_remote_configs()
+        .await
+        .map_err(|error| LsRemoteError::ConfigRead(error.to_string()))?;
+    if remotes.len() == 1 {
+        let remote = remotes
+            .into_iter()
+            .next()
+            .ok_or(LsRemoteError::NoRemoteConfigured)?;
+        return Ok((remote.name.clone(), remote.url, Some(remote.name)));
+    }
+    if let Some(origin) = remotes.into_iter().find(|remote| remote.name == "origin") {
+        return Ok((origin.name.clone(), origin.url, Some(origin.name)));
+    }
+    Err(LsRemoteError::NoRemoteConfigured)
 }
 
 async fn resolve_remote(
@@ -393,6 +429,13 @@ fn render_ls_remote_output(data: &LsRemoteOutput, output: &OutputConfig) -> CliR
         writeln!(writer, "{}", data.url)
             .map_err(|error| CliError::io(format!("failed to write ls-remote URL: {error}")))
     } else {
+        if data.defaulted_repository {
+            let stderr = std::io::stderr();
+            let mut err_writer = stderr.lock();
+            writeln!(err_writer, "From {}", data.url).map_err(|error| {
+                CliError::io(format!("failed to write ls-remote header: {error}"))
+            })?;
+        }
         let stdout = std::io::stdout();
         let mut writer = stdout.lock();
         write_ref_lines(&mut writer, data)

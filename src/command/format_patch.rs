@@ -196,6 +196,12 @@ pub struct FormatPatchArgs {
     #[arg(long = "interdiff", value_name = "REV")]
     pub interdiff: Option<String>,
 
+    /// Show a range-diff against REV in the cover letter (`--range-diff`).
+    /// Parsed to enforce Git's cover-letter precondition before reporting
+    /// unsupported.
+    #[arg(long = "range-diff", value_name = "REV")]
+    pub range_diff: Option<String>,
+
     /// Thread the series: bare `--thread` (or `--thread=shallow`) makes every
     /// patch a reply to the cover letter/first patch; `--thread=deep` chains
     /// each patch as a reply to its predecessor.
@@ -677,27 +683,74 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
 
     // 2. Resolve revision range
     let commits = resolve_range_commits(&args).await?;
-    if !cover_cli
-        && !no_cover_cli
-        && let Some(value) = read_format_config("format.coverLetter").await?
-    {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CoverLetterState {
+        Unspecified,
+        Enabled,
+        Disabled,
+    }
+    let cover_state = if cover_cli {
+        CoverLetterState::Enabled
+    } else if no_cover_cli {
+        CoverLetterState::Disabled
+    } else if let Some(value) = read_format_config("format.coverLetter").await? {
         let trimmed = value.trim();
-        args.cover_letter = if trimmed.eq_ignore_ascii_case("auto") {
-            commits.len() > 1
+        if trimmed.eq_ignore_ascii_case("auto") {
+            if commits.len() > 1 {
+                CoverLetterState::Enabled
+            } else {
+                CoverLetterState::Unspecified
+            }
         } else {
-            crate::internal::config::parse_git_config_bool(trimmed).ok_or(
+            let enabled = crate::internal::config::parse_git_config_bool(trimmed).ok_or(
                 FormatPatchError::InvalidConfig {
                     key: "format.coverLetter",
                     value,
                     expected: "true, false, or auto",
                 },
-            )?
-        };
+            )?;
+            if enabled {
+                CoverLetterState::Enabled
+            } else {
+                CoverLetterState::Disabled
+            }
+        }
+    } else {
+        CoverLetterState::Unspecified
+    };
+
+    // Git precondition (ADR-FP-05): explicit cover-letter disable (via CLI
+    // `--no-cover-letter` or config `format.coverLetter=false/no/off/0`) with
+    // multi-patch `--interdiff`/`--range-diff` is rejected before any writes.
+    if commits.len() > 1 && cover_state == CoverLetterState::Disabled {
+        if args.interdiff.is_some() {
+            return Err(
+                CliError::fatal("--interdiff requires --cover-letter or single patch")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+        if args.range_diff.is_some() {
+            return Err(
+                CliError::fatal("--range-diff requires --cover-letter or single patch")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
     }
-    if !no_cover_cli && (commit_list_cli || (args.interdiff.is_some() && commits.len() > 1)) {
-        // `--commit-list-format` implies a cover letter (Git's `#909`).
-        args.cover_letter = true;
+    if args.range_diff.is_some() {
+        return Err(
+            CliError::failure("format-patch --range-diff is not supported")
+                .with_stable_code(StableErrorCode::Unsupported)
+                .with_hint("see https://github.com/libra-tools/libra/issues/898"),
+        );
     }
+
+    args.cover_letter = match cover_state {
+        CoverLetterState::Enabled => true,
+        CoverLetterState::Disabled => !no_cover_cli && commit_list_cli,
+        CoverLetterState::Unspecified => {
+            commit_list_cli || (args.interdiff.is_some() && commits.len() > 1)
+        }
+    };
     if args.all_refs {
         return Err(CliError::failure(
             "format-patch --all is not supported: Libra's revision grammar does not expose the all-refs selector",

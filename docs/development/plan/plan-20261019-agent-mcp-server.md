@@ -4195,7 +4195,7 @@ Libra现行v2.14粒度规范止于G-11（含G-07a），不引入Mega G-12/G-13�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`crates/libra-core/src/utils/lfs.rs::generate_pointer_from_reader` + `src/command/mod.rs::read_worktree_blob_bytes_bounded` LFS 分支接线落地；5/5 `--exact` 单元门全绿）
 
 **Description:** 自 MC-36 拆出（R35）。新增 `utils::lfs::generate_pointer_from_reader(handle, lfs_hash_limit)`：对 MC-36 已以不跟随方式打开并以 `fstat` 判定为普通文件的**同一句柄**流式计算 SHA-256 与尺寸，生成指针字节；从句柄读取的原始字节数上限为 `lfs_hash_limit`（MCP 取 64 MiB；仅在 debug 且 `LIBRA_TEST=1` 时可覆盖），超过即停止并返回 `TooLarge`（调用方据此省略 patch）。`read_worktree_blob_bytes_bounded` 对 LFS 跟踪路径改用它。现有按路径的 `generate_pointer_file`（`src/utils/lfs.rs:64-67`，内部经 `generate_pointer_file_result` `:74-80` 按路径哈希与取尺寸）与 CLI 不变。唯一行为轴：「LFS 指针有界生成」。
 
@@ -4205,24 +4205,24 @@ Libra现行v2.14粒度规范止于G-11（含G-07a），不引入Mega G-12/G-13�
 
 | 事实 | 证据 |
 |---|---|
-| LFS 指针按路径哈希与取尺寸 | `src/utils/lfs.rs:64-67`（`generate_pointer_file`）、`:74-80`（`generate_pointer_file_result`） |
+| LFS 指针按路径哈希与取尺寸 | `crates/libra-core/src/utils/lfs.rs:64-67`（`generate_pointer_file`）、`:74-80`（`generate_pointer_file_result`）、`generate_pointer_from_reader` |
 | 有界读取入口（MC-36 交付） | `src/command/mod.rs`（`read_worktree_blob_bytes_bounded`） |
 
 **Acceptance criteria:**
 
-- [ ] AC-1 LFS 跟踪的 2 MiB 文件，有界读取返回的字节等于 `read_worktree_blob_bytes` 生成的指针字节。
-- [ ] AC-2 竞态门：LFS 跟踪的文件在打开之后（`LIBRA_TEST=1` 暂停点）被替换为指向仓库外文件的符号链接时，返回的指针中的 oid 等于原文件内容的 SHA-256。
-- [ ] AC-3 LFS 哈希上限覆盖为 2 MiB 时，一个 100 MiB 的 LFS 跟踪文件返回 `TooLarge`。
-- [ ] AC-4 同一调用从句柄读取的字节数 ≤ 2097153。
-- [ ] AC-5 LFS 跟踪文件在打开后（`LIBRA_TEST=1` 暂停点）由 1 MiB 增长到 10 MiB、哈希上限为 2 MiB 时返回 `TooLarge`。
+- [x] AC-1 LFS 跟踪的 2 MiB 文件，有界读取返回的字节等于 `read_worktree_blob_bytes` 生成的指针字节。
+- [x] AC-2 竞态门：LFS 跟踪的文件在打开之后（`LIBRA_TEST=1` 暂停点）被替换为指向仓库外文件的符号链接时，返回的指针中的 oid 等于原文件内容的 SHA-256。
+- [x] AC-3 LFS 哈希上限覆盖为 2 MiB 时，一个 100 MiB 的 LFS 跟踪文件返回 `TooLarge`。
+- [x] AC-4 同一调用从句柄读取的字节数 ≤ 2097153。
+- [x] AC-5 LFS 跟踪文件在打开后（`LIBRA_TEST=1` 暂停点）由 1 MiB 增长到 10 MiB、哈希上限为 2 MiB 时返回 `TooLarge`。
 
 **Verification:**（本卡特有判据，计入 G-03；`--exact` 门按 GC-MC-07 执行）
 
-- [ ] AC-1：`source .env.test && cargo test --lib command::tests::bounded_read_lfs_returns_pointer -- --exact`（new）
-- [ ] AC-2：`source .env.test && cargo test --lib command::tests::bounded_read_lfs_swap_uses_open_handle -- --exact`（new）
-- [ ] AC-3：`source .env.test && cargo test --lib command::tests::bounded_read_lfs_hash_cap -- --exact`（new）
-- [ ] AC-4：`source .env.test && cargo test --lib command::tests::bounded_read_lfs_hash_cap_reads_at_most_limit -- --exact`（new）
-- [ ] AC-5：`source .env.test && cargo test --lib command::tests::bounded_read_lfs_growth_hits_cap -- --exact`（new）
+- [x] AC-1：`source .env.test && cargo test --lib command::tests::bounded_read_lfs_returns_pointer -- --exact`（new）
+- [x] AC-2：`source .env.test && cargo test --lib command::tests::bounded_read_lfs_swap_uses_open_handle -- --exact`（new）
+- [x] AC-3：`source .env.test && cargo test --lib command::tests::bounded_read_lfs_hash_cap -- --exact`（new）
+- [x] AC-4：`source .env.test && cargo test --lib command::tests::bounded_read_lfs_hash_cap_reads_at_most_limit -- --exact`（new）
+- [x] AC-5：`source .env.test && cargo test --lib command::tests::bounded_read_lfs_growth_hits_cap -- --exact`（new）
 
 **Full-suite trigger:** `T-1: GC-02 意义上的共享 LFS 与工作树读取 helper`
 

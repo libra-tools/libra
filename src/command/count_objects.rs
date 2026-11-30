@@ -152,12 +152,15 @@ pub async fn execute_safe(args: CountObjectsArgs, output: &OutputConfig) -> CliR
     } else {
         Vec::new()
     };
-    let alternate_pack_idxs = alternates
-        .iter()
-        .flat_map(|dir| list_idx_files(&dir.join("pack")))
-        .collect::<Vec<_>>();
-    let mut pack_idxs = list_idx_files(&objects_dir.join("pack"));
-    pack_idxs.extend(alternate_pack_idxs.iter().cloned());
+    let pack_idxs = if args.verbose {
+        let mut idxs = list_idx_files(&objects_dir.join("pack"))?;
+        for dir in &alternates {
+            idxs.extend(list_idx_files(&dir.join("pack"))?);
+        }
+        idxs
+    } else {
+        Vec::new()
+    };
 
     // Loose census (primary source only; alternates contribute pack garbage).
     scan_loose(&objects_dir, hexsz, &pack_idxs, &mut census)?;
@@ -340,17 +343,15 @@ fn read_dir_fail_closed(dir: &Path) -> CliResult<Vec<fs::DirEntry>> {
     }
 }
 
-fn list_idx_files(pack_dir: &Path) -> Vec<PathBuf> {
+fn list_idx_files(pack_dir: &Path) -> CliResult<Vec<PathBuf>> {
     let mut idxs = Vec::new();
-    if let Ok(entries) = fs::read_dir(pack_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().is_some_and(|ext| ext == "idx") {
-                idxs.push(path);
-            }
+    for entry in read_dir_fail_closed(pack_dir)? {
+        let path = entry.path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "idx") {
+            idxs.push(path);
         }
     }
-    idxs
+    Ok(idxs)
 }
 
 fn scan_loose(

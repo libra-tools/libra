@@ -5338,6 +5338,21 @@ async fn run_merge_quit(output: &OutputConfig) -> Result<MergeOutput, MergeError
 }
 
 async fn resolve_merge_target(target_ref: &str) -> Result<ObjectHash, Box<dyn std::error::Error>> {
+    if target_ref == crate::internal::pseudo_ref::PseudoRef::FetchHead.name() {
+        let resolved = crate::internal::pseudo_ref::WorktreePseudoRefs::for_request()
+            .resolve(crate::internal::pseudo_ref::PseudoRef::FetchHead)
+            .await
+            .map_err(std::io::Error::other)?;
+        let Some(entry) = resolved else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "FETCH_HEAD has no mergeable ref",
+            )
+            .into());
+        };
+        return get_target_commit(&entry.oid).await;
+    }
+
     if let Some(remote) = target_ref.strip_prefix("refs/remotes/")
         && let Some((remote_name, _)) = remote.split_once('/')
         && let Some(branch) = Branch::find_branch_result(target_ref, Some(remote_name))

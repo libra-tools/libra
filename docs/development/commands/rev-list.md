@@ -85,6 +85,7 @@ flowchart TD
 - 任何行为变更都要先核对实现源码，再同步 `COMPATIBILITY.md`、`docs/commands/<cmd>.md` 和相关测试。
 - 新增 Git 兼容参数时必须明确 tier、错误码、JSON/机器输出契约和回归测试。
 
+- 2026-11-30（PM-33 / #747）：在部分克隆上实现 `--missing=allow-promisor` 的 promisor 归因与无按需拉取语义：`unattributed_promisor_missing` 读取所有 `remote.<name>.promisor=true` 远端的 `refs/remotes/<name>/*` 提交并仅经 `load_local_object` 本地遍历可达对象，可到达的缺失对象按预期缺失跳过，不可到达的（本地新建缺失对象或已被 `remote prune` 移除的远端跟踪引用）以 `LBR-REPO-002` 失败；`collect_rev_list_objects` 同步改为严格本地 `load_local_object` 读取树对象，保证 `--missing=print` / `--missing=allow-promisor` 即使在 promisor 源可达时也不触发按需拉取。回归：`rev_list_missing_on_partial_clone_fixture`（AC1–AC8，`t5616#33`）。
 - 2026-11-23（PM-03 / #747）：新增 `--missing=<error|allow-any|print|allow-promisor>`（`require_equals`，默认 `error`）；`--objects` 行以 `ClientStorage::exist_checked_many` 一次有界批量探测，存储错误按错误上报；`error`/`allow-promisor` 对任何缺失对象 `LBR-REPO-002`，`allow-any` 丢弃，`print` 丢弃并在全部普通行之后追加 `?<oid>`；树加载失败改为停止下探（缺失子树由探测标记），修掉缺失 blob 被当普通行静默输出的问题。回归：`rev_list_missing_actions_on_local_missing_objects`（AC1–AC4/AC6/AC7）、`rev_list_missing_print_reports_a_missing_subtree`（AC5）；`rev_list_test` 82/82。
 
 ## 2026-11-25（LG-23 / issues/478）

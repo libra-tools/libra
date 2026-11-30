@@ -119,7 +119,18 @@ libra restore --theirs file.txt
 libra restore --ignore-unmerged --source HEAD .
 ```
 
-> **尚未支持：** Git 的行级 3-way 冲突标记与 `zdiff3` 风格（Libra 从索引 stage 重建整文件 `ours`/`theirs` 标记——不同于现已行级的 `libra merge`/`cherry-pick`），以及 `-p` / `--patch` 仍被推迟。参见 [COMPATIBILITY.md](../../../COMPATIBILITY.md)。
+> **尚未支持：** Git 的行级 3-way 冲突标记与 `zdiff3` 风格（Libra 从索引 stage 重建整文件 `ours`/`theirs` 标记——不同于现已行级的 `libra merge`/`cherry-pick`）仍被推迟。参见 [COMPATIBILITY.md](../../../COMPATIBILITY.md)。
+
+### 交互式 patch 模式（`restore -p` / `--patch`）
+
+使用 `libra restore -p` 可按 hunk 交互式丢弃工作树更改（提示 `Discard this hunk from worktree`，支持 `y`/`n`/`q` 等交互键），使用 `libra restore -p --staged` 可按 hunk 交互式取消暂存索引中的更改：
+
+```bash
+libra restore -p -- a.txt
+libra restore -p --staged -- a.txt
+```
+
+`-p`/`--patch` 与 `--pathspec-from-file` 互斥（以 `LBR-CLI-002`、退出码 129 拒绝，并输出 `options '--pathspec-from-file' and '--patch' cannot be used together`）。
 
 ## 常用命令
 
@@ -227,7 +238,7 @@ Git 的 `restore` 默认为仅恢复工作树，并要求 `--staged` 才能以�
 | Overlay 模式 | `--overlay` / `--no-overlay`（最后给出的生效；默认 no-overlay=移除缺失路径） | `--overlay` / `--no-overlay` | N/A |
 | 冲突解决 | `--ours` / `-2`、`--theirs` / `-3`、`--merge`、`--conflict=merge\|diff3`（仅工作树；整文件标记） | `--ours` / `--theirs` / `--merge` / `--conflict` | `--restore-descendants` |
 | 跳过未合并 | `--ignore-unmerged` | `--ignore-unmerged` | N/A |
-| Patch 模式 | 不支持 | `-p` / `--patch` | N/A |
+| Patch 模式 | `-p` / `--patch`（工作区丢弃与 `--staged` 取消暂存；与 `--pathspec-from-file` 互斥） | `-p` / `--patch` | N/A |
 | 不显示进度条 | `--no-progress`（no-op；从不渲染） | `--no-progress` | N/A |
 | 进度条 | 不支持 | `--progress` | N/A |
 | 目标修订 | 不支持 | N/A | `--to <revision>` |
@@ -236,8 +247,6 @@ Git 的 `restore` 默认为仅恢复工作树，并要求 `--staged` 才能以�
 | Quiet 模式 | `--quiet` | 不支持 | N/A |
 
 注意：jj 的 `restore` 作用于修订，而不是暂存区，将一个修订的内容恢复到另一个修订中。它不区分已暂存和未暂存更改。
-
-其余仍不支持的交互选项以 `LBR-UNSUPPORTED-001` 拒绝（`-p`/`--patch`，D15）。请用 `libra restore <pathspec>` 或 `libra restore --staged <pathspec>`。
 
 ## 错误处理
 

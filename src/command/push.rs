@@ -1081,6 +1081,18 @@ async fn validate_local_refspecs(args: &PushArgs, current_branch: &str) -> Resul
 // Pure execution
 // ---------------------------------------------------------------------------
 
+#[cfg(debug_assertions)]
+fn should_fail_remote_config_read() -> bool {
+    std::env::var_os("LIBRA_TEST").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && std::env::var_os("LIBRA_TEST_PUSH_FAIL_REMOTE_CONFIG_READ").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(not(debug_assertions))]
+fn should_fail_remote_config_read() -> bool {
+    false
+}
+
 /// Pure execution entry point. Does NOT render output — returns [`PushOutput`]
 /// on success for the caller to render.
 pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutput, PushError> {
@@ -1104,19 +1116,32 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         }
     };
 
-    let repo_url = match ConfigKv::get_remote_url(&repository).await {
-        Ok(url) => url,
-        Err(_) => {
-            // `FP-02`/`ADR-FP-01`: a bare directory name that resolves to a Libra
-            // repository is pushed to as an anonymous local target (a configured
-            // remote of the same name already won above).
+    let configured_remote = if should_fail_remote_config_read() {
+        return Err(PushError::RepoState(
+            "LIBRA_TEST_PUSH_FAIL_REMOTE_CONFIG_READ failpoint".to_string(),
+        ));
+    } else {
+        ConfigKv::remote_config(&repository)
+            .await
+            .map_err(|error| PushError::RepoState(error.to_string()))?
+    };
+    let repo_url = match configured_remote {
+        Some(cfg) => cfg.url,
+        None => {
+            // `ADR-PS-01`: an unconfigured name that is an explicit URL/path or
+            // exists on disk is forwarded verbatim as an anonymous local target
+            // (a configured remote of the same name already won above, and a
+            // config read failure returned `RepoState` without falling back).
+            // `FP-02`/`ADR-FP-01`: also preserve sibling Libra bare-dir lookup.
             if crate::internal::protocol::repository_arg::is_anonymous_repository_spec(&repository)
-                || crate::internal::protocol::repository_arg::is_anonymous_repository_spec_with_bare_dir(
+                || crate::internal::protocol::repository_arg::is_existing_local_repository_arg(
                     &repository,
                 )
             {
-                // An anonymous local-path / URL remote is resolved directly;
-                // the local push target check below governs whether it is usable.
+                repository.clone()
+            } else if crate::internal::protocol::repository_arg::is_anonymous_repository_spec_with_bare_dir(
+                &repository,
+            ) {
                 crate::internal::protocol::repository_arg::resolve_anonymous_local_spec(&repository)
             } else {
                 // Cross-Cutting F: fuzzy match for remote name suggestion

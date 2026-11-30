@@ -205,13 +205,13 @@ fn test_reset_soft_with_pathspec_returns_usage_error() {
 
 #[test]
 fn test_reset_onto_locked_branch_rejects_intent() {
-    // Libra refuses to `reset` onto its managed locked branches
-    // (`main`, `intent`, `traces`) — see
-    // src/internal/branch.rs::is_locked_branch and the early guard in
-    // src/command/reset.rs::run_reset. Locked-target rejection maps to
-    // CliInvalidTarget (LBR-CLI-003, exit 129); no integration test
-    // exercised it before this patch, so a regression that removed the
-    // guard could have shipped silently.
+    // Libra refuses to `reset` onto its managed AI branches
+    // (`intent`, `traces`, `agent-traces`) — see
+    // crates/libra-core/src/internal/branch.rs::is_ai_managed_revision and
+    // the early guard in src/command/reset.rs::run_reset. Locked-target
+    // rejection maps to CliInvalidTarget (LBR-CLI-003, exit 129); no
+    // integration test exercised it before this patch, so a regression that
+    // removed the guard could have shipped silently.
     let repo = create_committed_repo_via_cli();
 
     let output = run_libra_command(&["reset", "intent"], repo.path());
@@ -530,17 +530,13 @@ async fn test_reset_corrupt_head_reference_returns_repo_corrupt() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_reset_corrupt_target_branch_returns_repo_corrupt() {
-    // Use a non-locked branch as the target. Libra now refuses to `reset`
-    // onto locked branches (`main`, `intent`, `traces`) — see
-    // `src/internal/branch.rs::is_locked_branch` and the early check in
-    // `src/command/reset.rs::run_reset` — so corrupting `main` and then
-    // calling `reset main` short-circuits at the locked-target guard with
-    // `LBR-CLI-003` instead of reaching the corrupt-branch resolution we
-    // want this test to exercise. Creating a `feature-corrupt-target`
-    // branch (locked-list check does not match it) and corrupting that
-    // branch's commit lets `reset` reach the
-    // `CommitBaseError::CorruptReference` → `ResetError::RevisionCorrupt`
-    // mapping.
+    // Use a separate non-AI branch as the target. Libra refuses to `reset`
+    // onto AI-managed branches (`intent`, `traces`, `agent-traces`) — see
+    // `crates/libra-core/src/internal/branch.rs::is_ai_managed_revision` and
+    // the early check in `src/command/reset.rs::run_reset`. Creating a
+    // `feature-corrupt-target` branch and corrupting that branch's commit lets
+    // `reset` reach the `CommitBaseError::CorruptReference` →
+    // `ResetError::RevisionCorrupt` mapping without touching `main`.
     const TARGET_BRANCH: &str = "feature-corrupt-target";
 
     let repo = create_committed_repo_via_cli();
@@ -3567,4 +3563,132 @@ fn reset_main_branch_succeeds() {
         std::fs::read_to_string(repo.path().join("tracked.txt")).unwrap(),
         "tracked\n"
     );
+}
+
+/// Helper for RS-01 tests: linear 2-commit repo (`one` with `file1`/`file2`,
+/// `two` modifying `file1`) with `main` at `two` and `side` at `one`.
+fn setup_rs01_linear_repo() -> (tempfile::TempDir, String, String) {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("file1"), "one\n").expect("write file1");
+    fs::write(root.join("file2"), "file2\n").expect("write file2");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "file2"], root),
+        "add one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    let one = libra_stdout(&["rev-parse", "HEAD"], root)
+        .trim()
+        .to_string();
+
+    fs::write(root.join("file1"), "two\n").expect("write file1 v2");
+    assert_cli_success(&run_libra_command(&["add", "file1"], root), "add two");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two", "--no-verify"], root),
+        "commit two",
+    );
+    let two = libra_stdout(&["rev-parse", "HEAD"], root)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "side", &one], root),
+        "branch side at one",
+    );
+    (repo, one, two)
+}
+
+#[test]
+fn rs01_hard_main_on_branch() {
+    let (repo, _one, two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["switch", "side"], root),
+        "switch to side",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "main"], root),
+        "reset --hard main on side",
+    );
+    assert_eq!(libra_stdout(&["rev-parse", "HEAD"], root).trim(), two);
+}
+
+#[test]
+fn rs01_hard_main_detached() {
+    let (repo, one, two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &one], root),
+        "switch --detach one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "main"], root),
+        "reset --hard main on detached HEAD",
+    );
+    assert_eq!(libra_stdout(&["rev-parse", "HEAD"], root).trim(), two);
+}
+
+#[test]
+fn rs01_soft_main_suffix() {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--soft", "main~1"], root),
+        "reset --soft main~1",
+    );
+    assert_eq!(libra_stdout(&["rev-parse", "HEAD"], root).trim(), one);
+}
+
+#[test]
+fn rs01_hard_main_reflog() {
+    let (repo, _one, two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["switch", "side"], root),
+        "switch to side",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "main@{0}"], root),
+        "reset --hard main@{0}",
+    );
+    assert_eq!(libra_stdout(&["rev-parse", "HEAD"], root).trim(), two);
+}
+
+#[test]
+fn rs01_pathspec_from_main() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    fs::write(root.join("file1"), "staged-change\n").expect("modify file1");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1"], root),
+        "stage modified file1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "main", "--", "file1"], root),
+        "reset main -- file1",
+    );
+    let ls_out = libra_stdout(&["ls-files", "-s", "file1"], root);
+    let index_blob = ls_out
+        .split_whitespace()
+        .nth(1)
+        .expect("ls-files -s blob id");
+    let main_blob = libra_stdout(&["rev-parse", "main:file1"], root);
+    assert_eq!(index_blob, main_blob.trim());
+}
+
+#[test]
+fn rs01_keep_main_parent() {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--keep", "main^"], root),
+        "reset --keep main^",
+    );
+    assert_eq!(libra_stdout(&["rev-parse", "HEAD"], root).trim(), one);
 }

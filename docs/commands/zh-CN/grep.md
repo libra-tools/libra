@@ -5,14 +5,23 @@
 ## 概要
 
 ```
-libra grep [<options>] <pattern> [-- <pathspec>...]
-libra grep -e <pattern> [-e <pattern>...] [-- <pathspec>...]
-libra grep -f <file> [-- <pathspec>...]
+libra grep [OPTIONS] [-e] <PATTERN> [<rev>...] [[--] <path>...]
+libra grep -e <pattern> [-e <pattern>...] [<rev>...] [[--] <path>...]
+libra grep -f <file> [<rev>...] [[--] <path>...]
 ```
 
 ## 说明
 
-`libra grep` 在已跟踪文件中搜索文本模式。默认搜索工作树，但也可以搜索索引（`--cached`）或特定修订（`--tree <revision>`）。除非指定 `--fixed-strings`，否则模式按正则表达式解释。
+`libra grep` 在已跟踪文件中搜索文本模式。默认搜索工作树，也可以搜索索引（`--cached`），或通过位置 `<rev>`（Git 写法，带 `<rev>:` 前缀）或 `--tree <revision>`（Libra 扩展，无前缀）搜索历史修订。除非指定 `--fixed-strings`，否则模式按正则表达式解释。
+
+### 位置参数
+
+只要给出了任何有效模式记号（`-e` 值、`-f` 文件中的非空行，或除单独 `--or` 外的布尔运算符），所有位置参数都按修订或路径分类——额外模式请改用 `-e` 传入。否则第一个位置参数是模式（前导 `--` 结束选项解析并将下一个参数作为模式）。
+
+`--` 之前的参数按 Git 规则从左到右解析为修订（提交、自动剥离的附注 tag、树对象、`<rev>:<path>` 树与 blob）：
+- 给出 `--` 时，`--` 前每个参数都必须解析为修订（否则报 `unable to resolve revision: <arg>`），`--` 后参数为 pathspec 且不校验存在性。
+- 未给 `--` 时，同时可解析为修订且在工作树中存在的参数报 `ambiguous argument '<arg>': both revision and filename`（请用 `--` 分隔）；首个非修订参数起进入路径段，未分隔的路径须存在或具有未转义通配符/长魔法，否则首个路径报 `ambiguous argument '<arg>': unknown revision or path not in the working tree.`，后续路径（或 `--no-index`/`--untracked` 下任意路径）报 `<arg>: no such path in the working tree.`。
+- 位置修订不能与 `--cached`（`both --cached and trees are given`）、`--tree`（`--tree cannot be used with revision arguments`）或 `--no-index`/`--untracked`（`--no-index or --untracked cannot be used with revs`）同用。表达式选项（`-e`/`--regexp`/`-f`/`--file`）须出现在位置参数之前。
 
 可以通过多个 `-e` 标志提供多个模式，或通过 `-f` 从文件读取。存在多个活动模式时，只要某个文件至少有一行匹配任一模式，该文件即匹配（OR 语义）。使用 `--all-match` 时，只有每个模式都至少在该文件中匹配一次，文件才会被包含（模式之间的 AND 语义，不是行之间的 AND）。
 
@@ -55,10 +64,10 @@ libra grep -f <file> [-- <pathspec>...]
 | Max count | `-m` | `--max-count <NUM>` | 每个文件匹配 NUM 行后停止。 |
 | Only matching | `-o` | `--only-matching` | 只打印行中匹配的部分，每个匹配一行（上下文行被抑制）。 |
 | Pathspec | | 尾随位置参数 | 将搜索限制到匹配给定路径的文件。 |
-| Tree | | `--tree <REVISION>` | 在指定修订或提交树中搜索，而不是工作树。 |
-| Cached | | `--cached` | 在索引（暂存区）中搜索，而不是工作树。 |
-| Untracked | | `--untracked` | 除已跟踪文件外，还搜索工作树中未跟踪、非忽略的文件。加 `--no-exclude-standard` 时也包含被忽略的文件。不能与 `--cached` 或 `--tree` 同用。 |
-| No index | | `--no-index` | 直接搜索文件系统（给定路径或当前目录），不使用仓库或索引。可在仓库外使用，递归遍历每个文件（包括被忽略的，跳过 `.git`/`.libra`），显示相对当前目录的路径。加 `--exclude-standard` 时套用标准忽略规则（见下）。不能与 `--cached`、`--untracked` 或 `--tree` 同用。 |
+| Tree | | `--tree <REVISION>` | 在指定提交树中搜索，不加 `<rev>:` 前缀（Libra 扩展；与位置 `<rev>` 互斥）。 |
+| Cached | | `--cached` | 在索引（暂存区）中搜索，而不是工作树。不能与位置 `<rev>` 同用。 |
+| Untracked | | `--untracked` | 除已跟踪文件外，还搜索工作树中未跟踪、非忽略的文件。加 `--no-exclude-standard` 时也包含被忽略的文件。不能与 `--cached`、`--tree` 或位置 `<rev>` 同用。 |
+| No index | | `--no-index` | 直接搜索文件系统（给定 pathspec 或当前目录），不使用仓库或索引。路径按 pathspec 解析（支持通配符与 `:(literal)`/`:(top)`/`:(icase)`/`:(exclude)` 等魔法；重叠根只搜索一次；`--` 后缺失的字面路径按无匹配处理）。可在仓库外使用，递归遍历每个文件（包括被忽略的，跳过 `.git`/`.libra`），显示相对当前目录的路径。加 `--exclude-standard` 时套用标准忽略规则（见下）。不能与 `--cached`、`--untracked`、`--tree` 或位置 `<rev>` 同用。 |
 | Full name | | `--full-name` | 显示相对仓库根的路径而不是相对当前目录。仓库模式搜索默认显示相对当前目录的路径；此 flag 恢复工作树根相对形式。`--no-index` 不受影响。 |
 | Exclude standard | | `--exclude-standard` / `--no-exclude-standard` | 选择文件系统搜索是否套用标准忽略规则（`.gitignore`/`.libraignore`、`info/exclude`、`core.excludesFile`）。仅对 `--no-index`（默认**包含**被忽略文件，`--exclude-standard` 时排除）或 `--untracked`（默认**排除**被忽略文件，`--no-exclude-standard` 时包含）有意义。对已跟踪内容（默认 / `--cached` / `--tree`）使用任一 flag 是用法错误：`--[no-]exclude-standard cannot be used for tracked contents`（退出码 2；Git 为 128，登记为有意差异）。两个 flag 互覆盖，后出现者生效（Git 语义）。 |
 | Max depth | | `--max-depth <DEPTH>` | 每个 pathspec 下最多下降 DEPTH 层目录。直接位于 pathspec 目录内的文件深度为 0；负值表示无限制。未给 pathspec 时从当前目录度量深度（无 pathspec 的仓库模式搜索限定到当前目录；传 `:/` 可搜索整个工作树）。 |
@@ -356,11 +365,11 @@ HEAD~3:src/main.rs:// TODO: old code
 
 对于纯工作树搜索，外部工具通常更快。Libra 的 grep 用原始速度换取版本控制集成。
 
-### 为什么用 `--tree` 搜索修订？
+### 位置 `<rev>` 与 `--tree` 修订搜索并存
 
-`--tree` 标志搜索特定修订 tree 对象的内容，直接从对象存储读取 blob 数据。这等价于 `git grep <revision>`，但使用具名标志而不是位置参数，以避免模式和修订 specifier 之间的歧义。
-
-Git 的位置语法（`git grep <pattern> <revision>`）是常见困惑来源，因为解析器必须区分 pattern 和 revision。Libra 通过要求显式 `--tree` 标志避免这种歧义。
+Libra 同时支持 Git 位置修订语法（`libra grep -e <pattern> <rev>... [-- <path>...]`）与 Libra 的 `--tree <rev>` 扩展：
+- 位置 `<rev>` 支持提交、附注 tag、树对象（`HEAD^{tree}`）、子树（`HEAD:dir`）与 blob（`HEAD:file`），输出带 `<rev>:` 前缀（blob 为 `<rev>`），JSON 输出 `context: "revisions"` 并在匹配项带 `revision` 字段。
+- `--tree <rev>` 接受提交并省略 `<rev>:` 前缀（`context: "tree:<rev>"`），便于期望纯路径的脚本使用；两种写法互斥。
 
 ### 为什么用 `--cached` 搜索索引？
 
@@ -394,7 +403,7 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | 反向匹配 | `-v` / `--invert-match` | `-v` / `--invert-match` | N/A |
 | 字节偏移 | `-b` / `--byte-offset` | 不支持 | N/A |
 | Pathspec | 尾随位置参数 | 尾随位置参数 | N/A |
-| 修订搜索 | `--tree <REVISION>` | `<revision>`（位置参数） | N/A |
+| 修订搜索 | `<revision>...`（位置参数，带 `<rev>:` 前缀）与 `--tree <REVISION>`（无前缀） | `<revision>`（位置参数） | N/A |
 | 索引搜索 | `--cached` | `--cached` | N/A |
 | 上下文行 | `-A` / `-B` / `-C` | `-C` / `-A` / `-B` | N/A |
 | 扩展正则 | `-E` / `--extended-regexp` | `-E` / `--extended-regexp` | N/A |
@@ -416,7 +425,9 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | 不是 libra 仓库 | `LBR-REPO-001` | 128 |
 | 未提供模式（且没有 `-e` 或 `-f`） | Clap 参数错误 | 2 |
 | 无效正则模式 | `LBR-CLI-002`（CliInvalidArguments） | 2 |
-| 找不到修订（`--tree`） | `LBR-CLI-003`（CliInvalidTarget） | 2 |
+| 找不到修订（`--tree` 或位置 `<rev> --`） | `LBR-CLI-003`（CliInvalidTarget） | 2（Git 为 128） |
+| 歧义修订/路径、未分隔缺失路径、位置参数后出现表达式选项或修订与 `--cached`/`--tree`/`--no-index`/`--untracked` 冲突 | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
+| 修订解析时的仓库读取失败 | `LBR-REPO-002`（RepoCorrupt） | 2（Git 为 128） |
 | 未找到匹配 | 仅状态信号 | 1 |
 | 在已跟踪内容上使用 `--[no-]exclude-standard`（默认 / `--cached` / `--tree`） | `LBR-CLI-002`（CliInvalidArguments） | 2 |
 | 无法读取文件（非致命） | 输出中的 warning，跳过文件 | 0 |

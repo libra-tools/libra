@@ -5,9 +5,68 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
+use sha2::{Digest, Sha256};
+
 use super::*;
+
+#[derive(Debug, PartialEq, Eq)]
+struct ObjectSnapshotEntry {
+    rel_path: PathBuf,
+    len: u64,
+    mtime: Option<SystemTime>,
+    mode: u32,
+    sha256: [u8; 32],
+}
+
+fn object_snapshot(repo: &Path) -> Vec<ObjectSnapshotEntry> {
+    let base = repo.join(".libra").join("objects");
+    object_files(repo)
+        .into_iter()
+        .map(|rel_path| {
+            let full = base.join(&rel_path);
+            let meta = fs::symlink_metadata(&full).expect("stat object");
+            let bytes = fs::read(&full).expect("read object");
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode()
+            };
+            #[cfg(not(unix))]
+            let mode = 0;
+            ObjectSnapshotEntry {
+                rel_path,
+                len: meta.len(),
+                mtime: meta.modified().ok(),
+                mode,
+                sha256: digest,
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+struct ModeGuard {
+    path: PathBuf,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[cfg(unix)]
+fn is_root_user() -> bool {
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
 
 /// Every file under `.libra/objects`, sorted (relative paths).
 fn object_files(repo: &Path) -> Vec<PathBuf> {
@@ -78,7 +137,41 @@ fn committed_repo() -> tempfile::TempDir {
 
 #[test]
 fn count_objects_plain_matches_loose_inventory() {
+    // F1: empty repository reports 0 objects, 0 kilobytes.
+    let empty = tempdir().expect("empty repo");
+    init_repo_via_cli(empty.path());
+    assert_eq!(count_output(empty.path(), &[]), "0 objects, 0 kilobytes\n");
+
     let repo = committed_repo();
+    let base_loose = object_files(repo.path()).len() as u64;
+
+    // L2: uppercase hex loose name is counted; L3..L6 non-loose entries are ignored.
+    let objects = repo.path().join(".libra").join("objects");
+    fs::create_dir_all(objects.join("AB")).expect("uppercase shard");
+    fs::write(
+        objects
+            .join("AB")
+            .join("0123456789ABCDEF0123456789ABCDEF012345"),
+        b"u",
+    )
+    .expect("uppercase loose object");
+    fs::create_dir_all(objects.join("zz")).expect("non-hex top dir");
+    fs::write(
+        objects
+            .join("zz")
+            .join("0123456789abcdef0123456789abcdef012345"),
+        b"z",
+    )
+    .expect("ignored non-hex shard file");
+    fs::write(objects.join("AB").join("not-a-valid-oid"), b"bad").expect("invalid loose name");
+    fs::create_dir_all(
+        objects
+            .join("AB")
+            .join("fedcba9876543210fedcba9876543210fedcba"),
+    )
+    .expect("dir inside shard");
+    fs::write(objects.join("tmp_obj_leftover"), b"leftover").expect("root leftover");
+
     let output = count_output(repo.path(), &[]);
     let count: u64 = output
         .split_whitespace()
@@ -86,16 +179,37 @@ fn count_objects_plain_matches_loose_inventory() {
         .expect("count word")
         .parse()
         .expect("numeric count");
-    let loose = object_files(repo.path()).len() as u64;
-    assert_eq!(count, loose, "plain count must match the loose inventory");
+    assert_eq!(
+        count,
+        base_loose + 1,
+        "plain count must include valid uppercase hex loose object and ignore L3-L6 entries"
+    );
     assert!(
         output.contains("kilobytes"),
         "plain size is in kilobytes: {output}"
     );
+
+    // L8: repack without -d still keeps loose copies counted.
+    assert_cli_success(&run_libra_command(&["repack"], repo.path()), "repack");
+    let after_repack = count_output(repo.path(), &[]);
+    let after_count: u64 = after_repack
+        .split_whitespace()
+        .next()
+        .expect("count word")
+        .parse()
+        .expect("numeric count");
+    assert!(
+        after_count > base_loose,
+        "repack without -d keeps loose copies counted: {after_count}"
+    );
 }
 
 #[test]
-fn count_objects_human_readable_renders_units() {
+fn count_objects_human_readable_boundaries() {
+    let empty = tempdir().expect("empty repo");
+    init_repo_via_cli(empty.path());
+    assert_eq!(count_output(empty.path(), &["-H"]), "0 objects, 0 bytes\n");
+
     let repo = committed_repo();
     let output = count_output(repo.path(), &["-H"]);
     let trimmed = output.trim_end();
@@ -108,6 +222,10 @@ fn count_objects_human_readable_renders_units() {
         verbose.contains("size: "),
         "verbose -H keeps the size field"
     );
+    assert!(
+        verbose.contains("size-pack: 0 bytes"),
+        "verbose -H renders zero pack size in bytes: {verbose}"
+    );
 }
 
 #[test]
@@ -115,10 +233,21 @@ fn count_objects_is_read_only() {
     let repo = committed_repo();
     let before_files = object_files(repo.path());
     let before_bytes = object_bytes(repo.path());
+    let before_snapshot = object_snapshot(repo.path());
     let before_count = count_output(repo.path(), &["-v"]);
+    let before_ops = run_libra_command(&["--json", "op", "log"], repo.path());
+    assert_cli_success(&before_ops, "op log before");
+    let before_ops_len = parse_json_stdout(&before_ops)["data"]["entries"]
+        .as_array()
+        .map_or(0, Vec::len);
 
     let _ = count_output(repo.path(), &[]);
     let after_count = count_output(repo.path(), &["-v"]);
+    let after_ops = run_libra_command(&["--json", "op", "log"], repo.path());
+    assert_cli_success(&after_ops, "op log after");
+    let after_ops_len = parse_json_stdout(&after_ops)["data"]["entries"]
+        .as_array()
+        .map_or(0, Vec::len);
 
     assert_eq!(
         before_files,
@@ -130,21 +259,60 @@ fn count_objects_is_read_only() {
         object_bytes(repo.path()),
         "no object bytes added"
     );
+    assert_eq!(
+        before_snapshot,
+        object_snapshot(repo.path()),
+        "objects/ file hashes and metadata must remain identical"
+    );
     assert_eq!(before_count, after_count, "count-objects -v is idempotent");
+    assert_eq!(
+        before_ops_len, after_ops_len,
+        "count-objects must not append op log entries"
+    );
+
+    // M-GARBAGE G8 + fail-closed pack dir check:
+    // Plain mode must NOT enumerate objects/pack; -v must fail closed with LBR-IO-001.
+    #[cfg(unix)]
+    if !is_root_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let pack_dir = repo.path().join(".libra").join("objects").join("pack");
+        fs::create_dir_all(&pack_dir).expect("create pack dir");
+        let _guard = ModeGuard {
+            path: pack_dir.clone(),
+            mode: 0o755,
+        };
+        fs::set_permissions(&pack_dir, fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 pack dir");
+
+        let plain = run_libra_command(&["count-objects"], repo.path());
+        assert_cli_success(&plain, "plain count-objects must not read objects/pack");
+
+        let verbose = run_libra_command(&["count-objects", "-v"], repo.path());
+        assert!(
+            !verbose.status.success(),
+            "verbose count-objects must fail closed on unreadable objects/pack"
+        );
+        assert!(
+            verbose.stdout.is_empty(),
+            "fail-closed verbose must not print partial stdout"
+        );
+        let (_human, report) = parse_cli_error_stderr(&verbose.stderr);
+        assert_eq!(report.error_code, "LBR-IO-001");
+    }
 }
 
 #[test]
 fn count_objects_repository_forms() {
     let repo = committed_repo();
 
-    // Subdirectory gives the same census as the root.
+    // R2: Subdirectory gives the same census as the root.
     let sub = repo.path().join("sub");
     fs::create_dir_all(&sub).expect("create subdir");
     let root_out = count_output(repo.path(), &[]);
     let sub_out = count_output(&sub, &[]);
     assert_eq!(root_out, sub_out, "subdirectory census matches root");
 
-    // Bare repository exits 0.
+    // R3: Bare repository exits 0.
     let bare = tempdir().expect("bare repo");
     assert_cli_success(
         &run_libra_command(&["init", "--bare"], bare.path()),
@@ -153,6 +321,48 @@ fn count_objects_repository_forms() {
     assert_cli_success(
         &run_libra_command(&["count-objects", "-v"], bare.path()),
         "count-objects in bare repo",
+    );
+
+    // R4: Linked worktree reports the same shared object store as the main worktree.
+    let wt_parent = tempdir().expect("worktree parent");
+    let wt_path = wt_parent.path().join("linked");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "wt-linked",
+                "--path",
+                wt_path.to_str().expect("utf8 path"),
+            ],
+            repo.path(),
+        ),
+        "add linked worktree",
+    );
+    let main_after_wt = count_output(repo.path(), &[]);
+    let wt_out = count_output(&wt_path, &[]);
+    assert_eq!(
+        main_after_wt, wt_out,
+        "linked worktree census must match main worktree"
+    );
+
+    // R5: Tiered storage env pointing to unreachable endpoint still inspects only local tier.
+    let tiered_out = run_libra_command_with_env(
+        &["count-objects"],
+        repo.path(),
+        &[
+            ("LIBRA_STORAGE_TYPE", "tiered"),
+            ("LIBRA_STORAGE_ENDPOINT", "http://127.0.0.1:1"),
+        ],
+    );
+    assert_cli_success(
+        &tiered_out,
+        "tiered count-objects must inspect local tier without hitting network",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&tiered_out.stdout),
+        main_after_wt,
+        "tiered local census must match plain local census"
     );
 }
 
@@ -172,23 +382,47 @@ fn count_objects_error_exits() {
 
     let out = run_libra_command(&["count-objects", "--nope"], repo.path());
     assert_eq!(out.status.code(), Some(129), "unknown flag exits 129");
+
+    // E4: Unreadable shard directory fails closed with LBR-IO-001 and empty stdout.
+    #[cfg(unix)]
+    if !is_root_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let shard = repo.path().join(".libra").join("objects").join("aa");
+        fs::create_dir_all(&shard).expect("create shard");
+        let _guard = ModeGuard {
+            path: shard.clone(),
+            mode: 0o755,
+        };
+        fs::set_permissions(&shard, fs::Permissions::from_mode(0o000)).expect("chmod 000 shard");
+
+        let out = run_libra_command(&["count-objects"], repo.path());
+        assert!(!out.status.success(), "unreadable shard must fail closed");
+        assert!(
+            out.stdout.is_empty(),
+            "unreadable shard must not emit partial counts to stdout"
+        );
+        let (_human, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-IO-001");
+    }
 }
 
 #[test]
 fn count_objects_json_envelope() {
     let repo = committed_repo();
-    let out = run_libra_command(&["--json", "count-objects"], repo.path());
-    assert_cli_success(&out, "json count-objects");
-    let json = parse_json_stdout(&out);
-    assert_eq!(json["command"], "count-objects");
-    assert_eq!(json["data"]["verbose"], false);
-    assert!(json["data"]["count"].is_u64());
-    assert!(json["data"]["size_bytes"].is_u64());
-    assert!(json["data"]["size_kib"].is_u64());
-    assert!(
-        json["data"].get("in_pack").is_none(),
-        "plain JSON omits pack fields"
-    );
+    for flag in ["--json", "--machine"] {
+        let out = run_libra_command(&[flag, "count-objects"], repo.path());
+        assert_cli_success(&out, "structured count-objects");
+        let json = parse_json_stdout(&out);
+        assert_eq!(json["command"], "count-objects");
+        assert_eq!(json["data"]["verbose"], false);
+        assert!(json["data"]["count"].is_u64());
+        assert!(json["data"]["size_bytes"].is_u64());
+        assert!(json["data"]["size_kib"].is_u64());
+        assert!(
+            json["data"].get("in_pack").is_none(),
+            "plain JSON omits pack fields"
+        );
+    }
 }
 
 #[test]

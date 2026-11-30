@@ -65,4 +65,6 @@ flowchart TD
 
 mv renames a directory to a new nonexistent path.
 
+`WC-06a`（2026-11-30，`#755` / `TC-0733` / `t6421#1` 只读核验 spike）：`DEP-WC-06` 各卡（`CL-13`/`CL-19`/`CL-20`/`PM-03`/`MP-14..20`/`MP-24..25`）均已落地，但 `GIT_TRACE2_PERF` 能力探针为 `absent`，判定能力 No-Go；已在 `docs/development/plan/plan-long.md` 登记 `DEFER-WC-02`（承接方：`trace2` PERF 专项负责人），`#755` AC3 保持 `blocked`，不改动 `mv.rs`/`merge.rs` 产品源码。
+
 `mv` 拒绝父路径经过符号链接的目标（`destination is beyond a symbolic link`，`LBR-CLI-003`），且不修改 index。

@@ -51,6 +51,7 @@ flowchart TD
 - Synopsis：`libra reset [--soft | --mixed | --hard | --merge | --keep] [<target>]`；其余 pathspec forms 不变。
 - 公开参数在既有 surface 上新增 `--merge` 与 `--keep`，均属于 Clap `mode` 互斥组且拒绝 pathspec。
 - `--hard` 工作树恢复保留 tree item mode：普通文件、可执行文件和 symlink 分别按 mode 写入；mode `120000` 的 symlink 不跟随目标、不解析目标路径，只把 blob 字节作为链接目标。Pathspec reset 只改 index，但同样保留目标 tree 的 mode，因此 symlink reset 回 index 后仍是 `120000`。
+- 目标分支守卫（`RS-01` / #536 / #838 / #1013）：`run_reset` 改为调用 `branch::is_ai_managed_revision`（剥离 `~`/`^`/`@` 后缀后仅检查 AI 托管分支 `intent`、`traces`、`agent-traces`）；`main` 与其它普通分支（含修订后缀与 pathspec 形式）照常作为 reset 目标，AI 托管分支仍以 `LBR-CLI-003` 拒绝。回归：`rs01_hard_main_on_branch`、`rs01_hard_main_detached`、`rs01_soft_main_suffix`、`rs01_hard_main_reflog`、`rs01_pathspec_from_main`、`rs01_keep_main_parent`、`internal::branch::tests::is_ai_managed_revision_strips_suffixes`。
 
 
 ## P1-07c 保留模式

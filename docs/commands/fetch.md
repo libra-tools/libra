@@ -828,3 +828,9 @@ refuses a local upstream (`branch.<name>.remote=.`)
 
 
 > **Default remote (no `<repository>` argument):** a configured `branch.<name>.remote` wins; otherwise the only configured remote is used, and if several remotes exist `origin` is chosen. Two or more remotes without `origin` have no default and `fetch` fails with `LBR-REPO-003` (matching `git fetch`).
+
+## `FETCH_HEAD` merge candidates
+
+A command-line refspec becomes a mergeable FETCH_HEAD line, while --all and configured refspecs stay not-for-merge.
+
+Specifically, each ref selected by an explicit command-line refspec (`libra fetch . left`, `libra fetch origin main`) is written to `.libra/FETCH_HEAD` with an empty second tab-separated field (`<oid>\t\tbranch '<name>' of <url>`), enabling `libra merge FETCH_HEAD` and `fmt-merge-msg`. Records produced by `--all`, configured `remote.<name>.fetch` expansions, or auto-followed tags retain `not-for-merge` in the second field (`<oid>\tnot-for-merge\t<desc>`). `--append` preserves prior lines and appends newly fetched records with their own candidate flag; `--dry-run` writes nothing. When no mergeable line exists in `FETCH_HEAD`, the `FETCH_HEAD` pseudo-ref falls back to the first advertised head.

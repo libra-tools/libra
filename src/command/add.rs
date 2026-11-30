@@ -127,7 +127,7 @@ pub struct AddArgs {
     pub pathspec_from_file: Option<String>,
 
     /// Use NUL as the pathspec separator when reading from --pathspec-from-file.
-    #[clap(long = "pathspec-file-nul", requires = "pathspec_from_file")]
+    #[clap(long = "pathspec-file-nul")]
     pub pathspec_file_nul: bool,
 
     /// Override the executable bit recorded in the index for the matched paths:
@@ -533,15 +533,23 @@ pub async fn execute_safe(mut args: AddArgs, output: &OutputConfig) -> CliResult
     let verbose = args.verbose;
     let dry_run = args.dry_run;
 
-    // ADR-PSF-03: `--pathspec-from-file` cannot be combined with an interactive
+    if args.pathspec_file_nul && args.pathspec_from_file.is_none() {
+        return Err(CliError::command_usage(
+            "the option '--pathspec-file-nul' requires '--pathspec-from-file'.",
+        ));
+    }
+
+    // ADR-PSF-01/03: `--pathspec-from-file` cannot be combined with an interactive
     // mode or with command-line pathspec arguments — Git refuses both with
     // `cannot be used together` before any write. (`--edit`/`--interactive`
-    // keep their own declined-flag refusal, which fires at parse time before
-    // this gate.)
-    if args.pathspec_from_file.is_some() {
+    // combinations are caught in `cli::classify_parse_error` ahead of declined
+    // flag classification; standalone `--edit`/`--interactive` stay fail-closed
+    // at parse time.)
+    let from_file_requested = args.pathspec_from_file.is_some();
+    if from_file_requested {
         if args.patch {
             return Err(CliError::command_usage(
-                "options '--pathspec-from-file' and '-p/--patch' cannot be used together",
+                "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together",
             ));
         }
         if !args.pathspec.is_empty() {
@@ -565,6 +573,26 @@ pub async fn execute_safe(mut args: AddArgs, output: &OutputConfig) -> CliResult
         };
         args.pathspec
             .extend(parse_pathspec_file(&data, args.pathspec_file_nul)?);
+    }
+
+    // ADR-PSF-02 (issues/669): an empty `--pathspec-from-file` list without
+    // whole-tree staging flags is a successful no-op with Git's diagnostic on
+    // stderr, before loading or mutating the index.
+    if from_file_requested
+        && args.pathspec.is_empty()
+        && !args.all
+        && !args.update
+        && !args.refresh
+        && !args.renormalize
+        && !args.resolved
+        && !args.patch
+    {
+        if output.is_json() {
+            render_add_output(&AddOutput::empty(dry_run), output, verbose, dry_run)?;
+        } else {
+            eprintln!("Nothing specified, nothing added.");
+        }
+        return Ok(());
     }
 
     if (args.no_auto_advance || args.auto_advance) && !args.patch {

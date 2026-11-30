@@ -416,6 +416,20 @@ pub fn read_worktree_blob_bounded_handle_bytes() -> u64 {
     BOUNDED_BLOB_HANDLE_BYTES.with(Cell::get)
 }
 
+/// Default raw-byte limit when streaming an LFS-tracked file into a pointer.
+const DEFAULT_LFS_HASH_LIMIT: u64 = 64 * 1024 * 1024;
+
+fn effective_lfs_hash_limit() -> u64 {
+    #[cfg(debug_assertions)]
+    if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
+        && let Ok(raw) = std::env::var("LIBRA_MCP_TEST_LFS_HASH_LIMIT")
+        && let Ok(parsed) = raw.parse::<u64>()
+    {
+        return parsed;
+    }
+    DEFAULT_LFS_HASH_LIMIT
+}
+
 /// Read the bytes Git would store for a worktree path, stopping at `limit`.
 ///
 /// The open does not follow a symlink. On Unix the descriptor is created with
@@ -423,8 +437,10 @@ pub fn read_worktree_blob_bounded_handle_bytes() -> u64 {
 /// Windows the open uses `FILE_FLAG_OPEN_REPARSE_POINT` and a reparse point is
 /// likewise returned as the link target. A regular file is classified with
 /// `fstat` on that same descriptor and its body is read from it, at most
-/// `limit + 1` bytes. Replacing the path after the open cannot switch the
-/// read onto another object.
+/// `limit + 1` bytes (or for LFS-tracked paths, hashed from that same
+/// descriptor up to `lfs_hash_limit + 1` raw bytes before formatting the
+/// pointer). Replacing the path after the open cannot switch the read onto
+/// another object.
 pub fn read_worktree_blob_bytes_bounded(
     path: impl AsRef<Path>,
     limit: u64,
@@ -451,9 +467,17 @@ pub fn read_worktree_blob_bytes_bounded(
     }
     maybe_bounded_read_pause();
     if utils::lfs::is_lfs_tracked(path) {
-        // Pointer text is what Git stores. MC-39 moves the hash onto this
-        // already-open handle; the limit still applies to the pointer bytes.
-        let (pointer, _) = utils::lfs::generate_pointer_file(path);
+        let lfs_hash_limit = effective_lfs_hash_limit();
+        let (pointer, _, bytes_read) =
+            match utils::lfs::generate_pointer_from_reader(file, lfs_hash_limit) {
+                Ok(result) => result,
+                Err(utils::lfs::LfsPointerReadError::TooLarge { bytes_read }) => {
+                    BOUNDED_BLOB_HANDLE_BYTES.with(|cell| cell.set(bytes_read));
+                    return Err(WorktreeBlobBoundError::TooLarge);
+                }
+                Err(utils::lfs::LfsPointerReadError::Io(err)) => return Err(err.into()),
+            };
+        BOUNDED_BLOB_HANDLE_BYTES.with(|cell| cell.set(bytes_read));
         return limited_bytes(pointer.as_bytes(), limit);
     }
     read_handle_limited(file, limit)
@@ -1287,6 +1311,172 @@ mod tests {
         let plain = read_worktree_blob_bytes(&link).expect("plain");
         assert_eq!(bounded, plain);
         assert_ne!(bounded, vec![0x11; 2 * 1024 * 1024]);
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn bounded_read_lfs_returns_pointer() {
+        let dir = tempdir().expect("tempdir");
+        test::setup_with_new_libra_in(dir.path()).await;
+        let _guard = test::ChangeDirGuard::new(dir.path());
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n")
+            .expect("write gitattributes");
+        let tracked = dir.path().join("asset.bin");
+        std::fs::write(&tracked, vec![0x5Au8; 2 * 1024 * 1024]).expect("write lfs file");
+
+        let bounded =
+            read_worktree_blob_bytes_bounded(&tracked, 1024 * 1024).expect("bounded lfs pointer");
+        let plain = read_worktree_blob_bytes(&tracked).expect("plain lfs pointer");
+        assert_eq!(bounded, plain);
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn bounded_read_lfs_swap_uses_open_handle() {
+        let dir = tempdir().expect("tempdir");
+        let outside_dir = tempdir().expect("outside tempdir");
+        test::setup_with_new_libra_in(dir.path()).await;
+        let _guard = test::ChangeDirGuard::new(dir.path());
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n")
+            .expect("write gitattributes");
+
+        let tracked = dir.path().join("swap.bin");
+        let original_bytes = vec![0x42u8; 64 * 1024];
+        std::fs::write(&tracked, &original_bytes).expect("write original");
+        let expected_oid = utils::lfs::calc_lfs_file_hash(&tracked).expect("hash original");
+
+        let outside = outside_dir.path().join("secret.bin");
+        std::fs::write(&outside, vec![0x99u8; 128 * 1024]).expect("write outside");
+
+        let pause = dir.path().join("pause_lfs_swap");
+        let _env = EnvGuard::set(
+            "LIBRA_MCP_TEST_BOUNDED_READ_PAUSE_FILE",
+            pause.to_string_lossy().as_ref(),
+        );
+        let _test_env = EnvGuard::set("LIBRA_TEST", "1");
+
+        let reading = tracked.clone();
+        let worker =
+            std::thread::spawn(move || read_worktree_blob_bytes_bounded(&reading, 1024 * 1024));
+        let started = std::time::Instant::now();
+        while !pause.exists() {
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                panic!("bounded read did not reach the pause");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        std::fs::remove_file(&tracked).expect("remove original");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &tracked).expect("symlink to outside");
+        #[cfg(not(unix))]
+        std::fs::write(&tracked, vec![0x99u8; 128 * 1024]).expect("replace file");
+
+        std::fs::write(format!("{}.go", pause.display()), b"go").expect("go");
+        let pointer_bytes = worker
+            .join()
+            .expect("join")
+            .expect("pointer from open handle");
+        let (oid, size) =
+            utils::lfs::parse_pointer_data(&pointer_bytes).expect("valid lfs pointer");
+        assert_eq!(oid, expected_oid);
+        assert_eq!(size, original_bytes.len() as u64);
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn bounded_read_lfs_hash_cap() {
+        let dir = tempdir().expect("tempdir");
+        test::setup_with_new_libra_in(dir.path()).await;
+        let _guard = test::ChangeDirGuard::new(dir.path());
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n")
+            .expect("write gitattributes");
+
+        let tracked = dir.path().join("huge.bin");
+        let file = std::fs::File::create(&tracked).expect("create huge");
+        file.set_len(100 * 1024 * 1024).expect("set_len 100 MiB");
+        drop(file);
+
+        let _test_env = EnvGuard::set("LIBRA_TEST", "1");
+        let _cap_env = EnvGuard::set("LIBRA_MCP_TEST_LFS_HASH_LIMIT", "2097152");
+
+        let error = read_worktree_blob_bytes_bounded(&tracked, 1024 * 1024)
+            .expect_err("100 MiB lfs file should exceed 2 MiB hash cap");
+        assert!(matches!(error, WorktreeBlobBoundError::TooLarge));
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn bounded_read_lfs_hash_cap_reads_at_most_limit() {
+        let dir = tempdir().expect("tempdir");
+        test::setup_with_new_libra_in(dir.path()).await;
+        let _guard = test::ChangeDirGuard::new(dir.path());
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n")
+            .expect("write gitattributes");
+
+        let tracked = dir.path().join("huge.bin");
+        let file = std::fs::File::create(&tracked).expect("create huge");
+        file.set_len(100 * 1024 * 1024).expect("set_len 100 MiB");
+        drop(file);
+
+        let _test_env = EnvGuard::set("LIBRA_TEST", "1");
+        let _cap_env = EnvGuard::set("LIBRA_MCP_TEST_LFS_HASH_LIMIT", "2097152");
+
+        let _ = read_worktree_blob_bytes_bounded(&tracked, 1024 * 1024);
+        assert!(
+            read_worktree_blob_bounded_handle_bytes() <= 2_097_153,
+            "read {} bytes",
+            read_worktree_blob_bounded_handle_bytes()
+        );
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn bounded_read_lfs_growth_hits_cap() {
+        let dir = tempdir().expect("tempdir");
+        test::setup_with_new_libra_in(dir.path()).await;
+        let _guard = test::ChangeDirGuard::new(dir.path());
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n")
+            .expect("write gitattributes");
+
+        let tracked = dir.path().join("grow.bin");
+        std::fs::write(&tracked, vec![0x33u8; 1024 * 1024]).expect("write 1 MiB");
+
+        let pause = dir.path().join("pause_lfs_grow");
+        let _env = EnvGuard::set(
+            "LIBRA_MCP_TEST_BOUNDED_READ_PAUSE_FILE",
+            pause.to_string_lossy().as_ref(),
+        );
+        let _test_env = EnvGuard::set("LIBRA_TEST", "1");
+        let _cap_env = EnvGuard::set("LIBRA_MCP_TEST_LFS_HASH_LIMIT", "2097152");
+
+        let reading = tracked.clone();
+        let worker =
+            std::thread::spawn(move || read_worktree_blob_bytes_bounded(&reading, 1024 * 1024));
+        let started = std::time::Instant::now();
+        while !pause.exists() {
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                panic!("bounded read did not reach the pause");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        use std::io::Write as _;
+        let mut grown = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&tracked)
+            .expect("append");
+        grown
+            .write_all(&vec![0x77u8; 9 * 1024 * 1024])
+            .expect("grow to 10 MiB");
+        drop(grown);
+        std::fs::write(format!("{}.go", pause.display()), b"go").expect("go");
+
+        let error = worker
+            .join()
+            .expect("join")
+            .expect_err("grown lfs file should exceed 2 MiB hash cap");
+        assert!(matches!(error, WorktreeBlobBoundError::TooLarge));
     }
 
     struct EnvGuard {

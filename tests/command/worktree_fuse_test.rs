@@ -773,9 +773,15 @@ fn repair_path_restores_identity_in_fuse_build() {
     assert_eq!(restored, original_id, "identity restored from the registry");
 }
 
-/// Read the `worktree repair` audit rows from a repository's operation log.
+/// Full v2 `operation` audit row tuple:
+/// `(op_id, kind, command_name, status, description)`.
 #[cfg(unix)]
-async fn repair_audit_rows(repo: &Path) -> Vec<(String, String)> {
+type OperationAuditRow = (String, String, Option<String>, String, Option<String>);
+
+/// Read every row from the repository's `operation` table without filtering by
+/// `command_name` or `kind`, preserving SQL `NULL` values as `None`.
+#[cfg(unix)]
+async fn repair_audit_rows(repo: &Path) -> Vec<OperationAuditRow> {
     use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement};
 
     let url = format!("sqlite://{}", repo.join(".libra/libra.db").display());
@@ -784,19 +790,144 @@ async fn repair_audit_rows(repo: &Path) -> Vec<(String, String)> {
     let conn = Database::connect(opts).await.expect("open repo db");
     conn.query_all_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
-        "SELECT command_name, status FROM operation WHERE command_name = 'worktree' \
-         ORDER BY op_id",
+        "SELECT op_id, kind, command_name, status, description FROM operation ORDER BY op_id",
     ))
     .await
-    .expect("read repair audit rows")
+    .expect("read operation audit rows")
     .iter()
     .map(|row| {
         (
-            row.try_get_by_index::<String>(0).expect("command_name"),
-            row.try_get_by_index::<String>(1).expect("status"),
+            row.try_get_by_index::<String>(0).expect("op_id"),
+            row.try_get_by_index::<String>(1).expect("kind"),
+            row.try_get_by_index::<Option<String>>(2)
+                .expect("command_name"),
+            row.try_get_by_index::<String>(3).expect("status"),
+            row.try_get_by_index::<Option<String>>(4)
+                .expect("description"),
         )
     })
     .collect()
+}
+
+/// Validate the exact `op_id` delta emitted by a single `worktree repair`
+/// invocation under the v2 Operation audit contract:
+/// - exactly one newly added `kind='command'` row with `command_name=Some("worktree")`
+///   and `status == expected_status`;
+/// - any other newly added row must be a terminal `kind='external_snapshot'` row
+///   with `status='success'`, `command_name=Some("external.snapshot")`, and
+///   `description=Some("External workspace change detected")`.
+#[cfg(unix)]
+fn validate_repair_audit_diff(
+    before: &[OperationAuditRow],
+    after: &[OperationAuditRow],
+    expected_status: &str,
+) -> Result<(), String> {
+    use std::collections::BTreeSet;
+
+    let before_ids: BTreeSet<&str> = before.iter().map(|row| row.0.as_str()).collect();
+    let added: Vec<&OperationAuditRow> = after
+        .iter()
+        .filter(|row| !before_ids.contains(row.0.as_str()))
+        .collect();
+
+    let mut command_rows = Vec::new();
+    for row in &added {
+        let (op_id, kind, command_name, status, description) = row;
+        match kind.as_str() {
+            "command" => command_rows.push(*row),
+            "external_snapshot" => {
+                if status != "success" {
+                    return Err(format!(
+                        "external_snapshot row {op_id} must have terminal status 'success', got '{status}'"
+                    ));
+                }
+                if (command_name.as_deref(), description.as_deref())
+                    != (
+                        Some("external.snapshot"),
+                        Some("External workspace change detected"),
+                    )
+                {
+                    return Err(format!(
+                        "external_snapshot row {op_id} has invalid metadata: ({command_name:?}, {description:?})"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unexpected operation kind '{other}' in repair audit delta (op_id={op_id})"
+                ));
+            }
+        }
+    }
+
+    if command_rows.len() != 1 {
+        return Err(format!(
+            "expected exactly 1 added command row, found {}: {command_rows:?}",
+            command_rows.len()
+        ));
+    }
+    let (op_id, _, command_name, status, _) = command_rows[0];
+    if command_name.as_deref() != Some("worktree") {
+        return Err(format!(
+            "command row {op_id} must have command_name=Some(\"worktree\"), got {command_name:?}"
+        ));
+    }
+    if status != expected_status {
+        return Err(format!(
+            "command row {op_id} expected status '{expected_status}', got '{status}'"
+        ));
+    }
+    Ok(())
+}
+
+/// Insert a synthetic v2 `operation` row directly via SQL so tests exercise the
+/// real SQLite schema and `repair_audit_rows` SQL decoding (including `NULL`).
+#[cfg(unix)]
+async fn insert_operation_row_sql(
+    repo: &Path,
+    op_id: &str,
+    kind: &str,
+    status: &str,
+    command_name: Option<&str>,
+    description: Option<&str>,
+) {
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement};
+
+    let url = format!("sqlite://{}", repo.join(".libra/libra.db").display());
+    let mut opts = ConnectOptions::new(url);
+    opts.sqlx_logging(false);
+    let conn = Database::connect(opts).await.expect("open repo db");
+    let repo_id = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT repo_id FROM operation LIMIT 1",
+        ))
+        .await
+        .expect("query repo_id")
+        .and_then(|row| row.try_get_by_index::<String>(0).ok())
+        .unwrap_or_else(|| "test-repo-id".to_string());
+    let zero_oid = "0".repeat(40);
+    conn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "INSERT INTO operation (op_id, repo_id, format_version, kind, status, \
+         command_name, description, args_digest, actor, worktree_id, scope_kind, \
+         scope_provenance, pre_view_oid, post_view_oid, restores_op_id, reverts_op_id, \
+         predecessor_map_oid, causal_context_id, restorable, start_ts, end_ts) \
+         VALUES (?, ?, 2, ?, ?, ?, ?, NULL, 'test', NULL, 'main', 'declared', ?, ?, \
+         NULL, NULL, NULL, NULL, 0, 1, 1)",
+        [
+            op_id.into(),
+            repo_id.into(),
+            kind.into(),
+            status.into(),
+            command_name.map(str::to_string).into(),
+            description.map(str::to_string).into(),
+            zero_oid.clone().into(),
+            zero_oid.into(),
+        ],
+    ))
+    .await
+    .expect("insert operation row");
 }
 
 #[cfg(unix)]
@@ -841,6 +972,8 @@ async fn fuse_repair_shares_one_audit_boundary_with_core_repair() {
     )
     .expect("seed fuse state");
 
+    let before = repair_audit_rows(main).await;
+
     assert_cli_success(
         &run_libra_command(&["worktree", "repair", "--confirm"], main),
         "worktree repair --confirm (fuse build)",
@@ -851,13 +984,10 @@ async fn fuse_repair_shares_one_audit_boundary_with_core_repair() {
     let state: FuseState = serde_json::from_str(&data).expect("fuse state is valid json");
     assert_eq!(state.worktrees.len(), 1, "fuse repair deduped the state");
 
-    let rows = repair_audit_rows(main).await;
-    assert_eq!(
-        rows.len(),
-        1,
-        "exactly one audit row covers the combined repair: {rows:?}"
+    let after = repair_audit_rows(main).await;
+    validate_repair_audit_diff(&before, &after, "success").expect(
+        "repair must emit exactly one worktree command row closed as success (plus allowed completed external_snapshot rows)",
     );
-    assert_eq!(rows[0].1, "success");
 }
 
 /// The same boundary, failing: a FUSE-state repair error must close the ONE
@@ -875,6 +1005,8 @@ async fn fuse_repair_failure_closes_the_shared_audit_row_failed() {
     // Corrupt the FUSE state file so `repair_fuse_worktrees` fails to load it.
     fs::write(main.join(".libra/worktrees-fuse.json"), "{ not json").expect("corrupt fuse state");
 
+    let before = repair_audit_rows(main).await;
+
     let out = run_libra_command(&["worktree", "repair", "--confirm"], main);
     assert!(
         !out.status.success(),
@@ -882,16 +1014,402 @@ async fn fuse_repair_failure_closes_the_shared_audit_row_failed() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    let rows = repair_audit_rows(main).await;
-    assert_eq!(
-        rows.len(),
-        1,
-        "exactly one audit row covers the combined repair: {rows:?}"
+    let after = repair_audit_rows(main).await;
+    validate_repair_audit_diff(&before, &after, "failed").expect(
+        "failed repair must emit exactly one worktree command row closed as failed (plus allowed completed external_snapshot rows)",
     );
-    assert_eq!(
-        rows[0].1, "failed",
-        "the shared boundary closes with the combined failure"
+}
+
+#[cfg(unix)]
+#[test]
+fn fuse_repair_audit_rejects_missing_command() {
+    let before = vec![(
+        "op-0001".to_string(),
+        "command".to_string(),
+        Some("commit".to_string()),
+        "success".to_string(),
+        Some("seed".to_string()),
+    )];
+    let after_empty = before.clone();
+    let mut after_snapshot_only = before.clone();
+    after_snapshot_only.push((
+        "op-0002".to_string(),
+        "external_snapshot".to_string(),
+        Some("external.snapshot".to_string()),
+        "success".to_string(),
+        Some("External workspace change detected".to_string()),
+    ));
+
+    for expected_status in ["success", "failed"] {
+        assert!(
+            validate_repair_audit_diff(&before, &after_empty, expected_status).is_err(),
+            "empty op_id delta must be rejected for expected status '{expected_status}'"
+        );
+        assert!(
+            validate_repair_audit_diff(&before, &after_snapshot_only, expected_status).is_err(),
+            "snapshot-only op_id delta without a command row must be rejected for '{expected_status}'"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fuse_repair_audit_rejects_duplicate_command() {
+    let before = vec![(
+        "op-0001".to_string(),
+        "command".to_string(),
+        Some("commit".to_string()),
+        "success".to_string(),
+        Some("seed".to_string()),
+    )];
+    for expected_status in ["success", "failed"] {
+        let mut after = before.clone();
+        after.push((
+            "op-0002".to_string(),
+            "command".to_string(),
+            Some("worktree".to_string()),
+            expected_status.to_string(),
+            Some("first repair".to_string()),
+        ));
+        after.push((
+            "op-0003".to_string(),
+            "command".to_string(),
+            Some("worktree".to_string()),
+            expected_status.to_string(),
+            Some("duplicate repair".to_string()),
+        ));
+        assert!(
+            validate_repair_audit_diff(&before, &after, expected_status).is_err(),
+            "duplicate command rows must be rejected for expected status '{expected_status}'"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fuse_repair_audit_rejects_wrong_command_name() {
+    let before = vec![(
+        "op-0001".to_string(),
+        "command".to_string(),
+        Some("commit".to_string()),
+        "success".to_string(),
+        Some("seed".to_string()),
+    )];
+    for expected_status in ["success", "failed"] {
+        let mut after_wrong = before.clone();
+        after_wrong.push((
+            "op-0002".to_string(),
+            "command".to_string(),
+            Some("wrong".to_string()),
+            expected_status.to_string(),
+            Some("wrong command".to_string()),
+        ));
+        assert!(
+            validate_repair_audit_diff(&before, &after_wrong, expected_status).is_err(),
+            "command_name=Some(\"wrong\") must be rejected for expected status '{expected_status}'"
+        );
+
+        let mut after_null = before.clone();
+        after_null.push((
+            "op-0002".to_string(),
+            "command".to_string(),
+            None,
+            expected_status.to_string(),
+            Some("null command".to_string()),
+        ));
+        assert!(
+            validate_repair_audit_diff(&before, &after_null, expected_status).is_err(),
+            "command_name=None must be rejected for expected status '{expected_status}'"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fuse_repair_audit_rejects_reconcile_row() {
+    let before = vec![(
+        "op-0001".to_string(),
+        "command".to_string(),
+        Some("commit".to_string()),
+        "success".to_string(),
+        Some("seed".to_string()),
+    )];
+
+    // Independent success delta assertion (F16).
+    let mut after_success = before.clone();
+    after_success.push((
+        "op-0002".to_string(),
+        "command".to_string(),
+        Some("worktree".to_string()),
+        "success".to_string(),
+        Some("repair".to_string()),
+    ));
+    after_success.push((
+        "op-0003".to_string(),
+        "reconcile".to_string(),
+        Some("reconcile".to_string()),
+        "success".to_string(),
+        Some("reconcile".to_string()),
+    ));
+    assert!(
+        validate_repair_audit_diff(&before, &after_success, "success").is_err(),
+        "reconcile row must be rejected in success audit delta"
     );
+
+    // Independent failure delta assertion (F17).
+    let mut after_failed = before.clone();
+    after_failed.push((
+        "op-0002".to_string(),
+        "command".to_string(),
+        Some("worktree".to_string()),
+        "failed".to_string(),
+        Some("repair".to_string()),
+    ));
+    after_failed.push((
+        "op-0003".to_string(),
+        "reconcile".to_string(),
+        Some("reconcile".to_string()),
+        "success".to_string(),
+        Some("reconcile".to_string()),
+    ));
+    assert!(
+        validate_repair_audit_diff(&before, &after_failed, "failed").is_err(),
+        "reconcile row must be rejected in failure audit delta"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial(cwd, env, hash_kind)]
+async fn fuse_repair_audit_rejects_null_snapshot_metadata() {
+    let dir = tempdir().expect("tempdir");
+    let main = dir.path();
+    init_repo_with_commit(main);
+
+    let before = repair_audit_rows(main).await;
+    insert_operation_row_sql(
+        main,
+        "zzzz-null-snapshot",
+        "external_snapshot",
+        "success",
+        None,
+        None,
+    )
+    .await;
+    insert_operation_row_sql(
+        main,
+        "zzzz-worktree-cmd",
+        "command",
+        "success",
+        Some("worktree"),
+        Some("repair"),
+    )
+    .await;
+
+    let after = repair_audit_rows(main).await;
+    let decoded_null = after
+        .iter()
+        .find(|row| row.0 == "zzzz-null-snapshot")
+        .expect("unfiltered SQL helper must return inserted external_snapshot row");
+    assert_eq!(decoded_null.0, "zzzz-null-snapshot");
+    assert_eq!(decoded_null.1, "external_snapshot");
+    assert_eq!(
+        decoded_null.2, None,
+        "SQL NULL command_name decodes as None"
+    );
+    assert_eq!(decoded_null.3, "success");
+    assert_eq!(decoded_null.4, None, "SQL NULL description decodes as None");
+
+    assert!(
+        validate_repair_audit_diff(&before, &after, "success").is_err(),
+        "external_snapshot with SQL NULL metadata must be rejected by audit validator"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fuse_repair_audit_rejects_undo_row_on_success() {
+    let before = vec![(
+        "op-0001".to_string(),
+        "command".to_string(),
+        Some("commit".to_string()),
+        "success".to_string(),
+        Some("seed".to_string()),
+    )];
+    let mut after = before.clone();
+    after.push((
+        "op-0002".to_string(),
+        "command".to_string(),
+        Some("worktree".to_string()),
+        "success".to_string(),
+        Some("repair".to_string()),
+    ));
+    after.push((
+        "op-0003".to_string(),
+        "undo".to_string(),
+        Some("undo".to_string()),
+        "success".to_string(),
+        Some("undo".to_string()),
+    ));
+    assert!(
+        validate_repair_audit_diff(&before, &after, "success").is_err(),
+        "undo row must be rejected in success audit delta"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fuse_repair_audit_rejects_undo_row_on_failure() {
+    let before = vec![(
+        "op-0001".to_string(),
+        "command".to_string(),
+        Some("commit".to_string()),
+        "success".to_string(),
+        Some("seed".to_string()),
+    )];
+    let mut after = before.clone();
+    after.push((
+        "op-0002".to_string(),
+        "command".to_string(),
+        Some("worktree".to_string()),
+        "failed".to_string(),
+        Some("repair".to_string()),
+    ));
+    after.push((
+        "op-0003".to_string(),
+        "undo".to_string(),
+        Some("undo".to_string()),
+        "success".to_string(),
+        Some("undo".to_string()),
+    ));
+    assert!(
+        validate_repair_audit_diff(&before, &after, "failed").is_err(),
+        "undo row must be rejected in failure audit delta"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial(cwd, env, hash_kind)]
+async fn fuse_repair_audit_accepts_completed_external_snapshot_with_metadata() {
+    for expected_status in ["success", "failed"] {
+        let dir = tempdir().expect("tempdir");
+        let main = dir.path();
+        init_repo_with_commit(main);
+
+        let before = repair_audit_rows(main).await;
+        insert_operation_row_sql(
+            main,
+            "zzzz-completed-snapshot",
+            "external_snapshot",
+            "success",
+            Some("external.snapshot"),
+            Some("External workspace change detected"),
+        )
+        .await;
+        insert_operation_row_sql(
+            main,
+            "zzzz-worktree-cmd",
+            "command",
+            expected_status,
+            Some("worktree"),
+            Some("worktree repair"),
+        )
+        .await;
+
+        let after = repair_audit_rows(main).await;
+        let decoded_snap = after
+            .iter()
+            .find(|row| row.0 == "zzzz-completed-snapshot")
+            .expect("SQL helper must return completed external_snapshot row");
+        assert_eq!(decoded_snap.1, "external_snapshot");
+        assert_eq!(decoded_snap.2.as_deref(), Some("external.snapshot"));
+        assert_eq!(decoded_snap.3, "success");
+        assert_eq!(
+            decoded_snap.4.as_deref(),
+            Some("External workspace change detected")
+        );
+
+        validate_repair_audit_diff(&before, &after, expected_status).unwrap_or_else(|err| {
+            panic!(
+                "completed external_snapshot with exact metadata must be accepted for '{expected_status}': {err}"
+            )
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fuse_repair_audit_rejects_invalid_external_snapshot() {
+    let before = vec![(
+        "op-0001".to_string(),
+        "command".to_string(),
+        Some("commit".to_string()),
+        "success".to_string(),
+        Some("seed".to_string()),
+    )];
+    let mutants: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+        (
+            "running_status",
+            "running",
+            Some("external.snapshot"),
+            Some("External workspace change detected"),
+        ),
+        (
+            "failed_status",
+            "failed",
+            Some("external.snapshot"),
+            Some("External workspace change detected"),
+        ),
+        (
+            "null_command_name",
+            "success",
+            None,
+            Some("External workspace change detected"),
+        ),
+        (
+            "wrong_command_name",
+            "success",
+            Some("wrong.snapshot"),
+            Some("External workspace change detected"),
+        ),
+        (
+            "missing_description",
+            "success",
+            Some("external.snapshot"),
+            None,
+        ),
+        (
+            "wrong_description",
+            "success",
+            Some("external.snapshot"),
+            Some("Unexpected description"),
+        ),
+    ];
+
+    for expected_status in ["success", "failed"] {
+        for &(label, snap_status, snap_cmd, snap_desc) in mutants {
+            let mut after = before.clone();
+            after.push((
+                "op-0002".to_string(),
+                "command".to_string(),
+                Some("worktree".to_string()),
+                expected_status.to_string(),
+                Some("repair".to_string()),
+            ));
+            after.push((
+                "op-0003".to_string(),
+                "external_snapshot".to_string(),
+                snap_cmd.map(str::to_string),
+                snap_status.to_string(),
+                snap_desc.map(str::to_string),
+            ));
+            assert!(
+                validate_repair_audit_diff(&before, &after, expected_status).is_err(),
+                "invalid external_snapshot mutant '{label}' must be rejected for expected command status '{expected_status}'"
+            );
+        }
+    }
 }
 
 #[test]

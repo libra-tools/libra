@@ -62,6 +62,10 @@ the key through the database layer; only the `config` command surface is
 gated. A `core.objectformat` row under **global** or **system** scope is not
 consumed by repository commands and is unchanged by this guard.
 
+### Hyphen-prefixed values
+
+A value that starts with a dash (for example `-trailing-space`, `--no-ff`, `-n`, `--stat`, `-refname`, `--log=3`, or `---weird`) is accepted verbatim once the key has been given, including tokens that spell a top-level option name such as `--get`; options are recognised only before the key (`libra config <options> <key> <value>` and `libra config set <key> <value>`). Legacy `--` separation (`libra config <key> -- <value>`) remains supported but is no longer required.
+
 ### Bare `libra config <key>`
 
 A single positional argument with no value is a **read**, matching `git config <key>`. It prints the stored value and exits 0, returns the **last** value of a multi-valued key, cascades worktree → local → global → system exactly as `get` does, and renders an encrypted value as `<REDACTED>` (use `config get --reveal` for the plaintext). A key that is not set exits **1** with `LBR-CLI-002`. `-z`/`--null` applies here exactly as it does to `get`, terminating the value with NUL instead of a newline.

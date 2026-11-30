@@ -30,6 +30,17 @@ pub fn is_anonymous_repository_spec(spec: &str) -> bool {
         || spec.starts_with("..\\")
 }
 
+/// Whether `spec` names an existing path on disk relative to the current
+/// working directory (`ADR-PS-01`).
+///
+/// Used by `push` after confirming that `spec` is not a configured remote and
+/// that reading remote configuration succeeded: an existing directory (bare Git
+/// repo, Libra repo, or non-repo directory) is forwarded as an anonymous local
+/// path instead of failing with `remote '<name>' not found`.
+pub fn is_existing_local_repository_arg(spec: &str) -> bool {
+    Path::new(spec).exists()
+}
+
 /// Whether `path` is a Libra repository: a working-tree checkout carries a
 /// `.libra` directory, a bare one keeps `libra.db` at its root.
 fn is_libra_repository_dir(path: &Path) -> bool {

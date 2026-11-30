@@ -60,3 +60,5 @@ apply --stat --summary aligns binary entries with git.
 apply --binary is a compatibility no-op for binary patches.
 
 apply rebuilds full-index binary patches without payload.
+
+- 2026-11-30（WC-09b / #838 后续）：新增 `apply` 专用入口 `prepare_patch_for_apply`（`prepare_patch_opts` 默认入口保持关闭二进制三方回退，确保 `am -3` 行为不变，见 `DEFER-WC-04`），为无载荷 full-index 二进制补丁在 `--3way` 下接入三方回退：对象库同时具备 pre/post blob 且内容冲突时退出 1、工作区保留 ours、`stage_conflict_sides` 清除 stage 0 并写入 stage 1/2/3；缺 pre 或 post blob 时零写入拒绝；`resolve_local_base_blob` 补充 `load_object` 回退支持 packed blob。回归：`apply_test::apply_threeway_binary_fallback`、`command::apply::tests::default_entry_keeps_binary_threeway_disabled`、`compat_mail_am_basic`。

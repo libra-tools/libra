@@ -522,3 +522,7 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 
 
 > **默认远程（未给 `<repository>` 参数）：** 优先使用当前分支配置的 `branch.<name>.remote`；否则在只有一个 remote 时使用它，存在多个时使用 `origin`。两个及以上 remote 且没有 `origin` 时没有默认值，`fetch` 以 `LBR-REPO-003` 失败（对齐 `git fetch`）。
+
+## `FETCH_HEAD` 可合并候选行
+
+命令行显式给出的 refspec（如 `libra fetch . left`、`libra fetch origin main`）在 `.libra/FETCH_HEAD` 中写为可合并候选行（第二列为空：`<oid>\t\tbranch '<name>' of <url>`），以便 `libra merge FETCH_HEAD` 与 `fmt-merge-msg` 使用；`--all`、配置的 `remote.<name>.fetch` 展开以及自动跟随的标签继续保持 `not-for-merge`（`<oid>\tnot-for-merge\t<desc>`）。`--append` 保留既有行并按各自来源追加候选标记；`--dry-run` 不写 `FETCH_HEAD`。当文件不含可合并行时，`FETCH_HEAD` 伪引用保持回退到首个通告 head 的既有语义。

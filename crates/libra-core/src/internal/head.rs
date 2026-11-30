@@ -1417,42 +1417,85 @@ mod tests {
 
     #[tokio::test]
     async fn head_scoped_and_ambient_api_routes_are_distinct() {
-        const CHILD_MARKER: &str = "LIBRA_FIX_CM01_HEAD_CHILD";
-        if std::env::var_os(CHILD_MARKER).is_none() {
-            let cwd = tempdir().expect("non-repository child cwd");
-            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .arg("internal::head::tests::head_scoped_and_ambient_api_routes_are_distinct")
-                .arg("--exact")
-                .arg("--nocapture")
-                .env(CHILD_MARKER, "1")
-                .current_dir(cwd.path())
-                .output()
-                .expect("isolated Head scope child");
-            let stdout = String::from_utf8_lossy(&child.stdout);
-            let stderr = String::from_utf8_lossy(&child.stderr);
-            assert!(
-                stdout.contains("running 1 test")
-                    && stdout.contains(
-                        "test internal::head::tests::head_scoped_and_ambient_api_routes_are_distinct"
-                    ),
-                "the scoped Head child must run exactly once; stdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-            assert!(
-                child.status.success(),
-                "scoped Head child failed; stdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-            return;
-        }
+        const CHILD_DB: &str = "LIBRA_FIX_CM01_ROUTES_DB";
+        const CHILD_LINKED: &str = "LIBRA_FIX_CM01_ROUTES_LINKED";
+        const SENTINEL: &str = "HEAD-SCOPED-AMBIENT-SENTINEL";
 
-        assert_eq!(WorktreeScope::current(), WorktreeScope::Main);
-        let directory = tempdir().expect("Head database fixture");
-        let database_path = directory.path().join("head.db");
-        let db = crate::internal::db::create_database(
+        let fixture = tempdir().expect("isolated main+linked fixture");
+        let main_gitdir = fixture.path().join("main").join(".libra");
+        let linked = fixture.path().join("linked");
+        let linked_gitdir = linked.join(".libra");
+        std::fs::create_dir_all(&main_gitdir).expect("main gitdir");
+        std::fs::create_dir_all(&linked_gitdir).expect("linked gitdir");
+        let database_path = main_gitdir.join("libra.db");
+        crate::internal::db::create_database(
             database_path.to_str().expect("database path is UTF-8"),
         )
         .await
-        .expect("Head database");
-        for (branch, worktree_id) in [("main", None), ("topic", Some("target"))] {
+        .expect("Head database schema");
+        std::fs::write(
+            linked_gitdir.join("commondir"),
+            format!("{}\n", main_gitdir.display()),
+        )
+        .expect("linked commondir");
+        std::fs::write(linked_gitdir.join("worktree_id"), b"ambient-linked\n")
+            .expect("linked worktree id");
+
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("internal::head::tests::head_scoped_and_ambient_api_routes_are_distinct_child")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CHILD_DB, &database_path)
+            .env(CHILD_LINKED, &linked)
+            .current_dir(&linked)
+            .output()
+            .expect("linked-cwd Head scope child");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success(),
+            "scoped Head child failed; stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("running 1 test")
+                && stdout.contains("1 passed")
+                && stdout.contains(
+                    "test internal::head::tests::head_scoped_and_ambient_api_routes_are_distinct_child"
+                )
+                && stdout.contains(SENTINEL),
+            "scoped Head child must execute once, pass, and emit sentinel; stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn head_scoped_and_ambient_api_routes_are_distinct_child() {
+        const CHILD_DB: &str = "LIBRA_FIX_CM01_ROUTES_DB";
+        const CHILD_LINKED: &str = "LIBRA_FIX_CM01_ROUTES_LINKED";
+        const SENTINEL: &str = "HEAD-SCOPED-AMBIENT-SENTINEL";
+
+        let (Some(database_path), Some(expected_linked)) =
+            (std::env::var_os(CHILD_DB), std::env::var_os(CHILD_LINKED))
+        else {
+            return;
+        };
+        let cwd = std::fs::canonicalize(std::env::current_dir().expect("child cwd"))
+            .expect("canonical child cwd");
+        let expected_linked =
+            std::fs::canonicalize(std::path::PathBuf::from(expected_linked)).expect("canon linked");
+        assert_eq!(
+            cwd, expected_linked,
+            "child cwd must be the linked worktree"
+        );
+        let ambient = WorktreeScope::current();
+        let pinned = WorktreeScope::Main;
+        assert_eq!(ambient, WorktreeScope::Linked("ambient-linked".to_string()));
+        assert_ne!(ambient, pinned, "ambient and pinned scopes must differ");
+
+        let database_path = std::path::PathBuf::from(database_path);
+        let db = crate::internal::db::get_db_conn_instance_for_path(&database_path)
+            .await
+            .expect("Head database");
+        for (branch, worktree_id) in [("main", None), ("topic", Some("ambient-linked"))] {
             reference::ActiveModel {
                 kind: Set(reference::ConfigKind::Head),
                 name: Set(Some(branch.to_string())),
@@ -1464,154 +1507,107 @@ mod tests {
             .await
             .expect("fixture HEAD row");
         }
-        let target = WorktreeScope::Linked("target".to_string());
 
+        // S03: scoped branch occupancy check uses pinned Main (not ambient Linked).
         assert_eq!(
-            Head::branch_checked_out_elsewhere_for_scope_result_with_conn(&db, "main", &target)
+            Head::branch_checked_out_elsewhere_for_scope_result_with_conn(&db, "topic", &pinned)
                 .await
-                .expect("scoped main occupancy"),
-            Some("(main)".to_string())
+                .expect("scoped linked occupancy"),
+            Some("ambient-linked".to_string())
         );
         assert_eq!(
-            Head::branch_checked_out_elsewhere_for_scope_result_with_conn(&db, "topic", &target)
+            Head::branch_checked_out_elsewhere_for_scope_result_with_conn(&db, "main", &pinned)
                 .await
                 .expect("scoped own occupancy"),
             None
         );
+
+        // S05: legacy ambient branch occupancy check keeps ambient Linked semantics.
         assert_eq!(
             Head::branch_checked_out_elsewhere_result_with_conn(&db, "main")
                 .await
                 .expect("ambient main occupancy"),
-            None
+            Some("(main)".to_string())
         );
         assert_eq!(
             Head::branch_checked_out_elsewhere_result_with_conn(&db, "topic")
                 .await
-                .expect("ambient linked occupancy"),
-            Some("target".to_string())
+                .expect("ambient own occupancy"),
+            None
         );
 
+        // S01: scoped update branch-exclusivity check uses pinned Main.
         let scoped_error = Head::update_for_scope_result_with_conn(
-            &db,
-            Head::Branch("main".to_string()),
-            None,
-            &target,
-        )
-        .await
-        .expect_err("target must not attach a branch owned by main");
-        assert!(matches!(
-            scoped_error,
-            BranchStoreError::CheckedOutElsewhere { name, worktree }
-                if name == "main" && worktree == "(main)"
-        ));
-        let ambient_error =
-            Head::update_result_with_conn(&db, Head::Branch("topic".to_string()), None)
-                .await
-                .expect_err("ambient main must not attach target's branch");
-        assert!(matches!(
-            ambient_error,
-            BranchStoreError::CheckedOutElsewhere { name, worktree }
-                if name == "topic" && worktree == "target"
-        ));
-
-        Head::update_for_scope_result_with_conn(
             &db,
             Head::Branch("topic".to_string()),
             None,
-            &target,
+            &pinned,
         )
         .await
-        .expect("target may retain its own branch");
-        let target_oid =
-            crate::internal::object_format::parse_repo_oid(&"1".repeat(40)).expect("target oid");
+        .expect_err("pinned Main must not attach branch owned by ambient-linked");
+        assert!(matches!(
+            scoped_error,
+            BranchStoreError::CheckedOutElsewhere { name, worktree }
+                if name == "topic" && worktree == "ambient-linked"
+        ));
+        Head::update_for_scope_result_with_conn(
+            &db,
+            Head::Branch("main".to_string()),
+            None,
+            &pinned,
+        )
+        .await
+        .expect("pinned Main may retain its own branch");
+
+        // S04: legacy ambient update branch-exclusivity check uses ambient Linked.
+        let ambient_error =
+            Head::update_result_with_conn(&db, Head::Branch("main".to_string()), None)
+                .await
+                .expect_err("ambient Linked must not attach branch owned by Main");
+        assert!(matches!(
+            ambient_error,
+            BranchStoreError::CheckedOutElsewhere { name, worktree }
+                if name == "main" && worktree == "(main)"
+        ));
+
+        // S02: scoped update queries & modifies ONLY pinned Main's HEAD row.
         let main_oid =
-            crate::internal::object_format::parse_repo_oid(&"2".repeat(40)).expect("main oid");
-        Head::update_for_scope_result_with_conn(&db, Head::Detached(target_oid), None, &target)
+            crate::internal::object_format::parse_repo_oid(&"1".repeat(40)).expect("main oid");
+        let linked_oid =
+            crate::internal::object_format::parse_repo_oid(&"2".repeat(40)).expect("linked oid");
+        Head::update_for_scope_result_with_conn(&db, Head::Detached(main_oid), None, &pinned)
             .await
-            .expect("update only target HEAD");
-        let main_head = Head::current_for_scope_result_with_conn(&db, &WorktreeScope::Main)
+            .expect("scoped update touches only Main HEAD");
+        let main_head = Head::current_for_scope_result_with_conn(&db, &pinned)
             .await
             .expect("main HEAD after scoped update");
-        assert!(matches!(main_head, Head::Branch(name) if name == "main"));
-        let target_head = Head::current_for_scope_result_with_conn(&db, &target)
+        assert!(matches!(main_head, Head::Detached(oid) if oid == main_oid));
+        let linked_head = Head::current_for_scope_result_with_conn(&db, &ambient)
             .await
-            .expect("target HEAD after scoped update");
-        assert!(matches!(target_head, Head::Detached(oid) if oid == target_oid));
+            .expect("linked HEAD after scoped update");
+        assert!(matches!(linked_head, Head::Branch(name) if name == "topic"));
 
-        Head::update_result_with_conn(&db, Head::Detached(main_oid), None)
+        // S04: ambient update queries & modifies ONLY ambient Linked's HEAD row.
+        Head::update_result_with_conn(&db, Head::Detached(linked_oid), None)
             .await
-            .expect("ambient update changes only main HEAD");
-        let main_head = Head::current_for_scope_result_with_conn(&db, &WorktreeScope::Main)
+            .expect("ambient update touches only Linked HEAD");
+        let main_head = Head::current_for_scope_result_with_conn(&db, &pinned)
             .await
             .expect("main HEAD after ambient update");
         assert!(matches!(main_head, Head::Detached(oid) if oid == main_oid));
-        let target_head = Head::current_for_scope_result_with_conn(&db, &target)
+        let linked_head = Head::current_for_scope_result_with_conn(&db, &ambient)
             .await
-            .expect("target HEAD after ambient update");
-        assert!(matches!(target_head, Head::Detached(oid) if oid == target_oid));
+            .expect("linked HEAD after ambient update");
+        assert!(matches!(linked_head, Head::Detached(oid) if oid == linked_oid));
 
-        let inserted = WorktreeScope::Linked("new-linked".to_string());
-        Head::update_for_scope_result_with_conn(
-            &db,
-            Head::Branch("fresh".to_string()),
-            None,
-            &inserted,
-        )
-        .await
-        .expect("insert HEAD for explicit linked scope");
-        let inserted_head = Head::current_for_scope_result_with_conn(&db, &inserted)
-            .await
-            .expect("inserted linked HEAD");
-        assert!(matches!(inserted_head, Head::Branch(name) if name == "fresh"));
+        println!("{SENTINEL}");
     }
 
     #[tokio::test]
     async fn head_scoped_insert_main_row_from_linked_ambient() {
         const CHILD_DATABASE: &str = "LIBRA_FIX_CM01_INSERT_MAIN_DB";
-        if let Some(database_path) = std::env::var_os(CHILD_DATABASE) {
-            let ambient = WorktreeScope::current();
-            assert_eq!(ambient, WorktreeScope::Linked("ambient-linked".to_string()));
-            let database_path = std::path::PathBuf::from(database_path);
-            let db = crate::internal::db::get_db_conn_instance_for_path(&database_path)
-                .await
-                .expect("main database from linked cwd");
-            assert!(
-                Head::query_local_head_rows_for_scope_with_conn(&db, &WorktreeScope::Main)
-                    .await
-                    .expect("missing main HEAD query")
-                    .is_none(),
-                "the main HEAD must be absent before the scoped insert"
-            );
-            Head::update_for_scope_result_with_conn(
-                &db,
-                Head::Branch("new-main".to_string()),
-                None,
-                &WorktreeScope::Main,
-            )
-            .await
-            .expect("insert pinned main HEAD");
-            let rows = reference::Entity::find()
-                .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
-                .filter(reference::Column::Remote.is_null())
-                .all(&db)
-                .await
-                .expect("persisted HEAD rows");
-            assert_eq!(rows.len(), 1, "the insert must create exactly one HEAD row");
-            assert_eq!(rows[0].name.as_deref(), Some("new-main"));
-            assert_eq!(
-                rows[0].worktree_id, None,
-                "pinned main must persist worktree_id=NULL, not the linked cwd id"
-            );
-            assert!(
-                Head::query_local_head_rows_for_scope_with_conn(&db, &ambient)
-                    .await
-                    .expect("ambient linked HEAD query")
-                    .is_none(),
-                "the ambient linked worktree must not receive a HEAD row"
-            );
-            println!("scoped main INSERT from ambient linked cwd persisted NULL worktree_id");
-            return;
-        }
+        const CHILD_LINKED: &str = "LIBRA_FIX_CM01_INSERT_MAIN_LINKED";
+        const SENTINEL: &str = "HEAD-INSERT-MAIN-SENTINEL";
 
         let fixture = tempdir().expect("isolated linked worktree fixture");
         let main_gitdir = fixture.path().join("main").join(".libra");
@@ -1633,26 +1629,89 @@ mod tests {
         std::fs::write(linked_gitdir.join("worktree_id"), b"ambient-linked\n")
             .expect("linked worktree id");
         let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .arg("internal::head::tests::head_scoped_insert_main_row_from_linked_ambient")
+            .arg("internal::head::tests::head_scoped_insert_main_row_from_linked_ambient_child")
             .arg("--exact")
             .arg("--nocapture")
             .env(CHILD_DATABASE, &database_path)
+            .env(CHILD_LINKED, &linked)
             .current_dir(&linked)
             .output()
             .expect("linked-cwd scoped insert child");
         let stdout = String::from_utf8_lossy(&child.stdout);
         let stderr = String::from_utf8_lossy(&child.stderr);
         assert!(
-            stdout.contains("running 1 test")
-                && stdout.contains(
-                    "scoped main INSERT from ambient linked cwd persisted NULL worktree_id"
-                ),
-            "scoped insert child must execute once; stdout:\n{stdout}\nstderr:\n{stderr}"
-        );
-        assert!(
             child.status.success(),
             "scoped insert child failed; stdout:\n{stdout}\nstderr:\n{stderr}"
         );
+        assert!(
+            stdout.contains("running 1 test")
+                && stdout.contains("1 passed")
+                && stdout.contains(
+                    "test internal::head::tests::head_scoped_insert_main_row_from_linked_ambient_child"
+                )
+                && stdout.contains(SENTINEL),
+            "scoped insert child must execute once, pass, and emit sentinel; stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn head_scoped_insert_main_row_from_linked_ambient_child() {
+        const CHILD_DATABASE: &str = "LIBRA_FIX_CM01_INSERT_MAIN_DB";
+        const CHILD_LINKED: &str = "LIBRA_FIX_CM01_INSERT_MAIN_LINKED";
+        const SENTINEL: &str = "HEAD-INSERT-MAIN-SENTINEL";
+
+        let (Some(database_path), Some(expected_linked)) = (
+            std::env::var_os(CHILD_DATABASE),
+            std::env::var_os(CHILD_LINKED),
+        ) else {
+            return;
+        };
+        let cwd = std::fs::canonicalize(std::env::current_dir().expect("child cwd"))
+            .expect("canonical child cwd");
+        let expected_linked =
+            std::fs::canonicalize(std::path::PathBuf::from(expected_linked)).expect("canon linked");
+        assert_eq!(cwd, expected_linked, "child cwd must match linked worktree");
+        let ambient = WorktreeScope::current();
+        assert_eq!(ambient, WorktreeScope::Linked("ambient-linked".to_string()));
+        let database_path = std::path::PathBuf::from(database_path);
+        let db = crate::internal::db::get_db_conn_instance_for_path(&database_path)
+            .await
+            .expect("main database from linked cwd");
+        assert!(
+            Head::query_local_head_rows_for_scope_with_conn(&db, &WorktreeScope::Main)
+                .await
+                .expect("missing main HEAD query")
+                .is_none(),
+            "the main HEAD must be absent before the scoped insert"
+        );
+        Head::update_for_scope_result_with_conn(
+            &db,
+            Head::Branch("new-main".to_string()),
+            None,
+            &WorktreeScope::Main,
+        )
+        .await
+        .expect("insert pinned main HEAD");
+        let rows = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
+            .filter(reference::Column::Remote.is_null())
+            .all(&db)
+            .await
+            .expect("persisted HEAD rows");
+        assert_eq!(rows.len(), 1, "the insert must create exactly one HEAD row");
+        assert_eq!(rows[0].name.as_deref(), Some("new-main"));
+        assert_eq!(
+            rows[0].worktree_id, None,
+            "pinned main must persist worktree_id=NULL, not the linked cwd id"
+        );
+        assert!(
+            Head::query_local_head_rows_for_scope_with_conn(&db, &ambient)
+                .await
+                .expect("ambient linked HEAD query")
+                .is_none(),
+            "the ambient linked worktree must not receive a HEAD row"
+        );
+        println!("{SENTINEL}");
     }
 
     #[test]

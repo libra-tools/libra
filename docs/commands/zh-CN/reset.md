@@ -30,7 +30,7 @@ libra reset [<target>] --pathspec-from-file=<file> [--pathspec-file-nul]
 
 `libra reset -p` 可交互式逐个选择 hunk 撤销暂存：对 `HEAD` 提示 Unstage，对其它提交/tree 提示 Apply，只改索引。`reset -p` 的无效目标以 129 + `LBR-CLI-003` 结束（Git 为 128）。
 
-默认目标是 `HEAD`，因此不带参数的 `libra reset` 等价于取消暂存所有内容。
+默认目标是 `HEAD`，因此不带参数的 `libra reset` 等价于取消暂存所有内容。只有 Libra 托管的 AI 分支（`intent`、`traces` 与旧名 `agent-traces`）不能作为目标；`main` 与其它用户分支照常 reset（包括 `main~1`、`main^`、`main@{0}` 等修订后缀与 pathspec 形式）。
 
 `reset --hard` 恢复工作树时会保留 tree 中的文件类型：符号链接会恢复为真正的 symlink，链接 blob 字节作为目标路径写入；若工作树当前位置已有普通文件或已有 symlink，必要时会被替换为目标 symlink。不支持 symlink 的平台会返回明确诊断，而不是把链接目标写入普通文件。
 
@@ -225,6 +225,7 @@ Mixed 模式是最安全的通用 reset：它取消暂存更改但不丢弃工�
 |----------|-----------|------|
 | 不是 libra 仓库 | `LBR-REPO-001` | "run 'libra init' to create a repository in the current directory." |
 | 无效修订 | `LBR-CLI-003` | "check the revision name and try again." |
+| AI 托管分支作为目标（`intent`、`traces`、`agent-traces`） | `LBR-CLI-003` | "Libra-managed branches like 'intent' and 'traces' cannot be used as reset targets." |
 | `reset -p` 的无效目标以 129 + `LBR-CLI-003` 结束 | `LBR-CLI-003` | Git 为 128 |
 | revision/path token 歧义 | `LBR-CLI-002` | "use '--' to separate paths from revisions, like 'libra reset <revision> -- <file>' or 'libra reset -- <file>'." |
 | HEAD unborn | `LBR-REPO-003` | "create a commit first before resetting HEAD." |

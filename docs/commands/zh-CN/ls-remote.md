@@ -3,10 +3,10 @@
 列出远程仓库通告的引用，不下载对象，也不更新本地引用。
 
 ```bash
-libra ls-remote [OPTIONS] <repository> [patterns...]
+libra ls-remote [OPTIONS] [<repository> [patterns...]]
 ```
 
-在 Libra 仓库内运行时，`<repository>` 可以是已配置的远程名称，也可以是 URL，或本地 Git/Libra 仓库路径。
+在 Libra 仓库内运行时，`<repository>` 可以是已配置的远程名称，也可以是 URL，或本地 Git/Libra 仓库路径。省略仓库参数时，ls-remote without a repository uses the only remote or origin：仅在省略仓库且非 `--quiet`/`--json`/`--get-url` 时，发现引用成功后向 stderr 打印脱敏后的 `From <url>`；如果没有可用远程（无配置远程，或多个远程中不存在 `origin`），命令以退出码 `128`（`LBR-REPO-003`）失败。与 Git 的差异：Libra 的 `-q`/`--quiet` 是全局静默，会同时抑制 `From` 行与 stdout 的引用列表，而 Git 的 `-q` 只抑制 `From` 行。
 
 ## 选项
 

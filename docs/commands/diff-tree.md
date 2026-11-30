@@ -7,7 +7,8 @@ rename defaults.
 ## Synopsis
 
 ```
-libra diff-tree [-r] [-t] [-p] [-s] [--raw] [--name-only] [--name-status] [--exit-code] [--quiet] [-c]
+libra diff-tree [-r] [-t] [-p] [--stat] [-M[<n>] | --find-renames[=<n>]] [-s] [--raw]
+                [--name-only] [--name-status] [--exit-code] [--quiet] [-c]
                 [--root] [--no-commit-id] [--format=<fmt> | --pretty=<fmt>] <tree-a> [<tree-b>] [-- <path>...]
 ```
 
@@ -15,7 +16,8 @@ libra diff-tree [-r] [-t] [-p] [-s] [--raw] [--name-only] [--name-status] [--exi
 
 `diff-tree` is equivalent to `libra diff --old <tree-a> --new <tree-b> --no-renames`:
 it diffs the two tree-ish arguments (commits or tree ids). Path limiters go after
-`--`. As Git plumbing, it ignores porcelain `diff.renames`; global output flags
+`--`. As Git plumbing, it ignores porcelain `diff.renames` and disables rename
+detection unless `-M` / `--find-renames` is explicitly passed; global output flags
 such as `libra --json diff-tree ...` still apply.
 
 Like Git's plumbing, the **default output is raw** (`:<old-mode> <new-mode>
@@ -49,6 +51,8 @@ recursion).
 | `--no-commit-id` | Suppress the commit id line in the single-commit form. | `libra diff-tree --no-commit-id HEAD` |
 | `--format=<fmt>`, `--pretty=<fmt>` | Render a commit header in the single-commit form. `oneline`, bare `%` templates, and `format:` literals are supported; unknown bare presets fail with `LBR-CLI-002`. | `libra diff-tree --format=%s HEAD` |
 | `-p`, `--patch` | Emit a patch instead of raw records. | `libra diff-tree -p a b` |
+| `--stat` | Generate a diffstat (implies recursion). Combined with `-p`, emits diffstat, a blank line, and then the patch from a single diff pass. | `libra diff-tree --no-commit-id --stat -p HEAD` |
+| `-M[<n>]`, `--find-renames[=<n>]` | Detect renames at or above the similarity threshold (default `50%`). Plumbing disables rename detection by default even when `diff.renames=true`. | `libra diff-tree -M -r a b` |
 | `--raw` | Force raw records (the default). | `libra diff-tree --raw a b` |
 | `--name-only` | Print changed path names only. | `libra diff-tree --name-only a b` |
 | `--name-status` | Print path names with status letters. | `libra diff-tree --name-status a b` |
@@ -78,6 +82,12 @@ libra diff-tree HEAD~1 HEAD
 
 # Patch form
 libra diff-tree -p HEAD~1 HEAD
+
+# Diffstat followed by patch without commit header (t4150)
+libra diff-tree --no-commit-id --stat -p HEAD
+
+# Detect renames across two trees
+libra diff-tree -M -r HEAD~1 HEAD
 
 # Changed names only
 libra diff-tree --name-only HEAD~1 HEAD

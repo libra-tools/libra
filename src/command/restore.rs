@@ -23,10 +23,18 @@ use git_internal::{
 use serde::Serialize;
 
 use crate::{
-    command::{calc_file_blob_hash, load_object},
+    command::{
+        calc_file_blob_hash,
+        diff::{DiffAlgorithm, compute_unified_hunks},
+        load_object,
+    },
     internal::{
         branch::{self, Branch, BranchStoreError},
         head::Head,
+        patch_mode::{
+            FileDiff, HunkUse, PatchApplyMode, PatchSessionKind, SessionOptions,
+            apply_selected_hunks_to_blob, parse_unified_diff, run_session_with,
+        },
         protocol::lfs_client::LFSClient,
     },
     utils::{
@@ -45,7 +53,9 @@ use crate::{
 const RESTORE_EXAMPLES: &str = "\
 EXAMPLES:
     libra restore file.txt                Restore file from index to worktree
+    libra restore -p -- file.txt          Interactively select hunks to discard from worktree
     libra restore --staged file.txt       Unstage a file (restore index from HEAD)
+    libra restore -p --staged -- file.txt Interactively unstage hunks from the index
     libra restore --source HEAD~1 .       Restore all files from a previous commit
     libra restore -S -W file.txt          Restore both worktree and index
     libra restore --ours file.txt         Take the 'our' side of a merge conflict
@@ -262,9 +272,19 @@ impl RestoreTarget {
 #[derive(Parser, Debug, Default)]
 #[command(about = "Restore working tree files")]
 #[command(after_help = RESTORE_EXAMPLES)]
+pub struct RestoreCliArgs {
+    #[command(flatten)]
+    pub inner: RestoreArgs,
+    /// Interactively select hunks to restore (`-p`/`--patch`)
+    #[clap(short = 'p', long = "patch")]
+    pub patch: bool,
+}
+
+#[derive(Parser, Debug, Default)]
+#[command(about = "Restore working tree files")]
+#[command(after_help = RESTORE_EXAMPLES)]
 pub struct RestoreArgs {
     /// files or dir to restore
-    #[clap(required_unless_present = "pathspec_from_file")]
     pub pathspec: Vec<String>,
     /// source
     #[clap(long, short)]
@@ -364,10 +384,518 @@ pub async fn execute(args: RestoreArgs) {
 /// Returns [`CliError`] when the repository is missing, the source revision or
 /// pathspecs cannot be resolved, object reads fail, or index/worktree writes
 /// fail.
+pub async fn execute_cli_safe(cli_args: RestoreCliArgs, output: &OutputConfig) -> CliResult<()> {
+    if cli_args.patch && cli_args.inner.pathspec_from_file.is_some() {
+        return Err(CliError::command_usage(
+            "options '--pathspec-from-file' and '--patch' cannot be used together",
+        ));
+    }
+    if !cli_args.patch
+        && cli_args.inner.pathspec.is_empty()
+        && cli_args.inner.pathspec_from_file.is_none()
+    {
+        return Err(CliError::command_usage(
+            "the following required arguments were not provided:\n  <PATHSPEC>...",
+        ));
+    }
+    if cli_args.patch {
+        if output.is_json() {
+            return Err(CliError::command_usage(
+                "interactive patch mode (-p/--patch) cannot be used with --json/--machine",
+            ));
+        }
+        util::require_repo().map_err(|_| CliError::repo_not_found())?;
+        return run_restore_patch(cli_args.inner).await;
+    }
+    execute_safe(cli_args.inner, output).await
+}
+
 pub async fn execute_safe(args: RestoreArgs, output: &OutputConfig) -> CliResult<()> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
     let result = run_restore(args).await.map_err(CliError::from)?;
     render_restore_output(&result, output)
+}
+
+struct RestorePatchCandidate {
+    file: FileDiff,
+    apply_base_bytes: Vec<u8>,
+}
+
+fn restore_patch_bytes_are_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8000).any(|&b| b == 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_restore_patch_header(
+    path: &str,
+    old_hash: Option<&ObjectHash>,
+    new_hash: Option<&ObjectHash>,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+    added: bool,
+    deleted: bool,
+    binary: bool,
+) -> String {
+    let mut header = format!("diff --git a/{path} b/{path}\n");
+    if added {
+        if let Some(mode) = new_mode {
+            header.push_str(&format!("new file mode {mode:06o}\n"));
+        }
+    } else if deleted {
+        if let Some(mode) = old_mode {
+            header.push_str(&format!("deleted file mode {mode:06o}\n"));
+        }
+    } else if let (Some(om), Some(nm)) = (old_mode, new_mode)
+        && om != nm
+    {
+        header.push_str(&format!("old mode {om:06o}\nnew mode {nm:06o}\n"));
+    }
+    let old_hex = old_hash
+        .map(|h| h.to_string()[..7].to_string())
+        .unwrap_or_else(|| "0000000".to_string());
+    let new_hex = new_hash
+        .map(|h| h.to_string()[..7].to_string())
+        .unwrap_or_else(|| "0000000".to_string());
+    if let Some(mode) = new_mode.or(old_mode) {
+        header.push_str(&format!("index {old_hex}..{new_hex} {mode:06o}\n"));
+    } else {
+        header.push_str(&format!("index {old_hex}..{new_hex}\n"));
+    }
+    if binary {
+        header.push_str(&format!("Binary files a/{path} and b/{path} differ\n"));
+    } else {
+        let old_label = if added {
+            "/dev/null".to_string()
+        } else {
+            format!("a/{path}")
+        };
+        let new_label = if deleted {
+            "/dev/null".to_string()
+        } else {
+            format!("b/{path}")
+        };
+        header.push_str(&format!("--- {old_label}\n+++ {new_label}\n"));
+    }
+    header
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_restore_patch_candidate(
+    path: &str,
+    diff_old_bytes: Vec<u8>,
+    diff_new_bytes: Vec<u8>,
+    apply_base_bytes: Vec<u8>,
+    diff_old_mode: Option<u32>,
+    diff_new_mode: Option<u32>,
+    diff_old_hash: Option<ObjectHash>,
+    diff_new_hash: Option<ObjectHash>,
+    added: bool,
+    deleted: bool,
+) -> CliResult<Option<RestorePatchCandidate>> {
+    let binary = restore_patch_bytes_are_binary(&diff_old_bytes)
+        || restore_patch_bytes_are_binary(&diff_new_bytes);
+    let header = build_restore_patch_header(
+        path,
+        diff_old_hash.as_ref(),
+        diff_new_hash.as_ref(),
+        diff_old_mode,
+        diff_new_mode,
+        added,
+        deleted,
+        binary,
+    );
+    if binary {
+        return Ok(Some(RestorePatchCandidate {
+            file: FileDiff {
+                path: path.to_string(),
+                header,
+                old_mode: diff_old_mode,
+                new_mode: diff_new_mode,
+                added,
+                deleted,
+                mode_change: diff_old_mode
+                    .zip(diff_new_mode)
+                    .is_some_and(|(a, b)| a != b)
+                    && !added
+                    && !deleted,
+                binary: true,
+                hunks: Vec::new(),
+            },
+            apply_base_bytes,
+        }));
+    }
+    let old_text = String::from_utf8(diff_old_bytes).ok();
+    let new_text = String::from_utf8(diff_new_bytes).ok();
+    let (Some(old_text), Some(new_text)) = (old_text, new_text) else {
+        return Ok(Some(RestorePatchCandidate {
+            file: FileDiff {
+                path: path.to_string(),
+                header,
+                old_mode: diff_old_mode,
+                new_mode: diff_new_mode,
+                added,
+                deleted,
+                mode_change: diff_old_mode
+                    .zip(diff_new_mode)
+                    .is_some_and(|(a, b)| a != b)
+                    && !added
+                    && !deleted,
+                binary: true,
+                hunks: Vec::new(),
+            },
+            apply_base_bytes,
+        }));
+    };
+    let hunk_body = if old_text == new_text {
+        String::new()
+    } else {
+        compute_unified_hunks(&old_text, &new_text, 3, &DiffAlgorithm::Myers)
+    };
+    if hunk_body.is_empty()
+        && !added
+        && !deleted
+        && diff_old_mode.zip(diff_new_mode).is_none_or(|(a, b)| a == b)
+    {
+        return Ok(None);
+    }
+    let mut patch = header;
+    patch.push_str(&hunk_body);
+    let mut files = parse_unified_diff(&patch).map_err(|source| {
+        CliError::fatal(format!("failed to parse patch for '{path}': {source}"))
+            .with_stable_code(StableErrorCode::InternalInvariant)
+    })?;
+    let Some(file) = files.pop() else {
+        return Ok(None);
+    };
+    Ok(Some(RestorePatchCandidate {
+        file,
+        apply_base_bytes,
+    }))
+}
+
+async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
+    let staged = args.staged;
+    let worktree = args.worktree || !staged;
+    let explicit_source = args.source.clone();
+    let effective_source = if explicit_source.is_none() && staged {
+        Some("HEAD".to_string())
+    } else {
+        explicit_source.clone()
+    };
+
+    if let Some(src) = effective_source.as_deref()
+        && branch::is_locked_revision(src)
+    {
+        return Err(CliError::from(RestoreError::LockedSource(src.to_string())));
+    }
+    if worktree {
+        reject_restore_on_ai_managed_current_branch()
+            .await
+            .map_err(CliError::from)?;
+    }
+
+    let workdir =
+        util::try_working_dir().map_err(|_| CliError::from(RestoreError::ReadWorktree))?;
+    let current_dir = env::current_dir().map_err(|_| CliError::from(RestoreError::ReadWorktree))?;
+    let ignore_case = crate::utils::path_case::effective_ignore_case()
+        .await
+        .map_err(|_| CliError::from(RestoreError::ReadWorktree))?;
+    let pathspecs = PathspecSet::from_workdir_with_default_icase(
+        &args.pathspec,
+        &current_dir,
+        &workdir,
+        ignore_case,
+    )
+    .map_err(|err| CliError::from(invalid_pathspec(err)))?;
+
+    let index_path = path::index();
+    let mut index =
+        Index::load(&index_path).map_err(|_| CliError::from(RestoreError::ReadIndex))?;
+    let storage = util::objects_storage().map_err(CliError::from)?;
+
+    let (session_kind, apply_mode, candidates) = if staged && !args.worktree {
+        // `--staged`: restore index from source (default HEAD).
+        let target_blobs = resolve_target_blobs(effective_source.as_deref(), true, &storage)
+            .await
+            .map_err(CliError::from)?;
+        let target_map: HashMap<String, RestoreTarget> = target_blobs
+            .into_iter()
+            .filter_map(|(p, t)| p.to_str().map(|s| (s.to_string(), t)))
+            .collect();
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for p in index.tracked_files() {
+            if let Some(name) = p.to_str()
+                && (pathspecs.is_empty() || pathspecs.matches_path(&p))
+            {
+                names.insert(name.to_string());
+            }
+        }
+        for name in target_map.keys() {
+            if pathspecs.is_empty() || pathspecs.matches_path(Path::new(name)) {
+                names.insert(name.clone());
+            }
+        }
+
+        let unstage_from_head = explicit_source.is_none();
+        let mut out = Vec::new();
+        for name in names {
+            let index_entry = index.get(&name, 0);
+            let target_entry = target_map.get(&name).copied();
+            match (index_entry, target_entry) {
+                (Some(ie), Some(te)) if ie.hash == te.hash && ie.mode == te.index_mode() => {
+                    continue;
+                }
+                (None, None) => continue,
+                _ => {}
+            }
+            let index_bytes = match index_entry {
+                Some(entry) => {
+                    load_object::<Blob>(&entry.hash)
+                        .map_err(|_| CliError::from(RestoreError::ReadObject))?
+                        .data
+                }
+                None => Vec::new(),
+            };
+            let target_bytes = match target_entry {
+                Some(target) => {
+                    load_object::<Blob>(&target.hash)
+                        .map_err(|_| CliError::from(RestoreError::ReadObject))?
+                        .data
+                }
+                None => Vec::new(),
+            };
+            let index_mode = index_entry.map(|e| e.mode);
+            let target_mode = target_entry.map(RestoreTarget::index_mode);
+            let candidate = if unstage_from_head {
+                build_restore_patch_candidate(
+                    &name,
+                    target_bytes,
+                    index_bytes.clone(),
+                    index_bytes,
+                    target_mode,
+                    index_mode,
+                    target_entry.map(|t| t.hash),
+                    index_entry.map(|e| e.hash),
+                    target_entry.is_none() && index_entry.is_some(),
+                    index_entry.is_none() && target_entry.is_some(),
+                )?
+            } else {
+                build_restore_patch_candidate(
+                    &name,
+                    index_bytes.clone(),
+                    target_bytes,
+                    index_bytes,
+                    index_mode,
+                    target_mode,
+                    index_entry.map(|e| e.hash),
+                    target_entry.map(|t| t.hash),
+                    index_entry.is_none() && target_entry.is_some(),
+                    target_entry.is_none() && index_entry.is_some(),
+                )?
+            };
+            if let Some(candidate) = candidate {
+                out.push(candidate);
+            }
+        }
+        let kind = if unstage_from_head {
+            PatchSessionKind::Unstage
+        } else {
+            PatchSessionKind::ApplyToIndex
+        };
+        let mode = if unstage_from_head {
+            PatchApplyMode::ResetHead
+        } else {
+            PatchApplyMode::ResetNotHead
+        };
+        (kind, mode, out)
+    } else {
+        // Worktree restore (default from index, or from `--source`).
+        let target_blobs = resolve_target_blobs(effective_source.as_deref(), false, &storage)
+            .await
+            .map_err(CliError::from)?;
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        let target_map: HashMap<String, RestoreTarget> = target_blobs
+            .into_iter()
+            .filter_map(|(p, t)| {
+                let name = p.to_str()?.to_string();
+                if pathspecs.is_empty() || pathspecs.matches_path(&p) {
+                    names.insert(name.clone());
+                }
+                Some((name, t))
+            })
+            .collect();
+
+        let discard_from_index = explicit_source.is_none();
+        let mut out = Vec::new();
+        for name in names {
+            let Some(target) = target_map.get(&name).copied() else {
+                continue;
+            };
+            let target_bytes = load_object::<Blob>(&target.hash)
+                .map_err(|_| CliError::from(RestoreError::ReadObject))?
+                .data;
+            let abs = workdir.join(&name);
+            let wt_exists = abs.exists();
+            let wt_bytes = if wt_exists {
+                fs::read(&abs).map_err(|_| CliError::from(RestoreError::ReadWorktree))?
+            } else {
+                Vec::new()
+            };
+            if wt_exists && wt_bytes == target_bytes {
+                continue;
+            }
+            let target_mode = Some(target.index_mode());
+            let wt_mode = wt_exists.then_some(target.index_mode());
+            let wt_hash = wt_exists.then(|| Blob::from_content_bytes(wt_bytes.clone()).id);
+            let candidate = if discard_from_index {
+                build_restore_patch_candidate(
+                    &name,
+                    target_bytes,
+                    wt_bytes.clone(),
+                    wt_bytes,
+                    target_mode,
+                    wt_mode,
+                    Some(target.hash),
+                    wt_hash,
+                    false,
+                    !wt_exists,
+                )?
+            } else {
+                build_restore_patch_candidate(
+                    &name,
+                    wt_bytes.clone(),
+                    target_bytes,
+                    wt_bytes,
+                    wt_mode,
+                    target_mode,
+                    wt_hash,
+                    Some(target.hash),
+                    !wt_exists,
+                    false,
+                )?
+            };
+            if let Some(candidate) = candidate {
+                out.push(candidate);
+            }
+        }
+        let kind = if discard_from_index {
+            PatchSessionKind::DiscardWorktree
+        } else {
+            PatchSessionKind::ApplyToWorktree
+        };
+        let mode = if discard_from_index {
+            PatchApplyMode::ResetHead
+        } else {
+            PatchApplyMode::Stage
+        };
+        (kind, mode, out)
+    };
+
+    let mut session_files: Vec<FileDiff> = candidates.iter().map(|c| c.file.clone()).collect();
+    let editor = crate::command::editor::resolve_editor().await;
+    let storage_path = util::try_get_storage_path(None).map_err(|_| CliError::repo_not_found())?;
+    let edit_path = storage_path.join("ADD_EDIT.patch");
+    let index_blobs = candidates
+        .iter()
+        .map(|c| c.apply_base_bytes.clone())
+        .collect();
+    {
+        let stdin = io::stdin();
+        let mut input = stdin.lock();
+        let mut stdout = io::stdout();
+        run_session_with(
+            &mut session_files,
+            &mut input,
+            &mut stdout,
+            SessionOptions {
+                auto_advance: true,
+                editor,
+                edit_path: Some(edit_path.clone()),
+                index_blobs,
+                kind: session_kind,
+            },
+        )
+        .map_err(|source| {
+            CliError::fatal(format!("failed to read patch-mode input: {source}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let _ = fs::remove_file(&edit_path);
+    }
+
+    let mut pending = Vec::new();
+    for (i, file) in session_files.iter().enumerate() {
+        let decided = file
+            .hunks
+            .iter()
+            .any(|hunk| hunk.use_decision == HunkUse::Use);
+        if !decided {
+            continue;
+        }
+        let applied =
+            apply_selected_hunks_to_blob(&candidates[i].apply_base_bytes, file, apply_mode)
+                .map_err(|source| {
+                    CliError::fatal(source.to_string())
+                        .with_stable_code(StableErrorCode::RepoStateInvalid)
+                })?;
+        pending.push((file.path.clone(), applied));
+    }
+
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    for (rel_path, applied) in pending {
+        if staged {
+            match &applied.bytes {
+                None => {
+                    index.remove(&rel_path, 0);
+                }
+                Some(bytes) => {
+                    let blob = Blob::from_content_bytes(bytes.clone());
+                    blob.try_save().map_err(|source| {
+                        CliError::fatal(format!("failed to save blob for '{rel_path}': {source}"))
+                            .with_stable_code(StableErrorCode::IoWriteFailed)
+                    })?;
+                    let mut entry = IndexEntry::new_from_blob(
+                        rel_path.clone(),
+                        blob.id,
+                        blob.data.len() as u32,
+                    );
+                    if let Some(mode) = applied.mode {
+                        entry.mode = mode;
+                    }
+                    index.update(entry);
+                }
+            }
+        }
+        if worktree {
+            let abs = workdir.join(&rel_path);
+            match &applied.bytes {
+                None => {
+                    if abs.exists() {
+                        fs::remove_file(&abs)
+                            .map_err(|_| CliError::from(RestoreError::WriteWorktree))?;
+                    }
+                }
+                Some(bytes) => {
+                    if let Some(parent) = abs.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|_| CliError::from(RestoreError::WriteWorktree))?;
+                    }
+                    fs::write(&abs, bytes)
+                        .map_err(|_| CliError::from(RestoreError::WriteWorktree))?;
+                }
+            }
+        }
+    }
+
+    if staged {
+        index
+            .save(&index_path)
+            .map_err(|_| CliError::from(RestoreError::ReadIndex))?;
+    }
+
+    Ok(())
 }
 
 pub(crate) async fn execute_to_output(args: RestoreArgs) -> CliResult<RestoreOutput> {

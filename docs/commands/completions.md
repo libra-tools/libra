@@ -14,11 +14,13 @@ libra completions <shell>
 
 ## Description
 
-`completions` prints a completion script for the requested shell to stdout. The
-script is generated from Libra's live clap command tree, so it always reflects
-the current subcommand and flag surface without a hand-maintained table.
+`completions` prints a static AOT completion script for the requested shell to stdout. The
+script is generated from Libra's live compiled clap command tree via the static completion
+metadata boundary (`src/internal/completion/`), so every public command path, nested
+subcommand, flag, visible alias, and feature-gated command matches the current build without
+duplicating a parser.
 
-The command reads no repository state and works outside a repository.
+The command reads no repository or configuration state and works outside a repository.
 
 Install by redirecting the script to the location your shell loads completions
 from, or `eval` it into the current shell for a one-off session.

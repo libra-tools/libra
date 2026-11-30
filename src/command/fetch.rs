@@ -966,6 +966,7 @@ impl FetchRepositoryResult {
 struct FetchHeadRecord {
     oid: String,
     source_ref: String,
+    merge_candidate: bool,
 }
 
 /// A remote-tracking ref removed (or, in `--dry-run`, slated for removal) by
@@ -3564,17 +3565,11 @@ async fn fetch_repository_with_result_reusing(
         TagFetchMode::All => discovered_tags,
         TagFetchMode::AutoFollow => select_autofollow_tags(&configured_storage, discovered_tags)?,
     };
-    let mut fetch_head_records = ref_plans
-        .iter()
-        .map(|plan| FetchHeadRecord {
-            oid: plan.reference._hash.clone(),
-            source_ref: plan.reference._ref.clone(),
-        })
-        .collect::<Vec<_>>();
-    fetch_head_records.extend(tags_to_persist.iter().map(|tag| FetchHeadRecord {
-        oid: tag._hash.clone(),
-        source_ref: tag._ref.clone(),
-    }));
+    let fetch_head_records = build_fetch_head_records(
+        &ref_plans,
+        &tags_to_persist,
+        single_branch && branch.is_some(),
+    );
     refs_updated.extend(
         persist_fetched_tags(
             &tags_to_persist,
@@ -5781,39 +5776,51 @@ fn fetch_head_path() -> Result<PathBuf, FetchError> {
         })
 }
 
-/// Render the `FETCH_HEAD` body: one `<oid>\t[<not-for-merge>\t]<desc>` line per
-/// fetched ref.
+/// Build `FETCH_HEAD` records from the resolved ref plans and persisted tags.
 ///
-/// Refs selected by a command-line refspec are merge candidates, so they are
-/// recorded without the `not-for-merge` marker (Git's `FETCH_HEAD_MERGE`);
-/// everything a configured refspec or an automatic follow brought in stays
-/// `not-for-merge`.
-fn format_fetch_head(result: &FetchOutput) -> String {
-    let mergeable_sources: std::collections::HashSet<String> = result
-        .refspec
-        .as_deref()
-        .map(|specs| {
-            specs
-                .split(' ')
-                .map(|spec| {
-                    let body = spec.strip_prefix('+').unwrap_or(spec);
-                    let source = match body.split_once(':') {
-                        Some((source, _)) => source,
-                        None => body,
-                    };
-                    normalize_branch_ref(source)
-                })
-                .collect::<std::collections::HashSet<_>>()
+/// Only refs selected by an explicit command-line refspec are marked
+/// `merge_candidate = true` (ADR-I976-01); configured refspecs, `--all`
+/// expansions, and followed tags stay `merge_candidate = false`.
+fn build_fetch_head_records(
+    ref_plans: &[FetchRefPlan],
+    tags_to_persist: &[DiscRef],
+    explicit_refspec: bool,
+) -> Vec<FetchHeadRecord> {
+    let mut records = ref_plans
+        .iter()
+        .map(|plan| FetchHeadRecord {
+            oid: plan.reference._hash.clone(),
+            source_ref: plan.reference._ref.clone(),
+            merge_candidate: explicit_refspec,
         })
-        .unwrap_or_default();
+        .collect::<Vec<_>>();
+    records.extend(tags_to_persist.iter().map(|tag| FetchHeadRecord {
+        oid: tag._hash.clone(),
+        source_ref: tag._ref.clone(),
+        merge_candidate: false,
+    }));
+    records
+}
+
+/// Render the `FETCH_HEAD` body: one `<oid>\t<marker>\t<desc>` line per
+/// fetched ref (ADR-I976-01, ADR-I976-02).
+///
+/// Records with `merge_candidate == true` (command-line refspecs) render an
+/// empty second field (`<oid>\t\t<desc>`, Git's `FETCH_HEAD_MERGE`); records
+/// with `merge_candidate == false` (configured refspecs, `--all`, and followed
+/// tags) render `not-for-merge` in the second field.
+fn format_fetch_head(result: &FetchOutput) -> String {
     let mut lines = Vec::new();
     for remote in &result.remotes {
         for record in &remote.fetch_head_records {
-            let mergeable = mergeable_sources.contains(&record.source_ref);
-            let marker = if mergeable { "" } else { "not-for-merge\t" };
+            let marker = if record.merge_candidate {
+                ""
+            } else {
+                "not-for-merge"
+            };
             if let Some(tag_name) = record.source_ref.strip_prefix("refs/tags/") {
                 lines.push(format!(
-                    "{}\t{marker}tag '{}' of {}",
+                    "{}\t{marker}\ttag '{}' of {}",
                     record.oid, tag_name, remote.url
                 ));
                 continue;
@@ -5824,7 +5831,7 @@ fn format_fetch_head(result: &FetchOutput) -> String {
                 .or_else(|| record.source_ref.strip_prefix("refs/mr/"))
                 .unwrap_or(&record.source_ref);
             lines.push(format!(
-                "{}\t{marker}branch '{}' of {}",
+                "{}\t{marker}\tbranch '{}' of {}",
                 record.oid, branch, remote.url
             ));
         }
@@ -8322,8 +8329,86 @@ mod tests {
         assert!(lines[1].ends_with("refs/remotes/origin/dev"));
     }
 
+    fn sample_fetch_output_for_head(
+        url: &str,
+        records: Vec<super::FetchHeadRecord>,
+    ) -> super::FetchOutput {
+        super::FetchOutput {
+            all: false,
+            requested_remote: Some("origin".to_string()),
+            refspec: None,
+            remotes: vec![super::FetchRepositoryResult {
+                pack_keep_sentinel: None,
+                pack_keep_lock: None,
+                remote: "origin".to_string(),
+                url: url.to_string(),
+                objects_fetched: 1,
+                bytes_received: 32,
+                refs_updated: Vec::new(),
+                pruned: Vec::new(),
+                fetch_head_records: records,
+            }],
+        }
+    }
+
     #[test]
-    fn format_fetch_head_marks_every_ref_not_for_merge() {
+    fn fetch_head_record_carries_merge_candidate() {
+        use super::FetchHeadRecord;
+
+        let candidate = FetchHeadRecord {
+            oid: "a".repeat(40),
+            source_ref: "refs/heads/left".to_string(),
+            merge_candidate: true,
+        };
+        let non_candidate = FetchHeadRecord {
+            oid: "b".repeat(40),
+            source_ref: "refs/heads/main".to_string(),
+            merge_candidate: false,
+        };
+        assert!(candidate.merge_candidate);
+        assert!(!non_candidate.merge_candidate);
+    }
+
+    #[test]
+    fn format_fetch_head_writes_mergeable_line_for_explicit_refspec() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let oid = "a".repeat(40);
+        let output = sample_fetch_output_for_head(
+            ".",
+            vec![FetchHeadRecord {
+                oid: oid.clone(),
+                source_ref: "refs/heads/left".to_string(),
+                merge_candidate: true,
+            }],
+        );
+        let body = format_fetch_head(&output);
+        assert_eq!(body, format!("{oid}\t\tbranch 'left' of ."));
+        assert!(!body.contains("not-for-merge"));
+    }
+
+    #[test]
+    fn mergeable_line_has_empty_second_field() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let oid = "b".repeat(40);
+        let output = sample_fetch_output_for_head(
+            "https://example.com/x.git",
+            vec![FetchHeadRecord {
+                oid: oid.clone(),
+                source_ref: "refs/heads/feature".to_string(),
+                merge_candidate: true,
+            }],
+        );
+        let body = format_fetch_head(&output);
+        assert_eq!(
+            body,
+            format!("{oid}\t\tbranch 'feature' of https://example.com/x.git")
+        );
+    }
+
+    #[test]
+    fn format_fetch_head_marks_config_refs_not_for_merge() {
         use super::{
             FetchHeadRecord, FetchOutput, FetchRefUpdate, FetchRepositoryResult, format_fetch_head,
         };
@@ -8349,15 +8434,197 @@ mod tests {
                 fetch_head_records: vec![FetchHeadRecord {
                     oid: "d".repeat(40),
                     source_ref: "refs/heads/main".to_string(),
+                    merge_candidate: false,
                 }],
             }],
         };
 
         let body = format_fetch_head(&output);
-        assert!(body.contains(&"d".repeat(40)));
-        assert!(body.contains("\tnot-for-merge\t"));
-        // The tracking prefix is stripped to the bare branch name in the desc.
-        assert!(body.contains("branch 'main' of https://example.com/x.git"));
+        assert_eq!(
+            body,
+            format!(
+                "{}\tnot-for-merge\tbranch 'main' of https://example.com/x.git",
+                "d".repeat(40)
+            )
+        );
+    }
+
+    #[test]
+    fn all_refspecs_are_not_merge_candidates() {
+        use super::{DiscRef, FetchRefPlan, build_fetch_head_records, format_fetch_head};
+
+        let plans = vec![
+            FetchRefPlan {
+                reference: DiscRef {
+                    _hash: "1".repeat(40),
+                    _ref: "refs/heads/main".to_string(),
+                },
+                destination: "refs/remotes/origin/main".to_string(),
+                force: true,
+                extra_wants: Vec::new(),
+                update_tracking: true,
+            },
+            FetchRefPlan {
+                reference: DiscRef {
+                    _hash: "2".repeat(40),
+                    _ref: "refs/heads/dev".to_string(),
+                },
+                destination: "refs/remotes/origin/dev".to_string(),
+                force: true,
+                extra_wants: Vec::new(),
+                update_tracking: true,
+            },
+        ];
+        let records = build_fetch_head_records(&plans, &[], false);
+        assert!(records.iter().all(|record| !record.merge_candidate));
+        let body = format_fetch_head(&sample_fetch_output_for_head(".", records));
+        assert_eq!(body.lines().count(), 2);
+        for line in body.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 3);
+            assert_eq!(fields[1], "not-for-merge");
+        }
+    }
+
+    #[test]
+    fn followed_tags_are_not_merge_candidates() {
+        use super::{DiscRef, FetchRefPlan, build_fetch_head_records, format_fetch_head};
+
+        let plans = vec![FetchRefPlan {
+            reference: DiscRef {
+                _hash: "1".repeat(40),
+                _ref: "refs/heads/left".to_string(),
+            },
+            destination: "refs/remotes/origin/left".to_string(),
+            force: true,
+            extra_wants: Vec::new(),
+            update_tracking: false,
+        }];
+        let followed_tags = vec![DiscRef {
+            _hash: "3".repeat(40),
+            _ref: "refs/tags/v1.0".to_string(),
+        }];
+        let records = build_fetch_head_records(&plans, &followed_tags, true);
+        assert_eq!(records.len(), 2);
+        assert!(records[0].merge_candidate);
+        assert!(!records[1].merge_candidate);
+        let body = format_fetch_head(&sample_fetch_output_for_head(".", records));
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(
+            lines[1],
+            format!("{}\tnot-for-merge\ttag 'v1.0' of .", "3".repeat(40))
+        );
+    }
+
+    #[test]
+    fn mixed_input_has_exactly_one_mergeable_line() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let output = sample_fetch_output_for_head(
+            ".",
+            vec![
+                FetchHeadRecord {
+                    oid: "1".repeat(40),
+                    source_ref: "refs/heads/main".to_string(),
+                    merge_candidate: false,
+                },
+                FetchHeadRecord {
+                    oid: "2".repeat(40),
+                    source_ref: "refs/heads/left".to_string(),
+                    merge_candidate: true,
+                },
+                FetchHeadRecord {
+                    oid: "3".repeat(40),
+                    source_ref: "refs/tags/v1.0".to_string(),
+                    merge_candidate: false,
+                },
+            ],
+        );
+        let body = format_fetch_head(&output);
+        let mergeable_count = body
+            .lines()
+            .filter(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                fields.len() == 3 && fields[1].is_empty()
+            })
+            .count();
+        assert_eq!(
+            mergeable_count, 1,
+            "expected exactly 1 mergeable line: {body}"
+        );
+    }
+
+    #[test]
+    fn format_fetch_head_preserves_record_order() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let output = sample_fetch_output_for_head(
+            ".",
+            vec![
+                FetchHeadRecord {
+                    oid: "1".repeat(40),
+                    source_ref: "refs/heads/first".to_string(),
+                    merge_candidate: false,
+                },
+                FetchHeadRecord {
+                    oid: "2".repeat(40),
+                    source_ref: "refs/heads/second".to_string(),
+                    merge_candidate: true,
+                },
+                FetchHeadRecord {
+                    oid: "3".repeat(40),
+                    source_ref: "refs/tags/third".to_string(),
+                    merge_candidate: false,
+                },
+            ],
+        );
+        let body = format_fetch_head(&output);
+        let oids: Vec<&str> = body
+            .lines()
+            .map(|line| line.split('\t').next().unwrap_or_default())
+            .collect();
+        assert_eq!(oids, vec!["1".repeat(40), "2".repeat(40), "3".repeat(40)]);
+    }
+
+    #[test]
+    fn not_for_merge_line_has_two_tabs() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let output = sample_fetch_output_for_head(
+            ".",
+            vec![FetchHeadRecord {
+                oid: "c".repeat(40),
+                source_ref: "refs/heads/main".to_string(),
+                merge_candidate: false,
+            }],
+        );
+        let body = format_fetch_head(&output);
+        assert_eq!(body.matches('\t').count(), 2, "body={body:?}");
+        let fields: Vec<&str> = body.split('\t').collect();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[1], "not-for-merge");
+    }
+
+    #[test]
+    fn mergeable_line_second_field_empty() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let output = sample_fetch_output_for_head(
+            ".",
+            vec![FetchHeadRecord {
+                oid: "e".repeat(40),
+                source_ref: "refs/heads/left".to_string(),
+                merge_candidate: true,
+            }],
+        );
+        let body = format_fetch_head(&output);
+        assert_eq!(body.matches('\t').count(), 2, "body={body:?}");
+        let fields: Vec<&str> = body.split('\t').collect();
+        assert_eq!(fields.len(), 3);
+        assert!(
+            fields[1].is_empty(),
+            "second field must be empty: {fields:?}"
+        );
     }
 
     /// `--prune` renders a `- <old> <zero> <ref>` porcelain line, structurally

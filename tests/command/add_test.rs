@@ -4021,13 +4021,18 @@ fn test_add_pathspec_from_file_stdin_and_delimiters() {
     );
     assert_ne!(p5.status.code(), Some(0), "an unmatched CR path must fail");
 
-    // P10: an empty list falls through to the empty-pathspec usage error.
+    // P10 (issues/669 ADR-PSF-02): an empty list is a successful diagnosed no-op.
     let p10 = run_libra_command_with_stdin(&["add", "--pathspec-from-file=-"], p, "");
     assert_eq!(
         p10.status.code(),
-        Some(129),
+        Some(0),
         "{}",
         String::from_utf8_lossy(&p10.stderr)
+    );
+    assert!(p10.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&p10.stderr).trim_end_matches(['\r', '\n']),
+        "Nothing specified, nothing added."
     );
 
     // P11: a missing file keeps its 128 + LBR-IO-001 contract.
@@ -4168,19 +4173,21 @@ fn test_add_pathspec_from_file_rejects_interactive() {
         String::from_utf8_lossy(&edit.stderr)
     );
 
-    // `--interactive` keeps its own declined-flag refusal (ADR-PSF-03 item 3).
+    // `--interactive` combined with `--pathspec-from-file` reports the Git conflict (issues/669).
     let interactive = run_libra_command(
         &["add", "--pathspec-from-file=list.txt", "--interactive"],
         p,
     );
     assert_eq!(
         interactive.status.code(),
-        Some(128),
-        "the declined-interactive refusal fires first: {}",
+        Some(129),
+        "from-file conflict precedes declined-interactive: {}",
         String::from_utf8_lossy(&interactive.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&interactive.stderr).contains("not supported"),
+        String::from_utf8_lossy(&interactive.stderr).contains(
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        ),
         "{}",
         String::from_utf8_lossy(&interactive.stderr)
     );
@@ -5617,4 +5624,164 @@ fn add_replays_object_index_markers_in_batches() {
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(remaining, 0, "batch markers must be replayed");
+}
+
+fn setup_psf_error_repo() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    fs::write(p.join("a.txt"), "initial\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "stage base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    fs::write(p.join("unstaged.txt"), "pending\n").unwrap();
+    fs::write(p.join("list.txt"), "unstaged.txt\n").unwrap();
+    fs::write(p.join("empty.txt"), "").unwrap();
+    repo
+}
+
+#[test]
+fn pathspec_from_file_interactive_conflict_precedes_declined() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(
+        &["add", "--pathspec-from-file=list.txt", "--interactive"],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        ),
+        "expected Git conflict diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn pathspec_from_file_patch_uses_git_conflict_name() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(
+        &["add", "--pathspec-from-file=list.txt", "--patch"],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        ),
+        "expected Git conflict diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn pathspec_from_file_edit_conflict_precedes_unknown() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(
+        &["add", "--pathspec-from-file=list.txt", "--edit"],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("options '--pathspec-from-file' and '--edit' cannot be used together"),
+        "expected Git --edit conflict diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn pathspec_file_nul_requires_from_file_git_diagnostic() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(&["add", "--pathspec-file-nul"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the option '--pathspec-file-nul' requires '--pathspec-from-file'."),
+        "expected Git requires diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn empty_pathspec_file_is_successful_diagnosed_noop() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(&["add", "--pathspec-from-file=empty.txt"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must be empty, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let normalized = stderr.replace("\r\n", "\n");
+    assert_eq!(normalized, "Nothing specified, nothing added.\n");
+}
+
+#[test]
+fn pathspec_from_file_positional_conflict_stays_stable() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(
+        &["add", "--pathspec-from-file=list.txt", "unstaged.txt"],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("'--pathspec-from-file' and pathspec arguments cannot be used together"),
+        "expected positional conflict diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn standalone_interactive_fails_closed_before_execute() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(&["add", "--interactive"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+    let (_human, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-UNSUPPORTED-001");
+}
+
+#[test]
+fn standalone_edit_fails_closed_before_execute() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(&["add", "--edit"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+    let (_human, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-002");
+}
+
+#[test]
+fn standalone_interactive_keeps_index_bytes_unchanged() {
+    use sha2::{Digest, Sha256};
+
+    let repo = setup_psf_error_repo();
+    let index_path = repo.path().join(".libra/index");
+    let before = fs::read(&index_path).expect("read index before");
+    let before_sha = Sha256::digest(&before);
+
+    let out = run_libra_command(&["add", "--interactive"], repo.path());
+    assert!(!out.status.success());
+
+    let after = fs::read(&index_path).expect("read index after");
+    assert_eq!(before, after, "index bytes must not change");
+    assert_eq!(before_sha, Sha256::digest(&after));
+}
+
+#[test]
+fn standalone_edit_keeps_index_bytes_unchanged() {
+    use sha2::{Digest, Sha256};
+
+    let repo = setup_psf_error_repo();
+    let index_path = repo.path().join(".libra/index");
+    let before = fs::read(&index_path).expect("read index before");
+    let before_sha = Sha256::digest(&before);
+
+    let out = run_libra_command(&["add", "--edit"], repo.path());
+    assert!(!out.status.success());
+
+    let after = fs::read(&index_path).expect("read index after");
+    assert_eq!(before, after, "index bytes must not change");
+    assert_eq!(before_sha, Sha256::digest(&after));
 }

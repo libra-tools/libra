@@ -284,4 +284,6 @@ Libra 提供显式 `mv` 命令（类似 Git），因为其基于索引的模型�
 
 mv renames a directory to a new nonexistent path.
 
+上游 `t6421#1`（`TC-0733`，#755 AC3）的 partial-clone 目录重命名合并端到端核验当前因缺少 `GIT_TRACE2_PERF` 性能追踪输出而处于 `blocked` 状态（由 `DEFER-WC-02` 承接）；单源目录重命名（`libra mv dir folder`）已按上述契约正常工作。
+
 目标路径的任一父分量是符号链接时，`libra mv`（含 `-f`）以 `LBR-CLI-003` 和 `destination is beyond a symbolic link` 拒绝，索引不变。

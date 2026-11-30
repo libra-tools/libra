@@ -10,7 +10,7 @@
 libra branch [<new_branch>] [<commit_hash>]
 libra branch [--create-reflog] -f <name> [<start-point>]
 libra branch [-t | --track[=direct|inherit] | --no-track] <new_branch> [<start-point>]
-libra branch -l [-r | -a] [--contains <commit>] [--no-contains <commit>] [--points-at <object>] [--merged [<commit>]] [--no-merged [<commit>]] [--sort <key>] [--no-sort] [--ignore-case] [--format <format>] [--column[=<mode>]] [-v | --verbose]
+libra branch -l [-r | -a] [--contains <commit>] [--no-contains <commit>] [--points-at <object>] [--merged [<commit>]] [--no-merged [<commit>]] [--sort <key>] [--no-sort] [--ignore-case] [--format <format>] [--column[=<mode>]] [-v | --verbose] [<pattern>...]
 libra branch -d <name>
 libra branch -D <name>
 libra branch -m [<old>] <new>
@@ -37,9 +37,10 @@ branch 的**查询**形态（裸列表、`-l`/`-r`/`-a`、`--show-current`、`-v
 
 | 标志 | 长选项 | 值 | 说明 |
 |------|------|-------|-------------|
-| | `<new_branch>` | 位置参数 | 创建指向 HEAD 或 `<commit_hash>` 的新分支 |
-| | `<commit_hash>` | 位置参数（需要 `new_branch`） | 新分支的基础提交 |
-| `-l` | `--list` | | 列出分支（未指定动作时默认） |
+| | `<new_branch>` | 位置参数 | 创建指向 HEAD 或 `<commit_hash>` 的新分支，或在列表模式（`-l` / `--list`）下作为首个通配符过滤模式 |
+| | `<commit_hash>` | 位置参数（需要 `new_branch`） | 新分支的基础提交，或在列表模式下作为第二个通配符过滤模式 |
+| | `<pattern>...` | 位置参数（配合 `-l`/`--list`） | 额外的 Git 风格通配符过滤模式（多模式取并集），按本地分支名（`feat/*`）、远程跟踪短名（`origin/*`）或远程 HEAD 符号名（`origin/HEAD`）匹配 |
+| `-l` | `--list` | `[<pattern>...]` | 列出分支（未指定动作时默认），可附加一个或多个位置通配符模式过滤 |
 | `-D` | `--delete-force` | `<name>` | 强制删除分支，即使未完全合并 |
 | `-d` | `--delete` | `<name>` | 安全删除分支（必须已完全合并） |
 | `-u` | `--set-upstream-to` | `<upstream> [<branch>]` | 为当前分支（或给出的 `<branch>`）设置 upstream。本地分支名会写入 `branch.<name>.remote=.` 与 `branch.<name>.merge=refs/heads/<upstream>`。把分支设成自己的 upstream 只警告、不写配置。 |

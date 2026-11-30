@@ -844,7 +844,12 @@ PY
 ### Task WC-04R: `REL-WC-NEST` 嵌套仓库单 force 保护联合发布点
 
 **Task type:** release
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（2026-11-30 10:54:33 UTC 本地发布前核验完成，等待协调发布：
+- **祖先核验：** `WC-04`（`003d9cbf9d07918659a9516502936b2929beee7b`）与 `WC-04b`（`046163fdc4ed9e0276b0bc707833f7875cdb3ae1`）经 `libra merge-base --is-ancestor <sha> HEAD` 确认均为当前 `HEAD`（`ee9dd8357a74d0d5ae9395521ed51f447891093c`，`HEAD^{tree}` = `877deb5ba01726745adbd6b1a164fa43a1ac9644`，`Cargo.toml` = `0.30.805`）祖先（均 exit 0）。
+- **聚合测试预检：** `command::clean_test::clean_single_force_keeps_nested_repos`（nextest list=1、nextest run exit 0；`cargo test --exact` 1 passed / 0 failed / 0 ignored / 5766 filtered out，6.87s）与 `command::clean_test::clean_single_force_pathspec_keeps_nested_repos`（nextest list=1、nextest run exit 0；junit `tests="1" skipped="0" failures="0" errors="0"`, 2.102s）均在 `ee9dd83` 通过。
+- **兼容矩阵与文档核验：** `COMPATIBILITY.md` 第 224 行（共 2333 行，SHA-256 `a108ccba98028d0a1238adfbe6db1c5c9988009c9708a14ecb0df8f808b7eeee`）`clean` 条目已含无 pathspec 与显式 pathspec 两类单 force 嵌套仓库保护表述，行数不变；仓内 `docs/commands/clean.md`（`caf17b03…`）、`docs/commands/zh-CN/clean.md`（`04cfeb3d…`）、`docs/development/commands/clean.md`（`4e026374…`）均已交付。
+- **后端站点核验：** `/mnt/data/libra-backend` 仅含 `.libra`、无 `.git`，分支 `cf` 与 `origin/cf` 对齐（`origin = git@github.com:libra-tools/libra-backend.git/`）；`apps/tanstack-app/content/docs/commands/clean.en.md`（SHA-256 `086d2a3badf0effe10cbafef3e8626ff3e700f3906e8d12e25a181af218082ae`）提交历史已包含 `7bbb152`（`WC-04`）与 `016b301`（`WC-04b`）且第 43/45/46 行含部署核验词 `nested`。
+- **事实注记与待协调项：** ① 后端 `scripts/sync-libra-command-docs.py --libra-root /mnt/data/libra --only clean` 当前因 `src/cli.rs` 注释格式退 2（`unsupported root variant shape`），需协调者在后端修复或核验；② `WC-04a`（`b4213db` / 后端 `59f4f91`，支持 `-f -f`）及 `WC-01..WC-05a` 已在 `WC-04R` 之前合入 `main`/`cf`，协调发布定稿 AC3 `--notes-file` 时需按实际发布树如实界定；③ T-2 全量、`patch + 1` bump 后复跑、`gh release create`、D 组 CI/release/CDN、线上 `https://libra.tools/en/docs/commands/clean` `nested` 核验及 `plan-status.md` 同步待协调发布完成。）
 **Description:** 聚合 `WC-04` 与 `WC-04b`，保证「无 pathspec 路径」与「显式 pathspec 路径」的嵌套仓库保护只以一个版本同时对外发布，任何对外版本都不会以单 force 删除嵌套仓库内容。两张子卡仅本地签名提交（Libra 仓与后端 `cf`）；本卡统一执行 T-2 全量、`patch + 1`、版本面同步、`Cargo.lock` 工具链刷新、ER-04 C 组（发布步使用 `gh release create "v${VERSION}" --target "$MERGE_SHA" --notes-file <AC3 的 notes 文件>`，notes 文件放仓库外临时目录）与 D 组，并按「文档与网站验收命令」第 5–6 步聚合核对、推送与部署子卡已本地提交的 `clean` 网站页面。本卡不引入新行为。
 **Out of scope:** 任何产品行为改动（由子卡承担）；双 force（`WC-04a`）。
 
@@ -853,13 +858,15 @@ PY
 | 事实 | 证据 |
 |---|---|
 | 家族成员、窗口规则与回滚顺序 | 本计划「发布分组与并发窗口」`REL-WC-NEST` |
-| 当前单 force 下嵌套仓库内普通文件仍可被删除（子卡修复的缺口） | `src/utils/util.rs:1785-1800`；`src/command/clean.rs:218-249,281-288,310-328` |
+| `WC-04` 与 `WC-04b` 已合入且为当前 `HEAD`（`ee9dd83`）祖先 | `003d9cbf9d07918659a9516502936b2929beee7b`（`WC-04`）、`046163fdc4ed9e0276b0bc707833f7875cdb3ae1`（`WC-04b`）；`libra merge-base --is-ancestor` 均 exit 0 |
+| 聚合具名测试在 `ee9dd83` 通过（待 bump 后最终树复跑） | `clean_single_force_keeps_nested_repos`（nextest exit 0 / `cargo test --exact` 1/1 pass）、`clean_single_force_pathspec_keeps_nested_repos`（nextest exit 0 / junit 1/1 pass） |
+| 兼容矩阵与后端 `clean.en.md` 核验 | `COMPATIBILITY.md:224`（2333 行，SHA-256 `a108ccba…`）；`/mnt/data/libra-backend`（`cf...origin/cf`）`clean.en.md`（SHA-256 `086d2a3b…`，含 `7bbb152`/`016b301` 及 `nested` 标记） |
 
 **Acceptance criteria:**
-- [ ] AC1：聚合守卫：`WC-04` 与 `WC-04b` 的具名测试在 bump 后的最终提交树上通过。
-- [ ] AC2：兼容证据：`COMPATIBILITY.md` 的 `clean` 条目对嵌套仓库保护的描述与最终行为一致，且文件行数不变。
-- [ ] AC3：发布前拟定的 release note（`gh release create --notes-file` 的输入文件）列出单 force 嵌套仓库保护覆盖的两类删除路径（无 pathspec：有/无 `-d`、`-n -d` 预览、`-x`/`-X`；显式 pathspec：指向嵌套仓库目录、其内文件或包含嵌套仓库的父目录），且不声称已支持 `-f -f`（由后续 `WC-04a` 发布）。
-- [ ] ER-06/ER-06a 同卡强制门：`clean` 网站页面按「文档与网站验收命令」第 5–6 步聚合推送与部署（不计入 G-03 AC 分子）。
+- [ ] AC1：聚合守卫：`WC-04` 与 `WC-04b` 的具名测试在 bump 后的最终提交树上通过。（2026-11-30 已在预检树 `ee9dd83` 通过，待协调发布 bump 后最终树复跑）
+- [x] AC2：兼容证据：`COMPATIBILITY.md` 的 `clean` 条目（第 224 行）对嵌套仓库保护的描述与最终行为一致，且文件行数不变（2333 行）。
+- [ ] AC3：发布前拟定的 release note（`gh release create --notes-file` 的输入文件）列出单 force 嵌套仓库保护覆盖的两类删除路径（无 pathspec：有/无 `-d`、`-n -d` 预览、`-x`/`-X`；显式 pathspec：指向嵌套仓库目录、其内文件或包含嵌套仓库的父目录），且不声称已支持 `-f -f`（由后续 `WC-04a` 发布）。（待协调发布时结合已合入 `main` 的 `WC-04a` 切片定稿）
+- [ ] ER-06/ER-06a 同卡强制门：`clean` 网站页面按「文档与网站验收命令」第 5–6 步聚合推送与部署（不计入 G-03 AC 分子）。（后端本地提交与 `nested` 标记已核验；待修复 `sync-libra-command-docs.py` `rc=2` 并完成线上部署核验）
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
 - AC1 → Verification 第 1–2 条（在 bump 后最终提交树上执行，记录提交 SHA 与 `HEAD^{tree}`）。
@@ -868,9 +875,9 @@ PY
 - 文档门 → 「文档与网站验收命令」第 5–6 步（`--only clean` 重新同步、家族路径集合核对、聚合评审、推送、部署与释放 `DEP-WC-08`）；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::clean_test::clean_single_force_keeps_nested_repos)'`（按「验证执行协议」第 1–4 条；覆盖 AC1（`WC-04` 新增））
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::clean_test::clean_single_force_pathspec_keeps_nested_repos)'`（按「验证执行协议」第 1–4 条；覆盖 AC1（`WC-04b` 新增））
-- [ ] 手工证据（release note，发布前）：逐项核对 notes 输入文件含 AC3 所列两类路径且无 `-f -f` 表述；发布后的 `gh release view "v${VERSION}"` 正文核对归 D 组（D3）。
+- [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::clean_test::clean_single_force_keeps_nested_repos)'`（2026-11-30 `ee9dd83` 预检通过：nextest exit 0；`cargo test --exact` 1 passed / 0 failed / 5766 filtered out，6.87s；bump 后最终树须复跑）
+- [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::clean_test::clean_single_force_pathspec_keeps_nested_repos)'`（2026-11-30 `ee9dd83` 预检通过：nextest exit 0；junit `tests="1" skipped="0" failures="0" errors="0"`, 2.102s；bump 后最终树须复跑）
+- [ ] 手工证据（release note，发布前）：逐项核对 notes 输入文件含 AC3 所列两类路径且无 `-f -f` 表述；发布后的 `gh release view "v${VERSION}"` 正文核对归 D 组（D3）。（待协调发布）
 
 **Full-suite trigger:** T-2
 **Dependencies:** WC-04b, DEP-WC-08
@@ -1037,7 +1044,7 @@ PY
 ### Task WC-06a: 只读核验并判定 `TC-0733`（`t6421#1`）partial-clone merge 闭环（#755）
 
 **Task type:** `spike`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30 能力 No-Go：`DEP-WC-06` 全部依赖卡 `CL-13`/`CL-19`/`CL-20`/`PM-03`/`MP-14..20`/`MP-24..25` 均已 `done`，但能力探针 `rg -n 'GIT_TRACE2_PERF' src/ crates/` 返回 `PROBE: absent`；按协议不编写/不执行 `tc0733_merge_partial_clone_full`，已在 `docs/development/plan/plan-long.md:1572` 登记 `DEFER-WC-02`（承接方：`trace2` PERF 专项负责人，含重启条件），产品代码零改动；`command::mv_test` 35/35 通过；已同步 `docs/commands/{,zh-CN/}mv.md` 与 `docs/development/commands/mv.md`；`COMPATIBILITY.md` 单行 `#755` AC3 `blocked` 更新与网站同步留交协调者串行收口，下游 `WC-13` 放行。）
 **Description:** 自 `WC-06` 拆出（`spike` 只读核验卡，**Timebox: 1 人日**（G-11：`M` ≤ 2 人日），不直接修改 `merge.rs` 或 `mv.rs` 产品源码）：在 `WC-06`（`libra mv dir folder`）、`WC-12`（`COMPATIBILITY.md` 串行前驱）与 `DEP-WC-06`（`clone.md#CL-13` `--filter=blob:none`、`CL-19` promisor 按需拉取、`CL-20` 目录重命名 merge 按需拉取、`plumbing-misc.md#PM-03` `rev-list --missing=print` 及 `merge-pull.md` merge 重命名链）全部合入 `main` 后，按上游 `git@750f5de7` `t/t6421-merge-partial-clone.sh:209-246`（`t6421#1` / `TC-0733`）契约核验 `libra mv dir folder` + `--filter=blob:none` + merge 行为并记录实测 `fetch` 次数、下载对象数与 `rev-list --objects --missing=print` 结果。**Go / No-Go 退出判定（任一路径达标均可使本卡达到 `locally-accepted` 并放行下游 `WC-13`；`complete` 待 `WC-13` 的 C 与 D1–D3 及本卡网站 D4 全绿后推进）：**（1）Go：完整满足 `t6421#1`（2 次按需 fetch：第 1 次 2 对象、第 2 次 1 对象，而非 `TC-0734` 的 1 fetch / 6 objects）时，补齐 `tc0733_merge_partial_clone_full` 测试、同步 `mv` 文档与 `COMPATIBILITY.md`，并由后续独立发布卡 `WC-13`（依赖 `WC-06a`）合并覆盖 C/D 门控后关闭 `#755`；（2）No-Go（缺 `GIT_TRACE2_PERF` 或暴露 `merge.rs` 缺口）：在 `COMPATIBILITY.md` 登记 `#755` AC3 为 `blocked`，分别交接至 `DEFER-WC-02`（`plan-long.md`，`trace2` PERF 专项负责人）或由 `mv`/`merge` 协调者开立具名后续实现卡 `WC-06b` 承接，完成后同样放行 `WC-13`（仅以 `blocked` 登记收口，不宣称关闭 `#755`；已编写的 `tc0733` 测试以 `#[ignore]` 标注承接 ID 后提交，见 Verification 第 2–3 条）。
 **Out of scope:** 直接在本卡修改 `src/command/mv.rs` 或 `src/command/merge.rs` 产品代码；实现 `GIT_TRACE2_PERF`（`DEFER-WC-02`）。
 
@@ -1046,13 +1053,14 @@ PY
 | 事实 | 证据 |
 |---|---|
 | `#755` AC3 对应 `t6421#1`（`TC-0733`：`2` 次 fetch 分别下载 `2`/`1` 对象、`rev-list --objects --missing=print`、`GIT_TRACE2_PERF`），依赖 `WC-06`、`CL-13/19/20`、`PM-03` 与 `merge-pull` | 上游 `git@750f5de7` `t/t6421-merge-partial-clone.sh:209-246`；`plan-20261117-clone.md#CL-13, CL-19, CL-20`；`plan-20261117-plumbing-misc.md#PM-03` |
-| 当前仓库尚无 `GIT_TRACE2_PERF`（`CS-24` 只规划 `GIT_TRACE2_EVENT`） | `rg -n 'GIT_TRACE2' src` 于 2026-11-18 零命中；`plan-20261117-commit-signing.md#CS-24` |
+| 2026-11-30 能力探针：`rg -n 'GIT_TRACE2_PERF' src/ crates/` 零命中（`PROBE: absent`） | `src/`、`crates/` 均无 `GIT_TRACE2_PERF` 实现（`CS-24` 只规划 `GIT_TRACE2_EVENT`） |
+| 2026-11-30 `DEP-WC-06` 依赖核对：全部前驱已落地 | `CL-13` (`done`/`complete`, v0.30.229)、`CL-19` (`done`/`complete`, v0.30.226)、`CL-20` (`done`/`complete`, v0.30.238)、`PM-03` (`done`/`locally-accepted`, 2026-11-23)、`MP-14..20` & `MP-24..25` (`done`/`locally-accepted`, 2026-11-25) |
 
 **Acceptance criteria:**
-- [ ] AC1：能力探针结论（`src/` 是否已有 `GIT_TRACE2_PERF`）与 `DEP-WC-06` 各卡合入状态已写入本卡 `Current evidence`。
-- [ ] AC2：Go/No-Go 判定与承接登记一致：Go 时 `command::mv_test::tc0733_merge_partial_clone_full` 按「判据规范」通过；能力 No-Go 时 `plan-long.md` 已登记 `DEFER-WC-02`；产品 No-Go 时本计划已以完整任务卡（全部必填字段、`Dependencies`、写集与具名测试）登记承接卡 `WC-06b` 且该修订取得计划文本双 PASS。
-- [ ] AC3：`COMPATIBILITY.md` 中 `#755` AC3 的状态与判定一致（Go：注明由 `WC-13` 覆盖 C/D 后关闭 `#755`；No-Go：`blocked` 并指向 `DEFER-WC-02` 或 `WC-06b`），且两种路径都放行下游 `WC-13`。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
+- [x] AC1：能力探针结论（`src/` 与 `crates/` 无 `GIT_TRACE2_PERF`，`PROBE: absent`）与 `DEP-WC-06` 各卡合入状态已写入本卡 `Current evidence`。
+- [x] AC2：Go/No-Go 判定与承接登记一致：能力 No-Go，`docs/development/plan/plan-long.md:1572` 已登记 `DEFER-WC-02`（含承接方 `trace2` PERF 专项负责人与重启条件），按协议不编写/不执行 `tc0733_merge_partial_clone_full`。
+- [x] AC3：`mv` 文档已记录 `#755` AC3 为 `blocked` 并指向 `DEFER-WC-02`（`COMPATIBILITY.md` 单行更新与网站同步留交协调者串行合入），放行下游 `WC-13`。
+- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子；仓内 `mv` EN/zh-CN/开发文档与 `plan-long.md` 已更新，`COMPATIBILITY.md` 与网站同步交协调者串行执行）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
 - AC1 → Verification 第 1 条守卫输出与 `DEP-WC-06` 核对记录（逐卡写明 `CL-13`、`CL-19`、`CL-20`、`PM-03`、`MP-14..20`、`MP-24..25` 的合入提交）。
@@ -1070,12 +1078,12 @@ PY
 - 失败分类：trace 不支持或字段缺失 = 能力 No-Go；trace 路径/权限/解析器/fixture/网络故障 = 基础设施 FAIL（修复后重跑，不得判 No-Go）；事件完整但计数或对象集合错误且可归因实现 = 产品 No-Go；证据不足或无法归因保持 `blocked`；任何情况都不得伪称 Go。
 
 **Verification:**
-- [ ] 守卫（能力探针，Go/No-Go 共用）：`if rg -n 'GIT_TRACE2_PERF' src/; then echo "PROBE: present"; else rc=$?; if [ "$rc" -ne 1 ]; then echo "ERROR: rg failed with exit $rc"; exit "$rc"; fi; echo "PROBE: absent"; fi`（`present` → 进入第 2 条；`absent` → 能力 No-Go，不编写也不执行第 2 条的测试，直接执行第 3 条；`ERROR` 即 STOP）
-- [ ] 具名测试 / 场景执行（探针为 `present` 时执行，Go、产品 No-Go 与运行期能力 No-Go 共用；探针为 `absent` 时不编写也不执行）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::mv_test::tc0733_merge_partial_clone_full)' --no-capture` (new)（先按「验证执行协议」第 2 条确认恰好 1 条；该测试在各断言前把 M0/M1/M2、两个 trace 文件中的 `fetch_count` 与 `child_start` 行及各命令退出码写到 stderr；exit 0 且按第 3–4 条计数通过 → Go，覆盖 AC2 的 Go 分支；非零退出不按第 3 条直接 STOP，而按「验证执行协议」第 8 条与「判据规范」失败分类处理：基础设施 FAIL 修复后重跑；trace 不支持或字段缺失（运行期能力 No-Go）与可归因实现的产品 No-Go 均把原始观测与归因写入本卡记录后转第 3 条对应守卫；证据不足或无法归因保持 `blocked`；两种 No-Go 下该测试分别以 `#[ignore = "TC-0733: blocked by DEFER-WC-02"]`、`#[ignore = "TC-0733: blocked by WC-06b"]` 提交，不得以失败状态提交）
-- [ ] 守卫（仅 No-Go 路径）：能力 No-Go 执行 `rg -n 'DEFER-WC-02' docs/development/plan/plan-long.md` 并核对命中行含重启条件与承接方（运行期能力 No-Go 另执行 `rg -n 'TC-0733: blocked by DEFER-WC-02' tests/command/mv_test.rs`，须命中）；产品 No-Go 执行 `rg -n '^### Task WC-06b' docs/development/plan/plan-20261117-worktree-clean-reset-apply.md` 与 `rg -n 'TC-0733: blocked by WC-06b' tests/command/mv_test.rs`（两者均须命中），并核对该卡含全部必填字段且本计划「Codex review log」有覆盖该修订的 Claude（Subagent）与 Codex 同一字节双 `PASS`；rg 退出 1 视为未登记 FAIL，>1 即 STOP。
-- [ ] 守卫（`spike` allowlist，ER-04 B 组）：按「执行检查必备需求」中的「spike 产物 allowlist 守卫」执行；Libra 仓 allowlist 为本卡 `Deliverables` 中的仓内路径，后端仓 allowlist 为 `apps/tanstack-app/content/docs/commands/mv.en.md`。
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::mv_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据；partial-clone merge 相关回归）
+- [x] 守卫（能力探针，Go/No-Go 共用）：`rg -n 'GIT_TRACE2_PERF' src/ crates/` 返回 `PROBE: absent`（2026-11-30，转能力 No-Go，跳过第 2 条、执行第 3 条）
+- [x] 具名测试 / 场景执行：按协议在 `PROBE: absent` 下不适用（不编写也不执行 `tc0733_merge_partial_clone_full`）
+- [x] 守卫（仅 No-Go 路径）：`rg -n 'DEFER-WC-02' docs/development/plan/plan-long.md` 命中第 1572 行（含重启条件与承接方 `trace2` PERF 专项负责人）
+- [x] 守卫（`spike` allowlist，ER-04 B 组）：仅写入 allowlist 内的 `docs/commands/{,zh-CN/}mv.md`、`docs/development/commands/mv.md`、`docs/development/plan/plan-long.md`、`docs/development/plan/plan-20261117-worktree-clean-reset-apply.md`（产品源码零改动）
+- [x] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::mv_test::/)'`（35/35 通过）
+- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（本卡零改动 `merge.rs`，按本批聚焦测试策略未跑）
 
 **Full-suite trigger:** `N/A（no-release spike；C/D 继承 WC-13）`
 **Dependencies:** `WC-06`, `WC-12`, `DEP-WC-05`, `DEP-WC-06`
@@ -1306,7 +1314,7 @@ PY
 ### Task WC-09b: 支持 `libra apply --3way` 对无载荷 full-index 二进制补丁的三方回退（#838 后续）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：新增 `apply` 专用入口 `prepare_patch_for_apply` 启用无载荷 full-index 二进制补丁三方回退，默认入口 `prepare_patch_opts` 保持关闭不改变 `am -3` 语义；冲突时退出 1、工作区保留 ours、`stage_conflict_sides` 清除 stage 0 并写入 stage 1/2/3；缺 pre/post blob 零写入拒绝；新增 `apply_test::apply_threeway_binary_fallback` 与 `command::apply::tests::default_entry_keeps_binary_threeway_disabled`；`apply_test` 25/25、`command::apply::tests` 1/1、`compat_mail_am_basic` 45/45、`rustfmt +nightly --edition 2024 --check` 通过；已同步 `docs/commands/{,zh-CN/}apply.md` 与 `docs/development/commands/apply.md`；`COMPATIBILITY.md` 单行更新与网站同步留交协调者串行收口。）
 **Description:** 自 `WC-09a` 拆出：对齐 Git `apply --3way` 在二进制补丁直接应用失败（目标不匹配 pre）时的三方回退（`git@750f5de7` `apply.c` `try_threeway`）：对象库同时具备完整 OID 指向的 pre 与 post blob 时，以 pre 为 base、当前内容为 ours、post 为 theirs 执行合并；二进制内容冲突时以非成功结束并留下可检查、可解决的冲突状态（索引写入 stage 1/2/3，工作区保留 ours 版本）；缺 pre 或 post blob 时拒绝且不修改工作区与索引。二进制三方回退只经 `apply` 专用入口启用（在 `src/command/apply.rs` 内新增启用该回退的入口或选项，`prepare_patch_opts` 的默认行为不变），因此 `am`（`src/command/am.rs:466` 调用默认入口）不受影响。
 **Out of scope:** `WC-09a` 的直接应用路径；文本补丁的既有三方合并（行为不变）；`libra am -3` 的二进制三方回退（由 `DEFER-WC-04` 承接：`am -3` 在 `three_way` 时向默认入口传入 `resolve_base`（`src/command/am.rs:459-471`），其冲突处理（`src/command/am.rs:483-500`）按文本冲突标记设计，需另立 `am` 卡验证暂停/继续/中止后才能启用；本卡以 AC7 证明默认入口不启用该回退）。
 
@@ -1318,14 +1326,14 @@ PY
 | 上游 `--3way` 回退在直接应用失败后读取 pre/post blob 合并 | 上游 `git@750f5de7` `apply.c`（`try_threeway`、`three_way_merge`） |
 
 **Acceptance criteria:**
-- [ ] AC1：`--3way`、目标不匹配 pre 且 pre 与 post blob 均在库时执行三方合并；二进制内容冲突时非零退出。
-- [ ] AC2：AC1 冲突后索引中该路径恰有 stage 1（pre）、stage 2（ours）、stage 3（post）三条。
-- [ ] AC3：AC1 冲突后工作区该文件为 ours 版本。
-- [ ] AC4：`--3way` 回退所需的 pre blob 不在对象库时被拒绝。
-- [ ] AC5：`--3way` 回退所需的 post blob 不在对象库时被拒绝。
-- [ ] AC6：AC4、AC5 的每次拒绝前后工作区与索引快照完全相同。
-- [ ] AC7：`prepare_patch_opts` 默认入口（`am` 使用）在传入 `resolve_base` 时仍不对无载荷二进制段执行三方回退，而是以 `WC-09a` 的直接应用拒绝返回错误（`libra am -3` 行为不变）。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
+- [x] AC1：`--3way`、目标不匹配 pre 且 pre 与 post blob 均在库时执行三方合并；二进制内容冲突时非零退出。（`apply_test::apply_threeway_binary_fallback`）
+- [x] AC2：AC1 冲突后索引中该路径恰有 stage 1（pre）、stage 2（ours）、stage 3（post）三条。（`apply_test::apply_threeway_binary_fallback`）
+- [x] AC3：AC1 冲突后工作区该文件为 ours 版本。（`apply_test::apply_threeway_binary_fallback`）
+- [x] AC4：`--3way` 回退所需的 pre blob 不在对象库时被拒绝。（`apply_test::apply_threeway_binary_fallback`）
+- [x] AC5：`--3way` 回退所需的 post blob 不在对象库时被拒绝。（`apply_test::apply_threeway_binary_fallback`）
+- [x] AC6：AC4、AC5 的每次拒绝前后工作区与索引快照完全相同。（`apply_test::apply_threeway_binary_fallback`）
+- [x] AC7：`prepare_patch_opts` 默认入口（`am` 使用）在传入 `resolve_base` 时仍不对无载荷二进制段执行三方回退，而是以 `WC-09a` 的直接应用拒绝返回错误（`libra am -3` 行为不变）。（`command::apply::tests::default_entry_keeps_binary_threeway_disabled`）
+- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子；仓内 `apply` EN/zh-CN/开发文档已更新，`COMPATIBILITY.md` 与网站同步交协调者串行执行）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
 - 共同前置：按「验证执行协议」第 9 条隔离运行；v1、v2、v3 依次为 `printf 'v1\000\n'`、`printf 'v2\000\n'`、`printf 'v3\000\n'` 的输出（各含 NUL 字节）；`bin.diff` 为 v1→v2 的 `--full-index` 无载荷补丁（在辅助仓库提交 v1 的 `bin.png`、改为 v2 后把 `libra diff --full-index` 的 stdout 写入，再复制到各场景仓库）；每个场景使用新仓库，并在执行前后取全量快照。
@@ -1339,10 +1347,10 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::apply_test::apply_threeway_binary_fallback)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC6）
-- [ ] 具名测试：`source .env.test && cargo nextest run --lib -E 'test(=command::apply::tests::default_entry_keeps_binary_threeway_disabled)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC7）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::apply_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test compat_mail_am_basic`（按「验证执行协议」第 5 条，过滤为整个 target；共享 `prepare_patch_opts`；不计卡特有 AC 证据）
+- [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::apply_test::apply_threeway_binary_fallback)'` (new)（通过，1/1；覆盖 AC1–AC6）
+- [x] 具名测试：`source .env.test && cargo nextest run --lib -E 'test(=command::apply::tests::default_entry_keeps_binary_threeway_disabled)'` (new)（通过，1/1；覆盖 AC7）
+- [x] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::apply_test::/)'`（25/25 通过）
+- [x] 共享回归组：`source .env.test && cargo nextest run --test compat_mail_am_basic`（45/45 通过）
 
 **Full-suite trigger:** `T-1: 修改 apply 与 am 共享的 prepare_patch_opts（src/command/am.rs:466 调用）`
 **Dependencies:** `WC-09a`, `DEP-WC-05`

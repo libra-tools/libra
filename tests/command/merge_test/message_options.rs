@@ -388,3 +388,148 @@ fn merge_message_options_continue_accepts_a_file_override() {
         "-F must override the saved message while continuing a merge"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #977 (I977-01): truncated merge shortlog `(<N> commits)` + `  ...`
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn multi_commit_side_branch_repo(side_commits: usize) -> TempDir {
+    let repo = tempdir().expect("create multi-commit merge repo");
+    let path = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], path),
+        "init repo",
+    );
+    configure_identity_via_cli(path);
+    commit_file(path, "f.txt", "base\n", "init");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "left"], path),
+        "switch -c left",
+    );
+    for i in 1..=side_commits {
+        commit_file(path, "f.txt", &format!("left-{i}\n"), &format!("Left #{i}"));
+    }
+    assert_cli_success(&run_libra_command(&["switch", "main"], path), "switch main");
+    commit_file(path, "m.txt", "main\n", "Main change");
+    repo
+}
+
+#[test]
+fn merge_shortlog_scan_limit_error_is_stable() {
+    use libra::utils::error::{CliError, CliErrorCategory, StableErrorCode};
+
+    let code = StableErrorCode::MergeShortlogScanLimitExceeded;
+    assert_eq!(code.as_str(), "LBR-MERGE-001");
+    assert_eq!(code.category(), CliErrorCategory::Cli);
+    assert!(
+        code.description()
+            .contains("reduce the merge range and retry"),
+        "description must carry actionable guidance: {}",
+        code.description()
+    );
+
+    let err = CliError::fatal("merge shortlog scan exceeded maximum commit limit (100000)")
+        .with_stable_code(code)
+        .with_exit_code(128)
+        .with_hint("reduce the merge range and retry");
+    assert_eq!(err.exit_code(), 128);
+    assert_eq!(err.stable_code(), code);
+    let rendered = err.render_report();
+    assert!(
+        rendered.contains("Error-Code: LBR-MERGE-001"),
+        "rendered error must include LBR-MERGE-001:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Hint: reduce the merge range and retry"),
+        "rendered error must include fixed hint:\n{rendered}"
+    );
+    let json = err.render_json();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json).expect("JSON error envelope must parse");
+    assert_eq!(parsed["error_code"], "LBR-MERGE-001");
+    assert_eq!(parsed["category"], "cli");
+    assert_eq!(parsed["exit_code"], 128);
+    assert_eq!(
+        parsed["hints"],
+        serde_json::json!(["reduce the merge range and retry"])
+    );
+}
+
+#[test]
+fn merge_log_three_reports_commit_count() {
+    let repo = multi_commit_side_branch_repo(5);
+    let path = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["merge", "--log=3", "--no-ff", "-m", "Merge left", "left"],
+            path,
+        ),
+        "merge --log=3",
+    );
+    let msg = head_message(path);
+    assert!(
+        msg.lines().any(|line| line == "* left: (5 commits)"),
+        "expected `* left: (5 commits)` in:\n{msg}"
+    );
+}
+
+#[test]
+fn merge_log_three_ends_with_ellipsis() {
+    let repo = multi_commit_side_branch_repo(5);
+    let path = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["merge", "--log=3", "--no-ff", "-m", "Merge left", "left"],
+            path,
+        ),
+        "merge --log=3",
+    );
+    let msg = head_message(path);
+    let expected = "Merge left\n\n* left: (5 commits)\n  Left #5\n  Left #4\n  Left #3\n  ...";
+    assert_eq!(
+        msg, expected,
+        "truncated merge --log=3 message must match Git verbatim"
+    );
+}
+
+#[test]
+fn merge_log_config_truncates_with_count() {
+    let repo = multi_commit_side_branch_repo(3);
+    let path = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "merge.log", "2"], path),
+        "set merge.log=2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-ff", "left"], path),
+        "merge with merge.log=2",
+    );
+    let msg = head_message(path);
+    assert!(
+        msg.lines().any(|line| line == "* left: (3 commits)"),
+        "expected `* left: (3 commits)` in:\n{msg}"
+    );
+    assert_eq!(
+        msg.lines().last(),
+        Some("  ..."),
+        "expected trailing `  ...` in:\n{msg}"
+    );
+}
+
+#[test]
+fn merge_no_log_has_no_count_or_ellipsis() {
+    let repo = multi_commit_side_branch_repo(5);
+    let path = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["merge", "--no-log", "--no-ff", "-m", "Merge left", "left"],
+            path,
+        ),
+        "merge --no-log",
+    );
+    let msg = head_message(path);
+    assert_eq!(msg, "Merge left");
+    assert!(!msg.contains("* left"));
+    assert!(!msg.contains("commits)"));
+    assert!(!msg.contains("  ..."));
+}

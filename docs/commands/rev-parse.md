@@ -24,7 +24,7 @@ numeric reflog selectors (`main@{1}`, `HEAD@{0}`, or `@{1}` for the current
 branch), and `<tree-ish>:<path>`. It consumes the entire spec, so malformed
 suffixes cannot silently degrade to a different object. Reflog date selectors,
 `@{-N}`, `@{upstream}`/`@{push}`, and relative `./`/`../` tree paths remain
-unsupported and fail explicitly.
+unsupported and fail explicitly. The Git options `--all`, `--exclude`, `--exclude-hidden`, and `--git-path` are not supported yet: they are rejected as unresolvable revisions (exit 129). They are tracked in #947 and #1053. Without any `<SPEC>` and without a mode flag, Libra prints the `HEAD` object ID, whereas Git prints nothing (#1054).
 
 Index-path specs resolve the current worktree index: `:<path>` reads the
 stage-0 entry, `:<n>:<path>` (n = 0–3) reads that merge stage (`:0:p` ≡ `:p`),

@@ -87,7 +87,7 @@ merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD
 ## 消息与签名选项
 
 - `-F -`：从**标准输入**读取整条提交消息（Git 语义）。
-- `-S` / `--gpg-sign[=<keyid>]`：使用已配置的签名来源（仓库生成的 vault 密钥或导入密钥）强制签名，即使配置关闭签名；无法解锁该密钥时拒绝提交。可选 key id 仅为兼容 Git 而接受并忽略。与 `--no-gpg-sign` 同时使用时，最后一个标志生效。
+- `-S[<keyid>]` / `--gpg-sign[=<keyid>]`：使用已配置的签名来源（仓库生成的 vault 密钥或导入密钥）强制签名，即使配置关闭签名；无法解锁该密钥时拒绝提交。支持贴合形式 `-S<keyid>` 与 `--gpg-sign=<keyid>`；裸 `-S`/`--gpg-sign` 不吞并后续分离参数（`-S <path>` 将 `<path>` 保留为位置 pathspec）。当前阶段可选 key id 会被解析接受，签名仍使用仓库默认签名密钥。与 `--no-gpg-sign` 同时使用时，最后一个标志生效。
 - `--short`：打印短状态预览（`A  path`、`M  path` 等）；与 `--porcelain` 一样隐含 `--dry-run`，不会创建提交或改变 HEAD/index。
 - `-u[=<mode>]` / `--untracked-files[=<mode>]`：控制预览中的未跟踪路径：`no` 隐藏、`normal` 合并目录（默认）、`all` 列出每个文件；裸 `-u` 表示 `all`，无效模式会被拒绝。
 
@@ -549,7 +549,7 @@ cleanup 在该 fence 下重新核验精确候选 OID，并一直持有到 prune 
 - jj 没有带暂存的传统 `commit` 命令；`jj commit` 会完成 working copy commit
 - 支持 `--fixup` 和 `--squash`（autosquash 提交重组）
 - Vault signing 替代外部 keyring；`commit.gpgSign` 已生效，`user.signingkey` 仍由 vault 管理
-- 支持 `--cleanup=<mode>` 消息清理（`strip`/`whitespace`/`verbatim`/`scissors`/`default`），未给时回退到 `commit.cleanup` 配置；`commit.verbose` 配置可使 `-v` 成为默认
+- 支持 `--cleanup=<mode>` 消息清理（`default` / `whitespace` / `strip` / `verbatim` / `scissors`），未给时回退到 `commit.cleanup` 配置，再回退到 `default`（打开编辑器时等同 `strip`，不经编辑器时等同 `whitespace`）。`whitespace` 去除行尾空白、首尾空行并合并连续空行为一行，同时保留全部注释行；`strip` 在此基础上按 `core.commentChar`（经 local → global → system 级联读取，默认 `#`）删除注释行（`core.commentChar=auto` 尚未实现）。`commit.verbose` 配置可使 `-v` 成为默认
 - Change identity 仅写入 sidecar 投影（`change_identity`/`change_revision`）；Libra 不向 Git commit 写入 `change-id` header。已有 header 只用于导入兼容。
 - 其余仍不支持的交互选项以 `LBR-UNSUPPORTED-001` 拒绝（`-p`/`--patch`/`--interactive`，D15）。请先 `libra add <pathspec>` 再提交。
 

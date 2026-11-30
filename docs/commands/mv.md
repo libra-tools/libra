@@ -296,4 +296,6 @@ Note: jj does not have a dedicated mv command. File renames are detected automat
 
 mv renames a directory to a new nonexistent path.
 
+Partial-clone directory-rename merge end-to-end verification (`t6421#1` / `TC-0733`, #755 AC3) is currently `blocked` by `DEFER-WC-02` because `GIT_TRACE2_PERF` performance-trace output is not yet implemented; single-directory renaming (`libra mv dir folder`) works as documented above.
+
 Moving to a path whose parent traverses a symbolic link is refused with `LBR-CLI-003` and `destination is beyond a symbolic link`, leaving the index unchanged (also under `-f`).

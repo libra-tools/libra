@@ -4097,3 +4097,203 @@ fn urm08_branch_startpoint_resolution_error_is_fail_closed() {
     assert_cli_success(&upstream, "read upstream");
     assert_eq!(String::from_utf8_lossy(&upstream.stdout).trim(), "origin");
 }
+
+#[test]
+fn list_pattern() {
+    fn parse_branch_names(stdout: &[u8]) -> HashSet<String> {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                line.strip_prefix("* ")
+                    .or_else(|| line.strip_prefix("  "))
+                    .unwrap_or(line)
+                    .to_string()
+            })
+            .collect()
+    }
+
+    let repo = tempdir().expect("temp repo");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init repo");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tester"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], p),
+        "config user.email",
+    );
+
+    fs::write(p.join("f.txt"), "c1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add c1");
+    assert_cli_success(&run_libra_command(&["commit", "-m", "c1"], p), "commit c1");
+    let c1_out = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&c1_out, "rev-parse c1");
+    let c1 = String::from_utf8_lossy(&c1_out.stdout).trim().to_string();
+
+    fs::write(p.join("f.txt"), "c2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add c2");
+    assert_cli_success(&run_libra_command(&["commit", "-m", "c2"], p), "commit c2");
+
+    for name in ["feat/a", "feat/b", "fix/c"] {
+        assert_cli_success(
+            &run_libra_command(&["branch", name], p),
+            &format!("create {name}"),
+        );
+    }
+    assert_cli_success(
+        &run_libra_command(&["branch", "other", &c1], p),
+        "create other at c1",
+    );
+
+    // FR fixture: separate local remote repository fetched as origin.
+    let remote_repo = tempdir().expect("remote repo");
+    let rp = remote_repo.path();
+    assert_cli_success(&run_libra_command(&["init"], rp), "init remote");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tester"], rp),
+        "remote user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], rp),
+        "remote user.email",
+    );
+    fs::write(rp.join("r.txt"), "remote\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "r.txt"], rp), "remote add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "remote commit"], rp),
+        "remote commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", &rp.to_string_lossy()], p),
+        "remote add origin",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "origin"], p), "fetch origin");
+    // Drop the auto-populated remote HEAD symref so `branch -r` has only `{origin/main}`
+    // matching the BR-02 FR fixture precondition.
+    assert_cli_success(
+        &run_libra_command(&["remote", "set-head", "origin", "-d"], p),
+        "remote set-head origin -d",
+    );
+    let remotes_pre = run_libra_command(&["branch", "-r"], p);
+    assert_cli_success(&remotes_pre, "precondition branch -r");
+    assert_eq!(
+        parse_branch_names(&remotes_pre.stdout),
+        HashSet::from(["origin/main".to_string()])
+    );
+
+    // AC1: single wildcard pattern with --list.
+    let ac1 = run_libra_command(&["branch", "--list", "feat/*"], p);
+    assert_cli_success(&ac1, "AC1 branch --list feat/*");
+    assert_eq!(
+        parse_branch_names(&ac1.stdout),
+        HashSet::from(["feat/a".to_string(), "feat/b".to_string()])
+    );
+
+    // AC2: multiple wildcard patterns (union).
+    let ac2 = run_libra_command(&["branch", "--list", "feat/*", "fix/*"], p);
+    assert_cli_success(&ac2, "AC2 branch --list feat/* fix/*");
+    assert_eq!(
+        parse_branch_names(&ac2.stdout),
+        HashSet::from([
+            "feat/a".to_string(),
+            "feat/b".to_string(),
+            "fix/c".to_string()
+        ])
+    );
+
+    // AC3: -l alias matches --list byte-for-byte.
+    let ac3 = run_libra_command(&["branch", "-l", "feat/*"], p);
+    assert_cli_success(&ac3, "AC3 branch -l feat/*");
+    assert_eq!(ac3.stdout, ac1.stdout);
+
+    // AC4: --list -r matches remote-tracking branches.
+    let ac4 = run_libra_command(&["branch", "--list", "-r", "origin/*"], p);
+    assert_cli_success(&ac4, "AC4 branch --list -r origin/*");
+    assert_eq!(
+        parse_branch_names(&ac4.stdout),
+        HashSet::from(["origin/main".to_string()])
+    );
+
+    // AC5: --list -a matches both local and remote-tracking branches.
+    let ac5 = run_libra_command(&["branch", "--list", "-a", "*main"], p);
+    assert_cli_success(&ac5, "AC5 branch --list -a *main");
+    assert_eq!(
+        parse_branch_names(&ac5.stdout),
+        HashSet::from(["main".to_string(), "remotes/origin/main".to_string()])
+    );
+
+    // AC6: non-matching pattern produces empty stdout and exits 0.
+    let ac6 = run_libra_command(&["branch", "--list", "nomatch*"], p);
+    assert_cli_success(&ac6, "AC6 branch --list nomatch*");
+    assert!(
+        ac6.stdout.is_empty(),
+        "expected empty stdout, got: {}",
+        String::from_utf8_lossy(&ac6.stdout)
+    );
+
+    // AC7: without --list, positional arguments still create a branch at start-point.
+    assert_cli_success(
+        &run_libra_command(&["branch", "newb", "other"], p),
+        "AC7 branch newb other",
+    );
+    let rev_newb = run_libra_command(&["rev-parse", "newb"], p);
+    assert_cli_success(&rev_newb, "rev-parse newb");
+    let rev_other = run_libra_command(&["rev-parse", "other"], p);
+    assert_cli_success(&rev_other, "rev-parse other");
+    let newb_oid = String::from_utf8_lossy(&rev_newb.stdout).trim().to_string();
+    let other_oid = String::from_utf8_lossy(&rev_other.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(newb_oid.len(), 40);
+    assert!(newb_oid.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(newb_oid, other_oid);
+    assert_eq!(newb_oid, c1);
+
+    // AC8: repo T (t3203 shape) with --list -v 'branch*'.
+    let repo_t = tempdir().expect("repo T");
+    let pt = repo_t.path();
+    assert_cli_success(&run_libra_command(&["init"], pt), "init repo T");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tester"], pt),
+        "repo T user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], pt),
+        "repo T user.email",
+    );
+    fs::write(pt.join("a.txt"), "one\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], pt), "repo T add one");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one"], pt),
+        "repo T commit one",
+    );
+    let one_out = run_libra_command(&["rev-parse", "HEAD"], pt);
+    assert_cli_success(&one_out, "repo T rev-parse one");
+    let one_oid = String::from_utf8_lossy(&one_out.stdout).trim().to_string();
+
+    fs::write(pt.join("a.txt"), "two\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], pt), "repo T add two");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two"], pt),
+        "repo T commit two",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-one"], pt),
+        "create branch-one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-two", &one_oid], pt),
+        "create branch-two",
+    );
+
+    let ac8 = run_libra_command(&["branch", "--list", "-v", "branch*"], pt);
+    assert_cli_success(&ac8, "AC8 branch --list -v branch*");
+    let subjects: Vec<String> = String::from_utf8_lossy(&ac8.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().last().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(subjects, vec!["two".to_string(), "one".to_string()]);
+}

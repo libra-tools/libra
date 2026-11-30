@@ -343,3 +343,184 @@ fn ls_remote_json_reports_entries() {
         "expected refs/heads/main in entries: {json}"
     );
 }
+
+#[test]
+fn ls_remote_issue1044_defaults_single_remote() {
+    let remote = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let remote_path = remote.path().to_string_lossy().to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "upstream", &remote_path], local.path()),
+        "remote add upstream should succeed",
+    );
+
+    let output = run_libra_command(&["ls-remote"], local.path());
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit 0 when sole non-origin remote exists: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\trefs/heads/main"),
+        "expected refs/heads/main in stdout, got: {stdout}"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_prints_from_line() {
+    let remote = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let remote_path = remote.path().to_string_lossy().to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "upstream", &remote_path], local.path()),
+        "remote add upstream should succeed",
+    );
+
+    let output = run_libra_command(&["ls-remote"], local.path());
+    assert_cli_success(&output, "ls-remote with sole remote should succeed");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = format!("From {remote_path}");
+    assert_eq!(
+        stderr.trim(),
+        expected,
+        "expected exact From line on stderr, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_quiet_hides_from() {
+    let remote = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let remote_path = remote.path().to_string_lossy().to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "upstream", &remote_path], local.path()),
+        "remote add upstream should succeed",
+    );
+
+    let output = run_libra_command(&["--quiet", "ls-remote"], local.path());
+    assert_cli_success(&output, "ls-remote --quiet should succeed");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("From "),
+        "stderr must not contain 'From ' under --quiet, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_no_remote_exit_128() {
+    let local = create_committed_repo_via_cli();
+
+    let output = run_libra_command(&["ls-remote"], local.path());
+    assert_eq!(
+        output.status.code(),
+        Some(128),
+        "expected exit 128 when no remote is configured, got: {output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("fatal: No remote configured to list refs from."),
+        "expected git-compatible no-remote message, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_many_with_origin() {
+    let origin_repo = create_committed_repo_via_cli();
+    let upstream_repo = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let origin_path = origin_repo.path().to_string_lossy().to_string();
+    let upstream_path = upstream_repo.path().to_string_lossy().to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "upstream", &upstream_path], local.path()),
+        "remote add upstream should succeed",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", &origin_path], local.path()),
+        "remote add origin should succeed",
+    );
+
+    let output = run_libra_command(&["ls-remote"], local.path());
+    assert_cli_success(
+        &output,
+        "ls-remote should pick origin among multiple remotes",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.trim(),
+        format!("From {origin_path}"),
+        "expected From line for origin URL, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_explicit_repo_no_from() {
+    let remote = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let remote_path = remote.path().to_string_lossy().to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", &remote_path], local.path()),
+        "remote add origin should succeed",
+    );
+
+    let output = run_libra_command(&["ls-remote", "origin"], local.path());
+    assert_cli_success(&output, "ls-remote origin should succeed");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("From "),
+        "stderr must not contain 'From ' when repository is explicit, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_two_non_origin_exit_128() {
+    let first = create_committed_repo_via_cli();
+    let second = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let first_path = first.path().to_string_lossy().to_string();
+    let second_path = second.path().to_string_lossy().to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "alpha", &first_path], local.path()),
+        "remote add alpha should succeed",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "beta", &second_path], local.path()),
+        "remote add beta should succeed",
+    );
+
+    let output = run_libra_command(&["ls-remote"], local.path());
+    assert_eq!(
+        output.status.code(),
+        Some(128),
+        "expected exit 128 when multiple non-origin remotes exist, got: {output:?}"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_json_omits_from() {
+    let remote = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let remote_path = remote.path().to_string_lossy().to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "upstream", &remote_path], local.path()),
+        "remote add upstream should succeed",
+    );
+
+    let output = run_libra_command(&["--json", "ls-remote"], local.path());
+    assert_cli_success(&output, "--json ls-remote should succeed");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("From "),
+        "stderr must not contain 'From ' under --json, got: {stderr:?}"
+    );
+    let json = parse_json_stdout(&output);
+    assert_eq!(json["data"]["remote"], "upstream");
+}

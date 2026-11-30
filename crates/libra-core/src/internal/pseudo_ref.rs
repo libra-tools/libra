@@ -364,14 +364,13 @@ impl WorktreePseudoRefs {
     /// (§C.5, which defines it as "advertised heads/merge candidates").
     ///
     /// Git resolves the name to the first line whose not-for-merge field is
-    /// empty. Libra's fetch marks EVERY line `not-for-merge` on purpose —
-    /// `fetch` never designates a merge target here, `pull` does
-    /// (`command/fetch.rs::format_fetch_head`) — so that rule alone would make
-    /// this projection answer `None` for every file this repository can
-    /// produce. It therefore prefers a mergeable line when one exists (a
-    /// future writer, or a file written by another tool) and otherwise falls
+    /// empty. Libra's `fetch` writes mergeable lines (`<oid>\t\t<desc>`) for
+    /// explicit command-line refspecs and marks configured refspecs, `--all`
+    /// expansions, and followed tags `not-for-merge`
+    /// (`command/fetch.rs::format_fetch_head`). This projection therefore
+    /// prefers the first mergeable line when one exists and otherwise falls
     /// back to the first ADVERTISED head, which is the other half of §C.5's
-    /// definition and the only useful answer for Libra's own files.
+    /// definition and keeps `--all` / configured-refspec files resolvable.
     fn fetch_head(&self) -> Result<Option<ResolvedPseudoRef>, String> {
         let path = self.gitdir()?.join("FETCH_HEAD");
         let contents = match std::fs::read_to_string(&path) {
@@ -1213,5 +1212,63 @@ mod tests {
         assert_eq!(PseudoRef::parse("AUTO_MERGE"), Some(PseudoRef::AutoMerge));
         // Case-sensitive, as Git is.
         assert_eq!(PseudoRef::parse("merge_head"), None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn fetch_head_prefers_mergeable_line() {
+        let repo = tempfile::tempdir().expect("repo");
+        let _cd = crate::utils::test::ChangeDirGuard::new(repo.path());
+        crate::utils::test::setup_with_new_libra_in(repo.path()).await;
+
+        let fetch_head = repo
+            .path()
+            .join(crate::utils::util::ROOT_DIR)
+            .join("FETCH_HEAD");
+        std::fs::write(
+            &fetch_head,
+            concat!(
+                "1111111111111111111111111111111111111111\tnot-for-merge\tbranch 'main' of origin\n",
+                "2222222222222222222222222222222222222222\t\tbranch 'left' of .\n",
+                "3333333333333333333333333333333333333333\tnot-for-merge\ttag 'v1.0' of .\n",
+            ),
+        )
+        .expect("write FETCH_HEAD");
+
+        let resolved = WorktreePseudoRefs::new(WorktreeScope::Main)
+            .resolve(PseudoRef::FetchHead)
+            .await
+            .expect("resolve FETCH_HEAD")
+            .expect("mergeable row should resolve");
+        assert_eq!(resolved.oid, "2222222222222222222222222222222222222222");
+        assert_eq!(resolved.source, "FETCH_HEAD");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn fetch_head_falls_back_to_advertised_head() {
+        let repo = tempfile::tempdir().expect("repo");
+        let _cd = crate::utils::test::ChangeDirGuard::new(repo.path());
+        crate::utils::test::setup_with_new_libra_in(repo.path()).await;
+
+        let fetch_head = repo
+            .path()
+            .join(crate::utils::util::ROOT_DIR)
+            .join("FETCH_HEAD");
+        std::fs::write(
+            &fetch_head,
+            concat!(
+                "4444444444444444444444444444444444444444\tnot-for-merge\tbranch 'main' of origin\n",
+                "5555555555555555555555555555555555555555\tnot-for-merge\tbranch 'dev' of origin\n",
+            ),
+        )
+        .expect("write FETCH_HEAD");
+
+        let resolved = WorktreePseudoRefs::new(WorktreeScope::Main)
+            .resolve(PseudoRef::FetchHead)
+            .await
+            .expect("resolve FETCH_HEAD")
+            .expect("fallback advertised head should resolve");
+        assert_eq!(resolved.oid, "4444444444444444444444444444444444444444");
     }
 }

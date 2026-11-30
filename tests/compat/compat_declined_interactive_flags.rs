@@ -162,7 +162,7 @@ fn help_does_not_advertise_declined_flags() {
                 "{command} --help must not advertise --auto-advance"
             );
         }
-        if command != "stash" && command != "add" && command != "reset" {
+        if command != "stash" && command != "add" && command != "reset" && command != "restore" {
             assert!(
                 !text.contains("--patch") && !text.contains(" -p,"),
                 "{command} --help must not advertise -p/--patch: {text}"

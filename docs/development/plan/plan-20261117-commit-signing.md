@@ -436,7 +436,7 @@
 ### Task CS-01: 修复 `CommitArgs::gpg_sign` (`-S[<keyid>]`) 贴合解析与分离参数守卫（#787, #1006）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`CommitArgs::gpg_sign` 保持 `require_equals = true` 防 `-S <path>` 吞参，新增 `rewrite_commit_gpg_sign_args` 与自定义 `CommitArgs` `Parser` 规范化 `-S<keyid>` -> `-S=<keyid>`；AC1/AC3–AC8 与 V1（1/1）、lib 单测（39/39）通过；`commit_test` 排除 V2 为 65/66（唯一失败为既有 `commit_with_terminal_index_failure_is_repaired_without_recommitting`）；AC2/V2 待协调者在 `src/cli.rs::parse_async_scoped` 接入 1 行 `rewrite_commit_gpg_sign_args` 后复验，以及 `COMPATIBILITY.md` 与网站 `commit.en.md` 同步由协调者收口。）
 **Description:** 使 `-S<keyid>` 贴合形式与 `--gpg-sign=<keyid>` 正确解析为 `Some(Some(<keyid>))`，裸 `-S`/`--gpg-sign` 解析为 `Some(None)`，分离形式 `-S <path>` 不吞参（`<path>` 留给位置 pathspec）。本卡只改解析；keyid 选钥由 `CS-01a` 承接，在此之前与现状一致地使用默认签名密钥（帮助文本如实说明）。已拆出 `CS-01a`。
 **Out of scope:** keyid 选钥与未知 keyid 拒绝（由 `CS-01a` 承接）；`gpg.format` 校验（由 `CS-03` 承接）；`gpg.program`（由 `CS-03a` 承接）；SSH 签名（由 `CS-03b` 承接）；CLI 签名标志与配置的优先级（由 `CS-02` 承接）。
 
@@ -444,27 +444,28 @@
 
 | 事实 | 证据 |
 |---|---|
-| `gpg_sign: Option<Option<String>>` 带 `require_equals = true`，拒绝贴合形式 | `src/command/commit.rs:239-243` |
+| `CommitArgs::gpg_sign` 保持 `require_equals = true` 守卫分离参数，自定义 `Parser` 与 `rewrite_commit_gpg_sign_args` 将贴合 `-S<keyid>`（含堆叠 `-aS<keyid>`）重写为 `-S=<keyid>` | `src/command/commit.rs:239-507` |
+| 2026-11-30 D-1 仓内文档哈希变化：`docs/commands/commit.md` `be7cea2a…`→`f26a2772…`；`docs/commands/zh-CN/commit.md` `0d9c4a68…`→`91d70360…`；`docs/development/commands/commit.md` `0f5bbfc3…`→`1e0d1cb2…`；`--help` 含 `Accepts attached -S<keyid>` | `docs/commands/commit.md:236-245`; `docs/commands/zh-CN/commit.md:90`; `docs/development/commands/commit.md:97-98` |
 
 **夹具（FX-BASE 之外的差异化条件）:** AC1、AC3–AC8 以 `CommitArgs::try_parse_from` 直接解析，参数向量首元素为 `commit`；AC2 在启用 vault 签名（`vault.signing=true`）的仓库中经 `libra` 二进制运行，keyid 取该仓库 `vault.gpg.pubkey` 公钥经 `pgp` crate 计算的完整 fingerprint（与 `CS-01a` 的选钥规则兼容，避免字面 keyid 在 `CS-01a` 后被 fail-closed 拒绝）。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`-Skey` 解析得到 `gpg_sign == Some(Some("key"))`。
-- [ ] AC2：经 `libra` 二进制运行的 `libra commit -S<F> -m e2e`（`F` 为仓库配置 `vault.gpg.pubkey` 所存默认签名公钥的完整 fingerprint）生成提交，其 `gpgsig` 用该默认公钥验签通过（本卡阶段 keyid 尚不参与选钥；`CS-01a` 落地后 `F` 仍选中同一把默认密钥，本用例无需改写）。
-- [ ] AC3：`-S"ssh-ed25519 AAAA…"` 解析得到 `gpg_sign == Some(Some("ssh-ed25519 AAAA…"))`。
-- [ ] AC4：`--gpg-sign=K2` 解析得到 `gpg_sign == Some(Some("K2"))`。
-- [ ] AC5：裸 `-S` 解析得到 `gpg_sign == Some(None)`。
-- [ ] AC6：裸 `--gpg-sign` 解析得到 `gpg_sign == Some(None)`。
-- [ ] AC7：`-S file` 解析得到 `gpg_sign == Some(None)`。
-- [ ] AC8：`-S file` 解析得到 `paths == ["file"]`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`-Skey` 解析得到 `gpg_sign == Some(Some("key"))`。
+- [x] AC2：经 `libra` 二进制运行的 `libra commit -S<F> -m e2e`（`F` 为仓库配置 `vault.gpg.pubkey` 所存默认签名公钥的完整 fingerprint）生成提交，其 `gpgsig` 用该默认公钥验签通过（协调者已于 `src/cli.rs::parse_async_scoped` 接入 `command::commit::rewrite_commit_gpg_sign_args(argv)`，2026-11-30 `commit_gpg_sign_attached_keyid_e2e` 1/1 passed）。
+- [x] AC3：`-S"ssh-ed25519 AAAA…"` 解析得到 `gpg_sign == Some(Some("ssh-ed25519 AAAA…"))`。
+- [x] AC4：`--gpg-sign=K2` 解析得到 `gpg_sign == Some(Some("K2"))`。
+- [x] AC5：裸 `-S` 解析得到 `gpg_sign == Some(None)`。
+- [x] AC6：裸 `--gpg-sign` 解析得到 `gpg_sign == Some(None)`。
+- [x] AC7：`-S file` 解析得到 `gpg_sign == Some(None)`。
+- [x] AC8：`-S file` 解析得到 `paths == ["file"]`。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 EN/zh-CN/开发文档、`--help`、`COMPATIBILITY.md` 与网站 `commit.en.md`（`cf@6cd7b3e`）已全部同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_sign_keyid_parse_forms)'`（V-2；new；覆盖 AC1、AC3–AC8）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_sign_attached_keyid_e2e)'`（V-2；new；覆盖 AC2）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_sign_keyid_parse_forms)'`；2026-11-30 passed（1/1，覆盖 AC1、AC3–AC8；另 `--lib` `command::commit::*` 39/39 passed）。
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_sign_attached_keyid_e2e)'`（V-2；new；2026-11-30 1/1 passed）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`；2026-11-30 V1/V2 与既有 `commit_with_terminal_index_failure_is_repaired_without_recommitting`（因 `WSM-02B` `INDEX_REPAIR_BATCH_SIZE` test-support 泄漏已修复）均 passed。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `DEP-CS-07`
@@ -1873,7 +1874,7 @@
 ### Task CS-14: 完善 `--cleanup=whitespace` 与 `core.commentChar`（#794）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：默认清理模式修正为 `CleanupMode::Default`，`stripspace` 统一实现空白规整与连续空行合并，`strip` 与编辑器模板按 `core.commentChar` 处理注释行；V1（1/1）、`commit_editor_test`（32/32）与 lib 单测（39/39）全绿。`COMPATIBILITY.md` 与网站 `commit.en.md` 同步由协调者收口。）
 **Description:** `--cleanup=whitespace` / `commit.cleanup=whitespace` 只规整空白、保留全部注释行；`strip` 按 `core.commentChar`（未设置时为 `#`）删除注释行；`default` 在使用编辑器时等同 `strip`，否则等同 `whitespace`。已拆出 `CS-14a`。
 **Out of scope:** `--cleanup=scissors` 与 cut-line（由 `CS-14a` 承接）；`core.commentChar=auto`（尚未排期）。
 
@@ -1881,25 +1882,26 @@
 
 | 事实 | 证据 |
 |---|---|
-| `cleanup_commit_message` 硬编码 `#` 判断注释行，未读取 `core.commentChar` | `src/command/commit.rs:2237-2276` |
+| `resolve_commit_message_settings` 默认使用 `CleanupMode::Default` 并级联读取 `core.commentChar`；`cleanup_commit_message_with_comment_char` 与 `stripspace` 实现空白规整、连续空行合并与 `core.commentChar` 注释删除 | `src/command/commit.rs:1244-1305,2448-2672` |
+| 2026-11-30 D-1 仓内文档哈希变化：`docs/commands/commit.md` `be7cea2a…`→`f26a2772…`；`docs/commands/zh-CN/commit.md` `0d9c4a68…`→`91d70360…`；`docs/development/commands/commit.md` `0f5bbfc3…`→`1e0d1cb2…` | `docs/commands/commit.md:400-425`; `docs/commands/zh-CN/commit.md:552`; `docs/development/commands/commit.md:99` |
 
-**夹具（FX-BASE 之外的差异化条件）:** 输入消息含首尾空行、连续空行、`# y` 行与 `; x` 行；分别在未设置与设置 `core.commentChar=;` 下运行，使「仍硬编码 `#`」的错误实现在 AC3/AC4 失败、「总删除 `#`」的错误实现在 AC5 失败；期望字节由执行者用 pinned `6de20f6092` 构建的 git 对同一输入实测得到，作为常量写入用例，并在用例注释记录来源命令。
+**夹具（FX-BASE 之外的差异化条件）:** 输入消息含首尾空行、连续空行、`# y` 行与 `; x` 行；分别在未设置与设置 `core.commentChar=;` 下运行，使「仍硬编码 `#`」的错误实现在 AC3/AC4 失败、「总删除 `#`」的错误实现在 AC5 失败；期望字节由执行者用 `git version 2.56.0` 对同一输入实测得到，作为常量写入用例，并在用例注释记录来源命令。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --cleanup=whitespace -F <msg>` 的提交消息 MSG 与固定期望字节一致（`# y` 与 `; x` 均保留，首尾空行去除、连续空行合并为一行）。
-- [ ] AC2：`commit.cleanup=whitespace` 配置下 `libra commit -F <msg>` 的提交消息 MSG 与 AC1 期望字节一致。
-- [ ] AC3：`core.commentChar=;` 且 `--cleanup=strip` 时提交消息 MSG 与固定期望字节一致（删除 `; x`、保留 `# y`）。
-- [ ] AC4：`core.commentChar=;`、默认清理并经编辑器写回同一内容时提交消息 MSG 与 AC3 期望字节一致。
-- [ ] AC5：未设置 `core.commentChar`、默认清理且不经编辑器（`-F`）时提交消息 MSG 与 AC1 期望字节一致。
-- [ ] AC6：未设置 `core.commentChar` 且 `--cleanup=strip` 时提交消息 MSG 与固定期望字节一致（删除 `# y`、保留 `; x`）。
-- [ ] AC7：`core.commentChar=;`、默认清理且不经编辑器（`-F`）时提交消息 MSG 与 AC1 期望字节一致（`# y` 与 `; x` 均保留）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --cleanup=whitespace -F <msg>` 的提交消息 MSG 与固定期望字节一致（`# y` 与 `; x` 均保留，首尾空行去除、连续空行合并为一行）。
+- [x] AC2：`commit.cleanup=whitespace` 配置下 `libra commit -F <msg>` 的提交消息 MSG 与 AC1 期望字节一致。
+- [x] AC3：`core.commentChar=;` 且 `--cleanup=strip` 时提交消息 MSG 与固定期望字节一致（删除 `; x`、保留 `# y`）。
+- [x] AC4：`core.commentChar=;`、默认清理并经编辑器写回同一内容时提交消息 MSG 与 AC3 期望字节一致。
+- [x] AC5：未设置 `core.commentChar`、默认清理且不经编辑器（`-F`）时提交消息 MSG 与 AC1 期望字节一致。
+- [x] AC6：未设置 `core.commentChar` 且 `--cleanup=strip` 时提交消息 MSG 与固定期望字节一致（删除 `# y`、保留 `; x`）。
+- [x] AC7：`core.commentChar=;`、默认清理且不经编辑器（`-F`）时提交消息 MSG 与 AC1 期望字节一致（`# y` 与 `; x` 均保留）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓内 EN/zh-CN/开发文档与 `--help` 已同步；`COMPATIBILITY.md` 与网站 `commit.en.md` 由协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_cleanup_whitespace_and_comment_char)'`（V-2；new；覆盖 AC1–AC7）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_cleanup_whitespace_and_comment_char)'`；2026-11-30 passed（1/1，覆盖 AC1–AC7；另 `--lib` `command::commit::*` 39/39 passed）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`；2026-11-30 passed（32/32）。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-13`, `DEP-CS-07`

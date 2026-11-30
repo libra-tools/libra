@@ -89,7 +89,7 @@ EXAMPLES:
     libra commit --allow-empty-message -m ''         Allow an empty commit message
     libra commit --json -m 'Add feature'             Structured JSON output for agents";
 
-#[derive(Parser, Debug, Default)]
+#[derive(clap::Args, Debug, Default)]
 #[command(after_help = COMMIT_EXAMPLES)]
 pub struct CommitArgs {
     /// Commit message body. When omitted (and no other source), the editor is
@@ -180,7 +180,7 @@ pub struct CommitArgs {
     #[arg(long, value_name = "COMMIT", conflicts_with_all = ["message", "file", "fixup", "reuse_message", "reedit_message"])]
     pub squash: Option<String>,
 
-    /// Clean up the commit message according to the given mode: strip (default), whitespace, verbatim, scissors, or default.
+    /// Clean up the commit message according to the given mode: strip, whitespace, verbatim, scissors, or default (default).
     #[arg(long, value_name = "MODE")]
     pub cleanup: Option<CleanupMode>,
 
@@ -237,8 +237,10 @@ pub struct CommitArgs {
     pub no_status: bool,
 
     /// Force signing with the repository vault key, even when configuration
-    /// disables signing. The optional Git key id is accepted but ignored.
-    /// With `--no-gpg-sign`, the last flag wins.
+    /// disables signing. Accepts attached `-S<keyid>` or `--gpg-sign=<keyid>`
+    /// (bare `-S`/`--gpg-sign` leaves following arguments as pathspecs); the
+    /// optional key id is currently accepted while signing uses the repository's
+    /// default signing key. With `--no-gpg-sign`, the last flag wins.
     #[arg(short = 'S', long = "gpg-sign", value_name = "KEYID", num_args = 0..=1, require_equals = true, overrides_with = "no_gpg_sign")]
     pub gpg_sign: Option<Option<String>>,
 
@@ -278,18 +280,244 @@ pub struct CommitArgs {
     pub no_gpg_sign: bool,
 }
 
+impl clap::CommandFactory for CommitArgs {
+    fn command() -> clap::Command {
+        <Self as clap::Args>::augment_args(clap::Command::new("commit"))
+    }
+
+    fn command_for_update() -> clap::Command {
+        <Self as clap::Args>::augment_args_for_update(clap::Command::new("commit"))
+    }
+}
+
+impl Parser for CommitArgs {
+    fn parse() -> Self {
+        Self::parse_from(std::env::args_os())
+    }
+
+    fn try_parse() -> Result<Self, clap::Error> {
+        Self::try_parse_from(std::env::args_os())
+    }
+
+    fn parse_from<I, T>(itr: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        match Self::try_parse_from(itr) {
+            Ok(args) => args,
+            Err(err) => err.exit(),
+        }
+    }
+
+    fn try_parse_from<I, T>(itr: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let raw: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
+        let rewritten = rewrite_commit_subcommand_args(raw);
+        let mut matches =
+            <Self as clap::CommandFactory>::command().try_get_matches_from(rewritten)?;
+        <Self as clap::FromArgMatches>::from_arg_matches_mut(&mut matches).map_err(|err| {
+            let mut cmd = <Self as clap::CommandFactory>::command();
+            err.format(&mut cmd)
+        })
+    }
+
+    fn update_from<I, T>(&mut self, itr: I)
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        if let Err(err) = self.try_update_from(itr) {
+            err.exit();
+        }
+    }
+
+    fn try_update_from<I, T>(&mut self, itr: I) -> Result<(), clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let raw: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
+        let rewritten = rewrite_commit_subcommand_args(raw);
+        let mut matches =
+            <Self as clap::CommandFactory>::command_for_update().try_get_matches_from(rewritten)?;
+        <Self as clap::FromArgMatches>::update_from_arg_matches_mut(self, &mut matches).map_err(
+            |err| {
+                let mut cmd = <Self as clap::CommandFactory>::command_for_update();
+                err.format(&mut cmd)
+            },
+        )
+    }
+}
+
+/// Rewrite Git's attached `-S<keyid>` shorthand (e.g. `-Skey`, `-S"ssh-ed25519 ..."`,
+/// or stacked `-aSkey`) into `-S=<keyid>` for the `commit`/`ci` subcommand before
+/// clap parses it. Keeping `require_equals = true` on `CommitArgs::gpg_sign` then
+/// guarantees that bare `-S <path>` / `--gpg-sign <path>` never swallows `<path>`.
+///
+/// Designed to plug directly into `src/cli.rs::parse_async_scoped` alongside
+/// `rewrite_format_patch_rename_args`.
+pub(crate) fn rewrite_commit_gpg_sign_args(
+    argv: Vec<std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let Some(command_index) = find_commit_subcommand_index(&argv) else {
+        return argv;
+    };
+    let mut out = Vec::with_capacity(argv.len() + 2);
+    out.extend(argv.iter().take(command_index + 1).cloned());
+    rewrite_commit_tokens(&argv[command_index + 1..], &mut out);
+    out
+}
+
+fn find_commit_subcommand_index(args: &[std::ffi::OsString]) -> Option<usize> {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].to_str()?;
+        if arg == "--" {
+            let sub = i + 1;
+            return args
+                .get(sub)
+                .and_then(|value| value.to_str())
+                .is_some_and(|name| matches!(name, "commit" | "ci"))
+                .then_some(sub);
+        }
+        if matches!(arg, "-C" | "--progress" | "--max-connections") {
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return matches!(arg, "commit" | "ci").then_some(i);
+    }
+    None
+}
+
+fn rewrite_commit_subcommand_args(argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if argv.is_empty() {
+        return argv;
+    }
+    let mut out = Vec::with_capacity(argv.len() + 2);
+    out.push(argv[0].clone());
+    rewrite_commit_tokens(&argv[1..], &mut out);
+    out
+}
+
+fn rewrite_commit_tokens(tokens: &[std::ffi::OsString], out: &mut Vec<std::ffi::OsString>) {
+    let mut after_double_dash = false;
+    let mut expect_value = false;
+
+    for token in tokens {
+        if after_double_dash {
+            out.push(token.clone());
+            continue;
+        }
+        if expect_value {
+            out.push(token.clone());
+            expect_value = false;
+            continue;
+        }
+        if token == "--" {
+            after_double_dash = true;
+            out.push(token.clone());
+            continue;
+        }
+
+        let Some(text) = token.to_str() else {
+            out.push(token.clone());
+            continue;
+        };
+
+        if text.starts_with("--") {
+            if !text.contains('=')
+                && matches!(
+                    text,
+                    "--message"
+                        | "--file"
+                        | "--template"
+                        | "--author"
+                        | "--date"
+                        | "--fixup"
+                        | "--squash"
+                        | "--cleanup"
+                        | "--trailer"
+                        | "--reuse-message"
+                        | "--reedit-message"
+                        | "--pathspec-from-file"
+                        | "--progress"
+                        | "--max-connections"
+                )
+            {
+                expect_value = true;
+            }
+            out.push(token.clone());
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("-S") {
+            if !rest.is_empty() && !rest.starts_with('=') {
+                out.push(std::ffi::OsString::from(format!("-S={rest}")));
+            } else {
+                out.push(token.clone());
+            }
+            continue;
+        }
+
+        if let Some(short_body) = text.strip_prefix('-')
+            && !short_body.is_empty()
+        {
+            let mut prefix_end = 0;
+            let mut rewritten = false;
+            for (idx, ch) in short_body.char_indices() {
+                if matches!(ch, 'a' | 's' | 'e' | 'v' | 'o' | 'q') {
+                    prefix_end = idx + ch.len_utf8();
+                    continue;
+                }
+                if ch == 'S' {
+                    let rest = &short_body[idx + ch.len_utf8()..];
+                    if !rest.is_empty() && !rest.starts_with('=') {
+                        out.push(std::ffi::OsString::from(format!(
+                            "-{}",
+                            &short_body[..prefix_end]
+                        )));
+                        out.push(std::ffi::OsString::from(format!("-S={rest}")));
+                        rewritten = true;
+                    }
+                    break;
+                }
+                if matches!(ch, 'm' | 'F' | 't' | 'C' | 'c')
+                    && short_body[idx + ch.len_utf8()..].is_empty()
+                {
+                    expect_value = true;
+                }
+                break;
+            }
+            if !rewritten {
+                out.push(token.clone());
+            }
+            continue;
+        }
+
+        out.push(token.clone());
+    }
+}
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum CleanupMode {
-    /// Strip leading/trailing empty lines and trailing whitespace from every line, then strip commentary lines.
-    #[default]
+    /// Strip leading/trailing empty lines, collapse consecutive empty lines, strip trailing whitespace, and remove comment lines.
     Strip,
-    /// Same as strip but leave consecutive empty lines.
+    /// Strip leading/trailing empty lines, collapse consecutive empty lines, and strip trailing whitespace without removing comment lines.
     Whitespace,
     /// Do not change the message at all.
     Verbatim,
-    /// Same as strip but truncate the message at the scissors line.
+    /// Same as whitespace but truncate the message at the scissors line when edited.
     Scissors,
     /// Same as strip if the message is to be edited, otherwise whitespace.
+    #[default]
     Default,
 }
 
@@ -986,6 +1214,7 @@ fn first_message_line(message: &str) -> String {
 struct CommitMessageSettings {
     needs_editor: bool,
     mode: CleanupMode,
+    comment_char: char,
     verbose: bool,
     editor_cmd: Option<String>,
 }
@@ -994,6 +1223,31 @@ impl CommitMessageSettings {
     fn status_template_applicable(&self) -> bool {
         self.editor_cmd.is_some() && matches!(self.mode, CleanupMode::Strip | CleanupMode::Default)
     }
+}
+
+fn parse_comment_char(raw: Option<&str>) -> char {
+    let Some(value) = raw else {
+        return '#';
+    };
+    if value == "auto" {
+        return '#';
+    }
+    let mut chars = value.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) if ch != '\n' => ch,
+        _ => '#',
+    }
+}
+
+async fn resolve_comment_char() -> char {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        LocalIdentityTarget::CurrentRepo,
+        "core.commentChar",
+    )
+    .await
+    .ok()
+    .flatten();
+    parse_comment_char(raw.as_deref())
 }
 
 async fn resolve_commit_message_settings(
@@ -1022,9 +1276,11 @@ async fn resolve_commit_message_settings(
                     "invalid commit.cleanup config value '{value}' (expected strip/whitespace/verbatim/scissors/default)"
                 ))
             })?,
-            None => CleanupMode::Strip,
+            None => CleanupMode::Default,
         },
     };
+
+    let comment_char = resolve_comment_char().await;
 
     let verbose = if args.verbose {
         true
@@ -1059,6 +1315,7 @@ async fn resolve_commit_message_settings(
     Ok(CommitMessageSettings {
         needs_editor,
         mode,
+        comment_char,
         verbose,
         editor_cmd,
     })
@@ -1257,7 +1514,9 @@ async fn run_commit_with_index(
         // path, failures preserve their stable CLI code and abort instead of
         // silently opening a status-less editor.
         let status_section = match status_args {
-            Some(status_args) => build_status_section(status_args).await?,
+            Some(status_args) => {
+                build_status_section(status_args, message_settings.comment_char).await?
+            }
             None => None,
         };
 
@@ -1917,6 +2176,7 @@ async fn resolve_final_message(
     let CommitMessageSettings {
         needs_editor,
         mut mode,
+        comment_char,
         verbose,
         editor_cmd,
     } = settings;
@@ -1994,8 +2254,13 @@ async fn resolve_final_message(
     let editor_opened = editor_cmd.is_some();
     let buffer = if editor_opened {
         if verbose {
-            build_verbose_template(&initial, status_section.as_deref(), cleanup_strips_comments)
-                .await?
+            build_verbose_template(
+                &initial,
+                status_section.as_deref(),
+                cleanup_strips_comments,
+                comment_char,
+            )
+            .await?
         } else {
             append_status_section(initial.clone(), status_section.as_deref())
         }
@@ -2041,7 +2306,7 @@ async fn resolve_final_message(
         } else {
             raw
         };
-        cleanup_commit_message(&edited, mode)
+        cleanup_commit_message_with_comment_char(&edited, mode, comment_char)
     } else {
         // No editor was opened. `-v` here just prints the staged diff to stderr
         // (it never enters the message).
@@ -2062,7 +2327,7 @@ async fn resolve_final_message(
             CleanupMode::Default | CleanupMode::Scissors => CleanupMode::Whitespace,
             other => other,
         };
-        cleanup_commit_message(&prepared_buffer, effective_mode)
+        cleanup_commit_message_with_comment_char(&prepared_buffer, effective_mode, comment_char)
     };
 
     // Empty first (including a comment-only `-t` template after cleanup), then
@@ -2083,7 +2348,7 @@ async fn resolve_final_message(
         && let Some(template) = &template_content
     {
         let unedited = if editor_opened {
-            resolved == cleanup_commit_message(template, mode)
+            resolved == cleanup_commit_message_with_comment_char(template, mode, comment_char)
         } else {
             needs_editor && !prepare_modified
         };
@@ -2165,6 +2430,7 @@ async fn build_verbose_template(
     initial: &str,
     status_section: Option<&str>,
     strips_comments: bool,
+    comment_char: char,
 ) -> Result<String, CommitError> {
     let diff = diff::staged_diff_text()
         .await
@@ -2175,21 +2441,25 @@ async fn build_verbose_template(
         buffer.push('\n');
     }
     buffer.push('\n');
-    // The `#`-prefixed helper/status lines ABOVE the scissors marker would survive
+    // The comment-prefixed helper/status lines ABOVE the scissors marker would survive
     // into the message under a cleanup mode that keeps comments (verbatim/whitespace/
     // explicit scissors). Emit them ONLY when the effective cleanup strips comments,
     // so a non-stripping `-v` commit cannot commit Libra's own template cruft. The
     // scissors marker and the staged diff below it are always truncated away.
     if strips_comments {
-        buffer.push_str("# Please enter the commit message for your changes. Lines starting\n");
-        buffer.push_str("# with '#' will be ignored, and an empty message aborts the commit.\n");
+        buffer.push_str(&format!(
+            "{comment_char} Please enter the commit message for your changes. Lines starting\n"
+        ));
+        buffer.push_str(&format!(
+            "{comment_char} with '{comment_char}' will be ignored, and an empty message aborts the commit.\n"
+        ));
         // Commented status, above the scissors so it stays visible
         // while editing (Git places the status section here too). It is only ever
         // `Some` when the cleanup strips comments, so it is gated here too.
         if let Some(section) = status_section {
             buffer.push_str(section);
         }
-        buffer.push_str("#\n");
+        buffer.push_str(&format!("{comment_char}\n"));
     }
     buffer.push_str("# ------------------------ >8 ------------------------\n");
     buffer.push_str("# Do not modify or remove the line above.\n");
@@ -2201,7 +2471,7 @@ async fn build_verbose_template(
     Ok(buffer)
 }
 
-/// Append a `#`-commented status section to a plain (non-verbose)
+/// Append a commented status section to a plain (non-verbose)
 /// editor buffer. Returns `buffer` unchanged when there is no section.
 fn append_status_section(mut buffer: String, status_section: Option<&str>) -> String {
     if let Some(section) = status_section {
@@ -2214,14 +2484,15 @@ fn append_status_section(mut buffer: String, status_section: Option<&str>) -> St
     buffer
 }
 
-/// Render the working-tree status as a `#`-commented block for the commit
+/// Render the working-tree status as a commented block for the commit
 /// editor template. Each line of the long-format `status` output
-/// is prefixed with `# ` so `cleanup_commit_message` strips it from the final
-/// message (informational only). Returns `None` only when the rendered status is
-/// empty; collection/config/rendering failures abort with their original stable
-/// CLI error rather than silently omitting the section.
+/// is prefixed with `<comment_char> ` so `cleanup_commit_message_with_comment_char`
+/// strips it from the final message (informational only). Returns `None` only when
+/// the rendered status is empty; collection/config/rendering failures abort with
+/// their original stable CLI error rather than silently omitting the section.
 async fn build_status_section(
     status_args: status::ResolvedStatusArgs,
+    comment_char: char,
 ) -> Result<Option<String>, CommitError> {
     let mut raw: Vec<u8> = Vec::new();
     status::execute_to_resolved(status_args, &mut raw)
@@ -2234,9 +2505,11 @@ async fn build_status_section(
     let mut section = String::new();
     for line in text.lines() {
         if line.is_empty() {
-            section.push_str("#\n");
+            section.push(comment_char);
+            section.push('\n');
         } else {
-            section.push_str("# ");
+            section.push(comment_char);
+            section.push(' ');
             section.push_str(line);
             section.push('\n');
         }
@@ -2341,59 +2614,57 @@ fn truncate_at_scissors(message: &str) -> String {
         .join("\n")
 }
 
-/// Apply Git-style cleanup to a commit message.
+/// Apply Git-style cleanup to a commit message using the default `#` comment character.
 pub(crate) fn cleanup_commit_message(message: &str, mode: CleanupMode) -> String {
+    cleanup_commit_message_with_comment_char(message, mode, '#')
+}
+
+/// Apply Git-style cleanup to a commit message using `comment_char` (`core.commentChar`,
+/// default `#`) when comment stripping is active.
+pub(crate) fn cleanup_commit_message_with_comment_char(
+    message: &str,
+    mode: CleanupMode,
+    comment_char: char,
+) -> String {
     match mode {
         CleanupMode::Verbatim => message.to_string(),
         CleanupMode::Scissors => {
             // Git's `scissors` is whitespace cleanup PLUS truncation at the marker:
-            // the message above the marker keeps its `#` comment lines (unlike
-            // strip). The verbose path, which needs a post-truncation strip, calls
+            // the message above the marker keeps comment lines (unlike strip).
+            // The verbose path, which needs a post-truncation strip, calls
             // `truncate_at_scissors` + `Strip` directly instead.
-            cleanup_commit_message(&truncate_at_scissors(message), CleanupMode::Whitespace)
+            stripspace(&truncate_at_scissors(message), None)
         }
-        CleanupMode::Whitespace => {
-            let lines: Vec<String> = message
-                .lines()
-                .map(|line| line.trim_end().to_string())
-                .collect();
-            let trimmed = trim_empty_lines(&lines);
-            trimmed.join("\n")
-        }
-        CleanupMode::Strip | CleanupMode::Default => {
-            let lines: Vec<String> = message
-                .lines()
-                .map(|line| {
-                    let trimmed = line.trim_end();
-                    if trimmed.starts_with('#') {
-                        String::new()
-                    } else {
-                        trimmed.to_string()
-                    }
-                })
-                .collect();
-            let mut result = trim_empty_lines(&lines);
-            // Git's strip collapses CONSECUTIVE blank lines into one but keeps
-            // single blank separators — deleting every interior blank (the old
-            // behavior) flattened multi-paragraph messages and destroyed
-            // user-typed trailer blocks at write time.
-            result.dedup_by(|current, previous| current.is_empty() && previous.is_empty());
-            result.join("\n")
-        }
+        CleanupMode::Whitespace => stripspace(message, None),
+        CleanupMode::Strip | CleanupMode::Default => stripspace(message, Some(comment_char)),
     }
 }
 
-fn trim_empty_lines(lines: &[String]) -> Vec<String> {
+/// Mirror Git's `strbuf_stripspace`: strip trailing whitespace on every line,
+/// optionally omit lines starting with `comment_char`, trim leading/trailing
+/// empty lines, and collapse consecutive empty lines into a single blank line.
+fn stripspace(message: &str, comment_char: Option<char>) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in message.lines() {
+        if let Some(ch) = comment_char
+            && line.starts_with(ch)
+        {
+            continue;
+        }
+        lines.push(line.trim_end());
+    }
     let start = lines
         .iter()
-        .position(|line| !line.trim().is_empty())
+        .position(|line| !line.is_empty())
         .unwrap_or(lines.len());
     let end = lines
         .iter()
-        .rposition(|line| !line.trim().is_empty())
+        .rposition(|line| !line.is_empty())
         .map(|i| i + 1)
         .unwrap_or(lines.len());
-    lines[start..end].to_vec()
+    let mut result: Vec<&str> = lines[start..end].to_vec();
+    result.dedup_by(|current, previous| current.is_empty() && previous.is_empty());
+    result.join("\n")
 }
 
 /// Append trailer lines to a commit message the way `git interpret-trailers`
@@ -5314,6 +5585,107 @@ mod test {
             "TreeCreation must include the GitHub Issues URL hint, got hints: {:?}",
             err.hints()
         );
+    }
+
+    #[test]
+    fn rewrite_commit_gpg_sign_args_handles_attached_and_preserves_guards() {
+        let to_os = |slice: &[&str]| -> Vec<std::ffi::OsString> {
+            slice.iter().map(std::ffi::OsString::from).collect()
+        };
+        let to_str = |vec: Vec<std::ffi::OsString>| -> Vec<String> {
+            vec.into_iter()
+                .map(|v| v.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // Attached `-S<keyid>` on `commit` and alias `ci` rewrites to `-S=<keyid>`.
+        assert_eq!(
+            to_str(rewrite_commit_gpg_sign_args(to_os(&[
+                "libra", "commit", "-Skey", "-m", "e2e"
+            ]))),
+            vec!["libra", "commit", "-S=key", "-m", "e2e"]
+        );
+        assert_eq!(
+            to_str(rewrite_commit_gpg_sign_args(to_os(&[
+                "libra",
+                "--json",
+                "ci",
+                "-Sssh-ed25519 AAAA",
+                "-m",
+                "e2e"
+            ]))),
+            vec!["libra", "--json", "ci", "-S=ssh-ed25519 AAAA", "-m", "e2e"]
+        );
+        // Stacked short flags `-aSkey` split cleanly; bare `-S file` and `-S=key` stay untouched.
+        assert_eq!(
+            to_str(rewrite_commit_gpg_sign_args(to_os(&[
+                "libra", "commit", "-aSkey", "-m", "hi"
+            ]))),
+            vec!["libra", "commit", "-a", "-S=key", "-m", "hi"]
+        );
+        assert_eq!(
+            to_str(rewrite_commit_gpg_sign_args(to_os(&[
+                "libra", "commit", "-S", "file"
+            ]))),
+            vec!["libra", "commit", "-S", "file"]
+        );
+        assert_eq!(
+            to_str(rewrite_commit_gpg_sign_args(to_os(&[
+                "libra",
+                "commit",
+                "-S=DEADBEEF",
+                "-m",
+                "keyed"
+            ]))),
+            vec!["libra", "commit", "-S=DEADBEEF", "-m", "keyed"]
+        );
+        // Value of `-m` and tokens after `--` are never rewritten; other subcommands (`log -Sfoo`) untouched.
+        assert_eq!(
+            to_str(rewrite_commit_gpg_sign_args(to_os(&[
+                "libra",
+                "commit",
+                "-m",
+                "-Snotakey",
+                "--",
+                "-Spath"
+            ]))),
+            vec!["libra", "commit", "-m", "-Snotakey", "--", "-Spath"]
+        );
+        assert_eq!(
+            to_str(rewrite_commit_gpg_sign_args(to_os(&[
+                "libra",
+                "log",
+                "-Spickaxe"
+            ]))),
+            vec!["libra", "log", "-Spickaxe"]
+        );
+    }
+
+    #[test]
+    fn cleanup_commit_message_with_comment_char_matches_git_stripspace() {
+        let input = "\n\n  lead line  \n\n\n# y  \n; x  \n\n\nend line \t \n\n";
+        assert_eq!(
+            cleanup_commit_message_with_comment_char(input, CleanupMode::Whitespace, ';'),
+            "  lead line\n\n# y\n; x\n\nend line"
+        );
+        assert_eq!(
+            cleanup_commit_message_with_comment_char(input, CleanupMode::Strip, ';'),
+            "  lead line\n\n# y\n\nend line"
+        );
+        assert_eq!(
+            cleanup_commit_message_with_comment_char(input, CleanupMode::Strip, '#'),
+            "  lead line\n\n; x\n\nend line"
+        );
+        // Comment line between two content lines is removed without inserting a blank line.
+        assert_eq!(
+            cleanup_commit_message_with_comment_char("a\n; note\nb\n", CleanupMode::Strip, ';'),
+            "a\nb"
+        );
+        assert_eq!(parse_comment_char(None), '#');
+        assert_eq!(parse_comment_char(Some(";")), ';');
+        assert_eq!(parse_comment_char(Some("auto")), '#');
+        assert_eq!(parse_comment_char(Some("")), '#');
+        assert_eq!(parse_comment_char(Some("##")), '#');
     }
 }
 

@@ -3,9 +3,12 @@ members = [".", "crates/libra-model", "crates/libra-core"]
 default-members = [".", "crates/libra-model", "crates/libra-core"]
 resolver = "3"
 
+[workspace.package]
+version = "0.30.805"
+
 [package]
 name = "libra"
-version = "0.30.805"
+version.workspace = true
 edition = "2024"
 license = "MIT"
 description = "AI agent-native version control system with Git on-disk compatibility, SQLite-backed metadata, and tiered cloud storage"

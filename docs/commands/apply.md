@@ -107,3 +107,5 @@ apply --stat --summary aligns binary entries with git.
 apply --binary is a compatibility no-op for binary patches.
 
 apply rebuilds full-index binary patches without payload.
+
+With `--3way`, a payloadless full-index binary patch whose target does not match the preimage falls back to three-way merging when both the preimage and postimage blobs are present in the object store: on conflict, `libra apply` exits 1, keeps ours in the working tree, and records stages 1 (pre), 2 (ours), and 3 (post) in the index; missing preimage or postimage blobs fail without modifying the working tree or index.

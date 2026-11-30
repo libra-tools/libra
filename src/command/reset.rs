@@ -908,10 +908,11 @@ async fn run_reset(
     util::require_repo().map_err(|_| ResetError::NotInRepo)?;
     let request = normalize_reset_request(&args).await?;
 
-    // Refuse to reset onto a Libra-managed locked branch. `is_locked_revision`
-    // strips `~` / `^` / `@` suffixes so attempts like `traces~1` or
-    // `intent^` are still rejected.
-    if branch::is_locked_revision(&request.target) {
+    // Refuse to reset onto a Libra-managed AI branch (`intent`, `traces`,
+    // `agent-traces`). `is_ai_managed_revision` strips `~` / `^` / `@`
+    // suffixes so attempts like `traces~1` or `intent^` are still rejected,
+    // while ordinary branches such as `main` remain valid reset targets.
+    if branch::is_ai_managed_revision(&request.target) {
         return Err(ResetError::LockedTarget(request.target.clone()));
     }
 

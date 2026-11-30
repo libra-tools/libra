@@ -62,7 +62,7 @@ flowchart TD
 | ✅ 已实现（symbolic 模式） | `--symbolic-full-name` 展开 ref 名；`--symbolic` 对可解析 spec 原样回显。两者的有效性门控共用严格 resolver，接受 `@`、typed peel、完整 ref 导航、tree/blob/tag 对象和 `REV:path`。 | 不可解析 spec 仍在 stderr 报错并退出 128，而 Git 部分模式会把原始 spec 回显到 stdout；这是既有有意差异。 |
 | ✅ 已实现（输出过滤） | `--flags`/`--no-flags`/`--revs-only`/`--no-revs` 用 `resolve_object_spec_typed` 分类任意类型对象 revision；`--` 后一律为 path，读失败/引用损坏会上抛。 | 已知选项必须位于位置 SPEC 之前；`--verify`/`--short` 与过滤标志组合以 LBR-CLI-002 拒绝；无参数 `--verify`/`--short` 仍默认 HEAD。 |
 | revision selector（仍缺口） | 日期 reflog selector、`@{-N}`、`@{upstream}`/`@{push}`、相对 tree path（`./`/`../`）尚未实现。 | 数字 reflog selector、`@`、parent/ancestor、typed/recursive peel、仓库根 `REV:path`、index path（`:<path>`/`:<n>:<path>`）与提交消息搜索（`:/<regex>`/`<rev>^{/<regex>}`）已由 `compat_rev_parse_peel_selectors` 与 `rev_parse_test` 的 M-IDX/M-MSG 矩阵覆盖；`./`/`../` 仅对 index path 相对 cwd 解析，tree path 形态仍拒绝。 |
-| 输出过滤（仍缺口） | Git `--abbrev=<n>` 输出选项与 parseopt 子模式。（`--short[=<n>]`、`--sq`、`--abbrev-ref`、`--symbolic-full-name`、`--symbolic`、`--flags`/`--no-flags`/`--revs-only`/`--no-revs` 已实现，不再列为缺口。） | 后续以新增测试、兼容矩阵或用户命令文档变更为准。 |
+| 输出过滤（仍缺口） | Git `--abbrev=<n>` 输出选项与 parseopt 子模式。（`--short[=<n>]`、`--sq`、`--abbrev-ref`、`--symbolic-full-name`、`--symbolic`、`--flags`/`--no-flags`/`--revs-only`/`--no-revs` 已实现，不再列为缺口。）`--all`/`--exclude`/`--exclude-hidden`/`--git-path` 尚未支持（#947、#1053）；无参数输出 HEAD 与 Git 不同（#1054）。（`--show-object-format`、`--show-ref-storage-format` 与对称差 `A...B` 已实现。） | 后续以新增测试、兼容矩阵或用户命令文档变更为准。 |
 | 参数解析模式 | Git `--parseopt`、`--keep-dashdash`、`--stuck-long`、`--sq-quote` 等 `--parseopt` 子模式；当前未实现。 | 后续以新增测试、兼容矩阵或用户命令文档变更为准。 |
 
 ## 维护要求

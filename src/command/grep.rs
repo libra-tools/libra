@@ -1,6 +1,8 @@
 //! Provides grep command logic for searching text patterns in working tree, index, or commit trees
 //! with regex support, pathspec filtering, and various output formatting options.
 
+pub(crate) mod argv;
+
 use std::{
     fs,
     io::{BufRead, IsTerminal},
@@ -63,18 +65,33 @@ EXAMPLES:
 
 /// Search for patterns in tracked files in the working tree, index, or commit trees.
 #[derive(Parser, Debug)]
-#[command(after_help = GREP_EXAMPLES)]
+#[command(
+    after_help = GREP_EXAMPLES,
+    override_usage = "libra grep [OPTIONS] [-e] <PATTERN> [<rev>...] [[--] <path>...]"
+)]
 pub struct GrepArgs {
     /// The pattern to search for. Supports regular expressions by default.
     #[clap(value_name = "PATTERN", required_unless_present_any = ["regexp", "pattern_file"])]
     pattern: Option<String>,
 
     /// Add a pattern to search for. Can be specified multiple times.
-    #[clap(short = 'e', long = "regexp", value_name = "PATTERN", action = clap::ArgAction::Append)]
+    #[clap(
+        short = 'e',
+        long = "regexp",
+        value_name = "PATTERN",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true
+    )]
     regexp: Vec<String>,
 
     /// Read patterns from a file, one per line. Can be specified multiple times.
-    #[clap(short = 'f', long = "file", value_name = "FILE", action = clap::ArgAction::Append)]
+    #[clap(
+        short = 'f',
+        long = "file",
+        value_name = "FILE",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true
+    )]
     pattern_file: Vec<String>,
 
     /// Require all patterns to match at least once in a file.
@@ -315,11 +332,36 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+const HINT_DASH_DASH: &str = "Use '--' to separate paths from revisions, like this: 'libra grep [<revision>...] -- [<file>...]'";
+const HINT_NO_SUCH_PATH: &str =
+    "Use 'libra grep -- <path>...' to specify paths that do not exist locally.";
+
+fn grep_usage_error(message: impl Into<String>) -> CliError {
+    CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
+}
+
+fn grep_usage_hint_error(message: impl Into<String>, hint: &'static str) -> CliError {
+    CliError::fatal(message)
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_hint(hint)
+}
+
+fn grep_target_error(message: impl Into<String>) -> CliError {
+    CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidTarget)
+}
+
+fn grep_corrupt_error(message: impl Into<String>) -> CliError {
+    CliError::fatal(message).with_stable_code(StableErrorCode::RepoCorrupt)
+}
+
 /// A single grep match result.
 #[derive(Debug, Clone, Serialize)]
 pub struct GrepMatch {
     /// The file path where the match was found.
     pub path: String,
+    /// Original revision name when searching positional `<rev>` arguments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     /// The line number (1-based) where the match was found.
     pub line_number: usize,
     /// The matching line content.
@@ -332,13 +374,21 @@ pub struct GrepMatch {
     /// True when this line is surrounding context (-A/-B/-C), not an actual match.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_context: bool,
+    /// Whether `path` should be converted to cwd-relative form in human output.
+    #[serde(skip)]
+    apply_cwd_display: bool,
 }
 
 /// Internal representation of a file to search, with optional blob hash for tree/index searches.
 struct SearchFile {
     /// Path used for display/output. Relative to the working-directory root for
     /// repository searches, or relative to the current directory for `--no-index`.
+    /// Empty string for bare blob revisions (`<rev>:<file>`).
     path: PathBuf,
+    /// Positional `<rev>` prefix (None for worktree, index, `--no-index`, or `--tree`).
+    revision: Option<String>,
+    /// Whether `path` should be rewritten relative to the current directory on display.
+    apply_cwd_display: bool,
     /// Blob hash for tree/index searches (None for working tree / `--no-index`).
     blob_hash: Option<git_internal::hash::ObjectHash>,
     /// Absolute path to read content from, used by `--no-index` (which may run
@@ -352,8 +402,14 @@ struct SearchFile {
 pub struct GrepCount {
     /// The file path.
     pub path: String,
+    /// Original revision name when searching positional `<rev>` arguments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     /// The number of matching lines in the file.
     pub count: usize,
+    /// Whether `path` should be converted to cwd-relative form in human output.
+    #[serde(skip)]
+    apply_cwd_display: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -402,14 +458,34 @@ pub async fn execute(args: GrepArgs) {
 
 /// Safe entry point that returns structured [`CliResult`] instead of printing
 /// errors and exiting. Searches for pattern matches in tracked files.
-pub async fn execute_safe(mut args: GrepArgs, output: &OutputConfig) -> CliResult<()> {
+pub async fn execute_safe(args: GrepArgs, output: &OutputConfig) -> CliResult<()> {
+    execute_safe_with_resolution(args, output, None).await
+}
+
+/// Safe entry point with raw argv pre-scan resolution (ADR-GP-02).
+pub(crate) async fn execute_safe_with_resolution(
+    mut args: GrepArgs,
+    output: &OutputConfig,
+    resolution: Option<&argv::GrepArgvResolution>,
+) -> CliResult<()> {
     // `(` and `)` are boolean-expression tokens, not pathspecs (ADR-LG-08).
     args.pathspec.retain(|entry| entry != "(" && entry != ")");
     // `-<n>` is a numeric shorthand for `-C <n>`; the last context flag wins.
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let argv_list: Vec<String> = if let Some(res) = resolution {
+        res.argv
+            .iter()
+            .skip(1)
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    } else {
+        std::env::args().skip(1).collect()
+    };
     let mut numeric: Option<(usize, usize)> = None;
     let mut explicit: Option<usize> = None;
-    for (index, arg) in argv.iter().enumerate() {
+    for (index, arg) in argv_list.iter().enumerate() {
+        if arg == "--" {
+            break;
+        }
         if let Some(rest) = arg.strip_prefix('-')
             && rest.len() == 1
             && rest.chars().all(|ch| ('1'..='9').contains(&ch))
@@ -434,7 +510,7 @@ pub async fn execute_safe(mut args: GrepArgs, output: &OutputConfig) -> CliResul
     }
 
     let dialect = resolve_grep_pattern_type(&args).await?;
-    let result = run_grep(&args)
+    let result = run_grep(&args, resolution)
         .await
         .map_err(|error| error.with_exit_code(2))?;
     let has_selected_results = has_selected_results(&args, &result);
@@ -544,7 +620,370 @@ fn apply_function_context(
     out
 }
 
-async fn run_grep(args: &GrepArgs) -> CliResult<GrepOutput> {
+#[derive(Debug, Clone)]
+enum ResolvedGrepRevTarget {
+    Tree {
+        tree_id: git_internal::hash::ObjectHash,
+        apply_cwd_scope: bool,
+    },
+    Blob {
+        blob_id: git_internal::hash::ObjectHash,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedGrepRev {
+    raw_name: String,
+    target: ResolvedGrepRevTarget,
+}
+
+enum GrepRevResolveFailure {
+    NotRevision,
+    ReadFailure(String),
+}
+
+async fn try_resolve_grep_rev(arg: &str) -> Result<ResolvedGrepRev, GrepRevResolveFailure> {
+    #[cfg(debug_assertions)]
+    if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
+        && std::env::var("LIBRA_TEST_GREP_FAIL_REV_RESOLVE")
+            .ok()
+            .as_deref()
+            == Some(arg)
+    {
+        return Err(GrepRevResolveFailure::ReadFailure(
+            "injected read failure (LIBRA_TEST_GREP_FAIL_REV_RESOLVE)".to_string(),
+        ));
+    }
+
+    let oid = match util::resolve_object_spec_typed(arg).await {
+        Ok(oid) => oid,
+        Err(
+            util::CommitBaseError::ReadFailure(detail)
+            | util::CommitBaseError::CorruptReference(detail),
+        ) => {
+            return Err(GrepRevResolveFailure::ReadFailure(detail));
+        }
+        Err(
+            util::CommitBaseError::InvalidReference(_)
+            | util::CommitBaseError::HeadUnborn
+            | util::CommitBaseError::Ambiguous { .. },
+        ) => {
+            return Err(GrepRevResolveFailure::NotRevision);
+        }
+    };
+
+    let (peeled_oid, obj_type) = match util::peel_to_non_tag_typed(oid, arg) {
+        Ok(pair) => pair,
+        Err(
+            util::CommitBaseError::ReadFailure(detail)
+            | util::CommitBaseError::CorruptReference(detail),
+        ) => {
+            return Err(GrepRevResolveFailure::ReadFailure(detail));
+        }
+        Err(_) => return Err(GrepRevResolveFailure::NotRevision),
+    };
+
+    match obj_type {
+        git_internal::internal::object::types::ObjectType::Commit => {
+            let commit: git_internal::internal::object::commit::Commit = load_object(&peeled_oid)
+                .map_err(|e| {
+                GrepRevResolveFailure::ReadFailure(format!(
+                    "failed to load commit '{}': {}",
+                    peeled_oid, e
+                ))
+            })?;
+            Ok(ResolvedGrepRev {
+                raw_name: arg.to_string(),
+                target: ResolvedGrepRevTarget::Tree {
+                    tree_id: commit.tree_id,
+                    apply_cwd_scope: true,
+                },
+            })
+        }
+        git_internal::internal::object::types::ObjectType::Tree => Ok(ResolvedGrepRev {
+            raw_name: arg.to_string(),
+            target: ResolvedGrepRevTarget::Tree {
+                tree_id: peeled_oid,
+                apply_cwd_scope: !arg.contains(':'),
+            },
+        }),
+        git_internal::internal::object::types::ObjectType::Blob => Ok(ResolvedGrepRev {
+            raw_name: arg.to_string(),
+            target: ResolvedGrepRevTarget::Blob {
+                blob_id: peeled_oid,
+            },
+        }),
+        _ => Err(GrepRevResolveFailure::NotRevision),
+    }
+}
+
+fn has_unescaped_glob(s: &str) -> bool {
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if matches!(ch, '*' | '?' | '[') {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_valid_unseparated_path(arg: &str, cur_dir: &Path, workdir: Option<&Path>) -> bool {
+    if arg.starts_with(":(") {
+        return true;
+    }
+    if has_unescaped_glob(arg) {
+        return true;
+    }
+    if let Some(rest) = arg.strip_prefix(":/") {
+        if rest.is_empty() || has_unescaped_glob(rest) {
+            return true;
+        }
+        return fs::symlink_metadata(workdir.unwrap_or(cur_dir).join(rest)).is_ok();
+    }
+    if let Some(rest) = arg.strip_prefix(":!").or_else(|| arg.strip_prefix(":^")) {
+        if rest.is_empty() || has_unescaped_glob(rest) {
+            return true;
+        }
+        return fs::symlink_metadata(cur_dir.join(rest)).is_ok();
+    }
+    fs::symlink_metadata(cur_dir.join(arg)).is_ok()
+}
+
+struct ResolvedGrepInputs {
+    patterns: Vec<String>,
+    expression: Expr,
+    revs: Vec<ResolvedGrepRev>,
+    pathspecs: Vec<String>,
+}
+
+async fn resolve_grep_inputs(
+    args: &GrepArgs,
+    resolution: Option<&argv::GrepArgvResolution>,
+) -> CliResult<ResolvedGrepInputs> {
+    let Some(res) = resolution else {
+        let (patterns, expression) = build_pattern_expression(args)?;
+        return Ok(ResolvedGrepInputs {
+            patterns,
+            expression,
+            revs: Vec::new(),
+            pathspecs: args.pathspec.clone(),
+        });
+    };
+
+    if let Some(opt) = &res.first_expr_option_after_positional {
+        return Err(grep_usage_error(format!(
+            "option '{opt}' must come before non-option arguments"
+        )));
+    }
+
+    let mut operands: Vec<String> = Vec::new();
+    let mut tokens: Vec<ExprToken> = Vec::new();
+    let mut has_effective_expr_token = false;
+
+    for tok in &res.expr_tokens {
+        match &tok.kind {
+            argv::GrepExprTokenKind::Regexp(pat) => {
+                operands.push(pat.clone());
+                tokens.push(ExprToken::Operand(operands.len() - 1));
+                has_effective_expr_token = true;
+            }
+            argv::GrepExprTokenKind::PatternFile(file) => {
+                let content = fs::read_to_string(file).map_err(|e| {
+                    CliError::fatal(format!("failed to read pattern file '{}': {}", file, e))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+                for line in content.lines().filter(|line| !line.is_empty()) {
+                    operands.push(line.to_string());
+                    tokens.push(ExprToken::Operand(operands.len() - 1));
+                    has_effective_expr_token = true;
+                }
+            }
+            argv::GrepExprTokenKind::And => {
+                tokens.push(ExprToken::And);
+                has_effective_expr_token = true;
+            }
+            argv::GrepExprTokenKind::Or => {
+                tokens.push(ExprToken::Or);
+            }
+            argv::GrepExprTokenKind::Not => {
+                tokens.push(ExprToken::Not);
+                has_effective_expr_token = true;
+            }
+            argv::GrepExprTokenKind::LParen => {
+                tokens.push(ExprToken::LParen);
+                has_effective_expr_token = true;
+            }
+            argv::GrepExprTokenKind::RParen => {
+                tokens.push(ExprToken::RParen);
+                has_effective_expr_token = true;
+            }
+        }
+    }
+
+    let mut pos_slice: &[argv::GrepRawPositional] = &res.raw_positionals;
+    if !has_effective_expr_token {
+        if matches!(pos_slice.first(), Some(argv::GrepRawPositional::DashDash)) {
+            pos_slice = &pos_slice[1..];
+        }
+        let Some(first) = pos_slice.first() else {
+            return Err(grep_usage_error("at least one search pattern is required"));
+        };
+        let positional_pattern = match first {
+            argv::GrepRawPositional::Arg(s) => s.clone(),
+            argv::GrepRawPositional::DashDash => "--".to_string(),
+        };
+        pos_slice = &pos_slice[1..];
+        operands.push(positional_pattern);
+        // A lone `--or` before a positional pattern does not take a left operand.
+        if tokens.iter().all(|t| *t == ExprToken::Or) {
+            tokens.clear();
+        }
+        tokens.push(ExprToken::Operand(operands.len() - 1));
+    }
+
+    if operands.is_empty() {
+        return Err(grep_usage_error("at least one search pattern is required"));
+    }
+
+    // Split remaining positionals at the first `--`.
+    let mut before_dashdash: Vec<String> = Vec::new();
+    let mut after_dashdash: Vec<String> = Vec::new();
+    let mut seen_dashdash = false;
+    for item in pos_slice {
+        if !seen_dashdash {
+            match item {
+                argv::GrepRawPositional::DashDash => {
+                    seen_dashdash = true;
+                }
+                argv::GrepRawPositional::Arg(s) => before_dashdash.push(s.clone()),
+            }
+        } else {
+            match item {
+                argv::GrepRawPositional::DashDash => after_dashdash.push("--".to_string()),
+                argv::GrepRawPositional::Arg(s) => after_dashdash.push(s.clone()),
+            }
+        }
+    }
+
+    // Classify `before_dashdash` into revisions and unseparated paths.
+    let mut revs: Vec<ResolvedGrepRev> = Vec::new();
+    let mut paths_before_dashdash: Vec<String> = Vec::new();
+    let cur_dir = util::cur_dir();
+    let workdir = util::try_working_dir().ok();
+
+    if args.no_index || args.untracked {
+        if seen_dashdash && !before_dashdash.is_empty() {
+            return Err(grep_usage_error(
+                "--no-index or --untracked cannot be used with revs",
+            ));
+        }
+        paths_before_dashdash = before_dashdash;
+    } else if seen_dashdash {
+        for arg in &before_dashdash {
+            match try_resolve_grep_rev(arg).await {
+                Ok(rev) => revs.push(rev),
+                Err(GrepRevResolveFailure::ReadFailure(detail)) => {
+                    return Err(grep_corrupt_error(format!(
+                        "failed to resolve revision '{arg}': {detail}"
+                    )));
+                }
+                Err(GrepRevResolveFailure::NotRevision) => {
+                    return Err(grep_target_error(format!(
+                        "unable to resolve revision: {arg}"
+                    )));
+                }
+            }
+        }
+    } else {
+        for (idx, arg) in before_dashdash.iter().enumerate() {
+            match try_resolve_grep_rev(arg).await {
+                Ok(rev) => {
+                    if fs::symlink_metadata(cur_dir.join(arg)).is_ok() {
+                        return Err(grep_usage_hint_error(
+                            format!("ambiguous argument '{arg}': both revision and filename"),
+                            HINT_DASH_DASH,
+                        ));
+                    }
+                    revs.push(rev);
+                }
+                Err(GrepRevResolveFailure::ReadFailure(detail)) => {
+                    return Err(grep_corrupt_error(format!(
+                        "failed to resolve revision '{arg}': {detail}"
+                    )));
+                }
+                Err(GrepRevResolveFailure::NotRevision) => {
+                    paths_before_dashdash.extend(before_dashdash[idx..].iter().cloned());
+                    break;
+                }
+            }
+        }
+    }
+
+    if !revs.is_empty() {
+        if args.cached {
+            return Err(grep_usage_error("both --cached and trees are given"));
+        }
+        if args.tree.is_some() {
+            return Err(grep_usage_error(
+                "--tree cannot be used with revision arguments",
+            ));
+        }
+    }
+
+    if !seen_dashdash {
+        for (idx, arg) in paths_before_dashdash.iter().enumerate() {
+            if !looks_like_valid_unseparated_path(arg, &cur_dir, workdir.as_deref()) {
+                if !args.no_index && !args.untracked && idx == 0 {
+                    return Err(grep_usage_hint_error(
+                        format!(
+                            "ambiguous argument '{arg}': unknown revision or path not in the working tree."
+                        ),
+                        HINT_DASH_DASH,
+                    ));
+                }
+                return Err(grep_usage_hint_error(
+                    format!("{arg}: no such path in the working tree."),
+                    HINT_NO_SUCH_PATH,
+                ));
+            }
+        }
+    }
+
+    let pathspecs = if seen_dashdash {
+        after_dashdash
+    } else {
+        paths_before_dashdash
+    };
+
+    if tokens.is_empty() {
+        tokens = (0..operands.len()).map(ExprToken::Operand).collect();
+    }
+    let mut position = 0;
+    let expression = parse_or_expression(&tokens, &mut position)?;
+    if position != tokens.len() {
+        return Err(expression_error("unexpected trailing token"));
+    }
+
+    Ok(ResolvedGrepInputs {
+        patterns: operands,
+        expression,
+        revs,
+        pathspecs,
+    })
+}
+
+async fn run_grep(
+    args: &GrepArgs,
+    resolution: Option<&argv::GrepArgvResolution>,
+) -> CliResult<GrepOutput> {
     // ADR-GR-01: `--[no-]exclude-standard` only selects ignore-rule handling
     // for filesystem walks (`--no-index`) or untracked inclusion (`--untracked`);
     // on tracked contents (default / `--cached` / `--tree`) Git rejects it with
@@ -561,13 +1000,17 @@ async fn run_grep(args: &GrepArgs) -> CliResult<GrepOutput> {
         ));
     }
 
+    let resolved = resolve_grep_inputs(args, resolution).await?;
     let dialect = resolve_grep_pattern_type(args).await?;
-    let (patterns, expression) = build_pattern_expression(args)?;
+    let patterns = resolved.patterns;
+    let expression = resolved.expression;
     let matcher = build_matcher(&patterns, args, dialect)?;
 
-    // Resolve the search context (working tree, index, specific tree, or no-index)
+    // Resolve the search context (working tree, index, positional revisions, specific tree, or no-index)
     let context_label = if args.no_index {
         "no-index".to_string()
+    } else if !resolved.revs.is_empty() {
+        "revisions".to_string()
     } else if let Some(tree_ref) = &args.tree {
         format!("tree:{}", tree_ref)
     } else if args.cached {
@@ -577,7 +1020,7 @@ async fn run_grep(args: &GrepArgs) -> CliResult<GrepOutput> {
     };
 
     // Get the list of files to search
-    let files = get_search_files(args).await?;
+    let files = get_search_files(args, &resolved.revs, &resolved.pathspecs).await?;
 
     // Process each file
     let mut matches: Vec<GrepMatch> = Vec::new();
@@ -590,11 +1033,17 @@ async fn run_grep(args: &GrepArgs) -> CliResult<GrepOutput> {
 
     for search_file in &files {
         let path_str = search_file.path.display().to_string();
+        let display_name = format_entry_display(
+            args,
+            search_file.revision.as_deref(),
+            &path_str,
+            search_file.apply_cwd_display,
+        );
         let content = match read_file_content(search_file).await {
             Ok(c) => c,
             Err(GrepReadError::Skippable(message)) => {
                 warnings.push(GrepWarning {
-                    path: path_str,
+                    path: display_name,
                     message,
                 });
                 continue;
@@ -602,8 +1051,7 @@ async fn run_grep(args: &GrepArgs) -> CliResult<GrepOutput> {
             Err(GrepReadError::Fatal(message)) => {
                 return Err(CliError::fatal(format!(
                     "failed to read search input '{}': {}",
-                    search_file.path.display(),
-                    message
+                    display_name, message
                 ))
                 .with_stable_code(StableErrorCode::RepoCorrupt));
             }
@@ -613,7 +1061,7 @@ async fn run_grep(args: &GrepArgs) -> CliResult<GrepOutput> {
         // `-a`/`--text` forces them to be searched as text instead.
         if is_binary(&content) && !args.text {
             warnings.push(GrepWarning {
-                path: search_file.path.display().to_string(),
+                path: display_name,
                 message: "skipped binary file".to_string(),
             });
             continue;
@@ -668,16 +1116,28 @@ async fn run_grep(args: &GrepArgs) -> CliResult<GrepOutput> {
 
         if match_count == 0 {
             if args.files_without_matches {
-                files_without_matches.push(search_file.path.display().to_string());
+                let entry_name = if search_file.revision.is_some() {
+                    display_name.clone()
+                } else {
+                    path_str.clone()
+                };
+                files_without_matches.push(entry_name);
             }
         } else {
             matched_file_count += 1;
             if args.files_with_matches {
-                files_with_matches.push(search_file.path.display().to_string());
+                let entry_name = if search_file.revision.is_some() {
+                    display_name.clone()
+                } else {
+                    path_str.clone()
+                };
+                files_with_matches.push(entry_name);
             } else if args.count {
                 counts.push(GrepCount {
-                    path: search_file.path.display().to_string(),
+                    path: path_str.clone(),
+                    revision: search_file.revision.clone(),
                     count: actual_match_count,
+                    apply_cwd_display: search_file.apply_cwd_display,
                 });
             } else if args.only_matching {
                 // `-o`: emit each matched substring on its own line; context
@@ -695,7 +1155,8 @@ async fn run_grep(args: &GrepArgs) -> CliResult<GrepOutput> {
                     spans.sort_by_key(|(start, _, _)| *start);
                     for (start, _end, matched) in spans {
                         matches.push(GrepMatch {
-                            path: search_file.path.display().to_string(),
+                            path: path_str.clone(),
+                            revision: search_file.revision.clone(),
                             line_number: line_num,
                             line: matched,
                             // `byte_off` from `search_in_content` is the first
@@ -705,6 +1166,7 @@ async fn run_grep(args: &GrepArgs) -> CliResult<GrepOutput> {
                             byte_offset: args.byte_offset.then_some(start),
                             is_context: false,
                             line_prefix: None,
+                            apply_cwd_display: search_file.apply_cwd_display,
                         });
                     }
                 }
@@ -712,20 +1174,21 @@ async fn run_grep(args: &GrepArgs) -> CliResult<GrepOutput> {
                 let file_matches = if args.show_function || args.function_context {
                     let text = String::from_utf8_lossy(&content);
                     let lines: Vec<&str> = text.lines().collect();
-                    let path = search_file.path.display().to_string();
-                    let regex = crate::utils::funcname::configured_funcname_regex(&path).await;
+                    let regex = crate::utils::funcname::configured_funcname_regex(&path_str).await;
                     apply_function_context(file_matches, &lines, regex.as_ref(), args)
                 } else {
                     file_matches
                 };
                 for (line_num, line, byte_off, is_ctx, prefix) in file_matches {
                     matches.push(GrepMatch {
-                        path: search_file.path.display().to_string(),
+                        path: path_str.clone(),
+                        revision: search_file.revision.clone(),
                         line_number: line_num,
                         line,
                         byte_offset: (args.byte_offset && !is_ctx).then_some(byte_off),
                         is_context: is_ctx,
                         line_prefix: prefix,
+                        apply_cwd_display: search_file.apply_cwd_display,
                     });
                 }
             }
@@ -1059,7 +1522,11 @@ fn line_matches(
 }
 
 /// Get the list of files to search, respecting pathspec and ignore rules.
-async fn get_search_files(args: &GrepArgs) -> CliResult<Vec<SearchFile>> {
+async fn get_search_files(
+    args: &GrepArgs,
+    revs: &[ResolvedGrepRev],
+    pathspec: &[String],
+) -> CliResult<Vec<SearchFile>> {
     if args.untracked && args.tree.is_some() {
         return Err(
             CliError::command_usage("--untracked cannot be used with a --tree revision")
@@ -1071,31 +1538,37 @@ async fn get_search_files(args: &GrepArgs) -> CliResult<Vec<SearchFile>> {
         // Search the filesystem directly (no repository / index).
         // `--exclude-standard` applies standard ignore rules (ADR-GR-01);
         // the default is to include ignored files, matching Git.
-        get_no_index_files(&args.pathspec, args.exclude_standard)?
+        get_no_index_files(pathspec, args.exclude_standard)?
+    } else if !revs.is_empty() {
+        get_revision_files(revs, pathspec)?
     } else if let Some(tree_ref) = &args.tree {
         // Search in a specific tree/commit
-        get_tree_files(tree_ref, &args.pathspec).await?
+        get_tree_files(tree_ref, pathspec).await?
     } else if args.cached {
         // Search in index (staged files)
-        get_index_files(&args.pathspec)?
+        get_index_files(pathspec)?
     } else if args.untracked {
         // Search tracked files plus untracked working-tree files. Untracked
         // files respect ignore rules by default; `--no-exclude-standard`
         // includes ignored ones (ADR-GR-01).
-        get_working_tree_files_with_untracked(&args.pathspec, !args.no_exclude_standard)?
+        get_working_tree_files_with_untracked(pathspec, !args.no_exclude_standard)?
     } else {
         // Search in working tree
-        get_working_tree_files(&args.pathspec)?
+        get_working_tree_files(pathspec)?
     };
 
-    apply_max_depth(files, args)
+    apply_max_depth(files, args, pathspec)
 }
 
 /// Drop files deeper than `--max-depth` levels below their matching pathspec
 /// (or below the search root when no pathspec is given). A negative depth, or
 /// no `--max-depth`, leaves the list unchanged. Depth is measured the same way
 /// as Git: a file directly inside a pathspec directory is depth 0.
-fn apply_max_depth(files: Vec<SearchFile>, args: &GrepArgs) -> CliResult<Vec<SearchFile>> {
+fn apply_max_depth(
+    files: Vec<SearchFile>,
+    args: &GrepArgs,
+    pathspec: &[String],
+) -> CliResult<Vec<SearchFile>> {
     let Some(max_depth) = args.max_depth else {
         return Ok(files);
     };
@@ -1109,7 +1582,7 @@ fn apply_max_depth(files: Vec<SearchFile>, args: &GrepArgs) -> CliResult<Vec<Sea
     // relative to the current directory.
     let specs: Vec<PathspecDepthRoot> = if args.no_index {
         let cwd = util::cur_dir();
-        args.pathspec
+        pathspec
             .iter()
             .map(|spec| {
                 let path = PathBuf::from(spec);
@@ -1124,7 +1597,7 @@ fn apply_max_depth(files: Vec<SearchFile>, args: &GrepArgs) -> CliResult<Vec<Sea
             })
             .collect()
     } else {
-        compile_repo_pathspecs(&args.pathspec)?.positive_depth_roots()
+        compile_repo_pathspecs(pathspec)?.positive_depth_roots()
     };
     Ok(files
         .into_iter()
@@ -1214,30 +1687,185 @@ fn path_depth_components(path: &Path) -> usize {
 /// outside a repository each traversal root is its own decision root and only
 /// ignore files under it (plus `core.excludesFile`) are read — never anything
 /// above the traversal root. Ignored directories are pruned entirely.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
+                ) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn leading_parent_dir_prefix(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => out.push(comp),
+            Component::CurDir => {}
+            _ => break,
+        }
+    }
+    out
+}
+
+fn is_literal_magic_spec(raw: &str) -> bool {
+    if crate::utils::pathspec::literal_pathspecs() {
+        return true;
+    }
+    if let Some(rest) = raw.strip_prefix(":(")
+        && let Some((magic, _)) = rest.split_once(')')
+    {
+        return magic
+            .split(',')
+            .any(|word| word.trim().eq_ignore_ascii_case("literal"));
+    }
+    false
+}
+
+fn strip_magic_prefix(raw: &str) -> (&str, bool) {
+    if let Some(rest) = raw.strip_prefix(":(")
+        && let Some((magic, body)) = rest.split_once(')')
+    {
+        let is_top = magic
+            .split(',')
+            .any(|word| word.trim().eq_ignore_ascii_case("top"));
+        return (body, is_top);
+    }
+    if let Some(body) = raw.strip_prefix(":/") {
+        return (body, true);
+    }
+    if let Some(body) = raw.strip_prefix(":!").or_else(|| raw.strip_prefix(":^")) {
+        return (body, false);
+    }
+    (raw, false)
+}
+
+fn non_glob_dir_prefix(norm: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for segment in norm.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if has_unescaped_glob(segment) {
+            break;
+        }
+        out.push(segment);
+    }
+    out
+}
+
 fn get_no_index_files(pathspec: &[String], apply_ignore: bool) -> CliResult<Vec<SearchFile>> {
     use walkdir::WalkDir;
 
     let cwd = util::cur_dir();
     let repo_root = util::try_working_dir().ok();
     let layers = crate::internal::layer::ExclusionSnapshot::for_request();
-    let roots: Vec<PathBuf> = if pathspec.is_empty() {
-        vec![cwd.clone()]
+
+    // Compile pathspecs via shared PathspecSet (ADR-GP-02 #5). Inside a repo,
+    // use the worktree root so `:(top)` and `../` work identically to Git.
+    // Outside a repo (or when a literal path sits outside the repo), fall back
+    // to cwd-based or raw filesystem traversal.
+    let (pathset, base_dir, in_repo): (Option<PathspecSet>, PathBuf, bool) = if pathspec.is_empty()
+    {
+        (None, cwd.clone(), false)
+    } else if let Some(ref workdir) = repo_root
+        && util::is_sub_path(&cwd, workdir)
+    {
+        match PathspecSet::from_workdir(pathspec, &cwd, workdir) {
+            Ok(set) => (Some(set), workdir.clone(), true),
+            Err(PathspecError::OutsideRepository { .. }) => (None, cwd.clone(), false),
+            Err(err) => return Err(pathspec_error_to_cli(err)),
+        }
     } else {
-        pathspec
-            .iter()
-            .map(|spec| {
-                let path = PathBuf::from(spec);
-                if path.is_absolute() {
-                    path
-                } else {
-                    cwd.join(path)
-                }
-            })
-            .collect()
+        match PathspecSet::from_workdir(pathspec, &cwd, &cwd) {
+            Ok(set) => (Some(set), cwd.clone(), false),
+            Err(PathspecError::OutsideRepository { .. }) => (None, cwd.clone(), false),
+            Err(err) => return Err(pathspec_error_to_cli(err)),
+        }
     };
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if pathspec.is_empty() {
+        roots.push(cwd.clone());
+    } else if let Some(ref set) = pathset {
+        if !set.has_positive() {
+            roots.push(cwd.clone());
+        } else {
+            for raw in pathspec {
+                let Some((norm, icase)) = set.positive_spec_match_path(raw) else {
+                    continue;
+                };
+                let root = if icase {
+                    if in_repo {
+                        let rel_to_cwd = pathdiff::diff_paths(base_dir.join(norm), &cwd)
+                            .unwrap_or_else(|| PathBuf::from(norm));
+                        let up = leading_parent_dir_prefix(&rel_to_cwd);
+                        lexical_normalize(&cwd.join(up))
+                    } else {
+                        let (body, is_top) = strip_magic_prefix(raw);
+                        if is_top {
+                            cwd.clone()
+                        } else {
+                            let up = leading_parent_dir_prefix(&lexical_normalize(Path::new(body)));
+                            lexical_normalize(&cwd.join(up))
+                        }
+                    }
+                } else if is_literal_magic_spec(raw) {
+                    lexical_normalize(&base_dir.join(norm))
+                } else {
+                    let prefix = non_glob_dir_prefix(norm);
+                    lexical_normalize(&base_dir.join(prefix))
+                };
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+        }
+    } else {
+        for spec in pathspec {
+            let path = PathBuf::from(spec);
+            let root = if path.is_absolute() {
+                lexical_normalize(&path)
+            } else {
+                lexical_normalize(&cwd.join(path))
+            };
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
 
     let mut files = Vec::new();
     for root in roots {
+        match fs::symlink_metadata(&root) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // ADR-GP-02 #5: a missing literal path after `--` matches no files.
+                continue;
+            }
+            Err(err) => {
+                return Err(CliError::command_usage(format!(
+                    "failed to read '{}': {err}",
+                    root.display()
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidTarget));
+            }
+        }
+
         // ADR-GR-01 decision roots: a traversal root inside the worktree uses
         // the worktree root (root ignore files apply from subdirectories); a
         // root outside any worktree is its own decision root and must not read
@@ -1278,6 +1906,13 @@ fn get_no_index_files(pathspec: &[String], apply_ignore: bool) -> CliResult<Vec<
             if !entry.file_type().is_file() {
                 continue;
             }
+            if let Some(ref set) = pathset {
+                let rel_to_base = pathdiff::diff_paths(entry.path(), &base_dir)
+                    .unwrap_or_else(|| entry.path().to_path_buf());
+                if !set.matches_path(&rel_to_base) {
+                    continue;
+                }
+            }
             // `--exclude-standard`: skip ignored files.
             if apply_ignore
                 && util::check_gitignore_with_layers_as_dir(
@@ -1293,6 +1928,8 @@ fn get_no_index_files(pathspec: &[String], apply_ignore: bool) -> CliResult<Vec<
             let display = pathdiff::diff_paths(&absolute, &cwd).unwrap_or_else(|| absolute.clone());
             files.push(SearchFile {
                 path: display,
+                revision: None,
+                apply_cwd_display: false,
                 blob_hash: None,
                 read_override: Some(absolute),
             });
@@ -1300,6 +1937,68 @@ fn get_no_index_files(pathspec: &[String], apply_ignore: bool) -> CliResult<Vec<
     }
 
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.dedup_by(|a, b| a.path == b.path);
+    Ok(files)
+}
+
+fn get_revision_files(revs: &[ResolvedGrepRev], pathspec: &[String]) -> CliResult<Vec<SearchFile>> {
+    use git_internal::internal::object::tree::{Tree, TreeItemMode};
+
+    let mut files = Vec::new();
+    for rev in revs {
+        match &rev.target {
+            ResolvedGrepRevTarget::Blob { blob_id } => {
+                files.push(SearchFile {
+                    path: PathBuf::new(),
+                    revision: Some(rev.raw_name.clone()),
+                    apply_cwd_display: false,
+                    blob_hash: Some(*blob_id),
+                    read_override: None,
+                });
+            }
+            ResolvedGrepRevTarget::Tree {
+                tree_id,
+                apply_cwd_scope,
+            } => {
+                let tree: Tree = load_object(tree_id).map_err(|e| {
+                    grep_corrupt_error(format!("failed to load tree '{}': {}", tree_id, e))
+                })?;
+                let mut all_items = crate::utils::object_ext::try_get_plain_items_with_mode(&tree)
+                    .map_err(|e| {
+                        grep_corrupt_error(format!("failed to expand tree '{}': {}", tree_id, e))
+                    })?;
+                all_items.retain(|(_, _, mode)| *mode != TreeItemMode::Commit);
+                all_items.sort_by(|a, b| a.0.cmp(&b.0));
+
+                let pathspecs = if *apply_cwd_scope {
+                    Some(compile_repo_pathspecs(pathspec)?)
+                } else if pathspec.is_empty() {
+                    None
+                } else {
+                    Some(
+                        PathspecSet::from_workdir(pathspec, Path::new(""), Path::new(""))
+                            .map_err(pathspec_error_to_cli)?,
+                    )
+                };
+
+                for (item_path, blob_hash, _) in all_items {
+                    if let Some(ref set) = pathspecs
+                        && !set.is_empty()
+                        && !set.matches_path(&item_path)
+                    {
+                        continue;
+                    }
+                    files.push(SearchFile {
+                        path: item_path,
+                        revision: Some(rev.raw_name.clone()),
+                        apply_cwd_display: *apply_cwd_scope,
+                        blob_hash: Some(blob_hash),
+                        read_override: None,
+                    });
+                }
+            }
+        }
+    }
     Ok(files)
 }
 
@@ -1339,6 +2038,8 @@ fn get_working_tree_files_with_untracked(
         if pathspecs.matches_path(&path) {
             files.push(SearchFile {
                 path,
+                revision: None,
+                apply_cwd_display: true,
                 blob_hash: None,
                 read_override: None,
             });
@@ -1381,6 +2082,8 @@ async fn get_tree_files(tree_ref: &str, pathspec: &[String]) -> CliResult<Vec<Se
             .into_iter()
             .map(|(path, blob_hash)| SearchFile {
                 path,
+                revision: None,
+                apply_cwd_display: true,
                 blob_hash: Some(blob_hash),
                 read_override: None,
             })
@@ -1391,6 +2094,8 @@ async fn get_tree_files(tree_ref: &str, pathspec: &[String]) -> CliResult<Vec<Se
             .filter(|(p, _)| pathspecs.matches_path(p))
             .map(|(path, blob_hash)| SearchFile {
                 path,
+                revision: None,
+                apply_cwd_display: true,
                 blob_hash: Some(blob_hash),
                 read_override: None,
             })
@@ -1434,6 +2139,8 @@ fn tracked_files_from_index(
         .filter(|entry| pathspecs.matches_path(&entry.name))
         .map(|entry| SearchFile {
             path: PathBuf::from(&entry.name),
+            revision: None,
+            apply_cwd_display: true,
             blob_hash: include_blob_hash.then_some(entry.hash),
             read_override: None,
         })
@@ -1756,6 +2463,29 @@ fn display_path<'a>(args: &GrepArgs, path: &'a str) -> std::borrow::Cow<'a, str>
     }
 }
 
+fn format_entry_display(
+    args: &GrepArgs,
+    revision: Option<&str>,
+    path: &str,
+    apply_cwd_display: bool,
+) -> String {
+    if let Some(rev) = revision {
+        if path.is_empty() {
+            return rev.to_string();
+        }
+        let rel = if apply_cwd_display {
+            display_path(args, path)
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
+        format!("{rev}:{rel}")
+    } else if apply_cwd_display {
+        display_path(args, path).into_owned()
+    } else {
+        path.to_string()
+    }
+}
+
 /// Render grep output to stdout or JSON.
 fn render_grep_output(
     args: &GrepArgs,
@@ -1784,10 +2514,15 @@ fn render_grep_output(
     let matcher = should_color
         .then(|| build_matcher(&result.patterns, args, dialect))
         .transpose()?;
+    let is_revisions = result.context == "revisions";
 
     if args.files_with_matches {
         for file in result.files_with_matches.as_ref().unwrap_or(&Vec::new()) {
-            let file = display_path(args, file);
+            let file = if is_revisions {
+                std::borrow::Cow::Borrowed(file.as_str())
+            } else {
+                display_path(args, file)
+            };
             if args.null {
                 pager.write_str(&format!("{file}\0"))?;
             } else {
@@ -1796,7 +2531,11 @@ fn render_grep_output(
         }
     } else if args.files_without_matches {
         for file in result.files_without_matches.as_ref().unwrap_or(&Vec::new()) {
-            let file = display_path(args, file);
+            let file = if is_revisions {
+                std::borrow::Cow::Borrowed(file.as_str())
+            } else {
+                display_path(args, file)
+            };
             if args.null {
                 pager.write_str(&format!("{file}\0"))?;
             } else {
@@ -1806,7 +2545,12 @@ fn render_grep_output(
     } else if args.count {
         let sep = if args.null { '\0' } else { ':' };
         for count in result.counts.as_ref().unwrap_or(&Vec::new()) {
-            let file = display_path(args, &count.path);
+            let file = format_entry_display(
+                args,
+                count.revision.as_deref(),
+                &count.path,
+                count.apply_cwd_display,
+            );
             pager.write_line(&format!("{file}{sep}{}", count.count))?;
         }
     } else {
@@ -1821,7 +2565,12 @@ fn render_grep_output(
         let do_break = args.break_;
         let mut prev: Option<(String, usize)> = None;
         for match_item in result.matches.as_ref().unwrap_or(&Vec::new()) {
-            let displayed = display_path(args, &match_item.path).into_owned();
+            let displayed = format_entry_display(
+                args,
+                match_item.revision.as_deref(),
+                &match_item.path,
+                match_item.apply_cwd_display,
+            );
             let new_file = prev
                 .as_ref()
                 .map(|(prev_path, _)| *prev_path != displayed)

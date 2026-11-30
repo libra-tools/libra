@@ -190,15 +190,14 @@ pub struct ConfigArgs {
     pub worktree: bool,
 
     // ── Positional args (Git-compat mode) ────────────────────────────
-    /// Configuration key
-    #[clap(value_name = "key")]
-    pub key: Option<String>,
-    /// Value or value pattern
-    #[clap(value_name = "value")]
-    pub valuepattern: Option<String>,
-    /// Value pattern for `--replace-all` (Git's third positional)
-    #[clap(value_name = "value-pattern")]
-    pub value_pattern: Option<String>,
+    /// Positional operands (`<key> [value [value-pattern]]`).
+    ///
+    /// Uses `trailing_var_arg` to reproduce Git's `PARSE_OPT_STOP_AT_NON_OPTION`
+    /// semantics: once `<key>` is parsed, every subsequent token — including
+    /// hyphen-prefixed values such as `--no-ff`, `-n`, or `--get` — is
+    /// accepted verbatim as a positional operand rather than parsed as a flag.
+    #[clap(trailing_var_arg = true, num_args = 0.., value_name = "ARG")]
+    pub operands: Vec<String>,
     /// Default value when key not found
     #[clap(long, short = 'd')]
     pub default: Option<String>,
@@ -223,6 +222,7 @@ pub enum ConfigCommand {
         /// Configuration key (dotted format, e.g. user.name)
         key: String,
         /// Value to set (interactive input for sensitive keys if omitted)
+        #[clap(allow_hyphen_values = true)]
         value: Option<String>,
         /// Add as additional value (allows duplicates)
         #[clap(long, visible_alias = "append")]
@@ -513,8 +513,7 @@ fn validate_schema_doctor_args(args: &ConfigArgs) -> CliResult<()> {
         || args.type_int
         || args.type_path
         || args.type_expiry_date
-        || args.key.is_some()
-        || args.valuepattern.is_some()
+        || !args.operands.is_empty()
         || args.default.is_some()
     {
         return Err(CliError::command_usage(
@@ -847,8 +846,140 @@ fn regexp_reaches_upgrade_channel(pattern: &str) -> bool {
 /// - value-pattern forms of key-only legacy actions
 ///   (`--unset upgrade.mode <pattern>` must not become an unconditional
 ///   reset, `--get upgrade.mode <pattern>` must not ignore the pattern).
+fn strip_first_dashdash(operands: &[String]) -> Vec<&str> {
+    let mut skipped_dashdash = false;
+    let mut out = Vec::with_capacity(operands.len());
+    for token in operands {
+        if !skipped_dashdash && token == "--" {
+            skipped_dashdash = true;
+            continue;
+        }
+        out.push(token.as_str());
+    }
+    out
+}
+
+fn parse_operands(args: &ConfigArgs) -> CliResult<(Option<&str>, Option<&str>, Option<&str>)> {
+    let normalized = strip_first_dashdash(&args.operands);
+    let max_operands = if args.replace_all { 3 } else { 2 };
+    if normalized.len() > max_operands {
+        return Err(
+            CliError::command_usage("too many arguments for `libra config`")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+    Ok((
+        normalized.first().copied(),
+        normalized.get(1).copied(),
+        normalized.get(2).copied(),
+    ))
+}
+
+#[derive(Default)]
+struct TrailingReadModifiers<'a> {
+    name_only: bool,
+    show_origin: bool,
+    show_scope: bool,
+    fixed_value: bool,
+    null: bool,
+    default: Option<&'a str>,
+}
+
+/// For explicit read actions (`--get`, `--get-all`, `--get-regexp`), extract
+/// known read-modifier flags placed after the positional pattern (e.g.
+/// `config --get-regexp '^name\.' --name-only` or
+/// `config --get k pat --default d`) before any literal `--` separator.
+///
+/// Write modes (`config <key> <value>`, `--add`, `--replace-all`) never call
+/// this helper, so every token after `<key>` stays a verbatim value.
+fn parse_read_operands(
+    args: &ConfigArgs,
+) -> CliResult<(Option<&str>, Option<&str>, TrailingReadModifiers<'_>)> {
+    let mut mods = TrailingReadModifiers {
+        name_only: args.name_only,
+        show_origin: args.show_origin,
+        show_scope: args.show_scope,
+        fixed_value: args.fixed_value,
+        null: args.null,
+        default: args.default.as_deref(),
+    };
+    let mut positionals: Vec<&str> = Vec::with_capacity(args.operands.len());
+    let mut after_dashdash = false;
+    let mut i = 0usize;
+    while i < args.operands.len() {
+        let token = args.operands[i].as_str();
+        if !after_dashdash && token == "--" {
+            after_dashdash = true;
+            i += 1;
+            continue;
+        }
+        if !after_dashdash {
+            match token {
+                "--name-only" => {
+                    mods.name_only = true;
+                    i += 1;
+                    continue;
+                }
+                "--show-origin" => {
+                    mods.show_origin = true;
+                    i += 1;
+                    continue;
+                }
+                "--show-scope" => {
+                    mods.show_scope = true;
+                    i += 1;
+                    continue;
+                }
+                "--fixed-value" => {
+                    mods.fixed_value = true;
+                    i += 1;
+                    continue;
+                }
+                "-z" | "--null" => {
+                    mods.null = true;
+                    i += 1;
+                    continue;
+                }
+                "--default" | "-d" => {
+                    let Some(val) = args.operands.get(i + 1) else {
+                        return Err(CliError::command_usage(format!(
+                            "{token} requires a default value"
+                        ))
+                        .with_stable_code(StableErrorCode::CliInvalidArguments));
+                    };
+                    mods.default = Some(val.as_str());
+                    i += 2;
+                    continue;
+                }
+                _ if token.starts_with("--default=") => {
+                    mods.default = Some(&token["--default=".len()..]);
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        positionals.push(token);
+        i += 1;
+    }
+    if positionals.len() > 2 {
+        return Err(
+            CliError::command_usage("too many arguments for `libra config`")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+    Ok((
+        positionals.first().copied(),
+        positionals.get(1).copied(),
+        mods,
+    ))
+}
+
 fn upgrade_namespace_raw_preflight(args: &ConfigArgs) -> CliResult<()> {
-    let positional_reserved = args.key.as_deref().is_some_and(is_upgrade_namespace_key);
+    let normalized_operands = strip_first_dashdash(&args.operands);
+    let raw_key = normalized_operands.first().copied();
+    let raw_valuepattern = normalized_operands.get(1).copied();
+    let positional_reserved = raw_key.is_some_and(is_upgrade_namespace_key);
     let subcommand_reserved = matches!(
         &args.command,
         Some(
@@ -870,7 +1001,7 @@ fn upgrade_namespace_raw_preflight(args: &ConfigArgs) -> CliResult<()> {
     // upgrade settings live.
     let regexp_reserved = args.get_regexp
         && (args.global || !has_explicit_scope(args))
-        && args.key.as_deref().is_some_and(|pattern| {
+        && raw_key.is_some_and(|pattern| {
             regexp_reaches_upgrade_mode(pattern) || regexp_reaches_upgrade_channel(pattern)
         });
     // `--rename-section <old> <new>` carries its operands in the two
@@ -878,11 +1009,8 @@ fn upgrade_namespace_raw_preflight(args: &ConfigArgs) -> CliResult<()> {
     // rename INTO the reserved namespace escapes the router when combined
     // with another action flag.
     let rename_reserved = args.rename_section
-        && (args.key.as_deref().is_some_and(is_upgrade_namespace_key)
-            || args
-                .valuepattern
-                .as_deref()
-                .is_some_and(is_upgrade_namespace_key));
+        && (raw_key.is_some_and(is_upgrade_namespace_key)
+            || raw_valuepattern.is_some_and(is_upgrade_namespace_key));
     if !positional_reserved && !subcommand_reserved && !regexp_reserved && !rename_reserved {
         return Ok(());
     }
@@ -903,7 +1031,7 @@ fn upgrade_namespace_raw_preflight(args: &ConfigArgs) -> CliResult<()> {
         ));
     }
     if positional_reserved
-        && args.valuepattern.is_some()
+        && raw_valuepattern.is_some()
         && (args.get || args.get_all || args.unset || args.unset_all)
     {
         return Err(upgrade_namespace_usage_error(
@@ -1672,6 +1800,14 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
     }
 
     // Git-compat flag translation
+    let explicit_read_mode = args.get || args.get_all || args.get_regexp;
+    let (arg_key, arg_valuepattern, arg_value_pattern, read_mods) = if explicit_read_mode {
+        let (k, v, mods) = parse_read_operands(args)?;
+        (k, v, None, Some(mods))
+    } else {
+        let (k, v, vp) = parse_operands(args)?;
+        (k, v, vp, None)
+    };
 
     // `--default` is a read option. Git treats `config --default <v> <key>` as
     // an implicit GET and rejects it next to any other action (129). Validate
@@ -1686,8 +1822,8 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
             || args.add
             || args.replace_all
             || args.import
-            || args.key.as_deref() == Some("edit")
-            || args.key.as_deref() == Some("path");
+            || arg_key == Some("edit")
+            || arg_key == Some("path");
         if other_action {
             return Err(CliError::failure(
                 "--default is only applicable to --get, --get-all, or --get-regexp",
@@ -1695,15 +1831,11 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
         if !explicit_get {
-            let key = args
-                .key
-                .as_deref()
-                .filter(|key| !key.is_empty())
-                .ok_or_else(|| {
-                    CliError::failure("--default requires a <key>")
-                        .with_stable_code(StableErrorCode::CliInvalidArguments)
-                })?;
-            if args.valuepattern.is_some() {
+            let key = arg_key.filter(|key| !key.is_empty()).ok_or_else(|| {
+                CliError::failure("--default requires a <key>")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+            })?;
+            if arg_valuepattern.is_some() {
                 return Err(CliError::failure(
                     "--default cannot be combined with a value argument",
                 )
@@ -1739,15 +1871,11 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
         });
     }
     if args.remove_section {
-        let name = args
-            .key
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                CliError::from_legacy_string("error: --remove-section requires a <name>")
-                    .with_exit_code(2)
-            })?;
-        if args.valuepattern.is_some() {
+        let name = arg_key.filter(|s| !s.is_empty()).ok_or_else(|| {
+            CliError::from_legacy_string("error: --remove-section requires a <name>")
+                .with_exit_code(2)
+        })?;
+        if arg_valuepattern.is_some() {
             return Err(CliError::from_legacy_string(
                 "error: --remove-section takes exactly one <name>",
             )
@@ -1759,8 +1887,8 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
     }
     if args.rename_section {
         match (
-            args.key.as_deref().filter(|s| !s.is_empty()),
-            args.valuepattern.as_deref().filter(|s| !s.is_empty()),
+            arg_key.filter(|s| !s.is_empty()),
+            arg_valuepattern.filter(|s| !s.is_empty()),
         ) {
             (Some(old), Some(new)) => {
                 return Ok(ResolvedCommand::RenameSection {
@@ -1776,8 +1904,8 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
             }
         }
     }
-    if args.import || args.key.as_deref() == Some("import") {
-        if args.import && args.key.is_some() {
+    if args.import || arg_key == Some("import") {
+        if args.import && arg_key.is_some() {
             return Err(CliError::from_legacy_string(
                 "error: `libra config --import` does not accept <key>",
             ));
@@ -1786,22 +1914,22 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
     }
 
     // `--edit`/`-e` and the `edit` positional both open the editor.
-    if args.edit || args.key.as_deref() == Some("edit") {
+    if args.edit || arg_key == Some("edit") {
         return Ok(ResolvedCommand::Edit);
     }
     // Check for "path" positional
-    if args.key.as_deref() == Some("path") {
+    if arg_key == Some("path") {
         return Ok(ResolvedCommand::Path);
     }
 
-    if args.value_pattern.is_some() && !args.replace_all {
+    if arg_value_pattern.is_some() && !args.replace_all {
         return Err(
             CliError::failure("value pattern is only accepted with --replace-all")
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_exit_code(2),
         );
     }
-    if args.replace_all && (args.key.is_none() || args.valuepattern.is_none()) {
+    if args.replace_all && (arg_key.is_none() || arg_valuepattern.is_none()) {
         return Err(
             CliError::command_usage("wrong number of arguments for --replace-all")
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
@@ -1809,7 +1937,7 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
     }
 
     // All remaining modes need a key
-    let key = args.key.as_deref().ok_or_else(|| {
+    let key = arg_key.ok_or_else(|| {
         CliError::from_legacy_string("error: missing required argument: <key>").with_exit_code(2)
     })?;
 
@@ -1838,55 +1966,31 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
         .with_exit_code(2));
     }
 
-    if args.get_regexp {
-        return Ok(ResolvedCommand::Get {
-            key: key.to_string(),
-            all: false,
-            reveal: false,
-            regexp: true,
-            value_pattern: args.valuepattern.clone(),
-            fixed_value: args.fixed_value,
+    if args.get_regexp || args.get || args.get_all {
+        let mods = read_mods.unwrap_or(TrailingReadModifiers {
+            name_only: args.name_only,
             show_origin: args.show_origin,
             show_scope: args.show_scope,
-            default: args.default.clone(),
+            fixed_value: args.fixed_value,
             null: args.null,
-            value_type,
-            name_only: args.name_only,
+            default: args.default.as_deref(),
         });
-    }
-    if args.get {
         return Ok(ResolvedCommand::Get {
             key: key.to_string(),
-            all: false,
+            all: !args.get_regexp && !args.get && args.get_all,
             reveal: false,
-            regexp: false,
-            value_pattern: args.valuepattern.clone(),
-            fixed_value: args.fixed_value,
-            show_origin: args.show_origin,
-            show_scope: args.show_scope,
-            default: args.default.clone(),
-            null: args.null,
+            regexp: args.get_regexp,
+            value_pattern: arg_valuepattern.map(str::to_string),
+            fixed_value: mods.fixed_value,
+            show_origin: mods.show_origin,
+            show_scope: mods.show_scope,
+            default: mods.default.map(str::to_string),
+            null: mods.null,
             value_type,
-            name_only: args.name_only,
+            name_only: mods.name_only,
         });
     }
-    if args.get_all {
-        return Ok(ResolvedCommand::Get {
-            key: key.to_string(),
-            all: true,
-            reveal: false,
-            regexp: false,
-            value_pattern: args.valuepattern.clone(),
-            fixed_value: args.fixed_value,
-            show_origin: args.show_origin,
-            show_scope: args.show_scope,
-            default: args.default.clone(),
-            null: args.null,
-            value_type,
-            name_only: args.name_only,
-        });
-    }
-    if (args.unset || args.unset_all) && args.fixed_value && args.valuepattern.is_none() {
+    if (args.unset || args.unset_all) && args.fixed_value && arg_valuepattern.is_none() {
         return Err(
             CliError::command_usage("--fixed-value requires a value pattern for unset")
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
@@ -1896,7 +2000,7 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
         return Ok(ResolvedCommand::Unset {
             key: key.to_string(),
             all: false,
-            value_pattern: args.valuepattern.clone(),
+            value_pattern: arg_valuepattern.map(str::to_string),
             fixed_value: args.fixed_value,
         });
     }
@@ -1904,7 +2008,7 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
         return Ok(ResolvedCommand::Unset {
             key: key.to_string(),
             all: true,
-            value_pattern: args.valuepattern.clone(),
+            value_pattern: arg_valuepattern.map(str::to_string),
             fixed_value: args.fixed_value,
         });
     }
@@ -1915,7 +2019,7 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
                     .with_stable_code(StableErrorCode::CliInvalidArguments),
             );
         }
-        let value = args.valuepattern.as_deref().ok_or_else(|| {
+        let value = arg_valuepattern.ok_or_else(|| {
             CliError::from_legacy_string("error: missing required argument: <value>")
                 .with_exit_code(2)
         })?;
@@ -1940,10 +2044,10 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
     // secure-assignment path for protected keys (see `handle_set`).
     Ok(ResolvedCommand::Set {
         key: key.to_string(),
-        value: args.valuepattern.clone(),
+        value: arg_valuepattern.map(str::to_string),
         add: false,
         replace_all: args.replace_all,
-        value_pattern: args.value_pattern.clone(),
+        value_pattern: arg_value_pattern.map(str::to_string),
         fixed_value: args.fixed_value,
         encrypt: false,
         plaintext: false,
@@ -6306,11 +6410,167 @@ mod args_tests {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "storage-redb")]
     use clap::Parser;
 
-    #[cfg(feature = "storage-redb")]
     use super::*;
+
+    async fn run_file_config(file: &Path, extra: &[&str]) -> CliResult<()> {
+        let file_str = file.to_string_lossy().into_owned();
+        let mut argv = vec!["config".to_string(), "--file".to_string(), file_str];
+        argv.extend(extra.iter().map(|s| (*s).to_string()));
+        let args =
+            ConfigArgs::try_parse_from(argv).map_err(|e| CliError::parse_usage(e.to_string()))?;
+        execute_safe(args, &OutputConfig::default()).await
+    }
+
+    fn read_file_values(file: &Path, key: &str) -> Vec<String> {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        parse_git_config_text(&text)
+            .into_iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn set_value_accepts_triple_dash_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "---weird"])
+            .await
+            .expect("triple-dash value must be accepted");
+    }
+
+    #[tokio::test]
+    async fn get_value_returns_triple_dash_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "---weird"]).await.unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec!["---weird"]);
+    }
+
+    #[tokio::test]
+    async fn set_value_accepts_equals_form_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "--log=3"])
+            .await
+            .expect("equals-form hyphen value must be accepted");
+    }
+
+    #[tokio::test]
+    async fn get_value_returns_equals_form_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "--log=3"]).await.unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec!["--log=3"]);
+    }
+
+    #[tokio::test]
+    async fn set_value_accepts_short_option_like_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "-x"])
+            .await
+            .expect("short-option-like hyphen value must be accepted");
+    }
+
+    #[tokio::test]
+    async fn get_value_returns_short_option_like_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "-x"]).await.unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec!["-x"]);
+    }
+
+    #[tokio::test]
+    async fn set_value_accepts_empty_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", ""])
+            .await
+            .expect("empty value must be accepted");
+    }
+
+    #[tokio::test]
+    async fn get_value_returns_empty_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", ""]).await.unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec![""]);
+    }
+
+    #[tokio::test]
+    async fn add_value_accepts_hyphen_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["--add", "x.y", "first"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--add", "x.y", "--no-ff"])
+            .await
+            .expect("--add must accept hyphen value");
+    }
+
+    #[tokio::test]
+    async fn get_all_value_contains_added_hyphen_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["--add", "x.y", "first"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--add", "x.y", "--no-ff"])
+            .await
+            .unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec!["first", "--no-ff"]);
+    }
+
+    #[tokio::test]
+    async fn replace_all_value_accepts_hyphen_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["--add", "x.y", "first"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--add", "x.y", "second"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--replace-all", "x.y", "--no-ff"])
+            .await
+            .expect("--replace-all must accept hyphen value");
+    }
+
+    #[tokio::test]
+    async fn get_all_value_only_has_replaced_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["--add", "x.y", "first"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--add", "x.y", "second"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--replace-all", "x.y", "--no-ff"])
+            .await
+            .unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec!["--no-ff"]);
+    }
+
+    #[test]
+    fn unknown_flag_without_key_is_still_rejected() {
+        let err = ConfigArgs::try_parse_from(["config", "--bogus-flag"])
+            .expect_err("unknown flag before key must be rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn unknown_flag_without_key_reports_cli_arguments_code() {
+        let err = ConfigArgs::try_parse_from(["config", "--bogus-flag"])
+            .expect_err("unknown flag before key must be rejected");
+        let cli_err = CliError::parse_usage(err.to_string());
+        assert_eq!(cli_err.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert_eq!(cli_err.stable_code().as_str(), "LBR-CLI-002");
+    }
 
     #[cfg(feature = "storage-redb")]
     #[tokio::test]

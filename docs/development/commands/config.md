@@ -43,6 +43,7 @@ flowchart TD
 - 副作用边界：凡是写入索引、对象库、refs/HEAD、reflog、SQLite/D1、工作树或远端的路径，都必须先完成参数校验和 dry-run/预检分支，再执行持久化，避免部分写入后静默成功。
 
 ## 实现历史
+- 2026-11-30（plan `issues/817.md` `I817-01` / #817）：`ConfigArgs` 以 `#[clap(trailing_var_arg = true, num_args = 0..)] operands: Vec<String>` 取代旧的两/三段式位置参数，并在 `ConfigCommand::Set.value` 上启用 `#[clap(allow_hyphen_values = true)]`，复现 Git 的 `PARSE_OPT_STOP_AT_NON_OPTION` 语义（ADR-I817-01/02/03）：`<key>` 之前仍按 clap 严格识别选项并拒绝未知 flag（`LBR-CLI-002`），`<key>` 之后所有 token（含 `--no-ff`、`-n`、`--get` 等）一律按字面值收集；`strip_first_dashdash` 仅移除首个字面 `--` 以保留既有 `--` 逃逸写法，`parse_operands` 强制操作数上限（`--replace-all` ≤ 3，其余模式 ≤ 2，超限报 `LBR-CLI-002`）。
 - 2026-09-20（plan issues/470 FM-03）：新增共享读取 `internal::config::core_file_mode()`（大小写不敏感读 `core.fileMode`/`core.filemode`，Unix 默认 true、非法值 fail-closed 并沿用 `commit.verbose` 的 `CliError::command_usage` 映射）；`index_ext::update_preserving_file_mode` 在 `false` 时保留旧条目 mode、新路径 100644；接入 `add`/`commit -a`/`update-index <path>`，`status` 仅做非法值校验。纯解析函数 `resolve_core_file_mode` 带单测。
 
 - 本节依据本地 main 分支提交历史重写，筛选与该命令实现、测试或文档路径直接相关的提交；以下是归纳后的实现脉络。

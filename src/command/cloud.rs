@@ -2300,28 +2300,111 @@ async fn create_r2_object_store_for_db_path(
     Ok(Arc::new(s3))
 }
 
-async fn validate_cloud_backup_env(skip_r2: bool) -> CloudResult<()> {
-    let mut required = vec![
-        "LIBRA_D1_ACCOUNT_ID",
-        "LIBRA_D1_API_TOKEN",
-        "LIBRA_D1_DATABASE_ID",
-    ];
+/// Required Cloudflare D1 configuration keys for cloud backup operations.
+pub(crate) const CLOUD_D1_REQUIRED_KEYS: [&str; 3] = [
+    "LIBRA_D1_ACCOUNT_ID",
+    "LIBRA_D1_API_TOKEN",
+    "LIBRA_D1_DATABASE_ID",
+];
 
-    if !skip_r2 {
-        required.extend_from_slice(&[
-            "LIBRA_STORAGE_ENDPOINT",
-            "LIBRA_STORAGE_BUCKET",
-            "LIBRA_STORAGE_ACCESS_KEY",
-            "LIBRA_STORAGE_SECRET_KEY",
-        ]);
+/// Required Cloudflare R2 object-storage configuration keys for cloud backup operations.
+pub(crate) const CLOUD_R2_REQUIRED_KEYS: [&str; 4] = [
+    "LIBRA_STORAGE_ENDPOINT",
+    "LIBRA_STORAGE_BUCKET",
+    "LIBRA_STORAGE_ACCESS_KEY",
+    "LIBRA_STORAGE_SECRET_KEY",
+];
+
+/// Authoritative 7-key list shared by `validate_cloud_backup_env` and
+/// `cloud_backup_configuration` (3 D1 keys followed by 4 R2 keys).
+pub(crate) const CLOUD_BACKUP_REQUIRED_KEYS: [&str; 7] = [
+    CLOUD_D1_REQUIRED_KEYS[0],
+    CLOUD_D1_REQUIRED_KEYS[1],
+    CLOUD_D1_REQUIRED_KEYS[2],
+    CLOUD_R2_REQUIRED_KEYS[0],
+    CLOUD_R2_REQUIRED_KEYS[1],
+    CLOUD_R2_REQUIRED_KEYS[2],
+    CLOUD_R2_REQUIRED_KEYS[3],
+];
+
+/// Required cloud backup keys for `validate_cloud_backup_env`.
+///
+/// When `skip_r2` is `true` (e.g. `cloud restore --metadata-only`), only the
+/// leading 3 D1 keys are required.
+pub(crate) fn cloud_backup_required_keys(skip_r2: bool) -> &'static [&'static str] {
+    if skip_r2 {
+        &CLOUD_BACKUP_REQUIRED_KEYS[..CLOUD_D1_REQUIRED_KEYS.len()]
+    } else {
+        &CLOUD_BACKUP_REQUIRED_KEYS
     }
+}
+
+/// Configuration completeness of the 7 required cloud backup keys (`D1` + `R2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by I1063-01 in src/cli.rs.
+pub(crate) enum CloudBackupConfiguration {
+    /// All 7 required keys resolve to non-empty values.
+    Configured,
+    /// At least 1 required key resolves to a non-empty value, the remaining
+    /// keys are missing/empty, and no resolution error occurred.
+    PartiallyConfigured,
+    /// None of the 7 required keys are set (and no resolution error occurred).
+    NotConfigured,
+    /// Repository DB path resolution or any key resolution failed.
+    Unknown,
+}
+
+async fn probe_cloud_backup_configuration_with<F, Fut>(
+    local_db_path: CloudResult<PathBuf>,
+    mut resolve: F,
+) -> CloudBackupConfiguration
+where
+    F: FnMut(&'static str, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = CloudResult<Option<String>>>,
+{
+    let Ok(db_path) = local_db_path else {
+        return CloudBackupConfiguration::Unknown;
+    };
+    let mut present = 0usize;
+    for key in CLOUD_BACKUP_REQUIRED_KEYS {
+        match resolve(key, db_path.clone()).await {
+            Ok(Some(value)) if !value.is_empty() => present += 1,
+            Ok(_) => {}
+            Err(_) => return CloudBackupConfiguration::Unknown,
+        }
+    }
+    if present == CLOUD_BACKUP_REQUIRED_KEYS.len() {
+        CloudBackupConfiguration::Configured
+    } else if present == 0 {
+        CloudBackupConfiguration::NotConfigured
+    } else {
+        CloudBackupConfiguration::PartiallyConfigured
+    }
+}
+
+/// Read-only probe returning the cloud backup configuration state across all 7
+/// required keys (`CLOUD_BACKUP_REQUIRED_KEYS`), resolving each key via env and
+/// `vault.env.*` (`LocalIdentityTarget::ExplicitDb`).
+///
+/// Never mutates config, never emits or returns key values, and maps any local
+/// DB path or config resolution error to [`CloudBackupConfiguration::Unknown`].
+#[allow(dead_code)] // Consumed by I1063-01 in src/cli.rs.
+pub(crate) async fn cloud_backup_configuration() -> CloudBackupConfiguration {
+    probe_cloud_backup_configuration_with(cloud_local_db_path(), |key, db_path| async move {
+        resolve_cloud_env(key, Some(&db_path)).await
+    })
+    .await
+}
+
+async fn validate_cloud_backup_env(skip_r2: bool) -> CloudResult<()> {
+    let required = cloud_backup_required_keys(skip_r2);
 
     let local_db_path = cloud_local_db_path()?;
     let mut missing: Vec<String> = Vec::new();
     for key in required {
         match resolve_cloud_env(key, Some(&local_db_path)).await? {
             Some(value) if !value.is_empty() => {}
-            _ => missing.push(key.to_string()),
+            _ => missing.push((*key).to_string()),
         }
     }
 
@@ -12781,5 +12864,143 @@ mod tests {
             assert_eq!(err_exec.stable_code(), err_safe.stable_code());
             assert_eq!(err_exec.to_string(), err_safe.to_string());
         }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #1063 (I1063-07): cloud backup configuration probe & 7-key list
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn cloud_backup_configuration_configured() {
+        let state = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |_key, _db| async { Ok(Some("configured-value".to_string())) },
+        )
+        .await;
+        assert_eq!(state, CloudBackupConfiguration::Configured);
+    }
+
+    #[tokio::test]
+    async fn cloud_backup_configuration_partially_configured() {
+        // Group 1: D1 keys only (no resolution error).
+        let d1_only = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |key, _db| async move {
+                Ok(CLOUD_D1_REQUIRED_KEYS
+                    .contains(&key)
+                    .then(|| "present".to_string()))
+            },
+        )
+        .await;
+        assert_eq!(d1_only, CloudBackupConfiguration::PartiallyConfigured);
+
+        // Group 2: R2 keys only (no resolution error).
+        let r2_only = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |key, _db| async move {
+                Ok(CLOUD_R2_REQUIRED_KEYS
+                    .contains(&key)
+                    .then(|| "present".to_string()))
+            },
+        )
+        .await;
+        assert_eq!(r2_only, CloudBackupConfiguration::PartiallyConfigured);
+
+        // Group 3: 6 of 7 keys present, 1 key missing (no resolution error).
+        let missing_one = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |key, _db| async move {
+                Ok((key != CLOUD_R2_REQUIRED_KEYS[3]).then(|| "present".to_string()))
+            },
+        )
+        .await;
+        assert_eq!(missing_one, CloudBackupConfiguration::PartiallyConfigured);
+    }
+
+    #[tokio::test]
+    async fn cloud_backup_configuration_not_configured() {
+        let all_none = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |_key, _db| async { Ok(None) },
+        )
+        .await;
+        assert_eq!(all_none, CloudBackupConfiguration::NotConfigured);
+
+        let all_empty = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |_key, _db| async { Ok(Some(String::new())) },
+        )
+        .await;
+        assert_eq!(all_empty, CloudBackupConfiguration::NotConfigured);
+    }
+
+    #[tokio::test]
+    async fn cloud_backup_configuration_unknown_on_resolution_error() {
+        // Error on first key -> Unknown.
+        let immediate_err = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |_key, _db| async { Err(CloudError::Generic("config read failed".to_string())) },
+        )
+        .await;
+        assert_eq!(immediate_err, CloudBackupConfiguration::Unknown);
+
+        // Some keys present + one key errors -> Unknown (AC-4 takes precedence over AC-2).
+        let partial_plus_err = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |key, _db| async move {
+                if CLOUD_D1_REQUIRED_KEYS.contains(&key) {
+                    Ok(Some("present".to_string()))
+                } else if key == CLOUD_R2_REQUIRED_KEYS[0] {
+                    Err(CloudError::Generic("corrupt global db".to_string()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await;
+        assert_eq!(partial_plus_err, CloudBackupConfiguration::Unknown);
+    }
+
+    #[tokio::test]
+    async fn cloud_backup_configuration_unknown_without_local_db() {
+        let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_clone = Arc::clone(&called);
+        let state = probe_cloud_backup_configuration_with(
+            Err(CloudError::Generic("not inside a repository".to_string())),
+            move |_key, _db| {
+                called_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(Some("unexpected".to_string())) }
+            },
+        )
+        .await;
+        assert_eq!(state, CloudBackupConfiguration::Unknown);
+        assert_eq!(
+            called.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "resolver must not be called when local_db_path fails"
+        );
+    }
+
+    #[test]
+    fn cloud_backup_configuration_single_key_source() {
+        let expected_all = [
+            "LIBRA_D1_ACCOUNT_ID",
+            "LIBRA_D1_API_TOKEN",
+            "LIBRA_D1_DATABASE_ID",
+            "LIBRA_STORAGE_ENDPOINT",
+            "LIBRA_STORAGE_BUCKET",
+            "LIBRA_STORAGE_ACCESS_KEY",
+            "LIBRA_STORAGE_SECRET_KEY",
+        ];
+        assert_eq!(CLOUD_BACKUP_REQUIRED_KEYS, expected_all);
+        assert_eq!(
+            cloud_backup_required_keys(false),
+            &CLOUD_BACKUP_REQUIRED_KEYS[..]
+        );
+        assert_eq!(
+            cloud_backup_required_keys(true),
+            &CLOUD_D1_REQUIRED_KEYS[..]
+        );
+        assert_eq!(cloud_backup_required_keys(true).len(), 3);
     }
 }

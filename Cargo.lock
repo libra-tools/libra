@@ -6611,7 +6611,7 @@ dependencies = [
 
 [[package]]
 name = "libra-core"
-version = "0.1.0"
+version = "0.30.805"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6692,7 +6692,7 @@ dependencies = [
 
 [[package]]
 name = "libra-model"
-version = "0.1.0"
+version = "0.30.805"
 dependencies = [
  "sea-orm",
  "serde",

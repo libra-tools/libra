@@ -211,17 +211,17 @@ const INDEX_REPAIR_LOCK_METADATA_READ_CAP: u64 = 1024;
 const INDEX_REPAIR_STAGING_SCAN_CAP: usize = 1_024;
 const INDEX_REPAIR_STAGING_REMOVE_CAP: usize = 256;
 const INDEX_REPAIR_STAGING_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
-#[cfg(not(any(test, feature = "test-support")))]
+#[cfg(not(test))]
 const INDEX_REPAIR_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 const INDEX_REPAIR_LOCK_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
-#[cfg(not(any(test, feature = "test-support")))]
+#[cfg(not(test))]
 const INDEX_REPAIR_MARKER_PAGE_CAP: usize = 100_000;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 const INDEX_REPAIR_MARKER_PAGE_CAP: usize = 3;
-#[cfg(not(any(test, feature = "test-support")))]
+#[cfg(not(test))]
 const INDEX_REPAIR_BATCH_SIZE: usize = 100;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 const INDEX_REPAIR_BATCH_SIZE: usize = 2;
 /// Markers published per generation-lock acquisition in batch mode
 /// (ADR-OI-04 item 1). Not configurable.

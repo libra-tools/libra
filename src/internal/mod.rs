@@ -14,6 +14,7 @@ pub use libra_core::internal::{
 };
 
 pub mod ai;
+pub mod completion;
 pub mod protocol;
 pub mod repo_hooks;
 

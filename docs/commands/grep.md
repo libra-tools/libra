@@ -5,14 +5,23 @@ Search for patterns in tracked files.
 ## Synopsis
 
 ```
-libra grep [<options>] <pattern> [-- <pathspec>...]
-libra grep -e <pattern> [-e <pattern>...] [-- <pathspec>...]
-libra grep -f <file> [-- <pathspec>...]
+libra grep [OPTIONS] [-e] <PATTERN> [<rev>...] [[--] <path>...]
+libra grep -e <pattern> [-e <pattern>...] [<rev>...] [[--] <path>...]
+libra grep -f <file> [<rev>...] [[--] <path>...]
 ```
 
 ## Description
 
-`libra grep` searches for text patterns in tracked files. By default it searches the working tree, but it can also search the index (`--cached`) or a specific revision (`--tree <revision>`). Patterns are interpreted as regular expressions unless `--fixed-strings` (alias `--fixed-string`) is specified.
+`libra grep` searches for text patterns in tracked files. By default it searches the working tree, and it can also search the index (`--cached`) or historical revisions via positional `<rev>` arguments (Git syntax, prefixed with `<rev>:`) or via `--tree <revision>` (Libra extension, unprefixed). Patterns are interpreted as regular expressions unless `--fixed-strings` (alias `--fixed-string`) is specified.
+
+### Positional arguments
+
+Once any effective pattern token is supplied (`-e` values, non-empty lines from `-f`, or boolean operators other than a lone `--or`), every positional argument is classified as a revision or path — pass extra patterns with `-e` instead of trailing positionals. Otherwise the first positional argument is the pattern (a leading `--` terminates options and passes the next token as the pattern).
+
+Arguments before `--` are resolved as revisions from left to right (commits, annotated tags peeled to their target, tree objects, `<rev>:<path>` trees, and blobs):
+- If `--` is present, every argument before `--` must resolve as a revision (`unable to resolve revision: <arg>`), and arguments after `--` are pathspecs without existence checks.
+- Without `--`, an argument that resolves as both a revision and an existing path fails with `ambiguous argument '<arg>': both revision and filename` (separate with `--`). The first non-revision starts the path segment; each unseparated path must exist or look like a glob/magic pathspec, otherwise the first path fails with `ambiguous argument '<arg>': unknown revision or path not in the working tree.` and subsequent paths (or any unseparated path under `--no-index`/`--untracked`) fail with `<arg>: no such path in the working tree.`.
+- Positional revisions cannot be combined with `--cached` (`both --cached and trees are given`), `--tree` (`--tree cannot be used with revision arguments`), or `--no-index`/`--untracked` (`--no-index or --untracked cannot be used with revs`). Expression options (`-e`/`--regexp`/`-f`/`--file`) must come before positional arguments.
 
 Multiple patterns can be supplied via `-e` flags or read from files via `-f`. When multiple patterns are active, a file matches if any pattern matches at least one line (OR semantics). With `--all-match`, a file is included only if every pattern matches at least one line in that file (AND semantics across patterns, not across lines).
 
@@ -62,11 +71,11 @@ empty group) is a usage error with no output.
 | Max count | `-m` | `--max-count <NUM>` | Stop after NUM matching lines per file. |
 | Only matching | `-o` | `--only-matching` | Print only the matched parts of a line, one match per output line (context lines are suppressed). |
 | Pathspec | | positional (trailing) | Restrict search to files matching the given paths. |
-| Tree | | `--tree <REVISION>` | Search in the specified revision or commit tree instead of the working tree. |
+| Tree | | `--tree <REVISION>` | Search in the specified commit tree without a `<rev>:` prefix (Libra extension; mutually exclusive with positional `<rev>` arguments). |
 | Recurse submodules | | `--recurse-submodules` / `--no-recurse-submodules` | Accepted for Git parity; submodule recursion is a documented narrowing (no-op). |
-| Cached | | `--cached` | Search in the index (staging area) instead of the working tree. |
-| Untracked | | `--untracked` | In addition to tracked files, also search untracked, non-ignored files in the working tree. With `--no-exclude-standard`, ignored files are included too. Cannot be combined with `--cached` or `--tree`. |
-| No index | | `--no-index` | Search the filesystem directly (the given paths, or the current directory) without a repository or index. Works outside a repository, recurses every file including ignored ones (skipping `.git`/`.libra`), and shows paths relative to the current directory. With `--exclude-standard`, standard ignore rules are applied (see below). Cannot be combined with `--cached`, `--untracked`, or `--tree`. |
+| Cached | | `--cached` | Search in the index (staging area) instead of the working tree. Cannot be combined with positional `<rev>` arguments. |
+| Untracked | | `--untracked` | In addition to tracked files, also search untracked, non-ignored files in the working tree. With `--no-exclude-standard`, ignored files are included too. Cannot be combined with `--cached`, `--tree`, or positional `<rev>` arguments. |
+| No index | | `--no-index` | Search the filesystem directly (the given pathspecs, or the current directory) without a repository or index. Paths are pathspecs (globs and magic such as `:(literal)`, `:(top)`, `:(icase)`, `:(exclude)`); overlapping roots are searched once, and a missing literal path after `--` matches nothing. Works outside a repository, recurses every file including ignored ones (skipping `.git`/`.libra`), and shows paths relative to the current directory. With `--exclude-standard`, standard ignore rules are applied (see below). Cannot be combined with `--cached`, `--untracked`, `--tree`, or positional `<rev>` arguments. |
 | Full name | | `--full-name` | Show paths relative to the repository root instead of the current directory. Repository-mode searches display paths relative to the current directory by default; this restores the worktree-root-relative form. `--no-index` is unaffected. |
 | Exclude standard | | `--exclude-standard` / `--no-exclude-standard` | Select whether standard ignore rules (`.gitignore`/`.libraignore`, `info/exclude`, `core.excludesFile`) apply to filesystem searches. Only valid with `--no-index` (which by default *includes* ignored files, so `--exclude-standard` excludes them) or `--untracked` (which by default *excludes* ignored files, so `--no-exclude-standard` includes them). Using either flag for tracked contents (default / `--cached` / `--tree`) is a usage error: `--[no-]exclude-standard cannot be used for tracked contents` (exit 2; Git exits 128 — documented difference). The two flags override each other; the last one given wins (Git semantics). |
 | Max depth | | `--max-depth <DEPTH>` | Descend at most DEPTH levels of directories below each pathspec. A file directly inside the pathspec directory is depth 0; a negative value means no limit. With no pathspec, depth is measured from the current directory (a repository-mode search with no pathspec is scoped to the current directory; pass `:/` to search the whole tree). |
@@ -367,11 +376,11 @@ External tools like `grep`, `rg`, or `ag` are excellent for searching files on d
 
 For pure working-tree searches, external tools are often faster. Libra's grep trades raw speed for version-control integration.
 
-### Why `--tree` for revision search?
+### Positional `<rev>` and `--tree` for revision search
 
-The `--tree` flag searches the content of a specific revision's tree object, reading blob data directly from the object store. This is equivalent to `git grep <revision>` but uses a named flag instead of a positional argument to avoid ambiguity between patterns and revision specifiers.
-
-Git's positional syntax (`git grep <pattern> <revision>`) is a common source of confusion because the parser must distinguish between a pattern and a revision. Libra avoids this ambiguity by requiring `--tree` as an explicit flag.
+Libra supports both Git's positional revision syntax (`libra grep -e <pattern> <rev>... [-- <path>...]`) and Libra's `--tree <rev>` extension:
+- Positional `<rev>` arguments accept commits, annotated tags, tree objects (`HEAD^{tree}`), subtrees (`HEAD:dir`), and blobs (`HEAD:file`), prefixing output lines with `<rev>:` (or `<rev>` for blobs) and recording `revision` in JSON output (`context: "revisions"`).
+- `--tree <rev>` accepts a commit and omits the `<rev>:` prefix (`context: "tree:<rev>"`) for scripts that expect bare paths. The two forms are mutually exclusive.
 
 ### Why `--cached` for index search?
 
@@ -405,7 +414,7 @@ jj does not have a built-in grep command. Users are expected to use external too
 | Invert match | `-v` / `--invert-match` | `-v` / `--invert-match` | N/A |
 | Byte offset | `-b` / `--byte-offset` | Not supported | N/A |
 | Pathspec | Trailing positional | Trailing positional | N/A |
-| Revision search | `--tree <REVISION>` | `<revision>` (positional) | N/A |
+| Revision search | `<revision>...` (positional, `<rev>:` prefix) and `--tree <REVISION>` (unprefixed) | `<revision>` (positional) | N/A |
 | Index search | `--cached` | `--cached` | N/A |
 | Context lines | `-A` / `-B` / `-C` | `-C` / `-A` / `-B` | N/A |
 | Extended regexp | `-E` / `--extended-regexp` | `-E` / `--extended-regexp` | N/A |
@@ -429,7 +438,9 @@ Note: jj does not have a built-in grep command. Users rely on external tools lik
 | Not a libra repository | `LBR-REPO-001` | 128 |
 | No pattern provided (and no `-e` or `-f`) | Clap argument error | 2 |
 | Invalid regex pattern | `LBR-CLI-002` (CliInvalidArguments) | 2 |
-| Revision not found (`--tree`) | `LBR-CLI-003` (CliInvalidTarget) | 2 |
+| Revision not found (`--tree` or positional `<rev> --`) | `LBR-CLI-003` (CliInvalidTarget) | 2 (Git: 128) |
+| Ambiguous rev/path, missing unseparated path, option after positional, or rev conflict with `--cached`/`--tree`/`--no-index`/`--untracked` | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
+| Repository read failure during revision resolution | `LBR-REPO-002` (RepoCorrupt) | 2 (Git: 128) |
 | No matches found | Status-only signal | 1 |
 | `--[no-]exclude-standard` on tracked contents (default / `--cached` / `--tree`) | `LBR-CLI-002` (CliInvalidArguments) | 2 |
 | Failed to read file (non-fatal) | Warning in output, file skipped | 0 |

@@ -3,10 +3,10 @@
 List references advertised by a remote repository without downloading objects or updating local refs.
 
 ```bash
-libra ls-remote [OPTIONS] <repository> [patterns...]
+libra ls-remote [OPTIONS] [<repository> [patterns...]]
 ```
 
-`<repository>` can be a configured remote name when run inside a Libra repository, a URL, or a local Git/Libra repository path.
+`<repository>` can be a configured remote name when run inside a Libra repository, a URL, or a local Git/Libra repository path. When omitted, ls-remote without a repository uses the only remote or origin, printing `From <url>` (credential-redacted) to stderr after discovery succeeds unless `--quiet`, `--json`, or `--get-url` is active. If no remote is configured — or multiple remotes exist without `origin` — `ls-remote` exits with status `128` (`LBR-REPO-003`). Unlike Git's `-q`, which only suppresses the `From <url>` line, Libra's global `-q`/`--quiet` suppresses both the `From` line and stdout ref listing.
 
 ## Options
 

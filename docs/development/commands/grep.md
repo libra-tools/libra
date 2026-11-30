@@ -6,7 +6,7 @@
 
 ## 对比 Git 与兼容性
 
-- 兼容级别：`partial`。tracked/index/tree search 与常用匹配/count/list/line flags 已支持；仓库搜索 pathspec 经共享 `utils::pathspec::PathspecSet` 支持普通路径/目录前缀、默认通配符、`:(top)`、`:(exclude)`、`:(icase)`、`:(literal)`、`:(glob)`；`-A`/`-B`/`-C` 上下文行、`-E`/`-G` 正则别名（`-P` 显式拒绝，命令错误退出 2）、`-a`/`-I` 二进制控制、`--heading`/`--break`、`-z`/`--null`、`-m`/`--max-count`、`-o`/`--only-matching`、`--untracked`（worktree 搜索额外纳入未跟踪、非忽略文件；`--no-exclude-standard` 时也纳入被忽略文件）、`--no-index`（无仓库、递归遍历文件系统、默认不套用 ignore；`--exclude-standard` 时套用标准忽略规则——仓库内以工作树根为判定根、仓库外以每个遍历根为判定根；不使用仓库 pathspec magic）、`--[no-]exclude-standard`（只对 `--no-index`/`--untracked` 有意义；对已跟踪内容使用是用法错误，退出 2）、`--max-depth <DEPTH>`（每个 pathspec 下最多下降 DEPTH 层目录；无 pathspec 时相对搜索根；负值=无限制）已支持。退出码遵循 Git grep 合同：命中 0、无命中 1 且不打印错误诊断、grep 命令层错误 2；仓库预检错误仍走 Libra 标准 fatal 退出码。
+- 兼容级别：`partial`。tracked/index/tree/positional-rev search 与常用匹配/count/list/line flags 已支持；仓库搜索与 `--no-index` pathspec 均经共享 `utils::pathspec::PathspecSet` 支持普通路径/目录前缀、默认通配符、`:(top)`、`:(exclude)`、`:(icase)`、`:(literal)`、`:(glob)`（`--no-index` 重叠根只搜索一次，`--` 后缺失的字面路径按无匹配处理）；位置 `<rev>` 支持 commit/tag/tree/`<rev>:<path>`/blob 并输出 `<rev>:` 前缀（给出任何有效模式记号后所有位置参数均按修订或路径分类，附 Git 歧义/`--` 诊断）；`-A`/`-B`/`-C` 上下文行、`-E`/`-G` 正则别名（`-P` 经 `fancy-regex` 支持）、`-a`/`-I` 二进制控制、`--heading`/`--break`、`-z`/`--null`、`-m`/`--max-count`、`-o`/`--only-matching`、`--untracked`（worktree 搜索额外纳入未跟踪、非忽略文件；`--no-exclude-standard` 时也纳入被忽略文件）、`--no-index`（无仓库、递归遍历文件系统、默认不套用 ignore；`--exclude-standard` 时套用标准忽略规则——仓库内以工作树根为判定根、仓库外以每个遍历根为判定根）、`--[no-]exclude-standard`（只对 `--no-index`/`--untracked` 有意义；对已跟踪内容使用是用法错误，退出 2）、`--max-depth <DEPTH>`（每个 pathspec 下最多下降 DEPTH 层目录；无 pathspec 时相对搜索根；负值=无限制）已支持。退出码遵循 Git grep 合同：命中 0、无命中 1 且不打印错误诊断、grep 命令层错误 2；仓库预检错误仍走 Libra 标准 fatal 退出码。
 
 - 当前矩阵承诺常用 Git 行为已支持；新增语义必须同步矩阵、用户文档和测试。
 
@@ -14,7 +14,7 @@
 ## 设计方案
 
 - 入口与分发：已公开接入 `src/cli.rs::Commands`；已由 `src/command/mod.rs` 导出。CLI 层在 `src/cli.rs` 把解析后的参数交给命令模块，命令模块负责把领域错误转换为 `CliError` / `CliResult`。
-- 源码分层：主要实现文件为 `src/command/grep.rs`。参数/子命令类型包括：`GrepArgs`；输出、错误或状态类型包括：`GrepOutput`；主要执行函数包括：`execute`、`execute_safe`。
+- 源码分层：主要实现文件为 `src/command/grep.rs` 与 `src/command/grep/argv.rs`（基于根命令元数据的原始 argv 预扫描与 `-e`/`-f` 值附着重写）。参数/子命令类型包括：`GrepArgs`、`argv::GrepArgvResolution`；输出、错误或状态类型包括：`GrepOutput`；主要执行函数包括：`execute`、`execute_safe`、`execute_safe_with_resolution`（含位置 `<rev>` 分类与修订树/blob 搜索）。
 - 执行路径：`execute_safe` 负责 CLI 安全包装、错误映射和输出配置；索引路径会加载、比较、刷新或保存 `.libra/index`；对象路径会解析 revision 并读写 blob/tree/commit/tag 等对象；数据库路径会通过 SeaORM/SQLite 或 D1 客户端持久化元数据。
 
 - 流程图：以下流程图按当前源码分层展示主路径和底层对象边界，便于维护者把代码入口、执行函数和副作用范围对应起来。

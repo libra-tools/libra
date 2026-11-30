@@ -10,7 +10,7 @@ Create, delete, rename, inspect, or list branches.
 libra branch [<new_branch>] [<commit_hash>]
 libra branch [--create-reflog] -f <name> [<start-point>]
 libra branch [-t | --track[=direct|inherit] | --no-track] <new_branch> [<start-point>]
-libra branch -l [-r | -a] [--contains <commit>] [--no-contains <commit>] [--points-at <object>] [--merged [<commit>]] [--no-merged [<commit>]] [--sort <key>] [--no-sort] [--ignore-case] [--format <format>] [--column[=<mode>]] [-v | --verbose]
+libra branch -l [-r | -a] [--contains <commit>] [--no-contains <commit>] [--points-at <object>] [--merged [<commit>]] [--no-merged [<commit>]] [--sort <key>] [--no-sort] [--ignore-case] [--format <format>] [--column[=<mode>]] [-v | --verbose] [<pattern>...]
 libra branch -d <name>
 libra branch -D <name>
 libra branch -m [<old>] <new>
@@ -38,9 +38,10 @@ Branch **query** forms (bare list, `-l`/`-r`/`-a`, `--show-current`, `-v`, list 
 
 | Flag | Long | Value | Description |
 |------|------|-------|-------------|
-| | `<new_branch>` | positional | Create a new branch pointing at HEAD or `<commit_hash>` |
-| | `<commit_hash>` | positional (requires `new_branch`) | Base commit for the new branch |
-| `-l` | `--list` | | List branches (default when no action is specified) |
+| | `<new_branch>` | positional | Create a new branch pointing at HEAD or `<commit_hash>`, or act as the first wildcard pattern when listing (`-l` / `--list`) |
+| | `<commit_hash>` | positional (requires `new_branch`) | Base commit for the new branch, or second wildcard pattern when listing |
+| | `<pattern>...` | positional (with `-l`/`--list`) | Additional Git-style wildcard patterns (union semantics) to filter listed branches; matches local names (`feat/*`), remote-tracking short names (`origin/*`), and remote HEAD symrefs (`origin/HEAD`) |
+| `-l` | `--list` | `[<pattern>...]` | List branches (default when no action is specified), optionally filtered by one or more positional wildcard patterns |
 | `-D` | `--delete-force` | `<name>` | Force-delete a branch, even if not fully merged |
 | `-d` | `--delete` | `<name>` | Safe-delete a branch (must be fully merged) |
 | `-u` | `--set-upstream-to` | `<upstream> [<branch>]` | Set upstream tracking for the current branch, or for `<branch>` when given. A local branch name writes `branch.<name>.remote=.` and `branch.<name>.merge=refs/heads/<upstream>`. Setting a branch as its own upstream prints a warning and writes nothing. |

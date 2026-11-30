@@ -419,25 +419,25 @@ PY
 ### Task CSR-01: 实现 `libra restore -p/--patch` D15 解禁、核心 `y`/`n`/`q` 交互与互斥（#1037 部分 1/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：D15 表移除 `restore -p/--patch`、`RestoreCliArgs` + `run_restore_patch` + `PatchSessionKind::DiscardWorktree`/`ApplyToWorktree` 落地；V1/V2/V3 与共享回归组全绿；`COMPATIBILITY.md`/`_compatibility.md`/网站交协调者收口）
 **Description:** 解决 Issue #1037 核心交互与 D15 解禁轴（`REL-CSR-01` 子卡 1/2，经 `CSR-25` 联合发布）：删除 `src/cli.rs:3028-3037` D15 表中 `restore` 的 `-p`/`--patch` 条目（同步 `tests/compat/README.md:97` 与 `docs/development/commands/_compatibility.md` 的 D15 行），复用 `src/internal/patch_mode/` 在 `src/command/restore.rs` 落地工作区 discard 写入（`patch_mode` 自身仍不写工作区，见 `mod.rs:1-6`，写入由 `restore.rs` 调用方完成，`add -p`/`reset -p` 行为不变），实现 `y`/`n`/`q` 与 `Discard` 提示；`--staged` 在 patch 下合法并按 hunk 更新索引；`-p` 与 `--pathspec-from-file` 互斥（TC-2624）。
 **Out of scope:** `a`/`d`/`s`/`e` 控制键与 `--source`（由 `CSR-23` 承接，同属 `REL-CSR-01`）；`checkout -p`（由 `CSR-02` 承接）。G-09 拆分登记：本卡拆出 `CSR-23`。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `patch_mode` 只解析、拆分、重组 hunk 并写索引 blob，不写工作区；现有调用方为 `add -p`/`reset -p` | `src/internal/patch_mode/mod.rs:1-6` |
-| `restore -p`/`--patch` 在 D15 拒绝表登记（`LBR-UNSUPPORTED-001`），compat 守卫遍历该表，README 同步登记 | `src/cli.rs:3028-3037`、`tests/compat/compat_declined_interactive_flags.rs:79`、`tests/compat/README.md:97` |
-| `run_restore` 先读 `--pathspec-from-file` 再编译 pathspec，无 patch 分支 | `src/command/restore.rs:462-468` |
+| `patch_mode` 只解析、拆分、重组 hunk 并写索引 blob，不写工作区；现有调用方为 `add -p`/`reset -p` | `crates/libra-core/src/internal/patch_mode/mod.rs:1-6`、`session.rs`（新增 `DiscardWorktree`/`ApplyToWorktree`） |
+| `restore -p`/`--patch` 已从 D15 拒绝表移除，compat 守卫与 README 同步 | `src/cli.rs`、`tests/compat/compat_declined_interactive_flags.rs`、`tests/compat/README.md:97` |
+| `RestoreCliArgs` + `execute_cli_safe` + `run_restore_patch` 已落地 | `src/command/restore.rs` |
 **Acceptance criteria:**
-- [ ] **AC1** `src/cli.rs` D15 拒绝表不再含 `command: "restore"` 且 `flags` 含 `-p` 或 `--patch` 的条目。
-- [ ] **AC2** `libra restore -p -- a.txt` 对第 1 个 hunk 答 `y` 时把该 hunk 从工作区丢弃（恢复为索引内容）。
-- [ ] **AC3** 同一次运行对第 2 个 hunk 答 `n` 时保留该 hunk 的工作区改动。
-- [ ] **AC4** `libra restore -p -- a.txt` 在第 1 个 hunk 答 `q` 时不应用任何 hunk。
-- [ ] **AC5** 工作区恢复的交互提示行等于 Git 期望（含 `Discard this hunk from worktree`）。
-- [ ] **AC6** `libra restore -p --staged -- a.txt` 按所答 hunk（`y`、`n`）更新索引中的 `a.txt`。
-- [ ] **AC7** `libra restore -p --pathspec-from-file=<f>` 以 `LBR-CLI-002` 拒绝（默认派生退出码 129）。
-- [ ] **AC8** 上述拒绝的 stderr 含 Git 诊断 `options '--pathspec-from-file' and '--patch' cannot be used together`（TC-2624）。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-25` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** `src/cli.rs` D15 拒绝表不再含 `command: "restore"` 且 `flags` 含 `-p` 或 `--patch` 的条目。
+- [x] **AC2** `libra restore -p -- a.txt` 对第 1 个 hunk 答 `y` 时把该 hunk 从工作区丢弃（恢复为索引内容）。
+- [x] **AC3** 同一次运行对第 2 个 hunk 答 `n` 时保留该 hunk 的工作区改动。
+- [x] **AC4** `libra restore -p -- a.txt` 在第 1 个 hunk 答 `q` 时不应用任何 hunk。
+- [x] **AC5** 工作区恢复的交互提示行等于 Git 期望（含 `Discard this hunk from worktree`）。
+- [x] **AC6** `libra restore -p --staged -- a.txt` 按所答 hunk（`y`、`n`）更新索引中的 `a.txt`。
+- [x] **AC7** `libra restore -p --pathspec-from-file=<f>` 以 `LBR-CLI-002` 拒绝（默认派生退出码 129）。
+- [x] **AC8** 上述拒绝的 stderr 含 Git 诊断 `options '--pathspec-from-file' and '--patch' cannot be used together`（TC-2624）。
+- [x] ER-06/ER-06a 同卡强制门：`docs/commands/restore.md`、`docs/commands/zh-CN/restore.md`、`docs/development/commands/restore.md`、`tests/compat/README.md` 已交付；`COMPATIBILITY.md`/`_compatibility.md`/网站交协调者与发布点 `CSR-25` 收口。
 **AC → 断言映射:**（夹具 F01：已提交 `a.txt` = `1\n`…`20\n`（20 行）；工作区把第 3 行改为 `X3`、第 17 行改为 `X17`（默认 3 行上下文下为 2 个 hunk）；`--staged` 场景把同样修改 `libra add` 进索引、工作区与索引一致；`<f>` 为仓库外临时目录中的 `paths.txt`（内容 `a.txt\n`）；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具与同一 stdin，快照按第 6 项）
 - AC1 → V1：遍历 `src/cli.rs:3028` 起的 `DeclinedInteractiveFlag` 表，断言不存在 `command == "restore"` 且 `flags` 含 `"-p"` 或 `"--patch"` 的条目。
 - AC2 → V2：stdin `y\nn\n`；exit 0；`a.txt` 第 3 行为 `3`。
@@ -449,13 +449,13 @@ PY
 - AC8 → V3：同一次调用 stderr 含 `options '--pathspec-from-file' and '--patch' cannot be used together`。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=cli::tests::declined_interactive_table_omits_restore_patch)'`（卡特有 `(new)`；覆盖 AC1；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_mode)'`（卡特有 `(new)`；覆盖 AC2–AC6；按「验证执行协议」第 1–4 项）
-- [ ] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_rejects_pathspec_from_file)'`（卡特有 `(new)`；覆盖 AC7–AC8；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::restore_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^cli::tests::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `source .env.test && cargo nextest run --lib -E 'test(=cli::tests::declined_interactive_table_omits_restore_patch)'`（卡特有 `(new)`；覆盖 AC1；按「验证执行协议」第 1–4 项）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_mode)'`（卡特有 `(new)`；覆盖 AC2–AC6；按「验证执行协议」第 1–4 项）
+- [x] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_rejects_pathspec_from_file)'`（卡特有 `(new)`；覆盖 AC7–AC8；按「验证执行协议」第 1–4 项）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::restore_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^cli::tests::/)'`（按「验证执行协议」第 5 项；不计入 VER）
 **Full-suite trigger:** N/A（family child，由 `CSR-25` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** DEP-CSR-01, DEP-CSR-02, DEP-CSR-03, DEP-CSR-05, DEP-CSR-07, DEP-CSR-09
 **Deliverables:** N/A

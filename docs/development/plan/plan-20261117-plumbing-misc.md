@@ -2782,7 +2782,7 @@ PY
 ### Task PM-33: `rev-list --missing` 在部分克隆上按 promisor 归因（`t5616#33`）（#747；自 PM-03 拆出）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`rev_list_missing_on_partial_clone_fixture` 1/1 PASS，`command::rev_list_test::*` 86/86 PASS；`COMPATIBILITY.md` 与网站 `rev-list.en.md` 交协调者收口）
 **Description:** 自 `PM-03` 拆出：实现 promisor 归因——在 `DEP-PM-08` 交付的部分克隆中，`--missing=allow-promisor` 跳过 promisor 归因的预期缺失对象（Libra 归因规则——Libra 没有 Git 的 promisor 包标记，故与 Git `is_promisor_object` 按 promisor 包内对象及其直接引用判定不同，属有意差异：缺失对象当且仅当可从某个 `remote.<name>.promisor=true` 远端（`CL-13` 写入的配置）的远端跟踪引用 `refs/remotes/<name>/*` 所指提交到达时视为预期缺失；只被本地新建对象引用的缺失对象按 `error` 以 `LBR-REPO-002` 失败），`--missing=print` 以 `?<oid>` 报告它们；两种动作只以不读取对象内容的 `ClientStorage::exist_checked_many` 判定存在性（`PM-03` 的检查路径），因而不经过 `CL-19` 在读取缺失对象时触发的按需拉取（Git 对这些动作 `fetch_if_missing = 0`）；本卡承诺并验收的可观测结果是：promisor 源可达时缺失对象不会被取回到本地对象库、输出仍报告其缺失，源不可达时也不因拉取失败而报错。
 **Out of scope:** 非部分克隆仓库上的四种动作（`PM-03`）；对传输层请求次数的直接计数（需 `CL-19` 提供可观测钩子，尚未排期，重启条件：clone 计划交付拉取计数或 trace 事件）；部分克隆与 `sparse:oid` 传输本身（`plan-20261117-clone.md` 的 `CL-13`/`CL-19`/`CL-29`）。
 **Current evidence:**
@@ -2801,15 +2801,15 @@ PY
 **夹具:** F33：`DEP-PM-08` 中 `CL-29` 交付的 `t5616#33` 同构夹具——完整源仓库 S（含 `one.t`、`two.t`、`only-one`）与其 `--bare` 部分克隆 D（`only-one` 内容为 `/one.t`；只有 `one.t` 在库，`two.t` 与 `only-one` 自身都是预期 promisor 缺失——sparse 规则不选中 `only-one`；无检出，故不会因检出触发按需拉取）；先在 S 中执行 `libra rev-list --objects HEAD` 得到完整对象流 E，克隆前另在 S 建分支 `side` 并提交 Cs（记录其 OID；增加 `three.t`=`three\n`，部分克隆中该 blob 缺失），D 因此带有 `refs/remotes/origin/side`；随后在 S 仍可达时执行 AC3–AC5 的两次调用（并在其前后各记录一次 D 的「本地对象清单」= `D/objects/` 下全部文件「相对路径 → SHA-256」清单（bare 克隆的 `libra.db` 与 `objects/` 位于 D 根部，`docs/commands/clone.md:145-157`、`src/command/clone.rs:1288-1299`；清单前先断言该目录存在）），接着断言 D 中 `libra show-ref` 的输出含 `<Cs 的 OID> refs/remotes/origin/side` 一行（`src/command/show_ref_render.rs:68` 的 `<hash> <refname>` 格式；不满足即测试失败）后执行 AC7 的调用；然后执行 AC8 的准备：在 S 中删除分支 `side`，在 D 中执行 `libra remote prune origin`（删除失效的 `refs/remotes/origin/side`，`remote.origin.promisor` 配置保留），并断言此后 D 中 `libra show-ref` 的输出不含 `refs/remotes/origin/side`（不满足即测试失败）；再把 S 目录改名使 D 的 promisor 源不可达后执行 AC1–AC2。 AC6 在 AC1–AC5 之后执行：在 D 中以 `libra fast-import` 读入 stdin 流 `blob\nmark :1\ndata 6\nlocal\n\ncommit refs/heads/local\nmark :2\ncommitter L <l@x> 1700000000 +0000\ndata 2\nl\nM 100644 :1 local.t\n\n`（bare 仓库无工作区，故以 fast-import 写入只被本地引用 `refs/heads/local` 引用、不来自任何 promisor 拉取的 blob `local.t`），再删除该 blob 的松散对象文件 `D/objects/<OID 前 2 位>/<其余位>`（删除前断言其存在；`tests/command/mod.rs:565` 的 `loose_object_path` 只适用于非 bare 仓库）。
 
 **Acceptance criteria:**
-- [ ] **AC1** D 上 `libra rev-list --objects --missing=print HEAD` 的 stdout 等于 E 删去 `<only-one oid> only-one` 与 `<two.t oid> two.t` 两行后，按两者在 E 中的次序追加 `?<only-one oid>` 与 `?<two.t oid>` 两行。
-- [ ] **AC2** D 上 `--missing=allow-promisor` 的 stdout 等于 E 删去 `<only-one oid> only-one` 与 `<two.t oid> two.t` 两行。
-- [ ] **AC3** S 可达时 D 上 `libra rev-list --objects --missing=print HEAD` 的 stdout 仍等于 AC1 的期望（未按需拉取 `only-one`、`two.t`）。
-- [ ] **AC4** S 可达时 D 上 `--missing=allow-promisor` 的 stdout 仍等于 AC2 的期望。
-- [ ] **AC5** S 可达时上述两次调用前后 D 的「本地对象清单」逐字相等。
-- [ ] **AC6** AC6 夹具上 `libra rev-list --objects --missing=allow-promisor refs/heads/local` 以 `LBR-REPO-002` 失败（非 promisor 归因的缺失对象不被跳过）。
-- [ ] **AC7** AC8 准备之前（D 的 `refs/remotes/origin/side` 仍指向 Cs）`libra rev-list --objects --missing=allow-promisor <Cs>` 以 exit 0 成功（`three.t` 可从 promisor 远端跟踪引用到达，按预期缺失跳过）。
-- [ ] **AC8** AC8 准备之后（prune 已删除 `refs/remotes/origin/side`）`libra rev-list --objects --missing=allow-promisor <Cs>` 以 `LBR-REPO-002` 失败（Libra 归因规则：`three.t` 已不可从任何 promisor 远端跟踪引用到达；有意差异——Git 2.54.0 预探在同类情形下按 promisor 包跳过并 exit 0）。
-- [ ] **文档 AC**（ER-06/ER-06a 同卡强制门，不计入 AC 分子）：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」逐文件验收；文档关键字：`allow-promisor`。
+- [x] **AC1** D 上 `libra rev-list --objects --missing=print HEAD` 的 stdout 等于 E 删去 `<only-one oid> only-one` 与 `<two.t oid> two.t` 两行后，按两者在 E 中的次序追加 `?<only-one oid>` 与 `?<two.t oid>` 两行。
+- [x] **AC2** D 上 `--missing=allow-promisor` 的 stdout 等于 E 删去 `<only-one oid> only-one` 与 `<two.t oid> two.t` 两行。
+- [x] **AC3** S 可达时 D 上 `libra rev-list --objects --missing=print HEAD` 的 stdout 仍等于 AC1 的期望（未按需拉取 `only-one`、`two.t`）。
+- [x] **AC4** S 可达时 D 上 `--missing=allow-promisor` 的 stdout 仍等于 AC2 的期望。
+- [x] **AC5** S 可达时上述两次调用前后 D 的「本地对象清单」逐字相等。
+- [x] **AC6** AC6 夹具上 `libra rev-list --objects --missing=allow-promisor refs/heads/local` 以 `LBR-REPO-002` 失败（非 promisor 归因的缺失对象不被跳过）。
+- [x] **AC7** AC8 准备之前（D 的 `refs/remotes/origin/side` 仍指向 Cs）`libra rev-list --objects --missing=allow-promisor <Cs>` 以 exit 0 成功（`three.t` 可从 promisor 远端跟踪引用到达，按预期缺失跳过）。
+- [x] **AC8** AC8 准备之后（prune 已删除 `refs/remotes/origin/side`）`libra rev-list --objects --missing=allow-promisor <Cs>` 以 `LBR-REPO-002` 失败（Libra 归因规则：`three.t` 已不可从任何 promisor 远端跟踪引用到达；有意差异——Git 2.54.0 预探在同类情形下按 promisor 包跳过并 exit 0）。
+- [ ] **文档 AC**（ER-06/ER-06a 同卡强制门，不计入 AC 分子）：`docs/commands/rev-list.md`、`docs/commands/zh-CN/rev-list.md`、`docs/development/commands/rev-list.md` 已同步；`COMPATIBILITY.md` 与网站 `rev-list.en.md` 交协调者收口；文档关键字：`allow-promisor`。
 
 **AC → 断言映射:**（AC 与映射表述同一谓词；成功类映射中的 `exit 0` 为读取输出的前提；失败类映射以退出码非 0 为前提并断言 stderr 含稳定码）
 - AC1 → `command::rev_list_test::rev_list_missing_on_partial_clone_fixture`：exit 0；stdout 逐字等于该期望（含 `one.t` 等全部在库对象行；Git 2.54.0 预探同构 `--bare --filter=sparse:oid=main:only-one` 克隆的输出即此形状）
@@ -2825,8 +2825,8 @@ PY
 **失败路径不变量:** 以稳定码失败的 AC6、AC8 调用前后 D 的「本地对象清单」逐字相等（被测命令只读）。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_list_test::rev_list_missing_on_partial_clone_fixture)'` `(new)`：覆盖 AC1–AC8（按「验证执行协议」第 1–3 项：先以同一前缀与过滤 `cargo nextest list` 恰列出该 1 个测试，运行后 exit 0、运行 = 通过 = 1、失败 = 0；nextest 摘要的 skipped 含被过滤排除的用例，只记录）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::rev_list_test::/)'`（共享回归组：`command::rev_list_test` 模块族；N 以运行前 list 结果为准（≥ 1）；按「验证执行协议」第 5 项先以同一前缀与过滤 `cargo nextest list` 核对，要求 exit 0、运行 = 通过 = N、失败 = 0，skipped 只记录；不计为卡特有 AC 证据）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_list_test::rev_list_missing_on_partial_clone_fixture)'` `(new)`：覆盖 AC1–AC8（2026-11-30：运行 = 通过 = 1、失败 = 0）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::rev_list_test::/)'`（共享回归组：`command::rev_list_test` 模块族；2026-11-30：运行 = 通过 = 86、失败 = 0）
 
 **Full-suite trigger:** T-1: 版本面集合同步修改 `install.sh` / `install.ps1`（ER-08；ER-13 T-1）
 **Dependencies:** `PM-14`、`DEP-PM-08`、`DEP-PM-11`

@@ -1,18 +1,20 @@
 //! Implements `rev-list` to enumerate commits reachable from revisions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use clap::Parser;
 use git_internal::{
+    errors::GitError,
     hash::ObjectHash,
     internal::object::{
+        ObjectTrait,
         commit::Commit,
         tree::{Tree, TreeItemMode},
     },
 };
 
 use crate::{
-    command::{load_object, log},
+    command::{load_object, log, replace},
     internal::{branch::Branch, config::ConfigKv, head::Head, tag},
     utils::{
         client_storage::ClientStorage,
@@ -59,8 +61,10 @@ pub enum MissingAction {
     AllowAny,
     /// Skip missing objects and append `?<oid>` lines.
     Print,
-    /// Fail closed: Libra has no partial clone, so nothing can be attributed to
-    /// a promisor.
+    /// Skip missing objects reachable from a configured promisor remote's
+    /// remote-tracking refs (`refs/remotes/<name>/*` where
+    /// `remote.<name>.promisor=true`); fail with `LBR-REPO-002` for any
+    /// unattributed missing object.
     AllowPromisor,
 }
 
@@ -235,8 +239,11 @@ pub struct RevListArgs {
 
     /// How to handle `--objects` entries whose object is missing from the
     /// repository: `error` (default) fails, `allow-any` drops them, `print`
-    /// drops them and appends `?<oid>` lines, `allow-promisor` is fail-closed
-    /// because Libra has no partial clone / promisor concept yet.
+    /// drops them and appends `?<oid>` lines, and `allow-promisor` drops
+    /// missing objects reachable from a configured promisor remote's tracking
+    /// refs (`remote.<name>.promisor=true`) while failing on unattributed
+    /// missing objects. None of these actions trigger on-demand promisor
+    /// fetches.
     #[clap(
         long = "missing",
         require_equals = true,
@@ -520,7 +527,12 @@ async fn resolve_rev_list(args: &RevListArgs) -> CliResult<RevListOutput> {
     // the printed commits, in pre-order (root tree, then each subtree before its
     // contents) matching `git rev-list --objects`. Objects shared with excluded
     // commits are dropped and a `-- <pathspec>` limit prunes the walk.
-    let mut objects = if want_objects {
+    let object_storage = if want_objects {
+        Some(ClientStorage::try_init(path::objects())?)
+    } else {
+        None
+    };
+    let mut objects = if let Some(storage) = object_storage.as_ref() {
         // Normalize pathspecs the same way the commit-level filter does
         // (`util::to_workdir_path`) so the object walk compares git-compatible
         // spellings (e.g. `./src`) against the workdir-relative tree paths.
@@ -533,16 +545,23 @@ async fn resolve_rev_list(args: &RevListArgs) -> CliResult<RevListOutput> {
                     .replace('\\', "/")
             })
             .collect();
-        collect_rev_list_objects(&commits, &selection.excluded, &normalized_pathspecs)?
+        collect_rev_list_objects(
+            storage,
+            &commits,
+            &selection.excluded,
+            &normalized_pathspecs,
+        )?
     } else {
         Vec::new()
     };
     // `--missing`: probe the enumerated objects in one bounded batch. Storage
     // errors are reported (never treated as "missing"), matching
-    // `exist_checked_many`'s contract.
+    // `exist_checked_many`'s contract. Probing existence does not read object
+    // payloads and never triggers promisor lazy fetches.
     let mut missing_objects: Vec<String> = Vec::new();
-    if want_objects && !objects.is_empty() {
-        let storage = ClientStorage::try_init(path::objects())?;
+    if let Some(storage) = object_storage.as_ref()
+        && !objects.is_empty()
+    {
         let hashes: Vec<_> = objects
             .iter()
             .filter_map(|object| crate::internal::object_format::parse_repo_oid(&object.oid).ok())
@@ -564,22 +583,38 @@ async fn resolve_rev_list(args: &RevListArgs) -> CliResult<RevListOutput> {
             }
         }
         objects = present;
-        if !missing_objects.is_empty()
-            && matches!(
-                args.missing,
-                MissingAction::Error | MissingAction::AllowPromisor
-            )
-        {
-            return Err(CliError::fatal(format!(
-                "rev-list --objects: {} object(s) are missing from the repository (first: {})",
-                missing_objects.len(),
-                missing_objects[0]
-            ))
-            .with_stable_code(StableErrorCode::RepoCorrupt)
-            .with_hint("restore the missing objects or use --missing=allow-any/print"));
-        }
-        if !matches!(args.missing, MissingAction::Print) {
-            missing_objects.clear();
+        if !missing_objects.is_empty() {
+            match args.missing {
+                MissingAction::Error => {
+                    return Err(CliError::fatal(format!(
+                        "rev-list --objects: {} object(s) are missing from the repository (first: {})",
+                        missing_objects.len(),
+                        missing_objects[0]
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                    .with_hint("restore the missing objects or use --missing=allow-any/print"));
+                }
+                MissingAction::AllowPromisor => {
+                    let unattributed =
+                        unattributed_promisor_missing(storage, &missing_objects).await?;
+                    if !unattributed.is_empty() {
+                        return Err(CliError::fatal(format!(
+                            "rev-list --objects: {} missing object(s) cannot be attributed to a promisor remote (first: {})",
+                            unattributed.len(),
+                            unattributed[0]
+                        ))
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                        .with_hint(
+                            "restore the missing objects or use --missing=allow-any/print",
+                        ));
+                    }
+                    missing_objects.clear();
+                }
+                MissingAction::AllowAny => {
+                    missing_objects.clear();
+                }
+                MissingAction::Print => {}
+            }
         }
     }
 
@@ -775,7 +810,149 @@ struct ObjectWalk {
     out: Vec<RevListObject>,
 }
 
+/// Load an object directly from local storage (honouring `refs/replace/*`),
+/// never triggering on-demand promisor lazy fetches.
+fn load_local_object<T: ObjectTrait>(
+    storage: &ClientStorage,
+    hash: &ObjectHash,
+) -> Result<T, GitError> {
+    let resolved = replace::resolve(*hash);
+    let data = storage.get(&resolved)?;
+    T::from_bytes(&data.to_vec(), resolved)
+}
+
+fn is_git_config_true(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "yes" | "on" | "1"
+    )
+}
+
+/// Return all missing OIDs from `missing_objects` (in original order) that are
+/// NOT reachable from any remote-tracking ref (`refs/remotes/<name>/*`) of a
+/// configured promisor remote (`remote.<name>.promisor=true`).
+///
+/// Strictly local: reads only commits and trees already in `storage`, never
+/// invoking promisor lazy fetches.
+async fn unattributed_promisor_missing(
+    storage: &ClientStorage,
+    missing_objects: &[String],
+) -> CliResult<Vec<String>> {
+    let entries = ConfigKv::list_all().await.map_err(|error| {
+        CliError::fatal(format!("failed to read repository config: {error}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let mut promisor_by_remote: HashMap<String, bool> = HashMap::new();
+    for entry in entries {
+        let lower = entry.key.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("remote.")
+            && rest.ends_with(".promisor")
+        {
+            let remote_len = entry.key.len() - "remote.".len() - ".promisor".len();
+            if remote_len > 0 {
+                let remote_name =
+                    entry.key["remote.".len().."remote.".len() + remote_len].to_string();
+                promisor_by_remote.insert(remote_name, is_git_config_true(&entry.value));
+            }
+        }
+    }
+    let promisor_remotes: Vec<String> = promisor_by_remote
+        .into_iter()
+        .filter_map(|(name, enabled)| enabled.then_some(name))
+        .collect();
+    if promisor_remotes.is_empty() {
+        return Ok(missing_objects.to_vec());
+    }
+
+    let mut unattributed: HashSet<ObjectHash> = missing_objects
+        .iter()
+        .filter_map(|oid| crate::internal::object_format::parse_repo_oid(oid).ok())
+        .collect();
+    if unattributed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut commit_queue: VecDeque<ObjectHash> = VecDeque::new();
+    for remote in &promisor_remotes {
+        let branches = Branch::list_branches_result(Some(remote))
+            .await
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "failed to list remote tracking branches for '{remote}': {error}"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        for branch in branches {
+            commit_queue.push_back(branch.commit);
+        }
+    }
+
+    let mut seen_commits: HashSet<ObjectHash> = HashSet::new();
+    let mut seen_trees: HashSet<ObjectHash> = HashSet::new();
+    let mut tree_queue: VecDeque<ObjectHash> = VecDeque::new();
+
+    while let Some(commit_id) = commit_queue.pop_front() {
+        if !seen_commits.insert(commit_id) {
+            continue;
+        }
+        unattributed.remove(&commit_id);
+        if unattributed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Ok(commit) = load_local_object::<Commit>(storage, &commit_id) else {
+            continue;
+        };
+        tree_queue.push_back(commit.tree_id);
+        while let Some(tree_id) = tree_queue.pop_front() {
+            if !seen_trees.insert(tree_id) {
+                continue;
+            }
+            unattributed.remove(&tree_id);
+            if unattributed.is_empty() {
+                return Ok(Vec::new());
+            }
+            let Ok(tree) = load_local_object::<Tree>(storage, &tree_id) else {
+                continue;
+            };
+            for item in &tree.tree_items {
+                match item.mode {
+                    TreeItemMode::Tree => {
+                        unattributed.remove(&item.id);
+                        if unattributed.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        tree_queue.push_back(item.id);
+                    }
+                    TreeItemMode::Commit => {}
+                    _ => {
+                        unattributed.remove(&item.id);
+                        if unattributed.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                    }
+                }
+            }
+        }
+        for parent in commit.parent_commit_ids {
+            if !seen_commits.contains(&parent) {
+                commit_queue.push_back(parent);
+            }
+        }
+    }
+
+    Ok(missing_objects
+        .iter()
+        .filter(|oid| {
+            crate::internal::object_format::parse_repo_oid(oid)
+                .map(|hash| unattributed.contains(&hash))
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect())
+}
+
 fn collect_rev_list_objects(
+    storage: &ClientStorage,
     commits: &[RevListSelectedCommit],
     excluded_ids: &HashSet<String>,
     pathspecs: &[String],
@@ -795,13 +972,14 @@ fn collect_rev_list_objects(
     // suppressed (matching Git).
     for id in excluded_ids {
         if let Ok(commit_id) = crate::internal::object_format::parse_repo_oid(id) {
-            seed_uninteresting_objects(commit_id, &mut walk);
+            seed_uninteresting_objects(storage, commit_id, &mut walk);
         }
     }
 
     let fully_included = pathspecs.is_empty();
     for selected in commits {
         collect_tree_objects(
+            storage,
             selected.commit.tree_id,
             String::new(),
             fully_included,
@@ -816,14 +994,18 @@ fn collect_rev_list_objects(
 /// emitting it, so the interesting walk skips objects shared with the excluded
 /// side. Tolerant of missing objects (a shallow boundary): it pre-marks what it
 /// can and gives up on what it cannot load.
-fn seed_uninteresting_objects(commit_id: ObjectHash, walk: &mut ObjectWalk) {
-    let Ok(commit) = load_object::<Commit>(&commit_id) else {
+fn seed_uninteresting_objects(
+    storage: &ClientStorage,
+    commit_id: ObjectHash,
+    walk: &mut ObjectWalk,
+) {
+    let Ok(commit) = load_local_object::<Commit>(storage, &commit_id) else {
         return;
     };
-    seed_uninteresting_tree(commit.tree_id, walk);
+    seed_uninteresting_tree(storage, commit.tree_id, walk);
 }
 
-fn seed_uninteresting_tree(tree_id: ObjectHash, walk: &mut ObjectWalk) {
+fn seed_uninteresting_tree(storage: &ClientStorage, tree_id: ObjectHash, walk: &mut ObjectWalk) {
     if walk.fully_walked.contains(&tree_id) {
         return;
     }
@@ -831,14 +1013,14 @@ fn seed_uninteresting_tree(tree_id: ObjectHash, walk: &mut ObjectWalk) {
     // uninteresting, otherwise the interesting walk would skip it (returning a
     // truncated listing) instead of raising the corruption error. Trees form a
     // DAG, so deferring the insert cannot cause infinite recursion.
-    let Ok(tree) = load_object::<Tree>(&tree_id) else {
+    let Ok(tree) = load_local_object::<Tree>(storage, &tree_id) else {
         return;
     };
     walk.emitted.insert(tree_id);
     walk.fully_walked.insert(tree_id);
     for item in &tree.tree_items {
         match item.mode {
-            TreeItemMode::Tree => seed_uninteresting_tree(item.id, walk),
+            TreeItemMode::Tree => seed_uninteresting_tree(storage, item.id, walk),
             TreeItemMode::Commit => {} // gitlink — not an object Libra stores
             _ => {
                 walk.emitted.insert(item.id);
@@ -848,6 +1030,7 @@ fn seed_uninteresting_tree(tree_id: ObjectHash, walk: &mut ObjectWalk) {
 }
 
 fn collect_tree_objects(
+    storage: &ClientStorage,
     tree_id: ObjectHash,
     prefix: String,
     fully_included: bool,
@@ -871,7 +1054,8 @@ fn collect_tree_objects(
     // itself was already emitted above, so a missing subtree still shows up in
     // the probe. (A corrupt-but-present object also stops the descent; the
     // probe reports it as present, matching Git's "cannot read" behaviour.)
-    let Ok(tree) = load_object::<Tree>(&tree_id) else {
+    // Read strictly locally so `--missing` never triggers promisor lazy fetches.
+    let Ok(tree) = load_local_object::<Tree>(storage, &tree_id) else {
         return Ok(());
     };
     for item in &tree.tree_items {
@@ -886,7 +1070,7 @@ fn collect_tree_objects(
                 // pathspec, or is an ancestor of one (so we reach matches below).
                 if fully_included || pathspec_descend_tree(&path, pathspecs) {
                     let child_full = fully_included || pathspec_matches(&path, pathspecs);
-                    collect_tree_objects(item.id, path, child_full, pathspecs, walk)?;
+                    collect_tree_objects(storage, item.id, path, child_full, pathspecs, walk)?;
                 }
             }
             // Gitlink/submodule pointer: Git omits these from `--objects`, and the

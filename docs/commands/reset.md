@@ -41,7 +41,7 @@ A whole-tree reset (no pathspecs) ends a stopped sequence item only when its res
 
 `libra reset -p` / `--patch` interactively selects hunks. Against `HEAD` (also `@` or a bare `-p`) the session asks `Unstage this hunk` and reverses the cached diff onto the index. Against any other commit or tree it asks `Apply this hunk to index` and shows a reverse header (`diff --git b/<path> a/<path>`). HEAD and the worktree are never written. A blob or unknown `reset -p` target exits 129 with `LBR-CLI-003` for a blob or unknown `reset -p` target (Git exits 128). `--[no-]auto-advance` is last-wins; `--no-auto-advance` without `-p` is refused. `-p` cannot be combined with `--soft`/`--mixed`/`--hard`/`--merge`/`--keep` or `--json`.
 
-The default target is `HEAD`, making `libra reset` (with no arguments) equivalent to un-staging everything.
+The default target is `HEAD`, making `libra reset` (with no arguments) equivalent to un-staging everything. Only Libra-managed AI branches (`intent`, `traces`, and the legacy `agent-traces`) are refused as reset targets; `main` and other ordinary branches reset normally (including revision suffixes such as `main~1`, `main^`, `main@{0}`, and pathspec resets).
 
 Worktree materialization is mode-aware (plan issues/470 FM-02): files are created with the entry mode's permission bits (`100755` -> `0777`, `100644` -> `0666`) under the process `umask`, replaced atomically through a same-directory temp file, and the index/tree entries keep the mode (`100755`/`100644`/`120000`).
 
@@ -251,6 +251,7 @@ Mixed mode is the safest general-purpose reset: it un-stages changes without dis
 |----------|-----------|------|
 | Not a libra repository | `LBR-REPO-001` | "run 'libra init' to create a repository in the current directory." |
 | Invalid revision | `LBR-CLI-003` | "check the revision name and try again." |
+| AI-managed branch target (`intent`, `traces`, `agent-traces`) | `LBR-CLI-003` | "Libra-managed branches like 'intent' and 'traces' cannot be used as reset targets." |
 | Blob or unknown `reset -p` target | `LBR-CLI-003` | exits 129 with `LBR-CLI-003` for a blob or unknown `reset -p` target (Git: 128) |
 | Ambiguous revision/path token | `LBR-CLI-002` | "use '--' to separate paths from revisions, like 'libra reset <revision> -- <file>' or 'libra reset -- <file>'." |
 | HEAD is unborn | `LBR-REPO-003` | "create a commit first before resetting HEAD." |

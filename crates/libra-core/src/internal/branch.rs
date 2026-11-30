@@ -74,19 +74,28 @@ pub fn is_ai_managed_branch(name: &str) -> bool {
     name == INTENT_BRANCH || name == TRACES_BRANCH || name == LEGACY_TRACES_BRANCH
 }
 
-/// Return `true` if the user-supplied revision string targets a locked
-/// branch — including via revision suffixes (`traces~1`,
-/// `intent^`, `traces@{0}`).
+/// Return `true` if the user-supplied revision string targets a Libra-owned
+/// AI branch (`intent`, `traces`, or legacy `agent-traces`) — including via
+/// revision suffixes (`traces~1`, `intent^`, `traces@{0}`).
 ///
 /// Boundary condition: this strips the first occurrence of any of `~`, `^`,
-/// or `@` from `rev`, then re-runs [`is_locked_branch`] on the prefix. We
-/// intentionally guard *all* revision shapes that resolve back to a locked
-/// branch's history because the security goal is to prevent users from
-/// rewinding their working tree to AI-managed commits, not just to refuse
-/// the bare ref name.
-pub fn is_locked_revision(rev: &str) -> bool {
+/// or `@` from `rev`, then runs [`is_ai_managed_branch`] on the prefix. Unlike
+/// [`is_locked_branch`], this deliberately excludes [`DEFAULT_BRANCH`] (`main`)
+/// so ordinary user branches remain valid `reset` targets.
+pub fn is_ai_managed_revision(rev: &str) -> bool {
     let head = rev.split(['~', '^', '@']).next().unwrap_or(rev);
     is_ai_managed_branch(head)
+}
+
+/// Return `true` if the user-supplied revision string targets a locked
+/// AI-managed branch — including via revision suffixes (`traces~1`,
+/// `intent^`, `traces@{0}`).
+///
+/// Boundary condition: delegates to [`is_ai_managed_revision`] so ordinary
+/// branches like `main` remain valid targets while AI-managed branches stay
+/// protected.
+pub fn is_locked_revision(rev: &str) -> bool {
+    is_ai_managed_revision(rev)
 }
 
 /// In-memory branch view materialised from a [`reference::Model`] row.
@@ -1910,5 +1919,34 @@ mod tests {
         assert!(!is_locked_revision("agent-traces-feature^"));
         assert!(!is_locked_revision("not-locked@{0}"));
         assert!(!is_locked_revision(""));
+    }
+
+    #[test]
+    fn is_ai_managed_revision_strips_suffixes() {
+        assert!(is_ai_managed_revision("traces"));
+        assert!(is_ai_managed_revision("agent-traces"));
+        assert!(is_ai_managed_revision("intent"));
+        assert!(is_ai_managed_revision("traces~1"));
+        assert!(is_ai_managed_revision("traces^"));
+        assert!(is_ai_managed_revision("traces^^"));
+        assert!(is_ai_managed_revision("agent-traces~1"));
+        assert!(is_ai_managed_revision("intent~1"));
+        assert!(is_ai_managed_revision("intent^2"));
+        assert!(is_ai_managed_revision("traces~1^2"));
+        assert!(is_ai_managed_revision("traces@{0}"));
+        assert!(is_ai_managed_revision("traces@{upstream}"));
+        assert!(is_ai_managed_revision("traces@{push}"));
+        assert!(is_ai_managed_revision("traces@{-1}"));
+        assert!(is_ai_managed_revision("intent@{1.day.ago}"));
+
+        // Ordinary branches including `main` are not AI-managed.
+        assert!(!is_ai_managed_revision(DEFAULT_BRANCH));
+        assert!(!is_ai_managed_revision("main~1"));
+        assert!(!is_ai_managed_revision("main^"));
+        assert!(!is_ai_managed_revision("main@{0}"));
+        assert!(!is_ai_managed_revision("HEAD~1"));
+        assert!(!is_ai_managed_revision("feature/x~1"));
+        assert!(!is_ai_managed_revision("traces-feature"));
+        assert!(!is_ai_managed_revision(""));
     }
 }

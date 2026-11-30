@@ -6251,3 +6251,175 @@ async fn test_fetch_set_upstream_invalid_url_and_url_remote() {
         .map(|entry| entry.value);
     assert_eq!(remote.as_deref(), Some(remote_url.as_str()));
 }
+
+fn init_issue976_repo() -> tempfile::TempDir {
+    let dir = tempdir().expect("issue976 tempdir");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], dir.path()),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], dir.path()),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "author@example.com"], dir.path()),
+        "config user.email",
+    );
+    fs::write(dir.path().join("f"), "a\n").expect("write f");
+    assert_cli_success(&run_libra_command(&["add", "f"], dir.path()), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init"], dir.path()),
+        "commit init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "left"], dir.path()),
+        "switch -c left",
+    );
+    fs::write(dir.path().join("f"), "left\n").expect("write left f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-am", "Left #1"], dir.path()),
+        "commit left",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], dir.path()),
+        "switch main",
+    );
+    dir
+}
+
+#[test]
+fn fetch_explicit_refspec_enables_merge_fetch_head() {
+    let repo = init_issue976_repo();
+
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "left"], repo.path()),
+        "fetch . left",
+    );
+    let body = fs::read_to_string(repo.path().join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD");
+    let mergeable_lines: Vec<&str> = body
+        .lines()
+        .filter(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            fields.len() == 3 && fields[1].is_empty()
+        })
+        .collect();
+    assert_eq!(
+        mergeable_lines.len(),
+        1,
+        "expected exactly 1 mergeable line in FETCH_HEAD: {body:?}"
+    );
+    assert!(
+        mergeable_lines[0].contains("\t\tbranch 'left' of "),
+        "unexpected mergeable line shape: {:?}",
+        mergeable_lines[0]
+    );
+
+    let merged = run_libra_command(&["merge", "FETCH_HEAD", "-m", "merged"], repo.path());
+    assert_cli_success(&merged, "merge FETCH_HEAD should succeed");
+    assert_eq!(
+        fs::read_to_string(repo.path().join("f")).expect("read f"),
+        "left\n"
+    );
+}
+
+#[test]
+fn fetch_all_keeps_not_for_merge_marks() {
+    let repo = init_issue976_repo();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", "."], repo.path()),
+        "remote add origin .",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--all"], repo.path()),
+        "fetch --all",
+    );
+    let body = fs::read_to_string(repo.path().join(".libra/FETCH_HEAD")).expect("read FETCH_HEAD");
+    assert!(!body.trim().is_empty(), "FETCH_HEAD must not be empty");
+    for line in body.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.len(), 3, "expected 3 tab-separated fields: {line:?}");
+        assert_eq!(
+            fields[1], "not-for-merge",
+            "fetch --all line must stay not-for-merge: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn fetch_append_keeps_prior_lines_and_adds_candidate() {
+    let repo = init_issue976_repo();
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "right"], repo.path()),
+        "switch -c right",
+    );
+    fs::write(repo.path().join("r"), "right\n").expect("write r");
+    assert_cli_success(&run_libra_command(&["add", "r"], repo.path()), "add r");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "Right #1"], repo.path()),
+        "commit right",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], repo.path()),
+        "switch main",
+    );
+
+    // Starting state: explicit `fetch . left` produces 1 candidate line.
+    assert_cli_success(
+        &run_libra_command(&["fetch", ".", "left"], repo.path()),
+        "fetch . left",
+    );
+    let first_body =
+        fs::read_to_string(repo.path().join(".libra/FETCH_HEAD")).expect("read first FETCH_HEAD");
+    let first_candidates = first_body
+        .lines()
+        .filter(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            fields.len() == 3 && fields[1].is_empty()
+        })
+        .count();
+    assert_eq!(first_candidates, 1, "starting FETCH_HEAD={first_body:?}");
+
+    // Append another explicit refspec: prior line preserved, new line also candidate (total 2).
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--append", ".", "right"], repo.path()),
+        "fetch --append . right",
+    );
+    let appended = fs::read_to_string(repo.path().join(".libra/FETCH_HEAD"))
+        .expect("read appended FETCH_HEAD");
+    let candidates: Vec<&str> = appended
+        .lines()
+        .filter(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            fields.len() == 3 && fields[1].is_empty()
+        })
+        .collect();
+    assert_eq!(
+        candidates.len(),
+        2,
+        "expected 2 candidate lines: {appended:?}"
+    );
+    assert!(
+        candidates[0].contains("\t\tbranch 'left' of "),
+        "{candidates:?}"
+    );
+    assert!(
+        candidates[1].contains("\t\tbranch 'right' of "),
+        "{candidates:?}"
+    );
+}
+
+#[test]
+fn fetch_dry_run_writes_no_fetch_head() {
+    let repo = init_issue976_repo();
+
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--dry-run", ".", "left"], repo.path()),
+        "fetch --dry-run . left",
+    );
+    assert!(
+        !repo.path().join(".libra/FETCH_HEAD").exists(),
+        "--dry-run must not create .libra/FETCH_HEAD"
+    );
+}

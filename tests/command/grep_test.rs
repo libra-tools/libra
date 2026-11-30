@@ -1,6 +1,9 @@
 //! Integration tests for the grep command.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use libra::{
     command::{
@@ -14,7 +17,10 @@ use serde_json::Value;
 use serial_test::serial;
 use tempfile::tempdir;
 
-use super::{assert_cli_success, parse_cli_error_stderr, parse_json_stdout, run_libra_command};
+use super::{
+    assert_cli_success, parse_cli_error_stderr, parse_json_stdout, run_libra_command,
+    run_libra_command_with_env,
+};
 
 async fn add_and_commit(message: &str, pathspec: Vec<String>) {
     add::execute_safe(
@@ -1935,4 +1941,1157 @@ async fn test_grep_function_and_numeric_context_matrix() {
 
     // `-p` with a configured userdiff regex would use that rule; the default
     // rule is covered above.
+}
+
+// ============================================================================
+// Issue #535 GP-01: Positional syntax, argv pre-scan, revision search,
+// and `--no-index` pathspec semantics (171 gates).
+// ============================================================================
+
+const GP01_H1: &str = "Use '--' to separate paths from revisions, like this: 'libra grep [<revision>...] -- [<file>...]'";
+const GP01_H2: &str = "Use 'libra grep -- <path>...' to specify paths that do not exist locally.";
+
+const GP01_FILE_MMAP_LINES: &str = "file:foo mmap bar\nfile:foo_mmap bar\nfile:foo_mmap bar mmap\nfile:foo mmap bar_mmap\nfile:foo_mmap bar mmap baz\n";
+const GP01_HEAD_FILE_MMAP_LINES: &str = "HEAD:file:foo mmap bar\nHEAD:file:foo_mmap bar\nHEAD:file:foo_mmap bar mmap\nHEAD:file:foo mmap bar_mmap\nHEAD:file:foo_mmap bar mmap baz\n";
+
+fn grep_fx(root: &Path) -> PathBuf {
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("t/a")).expect("create fixture dirs");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init FX");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], &repo),
+        "config name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e"], &repo),
+        "config email",
+    );
+
+    fs::write(
+        repo.join("file"),
+        "foo mmap bar\nfoo_mmap bar\nfoo_mmap bar mmap\nfoo mmap bar_mmap\nfoo_mmap bar mmap baz\n",
+    )
+    .expect("write file");
+    fs::write(
+        repo.join("hello_world"),
+        "Hello world\nHeLLo world\nHello_world\nHeLLo_world\n",
+    )
+    .expect("write hello_world");
+    fs::write(repo.join("and.txt"), "foo bar baz\nfoo only\nbar only\n").expect("write and.txt");
+    fs::write(repo.join("refs.txt"), "see and.txt\n").expect("write refs.txt");
+    fs::write(
+        repo.join("hello.c"),
+        "#include <stdio.h>\n\nint main(int argc, const char **argv)\n{\n\tprintf(\"Hello world.\\n\");\n\treturn 0;\n\t/* char ?? */\n}\n",
+    )
+    .expect("write hello.c");
+    fs::write(
+        repo.join("hello.ps1"),
+        "# No-op.\nfunction dummy() {}\n\n# Say hello.\nfunction hello() {\n  echo \"Hello world.\"\n  echo \"Hello again.\"\n} # hello\n\n# Still a no-op.\nfunction dummy() {}\n",
+    )
+    .expect("write hello.ps1");
+    fs::write(repo.join("bin"), b"binary\0file\0m[*]c\0*\0\n").expect("write bin");
+    fs::write(repo.join("text.txt"), "text\n").expect("write text.txt");
+    fs::write(repo.join("dd"), "--\n").expect("write dd");
+    fs::write(repo.join("v"), "vvv\n").expect("write v");
+    fs::write(repo.join("t/v"), "vvv\n").expect("write t/v");
+    fs::write(repo.join("t/a/v"), "vvv\n").expect("write t/a/v");
+    fs::write(repo.join("t/t"), "test\n").expect("write t/t");
+
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add FX");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit FX",
+    );
+    repo
+}
+
+fn gp_run_with_prefix(
+    repo: &Path,
+    prefix: &[&str],
+    argv: &[&str],
+    envs: &[(&str, &str)],
+) -> std::process::Output {
+    let mut full: Vec<&str> = Vec::with_capacity(prefix.len() + argv.len());
+    full.extend_from_slice(prefix);
+    full.extend_from_slice(argv);
+    if envs.is_empty() {
+        run_libra_command(&full, repo)
+    } else {
+        run_libra_command_with_env(&full, repo, envs)
+    }
+}
+
+macro_rules! grep_refusal_gates {
+    (
+        U $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
+        $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident;
+        code = $code:expr,
+        category = $cat:expr,
+        msg = $msg:expr,
+        argv = $argv:expr,
+        env = $env:expr,
+        setup = $setup:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(first, format!("fatal: {}", $msg), "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(second, format!("Error-Code: {}", $code), "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            assert_eq!(out.status.code(), Some(2));
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            assert!(out.stdout.is_empty(), "expected empty stdout");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--json"], $argv, $env);
+            let actual: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("valid JSON stderr");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $cat,
+                "exit_code": 2,
+                "severity": "fatal",
+                "message": $msg
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
+            let line = String::from_utf8_lossy(&out.stderr);
+            let actual: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("valid JSON stderr line");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $cat,
+                "exit_code": 2,
+                "severity": "fatal",
+                "message": $msg
+            });
+            assert_eq!(actual, expected);
+        }
+    };
+    (
+        UH $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
+        $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident, $hint_fn:ident;
+        code = $code:expr,
+        category = $cat:expr,
+        msg = $msg:expr,
+        hint = $hint:expr,
+        argv = $argv:expr,
+        env = $env:expr,
+        setup = $setup:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(first, format!("fatal: {}", $msg), "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(second, format!("Error-Code: {}", $code), "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            assert_eq!(out.status.code(), Some(2));
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            assert!(out.stdout.is_empty(), "expected empty stdout");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--json"], $argv, $env);
+            let actual: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("valid JSON stderr");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $cat,
+                "exit_code": 2,
+                "severity": "fatal",
+                "message": $msg,
+                "hints": [$hint]
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
+            let line = String::from_utf8_lossy(&out.stderr);
+            let actual: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("valid JSON stderr line");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $cat,
+                "exit_code": 2,
+                "severity": "fatal",
+                "message": $msg,
+                "hints": [$hint]
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $hint_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected_line = format!("Hint: {}", $hint);
+            assert_eq!(
+                stderr.lines().filter(|l| *l == expected_line).count(),
+                1,
+                "expected exact hint line in stderr:\n{stderr}"
+            );
+        }
+    };
+}
+
+fn gp_noop_setup(_repo: &Path) {}
+
+fn gp_write_untracked_main(repo: &Path) {
+    fs::write(repo.join("main"), "content\n").expect("write untracked main");
+}
+
+fn gp_write_untracked_head(repo: &Path) {
+    fs::write(repo.join("HEAD"), "mmap\n").expect("write untracked HEAD");
+}
+
+grep_refusal_gates!(
+    UH gp01_unknown_arg__msg, gp01_unknown_arg__code, gp01_unknown_arg__exit,
+       gp01_unknown_arg__stdout, gp01_unknown_arg__json, gp01_unknown_arg__machine_lines,
+       gp01_unknown_arg__machine_json, gp01_unknown_arg__hint;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "ambiguous argument 'nonexist': unknown revision or path not in the working tree.",
+    hint = GP01_H1,
+    argv = &["grep", "-e", "mmap", "nonexist"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    UH gp01_untracked_missing__msg, gp01_untracked_missing__code, gp01_untracked_missing__exit,
+       gp01_untracked_missing__stdout, gp01_untracked_missing__json, gp01_untracked_missing__machine_lines,
+       gp01_untracked_missing__machine_json, gp01_untracked_missing__hint;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "nonexist: no such path in the working tree.",
+    hint = GP01_H2,
+    argv = &["grep", "--untracked", "-e", "mmap", "nonexist"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    UH gp01_no_index_missing__msg, gp01_no_index_missing__code, gp01_no_index_missing__exit,
+       gp01_no_index_missing__stdout, gp01_no_index_missing__json, gp01_no_index_missing__machine_lines,
+       gp01_no_index_missing__machine_json, gp01_no_index_missing__hint;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "nonexist: no such path in the working tree.",
+    hint = GP01_H2,
+    argv = &["grep", "--no-index", "-e", "mmap", "nonexist"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    UH gp01_ambiguous_rev_file__msg, gp01_ambiguous_rev_file__code, gp01_ambiguous_rev_file__exit,
+       gp01_ambiguous_rev_file__stdout, gp01_ambiguous_rev_file__json, gp01_ambiguous_rev_file__machine_lines,
+       gp01_ambiguous_rev_file__machine_json, gp01_ambiguous_rev_file__hint;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "ambiguous argument 'main': both revision and filename",
+    hint = GP01_H1,
+    argv = &["grep", "o", "main"],
+    env = &[],
+    setup = gp_write_untracked_main
+);
+
+grep_refusal_gates!(
+    U gp01_unresolved_rev__msg, gp01_unresolved_rev__code, gp01_unresolved_rev__exit,
+      gp01_unresolved_rev__stdout, gp01_unresolved_rev__json, gp01_unresolved_rev__machine_lines,
+      gp01_unresolved_rev__machine_json;
+    code = "LBR-CLI-003", category = "cli",
+    msg = "unable to resolve revision: nosuchrev",
+    argv = &["grep", "-e", "mmap", "nosuchrev", "--"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp01_no_index_revs__msg, gp01_no_index_revs__code, gp01_no_index_revs__exit,
+      gp01_no_index_revs__stdout, gp01_no_index_revs__json, gp01_no_index_revs__machine_lines,
+      gp01_no_index_revs__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "--no-index or --untracked cannot be used with revs",
+    argv = &["grep", "--no-index", "-e", "mmap", "HEAD", "--"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp01_untracked_revs__msg, gp01_untracked_revs__code, gp01_untracked_revs__exit,
+      gp01_untracked_revs__stdout, gp01_untracked_revs__json, gp01_untracked_revs__machine_lines,
+      gp01_untracked_revs__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "--no-index or --untracked cannot be used with revs",
+    argv = &["grep", "--untracked", "-e", "mmap", "HEAD", "--"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp01_cached_revs__msg, gp01_cached_revs__code, gp01_cached_revs__exit,
+      gp01_cached_revs__stdout, gp01_cached_revs__json, gp01_cached_revs__machine_lines,
+      gp01_cached_revs__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "both --cached and trees are given",
+    argv = &["grep", "--cached", "-e", "mmap", "HEAD"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp01_tree_with_revs__msg, gp01_tree_with_revs__code, gp01_tree_with_revs__exit,
+      gp01_tree_with_revs__stdout, gp01_tree_with_revs__json, gp01_tree_with_revs__machine_lines,
+      gp01_tree_with_revs__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "--tree cannot be used with revision arguments",
+    argv = &["grep", "--tree", "HEAD", "-e", "mmap", "HEAD"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp01_option_after_positional__msg, gp01_option_after_positional__code, gp01_option_after_positional__exit,
+      gp01_option_after_positional__stdout, gp01_option_after_positional__json, gp01_option_after_positional__machine_lines,
+      gp01_option_after_positional__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "option '-e' must come before non-option arguments",
+    argv = &["grep", "mmap", "-e", "foo", "and.txt"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    UH gp01_escaped_glob_missing__msg, gp01_escaped_glob_missing__code, gp01_escaped_glob_missing__exit,
+       gp01_escaped_glob_missing__stdout, gp01_escaped_glob_missing__json, gp01_escaped_glob_missing__machine_lines,
+       gp01_escaped_glob_missing__machine_json, gp01_escaped_glob_missing__hint;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "ambiguous argument 'fi\\*': unknown revision or path not in the working tree.",
+    hint = GP01_H1,
+    argv = &["grep", "-e", "mmap", "fi\\*"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    UH gp01_top_magic_missing__msg, gp01_top_magic_missing__code, gp01_top_magic_missing__exit,
+       gp01_top_magic_missing__stdout, gp01_top_magic_missing__json, gp01_top_magic_missing__machine_lines,
+       gp01_top_magic_missing__machine_json, gp01_top_magic_missing__hint;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "ambiguous argument ':/nonexist': unknown revision or path not in the working tree.",
+    hint = GP01_H1,
+    argv = &["grep", "-e", "mmap", ":/nonexist"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    UH gp01_second_path_missing__msg, gp01_second_path_missing__code, gp01_second_path_missing__exit,
+       gp01_second_path_missing__stdout, gp01_second_path_missing__json, gp01_second_path_missing__machine_lines,
+       gp01_second_path_missing__machine_json, gp01_second_path_missing__hint;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "nonexist: no such path in the working tree.",
+    hint = GP01_H2,
+    argv = &["grep", "-e", "mmap", "file", "nonexist"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp01_rev_read_failure_dashdash__msg, gp01_rev_read_failure_dashdash__code, gp01_rev_read_failure_dashdash__exit,
+      gp01_rev_read_failure_dashdash__stdout, gp01_rev_read_failure_dashdash__json, gp01_rev_read_failure_dashdash__machine_lines,
+      gp01_rev_read_failure_dashdash__machine_json;
+    code = "LBR-REPO-002", category = "repo",
+    msg = "failed to resolve revision 'HEAD': injected read failure (LIBRA_TEST_GREP_FAIL_REV_RESOLVE)",
+    argv = &["grep", "-e", "mmap", "HEAD", "--", "file"],
+    env = &[("LIBRA_TEST", "1"), ("LIBRA_TEST_GREP_FAIL_REV_RESOLVE", "HEAD")],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp01_rev_read_failure_no_fallback__msg, gp01_rev_read_failure_no_fallback__code, gp01_rev_read_failure_no_fallback__exit,
+      gp01_rev_read_failure_no_fallback__stdout, gp01_rev_read_failure_no_fallback__json, gp01_rev_read_failure_no_fallback__machine_lines,
+      gp01_rev_read_failure_no_fallback__machine_json;
+    code = "LBR-REPO-002", category = "repo",
+    msg = "failed to resolve revision 'HEAD': injected read failure (LIBRA_TEST_GREP_FAIL_REV_RESOLVE)",
+    argv = &["grep", "-e", "mmap", "HEAD"],
+    env = &[("LIBRA_TEST", "1"), ("LIBRA_TEST_GREP_FAIL_REV_RESOLVE", "HEAD")],
+    setup = gp_write_untracked_head
+);
+
+#[test]
+fn gp01_e_then_path() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "mmap", "file"], &repo);
+    assert_cli_success(&out, "gp01_e_then_path");
+    assert_eq!(out.stdout, GP01_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_dashdash_file() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-n", "-e", "vvv", "--", "v"], &repo);
+    assert_cli_success(&out, "gp01_dashdash_file");
+    assert_eq!(out.stdout, b"v:1:vvv\n");
+}
+
+#[test]
+fn gp01_dashdash_dir() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-n", "-e", "vvv", "--", "t"], &repo);
+    assert_cli_success(&out, "gp01_dashdash_dir");
+    assert_eq!(out.stdout, b"t/a/v:1:vvv\nt/v:1:vvv\n");
+}
+
+#[test]
+fn gp01_dashdash_missing_exit() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-n", "-e", "vvv", "--", "nonexistent"], &repo);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn gp01_dashdash_missing_stdout() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-n", "-e", "vvv", "--", "nonexistent"], &repo);
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn gp01_multiple_paths() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "-e", "Hello", "--", "hello.c", "hello_world"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_multiple_paths");
+    assert_eq!(
+        out.stdout,
+        b"hello.c:\tprintf(\"Hello world.\\n\");\nhello_world:Hello world\nhello_world:Hello_world\n"
+    );
+}
+
+#[test]
+fn gp01_path_never_pattern() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "only", "and.txt"], &repo);
+    assert_cli_success(&out, "gp01_path_never_pattern");
+    assert_eq!(out.stdout, b"and.txt:foo only\nand.txt:bar only\n");
+}
+
+#[test]
+fn gp01_dashdash_pattern_value() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "--", "--", "dd"], &repo);
+    assert_cli_success(&out, "gp01_dashdash_pattern_value");
+    assert_eq!(out.stdout, b"dd:--\n");
+}
+
+#[test]
+fn gp01_positional_pattern_kept() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "mmap", "file"], &repo);
+    assert_cli_success(&out, "gp01_positional_pattern_kept");
+    assert_eq!(out.stdout, GP01_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_glob_path_accepted() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "mmap", "fi*"], &repo);
+    assert_cli_success(&out, "gp01_glob_path_accepted");
+    assert_eq!(out.stdout, GP01_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_json_patterns() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["--json", "grep", "-e", "mmap", "file"], &repo);
+    assert_cli_success(&out, "gp01_json_patterns");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["patterns"], serde_json::json!(["mmap"]));
+}
+
+#[test]
+fn gp01_help_usage() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--help"], &repo);
+    assert_cli_success(&out, "gp01_help_usage");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l == "Usage: libra grep [OPTIONS] [-e] <PATTERN> [<rev>...] [[--] <path>...]"),
+        "stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn gp01_rev_prefix() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "mmap", "HEAD"], &repo);
+    assert_cli_success(&out, "gp01_rev_prefix");
+    assert_eq!(out.stdout, GP01_HEAD_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_rev_line_number() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-n", "-e", "mmap", "HEAD", "--", "file"], &repo);
+    assert_cli_success(&out, "gp01_rev_line_number");
+    assert_eq!(
+        out.stdout,
+        b"HEAD:file:1:foo mmap bar\nHEAD:file:2:foo_mmap bar\nHEAD:file:3:foo_mmap bar mmap\nHEAD:file:4:foo mmap bar_mmap\nHEAD:file:5:foo_mmap bar mmap baz\n"
+    );
+}
+
+#[test]
+fn gp01_rev_files_with_matches() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-l", "mmap", "HEAD"], &repo);
+    assert_cli_success(&out, "gp01_rev_files_with_matches");
+    assert_eq!(out.stdout, b"HEAD:file\n");
+}
+
+#[test]
+fn gp01_rev_count() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-c", "mmap", "HEAD", "--", "file"], &repo);
+    assert_cli_success(&out, "gp01_rev_count");
+    assert_eq!(out.stdout, b"HEAD:file:5\n");
+}
+
+#[test]
+fn gp01_rev_files_without_match() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "-L", "mmap", "HEAD", "--", "file", "and.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_rev_files_without_match");
+    assert_eq!(out.stdout, b"HEAD:and.txt\n");
+}
+
+#[test]
+fn gp01_two_revs_order() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "vvv", "HEAD", "HEAD~0", "--", "v"], &repo);
+    assert_cli_success(&out, "gp01_two_revs_order");
+    assert_eq!(out.stdout, b"HEAD:v:vvv\nHEAD~0:v:vvv\n");
+}
+
+#[test]
+fn gp01_tree_object_rev() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "vvv", "HEAD^{tree}", "--", "v"], &repo);
+    assert_cli_success(&out, "gp01_tree_object_rev");
+    assert_eq!(out.stdout, b"HEAD^{tree}:v:vvv\n");
+}
+
+#[test]
+fn gp01_tree_path_rev() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "vvv", "HEAD:t"], &repo);
+    assert_cli_success(&out, "gp01_tree_path_rev");
+    assert_eq!(out.stdout, b"HEAD:t:a/v:vvv\nHEAD:t:v:vvv\n");
+}
+
+#[test]
+fn gp01_blob_rev() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "foo", "HEAD:and.txt"], &repo);
+    assert_cli_success(&out, "gp01_blob_rev");
+    assert_eq!(
+        out.stdout,
+        b"HEAD:and.txt:foo bar baz\nHEAD:and.txt:foo only\n"
+    );
+}
+
+#[test]
+fn gp01_dashdash_rev_over_file() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    fs::write(repo.join("main"), "content\n").unwrap();
+    let out = run_libra_command(&["grep", "-l", "o", "main", "--", "hello.c"], &repo);
+    assert_cli_success(&out, "gp01_dashdash_rev_over_file");
+    assert_eq!(out.stdout, b"main:hello.c\n");
+}
+
+#[test]
+fn gp01_dashdash_path_over_rev() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    fs::write(repo.join("main"), "content\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "main"], &repo), "add main");
+    let out = run_libra_command(&["grep", "o", "--", "main"], &repo);
+    assert_cli_success(&out, "gp01_dashdash_path_over_rev");
+    assert_eq!(out.stdout, b"main:content\n");
+}
+
+#[test]
+fn gp01_rev_from_subdir() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-n", "-e", "test", "HEAD"], &repo.join("t"));
+    assert_cli_success(&out, "gp01_rev_from_subdir");
+    assert_eq!(out.stdout, b"HEAD:t:1:test\n");
+}
+
+#[test]
+fn gp01_rev_full_name() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--full-name", "-n", "-e", "test", "HEAD"],
+        &repo.join("t"),
+    );
+    assert_cli_success(&out, "gp01_rev_full_name");
+    assert_eq!(out.stdout, b"HEAD:t/t:1:test\n");
+}
+
+#[test]
+fn gp01_rev_null_bytes() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-z", "-n", "-e", "vvv", "HEAD", "--", "v"], &repo);
+    assert_cli_success(&out, "gp01_rev_null_bytes");
+    assert_eq!(out.stdout, b"HEAD:v\x001\x00vvv\n");
+}
+
+#[test]
+fn gp01_rev_heading() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--heading", "-e", "vvv", "HEAD", "--", "v", "t/v"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_rev_heading");
+    assert_eq!(out.stdout, b"HEAD:t/v\nvvv\nHEAD:v\nvvv\n");
+}
+
+#[test]
+fn gp01_rev_json_match() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["--json", "grep", "-e", "vvv", "HEAD", "--", "v"], &repo);
+    assert_cli_success(&out, "gp01_rev_json_match");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"]["matches"],
+        serde_json::json!([{"path": "v", "revision": "HEAD", "line_number": 1, "line": "vvv"}])
+    );
+}
+
+#[test]
+fn gp01_rev_json_files() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["--json", "grep", "-l", "-e", "vvv", "HEAD", "--", "v"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_rev_json_files");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"]["files_with_matches"],
+        serde_json::json!(["HEAD:v"])
+    );
+}
+
+#[test]
+fn gp01_tree_option_unprefixed() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--tree", "HEAD", "-e", "vvv", "--", "v"], &repo);
+    assert_cli_success(&out, "gp01_tree_option_unprefixed");
+    assert_eq!(out.stdout, b"v:vvv\n");
+}
+
+#[test]
+fn gp01_no_index_rev_name_is_path() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    fs::write(repo.join("main"), "content\n").unwrap();
+    let out = run_libra_command(&["grep", "--no-index", "-e", "o", "main"], &repo);
+    assert_cli_success(&out, "gp01_no_index_rev_name_is_path");
+    assert_eq!(out.stdout, b"main:content\n");
+}
+
+#[test]
+fn gp01_terminator_pattern_rev_path() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--", "mmap", "HEAD", "--", "file"], &repo);
+    assert_cli_success(&out, "gp01_terminator_pattern_rev_path");
+    assert_eq!(out.stdout, GP01_HEAD_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_terminator_pattern_rev() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--", "mmap", "HEAD"], &repo);
+    assert_cli_success(&out, "gp01_terminator_pattern_rev");
+    assert_eq!(out.stdout, GP01_HEAD_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_terminator_hyphen_pattern() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--", "--", "dd"], &repo);
+    assert_cli_success(&out, "gp01_terminator_hyphen_pattern");
+    assert_eq!(out.stdout, b"dd:--\n");
+}
+
+#[test]
+fn gp01_empty_pattern_file() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let empty_file = root.path().join("empty.pats");
+    fs::write(&empty_file, "").unwrap();
+    let out = run_libra_command(
+        &["grep", "-f", empty_file.to_str().unwrap(), "--", "and.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_empty_pattern_file");
+    assert_eq!(out.stdout, b"refs.txt:see and.txt\n");
+}
+
+#[test]
+fn gp01_no_index_missing_after_dashdash_exit() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--no-index", "-e", "mmap", "--", "nonexist"],
+        &repo,
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn gp01_no_index_missing_after_dashdash_stdout() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--no-index", "-e", "mmap", "--", "nonexist"],
+        &repo,
+    );
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn gp01_no_index_missing_after_dashdash_stderr() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--no-index", "-e", "mmap", "--", "nonexist"],
+        &repo,
+    );
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn gp01_global_value_after_subcommand() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--max-connections",
+            "2",
+            "-e",
+            "foo",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_global_value_after_subcommand");
+    assert_eq!(out.stdout, b"and.txt:foo bar baz\nand.txt:foo only\n");
+}
+
+#[test]
+fn gp01_global_value_before_subcommand() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--max-connections",
+            "2",
+            "grep",
+            "-e",
+            "foo",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_global_value_before_subcommand");
+    assert_eq!(out.stdout, b"and.txt:foo bar baz\nand.txt:foo only\n");
+}
+
+#[test]
+fn gp01_attached_short_value() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-efoo", "--", "and.txt"], &repo);
+    assert_cli_success(&out, "gp01_attached_short_value");
+    assert_eq!(out.stdout, b"and.txt:foo bar baz\nand.txt:foo only\n");
+}
+
+#[test]
+fn gp01_top_magic_existing() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "mmap", ":/file"], &repo);
+    assert_cli_success(&out, "gp01_top_magic_existing");
+    assert_eq!(out.stdout, GP01_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_long_magic_missing_accepted() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "mmap", ":(top)nonexist"], &repo);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn gp01_question_glob() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "mmap", "f?le"], &repo);
+    assert_cli_success(&out, "gp01_question_glob");
+    assert_eq!(out.stdout, GP01_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_no_index_literal_magic() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--no-index", "-e", "foo", "--", ":(literal)file"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_no_index_literal_magic");
+    assert_eq!(out.stdout, GP01_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_no_index_exclude_only() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--no-index", "-e", "vvv", "--", ":(exclude)v"],
+        &repo.join("t"),
+    );
+    assert_cli_success(&out, "gp01_no_index_exclude_only");
+    assert_eq!(out.stdout, b"a/v:vvv\n");
+}
+
+#[test]
+fn gp01_no_index_top_magic() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--no-index", "-e", "vvv", "--", ":(top)v"],
+        &repo.join("t"),
+    );
+    assert_cli_success(&out, "gp01_no_index_top_magic");
+    assert_eq!(out.stdout, b"../v:vvv\n");
+}
+
+#[test]
+fn gp01_no_index_icase_glob() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--no-index", "-e", "vvv", "--", ":(icase)T/*"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_no_index_icase_glob");
+    assert_eq!(out.stdout, b"t/a/v:vvv\nt/v:vvv\n");
+}
+
+#[test]
+fn gp01_no_index_icase_parent_literal() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--no-index", "-e", "vvv", "--", ":(icase)../V"],
+        &repo.join("t"),
+    );
+    assert_cli_success(&out, "gp01_no_index_icase_parent_literal");
+    assert_eq!(out.stdout, b"../v:vvv\n");
+}
+
+#[test]
+fn gp01_no_index_icase_parent_glob() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--no-index", "-e", "vvv", "--", ":(icase)../T/*"],
+        &repo.join("t"),
+    );
+    assert_cli_success(&out, "gp01_no_index_icase_parent_glob");
+    assert_eq!(out.stdout, b"a/v:vvv\nv:vvv\n");
+}
+
+#[test]
+fn gp01_hyphen_short_value() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--no-index", "-e", "-.", "--", "dd"], &repo);
+    assert_cli_success(&out, "gp01_hyphen_short_value");
+    assert_eq!(out.stdout, b"dd:--\n");
+}
+
+#[test]
+fn gp01_hyphen_long_value() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--no-index", "--regexp", "-.", "--", "dd"], &repo);
+    assert_cli_success(&out, "gp01_hyphen_long_value");
+    assert_eq!(out.stdout, b"dd:--\n");
+}
+
+#[test]
+fn gp01_operator_like_value() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    fs::write(repo.join("opts.txt"), "--not\n").unwrap();
+    let out = run_libra_command(
+        &["grep", "--no-index", "-e", "--not", "--", "opts.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_operator_like_value");
+    assert_eq!(out.stdout, b"opts.txt:--not\n");
+}
+
+#[test]
+fn gp01_no_index_glob_dashdash() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--no-index", "-e", "mmap", "--", "fi*"], &repo);
+    assert_cli_success(&out, "gp01_no_index_glob_dashdash");
+    assert_eq!(out.stdout, GP01_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_no_index_glob_positional() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--no-index", "-e", "mmap", "fi*"], &repo);
+    assert_cli_success(&out, "gp01_no_index_glob_positional");
+    assert_eq!(out.stdout, GP01_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_no_index_dir_glob() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--no-index", "-n", "-e", "vvv", "--", "t/*"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_no_index_dir_glob");
+    assert_eq!(out.stdout, b"t/a/v:1:vvv\nt/v:1:vvv\n");
+}
+
+#[test]
+fn gp01_no_index_overlapping_roots() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--no-index", "-e", "mmap", "--", "file", "fi*"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp01_no_index_overlapping_roots");
+    assert_eq!(out.stdout, GP01_FILE_MMAP_LINES.as_bytes());
+}
+
+#[test]
+fn gp01_annotated_tag_rev() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1", "-m", "v1"], &repo),
+        "create annotated tag v1",
+    );
+    let out = run_libra_command(&["grep", "-e", "vvv", "v1", "--", "v"], &repo);
+    assert_cli_success(&out, "gp01_annotated_tag_rev");
+    assert_eq!(out.stdout, b"v1:v:vvv\n");
+}
+
+#[test]
+fn gp01_nested_tag_rev() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1", "-m", "v1"], &repo),
+        "create annotated tag v1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1n", "-m", "n", "v1"], &repo),
+        "create nested tag v1n",
+    );
+    let out = run_libra_command(&["grep", "-e", "vvv", "v1n", "--", "v"], &repo);
+    assert_cli_success(&out, "gp01_nested_tag_rev");
+    assert_eq!(out.stdout, b"v1n:v:vvv\n");
 }

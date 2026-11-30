@@ -1867,7 +1867,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09e: unborn 起点首封暂停后的 `--abort`（当前 HEAD 缺失，#907）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：核验 `src/command/am.rs::abort_am` 已支持 `head_orig=None`/`expected_head=None` 且当前 HEAD 缺失时以空树复原并释放 `am` 状态；新增 `command::am_test::am_unborn_first_patch_abort_restores_unborn` 覆盖 AC1–AC7，共享回归 `command::am_test::*` 7/7 + `compat_mail_am_basic` 46/46 全绿，并同步整理 `am` EN/zh-CN/开发文档。偏差：`COMPATIBILITY.md`、`plan-status.md`、网站 `am.en.md` 与 `REL-SA-02` 家族发布门由协调者统一合入。）
 **Description:** 自 `SA-09a` 拆出（`REL-SA-02` 家族子卡 5/8；R43 曾拟并入 `SA-09a`，R44 因 G-03 的 8 条上限保留本卡，编号未变；R47 曾撤回，R49 因 GC-07/GC-08 恢复（Codex R47 F-1/F-2、R48 A-1/F-1–F-4：`SA-09` 使 unborn 起点暂停可达，须有已验收的退出；R48 的「`--abort` 只释放状态」方案已撤销））：unborn 分支上首封补丁即暂停（当前 HEAD 缺失、`head_orig=None`、`expected_head=None`）后，跨进程的 `libra am --abort` 成功结束、释放 `am` 序列状态、分支仍为 unborn 且符号 HEAD 保留，索引与工作区复原为 `am` 前状态并保留无关的未跟踪文件。现有 `abort_am` 在当前 HEAD 缺失时直接拒绝（`HEAD disappeared during am`，`src/command/am.rs:389-392`），本卡改为按 Git 以空树复原（Git `builtin/am.c` 的 `am_abort` 对缺失的当前 HEAD 同样以空树 `clean_index`）；若暂停后用户已在该分支上提交出新的 root（HEAD 由缺失变为存在），沿用 Libra 既有中止保护的语义（其验收由 `SA-09g` 承接）（`src/command/am.rs:383-407`：拒绝中止、保留状态、提交与分支引用）；这与 Git 不同（Git 的 `safe_to_abort` 为假时告警、清除 am 状态并成功返回、不回退），差异与 `SA-09a` 一并写入 am 三份文档与 `COMPATIBILITY.md`。只做本地签名+DCO 提交，由 `REL-SA-02` 合并发布。
 **Out of scope:** `--continue`/`--skip`（`DEFER-SA-20`；文档写明 unborn 起点暂停后只支持已验收的 `--abort`，`--continue`/`--skip` 尚未验收）；第二封暂停的 `--abort`（由 `SA-09a` 承接）；首封暂停后用户另行提交时的中止保护（由 `SA-09g` 承接）；`ORIG_HEAD` 投影与 GC（`DEFER-SA-20`）。
 
@@ -1881,20 +1881,20 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；每个命令都在新进程中运行；fixture：刚 `libra init` 的仓库，当前分支 `main` 为 unborn（`libra symbolic-ref HEAD` 输出 `refs/heads/main`），运行 `libra am` 之前在工作区放一个与补丁无关、字节独特的未跟踪文件 `notes.txt`，并记录 `libra ls-files --stage` 输出（空）与工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）作为「am 前快照」；两封补丁的 mbox，首封修改空树中不存在的文件而暂停（「首封暂停」，当前 HEAD 缺失））
 
-- [ ] AC1：「首封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（首封无法应用而暂停，fixture 的停止确由补丁冲突造成）。
-- [ ] AC2：「首封暂停」下 `libra am --abort` exit 0（当前 HEAD 缺失时不再拒绝）。
-- [ ] AC3：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
-- [ ] AC4：AC2 之后 `libra rev-parse HEAD` 失败（分支仍为 unborn，未写入任何 OID）。
-- [ ] AC5：AC2 之后 `sequence_state` 中没有 `kind='am'` 的行（序列状态已释放）。
-- [ ] AC6：AC2 之后 `libra ls-files --stage` 的输出等于 am 前快照。
-- [ ] AC7：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（`notes.txt` 及其字节保留）。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。文档含首封暂停后 `--abort` 回到 unborn 的语义与降级前置。
+- [x] AC1：「首封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（首封无法应用而暂停，fixture 的停止确由补丁冲突造成）。
+- [x] AC2：「首封暂停」下 `libra am --abort` exit 0（当前 HEAD 缺失时不再拒绝）。
+- [x] AC3：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
+- [x] AC4：AC2 之后 `libra rev-parse HEAD` 失败（分支仍为 unborn，未写入任何 OID）。
+- [x] AC5：AC2 之后 `sequence_state` 中没有 `kind='am'` 的行（序列状态已释放）。
+- [x] AC6：AC2 之后 `libra ls-files --stage` 的输出等于 am 前快照。
+- [x] AC7：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（`notes.txt` 及其字节保留）。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档 `docs/commands/{,zh-CN/}am.md` 与 `docs/development/commands/am.md` 已同步（2026-11-30）；`COMPATIBILITY.md` 与网站 `am.en.md` 草稿交由协调者/家族发布点 `REL-SA-02` 统一处理。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的错误类。fixture 的「首封暂停」命中既有错误类「`am` 补丁无法应用」（`am_conflict`，`LBR-CONFLICT-001`，`src/command/am.rs:1339-1343`），按「验证执行协议」第 11c 条作为其余路径断言稳定码（AC1）；#907 未要求其人读诊断。本卡把当前 HEAD 缺失且会话始于 unborn 时 `abort_am` 的既有拒绝（`HEAD disappeared during am`，`src/command/am.rs:389-392`）改为按 Git 以空树复原，该拒绝不再出现于此情形；暂停后用户另行提交时的中止拒绝由 `SA-09g` 验收。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_first_patch_abort_restores_unborn)'`（new；AC1–AC7）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_first_patch_abort_restores_unborn)'`（new；AC1–AC7；2026-11-30：passed；`command::am_test::*` 7/7、`compat_mail_am_basic` 46/46 passed）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表 D1–D6。

@@ -9902,3 +9902,501 @@ fn ignore_if_in_upstream_tag_t4014_4() {
         ]
     );
 }
+
+// ---------------------------------------------------------------------------
+// issues/529 FP-10: cover letter tri-state & interdiff/range-diff preconditions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Fp10XGate {
+    Message,
+    Code,
+    Exit,
+    Stdout,
+    Files,
+    Json,
+    Machine,
+    Hint,
+}
+
+fn assert_fp10_config_refusal(
+    config_values: &[&str],
+    argv: &[&str],
+    message: &str,
+    gate: RefusalGate,
+) {
+    for value in config_values {
+        let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "format.coverLetter", value], repo.path()),
+            &format!("configure format.coverLetter={value}"),
+        );
+        let before = matches!(gate, RefusalGate::Files).then(|| format_patch_snapshot(repo.path()));
+        let mut args = argv.to_vec();
+        match gate {
+            RefusalGate::Json => args.push("--json"),
+            RefusalGate::Machine => args.push("--machine"),
+            _ => {}
+        }
+        let output = run_libra_command(&args, repo.path());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match gate {
+            RefusalGate::Message => assert_eq!(
+                stderr.lines().next(),
+                Some(format!("fatal: {message}").as_str()),
+                "format.coverLetter={value}"
+            ),
+            RefusalGate::Code => assert_eq!(
+                stderr.lines().nth(1),
+                Some("Error-Code: LBR-CLI-002"),
+                "format.coverLetter={value}"
+            ),
+            RefusalGate::Exit => assert_eq!(
+                output.status.code(),
+                Some(129),
+                "format.coverLetter={value}: {stderr}"
+            ),
+            RefusalGate::Stdout => assert!(
+                output.stdout.is_empty(),
+                "format.coverLetter={value}: unexpected stdout: {:?}",
+                output.stdout
+            ),
+            RefusalGate::Files => {
+                let before = before.expect("captured snapshot");
+                let after = format_patch_snapshot(repo.path());
+                let changed: std::collections::BTreeSet<_> = before
+                    .keys()
+                    .chain(after.keys())
+                    .filter(|path| before.get(*path) != after.get(*path))
+                    .collect();
+                assert!(
+                    changed.is_empty(),
+                    "format.coverLetter={value}: refusal changed paths: {changed:?}"
+                );
+            }
+            RefusalGate::Json | RefusalGate::Machine => {
+                if matches!(gate, RefusalGate::Machine) {
+                    assert_eq!(
+                        stderr.lines().count(),
+                        1,
+                        "format.coverLetter={value}: machine error must be one JSON line"
+                    );
+                }
+                let actual: serde_json::Value =
+                    serde_json::from_slice(&output.stderr).expect("structured error");
+                assert_eq!(
+                    actual,
+                    serde_json::json!({
+                        "ok": false,
+                        "error_code": "LBR-CLI-002",
+                        "category": "cli",
+                        "exit_code": 129,
+                        "severity": "fatal",
+                        "message": message,
+                    }),
+                    "format.coverLetter={value}"
+                );
+            }
+        }
+    }
+}
+
+fn assert_fp10_x_refusal(argv: &[&str], message: &str, hint: &str, gate: Fp10XGate) {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let before = matches!(gate, Fp10XGate::Files).then(|| format_patch_snapshot(repo.path()));
+    let mut args = argv.to_vec();
+    match gate {
+        Fp10XGate::Json => args.push("--json"),
+        Fp10XGate::Machine => args.push("--machine"),
+        _ => {}
+    }
+    let output = run_libra_command(&args, repo.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match gate {
+        Fp10XGate::Message => assert_eq!(
+            stderr.lines().next(),
+            Some(format!("error: {message}").as_str())
+        ),
+        Fp10XGate::Code => assert_eq!(
+            stderr.lines().nth(1),
+            Some("Error-Code: LBR-UNSUPPORTED-001")
+        ),
+        Fp10XGate::Exit => assert_eq!(output.status.code(), Some(128), "{stderr}"),
+        Fp10XGate::Stdout => assert!(
+            output.stdout.is_empty(),
+            "unexpected stdout: {:?}",
+            output.stdout
+        ),
+        Fp10XGate::Files => {
+            let before = before.expect("captured snapshot");
+            let after = format_patch_snapshot(repo.path());
+            let changed: std::collections::BTreeSet<_> = before
+                .keys()
+                .chain(after.keys())
+                .filter(|path| before.get(*path) != after.get(*path))
+                .collect();
+            assert!(changed.is_empty(), "refusal changed paths: {changed:?}");
+        }
+        Fp10XGate::Hint => {
+            let expected = format!("Hint: {hint}");
+            let matches = stderr.lines().filter(|line| *line == expected).count();
+            assert_eq!(matches, 1, "expected exact hint line in stderr:\n{stderr}");
+        }
+        Fp10XGate::Json | Fp10XGate::Machine => {
+            if matches!(gate, Fp10XGate::Machine) {
+                assert_eq!(
+                    stderr.lines().count(),
+                    1,
+                    "machine error must be one JSON line"
+                );
+            }
+            let actual: serde_json::Value =
+                serde_json::from_slice(&output.stderr).expect("structured error");
+            assert_eq!(
+                actual,
+                serde_json::json!({
+                    "ok": false,
+                    "error_code": "LBR-UNSUPPORTED-001",
+                    "category": "internal",
+                    "exit_code": 128,
+                    "severity": "error",
+                    "message": message,
+                    "hints": [hint],
+                })
+            );
+        }
+    }
+}
+
+macro_rules! fp10_config_refusal_gates {
+    ($values:expr, $args:expr, $message:expr; $($name:ident => $gate:ident),+ $(,)?) => {
+        $(
+            #[test]
+            #[allow(non_snake_case)]
+            fn $name() {
+                assert_fp10_config_refusal($values, $args, $message, RefusalGate::$gate);
+            }
+        )+
+    };
+}
+
+macro_rules! fp10_x_refusal_gates {
+    ($args:expr, $message:expr, $hint:expr; $($name:ident => $gate:ident),+ $(,)?) => {
+        $(
+            #[test]
+            #[allow(non_snake_case)]
+            fn $name() {
+                assert_fp10_x_refusal($args, $message, $hint, Fp10XGate::$gate);
+            }
+        )+
+    };
+}
+
+#[test]
+fn fp10_no_cover_after_cover() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--cover-letter",
+            "--no-cover-letter",
+            "-2",
+            "--stdout",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--cover-letter --no-cover-letter");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("*** SUBJECT HERE ***"),
+        "expected no cover letter:\n{stdout}"
+    );
+}
+
+#[test]
+fn fp10_cover_after_no_cover() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--no-cover-letter",
+            "--cover-letter",
+            "-2",
+            "--stdout",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--no-cover-letter --cover-letter");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Subject: [PATCH 0/2] *** SUBJECT HERE ***"),
+        "expected cover letter subject:\n{stdout}"
+    );
+}
+
+#[test]
+fn fp10_cover_overrides_config_no() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "format.coverLetter", "no"], repo.path()),
+        "set format.coverLetter=no",
+    );
+    let out = run_libra_command(
+        &["format-patch", "--cover-letter", "-2", "--stdout"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--cover-letter overrides config no");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Subject: [PATCH 0/2] *** SUBJECT HERE ***"),
+        "expected cover letter subject:\n{stdout}"
+    );
+}
+
+fn fp10_patch_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("read patch output dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn fp10_auto_cover_one() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "format.coverLetter", "auto"],
+            repo.path(),
+        ),
+        "set format.coverLetter=auto",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["format-patch", "--cover-letter", "-1", "-o", "patches"],
+            repo.path(),
+        ),
+        "--cover-letter -1 with auto config",
+    );
+    assert_eq!(
+        fp10_patch_files(&repo.path().join("patches")),
+        vec!["0000-cover-letter.patch", "0001-rename.patch"]
+    );
+}
+
+#[test]
+fn fp10_auto_cover_two() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "format.coverLetter", "auto"],
+            repo.path(),
+        ),
+        "set format.coverLetter=auto",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["format-patch", "--cover-letter", "-2", "-o", "patches"],
+            repo.path(),
+        ),
+        "--cover-letter -2 with auto config",
+    );
+    assert_eq!(
+        fp10_patch_files(&repo.path().join("patches")),
+        vec![
+            "0000-cover-letter.patch",
+            "0001-4.patch",
+            "0002-rename.patch",
+        ]
+    );
+}
+
+#[test]
+fn fp10_auto_no_cover_one() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "format.coverLetter", "auto"],
+            repo.path(),
+        ),
+        "set format.coverLetter=auto",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["format-patch", "--no-cover-letter", "-1", "-o", "patches"],
+            repo.path(),
+        ),
+        "--no-cover-letter -1 with auto config",
+    );
+    assert_eq!(
+        fp10_patch_files(&repo.path().join("patches")),
+        vec!["0001-rename.patch"]
+    );
+}
+
+#[test]
+fn fp10_auto_no_cover_two() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "format.coverLetter", "auto"],
+            repo.path(),
+        ),
+        "set format.coverLetter=auto",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["format-patch", "--no-cover-letter", "-2", "-o", "patches"],
+            repo.path(),
+        ),
+        "--no-cover-letter -2 with auto config",
+    );
+    assert_eq!(
+        fp10_patch_files(&repo.path().join("patches")),
+        vec!["0001-4.patch", "0002-rename.patch"]
+    );
+}
+
+refusal_gates!(
+    &[
+        "format-patch",
+        "--no-cover-letter",
+        "--interdiff=HEAD~1",
+        "-2",
+        "-v23",
+        "--stdout",
+    ],
+    "--interdiff requires --cover-letter or single patch";
+    fp10_interdiff_needs_cover__msg => Message,
+    fp10_interdiff_needs_cover__code => Code,
+    fp10_interdiff_needs_cover__exit => Exit,
+    fp10_interdiff_needs_cover__stdout => Stdout,
+    fp10_interdiff_needs_cover__fs => Files,
+    fp10_interdiff_needs_cover__json => Json,
+    fp10_interdiff_needs_cover__machine => Machine,
+);
+
+refusal_gates!(
+    &[
+        "format-patch",
+        "--no-cover-letter",
+        "--range-diff=HEAD~1",
+        "-2",
+        "--stdout",
+    ],
+    "--range-diff requires --cover-letter or single patch";
+    fp10_range_diff_needs_cover__msg => Message,
+    fp10_range_diff_needs_cover__code => Code,
+    fp10_range_diff_needs_cover__exit => Exit,
+    fp10_range_diff_needs_cover__stdout => Stdout,
+    fp10_range_diff_needs_cover__fs => Files,
+    fp10_range_diff_needs_cover__json => Json,
+    fp10_range_diff_needs_cover__machine => Machine,
+);
+
+fp10_config_refusal_gates!(
+    &["no", "false", "off", "0"],
+    &["format-patch", "--interdiff=HEAD~1", "-2", "-v23", "--stdout"],
+    "--interdiff requires --cover-letter or single patch";
+    fp10_config_no_interdiff_needs_cover__msg => Message,
+    fp10_config_no_interdiff_needs_cover__code => Code,
+    fp10_config_no_interdiff_needs_cover__exit => Exit,
+    fp10_config_no_interdiff_needs_cover__stdout => Stdout,
+    fp10_config_no_interdiff_needs_cover__fs => Files,
+    fp10_config_no_interdiff_needs_cover__json => Json,
+    fp10_config_no_interdiff_needs_cover__machine => Machine,
+);
+
+fp10_x_refusal_gates!(
+    &["format-patch", "--range-diff=HEAD~1", "-2", "--stdout"],
+    "format-patch --range-diff is not supported",
+    "see https://github.com/libra-tools/libra/issues/898";
+    fp10_range_diff_implied_cover__msg => Message,
+    fp10_range_diff_implied_cover__code => Code,
+    fp10_range_diff_implied_cover__exit => Exit,
+    fp10_range_diff_implied_cover__stdout => Stdout,
+    fp10_range_diff_implied_cover__fs => Files,
+    fp10_range_diff_implied_cover__json => Json,
+    fp10_range_diff_implied_cover__machine => Machine,
+    fp10_range_diff_implied_cover__hint => Hint,
+);
+
+// Real `--interdiff` rendering already shipped via FPG-19 / FPG-34 (#898);
+// verify those three precondition-passing forms succeed rather than regressing
+// to LBR-UNSUPPORTED-001.
+#[test]
+fn fp10_interdiff_implied_cover() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let out = run_libra_command(
+        &["format-patch", "--interdiff=HEAD~1", "-2", "--stdout"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--interdiff implies cover letter on multi-patch");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Subject: [PATCH 0/2] *** SUBJECT HERE ***"),
+        "expected implied cover letter:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Interdiff:"),
+        "expected interdiff block:\n{stdout}"
+    );
+}
+
+#[test]
+fn fp10_interdiff_single_patch() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--no-cover-letter",
+            "--interdiff=HEAD~1",
+            "-1",
+            "--stdout",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--no-cover-letter --interdiff on single patch");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("*** SUBJECT HERE ***"),
+        "single patch must not emit cover letter:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Interdiff:"),
+        "expected single-patch interdiff block:\n{stdout}"
+    );
+}
+
+#[test]
+fn fp10_interdiff_spaced_value() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--cover-letter",
+            "--interdiff",
+            "HEAD~1",
+            "-2",
+            "--stdout",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--cover-letter --interdiff <rev> spaced form");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Subject: [PATCH 0/2] *** SUBJECT HERE ***"),
+        "expected cover letter:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Interdiff:"),
+        "expected interdiff block:\n{stdout}"
+    );
+}

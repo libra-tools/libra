@@ -15,9 +15,14 @@ libra push [OPTIONS] [<repository> [<refspec>...]]
 
 `libra push` transfers commits, trees, blobs, and tags from the local repository to a
 remote. When invoked without arguments it pushes the current branch to its configured
-upstream remote. A configured local upstream (`branch.<name>.remote=.`) is refused
-before any network write (`LBR-CLI-003`, exit 129; Git `push` is 128 — intentional).
-Network support for local upstreams is deferred to [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480). An explicit repository argument `.` keeps the existing `remote '.' not found` path. The `repository` may be an anonymous local-path / `file://` URL spec, which is resolved as a remote and reaches the local-push target check (issues/480 HP-06). When a `repository` and one or more `refspec` values are given, all
+upstream remote, including a local upstream (`branch.<name>.remote=.`, delivered by
+[issues/480 HP-16](https://github.com/libra-tools/libra/issues/480)). The `<repository>`
+argument may be a configured remote name, a URL, a local repository path (including `.`),
+or an unconfigured bare name that exists on disk (a configured remote of the same name
+always takes precedence; if reading remote configuration fails, push fails closed with
+`LBR-REPO-002` instead of falling back to a path). An anonymous target still records
+`refs/remotes/<arg>/<branch>` tracking rows in the local database (unlike Git, which
+writes no tracking refs for anonymous remotes). When a `repository` and one or more `refspec` values are given, all
 refspecs are validated before any network write and then sent in one receive-pack
 request. `--tags` pushes all local tags, and `--mirror` mirrors local branch/tag refs
 to the remote, including deletion of remote-only refs.
@@ -126,7 +131,7 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 
 | Flag / Argument | Description | Example |
 |-----------------|-------------|---------|
-| `<repository>` | Remote name (e.g. `origin`). Required when `<refspec>`, `--tags`, or `--mirror` is used. | `libra push origin main` |
+| `<repository>` | Remote name or local repository path/URL (including an unconfigured bare name that exists on disk). Required when `<refspec>`, `--tags`, or `--mirror` is used. | `libra push origin main` |
 | `<refspec>...` | Local ref, `<src>:<dst>` mapping, or `:<dst>` deletion. Multiple values are sent as one update set. | `libra push origin main feature:release` |
 | `-u`, `--set-upstream` | Set the upstream tracking branch after a successful single branch push. | `libra push -u origin feature-x` |
 | `-f`, `--force` | Allow non-fast-forward updates that overwrite remote history. | `libra push --force origin main` |
@@ -539,14 +544,13 @@ trigger a fuzzy match suggestion via edit distance.
 |----------|-----------|------|------|
 | HEAD is detached | `LBR-REPO-003` | 128 | "checkout a branch before pushing" |
 | No remote configured | `LBR-REPO-003` | 128 | "use 'libra remote add' to configure a remote" |
-| Remote not found | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + fuzzy "did you mean?" |
-| Configured local upstream (`branch.<name>.remote=.`) | `LBR-CLI-003` | 129 | "use 'libra branch --unset-upstream' to clear the local upstream"; network support is issues/480 HP-16 (Git `push` is 128 — intentional) |
+| Remote not found (including an unconfigured bare name that does not exist on disk; Git exits 128 `does not appear to be a git repository`) | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + fuzzy "did you mean?" |
 | Invalid refspec | `LBR-CLI-002` | 129 | "use '\<name>' or '\<src>:\<dst>'" |
 | Source ref not found | `LBR-CLI-003` | 129 | "verify the local branch/ref exists" |
 | Delete target does not exist on remote | `LBR-CLI-003` | 129 | "check the remote's refs with 'libra ls-remote \<remote>'" |
 | Ambiguous delete target | `LBR-CLI-003` | 129 | "qualify the target as refs/heads/\<name> or refs/tags/\<name>" |
-| Local file remote | `LBR-CLI-003` | 129 | "push supports network remotes only" |
-| Invalid remote URL | `LBR-CLI-002` | 129 | "check the remote URL" |
+| Invalid remote URL or bare name pointing to a non-repository path | `LBR-CLI-002` | 129 | "check the remote URL with 'libra remote get-url \<name>'" |
+| Remote configuration read failure | `LBR-REPO-002` | 128 | "try 'libra status' to verify repository state" |
 | Authentication failed | `LBR-AUTH-001` | 128 | "check SSH key or HTTP credentials" |
 | SSH public-key rejection during discovery | `LBR-AUTH-002` | 128 | Check the selected key, SSH agent and repository access; see the [SSH setup guide](https://libra.tools/en/docs/getting-started/ssh) |
 | Discovery failed | `LBR-NET-001` | 128 | "check the remote URL and network connectivity" |
@@ -775,4 +779,4 @@ existing command hints and structured error fields retain their behavior.
 
 ## Issue #477 notes
 
-refuses a local upstream (`branch.<name>.remote=.`)
+The earlier refusal of local upstream (`branch.<name>.remote=.`) was superseded by issues/480 HP-16; local upstreams now push directly as anonymous local targets.

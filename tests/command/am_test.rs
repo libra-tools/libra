@@ -264,6 +264,179 @@ fn am_unborn_second_patch_abort_restores_unborn() {
     assert_eq!(resumed_report.message, "no am operation is in progress");
 }
 
+fn workspace_hash_snapshot(repo: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if dir == root && (name_str == ".libra" || name_str == ".libra-test-home") {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let hashed = run_libra_command(&["hash-object", &rel], root);
+                assert_cli_success(&hashed, "hash-object");
+                out.insert(
+                    rel,
+                    String::from_utf8_lossy(&hashed.stdout).trim().to_string(),
+                );
+            }
+        }
+    }
+    let mut map = std::collections::BTreeMap::new();
+    walk(repo, repo, &mut map);
+    map
+}
+
+#[test]
+#[serial(cwd)]
+fn am_unborn_first_patch_abort_restores_unborn() {
+    let source = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], source.path()),
+        "source init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], source.path()),
+        "source name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            source.path(),
+        ),
+        "source email",
+    );
+    fs::write(source.path().join("a.txt"), "base\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], source.path()),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base"], source.path()),
+        "commit base",
+    );
+    fs::write(source.path().join("a.txt"), "modified\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], source.path()),
+        "add mod",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "modify a"], source.path()),
+        "commit mod",
+    );
+    fs::write(source.path().join("b.txt"), "second\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "b.txt"], source.path()),
+        "add b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add b"], source.path()),
+        "commit b",
+    );
+
+    // Build a two-patch mbox whose first mail modifies `a.txt` (absent in the
+    // unborn empty tree), so `am` pauses immediately on mail #1 with no HEAD.
+    let mbox_out = run_libra_command(&["format-patch", "--stdout", "-2", "HEAD"], source.path());
+    assert_cli_success(&mbox_out, "format-patch --stdout");
+    let mbox_dir = tempdir().unwrap();
+    let mbox_path = mbox_dir.path().join("series.mbox");
+    fs::write(&mbox_path, &mbox_out.stdout).unwrap();
+
+    let target = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], target.path()),
+        "target init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], target.path()),
+        "target name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "author@example.com"],
+            target.path(),
+        ),
+        "target email",
+    );
+    let sym_before = run_libra_command(&["symbolic-ref", "HEAD"], target.path());
+    assert_cli_success(&sym_before, "symbolic HEAD before");
+    assert_eq!(
+        String::from_utf8_lossy(&sym_before.stdout).trim(),
+        "refs/heads/main"
+    );
+    fs::write(
+        target.path().join("notes.txt"),
+        "unique first-pause notes\n",
+    )
+    .unwrap();
+    let before_index = run_libra_command(&["ls-files", "--stage"], target.path());
+    assert_cli_success(&before_index, "snapshot index before");
+    assert!(before_index.stdout.is_empty());
+    let before_worktree = workspace_hash_snapshot(target.path());
+
+    // AC1: first patch pauses with LBR-CONFLICT-001 (HEAD still unborn).
+    let am = run_libra_command(&["am", mbox_path.to_str().unwrap()], target.path());
+    assert!(!am.status.success(), "{am:?}");
+    let (_human, report) = parse_cli_error_stderr(&am.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-001");
+    let head_while_paused = run_libra_command(&["rev-parse", "HEAD"], target.path());
+    assert!(
+        !head_while_paused.status.success(),
+        "HEAD should remain missing on first-patch pause: {head_while_paused:?}"
+    );
+
+    // AC2: `libra am --abort` exits 0 when current HEAD is missing.
+    let abort = run_libra_command(&["am", "--abort"], target.path());
+    assert_cli_success(&abort, "am abort after first-patch pause");
+
+    // AC3: symbolic HEAD is preserved.
+    let symbolic = run_libra_command(&["symbolic-ref", "HEAD"], target.path());
+    assert_cli_success(&symbolic, "symbolic HEAD after abort");
+    assert_eq!(
+        String::from_utf8_lossy(&symbolic.stdout).trim(),
+        "refs/heads/main"
+    );
+
+    // AC4: branch remains unborn (rev-parse HEAD fails).
+    let head = run_libra_command(&["rev-parse", "HEAD"], target.path());
+    assert!(
+        !head.status.success(),
+        "branch must remain unborn: {head:?}"
+    );
+
+    // AC5: am sequencer state is cleared (no kind='am' row remains).
+    let resumed = run_libra_command(&["am", "--continue"], target.path());
+    assert!(!resumed.status.success(), "{resumed:?}");
+    let (_human, resumed_report) = parse_cli_error_stderr(&resumed.stderr);
+    assert_eq!(resumed_report.message, "no am operation is in progress");
+
+    // AC6: index matches pre-am snapshot.
+    let after_index = run_libra_command(&["ls-files", "--stage"], target.path());
+    assert_cli_success(&after_index, "index after abort");
+    assert_eq!(after_index.stdout, before_index.stdout);
+
+    // AC7: workspace path -> hash-object snapshot matches pre-am snapshot.
+    let after_worktree = workspace_hash_snapshot(target.path());
+    assert_eq!(after_worktree, before_worktree);
+}
+
 #[test]
 #[serial(cwd)]
 fn am_unborn_abort_refuses_user_commit_after_first_pause() {

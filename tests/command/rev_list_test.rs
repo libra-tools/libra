@@ -2090,3 +2090,288 @@ fn test_rev_list_objects_edge_order() {
     assert!(lines[0].starts_with('-'), "edge marker first: {lines:?}");
     assert!(!lines[1].starts_with('-'), "commit follows edge: {lines:?}");
 }
+
+/// Collect a deterministic inventory (`relative_path -> sha256_hex`) of all
+/// files under `objects_dir` for PM-33 AC5 / failure-path invariants.
+fn snapshot_objects_inventory(
+    objects_dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, String> {
+    use sha2::{Digest, Sha256};
+
+    assert!(
+        objects_dir.is_dir(),
+        "expected bare objects directory at {}",
+        objects_dir.display()
+    );
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![objects_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read objects dir") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(objects_dir)
+                    .expect("strip objects_dir")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = std::fs::read(&path).expect("read object file");
+                let digest = hex::encode(Sha256::digest(&bytes));
+                out.insert(rel, digest);
+            }
+        }
+    }
+    out
+}
+
+/// PM-33 (t5616#33, #747): `rev-list --objects --missing={print,allow-promisor}`
+/// on a `--bare --filter=sparse:oid=main:only-one` partial clone.
+#[test]
+fn rev_list_missing_on_partial_clone_fixture() {
+    let root = tempdir().expect("temp root");
+    let source = root.path().join("source");
+    std::fs::create_dir_all(&source).expect("mkdir source");
+    init_repo_via_cli(&source);
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], &source),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@example.com"], &source),
+        "user.email",
+    );
+
+    // Build main with one.t, two.t, and only-one (`/one.t`).
+    std::fs::write(source.join("one.t"), "one\n").expect("write one.t");
+    std::fs::write(source.join("two.t"), "two\n").expect("write two.t");
+    std::fs::write(source.join("only-one"), "/one.t\n").expect("write only-one");
+    assert_cli_success(
+        &run_libra_command(&["add", "one.t", "two.t", "only-one"], &source),
+        "add main files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main commit", "--no-verify"], &source),
+        "commit main",
+    );
+
+    // Record E = full object listing on S for HEAD (main).
+    let full_e_out = run_libra_command(&["rev-list", "--objects", "HEAD"], &source);
+    assert_cli_success(&full_e_out, "source rev-list --objects HEAD");
+    let full_e = String::from_utf8_lossy(&full_e_out.stdout).to_string();
+
+    let rev_parse = |spec: &str, dir: &std::path::Path| -> String {
+        let out = run_libra_command(&["rev-parse", spec], dir);
+        assert_cli_success(&out, &format!("rev-parse {spec}"));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let only_one_oid = rev_parse("HEAD:only-one", &source);
+    let two_oid = rev_parse("HEAD:two.t", &source);
+
+    // Build expected outputs from E preserving exact ordering of missing objects.
+    let mut kept_lines = Vec::new();
+    let mut missing_in_order = Vec::new();
+    for line in full_e.lines() {
+        if line == format!("{only_one_oid} only-one") {
+            missing_in_order.push(format!("?{only_one_oid}"));
+        } else if line == format!("{two_oid} two.t") {
+            missing_in_order.push(format!("?{two_oid}"));
+        } else {
+            kept_lines.push(line.to_string());
+        }
+    }
+    assert_eq!(
+        missing_in_order.len(),
+        2,
+        "E must contain both only-one and two.t:\n{full_e}"
+    );
+    let expected_allow_promisor = format!("{}\n", kept_lines.join("\n"));
+    let expected_print = format!(
+        "{}\n{}\n",
+        kept_lines.join("\n"),
+        missing_in_order.join("\n")
+    );
+
+    // Create side branch with three.t (Cs), then switch back to main.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], &source),
+        "switch -c side",
+    );
+    std::fs::write(source.join("three.t"), "three\n").expect("write three.t");
+    assert_cli_success(
+        &run_libra_command(&["add", "three.t"], &source),
+        "add three.t",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side commit", "--no-verify"], &source),
+        "commit side",
+    );
+    let cs_oid = rev_parse("HEAD", &source);
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &source),
+        "switch back to main",
+    );
+
+    // Bare partial clone D with sparse:oid=main:only-one.
+    let dest = root.path().join("dest.git");
+    let source_url = format!("file://{}", source.display());
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                "--filter=sparse:oid=main:only-one",
+                &source_url,
+                dest.to_str().expect("dest utf-8"),
+            ],
+            root.path(),
+        ),
+        "bare sparse:oid partial clone",
+    );
+    let objects_dir = dest.join("objects");
+    assert!(objects_dir.is_dir(), "bare clone must have objects/");
+
+    // AC3, AC4, AC5: while S is reachable, neither print nor allow-promisor lazy-fetches.
+    let inv_before = snapshot_objects_inventory(&objects_dir);
+    let ac3 = run_libra_command(&["rev-list", "--objects", "--missing=print", "HEAD"], &dest);
+    assert_cli_success(&ac3, "AC3: --missing=print with reachable source");
+    assert_eq!(
+        String::from_utf8_lossy(&ac3.stdout),
+        expected_print,
+        "AC3 stdout mismatch"
+    );
+
+    let ac4 = run_libra_command(
+        &["rev-list", "--objects", "--missing=allow-promisor", "HEAD"],
+        &dest,
+    );
+    assert_cli_success(&ac4, "AC4: --missing=allow-promisor with reachable source");
+    assert_eq!(
+        String::from_utf8_lossy(&ac4.stdout),
+        expected_allow_promisor,
+        "AC4 stdout mismatch"
+    );
+
+    let inv_after = snapshot_objects_inventory(&objects_dir);
+    assert_eq!(
+        inv_before, inv_after,
+        "AC5: local object inventory must be identical (no lazy fetch)"
+    );
+
+    // Verify D has `<Cs> refs/remotes/origin/side` before AC7.
+    let show_ref_before = run_libra_command(&["show-ref"], &dest);
+    assert_cli_success(&show_ref_before, "show-ref before prune");
+    let show_ref_before_str = String::from_utf8_lossy(&show_ref_before.stdout);
+    let expected_side_ref = format!("{cs_oid} refs/remotes/origin/side");
+    assert!(
+        show_ref_before_str.lines().any(|l| l == expected_side_ref),
+        "expected `{expected_side_ref}` in show-ref:\n{show_ref_before_str}"
+    );
+
+    // AC7: Cs's missing three.t is reachable from refs/remotes/origin/side -> exit 0.
+    let ac7 = run_libra_command(
+        &["rev-list", "--objects", "--missing=allow-promisor", &cs_oid],
+        &dest,
+    );
+    assert_cli_success(&ac7, "AC7: allow-promisor skips three.t via origin/side");
+
+    // Prepare AC8: delete side in S and prune origin in D.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "side"], &source),
+        "delete side in source",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "prune", "origin"], &dest),
+        "remote prune origin in dest",
+    );
+    let show_ref_after = run_libra_command(&["show-ref"], &dest);
+    assert_cli_success(&show_ref_after, "show-ref after prune");
+    let show_ref_after_str = String::from_utf8_lossy(&show_ref_after.stdout);
+    assert!(
+        !show_ref_after_str.contains("refs/remotes/origin/side"),
+        "refs/remotes/origin/side must be pruned:\n{show_ref_after_str}"
+    );
+
+    // AC8: after pruning origin/side, three.t is no longer promisor-attributed -> LBR-REPO-002.
+    let inv_before_ac8 = snapshot_objects_inventory(&objects_dir);
+    let ac8 = run_libra_command(
+        &["rev-list", "--objects", "--missing=allow-promisor", &cs_oid],
+        &dest,
+    );
+    assert!(!ac8.status.success(), "AC8 must fail after prune");
+    assert!(
+        String::from_utf8_lossy(&ac8.stderr).contains("LBR-REPO-002"),
+        "AC8 must report LBR-REPO-002, got: {}",
+        String::from_utf8_lossy(&ac8.stderr)
+    );
+    let inv_after_ac8 = snapshot_objects_inventory(&objects_dir);
+    assert_eq!(
+        inv_before_ac8, inv_after_ac8,
+        "AC8 failure-path invariant: local object inventory unchanged"
+    );
+
+    // Make promisor source S unreachable by renaming it, then verify AC1 and AC2.
+    let moved_source = root.path().join("source-unreachable");
+    std::fs::rename(&source, &moved_source).expect("rename source");
+
+    let ac1 = run_libra_command(&["rev-list", "--objects", "--missing=print", "HEAD"], &dest);
+    assert_cli_success(&ac1, "AC1: --missing=print with unreachable source");
+    assert_eq!(
+        String::from_utf8_lossy(&ac1.stdout),
+        expected_print,
+        "AC1 stdout mismatch"
+    );
+
+    let ac2 = run_libra_command(
+        &["rev-list", "--objects", "--missing=allow-promisor", "HEAD"],
+        &dest,
+    );
+    assert_cli_success(
+        &ac2,
+        "AC2: --missing=allow-promisor with unreachable source",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ac2.stdout),
+        expected_allow_promisor,
+        "AC2 stdout mismatch"
+    );
+
+    // AC6: locally created blob via fast-import on refs/heads/local, delete loose object -> LBR-REPO-002.
+    let fast_import_stream = "blob\nmark :1\ndata 6\nlocal\n\ncommit refs/heads/local\nmark :2\ncommitter L <l@x> 1700000000 +0000\ndata 2\nl\nM 100644 :1 local.t\n\n";
+    let fi = run_libra_command_with_stdin(&["fast-import"], &dest, fast_import_stream);
+    assert_cli_success(&fi, "fast-import refs/heads/local");
+    let local_blob = rev_parse("refs/heads/local:local.t", &dest);
+    let loose_local = objects_dir.join(&local_blob[..2]).join(&local_blob[2..]);
+    assert!(
+        loose_local.is_file(),
+        "expected loose local blob at {}",
+        loose_local.display()
+    );
+    std::fs::remove_file(&loose_local).expect("remove loose local blob");
+
+    let inv_before_ac6 = snapshot_objects_inventory(&objects_dir);
+    let ac6 = run_libra_command(
+        &[
+            "rev-list",
+            "--objects",
+            "--missing=allow-promisor",
+            "refs/heads/local",
+        ],
+        &dest,
+    );
+    assert!(
+        !ac6.status.success(),
+        "AC6 must fail for non-promisor local blob"
+    );
+    assert!(
+        String::from_utf8_lossy(&ac6.stderr).contains("LBR-REPO-002"),
+        "AC6 must report LBR-REPO-002, got: {}",
+        String::from_utf8_lossy(&ac6.stderr)
+    );
+    let inv_after_ac6 = snapshot_objects_inventory(&objects_dir);
+    assert_eq!(
+        inv_before_ac6, inv_after_ac6,
+        "AC6 failure-path invariant: local object inventory unchanged"
+    );
+}

@@ -910,6 +910,14 @@ const LONG_VERSION: &str = concat!(
     "\nchannel: stable (default storage: sqlite)"
 );
 
+/// Build the live compiled root `clap::Command` tree (read-only).
+///
+/// Used by completion metadata validation and coverage guards so every check
+/// inspects the exact compiled CLI surface without duplicating any parser.
+pub fn build_cli_command() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
+}
+
 // The Cli struct represents the root of the command line interface.
 #[derive(Parser, Debug)]
 #[command(
@@ -1073,7 +1081,7 @@ enum Commands {
     #[command(about = "Move or rename a file, a directory, or a symlink")]
     Mv(command::mv::MvArgs),
     #[command(about = "Restore working tree files", alias = "unstage")]
-    Restore(command::restore::RestoreArgs),
+    Restore(command::restore::RestoreCliArgs),
     #[command(about = "Remove untracked files from the working tree")]
     Clean(command::clean::CleanArgs),
     #[command(
@@ -2902,11 +2910,13 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         // self-managed `object_index`.
         Commands::Cloud(cloud_args) if !cloud_args.requires_repo() => Ok(CommandPreflight::none()),
         Commands::Cloud(cloud_args) if cloud_args.is_managed() => {
-            let storage = utils::util::try_get_storage_path(None)
+            // Managed snapshot/sync inspect `.libra/*` symlinks (including `.libra/libra.db`),
+            // backend authority, and `core.objectformat` themselves so internal symlink
+            // violations report `LBR-REPO-003` (`SOURCE_UNSUPPORTED`) consistently with
+            // `--repo <path>` rather than failing earlier in generic backend preflight.
+            utils::util::try_get_storage_path(None)
                 .map_err(|error| repo_resolution_error(error, None))?;
-            Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
-                storage,
-            ))
+            Ok(CommandPreflight::none())
         }
         _ => {
             let storage =
@@ -4025,17 +4035,6 @@ pub const DECLINED_INTERACTIVE_FLAGS: &[DeclinedInteractiveFlag] = &[
         docs_anchor: "D15",
     },
     DeclinedInteractiveFlag {
-        command: "restore",
-        nested: None,
-        flags: &["-p", "--patch"],
-        message: "patch mode is not supported for restore",
-        hints: &[
-            "see D15 in docs/development/commands/_compatibility.md",
-            "use 'libra restore <pathspec>' or 'libra restore --staged <pathspec>'",
-        ],
-        docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
         command: "checkout",
         nested: None,
         flags: &["-p", "--patch"],
@@ -4153,6 +4152,65 @@ fn invocation_command_chain(argv: &[std::ffi::OsString]) -> Option<(&str, Option
     Some((command, nested))
 }
 
+pub fn lookup_add_pathspec_from_file_conflict(argv: &[std::ffi::OsString]) -> Option<&'static str> {
+    let (index, _) = find_subcommand_index(argv)?;
+    if argv.get(index)?.to_str()? != "add" {
+        return None;
+    }
+    let rest = &argv[index + 1..];
+    let mut has_pathspec_from_file = false;
+    let mut has_interactive = false;
+    let mut has_edit = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let Some(token) = rest[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if token == "--" {
+            break;
+        }
+        if token == "--pathspec-from-file" {
+            has_pathspec_from_file = true;
+            i += 2;
+            continue;
+        }
+        if token.starts_with("--pathspec-from-file=") {
+            has_pathspec_from_file = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            token,
+            "--chmod" | "--color" | "--progress" | "--max-connections"
+        ) {
+            i += 2;
+            continue;
+        }
+        if token == "--interactive" || token == "-i" {
+            has_interactive = true;
+        } else if token == "--edit" || token == "-e" {
+            has_edit = true;
+        } else if token.starts_with('-') && !token.starts_with("--") && token.len() > 2 {
+            let short_cluster = &token[1..];
+            if short_cluster.contains('i') {
+                has_interactive = true;
+            }
+            if short_cluster.contains('e') {
+                has_edit = true;
+            }
+        }
+        i += 1;
+    }
+    if has_pathspec_from_file && has_interactive {
+        Some("options '--pathspec-from-file' and '--interactive/--patch' cannot be used together")
+    } else if has_pathspec_from_file && has_edit {
+        Some("options '--pathspec-from-file' and '--edit' cannot be used together")
+    } else {
+        None
+    }
+}
+
 pub fn lookup_declined_interactive(
     argv: &[std::ffi::OsString],
     err: &clap::Error,
@@ -4191,6 +4249,9 @@ fn classify_parse_error(argv: &[std::ffi::OsString], err: &clap::Error) -> CliEr
         return CliError::command_usage(message)
             .with_stable_code(utils::error::StableErrorCode::CliInvalidArguments)
             .with_exit_code(1);
+    }
+    if let Some(message) = lookup_add_pathspec_from_file_conflict(argv) {
+        return CliError::command_usage(message);
     }
     if let Some(entry) = lookup_declined_interactive(argv, err) {
         let mut cli_error = CliError::failure(entry.message)
@@ -4578,6 +4639,7 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     // `shortlog -<n>` is Git's `--max-count=<n>` (the traversal limit).
     let argv = rewrite_short_number_args_to(argv, "shortlog", "--max-count");
     let argv = rewrite_format_patch_rename_args(argv);
+    let argv = command::commit::rewrite_commit_gpg_sign_args(argv);
     let argv = rewrite_index_pack_progress_args(argv);
     let argv = rewrite_clone_progress_args(argv);
     let argv = rewrite_reset_pathspec_separator_args(argv);
@@ -4585,11 +4647,11 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     // §B.4.3 (R0-4): rewrite the status/st argument slice so Git's raw
     // `--find-renames` grammar survives clap and the three rename spellings
     // obey true last-one-wins via the occurrence list.
-    let status_resolution = command::status::normalize_status_argv(
-        argv.clone(),
-        &<Cli as clap::CommandFactory>::command(),
-    );
-    let argv = rewrite_bare_stash_args(status_resolution.argv.clone())?;
+    let root_cmd = <Cli as clap::CommandFactory>::command();
+    let status_resolution = command::status::normalize_status_argv(argv.clone(), &root_cmd);
+    let grep_resolution =
+        command::grep::argv::normalize_grep_argv(status_resolution.argv.clone(), &root_cmd);
+    let argv = rewrite_bare_stash_args(grep_resolution.argv.clone())?;
     let (argv, log_identity_filters) = normalize_log_identity_patterns(argv);
     // Same reasoning as above, for the consumers below that inspect argv.
     let utf8_argv = utf8_argv_view(&argv);
@@ -5018,7 +5080,7 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             Commands::Add(cmd_args) => command::add::execute_safe(cmd_args, &output).await?,
             Commands::Rm(cmd_args) => command::remove::execute_safe(cmd_args, &output).await?,
             Commands::Restore(cmd_args) => {
-                command::restore::execute_safe(cmd_args, &output).await?
+                command::restore::execute_cli_safe(cmd_args, &output).await?
             }
             Commands::Status(cmd_args) => {
                 command::status::execute_safe_with_resolution(
@@ -5225,7 +5287,14 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             }
             Commands::Repack(cmd_args) => command::repack::execute_safe(cmd_args, &output).await?,
             Commands::Diff(cmd_args) => command::diff::execute_safe(cmd_args, &output).await?,
-            Commands::Grep(cmd_args) => command::grep::execute_safe(cmd_args, &output).await?,
+            Commands::Grep(cmd_args) => {
+                command::grep::execute_safe_with_resolution(
+                    cmd_args,
+                    &output,
+                    grep_resolution.is_grep.then_some(&grep_resolution),
+                )
+                .await?
+            }
             Commands::Blame(cmd_args) => command::blame::execute_safe(cmd_args, &output).await?,
             Commands::Revert(cmd_args) => command::revert::execute_safe(cmd_args, &output).await?,
             Commands::Replace(cmd_args) => {
@@ -6922,6 +6991,68 @@ mod tests {
                 .iter()
                 .any(|entry| entry.docs_anchor == "D16")
         );
+    }
+
+    #[test]
+    fn declined_interactive_table_omits_restore_patch() {
+        assert!(
+            !DECLINED_INTERACTIVE_FLAGS.iter().any(|entry| {
+                entry.command == "restore"
+                    && (entry.flags.contains(&"-p") || entry.flags.contains(&"--patch"))
+            }),
+            "restore -p/--patch must no longer appear in DECLINED_INTERACTIVE_FLAGS"
+        );
+    }
+
+    #[test]
+    fn add_pathspec_from_file_conflicts_precede_declined_flags() {
+        let interactive_argv =
+            os_argv(&["libra", "add", "--pathspec-from-file=list", "--interactive"]);
+        let interactive_err =
+            parse_err(&["libra", "add", "--pathspec-from-file=list", "--interactive"]);
+        let classified = classify_parse_error(&interactive_argv, &interactive_err);
+        assert_eq!(classified.exit_code(), 129);
+        assert_eq!(
+            classified.message(),
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        );
+
+        let short_i_argv = os_argv(&["libra", "add", "--pathspec-from-file", "list", "-i"]);
+        let short_i_err = parse_err(&["libra", "add", "--pathspec-from-file", "list", "-i"]);
+        let classified_short = classify_parse_error(&short_i_argv, &short_i_err);
+        assert_eq!(classified_short.exit_code(), 129);
+        assert_eq!(
+            classified_short.message(),
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        );
+
+        let edit_argv = os_argv(&["libra", "add", "--pathspec-from-file=list", "--edit"]);
+        let edit_err = parse_err(&["libra", "add", "--pathspec-from-file=list", "--edit"]);
+        let classified_edit = classify_parse_error(&edit_argv, &edit_err);
+        assert_eq!(classified_edit.exit_code(), 129);
+        assert_eq!(
+            classified_edit.message(),
+            "options '--pathspec-from-file' and '--edit' cannot be used together"
+        );
+    }
+
+    #[test]
+    fn add_pathspec_from_file_conflict_scan_stops_at_double_dash() {
+        let after_dashdash_i = os_argv(&[
+            "libra",
+            "add",
+            "--pathspec-from-file=list",
+            "--",
+            "--interactive",
+        ]);
+        assert!(lookup_add_pathspec_from_file_conflict(&after_dashdash_i).is_none());
+
+        let after_dashdash_e =
+            os_argv(&["libra", "add", "--pathspec-from-file=list", "--", "--edit"]);
+        assert!(lookup_add_pathspec_from_file_conflict(&after_dashdash_e).is_none());
+
+        let file_named_flag = os_argv(&["libra", "add", "--pathspec-from-file", "--interactive"]);
+        assert!(lookup_add_pathspec_from_file_conflict(&file_named_flag).is_none());
     }
 
     #[test]

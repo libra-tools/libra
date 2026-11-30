@@ -5,13 +5,14 @@
 ## 用法
 
 ```
-libra diff-tree [-r] [-t] [-p] [-s] [--raw] [--name-only] [--name-status] [--exit-code] [--quiet] [-c]
+libra diff-tree [-r] [-t] [-p] [--stat] [-M[<n>] | --find-renames[=<n>]] [-s] [--raw]
+                [--name-only] [--name-status] [--exit-code] [--quiet] [-c]
                 [--root] [--no-commit-id] [--format=<fmt> | --pretty=<fmt>] <tree-a> [<tree-b>] [-- <path>...]
 ```
 
 ## 说明
 
-`diff-tree` 等价于 `libra diff --old <tree-a> --new <tree-b> --no-renames`：对两个 tree-ish（commit 或 tree id）做 diff。路径限定写在 `--` 之后。作为 Git plumbing，它忽略 porcelain `diff.renames`；`libra --json diff-tree ...` 等全局输出标志仍可用。默认输出是 raw 且**非递归**：双 tree 形式只比较根 tree，变更目录以单条 `040000`
+`diff-tree` 等价于 `libra diff --old <tree-a> --new <tree-b> --no-renames`：对两个 tree-ish（commit 或 tree id）做 diff。路径限定写在 `--` 之后。作为 Git plumbing，它忽略 porcelain `diff.renames`，默认关闭重命名检测，除非显式传入 `-M` / `--find-renames`；`libra --json diff-tree ...` 等全局输出标志仍可用。默认输出是 raw 且**非递归**：双 tree 形式只比较根 tree，变更目录以单条 `040000`
 记录出现，需 `-r` 才展开。只给 `<tree-a>` 是 Git 的单提交形式：先输出提交 id 行，
 再与其第一父提交做非递归 diff；`--no-commit-id` 抑制该行；未给 `--format` 时头部是提交 id 行，给了 `--format` 时是渲染后的头部。`--format=<fmt>`（别名
 `--pretty=<fmt>`）用渲染后的提交头替换提交 id 行：`oneline` 输出
@@ -33,6 +34,8 @@ raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），缺失侧�
 | `--no-commit-id` | 单提交形式下抑制提交 id 行。 | `libra diff-tree --no-commit-id HEAD` |
 | `--format=<fmt>`, `--pretty=<fmt>` | 单提交形式下渲染提交头；支持 `oneline`、含 `%` 的裸模板与 `format:` 字面量；未知裸预设以 `LBR-CLI-002` 拒绝。 | `libra diff-tree --format=%s HEAD` |
 | `-p`, `--patch` | 输出补丁而非 raw 记录。 | `libra diff-tree -p a b` |
+| `--stat` | 输出 diffstat（隐含递归）；与 `-p` 组合时在单次 diff 后依次输出 diffstat、一个空行与补丁。 | `libra diff-tree --no-commit-id --stat -p HEAD` |
+| `-M[<n>]`, `--find-renames[=<n>]` | 按给定相似度阈值检测重命名（默认 `50%`）；未传入时即使 `diff.renames=true` 也不检测重命名。 | `libra diff-tree -M -r a b` |
 | `--raw` | 强制 raw 记录（默认）。 | `libra diff-tree --raw a b` |
 | `--name-only` | 只打印变更路径名。 | `libra diff-tree --name-only a b` |
 | `--name-status` | 打印路径与状态字母。 | `libra diff-tree --name-status a b` |

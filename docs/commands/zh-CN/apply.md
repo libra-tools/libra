@@ -69,3 +69,5 @@ apply --stat --summary aligns binary entries with git.
 apply --binary is a compatibility no-op for binary patches.
 
 apply rebuilds full-index binary patches without payload.
+
+配合 `--3way` 应用无载荷 full-index 二进制补丁且当前目标不匹配 preimage 时，若对象库同时包含 preimage 与 postimage blob，会触发三方回退：二进制内容冲突时退出 1、工作区保留 ours 版本，并在索引中写入 stage 1（pre）、stage 2（ours）、stage 3（post）；缺失 preimage 或 postimage blob 时直接拒绝且不修改工作区与索引。

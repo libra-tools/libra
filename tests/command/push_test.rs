@@ -4814,3 +4814,990 @@ async fn test_push_local_delete_flag_and_missing_ref() {
         String::from_utf8_lossy(&missing.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #531 PS-01: bare-name local repository resolution, refusal gates,
+// and logical state snapshots (GC-PS-04 / GC-PS-05).
+// ---------------------------------------------------------------------------
+
+struct Ps01Fixture {
+    _root: TempDir,
+    home: std::path::PathBuf,
+    src: std::path::PathBuf,
+    dst: std::path::PathBuf,
+    dst2: std::path::PathBuf,
+    plaindir: std::path::PathBuf,
+    other: std::path::PathBuf,
+    absent: std::path::PathBuf,
+    main_oid: String,
+}
+
+impl Ps01Fixture {
+    fn new() -> Self {
+        let root = TempDir::new().expect("ps01 tempdir");
+        let home = root.path().join(".isolated-home");
+        fs::create_dir_all(home.join(".config")).expect("create isolated home");
+
+        let src = root.path().join("src");
+        fs::create_dir_all(&src).expect("create src");
+        let fx = Self {
+            _root: root,
+            home,
+            src: src.clone(),
+            dst: src.join("dst"),
+            dst2: src.join("dst2"),
+            plaindir: src.join("plaindir"),
+            other: src.parent().unwrap().join("other"),
+            absent: src.join("nosuch"),
+            main_oid: String::new(),
+        };
+
+        // FX-SRC: main (one), b1 (two), b2 (three), annotated tag t1, lightweight tag light.
+        assert_cli_success(
+            &fx.run_libra(&["init", "--vault=false"], &fx.src, &[]),
+            "init src",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["config", "user.name", "Test User"], &fx.src, &[]),
+            "config name",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["config", "user.email", "test@example.com"], &fx.src, &[]),
+            "config email",
+        );
+        fs::write(fx.src.join("a"), "one\n").expect("write a");
+        assert_cli_success(&fx.run_libra(&["add", "a"], &fx.src, &[]), "add a");
+        assert_cli_success(
+            &fx.run_libra(&["commit", "-m", "one", "--no-verify"], &fx.src, &[]),
+            "commit one",
+        );
+        let main_oid =
+            String::from_utf8_lossy(&fx.run_libra(&["rev-parse", "HEAD"], &fx.src, &[]).stdout)
+                .trim()
+                .to_string();
+        assert_cli_success(
+            &fx.run_libra(&["tag", "-a", "t1", "-m", "tag t1"], &fx.src, &[]),
+            "annotated tag t1",
+        );
+        assert_cli_success(&fx.run_libra(&["tag", "light"], &fx.src, &[]), "light tag");
+
+        assert_cli_success(
+            &fx.run_libra(&["switch", "-c", "b1"], &fx.src, &[]),
+            "switch b1",
+        );
+        fs::write(fx.src.join("a"), "two\n").expect("write two");
+        assert_cli_success(
+            &fx.run_libra(&["commit", "-am", "two", "--no-verify"], &fx.src, &[]),
+            "commit two",
+        );
+
+        assert_cli_success(
+            &fx.run_libra(&["switch", "main"], &fx.src, &[]),
+            "switch main",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["switch", "-c", "b2"], &fx.src, &[]),
+            "switch b2",
+        );
+        fs::write(fx.src.join("a"), "three\n").expect("write three");
+        assert_cli_success(
+            &fx.run_libra(&["commit", "-am", "three", "--no-verify"], &fx.src, &[]),
+            "commit three",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["switch", "main"], &fx.src, &[]),
+            "back to main",
+        );
+
+        // FX-DST-SENTINEL at T/src/dst (bare Git repo with refs/heads/sentinel).
+        let git_init = fx.run_git(&["init", "--bare", fx.dst.to_str().unwrap()], &fx.src);
+        assert!(
+            git_init.status.success(),
+            "git init --bare dst: {git_init:?}"
+        );
+        let seed = TempDir::new().expect("sentinel seed");
+        assert!(fx.run_git(&["init"], seed.path()).status.success());
+        assert!(
+            fx.run_git(&["config", "user.name", "Seed"], seed.path())
+                .status
+                .success()
+        );
+        assert!(
+            fx.run_git(&["config", "user.email", "seed@example.com"], seed.path())
+                .status
+                .success()
+        );
+        fs::write(seed.path().join("sentinel.txt"), "sentinel\n").expect("write sentinel");
+        assert!(
+            fx.run_git(&["add", "sentinel.txt"], seed.path())
+                .status
+                .success()
+        );
+        assert!(
+            fx.run_git(&["commit", "-m", "sentinel"], seed.path())
+                .status
+                .success()
+        );
+        let push_seed = fx.run_git(
+            &["push", fx.dst.to_str().unwrap(), "HEAD:refs/heads/sentinel"],
+            seed.path(),
+        );
+        assert!(push_seed.status.success(), "seed sentinel: {push_seed:?}");
+
+        // T/src/dst2: non-bare Libra repo.
+        fs::create_dir_all(&fx.dst2).expect("create dst2");
+        assert_cli_success(
+            &fx.run_libra(&["init", "--vault=false"], &fx.dst2, &[]),
+            "init dst2",
+        );
+
+        // FX-PLAIN at T/src/plaindir with SENTINEL file.
+        fs::create_dir_all(&fx.plaindir).expect("create plaindir");
+        fs::write(fx.plaindir.join("SENTINEL"), "sentinel").expect("write SENTINEL");
+
+        // T/other: empty bare Git repo.
+        let other_init = fx.run_git(&["init", "--bare", fx.other.to_str().unwrap()], &fx.src);
+        assert!(
+            other_init.status.success(),
+            "git init --bare other: {other_init:?}"
+        );
+
+        Self { main_oid, ..fx }
+    }
+
+    fn run_libra(
+        &self,
+        args: &[&str],
+        cwd: &std::path::Path,
+        extra_env: &[(&str, &str)],
+    ) -> std::process::Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("LIBRA_CONFIG_GLOBAL_DB", self.home.join("global.db"))
+            .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system.db"))
+            .env("LIBRA_STORAGE_BACKEND", "sqlite");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("execute libra")
+    }
+
+    fn run_git(&self, args: &[&str], cwd: &std::path::Path) -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("LIBRA_CONFIG_GLOBAL_DB", self.home.join("global.db"))
+            .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system.db"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("execute git")
+    }
+
+    fn snapshot(
+        &self,
+        git_targets: &[&std::path::Path],
+        libra_targets: &[&std::path::Path],
+        plain_dirs: &[&std::path::Path],
+        absent_paths: &[&std::path::Path],
+    ) -> Ps01StateSnapshot {
+        let src_refs = ps01_read_reference_rows(&self.src);
+        let cfg = self.run_libra(&["config", "--list"], &self.src, &[]);
+        assert_cli_success(&cfg, "config --list snapshot");
+        let git_snapshots = git_targets
+            .iter()
+            .map(|dir| (dir.to_path_buf(), ps01_hash_tree(dir)))
+            .collect();
+        let libra_snapshots = libra_targets
+            .iter()
+            .map(|dir| {
+                (
+                    dir.to_path_buf(),
+                    ps01_read_reference_rows(dir),
+                    ps01_hash_tree(&dir.join(".libra/objects")),
+                )
+            })
+            .collect();
+        let plain_snapshots = plain_dirs
+            .iter()
+            .map(|dir| (dir.to_path_buf(), ps01_hash_tree(dir)))
+            .collect();
+        let absent_snapshots = absent_paths
+            .iter()
+            .map(|p| (p.to_path_buf(), p.exists()))
+            .collect();
+        Ps01StateSnapshot {
+            src_refs,
+            src_config: cfg.stdout,
+            git_snapshots,
+            libra_snapshots,
+            plain_snapshots,
+            absent_snapshots,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Ps01RefRow {
+    id: i64,
+    name: Option<String>,
+    kind: String,
+    commit: Option<String>,
+    remote: Option<String>,
+}
+
+type Ps01LibraRepoSnapshot = (std::path::PathBuf, Vec<Ps01RefRow>, Vec<(String, String)>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Ps01StateSnapshot {
+    src_refs: Vec<Ps01RefRow>,
+    src_config: Vec<u8>,
+    git_snapshots: Vec<(std::path::PathBuf, Vec<(String, String)>)>,
+    libra_snapshots: Vec<Ps01LibraRepoSnapshot>,
+    plain_snapshots: Vec<(std::path::PathBuf, Vec<(String, String)>)>,
+    absent_snapshots: Vec<(std::path::PathBuf, bool)>,
+}
+
+fn ps01_read_reference_rows(repo: &std::path::Path) -> Vec<Ps01RefRow> {
+    use libra::internal::{db::get_db_conn_instance_for_path, model::reference};
+    use sea_orm::{EntityTrait, QueryOrder};
+
+    let db_path = repo.join(".libra/libra.db");
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let db = get_db_conn_instance_for_path(&db_path)
+            .await
+            .expect("open repo sqlite db");
+        reference::Entity::find()
+            .order_by_asc(reference::Column::Id)
+            .all(&db)
+            .await
+            .expect("query reference rows")
+            .into_iter()
+            .map(|row| Ps01RefRow {
+                id: row.id,
+                name: row.name,
+                kind: format!("{:?}", row.kind),
+                commit: row.commit,
+                remote: row.remote,
+            })
+            .collect()
+    })
+}
+
+fn ps01_hash_tree(root: &std::path::Path) -> Vec<(String, String)> {
+    use sha2::{Digest, Sha256};
+
+    fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        if !dir.exists() {
+            return;
+        }
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = fs::read(&path).expect("read file for hash");
+                let digest = hex::encode(Sha256::digest(&bytes));
+                out.push((rel, digest));
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    walk(root, root, &mut items);
+    items.sort();
+    items
+}
+
+fn ps01_stderr_lines(output: &std::process::Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(ToString::to_string)
+        .collect()
+}
+
+macro_rules! refusal_gates {
+    (
+        V {
+            msg_fn: $msg_fn:ident,
+            code_fn: $code_fn:ident,
+            exit_fn: $exit_fn:ident,
+            stdout_fn: $stdout_fn:ident,
+            state_fn: $state_fn:ident,
+            json_envelope_fn: $json_env_fn:ident,
+            json_message_fn: $json_msg_fn:ident,
+            machine_lines_fn: $machine_lines_fn:ident,
+            machine_envelope_fn: $machine_env_fn:ident,
+            machine_message_fn: $machine_msg_fn:ident,
+            hint_fn: $hint_fn:ident,
+            setup: |$fx:ident| $setup:block,
+            argv: $argv:expr,
+            env: $env:expr,
+            snapshot: |$sfx:ident| $snap:expr,
+            msg_prefix: $prefix:expr,
+            code: $code:expr,
+            exit: $exit:expr,
+            hint: $hint:expr,
+            envelope: $envelope:expr,
+        }
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let out = $fx.run_libra($argv, &$fx.src, $env);
+            let lines = ps01_stderr_lines(&out);
+            let want = format!("error: {}", $prefix);
+            assert!(
+                lines.first().is_some_and(|l| l.starts_with(&want)),
+                "expected line 1 to start with {want:?}, got: {lines:?}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let out = $fx.run_libra($argv, &$fx.src, $env);
+            let lines = ps01_stderr_lines(&out);
+            assert_eq!(
+                lines.get(1).map(String::as_str),
+                Some(concat!("Error-Code: ", $code)),
+                "stderr={lines:?}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let out = $fx.run_libra($argv, &$fx.src, $env);
+            assert_eq!(
+                out.status.code(),
+                Some($exit),
+                "stderr={:?}",
+                ps01_stderr_lines(&out)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let out = $fx.run_libra($argv, &$fx.src, $env);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                out.stdout
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let before = {
+                let $sfx = &$fx;
+                $snap
+            };
+            let _out = $fx.run_libra($argv, &$fx.src, $env);
+            let after = {
+                let $sfx = &$fx;
+                $snap
+            };
+            assert_eq!(before, after, "refusal must not mutate any state");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_env_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let mut full_argv = vec!["--json"];
+            full_argv.extend_from_slice($argv);
+            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
+            let mut val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "invalid json stderr ({e}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                },
+            );
+            val.as_object_mut().expect("json object").remove("message");
+            assert_eq!(val, $envelope);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_msg_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let mut full_argv = vec!["--json"];
+            full_argv.extend_from_slice($argv);
+            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
+            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
+                panic!(
+                    "invalid json stderr ({e}): {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+            let msg = val["message"].as_str().expect("message string");
+            assert!(
+                msg.starts_with($prefix),
+                "expected message starting with {:?}, got {msg:?}",
+                $prefix
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let mut full_argv = vec!["--machine"];
+            full_argv.extend_from_slice($argv);
+            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().count(),
+                1,
+                "expected 1 machine line, got: {stderr:?}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_env_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let mut full_argv = vec!["--machine"];
+            full_argv.extend_from_slice($argv);
+            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
+            let mut val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "invalid machine json ({e}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                },
+            );
+            val.as_object_mut().expect("json object").remove("message");
+            assert_eq!(val, $envelope);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_msg_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let mut full_argv = vec!["--machine"];
+            full_argv.extend_from_slice($argv);
+            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
+            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
+                panic!(
+                    "invalid machine json ({e}): {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+            let msg = val["message"].as_str().expect("message string");
+            assert!(
+                msg.starts_with($prefix),
+                "expected machine message starting with {:?}, got {msg:?}",
+                $prefix
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $hint_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let out = $fx.run_libra($argv, &$fx.src, $env);
+            let hints: Vec<String> = ps01_stderr_lines(&out)
+                .into_iter()
+                .filter(|l| l.starts_with("Hint: "))
+                .collect();
+            assert_eq!(hints, vec![format!("Hint: {}", $hint)]);
+        }
+    };
+    (
+        F {
+            msg_fn: $msg_fn:ident,
+            code_fn: $code_fn:ident,
+            exit_fn: $exit_fn:ident,
+            stdout_fn: $stdout_fn:ident,
+            state_fn: $state_fn:ident,
+            json_fn: $json_fn:ident,
+            machine_lines_fn: $machine_lines_fn:ident,
+            machine_json_fn: $machine_json_fn:ident,
+            hint_fn: $hint_fn:ident,
+            setup: |$fx:ident| $setup:block,
+            argv: $argv:expr,
+            env: $env:expr,
+            snapshot: |$sfx:ident| $snap:expr,
+            msg: $msg:expr,
+            code: $code:expr,
+            exit: $exit:expr,
+            hint: $hint:expr,
+            json: $json:expr,
+        }
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let out = $fx.run_libra($argv, &$fx.src, $env);
+            let lines = ps01_stderr_lines(&out);
+            assert_eq!(
+                lines.first().map(String::as_str),
+                Some(concat!("fatal: ", $msg)),
+                "stderr={lines:?}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let out = $fx.run_libra($argv, &$fx.src, $env);
+            let lines = ps01_stderr_lines(&out);
+            assert_eq!(
+                lines.get(1).map(String::as_str),
+                Some(concat!("Error-Code: ", $code)),
+                "stderr={lines:?}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let out = $fx.run_libra($argv, &$fx.src, $env);
+            assert_eq!(
+                out.status.code(),
+                Some($exit),
+                "stderr={:?}",
+                ps01_stderr_lines(&out)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let out = $fx.run_libra($argv, &$fx.src, $env);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                out.stdout
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let before = {
+                let $sfx = &$fx;
+                $snap
+            };
+            let _out = $fx.run_libra($argv, &$fx.src, $env);
+            let after = {
+                let $sfx = &$fx;
+                $snap
+            };
+            assert_eq!(before, after, "refusal must not mutate any state");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let mut full_argv = vec!["--json"];
+            full_argv.extend_from_slice($argv);
+            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
+            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
+                panic!(
+                    "invalid json stderr ({e}): {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+            assert_eq!(val, $json);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let mut full_argv = vec!["--machine"];
+            full_argv.extend_from_slice($argv);
+            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().count(),
+                1,
+                "expected 1 machine line, got: {stderr:?}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let mut full_argv = vec!["--machine"];
+            full_argv.extend_from_slice($argv);
+            let out = $fx.run_libra(&full_argv, &$fx.src, $env);
+            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
+                panic!(
+                    "invalid machine json ({e}): {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+            assert_eq!(val, $json);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $hint_fn() {
+            let $fx = Ps01Fixture::new();
+            $setup
+            let out = $fx.run_libra($argv, &$fx.src, $env);
+            let hints: Vec<String> = ps01_stderr_lines(&out)
+                .into_iter()
+                .filter(|l| l.starts_with("Hint: "))
+                .collect();
+            assert_eq!(hints, vec![format!("Hint: {}", $hint)]);
+        }
+    };
+}
+
+refusal_gates!(V {
+    msg_fn: ps01_non_repo_dir__msg,
+    code_fn: ps01_non_repo_dir__code,
+    exit_fn: ps01_non_repo_dir__exit,
+    stdout_fn: ps01_non_repo_dir__stdout,
+    state_fn: ps01_non_repo_dir__state,
+    json_envelope_fn: ps01_non_repo_dir__json_envelope,
+    json_message_fn: ps01_non_repo_dir__json_message,
+    machine_lines_fn: ps01_non_repo_dir__machine_lines,
+    machine_envelope_fn: ps01_non_repo_dir__machine_envelope,
+    machine_message_fn: ps01_non_repo_dir__machine_message,
+    hint_fn: ps01_non_repo_dir__hint,
+    setup: |_fx| {},
+    argv: &["push", "plaindir", "main"],
+    env: &[],
+    snapshot: |fx| fx.snapshot(&[], &[], &[fx.plaindir.as_path()], &[fx.absent.as_path()]),
+    msg_prefix: "invalid remote URL 'plaindir': invalid local repository 'plaindir': ",
+    code: "LBR-CLI-002",
+    exit: 129,
+    hint: "check the remote URL with 'libra remote get-url <name>'",
+    envelope: serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-002",
+        "category": "cli",
+        "exit_code": 129,
+        "severity": "error",
+        "hints": ["check the remote URL with 'libra remote get-url <name>'"]
+    }),
+});
+
+refusal_gates!(F {
+    msg_fn: ps01_config_read_fails__msg,
+    code_fn: ps01_config_read_fails__code,
+    exit_fn: ps01_config_read_fails__exit,
+    stdout_fn: ps01_config_read_fails__stdout,
+    state_fn: ps01_config_read_fails__state,
+    json_fn: ps01_config_read_fails__json,
+    machine_lines_fn: ps01_config_read_fails__machine_lines,
+    machine_json_fn: ps01_config_read_fails__machine_json,
+    hint_fn: ps01_config_read_fails__hint,
+    setup: |fx| {
+        assert_cli_success(
+            &fx.run_libra(&["remote", "add", "dst", "../other"], &fx.src, &[]),
+            "configure remote dst -> ../other",
+        );
+    },
+    argv: &["push", "dst", "main"],
+    env: &[
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_PUSH_FAIL_REMOTE_CONFIG_READ", "1"),
+    ],
+    snapshot: |fx| fx.snapshot(
+        &[fx.dst.as_path(), fx.other.as_path()],
+        &[],
+        &[],
+        &[fx.absent.as_path()],
+    ),
+    msg: "failed to read repository state: LIBRA_TEST_PUSH_FAIL_REMOTE_CONFIG_READ failpoint",
+    code: "LBR-REPO-002",
+    exit: 128,
+    hint: "try 'libra status' to verify repository state",
+    json: serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-REPO-002",
+        "category": "repo",
+        "exit_code": 128,
+        "severity": "fatal",
+        "message": "failed to read repository state: LIBRA_TEST_PUSH_FAIL_REMOTE_CONFIG_READ failpoint",
+        "hints": ["try 'libra status' to verify repository state"]
+    }),
+});
+
+#[test]
+fn ps01_missing_name_unchanged() {
+    let fx = Ps01Fixture::new();
+    let out = fx.run_libra(&["push", "nosuch", "main"], &fx.src, &[]);
+    assert!(!out.status.success(), "push nosuch main must fail");
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("fatal: remote 'nosuch' not found"),
+        "stderr={lines:?}"
+    );
+}
+
+#[test]
+fn ps01_bare_name_git_target() {
+    let fx = Ps01Fixture::new();
+    assert_cli_success(
+        &fx.run_libra(&["push", "dst", "main"], &fx.src, &[]),
+        "push dst main",
+    );
+    let rev = fx.run_git(&["--git-dir=dst", "rev-parse", "refs/heads/main"], &fx.src);
+    assert!(rev.status.success(), "git rev-parse dst main: {rev:?}");
+    assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), fx.main_oid);
+}
+
+#[test]
+fn ps01_bare_name_libra_target() {
+    let fx = Ps01Fixture::new();
+    assert_cli_success(
+        &fx.run_libra(&["push", "dst2", "main:noop"], &fx.src, &[]),
+        "push dst2 main:noop",
+    );
+    let show = fx.run_libra(&["show-ref"], &fx.dst2, &[]);
+    assert_cli_success(&show, "show-ref dst2");
+    let stdout = String::from_utf8_lossy(&show.stdout);
+    let expected = format!("{} refs/heads/noop", fx.main_oid);
+    assert!(
+        stdout.lines().any(|line| line.trim() == expected),
+        "expected {expected:?} in dst2 show-ref:\n{stdout}"
+    );
+}
+
+#[test]
+fn ps01_configured_remote_routes_to_url() {
+    let fx = Ps01Fixture::new();
+    assert_cli_success(
+        &fx.run_libra(&["remote", "add", "dst", "../other"], &fx.src, &[]),
+        "remote add dst ../other",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["push", "dst", "main"], &fx.src, &[]),
+        "push dst main (configured remote)",
+    );
+    let rev = fx.run_git(
+        &["--git-dir=../other", "rev-parse", "refs/heads/main"],
+        &fx.src,
+    );
+    assert!(rev.status.success(), "git rev-parse ../other main: {rev:?}");
+    assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), fx.main_oid);
+}
+
+#[test]
+fn ps01_configured_remote_leaves_dir() {
+    let fx = Ps01Fixture::new();
+    assert_cli_success(
+        &fx.run_libra(&["remote", "add", "dst", "../other"], &fx.src, &[]),
+        "remote add dst ../other",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["push", "dst", "main"], &fx.src, &[]),
+        "push dst main (configured remote)",
+    );
+    let refs = fx.run_git(
+        &["--git-dir=dst", "for-each-ref", "--format=%(refname)"],
+        &fx.src,
+    );
+    assert!(refs.status.success(), "for-each-ref dst: {refs:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&refs.stdout).trim(),
+        "refs/heads/sentinel"
+    );
+}
+
+#[test]
+fn ps01_json_remote_is_arg() {
+    let fx = Ps01Fixture::new();
+    let out = fx.run_libra(&["--json", "push", "dst", "main"], &fx.src, &[]);
+    assert_cli_success(&out, "--json push dst main");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json stdout");
+    assert_eq!(json["data"]["remote"], "dst");
+}
+
+#[test]
+fn ps01_bare_name_tracking_row_like_dot_slash() {
+    let fx = Ps01Fixture::new();
+    assert_cli_success(
+        &fx.run_libra(&["push", "dst", "main"], &fx.src, &[]),
+        "push dst main",
+    );
+    let rows: Vec<Ps01RefRow> = ps01_read_reference_rows(&fx.src)
+        .into_iter()
+        .filter(|row| {
+            row.name
+                .as_deref()
+                .is_some_and(|name| name.starts_with("refs/remotes/"))
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "expected 1 remote tracking row: {rows:?}");
+    assert_eq!(rows[0].name.as_deref(), Some("refs/remotes/dst/main"));
+    assert_eq!(rows[0].remote.as_deref(), Some("dst"));
+}
+
+#[test]
+fn ps01_snapshot_detects_target_file() {
+    let fx = Ps01Fixture::new();
+    let before = fx.snapshot(
+        &[fx.dst.as_path()],
+        &[fx.dst2.as_path()],
+        &[fx.plaindir.as_path()],
+        &[fx.absent.as_path()],
+    );
+    fs::write(fx.dst.join("description"), "mutated description\n").expect("mutate git target file");
+    let after = fx.snapshot(
+        &[fx.dst.as_path()],
+        &[fx.dst2.as_path()],
+        &[fx.plaindir.as_path()],
+        &[fx.absent.as_path()],
+    );
+    assert_ne!(before, after);
+}
+
+#[test]
+fn ps01_snapshot_detects_source_ref_row() {
+    use libra::internal::{db::get_db_conn_instance_for_path, model::reference};
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let fx = Ps01Fixture::new();
+    let before = fx.snapshot(
+        &[fx.dst.as_path()],
+        &[fx.dst2.as_path()],
+        &[fx.plaindir.as_path()],
+        &[fx.absent.as_path()],
+    );
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let db = get_db_conn_instance_for_path(&fx.src.join(".libra/libra.db"))
+            .await
+            .expect("open src db");
+        reference::ActiveModel {
+            name: Set(Some("refs/remotes/probe/main".to_string())),
+            kind: Set(reference::ConfigKind::Branch),
+            commit: Set(Some(fx.main_oid.clone())),
+            remote: Set(Some("probe".to_string())),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("insert probe reference row");
+    });
+    let after = fx.snapshot(
+        &[fx.dst.as_path()],
+        &[fx.dst2.as_path()],
+        &[fx.plaindir.as_path()],
+        &[fx.absent.as_path()],
+    );
+    assert_ne!(before, after);
+}
+
+#[test]
+fn ps01_snapshot_detects_source_config() {
+    let fx = Ps01Fixture::new();
+    let before = fx.snapshot(
+        &[fx.dst.as_path()],
+        &[fx.dst2.as_path()],
+        &[fx.plaindir.as_path()],
+        &[fx.absent.as_path()],
+    );
+    assert_cli_success(
+        &fx.run_libra(&["config", "ps01.probe", "changed"], &fx.src, &[]),
+        "mutate source config",
+    );
+    let after = fx.snapshot(
+        &[fx.dst.as_path()],
+        &[fx.dst2.as_path()],
+        &[fx.plaindir.as_path()],
+        &[fx.absent.as_path()],
+    );
+    assert_ne!(before, after);
+}
+
+#[test]
+fn ps01_snapshot_detects_plain_sentinel() {
+    let fx = Ps01Fixture::new();
+    let before = fx.snapshot(
+        &[fx.dst.as_path()],
+        &[fx.dst2.as_path()],
+        &[fx.plaindir.as_path()],
+        &[fx.absent.as_path()],
+    );
+    fs::write(fx.plaindir.join("SENTINEL"), "mutated").expect("mutate plaindir sentinel");
+    let after = fx.snapshot(
+        &[fx.dst.as_path()],
+        &[fx.dst2.as_path()],
+        &[fx.plaindir.as_path()],
+        &[fx.absent.as_path()],
+    );
+    assert_ne!(before, after);
+}
+
+#[test]
+fn ps01_snapshot_detects_absent_created() {
+    let fx = Ps01Fixture::new();
+    let before = fx.snapshot(
+        &[fx.dst.as_path()],
+        &[fx.dst2.as_path()],
+        &[fx.plaindir.as_path()],
+        &[fx.absent.as_path()],
+    );
+    fs::write(&fx.absent, "created").expect("create absent path");
+    let after = fx.snapshot(
+        &[fx.dst.as_path()],
+        &[fx.dst2.as_path()],
+        &[fx.plaindir.as_path()],
+        &[fx.absent.as_path()],
+    );
+    assert_ne!(before, after);
+}

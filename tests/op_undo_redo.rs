@@ -477,6 +477,8 @@ async fn doctor_recovers_a_running_publish_journal_once() {
 /// a child process so this regression cannot perturb parallel tests.
 #[tokio::test]
 async fn doctor_recovery_uses_pinned_main_scope_from_linked_cwd() {
+    const CHILD_SENTINEL: &str = "CHILD-ASSERTIONS-COMPLETE";
+
     let _test_lock = lock_cli_repository_tests().await;
     let directory = tempdir().expect("repository fixture");
     let main = directory.path().join("main");
@@ -522,39 +524,11 @@ async fn doctor_recovery_uses_pinned_main_scope_from_linked_cwd() {
     );
     fs::write(&linked_file, b"linked-only-state\n").expect("linked-only sentinel");
 
-    let child = Command::new(std::env::current_exe().expect("test binary"))
-        .arg("doctor_recovery_linked_cwd_child")
-        .arg("--exact")
-        .arg("--nocapture")
-        .env("LIBRA_FIX_CM01_MAIN", &main)
-        .current_dir(&linked)
-        .output()
-        .expect("linked-cwd recovery child");
-    let stdout = String::from_utf8_lossy(&child.stdout);
-    let stderr = String::from_utf8_lossy(&child.stderr);
-    assert!(
-        stdout.contains("running 1 test")
-            && stdout.contains("test doctor_recovery_linked_cwd_child"),
-        "child test selection must execute exactly once; stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        child.status.success(),
-        "pinned main recovery from linked cwd failed; stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-}
-
-#[tokio::test]
-async fn doctor_recovery_linked_cwd_child() {
-    let Some(main) = std::env::var_os("LIBRA_FIX_CM01_MAIN") else {
-        return;
-    };
-    let main = std::path::PathBuf::from(main);
-    let cwd = std::env::current_dir().expect("child cwd");
-    assert!(matches!(WorktreeScope::current(), WorktreeScope::Linked(_)));
+    // Parent prepares the Running Publish journal from Main scope and freezes
+    // the expected baseline head + interrupted op id before launching the
+    // linked-cwd child.
     let pinned = RequestScope::resolve(main.clone()).expect("pinned main scope");
     assert_eq!(pinned.scope, WorktreeScope::Main);
-    println!("linked child cwd: {}", cwd.display());
-
     let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
         .await
         .expect("main database");
@@ -623,24 +597,118 @@ async fn doctor_recovery_linked_cwd_child() {
         .expect("published interrupted head");
     fs::write(main.join("a.txt"), b"two\n").expect("interrupted physical state");
 
-    let mut references_before = reference::Entity::find()
+    let canonical_linked = fs::canonicalize(&linked).expect("canonical linked path");
+    let baseline_heads_json =
+        serde_json::to_string(&baseline_heads).expect("serialize baseline heads");
+    let child = Command::new(std::env::current_exe().expect("test binary"))
+        .arg("doctor_recovery_linked_cwd_child")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env("LIBRA_FIX_CM01_MAIN", &main)
+        .env("LIBRA_FIX_CM01_LINKED", &canonical_linked)
+        .env("LIBRA_FIX_CM01_BASELINE_HEADS", &baseline_heads_json)
+        .env("LIBRA_FIX_CM01_INTERRUPTED_ID", interrupted_id)
+        .current_dir(&linked)
+        .output()
+        .expect("linked-cwd recovery child");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(
+        child.status.success(),
+        "pinned main recovery from linked cwd failed; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("running 1 test")
+            && stdout.contains("1 passed")
+            && stdout.contains("test doctor_recovery_linked_cwd_child")
+            && stdout.contains(&format!("linked child cwd: {}", canonical_linked.display()))
+            && stdout.contains(CHILD_SENTINEL),
+        "child must execute once, pass in canonical linked cwd, and emit sentinel; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_recovery_linked_cwd_child() {
+    const CHILD_SENTINEL: &str = "CHILD-ASSERTIONS-COMPLETE";
+
+    let Some(main) = std::env::var_os("LIBRA_FIX_CM01_MAIN") else {
+        return;
+    };
+    let main = std::path::PathBuf::from(main);
+    let expected_linked =
+        std::path::PathBuf::from(std::env::var_os("LIBRA_FIX_CM01_LINKED").expect("linked env"));
+    let baseline_heads: Vec<String> = serde_json::from_str(
+        &std::env::var("LIBRA_FIX_CM01_BASELINE_HEADS").expect("baseline heads env"),
+    )
+    .expect("parse baseline heads");
+    let interrupted_id =
+        std::env::var("LIBRA_FIX_CM01_INTERRUPTED_ID").expect("interrupted id env");
+
+    let cwd = fs::canonicalize(std::env::current_dir().expect("child cwd")).expect("canon cwd");
+    assert_eq!(
+        cwd, expected_linked,
+        "child canonical cwd must equal linked worktree"
+    );
+    let WorktreeScope::Linked(linked_id) = WorktreeScope::current() else {
+        panic!("child must run with WorktreeScope::Linked ambient scope");
+    };
+    let pinned = RequestScope::resolve(main.clone()).expect("pinned main scope");
+    assert_eq!(pinned.scope, WorktreeScope::Main);
+    println!("linked child cwd: {}", cwd.display());
+
+    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
+        .await
+        .expect("main database");
+    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
+        .await
+        .expect("repo id query")
+        .expect("repo id")
+        .value;
+    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
+    let store = OperationStoreV2::new_for_repo(&repo_id, database, storage);
+    let scope_key = pinned.scope.storage_key();
+
+    type LinkedRefRow = (
+        i64,
+        Option<String>,
+        reference::ConfigKind,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let snapshot_linked_tuple = |rows: &[reference::Model], linked_bytes: Vec<u8>| {
+        let mut linked_rows: Vec<LinkedRefRow> = rows
+            .iter()
+            .filter(|row| row.worktree_id.as_deref() == Some(linked_id.as_str()))
+            .map(|row| {
+                (
+                    row.id,
+                    row.name.clone(),
+                    row.kind.clone(),
+                    row.commit.clone(),
+                    row.remote.clone(),
+                    row.worktree_id.clone(),
+                )
+            })
+            .collect();
+        linked_rows.sort_by_key(|row| row.0);
+        (linked_rows, linked_bytes)
+    };
+
+    let all_refs_before = reference::Entity::find()
         .all(store.db())
         .await
         .expect("reference rows before recovery");
-    references_before.sort_by_key(|row| row.id);
-    let head_rows = references_before
+    let head_rows: Vec<_> = all_refs_before
         .iter()
         .filter(|row| row.kind == reference::ConfigKind::Head && row.remote.is_none())
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(
         head_rows.len(),
         2,
         "main and linked must each own a HEAD row"
     );
     assert!(head_rows.iter().any(|row| row.worktree_id.is_none()));
-    let WorktreeScope::Linked(linked_id) = WorktreeScope::current() else {
-        panic!("child must remain in the linked worktree");
-    };
     assert!(
         head_rows
             .iter()
@@ -649,14 +717,20 @@ async fn doctor_recovery_linked_cwd_child() {
     );
     let linked_file_before = fs::read(cwd.join("a.txt")).expect("linked file before recovery");
     assert_eq!(linked_file_before, b"linked-only-state\n");
+    let linked_invariant_before = snapshot_linked_tuple(&all_refs_before, linked_file_before);
 
+    // Child only consumes the parent's existing Running Publish journal and
+    // invokes doctor recovery.
     let engine = DoctorEngine::new(pinned.clone(), repo_id.clone(), store.clone());
     engine.inspect(false, true).await.expect("doctor recovery");
+
+    // S07: physical pre-view restored for pinned Main.
     assert_eq!(
         fs::read(main.join("a.txt")).expect("recovered file"),
         b"one\n",
         "doctor must restore pinned main pre-view, independent of child cwd"
     );
+    // S08: pinned Main operation heads restored.
     assert_eq!(
         store
             .read_heads(&repo_id, scope_key)
@@ -665,9 +739,10 @@ async fn doctor_recovery_linked_cwd_child() {
         baseline_heads,
         "doctor must restore the pinned main operation head"
     );
+    // S09: interrupted operation transitioned to terminal Failed.
     assert_eq!(
         store
-            .load_operation(interrupted_id)
+            .load_operation(&interrupted_id)
             .await
             .expect("recovered operation query")
             .expect("recovered operation")
@@ -675,20 +750,19 @@ async fn doctor_recovery_linked_cwd_child() {
         OperationStatusV2::Failed,
         "doctor must mark the interrupted publish as failed"
     );
-    let mut references_after = reference::Entity::find()
+    // S11: single full-value joint-tuple equality assertion for Linked rows + bytes.
+    let all_refs_after = reference::Entity::find()
         .all(store.db())
         .await
         .expect("reference rows after recovery");
-    references_after.sort_by_key(|row| row.id);
+    let linked_file_after = fs::read(cwd.join("a.txt")).expect("linked file after recovery");
+    let linked_invariant_after = snapshot_linked_tuple(&all_refs_after, linked_file_after);
     assert_eq!(
-        references_after, references_before,
-        "doctor must preserve complete main/linked HEAD rows and shared refs without adding rows"
+        linked_invariant_after, linked_invariant_before,
+        "doctor must preserve the complete (Linked reference rows, Linked file bytes) joint tuple"
     );
-    assert_eq!(
-        fs::read(cwd.join("a.txt")).expect("linked file after recovery"),
-        linked_file_before,
-        "doctor must preserve linked worktree bytes"
-    );
+
+    println!("{CHILD_SENTINEL}");
 }
 
 #[tokio::test]

@@ -233,13 +233,16 @@ Read the commit message from `<file>`; `-F -` reads it from **standard input**
 (Git semantics: the whole stream). The message is cleaned according to
 `--cleanup` and the `commit-msg` hook still runs.
 
-### `-S` / `--gpg-sign[=<keyid>]`
+### `-S[<keyid>]` / `--gpg-sign[=<keyid>]`
 
 Force signing with the configured signing source (the generated repository
 vault key or an imported key), even when `commit.gpgSign=false` or
-`vault.signing=false`. Signing fails if that key cannot be unlocked. The
-optional key id is accepted for Git parity and ignored (one configured signing
-source per repository). If combined with `--no-gpg-sign`, the last flag wins.
+`vault.signing=false`. Signing fails if that key cannot be unlocked. Attached
+`-S<keyid>` and `--gpg-sign=<keyid>` pass `<keyid>`, while bare `-S` and
+`--gpg-sign` do not consume a following separated argument (so `-S <path>`
+leaves `<path>` as a positional pathspec). The optional key id is currently
+accepted while signing still uses the repository's default signing key. If
+combined with `--no-gpg-sign`, the last flag wins.
 
 ### `--short`
 
@@ -396,19 +399,29 @@ environment fallbacks, but explicit `--author` still applies.
 
 ### `--cleanup <MODE>`
 
-Clean up the commit message before committing. Accepted values: `strip` (default, removes
-commentary lines and trims whitespace), `whitespace` (only trims whitespace), `verbatim` (no
-cleanup), `scissors` (whitespace cleanup plus truncation at the scissors line — the truncation
-only applies when the message is edited; on a non-editor `-m`/`-F` commit it behaves like
-`whitespace`, with no truncation), `default` (strip when the message is edited, otherwise
-whitespace).
+Clean up the commit message before committing. Accepted values: `default` (the
+built-in default: behaves like `strip` when the message is edited and like
+`whitespace` otherwise), `whitespace` (trims trailing whitespace on each line,
+removes leading/trailing blank lines, collapses consecutive empty lines into a
+single blank line, and keeps all comment lines), `strip` (same as `whitespace`,
+plus removes comment lines starting with `core.commentChar`, which defaults to
+`#`), `verbatim` (no cleanup), and `scissors` (whitespace cleanup plus
+truncation at the scissors line — the truncation only applies when the message
+is edited; on a non-editor `-m`/`-F` commit it behaves like `whitespace`, with
+no truncation).
 
-When `--cleanup` is not given, the `commit.cleanup` config value is used as the default (config
-cascade: local repo, then global); the CLI flag always takes precedence.
+When `--cleanup` is not given, the `commit.cleanup` config value is used as the
+default (config cascade: local repo, then global), falling back to `default`
+when unset; the CLI flag always takes precedence. `core.commentChar` (read via
+the local -> global -> system config cascade) controls which single-character
+prefix marks comment lines under `strip` and editor-mode `default` (default
+`#`; `core.commentChar=auto` is not yet implemented).
 
 ```bash
+libra commit --cleanup=whitespace -F message.txt
 libra commit --cleanup=strip -m "feat: add login"
 libra config commit.cleanup whitespace   # default cleanup when --cleanup is omitted
+libra config core.commentChar ';'        # use ';' as comment prefix for strip/editor cleanup
 ```
 
 ### `--dry-run`

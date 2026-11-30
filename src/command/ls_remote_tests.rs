@@ -25,6 +25,10 @@ fn ls_remote_error_display_pins_each_owned_variant() {
         "failed to read remote configuration: db locked",
     );
     assert_eq!(
+        LsRemoteError::NoRemoteConfigured.to_string(),
+        "No remote configured to list refs from.",
+    );
+    assert_eq!(
         LsRemoteError::InvalidRemote {
             spec: "ftp://example.com/repo".to_string(),
             reason: "unsupported scheme".to_string(),
@@ -62,7 +66,7 @@ fn args_with_filters(heads: bool, tags: bool, refs: bool) -> LsRemoteArgs {
         exit_code: false,
         sort: None,
         symref: false,
-        repository: "origin".to_string(),
+        repository: Some("origin".to_string()),
         patterns: vec![],
     }
 }
@@ -271,6 +275,7 @@ fn output_with(entries: Vec<LsRemoteEntry>, symrefs: Vec<LsRemoteSymref>) -> LsR
         patterns: vec![],
         entries,
         symrefs,
+        defaulted_repository: false,
     }
 }
 

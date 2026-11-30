@@ -58,6 +58,10 @@ libra config --rename-section <old-name> <new-name>
 `config` 命令表面。**global** 或 **system** scope 下的 `core.objectformat` 行
 不被仓库命令消费，也不受本护栏影响。
 
+### 以连字符开头的值
+
+一旦给出 `<key>`，紧随其后的以 `-` 开头的值（例如 `-trailing-space`、`--no-ff`、`-n`、`--stat`、`-refname`、`--log=3`、`---weird` 等）会按字面值直接接受，包括与顶层选项同名的 token（如 `--get`）；选项仅在 `<key>` 之前被识别（顶层位置参数模式与 `libra config set <key> <value>` 均适用）。传统的 `--` 分隔写法（`libra config <key> -- <value>`）继续保留兼容，但不再必需。
+
 ### 裸读 `libra config <key>`
 
 只给一个位置参数、不给值时是**读取**，与 `git config <key>` 一致：把已存储的值写 stdout 并以 0 退出；多值 key 返回**最后一个**值；级联顺序与 `get` 完全相同（worktree → local → global → system）；加密值渲染为 `<REDACTED>`（要明文用 `config get --reveal`）。key 未设置时以 **exit 1** + `LBR-CLI-002` 失败。`-z`/`--null` 与 `get` 上的行为一致：值以 NUL 而非换行结尾。
