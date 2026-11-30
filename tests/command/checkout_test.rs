@@ -1793,3 +1793,163 @@ fn checkout_b_triple_dot_merge_base() {
             .success()
     );
 }
+
+// issues/541 URM-07: remote-HEAD/startpoint query errors must leave no residue.
+fn urm07_sqlite_repo() -> (tempfile::TempDir, String) {
+    use std::fs;
+    let repo = tempfile::tempdir().unwrap();
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], p, &env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "a@b.c"], p, &env),
+        "email",
+    );
+    fs::write(p.join("a.txt"), "a\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c"], p, &env),
+        "commit",
+    );
+    let oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "origin", "https://example.com/r.git"],
+            p,
+            &env,
+        ),
+        "remote add",
+    );
+    (repo, oid)
+}
+
+fn urm07_sql(p: &std::path::Path, sql: &str) {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+    let url = format!(
+        "sqlite://{}?mode=rw",
+        p.join(".libra").join("libra.db").display()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect");
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            sql.to_string(),
+        ))
+        .await
+        .expect("sql");
+        db.close().await.ok();
+    });
+}
+
+fn urm07_assert_no_residue(p: &std::path::Path, branch: &str) {
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let new_ref = format!("refs/heads/{branch}");
+    let out = run_libra_command_with_env(&["rev-parse", "--verify", &new_ref], p, &env);
+    assert!(!out.status.success(), "branch {branch} must not exist");
+    let db = std::fs::read(p.join(".libra").join("libra.db")).unwrap();
+    assert!(
+        !db.windows(new_ref.len())
+            .any(|window| window == new_ref.as_bytes()),
+        "reflog {new_ref} must not exist"
+    );
+}
+#[test]
+fn urm07_remote_head_query_error_stops_checkout() {
+    let (repo, _oid) = urm07_sqlite_repo();
+    let p = repo.path();
+    urm07_sql(
+        p,
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES (NULL, 'Head', 'bad-oid', 'origin')",
+    );
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let out = run_libra_command_with_env(&["checkout", "-b", "new", "origin"], p, &env);
+    assert!(
+        !out.status.success(),
+        "corrupt remote HEAD must stop checkout"
+    );
+    urm07_assert_no_residue(p, "new");
+}
+
+#[test]
+fn urm07_remote_head_query_error_creates_no_branch() {
+    let (repo, _oid) = urm07_sqlite_repo();
+    let p = repo.path();
+    urm07_sql(
+        p,
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES (NULL, 'Head', 'bad-oid', 'origin')",
+    );
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert!(
+        !run_libra_command_with_env(&["checkout", "-b", "new", "origin"], p, &env)
+            .status
+            .success()
+    );
+    let refs = run_libra_command_with_env(
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        p,
+        &env,
+    );
+    assert!(
+        !String::from_utf8_lossy(&refs.stdout).contains("refs/heads/new"),
+        "no new branch"
+    );
+}
+
+#[test]
+fn urm07_remote_head_query_error_no_reflog() {
+    let (repo, _oid) = urm07_sqlite_repo();
+    let p = repo.path();
+    urm07_sql(
+        p,
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES (NULL, 'Head', 'bad-oid', 'origin')",
+    );
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert!(
+        !run_libra_command_with_env(&["checkout", "-b", "new", "origin"], p, &env)
+            .status
+            .success()
+    );
+    urm07_assert_no_residue(p, "new");
+}
+
+#[test]
+fn urm07_remote_branch_ref_query_error_no_residue() {
+    let (repo, _oid) = urm07_sqlite_repo();
+    let p = repo.path();
+    urm07_sql(p, "DROP TABLE reference");
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let out = run_libra_command_with_env(
+        &["checkout", "-b", "new", "refs/remotes/origin/main"],
+        p,
+        &env,
+    );
+    assert!(!out.status.success());
+    urm07_assert_no_residue(p, "new");
+}
+
+#[test]
+fn urm07_remote_branch_short_query_error_no_residue() {
+    let (repo, _oid) = urm07_sqlite_repo();
+    let p = repo.path();
+    urm07_sql(p, "DROP TABLE reference");
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let out = run_libra_command_with_env(&["checkout", "-b", "new", "origin/main"], p, &env);
+    assert!(!out.status.success());
+    urm07_assert_no_residue(p, "new");
+}

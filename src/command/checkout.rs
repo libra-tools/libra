@@ -527,6 +527,10 @@ async fn run_checkout(
     if let Some(new_branch) = args.force_new_branch {
         let start_point = args.branch;
         let target_commit = resolve_checkout_create_startpoint(start_point.as_deref()).await?;
+        let remote_tracking = match start_point.as_deref() {
+            Some(spec) if !args.track => start_point_is_remote_tracking(spec).await?,
+            _ => false,
+        };
         let clean_status =
             switch::ensure_switch_clean_or_force(args.force, target_commit, output).await;
         map_switch_preflight(clean_status)?;
@@ -542,6 +546,7 @@ async fn run_checkout(
             &new_branch,
             start_point.as_deref(),
             args.track,
+            remote_tracking,
             &silent_child_output(output),
         )
         .await?;
@@ -887,12 +892,37 @@ async fn create_and_switch_new_branch(
     track: bool,
     output: &OutputConfig,
 ) -> Result<ObjectHash, CheckoutError> {
+    // Resolve remote-tracking start points before touching the ref database so
+    // a corrupt/ambiguous row cannot leave a branch or upstream behind.
+    let remote_tracking = match start_point.as_deref() {
+        Some(spec) if !track => start_point_is_remote_tracking(spec).await?,
+        _ => false,
+    };
     branch::create_branch_safe(new_branch.to_string(), start_point.clone())
         .await
         .map_err(CheckoutError::DelegatedCli)?;
-    maybe_set_startpoint_upstream(new_branch, start_point.as_deref(), track, output).await?;
-    // A freshly created branch cannot be checked out elsewhere.
-    switch_branch_with_output(new_branch, output, true).await
+    let result = async {
+        maybe_set_startpoint_upstream(
+            new_branch,
+            start_point.as_deref(),
+            track,
+            remote_tracking,
+            output,
+        )
+        .await?;
+        // A freshly created branch cannot be checked out elsewhere.
+        switch_branch_with_output(new_branch, output, true).await
+    }
+    .await;
+    if result.is_err()
+        && !matches!(
+            Head::current_result().await,
+            Ok(Head::Branch(name)) if name == new_branch
+        )
+    {
+        let _ = Branch::delete_branch_result(new_branch, None).await;
+    }
+    result
 }
 
 /// Git's `branch.autoSetupMerge` default: creating a branch from an existing
@@ -903,12 +933,13 @@ async fn maybe_set_startpoint_upstream(
     new_branch: &str,
     start_point: Option<&str>,
     track: bool,
+    remote_tracking: bool,
     output: &OutputConfig,
 ) -> Result<(), CheckoutError> {
     let Some(spec) = start_point else {
         return Ok(());
     };
-    if !track && !start_point_is_remote_tracking(spec).await {
+    if !track && !remote_tracking {
         return Ok(());
     }
     branch::set_upstream_safe_with_output(new_branch, spec, output)
@@ -919,30 +950,32 @@ async fn maybe_set_startpoint_upstream(
 /// Whether `spec` names an existing remote-tracking branch: a
 /// `refs/remotes/...` / `<remote>/<branch>` shape, or a bare configured remote
 /// whose cached HEAD exists.
-async fn start_point_is_remote_tracking(spec: &str) -> bool {
+async fn start_point_is_remote_tracking(spec: &str) -> Result<bool, CheckoutError> {
     let short = spec.strip_prefix("refs/remotes/").unwrap_or(spec);
     if let Some((remote, branch)) = short.split_once('/') {
         if branch.is_empty() {
-            return false;
+            return Ok(false);
         }
         let full = format!("refs/remotes/{remote}/{branch}");
-        return Branch::find_branch_result(&full, Some(remote))
+        if Branch::find_branch_result(&full, Some(remote))
             .await
-            .ok()
-            .flatten()
+            .map_err(|error| map_checkout_branch_store_error("resolve branch", error))?
             .is_some()
-            || Branch::find_branch_result(branch, Some(remote))
-                .await
-                .ok()
-                .flatten()
-                .is_some();
+        {
+            return Ok(true);
+        }
+        return Branch::find_branch_result(branch, Some(remote))
+            .await
+            .map_err(|error| map_checkout_branch_store_error("resolve branch", error))
+            .map(|branch| branch.is_some());
     }
-    !short.is_empty()
-        && Head::remote_current_result(short)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
+    if short.is_empty() {
+        return Ok(false);
+    }
+    Head::remote_current_result(short)
+        .await
+        .map_err(|error| map_checkout_branch_store_error("resolve remote HEAD", error))
+        .map(|head| head.is_some())
 }
 
 async fn resolve_checkout_create_startpoint(
