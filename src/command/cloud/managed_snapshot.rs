@@ -1685,13 +1685,7 @@ pub(super) fn is_secret_config_entry(key: &str, value: &str) -> bool {
         return true;
     }
     let trimmed = value.trim();
-    if trimmed.contains('?')
-        && Url::parse(trimmed).is_ok()
-        && url_has_credential_query_param(trimmed)
-    {
-        return true;
-    }
-    false
+    trimmed.contains('?') && Url::parse(trimmed).is_ok() && url_has_credential_query_param(trimmed)
 }
 
 /// Config keys that invoke external executables / hooks / filters (execution surface).
