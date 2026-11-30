@@ -86,7 +86,7 @@ pub struct ManagedSyncFlags {
     #[arg(long)]
     pub managed: bool,
 
-    /// Managed storage service origin (default: https://libra.tools; https://, or loopback http:// for local testing)
+    /// Managed storage service origin (default: <https://libra.tools>; https://, or loopback http:// for local testing)
     #[arg(long, value_name = "ORIGIN")]
     pub host: Option<String>,
 

@@ -1480,10 +1480,12 @@ mod tests {
     fn ff_conflicts_with_no_ff() {
         // `--ff` and `--no-ff` are mutually exclusive at the clap layer.
         assert!(PullArgs::try_parse_from(["pull", "--ff", "--no-ff"]).is_err());
-        // `--no-ff` cannot be combined with `--rebase` (different integration paths).
-        assert!(PullArgs::try_parse_from(["pull", "--no-ff", "--rebase"]).is_err());
+        // `--no-ff` and `--rebase` parse together; Git precedence (`--rebase`
+        // wins over `--no-ff`) is resolved in `resolve_effective_pull_options`.
+        assert!(PullArgs::try_parse_from(["pull", "--no-ff", "--rebase"]).is_ok());
         // `--depth` is fetch-only and rejected on the rebase path's flag set only
         // when combined with rebase; a plain `--depth` still parses.
+        assert!(PullArgs::try_parse_from(["pull", "--depth", "2", "--rebase"]).is_err());
         assert!(PullArgs::try_parse_from(["pull", "--depth", "2"]).is_ok());
     }
 

@@ -362,7 +362,7 @@ impl OperationStoreV2 {
         }
     }
 
-    /// Construct a backend-agnostic operation store backed by [`GitStateStore`].
+    /// Construct a backend-agnostic operation store backed by [`crate::storage::git_state_store::GitStateStore`].
     pub fn new_for_repo_with_store(
         repo_id: impl Into<String>,
         state_store: std::sync::Arc<dyn crate::storage::git_state_store::GitStateStore>,

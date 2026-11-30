@@ -5993,6 +5993,38 @@ mod tests {
                 "git-rebase-todo",
                 "temporary sequence-editor buffer under rebase-merge/; cleaned up after edit",
             ),
+            (
+                "REPLACE_EDITMSG",
+                "temporary replace --edit editor buffer; contains no durable object roots and is cleaned up after edit",
+            ),
+            (
+                "capture.db.tmp",
+                "temporary SQLite reverse-migration staging copy of capture.db under private/; atomically renamed into capture.db or unlinked on completion",
+            ),
+            (
+                "config-worktree",
+                "per-worktree configuration overlay directory under the local gitdir; holds config settings, no object ids",
+            ),
+            (
+                "logs",
+                "foreign Git-target reflog directory (local_push_git) and sandbox runtime log directory; reflog OIDs in a foreign Git target live outside the Libra object store and are never a Libra GC root",
+            ),
+            (
+                "packed-refs.lock",
+                "temporary lockfile used when rewriting a foreign Git target's packed-refs (local_push_git); no Libra GC roots",
+            ),
+            (
+                "lfs",
+                "parent directory of the LFS content store (`lfs/objects`) — separate from the Git object store",
+            ),
+            (
+                "remove-intents",
+                "worktree removal intent markers under `worktrees/remove-intents`; contains no Git object roots",
+            ),
+            (
+                "vault",
+                "repository vault secrets directory (checked by managed cloud restore); contains no Git object roots",
+            ),
         ];
 
         // Names the inventory classifies, normalized to storage-relative
@@ -6076,18 +6108,22 @@ mod tests {
             );
         }
 
-        for name in &found {
-            let inventoried = classified.iter().any(|entry| entry == name);
-            let excluded = NOT_AN_OBJECT_SOURCE.iter().any(|(entry, _)| entry == name);
-            assert!(
-                inventoried || excluded,
-                "production code creates `<storage>/{name}`, which is in neither \
-                  GC_OBJECT_FILE_SOURCE_INVENTORY nor NOT_AN_OBJECT_SOURCE. Classify it: \
-                  if it can hold object ids give it a row (TracedRoot / AntiRoot / \
-                  Boundary / IndexOnly / NonRoot with the reason), otherwise add it to \
-                  the exclusion list (plan-20260714 §C.4.3)"
-            );
-        }
+        let unclassified: Vec<&str> = found
+            .iter()
+            .filter(|name| {
+                !classified.iter().any(|entry| entry == *name)
+                    && !NOT_AN_OBJECT_SOURCE.iter().any(|(entry, _)| entry == *name)
+            })
+            .map(String::as_str)
+            .collect();
+        assert!(
+            unclassified.is_empty(),
+            "production code creates `<storage>/{unclassified:?}`, which are in neither \
+              GC_OBJECT_FILE_SOURCE_INVENTORY nor NOT_AN_OBJECT_SOURCE. Classify each: \
+              if it can hold object ids give it a row (TracedRoot / AntiRoot / \
+              Boundary / IndexOnly / NonRoot with the reason), otherwise add it to \
+              the exclusion list (plan-20260714 §C.4.3)"
+        );
 
         // And the exclusion list stays honest: an entry nothing creates is
         // stale, and an entry that is ALSO inventoried is a contradiction —

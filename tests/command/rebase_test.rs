@@ -455,7 +455,7 @@ fn test_rebase_recursive_uses_all_merge_parents() {
         "switch to topic",
     );
     let merge = run_libra_command(&["merge", "main"], root);
-    assert_eq!(merge.status.code(), Some(128), "topic/main merge conflicts");
+    assert_eq!(merge.status.code(), Some(1), "topic/main merge conflicts");
     fs::write(root.join("shared.txt"), "resolution\n").expect("write merge resolution");
     assert_cli_success(
         &run_libra_command(&["add", "shared.txt"], root),

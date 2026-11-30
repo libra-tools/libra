@@ -160,7 +160,7 @@ pub async fn request_db() -> std::io::Result<sea_orm::DatabaseConnection> {
 /// Return the common storage directory of the worktree THIS INVOCATION is
 /// acting on, derived from the same pinned observation as [`request_db`].
 ///
-/// Falls back to [`util::try_get_storage_path(None)`] when no request scope is
+/// Falls back to [`util::try_get_storage_path`] when no request scope is
 /// pinned. Works identically for both SQLite (`.libra/libra.db`) and Redb
 /// (`.libra/storage-format.json` / `.libra/redb/`) repositories.
 pub fn request_storage_dir() -> std::io::Result<PathBuf> {

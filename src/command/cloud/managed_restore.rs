@@ -130,7 +130,7 @@ const LEASE_RELEASE_RETRY_BACKOFFS: [Duration; 2] =
 static ZERO_BUF_64K: [u8; 64 * 1024] = [0u8; 64 * 1024];
 
 /// Managed-restore specific arguments flattened into `RestoreArgs`.
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Debug, Clone, Default)]
 pub struct ManagedRestoreFlags {
     /// Restore from the Libra managed repository storage service instead of self-managed D1/R2
     #[arg(long)]

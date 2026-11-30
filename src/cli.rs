@@ -269,6 +269,23 @@ async fn validate_repository_format_for_storage(
             .map_err(|error| {
                 CliError::fatal(format!("failed to open repository database: {error}"))
             })?;
+            if without_schema_guard {
+                use sea_orm::{ConnectionTrait, Statement};
+                let has_config_kv = connection
+                    .query_one_raw(Statement::from_sql_and_values(
+                        connection.get_database_backend(),
+                        "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ? LIMIT 1",
+                        ["table".into(), "config_kv".into()],
+                    ))
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(format!("failed to inspect repository database: {error}"))
+                    })?
+                    .is_some();
+                if !has_config_kv {
+                    return Ok(());
+                }
+            }
             let version = ConfigKv::get_with_conn(&connection, "core.repositoryformatversion")
                 .await
                 .map_err(|error| {
@@ -412,20 +429,52 @@ fn set_hash_kind_from_object_format(object_format: String) -> CliResult<()> {
     Ok(())
 }
 
-/// Remove `--git-dir`/`--work-tree` (equals or space form) from an argv used
-/// only for output-mode/error rendering. The value token is consumed even when
-/// it starts with `-`, matching the dispatcher's pre-scan.
+/// Remove leading global `--git-dir`/`--work-tree` (equals or space form) from
+/// an argv used only for output-mode/error rendering. Only options before the
+/// subcommand are scanned, and the value token is consumed even when it starts
+/// with `-`, matching the dispatcher's pre-scan.
 pub fn sanitize_git_dir_and_work_tree_argv(argv: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(argv.len());
     let mut index = 0;
+    if let Some(first) = argv.first()
+        && !first.starts_with('-')
+    {
+        out.push(first.clone());
+        index = 1;
+    }
     while index < argv.len() {
         let text = argv[index].as_str();
+        if text == "--" || !text.starts_with('-') {
+            out.extend_from_slice(&argv[index..]);
+            break;
+        }
         if text == "--git-dir" || text == "--work-tree" {
             index += 2;
             continue;
         }
         if text.starts_with("--git-dir=") || text.starts_with("--work-tree=") {
             index += 1;
+            continue;
+        }
+        if text == "-C" || text == "--max-connections" {
+            out.push(argv[index].clone());
+            if let Some(value) = argv.get(index + 1) {
+                out.push(value.clone());
+            }
+            index += 2;
+            continue;
+        }
+        if text == "--progress" {
+            out.push(argv[index].clone());
+            let consumes_next = argv
+                .get(index + 1)
+                .is_some_and(|next| next != "clone" && !next.starts_with('-'));
+            if consumes_next {
+                out.push(argv[index + 1].clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
             continue;
         }
         out.push(argv[index].clone());
@@ -581,7 +630,7 @@ fn extract_git_dir_and_work_tree_overrides(
     let mut index = 1;
     while index < argv.len() {
         let text = argv[index].to_string_lossy().into_owned();
-        if text == "--" {
+        if text == "--" || !text.starts_with('-') {
             break;
         }
         if text == "--git-dir" || text == "--work-tree" {
@@ -623,6 +672,22 @@ fn extract_git_dir_and_work_tree_overrides(
             }
             work_tree = Some(std::path::PathBuf::from(value));
             argv.remove(index);
+            continue;
+        }
+        if text == "-C" || text == "--max-connections" {
+            index = (index + 2).min(argv.len());
+            continue;
+        }
+        if text == "--progress" {
+            let consumes_next = argv
+                .get(index + 1)
+                .and_then(|next| next.to_str())
+                .is_some_and(|next| next != "clone" && !next.starts_with('-'));
+            index = if consumes_next {
+                (index + 2).min(argv.len())
+            } else {
+                index + 1
+            };
             continue;
         }
         index += 1;
@@ -672,14 +737,50 @@ pub fn external_strategy_pending() -> bool {
         .is_some_and(|slot| slot.is_some())
 }
 
+fn top_level_merge_subcommand_index(argv: &[std::ffi::OsString]) -> Option<usize> {
+    let mut index = 1;
+    while index < argv.len() {
+        let text = argv[index].to_string_lossy();
+        if text == "--" {
+            return None;
+        }
+        if !text.starts_with('-') {
+            return (text == "merge").then_some(index);
+        }
+        if matches!(
+            text.as_ref(),
+            "-C" | "--max-connections" | "--git-dir" | "--work-tree" | "--color"
+        ) {
+            index = (index + 2).min(argv.len());
+            continue;
+        }
+        if text == "--progress" {
+            let consumes_next = argv
+                .get(index + 1)
+                .and_then(|next| next.to_str())
+                .is_some_and(|next| {
+                    matches!(next, "auto" | "always" | "never" | "none" | "text" | "json")
+                });
+            index = if consumes_next {
+                (index + 2).min(argv.len())
+            } else {
+                index + 1
+            };
+            continue;
+        }
+        index += 1;
+    }
+    None
+}
+
 fn extract_single_external_strategy(
     mut argv: Vec<std::ffi::OsString>,
 ) -> Result<Vec<std::ffi::OsString>, CliError> {
-    if !argv.iter().any(|arg| arg == "merge") {
+    let Some(merge_index) = top_level_merge_subcommand_index(&argv) else {
         return Ok(argv);
-    }
+    };
     let mut strategies: Vec<(String, usize, usize)> = Vec::new();
-    let mut index = 1;
+    let mut index = merge_index + 1;
     while index < argv.len() {
         let text = argv[index].to_string_lossy();
         if text == "--" {
@@ -732,12 +833,11 @@ fn extract_single_external_strategy(
 }
 
 fn reject_external_strategy_chain(argv: &[std::ffi::OsString]) -> Result<(), CliError> {
-    let has_merge = argv.iter().any(|arg| arg == "merge");
-    if !has_merge {
+    let Some(merge_index) = top_level_merge_subcommand_index(argv) else {
         return Ok(());
-    }
+    };
     let mut strategies: Vec<String> = Vec::new();
-    let mut index = 1;
+    let mut index = merge_index + 1;
     while index < argv.len() {
         let text = argv[index].to_string_lossy();
         if text == "--" {
@@ -6820,6 +6920,39 @@ mod tests {
                 .iter()
                 .any(|entry| entry.docs_anchor == "D16")
         );
+    }
+
+    #[test]
+    fn sanitize_git_dir_stops_at_subcommand() {
+        let rev_parse: Vec<String> = ["libra", "rev-parse", "--git-dir", "--json"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(sanitize_git_dir_and_work_tree_argv(&rev_parse), rev_parse);
+
+        let leading: Vec<String> = [
+            "libra",
+            "-C",
+            "/tmp",
+            "--git-dir",
+            "--json",
+            "rev-parse",
+            "--git-dir",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(
+            sanitize_git_dir_and_work_tree_argv(&leading),
+            vec!["libra", "-C", "/tmp", "rev-parse", "--git-dir"]
+        );
+    }
+
+    #[test]
+    fn extract_git_dir_leaves_subcommand_git_dir_flag_intact() {
+        let argv = os_argv(&["libra", "rev-parse", "--git-dir"]);
+        let out = extract_git_dir_and_work_tree_overrides(argv.clone()).expect("rev-parse");
+        assert_eq!(out, argv);
     }
 }
 

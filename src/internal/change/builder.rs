@@ -755,7 +755,7 @@ impl ChangeRevisionBuilder {
         }
     }
 
-    /// Backend-agnostic constructor backed by [`GitStateStore`].
+    /// Backend-agnostic constructor backed by [`crate::storage::git_state_store::GitStateStore`].
     pub fn for_new_change_with_store(
         state_store: std::sync::Arc<dyn crate::storage::git_state_store::GitStateStore>,
         repo_id: impl Into<String>,

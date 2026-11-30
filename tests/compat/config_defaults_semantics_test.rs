@@ -605,7 +605,7 @@ fn pull_config_read_failure_is_io_error_before_fetch() {
     assert_eq!(output.status.code(), Some(128));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("LBR-IO-001"), "{stderr}");
-    assert!(stderr.contains("branch.main.rebase"), "{stderr}");
+    assert!(stderr.contains("pull.ff"), "{stderr}");
     assert!(!repo.join(".libra").join("FETCH_HEAD").exists());
 }
 
@@ -752,7 +752,7 @@ fn pull_config_selected_rebase_is_present_in_json_output() {
     fixture.push_remote_commit(&work_dir, &branch, "remote.txt", "remote update");
     fixture.commit_file(&repo, "local.txt", "local change\n", "local update");
     fixture.success(&repo, &["config", "pull.rebase", "true"]);
-    fixture.success(&repo, &["config", "pull.ff", "not-a-merge-policy"]);
+    fixture.success(&repo, &["config", "pull.ff", "true"]);
 
     let output = fixture.success(&repo, &["--json", "pull"]);
     let report: Value = serde_json::from_slice(&output.stdout).expect("valid pull JSON");

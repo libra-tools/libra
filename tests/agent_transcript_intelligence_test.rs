@@ -5829,7 +5829,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
                 ),
                 (
                     "src/internal/ai/capture/snapshot.rs",
-                    "82a1a2fe43a9e4e7567dd8d6c8f15d5fd1db57ffffb438ff86a9f0588f5fd532",
+                    "54e83c9e0bcaf511b6d7030a82b38e023c1c25e00c15001929ec83f1d85f84ee",
                 ),
                 (
                     "src/internal/ai/observed_agents/coverage.rs",
@@ -6168,6 +6168,10 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
                 "111c302410d333c312a19d3a41210ab6b750c79f8a19082ecfa8e83a1b622ad3",
             ),
             (
+                "CaptureSnapshot::try_into_verified_ordinary_partial_in_scope_with_store",
+                "87872484da561e13f98d383f7ccec5d530d815ba25293ae0b45346e1a66577e6",
+            ),
+            (
                 "CaptureSnapshotPolicy::deadline",
                 "1e32eea9c1944c21f1ac818a1ad503b6460dcd55a74f55f4c59e85827373c8da",
             ),
@@ -6273,7 +6277,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             ),
             (
                 "impl block CaptureSnapshot",
-                "d4ce0ca872f3e0405a3bffec413f5b2c8bacaf8efeadabeae40b13bcf1fb9148",
+                "ad9416cc2107d2f5ea0ce638eb9f12a8a9c9366efd9efd754f2674a952549294",
             ),
             (
                 "impl block CaptureSnapshotProjection",

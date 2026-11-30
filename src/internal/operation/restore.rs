@@ -207,7 +207,7 @@ impl RestoreEngine {
         }
     }
 
-    /// Backend-agnostic constructor backed by [`GitStateStore`].
+    /// Backend-agnostic constructor backed by [`crate::storage::git_state_store::GitStateStore`].
     pub fn new_with_store(
         scope: PinnedRequestScope,
         repo_id: impl Into<String>,

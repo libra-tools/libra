@@ -2308,18 +2308,13 @@ pub(crate) async fn publish_live_checkpoint_with_cross_store(
     crate::storage::AgentCheckpointRecord,
     crate::storage::cross_store::CrossStoreCommitOutcome,
 )> {
-    use std::str::FromStr;
-
-    use git_internal::{
-        hash::ObjectHash,
-        internal::object::{
-            ObjectTrait,
-            blob::Blob,
-            commit::Commit,
-            signature::{Signature, SignatureType},
-            tree::{Tree, TreeItem, TreeItemMode},
-            types::ObjectType,
-        },
+    use git_internal::internal::object::{
+        ObjectTrait,
+        blob::Blob,
+        commit::Commit,
+        signature::{Signature, SignatureType},
+        tree::{Tree, TreeItem, TreeItemMode},
+        types::ObjectType,
     };
 
     use crate::storage::{GitStore, RefKey, RefTarget, cross_store::CrossStoreRefCasOp};
@@ -2406,7 +2401,7 @@ pub(crate) async fn publish_live_checkpoint_with_cross_store(
         .map_err(|err| anyhow!("read current traces ref from git store: {err}"))?;
     let mut parents = Vec::new();
     if let Some(RefTarget::Direct(hex)) = &expected {
-        let parent_hash = ObjectHash::from_str(hex)
+        let parent_hash = crate::internal::object_format::parse_repo_oid(hex)
             .map_err(|err| anyhow!("parse parent traces commit hash: {err}"))?;
         parents.push(parent_hash);
     }

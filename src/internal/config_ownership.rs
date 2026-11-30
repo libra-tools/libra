@@ -519,6 +519,13 @@ pub const CODE_AGENT_PROCESS_CACHES: &[ProcessCacheSurface] = &[
                      ControlsReset",
     },
     ProcessCacheSurface {
+        source_path: "src/internal/ai/capture/spool.rs",
+        static_name: "QUEUE_CONSUMER_SPAWNS",
+        discipline: "test-only detached queue-consumer spawn log keyed by canonical storage path; \
+                     compiled only under #[cfg(all(test, feature = \"storage-queue\"))] and holds \
+                     no repository state",
+    },
+    ProcessCacheSurface {
         source_path: "src/internal/ai/capture/test_support.rs",
         static_name: "DELETE_RESERVED_SESSIONS",
         discipline: "test-only capture reservation-erase fault control; keyed by full session id and \
@@ -603,10 +610,12 @@ mod tests {
         "file_history.json", // legacy AI file-undo manifest, persisted state rather than configuration
         "redaction_report.json", // E4 checkpoint sidecar (rule-hit stats only), not configuration
         "installation.json", // Explicit external producer public installation data, not
-                             // a .libra config layer. Native registration treats it as untrusted,
-                             // checks owned-file posture and reconstructs controlled policy, then
-                             // verifies the actual approved binary's fresh challenge before a
-                             // separate repository-local registry write. It cannot authorize paths.
+        // a .libra config layer. Native registration treats it as untrusted,
+        // checks owned-file posture and reconstructs controlled policy, then
+        // verifies the actual approved binary's fresh challenge before a
+        // separate repository-local registry write. It cannot authorize paths.
+        "storage-format.json", // Repository storage backend format marker (sqlite/redb), not a
+                               // Code/Agent configuration surface.
     ];
 
     /// Extract config-file name literals from the PRODUCTION half of one

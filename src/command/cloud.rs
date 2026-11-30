@@ -924,44 +924,76 @@ pub fn validate_cli_args_with_restore_host(
 }
 
 async fn self_managed_local_capture_kinds() -> CloudResult<Vec<String>> {
-    use sea_orm::Statement;
+    let storage = crate::internal::worktree_scope::request_storage_dir().map_err(|error| {
+        CloudError::Generic(format!(
+            "resolve repository storage before cloud sync: {error}"
+        ))
+    })?;
+    let repo_backend = crate::storage::runtime::detect_repo_backend(&storage).map_err(|error| {
+        CloudError::Generic(format!(
+            "detect repository backend before cloud sync: {error}"
+        ))
+    })?;
+    match repo_backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_capture_store_read_only(&storage)
+                .await
+                .map_err(|error| {
+                    CloudError::Generic(format!("open capture store before cloud sync: {error}"))
+                })?;
+            let sessions = store
+                .list_sessions_by_started_desc()
+                .await
+                .map_err(|error| {
+                    CloudError::Generic(format!("read agent_session before cloud sync: {error}"))
+                })?;
+            let kinds: std::collections::BTreeSet<String> = sessions
+                .into_iter()
+                .map(|session| session.agent_kind.as_str().to_string())
+                .collect();
+            Ok(kinds.into_iter().collect())
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            use sea_orm::Statement;
 
-    let repository = db::get_db_conn_instance().await;
-    let db_conn = agent_capture::local_capture_catalog(&repository).await?;
-    let backend = db_conn.get_database_backend();
-    let present = db_conn
-        .query_one_raw(Statement::from_string(
-            backend,
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_session' LIMIT 1"
-                .to_string(),
-        ))
-        .await
-        .map_err(|error| {
-            CloudError::Generic(format!("read agent_session before cloud sync: {error}"))
-        })?;
-    if present.is_none() {
-        return Ok(Vec::new());
-    }
-    let rows = db_conn
-        .query_all_raw(Statement::from_string(
-            backend,
-            "SELECT DISTINCT agent_kind FROM agent_session ORDER BY agent_kind".to_string(),
-        ))
-        .await
-        .map_err(|error| {
-            CloudError::Generic(format!(
-                "read agent_session.agent_kind before cloud sync: {error}"
-            ))
-        })?;
-    rows.into_iter()
-        .map(|row| {
-            row.try_get_by::<String, _>("agent_kind").map_err(|error| {
-                CloudError::Generic(format!(
-                    "decode agent_session.agent_kind before cloud sync: {error}"
+            let repository = db::get_db_conn_instance().await;
+            let db_conn = agent_capture::local_capture_catalog(&repository).await?;
+            let backend = db_conn.get_database_backend();
+            let present = db_conn
+                .query_one_raw(Statement::from_string(
+                    backend,
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_session' LIMIT 1"
+                        .to_string(),
                 ))
-            })
-        })
-        .collect()
+                .await
+                .map_err(|error| {
+                    CloudError::Generic(format!("read agent_session before cloud sync: {error}"))
+                })?;
+            if present.is_none() {
+                return Ok(Vec::new());
+            }
+            let rows = db_conn
+                .query_all_raw(Statement::from_string(
+                    backend,
+                    "SELECT DISTINCT agent_kind FROM agent_session ORDER BY agent_kind".to_string(),
+                ))
+                .await
+                .map_err(|error| {
+                    CloudError::Generic(format!(
+                        "read agent_session.agent_kind before cloud sync: {error}"
+                    ))
+                })?;
+            rows.into_iter()
+                .map(|row| {
+                    row.try_get_by::<String, _>("agent_kind").map_err(|error| {
+                        CloudError::Generic(format!(
+                            "decode agent_session.agent_kind before cloud sync: {error}"
+                        ))
+                    })
+                })
+                .collect()
+        }
+    }
 }
 
 async fn preflight_self_managed_local_sync(batch_size: usize) -> CloudResult<Vec<String>> {

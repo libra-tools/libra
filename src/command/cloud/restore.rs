@@ -4247,6 +4247,7 @@ mod tests {
                 repo_id: None,
                 name: Some(project_name.to_string()),
                 metadata_only: false,
+                managed: Default::default(),
             },
             mock_d1.client(),
             Some(RemoteStorage::new(

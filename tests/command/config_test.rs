@@ -2801,8 +2801,8 @@ async fn test_config_typed_get() {
         )
         .status
         .code(),
-        Some(129),
-        "unknown --type must be rejected (129)"
+        Some(128),
+        "unknown --type must be rejected (128)"
     );
 
     // Two type selectors at once are mutually exclusive (clap rejects).

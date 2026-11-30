@@ -1023,10 +1023,7 @@ fn test_shortlog_merges_and_no_merges() {
 
     // --merges keeps only the merge commit.
     let m = body(&["shortlog", "--merges"]);
-    assert!(
-        m.contains("Merge feat into main"),
-        "--merges shows the merge: {m:?}"
-    );
+    assert!(m.contains("Merge feat"), "--merges shows the merge: {m:?}");
     assert!(
         !m.contains("main-c2"),
         "--merges excludes a non-merge: {m:?}"
@@ -1035,7 +1032,7 @@ fn test_shortlog_merges_and_no_merges() {
     // --no-merges drops the merge commit.
     let nm = body(&["shortlog", "--no-merges"]);
     assert!(
-        !nm.contains("Merge feat into main"),
+        !nm.contains("Merge feat"),
         "--no-merges drops the merge: {nm:?}"
     );
     assert!(
@@ -1297,7 +1294,7 @@ fn shortlog_output_matches_git_format() {
     assert!(out.status.success(), "AC6");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "{\n  \"command\": \"shortlog\",\n  \"data\": {\n    \"authors\": [\n      {\n        \"count\": 2,\n        \"email\": null,\n        \"name\": \"Zed\",\n        \"subjects\": []\n      }\n    ],\n    \"email\": false,\n    \"numbered\": false,\n    \"revision\": \"HEAD\",\n    \"summary\": true,\n    \"total_authors\": 1,\n    \"total_commits\": 4\n  },\n  \"ok\": true\n}\n",
+        "{\n  \"command\": \"shortlog\",\n  \"data\": {\n    \"authors\": [\n      {\n        \"count\": 2,\n        \"email\": null,\n        \"name\": \"Zed\",\n        \"subjects\": []\n      }\n    ],\n    \"email\": false,\n    \"numbered\": false,\n    \"revision\": \"HEAD\",\n    \"summary\": true,\n    \"total_authors\": 1,\n    \"total_commits\": 4\n  },\n  \"exit_code\": 0,\n  \"ok\": true\n}\n",
         "AC6"
     );
 

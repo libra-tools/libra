@@ -3014,7 +3014,7 @@ fn test_commit_concludes_in_progress_merge_matrix() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["merge", "feature"], p).status.code(),
-        Some(128)
+        Some(1)
     );
     let refused = run_libra_command(&["commit", "-m", "nope", "--no-verify"], p);
     assert_eq!(refused.status.code(), Some(128), "MC5");
@@ -3111,7 +3111,7 @@ fn test_commit_concludes_in_progress_merge_matrix() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["merge", "feature"], p).status.code(),
-        Some(128)
+        Some(1)
     );
     resolve_merge_conflict(p);
     let mc1 = run_libra_command_with_env(&["commit", "--no-verify"], p, &[("GIT_EDITOR", "true")]);
@@ -3129,7 +3129,7 @@ fn test_commit_concludes_in_progress_merge_matrix() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["merge", "feature"], p).status.code(),
-        Some(128)
+        Some(1)
     );
     resolve_merge_conflict(p);
     let mc3 = run_libra_command(&["commit", "--no-edit", "--no-verify"], p);
@@ -3143,7 +3143,7 @@ fn test_commit_concludes_in_progress_merge_matrix() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["merge", "feature"], p).status.code(),
-        Some(128)
+        Some(1)
     );
     resolve_merge_conflict(p);
     std::fs::write(p.join("msg.txt"), "from file\n").unwrap();
@@ -3161,7 +3161,7 @@ fn test_commit_concludes_in_progress_merge_matrix() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["merge", "feature"], p).status.code(),
-        Some(128)
+        Some(1)
     );
     resolve_merge_conflict(p);
     std::fs::write(p.join("shared.txt"), "top\nl1\nRESOLVED-A\nl3\nbottom\n").unwrap();
@@ -3210,7 +3210,7 @@ fn test_commit_concludes_in_progress_merge_matrix() {
     );
     assert_cli_success(&run_libra_command(&["checkout", "main"], cp), "clean main");
     assert_cli_success(
-        &run_libra_command(&["merge", "--no-commit", "feature"], cp),
+        &run_libra_command(&["merge", "--no-ff", "--no-commit", "feature"], cp),
         "MC11 no-commit",
     );
     assert!(cp.join(".libra/merge-state.json").exists());

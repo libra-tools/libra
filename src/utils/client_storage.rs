@@ -4801,7 +4801,7 @@ fn valid_index_repair_type(value: &str) -> bool {
 /// capture creates it only after its direct local object write succeeds.
 /// Payloads may subsequently be local, packed, alternate-backed, or remote-only;
 /// cloud sync remains responsible for reading and validating them before upload.
-async fn update_object_index_batch<T: std::borrow::Borrow<IndexUpdateMsg>>(
+async fn update_object_index_batch_once<T: std::borrow::Borrow<IndexUpdateMsg>>(
     db_conn: &DatabaseConnection,
     db_path: &Path,
     repo_id: &str,
@@ -4850,22 +4850,40 @@ async fn update_object_index_batch<T: std::borrow::Borrow<IndexUpdateMsg>>(
            THEN 0 ELSE object_index.is_synced END",
     );
 
+    let statement = Statement::from_sql_and_values(db_conn.get_database_backend(), sql, values);
+    match db_conn.execute_raw(statement).await {
+        Ok(_) if db_path.is_file() => Ok(()),
+        Ok(_) => Err(format!(
+            "object-index database disappeared during durable repair: {}",
+            db_path.display()
+        )),
+        Err(error) => Err(format!(
+            "failed to reconcile {} durable object-index repair marker(s) in {}: {}",
+            updates.len(),
+            db_path.display(),
+            error
+        )),
+    }
+}
+
+async fn update_object_index_batch<T: std::borrow::Borrow<IndexUpdateMsg>>(
+    db_conn: &DatabaseConnection,
+    db_path: &Path,
+    repo_id: &str,
+    updates: &[T],
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+
     let mut last_error = None;
     for attempt in 1..=INDEX_UPDATE_MAX_ATTEMPTS {
-        let statement = Statement::from_sql_and_values(
-            db_conn.get_database_backend(),
-            sql.clone(),
-            values.clone(),
-        );
-        match db_conn.execute_raw(statement).await {
-            Ok(_) if db_path.is_file() => return Ok(()),
-            Ok(_) => {
-                return Err(format!(
-                    "object-index database disappeared during durable repair: {}",
-                    db_path.display()
-                ));
-            }
+        match update_object_index_batch_once(db_conn, db_path, repo_id, updates).await {
+            Ok(()) => return Ok(()),
             Err(error) => {
+                if error.starts_with("object-index database disappeared during durable repair:") {
+                    return Err(error);
+                }
                 last_error = Some(error);
                 if attempt < INDEX_UPDATE_MAX_ATTEMPTS {
                     tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;
@@ -4873,14 +4891,13 @@ async fn update_object_index_batch<T: std::borrow::Borrow<IndexUpdateMsg>>(
             }
         }
     }
-    Err(format!(
-        "failed to reconcile {} durable object-index repair marker(s) in {}: {}",
-        updates.len(),
-        db_path.display(),
-        last_error
-            .map(|error| error.to_string())
-            .unwrap_or_else(|| "database update failed".to_string())
-    ))
+    Err(last_error.unwrap_or_else(|| {
+        format!(
+            "failed to reconcile {} durable object-index repair marker(s) in {}: database update failed",
+            updates.len(),
+            db_path.display(),
+        )
+    }))
 }
 
 /// Resolve repository ID for object-index rows.
@@ -5027,7 +5044,7 @@ async fn update_object_index_msgs_batch_once(
                 )
             })?;
     let repo_id = resolve_repo_id_for_index(&db_conn).await?;
-    update_object_index_batch(&db_conn, db_path, &repo_id, updates).await
+    update_object_index_batch_once(&db_conn, db_path, &repo_id, updates).await
 }
 
 /// Insert (or no-op) an entry in the `object_index` table with bounded retries on

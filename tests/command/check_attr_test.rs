@@ -306,9 +306,12 @@ fn check_attr_global_sources_follow_git() {
         &run_libra_command(&["config", "unset", "core.attributesFile"], p),
         "AC4 unset",
     );
-    assert_cli_success(
-        &run_libra_command(&["config", "unset", "core.attributesfile"], p),
-        "AC4 unset lowercase",
+    assert_eq!(
+        run_libra_command(&["config", "unset", "core.attributesfile"], p)
+            .status
+            .code(),
+        Some(5),
+        "AC4 unset lowercase should report missing key after case-insensitive unset"
     );
 
     // AC5: a repository `.gitattributes` overrides the global file.

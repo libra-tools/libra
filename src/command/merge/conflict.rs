@@ -537,33 +537,52 @@ pub(crate) fn render_line_level_conflict_labeled(
 
 pub(crate) fn conflict_marker_length(sides: &[&[u8]]) -> usize {
     const DEFAULT_MARKER_LENGTH: usize = 7;
-    let mut longest = 0usize;
-    for side in sides {
-        for line in side.split(|&b| b == b'\n') {
-            let Some(&first) = line.first() else { continue };
-            if matches!(first, b'<' | b'>' | b'=' | b'|') {
-                let run = line.iter().take_while(|&&b| b == first).count();
-                if run < DEFAULT_MARKER_LENGTH {
-                    continue;
-                }
-                let label = line
-                    .get(run + 1..)
-                    .map(|rest| rest.strip_suffix(b"\r").unwrap_or(rest))
-                    .unwrap_or_default();
-                // Nested conflict labels (`HEAD:path`, `base:path`, …) are
-                // content being wrapped, not a reason to widen the outer
-                // markers. Virtual-ancestor labels stay distinguishable and
-                // therefore still widen one level.
-                if label.starts_with(b"Temporary merge branch") {
-                    longest = longest.max(run);
+    let mut marker_len = DEFAULT_MARKER_LENGTH;
+    loop {
+        let mut bump_to = None;
+        for side in sides {
+            for line in side.split(|&b| b == b'\n') {
+                let Some(&first) = line.first() else { continue };
+                if matches!(first, b'<' | b'>' | b'=' | b'|') {
+                    let run = line.iter().take_while(|&&b| b == first).count();
+                    if run < marker_len {
+                        continue;
+                    }
+                    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+                    let rest = &trimmed[run..];
+                    let label = rest.strip_prefix(b" ");
+                    // Nested conflict labels (`HEAD:path`, `base:path`, …) are
+                    // content being wrapped, not a reason to widen the outer
+                    // markers. Virtual-ancestor labels stay distinguishable and
+                    // therefore still widen one level. Literal lines matching
+                    // `diffy`'s own emitted markers at the chosen width must
+                    // also bump so `refine_diffy_conflicts` /
+                    // `relabel_conflict_markers` never mistake input content
+                    // for a generated marker.
+                    let collides = match (first, rest, label) {
+                        (_, _, Some(label)) if label.starts_with(b"Temporary merge branch") => {
+                            Some(run.saturating_add(1))
+                        }
+                        (b'<', _, Some(b"ours"))
+                        | (b'|', _, Some(b"original"))
+                        | (b'>', _, Some(b"theirs"))
+                        | (b'=', b"", _)
+                            if run == marker_len =>
+                        {
+                            Some(marker_len.saturating_add(1))
+                        }
+                        _ => None,
+                    };
+                    if let Some(next) = collides {
+                        bump_to = Some(bump_to.map_or(next, |current: usize| current.max(next)));
+                    }
                 }
             }
         }
-    }
-    if longest >= DEFAULT_MARKER_LENGTH {
-        longest + 1
-    } else {
-        DEFAULT_MARKER_LENGTH
+        match bump_to {
+            Some(next) if next > marker_len => marker_len = next,
+            _ => return marker_len,
+        }
     }
 }
 

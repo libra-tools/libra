@@ -647,7 +647,7 @@ impl RepoIdentity {
         &self.0
     }
 
-    /// Resolve and validate `libra.repoid` using a backend-agnostic [`ConfigStore`].
+    /// Resolve and validate `libra.repoid` using a backend-agnostic [`crate::storage::config_store::ConfigStore`].
     pub async fn resolve_with_store(
         store: &dyn crate::storage::config_store::ConfigStore,
     ) -> WorkspaceResult<Self> {

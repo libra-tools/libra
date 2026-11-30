@@ -15497,8 +15497,11 @@ mod rename_conflict {
             "both destinations are conflicts the ordinary match must not decide: {forced_paths:?}"
         );
         assert!(
-            !forced_paths.contains(&Path::new("old")),
-            "the source is not a conflict: {forced_paths:?}"
+            forced.iter().any(|(path, kind)| {
+                path == Path::new("old")
+                    && matches!(kind, ConflictKind::RenameSourceOnly { entry } if *entry == base_entry)
+            }),
+            "the source stays at stage 1 via RenameSourceOnly: {forced:?}"
         );
         assert!(matches!(
             notes.as_slice(),

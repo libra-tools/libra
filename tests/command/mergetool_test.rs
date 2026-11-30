@@ -48,7 +48,7 @@ fn conflicted_repo_at(file: &str) -> tempfile::TempDir {
     let merge = run_libra_command(&["merge", "feature", "--no-verify"], root);
     assert_eq!(
         merge.status.code(),
-        Some(128),
+        Some(1),
         "fixture merge must conflict: {}",
         String::from_utf8_lossy(&merge.stderr)
     );
@@ -392,7 +392,7 @@ fn mergetool_reports_modify_delete_conflicts_instead_of_skipping_them() {
     );
     commit_file(root, "modify-delete.txt", "ours changed\n", "modify file");
     let merge = run_libra_command(&["merge", "delete-side", "--no-verify"], root);
-    assert_eq!(merge.status.code(), Some(128), "fixture merge conflicts");
+    assert_eq!(merge.status.code(), Some(1), "fixture merge conflicts");
     configure_cmd(root, "manual", "printf ignored > \"$MERGED\"");
 
     let output = run_libra_command(&["mergetool"], root);
@@ -448,7 +448,7 @@ fn mergetool_reports_symlink_or_mode_conflicts_instead_of_skipping_them() {
         "modify regular file",
     );
     let merge = run_libra_command(&["merge", "link-side", "--no-verify"], root);
-    assert_eq!(merge.status.code(), Some(128), "fixture merge conflicts");
+    assert_eq!(merge.status.code(), Some(1), "fixture merge conflicts");
     configure_cmd(root, "manual-link", "printf ignored > \"$MERGED\"");
 
     let output = run_libra_command(&["mergetool"], root);

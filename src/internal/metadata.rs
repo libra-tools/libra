@@ -1458,7 +1458,7 @@ impl MetadataKv {
         )
     }
 
-    /// Whether the branch is recorded as protected using a [`MetadataStore`]
+    /// Whether the branch is recorded as protected using a [`crate::storage::MetadataStore`]
     /// backend handle (fail-closed, identical to [`Self::is_protected_with_conn`]).
     pub async fn is_protected_with_store(
         store: &dyn crate::storage::MetadataStore,
@@ -1471,7 +1471,7 @@ impl MetadataKv {
         )
     }
 
-    /// Whether the branch is recorded as archived using a [`MetadataStore`]
+    /// Whether the branch is recorded as archived using a [`crate::storage::MetadataStore`]
     /// backend handle (fail-closed, identical to [`Self::is_archived_with_conn`]).
     pub async fn is_archived_with_store(
         store: &dyn crate::storage::MetadataStore,
@@ -1485,7 +1485,7 @@ impl MetadataKv {
     }
 
     /// Move all metadata rows for `(scope, old_target)` to `(scope, new_target)`
-    /// on a [`MetadataStore`] handle (replacing any existing entries on `new_target`).
+    /// on a [`crate::storage::MetadataStore`] handle (replacing any existing entries on `new_target`).
     pub async fn rename_target_with_store(
         store: &dyn crate::storage::MetadataStore,
         scope: MetadataScope,
@@ -1511,7 +1511,7 @@ impl MetadataKv {
     }
 
     /// Copy all metadata rows from `(scope, src_target)` to `(scope, dst_target)`
-    /// on a [`MetadataStore`] handle (replacing any existing entries on `dst_target`).
+    /// on a [`crate::storage::MetadataStore`] handle (replacing any existing entries on `dst_target`).
     pub async fn copy_target_with_store(
         store: &dyn crate::storage::MetadataStore,
         scope: MetadataScope,

@@ -5120,8 +5120,7 @@ fn global_git_dir_and_work_tree() {
         &["--git-dir", git_dir.to_str().unwrap(), "status"],
         &outside,
     );
-    assert_ne!(spaced.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&spaced.stderr).contains("LBR-CLI-002"));
+    assert_cli_success(&spaced, "spaced git-dir");
 
     let missing_git = run_libra_command(
         &[
@@ -5156,11 +5155,13 @@ fn global_git_dir_and_work_tree() {
             "--work-tree",
             work.to_str().unwrap(),
             "status",
+            "--short",
+            "--no-branch",
         ],
         &outside,
     );
-    assert_ne!(spaced_work.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&spaced_work.stderr).contains("LBR-CLI-002"));
+    assert_cli_success(&spaced_work, "spaced work-tree");
+    assert_eq!(String::from_utf8_lossy(&spaced_work.stdout), "?? w.txt\n");
 }
 
 #[test]

@@ -135,7 +135,7 @@ impl RevisionOrdinalIndex {
     }
 
     /// Ensure the ordinal index for `ref_name` is up to date for `current_tip`
-    /// on a [`GitStore`] backend handle (fast-forward append or full rebuild).
+    /// on a [`crate::storage::GitStore`] backend handle (fast-forward append or full rebuild).
     pub async fn ensure_fresh_with_store(
         store: &dyn crate::storage::GitStore,
         ref_name: &str,
@@ -201,7 +201,7 @@ impl RevisionOrdinalIndex {
     }
 
     /// Full deterministic rebuild of the ordinal index for `ref_name` on a
-    /// [`GitStore`] backend handle.
+    /// [`crate::storage::GitStore`] backend handle.
     pub async fn rebuild_with_store(
         store: &dyn crate::storage::GitStore,
         ref_name: &str,

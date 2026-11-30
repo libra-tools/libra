@@ -2354,7 +2354,7 @@ fn test_reset_clears_merge_state_matrix() {
         let p = repo.path();
         assert_eq!(
             run_libra_command(&["merge", "feature"], p).status.code(),
-            Some(128),
+            Some(1),
             "{row} merge conflicts"
         );
         assert!(
@@ -2385,7 +2385,7 @@ fn test_reset_clears_merge_state_matrix() {
     let p = repo.path();
     assert_eq!(
         run_libra_command(&["merge", "feature"], p).status.code(),
-        Some(128),
+        Some(1),
         "pathspec merge conflicts"
     );
     assert_cli_success(
@@ -2417,7 +2417,7 @@ fn test_reset_merge_autostash_promotion_failure_keeps_state() {
         run_libra_command(&["merge", "feature", "--autostash"], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "autostash merge conflicts"
     );
     assert!(p.join(".libra/merge-state.json").exists());

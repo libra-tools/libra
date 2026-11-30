@@ -988,7 +988,8 @@ mod rb29b_ast_audit {
     use syn::{parse::Parse, spanned::Spanned, visit::Visit};
 
     /// Explicitly exempt files per Requirement #5 / RB-29b:
-    /// 3 external read-only SQLite parsers + 3 forbidden-to-modify files.
+    /// 3 external read-only SQLite parsers + 3 forbidden-to-modify files +
+    /// managed cloud logical SQLite snapshot materializer (restores SQLite `libra.db`/`capture.db`).
     const EXEMPT_FILES: &[&str] = &[
         "src/internal/ai/capture/store.rs",
         "src/internal/ai/capture/detach.rs",
@@ -996,6 +997,7 @@ mod rb29b_ast_audit {
         "src/internal/ai/observed_agents/codex_index.rs",
         "src/internal/ai/observed_agents/builtin/hermes.rs",
         "src/utils/shared_perm.rs",
+        "src/command/cloud/managed_restore.rs",
     ];
 
     /// Direct SQLite/SeaORM database opener function names (unqualified or final segment).

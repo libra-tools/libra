@@ -1717,6 +1717,7 @@ pub(crate) fn apply_section_content(
 /// Rename sections contribute BOTH sides (the source is deleted); copy
 /// sections contribute the destination.
 pub(crate) fn patch_targets(patch_text: &str, strip: u32) -> Result<Vec<String>, String> {
+    let workdir = util::try_working_dir().unwrap_or_else(|_| std::env::temp_dir());
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |target: String| {
@@ -1727,20 +1728,20 @@ pub(crate) fn patch_targets(patch_text: &str, strip: u32) -> Result<Vec<String>,
     for section in split_file_patches(patch_text) {
         let headers = parse_section_headers(&section, strip)?;
         if let (Some(from), Some(to)) = headers.rename_pair() {
-            resolve_safe(&from, &util::working_dir())?;
-            resolve_safe(&to, &util::working_dir())?;
+            resolve_safe(&from, &workdir)?;
+            resolve_safe(&to, &workdir)?;
             push(from);
             push(to);
             continue;
         }
         if let (Some(from), Some(to)) = headers.copy_pair() {
-            resolve_safe(&from, &util::working_dir())?;
-            resolve_safe(&to, &util::working_dir())?;
+            resolve_safe(&from, &workdir)?;
+            resolve_safe(&to, &workdir)?;
             push(to);
             continue;
         }
         let target = headers.single_target(&section, strip)?;
-        resolve_safe(&target, &util::working_dir())?;
+        resolve_safe(&target, &workdir)?;
         push(target);
     }
     Ok(targets)

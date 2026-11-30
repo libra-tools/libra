@@ -2423,7 +2423,7 @@ fn test_stash_message_format_matrix() {
         "S6 dirty add",
     );
     let merge = run_libra_command(&["merge", "feature", "--autostash"], root);
-    assert_eq!(merge.status.code(), Some(128), "S6 conflict");
+    assert_eq!(merge.status.code(), Some(1), "S6 conflict");
     let sidecar: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(root.join(".libra/merge-autostash.json")).expect("sidecar"),
     )
