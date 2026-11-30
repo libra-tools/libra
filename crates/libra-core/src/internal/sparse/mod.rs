@@ -657,6 +657,7 @@ mod tests {
     /// corrupted/tampered store, and it must NOT degrade to a no-op
     /// "everything in view" verdict. The tolerant display path (`load`)
     /// still degrades.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn try_load_fails_closed_on_missing_tables() {

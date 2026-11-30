@@ -953,16 +953,28 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn each_scope_projects_its_own_rebase_head() {
-        use sea_orm::{ConnectionTrait, Statement};
-
         let repo = tempfile::tempdir().expect("repo");
         let _cd = crate::utils::test::ChangeDirGuard::new(repo.path());
         crate::utils::test::setup_with_new_libra_in(repo.path()).await;
         register_linked_worktree(repo.path(), "wt-rebase");
 
-        let db = crate::internal::worktree_scope::request_db()
+        let state_store = crate::storage::runtime::open_current_git_state_store_read_write()
             .await
-            .expect("repository db");
+            .expect("repository git state store");
+        let make_record =
+            |scope_key: &str, stopped: Option<&str>| crate::storage::RebaseStateRecord {
+                worktree_id: scope_key.to_string(),
+                head_name: "main".to_string(),
+                onto: "3333333333333333333333333333333333333333".to_string(),
+                orig_head: "4444444444444444444444444444444444444444".to_string(),
+                current_head: "5555555555555555555555555555555555555555".to_string(),
+                todo: String::new(),
+                todo_actions: String::new(),
+                done: String::new(),
+                stopped_sha: stopped.map(str::to_string),
+                autosquash: false,
+                empty_mode: "drop".to_string(),
+            };
         for (scope_key, stopped) in [
             ("", Some("1111111111111111111111111111111111111111")),
             (
@@ -970,17 +982,10 @@ mod tests {
                 Some("2222222222222222222222222222222222222222"),
             ),
         ] {
-            db.execute_raw(Statement::from_sql_and_values(
-                sea_orm::DatabaseBackend::Sqlite,
-                "INSERT INTO rebase_state (worktree_id, head_name, onto, orig_head, \
-                 current_head, todo, done, stopped_sha) VALUES (?, 'main', \
-                 '3333333333333333333333333333333333333333', \
-                 '4444444444444444444444444444444444444444', \
-                 '5555555555555555555555555555555555555555', '', '', ?)",
-                [scope_key.into(), stopped.into()],
-            ))
-            .await
-            .expect("seed a stopped rebase");
+            state_store
+                .put_rebase_state(&make_record(scope_key, stopped))
+                .await
+                .expect("seed a stopped rebase");
         }
 
         // Pin the LINKED scope, then ask MAIN: a projection reading the pin
@@ -1009,12 +1014,10 @@ mod tests {
         );
 
         // A rebase in progress that has NOT stopped defines no REBASE_HEAD.
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Sqlite,
-            "UPDATE rebase_state SET stopped_sha = NULL WHERE worktree_id = ''".to_string(),
-        ))
-        .await
-        .expect("clear main's stop point");
+        state_store
+            .put_rebase_state(&make_record("", None))
+            .await
+            .expect("clear main's stop point");
         assert!(
             WorktreePseudoRefs::new(WorktreeScope::Main)
                 .resolve(PseudoRef::RebaseHead)

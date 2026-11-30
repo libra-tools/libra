@@ -1291,9 +1291,11 @@ async fn test_for_each_ref_sort_creatordate_uses_tagger_date_for_annotated_tags(
 async fn test_for_each_ref_sort_peels_nested_annotated_tags() {
     use libra::{
         command::for_each_ref::MAX_TAG_PEEL_DEPTH,
-        internal::{db::get_db_conn_instance, model::reference},
+        storage::{
+            git_store::{RefKey, RefTarget},
+            runtime::open_git_store_read_write,
+        },
     };
-    use sea_orm::{ActiveModelTrait, Set};
 
     let temp = tempdir().unwrap();
     test::setup_with_new_libra_in(temp.path()).await;
@@ -1366,16 +1368,20 @@ async fn test_for_each_ref_sort_peels_nested_annotated_tags() {
     }
     // `target` is the outermost tag; peeling it requires MAX_TAG_PEEL_DEPTH
     // dereferences to reach c1.
-    let db = get_db_conn_instance().await;
-    reference::ActiveModel {
-        name: Set(Some("refs/tags/outer".to_string())),
-        kind: Set(reference::ConfigKind::Tag),
-        commit: Set(Some(target.to_string())),
-        ..Default::default()
-    }
-    .insert(&db)
-    .await
-    .expect("register refs/tags/outer");
+    let store = open_git_store_read_write(&p.join(".libra"))
+        .await
+        .expect("open git store");
+    store
+        .update_ref_cas(
+            &RefKey::Tag {
+                name: "refs/tags/outer".to_string(),
+            },
+            None,
+            Some(&RefTarget::Direct(target.to_string())),
+            &[],
+        )
+        .await
+        .expect("register refs/tags/outer");
 
     let order = |args: &[&str]| -> Vec<String> {
         let mut full = vec!["for-each-ref", "--format=%(refname:short)"];
@@ -1777,8 +1783,10 @@ fn test_for_each_ref_deref_objecttype_and_objectsize_atoms() {
 #[tokio::test]
 #[serial(hash_kind, cwd)]
 async fn test_for_each_ref_deref_size_errors_on_broken_tag_chain() {
-    use libra::internal::{db::get_db_conn_instance, model::reference};
-    use sea_orm::{ActiveModelTrait, Set};
+    use libra::storage::{
+        git_store::{RefKey, RefTarget},
+        runtime::open_git_store_read_write,
+    };
 
     let temp = tempdir().unwrap();
     test::setup_with_new_libra_in(temp.path()).await;
@@ -1843,16 +1851,20 @@ async fn test_for_each_ref_deref_size_errors_on_broken_tag_chain() {
     );
     save_object(&outer, &outer.id).expect("save outer tag");
 
-    let db = get_db_conn_instance().await;
-    reference::ActiveModel {
-        name: Set(Some("refs/tags/outer".to_string())),
-        kind: Set(reference::ConfigKind::Tag),
-        commit: Set(Some(outer.id.to_string())),
-        ..Default::default()
-    }
-    .insert(&db)
-    .await
-    .expect("register refs/tags/outer");
+    let store = open_git_store_read_write(&p.join(".libra"))
+        .await
+        .expect("open git store");
+    store
+        .update_ref_cas(
+            &RefKey::Tag {
+                name: "refs/tags/outer".to_string(),
+            },
+            None,
+            Some(&RefTarget::Direct(outer.id.to_string())),
+            &[],
+        )
+        .await
+        .expect("register refs/tags/outer");
 
     // Remove the intermediate tag object: outer still loads (so the ref lists as
     // a tag), but peeling it must read `inner`, which is now gone.
@@ -2926,6 +2938,7 @@ async fn test_for_each_ref_worktreepath_across_worktrees() {
 }
 
 // issues/541 URM-04: a corrupt cached remote HEAD is a contextual error, not a panic.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn urm04_corrupt_remote_head_error() {
     use sea_orm::{ConnectionTrait, Database, Statement};

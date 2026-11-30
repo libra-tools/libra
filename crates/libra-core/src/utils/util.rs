@@ -2740,9 +2740,19 @@ fn peel_object_to_type_typed(
     expected: Option<ObjectType>,
     display_name: &str,
 ) -> Result<ObjectHash, CommitBaseError> {
+    let (end, _) = peel_object_to_type_with_chain_typed(object_id, expected, display_name)?;
+    Ok(end)
+}
+
+fn peel_object_to_type_with_chain_typed(
+    object_id: ObjectHash,
+    expected: Option<ObjectType>,
+    display_name: &str,
+) -> Result<(ObjectHash, Vec<ObjectHash>), CommitBaseError> {
     let storage = objects_storage()?;
     let mut current = ensure_hash_kind(object_id, display_name, false)?;
     let mut seen = HashSet::new();
+    let mut chain = Vec::new();
     // Whether the peel walked through at least one annotated tag: a type
     // mismatch is then the TAG's fault, and the error names it so users see
     // which object to fix (e.g. `rev-list <tag>` where the tag targets a
@@ -2756,25 +2766,36 @@ fn peel_object_to_type_typed(
             )));
         }
         let current_type = object_type_typed(&storage, &current, display_name)?;
+        chain.push(current);
         match expected {
-            Some(ObjectType::Commit) if current_type == ObjectType::Commit => return Ok(current),
-            Some(ObjectType::Tree) if current_type == ObjectType::Tree => return Ok(current),
-            Some(ObjectType::Blob) if current_type == ObjectType::Blob => return Ok(current),
-            Some(ObjectType::Tag) if current_type == ObjectType::Tag => return Ok(current),
-            Some(expected_type) if expected_type == current_type => return Ok(current),
-            None if current_type != ObjectType::Tag => return Ok(current),
+            Some(ObjectType::Commit) if current_type == ObjectType::Commit => {
+                return Ok((current, chain));
+            }
+            Some(ObjectType::Tree) if current_type == ObjectType::Tree => {
+                return Ok((current, chain));
+            }
+            Some(ObjectType::Blob) if current_type == ObjectType::Blob => {
+                return Ok((current, chain));
+            }
+            Some(ObjectType::Tag) if current_type == ObjectType::Tag => {
+                return Ok((current, chain));
+            }
+            Some(expected_type) if expected_type == current_type => return Ok((current, chain)),
+            None if current_type != ObjectType::Tag => return Ok((current, chain)),
             Some(ObjectType::Tree) if current_type == ObjectType::Commit => {
                 let commit: Commit = load_object(&current).map_err(|error| {
                     CommitBaseError::classify_storage_failure(format!(
                         "failed to load commit {current} while resolving '{display_name}': {error}"
                     ))
                 })?;
-                return validate_referenced_object(
+                let tree_id = validate_referenced_object(
                     &storage,
                     commit.tree_id,
                     display_name,
                     Some(ObjectType::Tree),
-                );
+                )?;
+                chain.push(tree_id);
+                return Ok((tree_id, chain));
             }
             _ if current_type == ObjectType::Tag => {
                 peeled_through_tag = true;
@@ -2791,7 +2812,7 @@ fn peel_object_to_type_typed(
                      {expected_type}{tag_detail}"
                 )));
             }
-            None => return Ok(current),
+            None => return Ok((current, chain)),
         }
     }
 }
@@ -3427,11 +3448,29 @@ pub async fn get_commit_base_typed(name: &str) -> Result<ObjectHash, CommitBaseE
 }
 
 /// Peel `object_id` through any chain of annotated tags to the first non-tag
-/// object and report that object's type.
+/// Follow any chain of annotated tag objects starting at `object_id` through
+/// the first non-tag object, returning every visited object ID in order (from
+/// `object_id` through the first non-tag object inclusive).
 ///
-/// Delegates to the shared peel loop (including its cycle detection), so a
-/// nested tag — a tag of a tag of a commit — peels exactly like
-/// `rev-parse <tag>^{}`. A non-tag object is returned unchanged. A missing
+/// Delegates to the shared peel loop (including its cycle detection). A non-tag
+/// object returns a single-element vector containing itself. A missing
+/// intermediate object or a tag cycle is reported as
+/// [`CommitBaseError::CorruptReference`]; an unreadable object store as
+/// [`CommitBaseError::ReadFailure`].
+pub fn peel_chain_typed(
+    object_id: ObjectHash,
+    display_name: &str,
+) -> Result<Vec<ObjectHash>, CommitBaseError> {
+    let (_, chain) = peel_object_to_type_with_chain_typed(object_id, None, display_name)?;
+    Ok(chain)
+}
+
+/// Follow any chain of annotated tag objects starting at `object_id` to the
+/// first non-tag object and report that object's type.
+///
+/// Delegates to [`peel_chain_typed`] (the shared peel loop, including its cycle
+/// detection), so a nested tag — a tag of a tag of a commit — peels exactly
+/// like `rev-parse <tag>^{}`. A non-tag object is returned unchanged. A missing
 /// intermediate object or a tag cycle is reported as
 /// [`CommitBaseError::CorruptReference`]; an unreadable object store as
 /// [`CommitBaseError::ReadFailure`].
@@ -3439,7 +3478,10 @@ pub fn peel_to_non_tag_typed(
     object_id: ObjectHash,
     display_name: &str,
 ) -> Result<(ObjectHash, ObjectType), CommitBaseError> {
-    let end = peel_object_to_type_typed(object_id, None, display_name)?;
+    let chain = peel_chain_typed(object_id, display_name)?;
+    let end = *chain.last().ok_or_else(|| {
+        CommitBaseError::CorruptReference(format!("empty peel chain for '{display_name}'"))
+    })?;
     let end_type = object_type_typed(&objects_storage()?, &end, display_name)?;
     Ok((end, end_type))
 }
@@ -5951,6 +5993,65 @@ mod test {
         );
         assert_eq!(candidates_json[1]["type"], "blob");
         assert_eq!(candidates_json[1]["abbrev"], "1f2ae0c");
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn peel_chain_typed_lists_each_object() {
+        use git_internal::internal::object::{
+            blob::Blob,
+            signature::Signature,
+            tag::Tag as GitTag,
+            tree::{Tree, TreeItem, TreeItemMode},
+        };
+
+        let repo = tempdir().expect("create temp repo");
+        test::setup_with_new_libra_in(repo.path()).await;
+        let _guard = test::ChangeDirGuard::new(repo.path());
+
+        let blob = Blob::from_content("hello\n");
+        crate::internal::object_io::save_object(&blob, &blob.id).expect("save blob");
+        let tree = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            blob.id,
+            "f".to_string(),
+        )])
+        .expect("tree with one blob");
+        crate::internal::object_io::save_object(&tree, &tree.id).expect("save tree");
+        let commit = Commit::from_tree_id(tree.id, vec![], "commit msg");
+        crate::internal::object_io::save_object(&commit, &commit.id).expect("save commit");
+
+        let sig = Signature::new(
+            git_internal::internal::object::signature::SignatureType::Tagger,
+            "T".to_string(),
+            "t@e".to_string(),
+        );
+        let inner = GitTag::new(
+            commit.id,
+            ObjectType::Commit,
+            "inner".to_string(),
+            sig.clone(),
+            "inner msg\n".to_string(),
+        );
+        crate::internal::object_io::save_object(&inner, &inner.id).expect("save inner tag");
+
+        let outer = GitTag::new(
+            inner.id,
+            ObjectType::Tag,
+            "outer".to_string(),
+            sig,
+            "outer msg\n".to_string(),
+        );
+        crate::internal::object_io::save_object(&outer, &outer.id).expect("save outer tag");
+
+        assert_eq!(
+            peel_chain_typed(outer.id, "outer").expect("peel nested tag chain"),
+            vec![outer.id, inner.id, commit.id]
+        );
+        assert_eq!(
+            peel_chain_typed(commit.id, "commit").expect("peel commit directly"),
+            vec![commit.id]
+        );
     }
 }
 

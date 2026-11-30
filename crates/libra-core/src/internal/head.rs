@@ -376,12 +376,28 @@ impl Head {
             .get_ref(&key)
             .await
             .map_err(|err| BranchStoreError::Query(err.to_string()))?
-            .ok_or_else(|| BranchStoreError::Corrupt {
-                name: "HEAD".to_string(),
-                detail: format!(
-                    "HEAD reference is missing from storage for worktree '{}'; restore this worktree's HEAD reference before retrying",
-                    scope.worktree_id().unwrap_or("main")
-                ),
+            .ok_or_else(|| {
+                let detail = match scope.worktree_id() {
+                    Some(id)
+                        if crate::internal::worktree_registry::registry_knows_linked_worktree(
+                            id,
+                        ) == Some(false) =>
+                    {
+                        format!(
+                            "this linked worktree's identity '{id}' is not in the worktree registry, so \
+                             it has no HEAD of its own — run `libra worktree repair --confirm` from \
+                             the main worktree to restore it"
+                        )
+                    }
+                    _ => format!(
+                        "HEAD reference is missing from storage for worktree '{}'; restore this worktree's HEAD reference before retrying",
+                        scope.worktree_id().unwrap_or("main")
+                    ),
+                };
+                BranchStoreError::Corrupt {
+                    name: "HEAD".to_string(),
+                    detail,
+                }
             })?;
         match target {
             crate::storage::RefTarget::Symbolic(name) => {
@@ -1240,8 +1256,11 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::utils::test::{self, ChangeDirGuard};
+    #[cfg(feature = "storage-sqlite")]
+    use crate::utils::test;
+    use crate::utils::test::ChangeDirGuard;
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn current_commit_result_with_conn_returns_corrupt_when_head_row_missing() {
@@ -1267,6 +1286,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn current_commit_result_with_conn_returns_corrupt_for_invalid_detached_hash() {
@@ -1305,6 +1325,7 @@ mod tests {
     /// behavior of the lossy `remote_current_with_conn` (which returned
     /// `Option::None`) and lets callers cleanly distinguish "no remote HEAD
     /// recorded" from "remote HEAD is corrupt".
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn remote_current_result_with_conn_returns_none_for_unknown_remote() {
@@ -1328,6 +1349,7 @@ mod tests {
     /// `remote_current_with_conn` would panic via `crate::internal::object_format::parse_repo_oid(...).unwrap()`.
     /// The error message names the canonical refspec
     /// (`refs/remotes/<remote>/HEAD`) so operators can locate the bad row.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn remote_current_result_with_conn_returns_corrupt_for_invalid_detached_hash() {
@@ -1367,6 +1389,7 @@ mod tests {
     /// `Err(BranchStoreError::Corrupt { .. })`. This pins the panic
     /// message contract so a future refactor of the Result-returning
     /// helper cannot silently drift the lossy variant's diagnostic output.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     #[should_panic(expected = "HEAD row in reference table is corrupt")]
@@ -1393,6 +1416,7 @@ mod tests {
     /// `BranchStoreError::Corrupt { .. }`. Insert a detached remote HEAD
     /// row whose stored commit hash is unparseable, then call the lossy
     /// variant.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     #[should_panic(expected = "remote HEAD row in reference table is corrupt")]

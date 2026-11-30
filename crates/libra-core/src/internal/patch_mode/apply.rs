@@ -111,10 +111,13 @@ pub fn apply_selected_hunks_to_blob(
     }
 
     let (mut lines, ends_with_nl, crlf) = split_file(old_bytes);
+    let mut line_delta: isize = 0;
     for hunk in &selected {
-        apply_one_hunk(&mut lines, hunk).map_err(|detail| PatchApplyError::HunkDoesNotApply {
-            path: file.path.clone(),
-            detail,
+        line_delta += apply_one_hunk(&mut lines, hunk, line_delta).map_err(|detail| {
+            PatchApplyError::HunkDoesNotApply {
+                path: file.path.clone(),
+                detail,
+            }
         })?;
     }
     let mut bytes = join_file(&lines, ends_with_nl, crlf, last_no_newline(&file.hunks));
@@ -227,13 +230,22 @@ fn join_file(lines: &[String], ends_with_nl: bool, crlf: bool, force_no_nl: bool
     out.into_bytes()
 }
 
-fn apply_one_hunk(lines: &mut Vec<String>, hunk: &Hunk) -> Result<(), String> {
+fn apply_one_hunk(
+    lines: &mut Vec<String>,
+    hunk: &Hunk,
+    line_delta: isize,
+) -> Result<isize, String> {
     if hunk.old_lines == 0 {
-        let insert_at = if hunk.old_start == 0 {
+        let base_insert = if hunk.old_start == 0 {
             0
         } else {
             hunk.old_start
         };
+        let insert_signed = base_insert as isize + line_delta;
+        if insert_signed < 0 {
+            return Err(format!("insert at {insert_signed} before BOF"));
+        }
+        let insert_at = insert_signed as usize;
         let new_lines = postimage(hunk);
         if insert_at > lines.len() {
             return Err(format!(
@@ -242,13 +254,21 @@ fn apply_one_hunk(lines: &mut Vec<String>, hunk: &Hunk) -> Result<(), String> {
                 lines.len()
             ));
         }
+        let added = new_lines.len() as isize;
         for (offset, line) in new_lines.into_iter().enumerate() {
             lines.insert(insert_at + offset, line);
         }
-        return Ok(());
+        return Ok(added);
     }
 
-    let start = hunk.old_start.saturating_sub(1);
+    let start_signed = hunk.old_start.saturating_sub(1) as isize + line_delta;
+    if start_signed < 0 {
+        return Err(format!(
+            "hunk -{},{} starts before BOF ({start_signed})",
+            hunk.old_start, hunk.old_lines
+        ));
+    }
+    let start = start_signed as usize;
     let expected = preimage(hunk);
     if start + expected.len() > lines.len() {
         return Err(format!(
@@ -268,8 +288,9 @@ fn apply_one_hunk(lines: &mut Vec<String>, hunk: &Hunk) -> Result<(), String> {
         }
     }
     let new_lines = postimage(hunk);
+    let delta = new_lines.len() as isize - expected.len() as isize;
     lines.splice(start..start + expected.len(), new_lines);
-    Ok(())
+    Ok(delta)
 }
 
 fn preimage(hunk: &Hunk) -> Vec<String> {

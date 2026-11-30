@@ -152,10 +152,18 @@ pub struct DiffIndexArgs {
 #[command(after_help = DIFF_FILES_EXAMPLES)]
 pub struct DiffFilesArgs {
     /// Emit a patch instead of the default raw record.
-    #[clap(short = 'p', long = "patch")]
+    #[clap(
+        short = 'p',
+        long = "patch",
+        overrides_with_all = ["patch", "no_patch"]
+    )]
     pub patch: bool,
     /// Suppress the diff body (raw/patch) entirely.
-    #[clap(short = 's', long = "no-patch")]
+    #[clap(
+        short = 's',
+        long = "no-patch",
+        overrides_with_all = ["patch", "no_patch"]
+    )]
     pub no_patch: bool,
     /// Force the raw record (the default when no output-mode flag is given).
     #[clap(long = "raw")]

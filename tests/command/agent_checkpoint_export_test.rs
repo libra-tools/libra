@@ -4,6 +4,8 @@
 //! (`LBR-AGENT-013`), and every raw access (grant or deny) appends one
 //! append-only `agent_audit_log` row.
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use git_internal::{

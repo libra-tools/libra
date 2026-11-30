@@ -1,6 +1,6 @@
 //! M5 / DR-06 end-to-end subagent content capture.
 
-#![cfg(unix)]
+#![cfg(all(unix, feature = "storage-sqlite"))]
 
 use std::{
     io::Write,

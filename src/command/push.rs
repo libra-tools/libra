@@ -80,6 +80,7 @@ EXAMPLES:
                                         Push multiple refspecs in one request
     libra push origin :feature          Delete the remote feature branch
     libra push -d origin feature        Delete the remote feature branch (short form)
+    libra push --all origin             Push all local branches to origin
     libra push --tags origin            Push local tags
     libra push --mirror --dry-run origin
                                         Preview a mirror sync without writing
@@ -168,12 +169,16 @@ pub struct PushArgs {
     #[clap(long, short = 'n')]
     pub dry_run: bool,
 
+    /// Push all local branches under refs/heads/* (alias: --branches)
+    #[clap(long = "all", visible_alias = "branches", overrides_with = "all")]
+    pub all: bool,
+
     /// Push all local tag refs under refs/tags/*
-    #[clap(long, requires("repository"))]
+    #[clap(long)]
     pub tags: bool,
 
     /// Mirror all local refs/heads/* and refs/tags/* to the remote, deleting remote-only refs
-    #[clap(long, requires("repository"))]
+    #[clap(long)]
     pub mirror: bool,
 
     /// Bypass the `pre-push` hook. Accepted for Git parity and is a no-op:
@@ -209,6 +214,7 @@ impl PushArgs {
             signed: false,
             porcelain: false,
             dry_run: false,
+            all: false,
             tags: false,
             mirror: false,
             no_verify: false,
@@ -263,6 +269,9 @@ pub enum PushError {
 
     #[error("{0}")]
     InvalidArguments(String),
+
+    #[error("{0}")]
+    IncompatibleOptions(String),
 
     #[error("source ref '{0}' not found")]
     SourceRefNotFound(String),
@@ -458,6 +467,8 @@ impl From<PushError> for CliError {
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("use '<name>' or '<src>:<dst>'"),
             PushError::InvalidArguments(..) => CliError::command_usage(error.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+            PushError::IncompatibleOptions(..) => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
             PushError::SourceRefNotFound(..) => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidTarget)
@@ -919,6 +930,7 @@ pub async fn execute(args: PushArgs) {
 /// cannot be read, or upstream config cannot be written.
 pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()> {
     let mut args = args;
+    validate_ref_set_selectors(&args).map_err(CliError::from)?;
     // `-d`/`--delete`: rewrite each positional REFSPEC into a `:<ref>` deletion
     // request, reusing the existing deletion path.
     args.refspecs = apply_delete_flag(
@@ -931,8 +943,9 @@ pub async fn execute_safe(args: PushArgs, output: &OutputConfig) -> CliResult<()
     .map_err(CliError::from)?;
 
     // `remote.<name>.push` supplies the refspecs for a repository-only push;
-    // explicit command-line refspecs (or `--tags`/`--mirror`) win outright.
+    // explicit command-line refspecs (or `--all`/`--tags`/`--mirror`) win outright.
     if args.refspecs.is_empty()
+        && !args.all
         && !args.tags
         && !args.mirror
         && let Some(repository) = args.repository.clone()
@@ -1015,18 +1028,63 @@ async fn configured_push_refspecs(remote: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Enforce Git's `--all`/`--branches` mutual-exclusion rules before repository
+/// resolution or `--delete` rewriting (issues/531 ADR-PS-02):
+/// - Combining `--all`/`--branches` with any of `--delete`, `--tags`, `--mirror`
+///   formats Git's `die_for_incompatible_opt4` message in fixed option order.
+/// - Combining `--all`/`--branches` with positional refspecs reports
+///   `--all can't be combined with refspecs`.
+fn validate_ref_set_selectors(args: &PushArgs) -> Result<(), PushError> {
+    if !args.all {
+        return Ok(());
+    }
+    let mut active = Vec::with_capacity(4);
+    if args.delete {
+        active.push("--delete");
+    }
+    if args.tags {
+        active.push("--tags");
+    }
+    active.push("--all/--branches");
+    if args.mirror {
+        active.push("--mirror");
+    }
+    if active.len() >= 2 {
+        let msg = match active.as_slice() {
+            [a, b] => format!("options '{a}' and '{b}' cannot be used together"),
+            [a, b, c] => format!("options '{a}', '{b}', and '{c}' cannot be used together"),
+            [a, b, c, d] => {
+                format!("options '{a}', '{b}', '{c}', and '{d}' cannot be used together")
+            }
+            _ => unreachable!("active has at most 4 elements"),
+        };
+        return Err(PushError::IncompatibleOptions(msg));
+    }
+    if !args.refspecs.is_empty() {
+        return Err(PushError::IncompatibleOptions(
+            "--all can't be combined with refspecs".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_push_args(args: &PushArgs) -> Result<(), PushError> {
     if args.repository.is_none() && (!args.refspecs.is_empty() || args.tags || args.mirror) {
         return Err(PushError::InvalidArguments(
             "repository is required when specifying refspecs, --tags, or --mirror".to_string(),
         ));
     }
-    if args.repository.is_some() && args.refspecs.is_empty() && !args.tags && !args.mirror {
+    if args.repository.is_some()
+        && args.refspecs.is_empty()
+        && !args.all
+        && !args.tags
+        && !args.mirror
+    {
         return Err(PushError::InvalidArguments(
             "repository-only push requires a refspec, --tags, or --mirror".to_string(),
         ));
     }
-    if args.set_upstream && (args.refspecs.len() != 1 || args.tags) {
+    if args.set_upstream && (args.refspecs.len() != 1 || args.tags || args.all) {
         return Err(PushError::InvalidArguments(
             "--set-upstream requires exactly one branch refspec".to_string(),
         ));
@@ -1041,7 +1099,7 @@ fn validate_push_args(args: &PushArgs) -> Result<(), PushError> {
 }
 
 async fn validate_local_refspecs(args: &PushArgs, current_branch: &str) -> Result<(), PushError> {
-    if args.mirror {
+    if args.mirror || args.all {
         return Ok(());
     }
 
@@ -1096,6 +1154,7 @@ fn should_fail_remote_config_read() -> bool {
 /// Pure execution entry point. Does NOT render output — returns [`PushOutput`]
 /// on success for the caller to render.
 pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutput, PushError> {
+    validate_ref_set_selectors(&args)?;
     validate_push_args(&args)?;
 
     let current_branch = match Head::current().await {
@@ -1205,7 +1264,16 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         let mut plans = Vec::new();
         let mut seen_remote_refs = HashSet::new();
 
-        if args.refspecs.is_empty() && !args.tags {
+        if args.all {
+            add_all_branch_update_plans(
+                &remote_refs,
+                effective_force,
+                &mut warnings,
+                &mut seen_remote_refs,
+                &mut plans,
+            )
+            .await?;
+        } else if args.refspecs.is_empty() && !args.tags {
             let tracked_ref = ConfigKv::get(&format!("branch.{current_branch}.merge"))
                 .await
                 .ok()
@@ -2416,6 +2484,40 @@ fn add_delete_ref_plan_named(
         new_oid: None,
         local_kind: None,
     });
+    Ok(())
+}
+
+async fn add_all_branch_update_plans(
+    remote_refs: &HashMap<String, String>,
+    force: bool,
+    warnings: &mut Vec<String>,
+    seen_remote_refs: &mut HashSet<String>,
+    plans: &mut Vec<RefUpdatePlan>,
+) -> Result<(), PushError> {
+    let branches = Branch::list_branches_result(None)
+        .await
+        .map_err(|error| PushError::RepoState(error.to_string()))?;
+    let mut normalized = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let full_ref = normalize_branch_ref(&branch.name)?;
+        normalized.push((full_ref, branch.commit));
+    }
+    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+    for (full_ref, oid) in normalized {
+        add_update_ref_plan(
+            ResolvedLocalRef {
+                full_ref: full_ref.clone(),
+                oid,
+                kind: LocalRefKind::Branch,
+            },
+            full_ref,
+            remote_refs,
+            force,
+            warnings,
+            seen_remote_refs,
+            plans,
+        )?;
+    }
     Ok(())
 }
 
@@ -5510,6 +5612,7 @@ mod test {
             signed: false,
             porcelain: false,
             dry_run: false,
+            all: false,
             tags: false,
             mirror: false,
             no_verify: false,

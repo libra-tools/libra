@@ -371,6 +371,7 @@ fn symbolic_ref_remote_head_read_write_delete() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn symbolic_ref_heads_symref_read_write_delete() {
     let repo = tempdir().expect("failed to create repository root");
@@ -455,6 +456,7 @@ fn symbolic_ref_heads_symref_read_write_delete() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn checkout_resolves_a_refs_heads_symref_twice() {
     let repo = tempdir().expect("failed to create repository root");

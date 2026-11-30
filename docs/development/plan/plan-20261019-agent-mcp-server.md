@@ -3372,7 +3372,7 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`src/command/diff.rs`、`src/command/diff/compare.rs`、`src/internal/ai/agent_bridge/vcs.rs`、`src/internal/ai/mcp_server/tools/mod.rs`、`tests/command/diff_test.rs`、`tests/agent_mcp_exec_test.rs` 已落地；7/7 卡片 VER（4/4 `command::diff::tests::bounded_*`、1/1 `diff_test::cli_rename_detection_unchanged`、2/2 `agent_mcp_exec_test`）与 `agent_mcp_conformance_test` 全绿）
 
 **Description:** 自 MC-29 拆出。新增只供 MCP 使用的有界服务端 diff 入口：`src/command/diff.rs::run_diff_for_service_bounded` 与 `agent_bridge/vcs.rs::diff_data_bounded`（bridge 原 `diff_data`、`run_diff_for_service` 与 CLI 不变）。有界入口对每个文件**在分配/读取正文之前**做尺寸预检：index/HEAD 侧用 MC-32 的 `object_size`（delta 感知、不重建对象），工作树侧用 MC-36 的 `read_worktree_blob_bytes_bounded`（单一句柄、读取中强制上限、符号链接语义不变；LFS 经 MC-39），新旧两侧之和超过 1 MiB 即不读取（或停止读取）正文、记 `patch_omitted = true`、`omitted_reason = "too_large"`；有界入口同时接受可选的已捕获快照（MC-27 的 staged 快照路径经此入口，见 MC-27）；读取后新旧行数之和超过 10 000 同样省略。全局收集预算由 MC-37 承接；有界入口**一律关闭 rename 检测**（无论 `diff.renames` 配置），改名显示为一删一增（文档写明），因此不存在无预算的 rename 后处理。时间上限由 MC-29 的读子进程强制终止保证。唯一行为轴：「MCP diff 资源上限」。
 
@@ -3388,23 +3388,23 @@ ER-01 至 ER-14 按模板原文对本计划全部任务生效（见 [`plan-templ
 
 **Acceptance criteria:**
 
-- [ ] AC-1 单元门：有界入口对一个 2 MiB 的工作树文件（单文件上限 1 MiB）记 `patch_omitted = true`。
-- [ ] AC-2 单元门：有界入口对一个 2 MiB 的已暂存 blob（以 pack delta 存储）记 `patch_omitted = true`。
-- [ ] AC-3 单元门：一个 < 1 MiB 但新旧行数之和为 50 000 的文件在有界入口下 `patch_omitted` 为 `true`。
-- [ ] AC-4 配置 `diff.renames = true` 且暂存一次改名时，有界入口给出一个 `D` 与一个 `A` 条目、没有 `R` 条目。
-- [ ] AC-5 同一配置下 `libra diff --cached --name-status` CLI 仍输出 `R` 行（CLI 不变）。
-- [ ] AC-6 端到端：读 deadline 覆盖为 2 s、经 MC-29 执行器对 400 个各改动 5 000 行的文件运行有界 diff，调用在 5 s 内得到 `LBR-AGENT-036`。
-- [ ] AC-7 SHA-256 仓库中经 MC-29 执行器运行的有界 diff 成功，patch 含暂存改动的新增行。
+- [x] AC-1 单元门：有界入口对一个 2 MiB 的工作树文件（单文件上限 1 MiB）记 `patch_omitted = true`。
+- [x] AC-2 单元门：有界入口对一个 2 MiB 的已暂存 blob（以 pack delta 存储）记 `patch_omitted = true`。
+- [x] AC-3 单元门：一个 < 1 MiB 但新旧行数之和为 50 000 的文件在有界入口下 `patch_omitted` 为 `true`。
+- [x] AC-4 配置 `diff.renames = true` 且暂存一次改名时，有界入口给出一个 `D` 与一个 `A` 条目、没有 `R` 条目。
+- [x] AC-5 同一配置下 `libra diff --cached --name-status` CLI 仍输出 `R` 行（CLI 不变）。
+- [x] AC-6 端到端：读 deadline 覆盖为 2 s、经 MC-29 执行器对 400 个各改动 5 000 行的文件运行有界 diff，调用在 5 s 内得到 `LBR-AGENT-036`。
+- [x] AC-7 SHA-256 仓库中经 MC-29 执行器运行的有界 diff 成功，patch 含暂存改动的新增行。
 
 **Verification:**（本卡特有判据，计入 G-03；`--exact` 门按 GC-MC-07 执行）
 
-- [ ] AC-1：`source .env.test && cargo test --lib command::diff::tests::bounded_marks_large_worktree_file_omitted -- --exact`（new）
-- [ ] AC-2：`source .env.test && cargo test --lib command::diff::tests::bounded_marks_large_packed_delta_blob_omitted -- --exact`（new）
-- [ ] AC-3：`source .env.test && cargo test --lib command::diff::tests::bounded_omits_too_many_lines -- --exact`（new）
-- [ ] AC-4：`source .env.test && cargo test --lib command::diff::tests::bounded_disables_rename_detection -- --exact`（new）
-- [ ] AC-5：`source .env.test && cargo test --test command_test command::diff_test::cli_rename_detection_unchanged -- --exact`（new）
-- [ ] AC-6：`source .env.test && cargo test --test agent_mcp_exec_test real_bounded_diff_times_out -- --exact`（new）
-- [ ] AC-7：`source .env.test && cargo test --test agent_mcp_exec_test bounded_diff_works_in_sha256_repo -- --exact`（new）
+- [x] AC-1：`source .env.test && cargo nextest run -p libra --lib -E 'test(=command::diff::tests::bounded_marks_large_worktree_file_omitted)'`（passed）
+- [x] AC-2：`source .env.test && cargo nextest run -p libra --lib -E 'test(=command::diff::tests::bounded_marks_large_packed_delta_blob_omitted)'`（passed）
+- [x] AC-3：`source .env.test && cargo nextest run -p libra --lib -E 'test(=command::diff::tests::bounded_omits_too_many_lines)'`（passed）
+- [x] AC-4：`source .env.test && cargo nextest run -p libra --lib -E 'test(=command::diff::tests::bounded_disables_rename_detection)'`（passed）
+- [x] AC-5：`source .env.test && cargo nextest run --test command_test -E 'test(=command::diff_test::cli_rename_detection_unchanged)'`（passed）
+- [x] AC-6：`source .env.test && cargo nextest run --test agent_mcp_exec_test -E 'test(=real_bounded_diff_times_out)'`（passed）
+- [x] AC-7：`source .env.test && cargo nextest run --test agent_mcp_exec_test -E 'test(=bounded_diff_works_in_sha256_repo)'`（passed）
 
 **Full-suite trigger:** `T-1: GC-02 意义上的共享 diff 与对象读取 helper（CLI、Harness 与 MCP 共用模块）`
 

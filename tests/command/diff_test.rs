@@ -4175,3 +4175,34 @@ fn test_diff_hunk_header_function_context() {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(text.contains("@@ -10,2 +10,2 @@ g"), "{text}");
 }
+
+/// MC-31 AC-5: CLI `diff --cached --name-status` still detects renames when
+/// `diff.renames = true` (bounded MCP diff disabling renames does not alter CLI).
+#[test]
+fn cli_rename_detection_unchanged() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "diff.renames", "true"], p),
+        "enable diff.renames",
+    );
+    fs::write(p.join("old.txt"), "line 1\nline 2\nline 3\nline 4\n").expect("write old.txt");
+    assert_cli_success(&run_libra_command(&["add", "old.txt"], p), "add old.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add old.txt", "--no-verify"], p),
+        "commit old.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["mv", "old.txt", "new.txt"], p),
+        "stage rename",
+    );
+    let out = run_libra_command(&["diff", "--cached", "--name-status"], p);
+    assert_cli_success(&out, "diff --cached --name-status");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| line.starts_with('R')
+            && line.contains("old.txt")
+            && line.contains("new.txt")),
+        "CLI rename detection must remain unchanged:\n{stdout}"
+    );
+}

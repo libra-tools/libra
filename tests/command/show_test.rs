@@ -6,13 +6,16 @@
 use std::{fs, path::PathBuf, process::Command};
 
 use git_internal::internal::object::{commit::Commit, tree::Tree};
+#[cfg(feature = "storage-sqlite")]
+use libra::internal::{db::get_db_conn_instance, model::reference};
 use libra::{
     command::load_object,
-    internal::{db::get_db_conn_instance, head::Head, model::reference},
+    internal::head::Head,
     utils::{
         error::StableErrorCode, object_ext::TreeExt, output::OutputConfig, test::ChangeDirGuard,
     },
 };
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serial_test::serial;
 
@@ -511,6 +514,7 @@ async fn test_show_quiet_stat_succeeds_with_missing_blob_like_human_path() {
         .expect("quiet show --stat should succeed with tree-only validation");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn test_show_json_commit_refs_are_best_effort_on_corrupt_branch_metadata() {

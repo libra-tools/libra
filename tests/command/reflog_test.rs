@@ -5,7 +5,7 @@
 use clap::Parser;
 use libra::{
     command::{commit, reflog},
-    internal::{db::get_db_conn_instance, reflog::Reflog},
+    storage::runtime::open_git_store_read_only,
     utils::output::OutputConfig,
 };
 use serial_test::serial;
@@ -15,8 +15,12 @@ use super::*;
 
 /// Helper: Get the number of reflog entries for HEAD
 async fn count_reflog_entries() -> usize {
-    let db = get_db_conn_instance().await;
-    Reflog::find_all(&db, "HEAD")
+    let storage = libra::utils::util::storage_path();
+    let Ok(store) = open_git_store_read_only(&storage).await else {
+        return 0;
+    };
+    store
+        .list_reflog("HEAD", None, None)
         .await
         .map(|logs| logs.len())
         .unwrap_or(0)

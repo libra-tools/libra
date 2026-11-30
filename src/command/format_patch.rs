@@ -472,6 +472,10 @@ pub struct FormatPatchArgs {
     /// `NNNN-subject`; the `--suffix` is not applied in this mode (matches Git).
     #[arg(long = "numbered-files")]
     pub numbered_files: bool,
+
+    /// Extra mail headers populated from multi-value `format.headers` config.
+    #[arg(skip)]
+    pub(crate) config_headers: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -488,6 +492,9 @@ enum FormatPatchError {
 
     #[error("identity unknown: {0}")]
     IdentityMissing(String),
+
+    #[error("{0}")]
+    IdentityInvalid(String),
 
     #[error("invalid ident line: {0}")]
     InvalidFromIdent(String),
@@ -523,12 +530,9 @@ impl From<FormatPatchError> for CliError {
             FormatPatchError::InvalidCoverMode(_) => {
                 CliError::fatal(err.to_string()).with_stable_code(StableErrorCode::CliInvalidTarget)
             }
-            FormatPatchError::IdentityMissing(_) => CliError::fatal(err.to_string())
-                .with_stable_code(StableErrorCode::CliInvalidTarget)
-                .with_hint(
-                    "run 'libra config user.name \"Your Name\"' and \
-                         'libra config user.email \"you@example.com\"'",
-                ),
+            FormatPatchError::IdentityMissing(_) | FormatPatchError::IdentityInvalid(_) => {
+                CliError::fatal(err.to_string()).with_stable_code(StableErrorCode::CliInvalidTarget)
+            }
             FormatPatchError::OutputWrite { .. } => {
                 CliError::fatal(err.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
             }
@@ -783,8 +787,14 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
     // 3. Build thread Message-ID (used for --thread / --in-reply-to)
     let thread_id = build_thread_id(&args, &commits)?;
 
-    // Resolve the `--from` identity once (shared across all patches).
+    // Resolve the `--from` and `--signoff` identities once (shared across all
+    // patches) before any rendering or output.
     let from_identity = resolve_from_identity(&args).await?;
+    let signoff_identity = if args.signoff {
+        Some(resolve_committer_identity().await?)
+    } else {
+        None
+    };
 
     // 4. Determine numbering
     let total = commits.len();
@@ -809,10 +819,7 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
         // identity when no `--from`/`format.from` overrides it; patches keep
         // their author.
         let cover_committer = if from_identity.is_none() {
-            let (_, identity) = crate::command::commit::create_committer_signature()
-                .await
-                .map_err(|error| FormatPatchError::IdentityMissing(error.to_string()))?;
-            Some((identity.name, identity.email))
+            Some(resolve_committer_identity().await?)
         } else {
             None
         };
@@ -856,6 +863,7 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
             start_num,
             &thread_id,
             from_identity.as_ref(),
+            signoff_identity.as_ref(),
             patch_base_block,
             if !args.cover_letter && total == 1 {
                 interdiff.as_deref()
@@ -1174,6 +1182,7 @@ async fn format_patch_body(
     start_num: usize,
     threading: &Option<Threading>,
     from_identity: Option<&(String, String)>,
+    signoff_identity: Option<&(String, String)>,
     base_block: Option<&str>,
     single_interdiff: Option<&str>,
 ) -> Result<String, CliError> {
@@ -1294,9 +1303,9 @@ async fn format_patch_body(
         out.push_str("Content-Transfer-Encoding: 8bit\n");
     }
 
-    // ---- To: / Cc: (after the MIME block, matching Git's header order) ----
-    let (to, cc) = resolve_recipients(args);
-    push_recipient_headers(&mut out, &to, &cc);
+    // ---- Extra headers & To: / Cc: (after MIME headers, matching Git's order) ----
+    let (extra_headers, to, cc) = resolve_extra_and_recipient_headers(args);
+    push_extra_and_recipient_headers(&mut out, &extra_headers, &to, &cc);
 
     // ---- Blank line: headers -> body ----
     out.push('\n');
@@ -1318,8 +1327,7 @@ async fn format_patch_body(
         message_section.push_str(&body);
         message_section.push('\n');
     }
-    if args.signoff {
-        let (name, email) = resolve_signoff_identity().await?;
+    if let Some((name, email)) = signoff_identity {
         message_section.push_str(&format!("Signed-off-by: {name} <{email}>\n"));
     }
     let notes_block = render_notes_block(&args.notes, &commit.id.to_string()).await?;
@@ -2177,8 +2185,8 @@ fn format_cover_letter(
         out.push_str("Content-Type: text/plain; charset=UTF-8\n");
         out.push_str("Content-Transfer-Encoding: 8bit\n");
     }
-    let (to, cc) = resolve_recipients(args);
-    push_recipient_headers(&mut out, &to, &cc);
+    let (extra_headers, to, cc) = resolve_extra_and_recipient_headers(args);
+    push_extra_and_recipient_headers(&mut out, &extra_headers, &to, &cc);
     out.push('\n');
 
     // Git's `prepare_cover_text` writes the subject placeholder only into the
@@ -3270,6 +3278,7 @@ async fn resolve_format_config(args: &mut FormatPatchArgs) -> Result<(), FormatP
             args.from = Some(Some(trimmed.to_string()));
         }
     }
+    args.config_headers = read_format_config_values("format.headers").await?;
     Ok(())
 }
 
@@ -3285,38 +3294,95 @@ async fn read_format_config(key: &'static str) -> Result<Option<String>, FormatP
     })
 }
 
-/// The recipient lists to emit, after applying `--no-to`/`--no-cc` (which, with
-/// no `format.to`/`format.cc` config to reset, simply suppress the header).
-fn resolve_recipients(args: &FormatPatchArgs) -> (Vec<String>, Vec<String>) {
+async fn read_format_config_values(key: &'static str) -> Result<Vec<String>, FormatPatchError> {
+    crate::internal::config::read_cascaded_config_values_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        key,
+    )
+    .await
+    .map_err(|error| FormatPatchError::ConfigRead {
+        key,
+        detail: format!("{error:#}"),
+    })
+}
+
+/// Remove CR, LF, and all other control characters while preserving ordinary
+/// spaces verbatim (including consecutive spaces). Used for `format.headers`
+/// values so header injection is blocked without collapsing user whitespace.
+fn strip_header_control_chars(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Partition `format.headers` values into non-recipient extra headers plus
+/// folded `To:` / `Cc:` recipient lists, then combine with CLI `--to`/`--cc`
+/// (and `--no-to`/`--no-cc`).
+fn resolve_extra_and_recipient_headers(
+    args: &FormatPatchArgs,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut extra_headers = Vec::new();
+    let mut config_to = Vec::new();
+    let mut config_cc = Vec::new();
+
+    for raw in &args.config_headers {
+        let cleaned = strip_header_control_chars(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.len() >= 3 && cleaned[..3].eq_ignore_ascii_case("to:") {
+            let addr = cleaned[3..].trim();
+            if !addr.is_empty() {
+                config_to.push(addr.to_string());
+            }
+        } else if cleaned.len() >= 3 && cleaned[..3].eq_ignore_ascii_case("cc:") {
+            let addr = cleaned[3..].trim();
+            if !addr.is_empty() {
+                config_cc.push(addr.to_string());
+            }
+        } else {
+            extra_headers.push(cleaned);
+        }
+    }
+
     let to = if args.no_to {
         Vec::new()
     } else {
-        args.to.clone()
+        config_to.extend(args.to.iter().cloned());
+        config_to
     };
     let cc = if args.no_cc {
         Vec::new()
     } else {
-        args.cc.clone()
+        config_cc.extend(args.cc.iter().cloned());
+        config_cc
     };
-    (to, cc)
+    (extra_headers, to, cc)
 }
 
 /// Fold one or more addresses into a single header value, matching `git
 /// format-patch`: addresses are joined with `,` and a 4-space-indented
-/// continuation line. Each value is sanitized (control characters stripped, to
-/// prevent header injection) but NOT RFC2047-encoded — Git passes recipient
-/// addresses through verbatim even under `--encode-email-headers`.
+/// continuation line. Control characters are stripped to prevent header
+/// injection while preserving ordinary spaces and non-ASCII bytes verbatim.
 fn fold_addresses(addresses: &[String]) -> String {
     addresses
         .iter()
-        .map(|addr| sanitize_header_value(addr.trim()))
+        .map(|addr| strip_header_control_chars(addr.trim()))
         .collect::<Vec<_>>()
         .join(",\n    ")
 }
 
-/// Append `To:`/`Cc:` headers (when non-empty). Git emits them after the MIME
-/// header block, so callers add them last among the headers.
-fn push_recipient_headers(out: &mut String, to: &[String], cc: &[String]) {
+/// Append extra `format.headers` lines followed by `To:`/`Cc:` headers (when
+/// non-empty). Git emits them after the MIME header block, so callers add them
+/// last among the headers.
+fn push_extra_and_recipient_headers(
+    out: &mut String,
+    extra: &[String],
+    to: &[String],
+    cc: &[String],
+) {
+    for header in extra {
+        out.push_str(header);
+        out.push('\n');
+    }
     if !to.is_empty() {
         out.push_str(&format!("To: {}\n", fold_addresses(to)));
     }
@@ -3404,39 +3470,81 @@ fn parse_from_ident(ident: &str) -> Result<(String, String), FormatPatchError> {
 }
 
 /// Resolve the `--from` identity: `--from=<ident>` is parsed; bare `--from`
-/// uses the committer's configured identity; absent returns `None` (the commit
-/// author is used unchanged).
+/// uses the committer's identity (Git's committer rules); absent returns `None`
+/// (the commit author is used unchanged).
 async fn resolve_from_identity(
     args: &FormatPatchArgs,
 ) -> Result<Option<(String, String)>, FormatPatchError> {
     match &args.from {
         None => Ok(None),
         Some(Some(ident)) => Ok(Some(parse_from_ident(ident)?)),
-        Some(None) => {
-            // Bare `--from` uses the execution-time committer identity (Git's
-            // GIT_COMMITTER_NAME/GIT_COMMITTER_EMAIL aware resolution), not
-            // `format.from`.
-            let (_, identity) = crate::command::commit::create_committer_signature()
-                .await
-                .map_err(|error| FormatPatchError::IdentityMissing(error.to_string()))?;
-            Ok(Some((identity.name, identity.email)))
-        }
+        Some(None) => Ok(Some(resolve_committer_identity().await?)),
     }
 }
 
-/// Resolve the Signed-off-by identity from `user.name` / `user.email` config.
-/// Returns an error when either key is missing so that `--signoff` never
-/// silently writes a false DCO trailer with a fallback identity.
-async fn resolve_signoff_identity() -> Result<(String, String), FormatPatchError> {
-    let (_, identity) = crate::command::commit::create_committer_signature()
-        .await
-        .map_err(|error| FormatPatchError::IdentityMissing(error.to_string()))?;
-    if identity.name.trim().is_empty() || identity.email.trim().is_empty() {
-        return Err(FormatPatchError::IdentityMissing(
-            "user.name and user.email are not configured".to_string(),
+/// Resolve the committer identity for `format-patch` (`--from`, cover letter
+/// default `From:`, and `--signoff`) following Git's `ident.c` rules (ADR-FP-07):
+/// - Name: `GIT_COMMITTER_NAME` (even if set to empty -> error), else `user.name`.
+/// - Email: `GIT_COMMITTER_EMAIL` (even if set to empty -> `<>`), else `user.email`,
+///   else if `user.useConfigOnly` is not enabled, non-empty `EMAIL`.
+/// - `GIT_AUTHOR_*` is never consulted.
+/// - Libra does not auto-detect system identity; missing name/email returns
+///   `FormatPatchError::IdentityMissing`.
+async fn resolve_committer_identity() -> Result<(String, String), FormatPatchError> {
+    let use_config_only = match read_format_config("user.useConfigOnly").await? {
+        Some(value) => {
+            crate::internal::config::parse_git_config_bool(value.trim()).unwrap_or(false)
+        }
+        None => false,
+    };
+
+    let email = if let Ok(env_email) = std::env::var("GIT_COMMITTER_EMAIL") {
+        Some(env_email.trim().to_string())
+    } else if let Some(cfg_email) = read_format_config("user.email")
+        .await?
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(cfg_email)
+    } else if use_config_only {
+        return Err(FormatPatchError::IdentityInvalid(
+            "no email was given and auto-detection is disabled".to_string(),
         ));
+    } else {
+        std::env::var("EMAIL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+
+    let name = if let Ok(env_name) = std::env::var("GIT_COMMITTER_NAME") {
+        let trimmed = env_name.trim().to_string();
+        if trimmed.is_empty() {
+            let email_display = email.as_deref().unwrap_or("");
+            return Err(FormatPatchError::IdentityInvalid(format!(
+                "empty ident name (for <{email_display}>) not allowed"
+            )));
+        }
+        Some(trimmed)
+    } else {
+        read_format_config("user.name")
+            .await?
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+
+    match (name, email) {
+        (Some(name), Some(email)) => Ok((name, email)),
+        (None, None) => Err(FormatPatchError::IdentityMissing(
+            "user.name and user.email are not configured".to_string(),
+        )),
+        (None, Some(_)) => Err(FormatPatchError::IdentityMissing(
+            "user.name is not configured".to_string(),
+        )),
+        (Some(_), None) => Err(FormatPatchError::IdentityMissing(
+            "user.email is not configured".to_string(),
+        )),
     }
-    Ok((identity.name, identity.email))
 }
 
 #[cfg(test)]

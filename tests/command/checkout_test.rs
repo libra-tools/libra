@@ -1358,32 +1358,39 @@ async fn checkout_b_resolves_bare_remote_start_point_and_sets_tracking() {
     let head = Head::current_commit()
         .await
         .expect("expected committed HEAD");
-    let db = libra::internal::db::get_db_conn_instance().await;
-    use libra::internal::model::reference;
-    use sea_orm::{ActiveModelTrait, Set};
+    use libra::storage::{
+        git_store::{RefKey, RefTarget},
+        runtime::open_git_store_read_write,
+    };
 
     // Cached remote HEAD (symbolic row) and the fully-qualified tracking branch,
     // exactly the shape clone writes.
-    reference::ActiveModel {
-        name: Set(Some("main".to_string())),
-        kind: Set(reference::ConfigKind::Head),
-        commit: Set(Some(head.to_string())),
-        remote: Set(Some("origin".to_string())),
-        ..Default::default()
-    }
-    .insert(&db)
-    .await
-    .expect("failed to insert cached remote HEAD");
-    reference::ActiveModel {
-        name: Set(Some("refs/remotes/origin/main".to_string())),
-        kind: Set(reference::ConfigKind::Branch),
-        commit: Set(Some(head.to_string())),
-        remote: Set(Some("origin".to_string())),
-        ..Default::default()
-    }
-    .insert(&db)
-    .await
-    .expect("failed to insert tracking branch");
+    let store = open_git_store_read_write(&repo_dir.join(".libra"))
+        .await
+        .expect("open git store");
+    store
+        .update_ref_cas(
+            &RefKey::RemoteHead {
+                remote: "origin".to_string(),
+            },
+            None,
+            Some(&RefTarget::Symbolic("main".to_string())),
+            &[],
+        )
+        .await
+        .expect("failed to insert cached remote HEAD");
+    store
+        .update_ref_cas(
+            &RefKey::RemoteBranch {
+                remote: "origin".to_string(),
+                name: "refs/remotes/origin/main".to_string(),
+            },
+            None,
+            Some(&RefTarget::Direct(head.to_string())),
+            &[],
+        )
+        .await
+        .expect("failed to insert tracking branch");
     ConfigKv::set("remote.origin.url", "https://example.com/repo.git", false)
         .await
         .unwrap();
@@ -1795,6 +1802,7 @@ fn checkout_b_triple_dot_merge_base() {
 }
 
 // issues/541 URM-07: remote-HEAD/startpoint query errors must leave no residue.
+#[cfg(feature = "storage-sqlite")]
 fn urm07_sqlite_repo() -> (tempfile::TempDir, String) {
     use std::fs;
     let repo = tempfile::tempdir().unwrap();
@@ -1837,6 +1845,7 @@ fn urm07_sqlite_repo() -> (tempfile::TempDir, String) {
     (repo, oid)
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn urm07_sql(p: &std::path::Path, sql: &str) {
     use sea_orm::{ConnectionTrait, Database, Statement};
     let url = format!(
@@ -1857,6 +1866,7 @@ fn urm07_sql(p: &std::path::Path, sql: &str) {
     });
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn urm07_assert_no_residue(p: &std::path::Path, branch: &str) {
     let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
     let new_ref = format!("refs/heads/{branch}");
@@ -1869,6 +1879,7 @@ fn urm07_assert_no_residue(p: &std::path::Path, branch: &str) {
         "reflog {new_ref} must not exist"
     );
 }
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn urm07_remote_head_query_error_stops_checkout() {
     let (repo, _oid) = urm07_sqlite_repo();
@@ -1886,6 +1897,7 @@ fn urm07_remote_head_query_error_stops_checkout() {
     urm07_assert_no_residue(p, "new");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn urm07_remote_head_query_error_creates_no_branch() {
     let (repo, _oid) = urm07_sqlite_repo();
@@ -1911,6 +1923,7 @@ fn urm07_remote_head_query_error_creates_no_branch() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn urm07_remote_head_query_error_no_reflog() {
     let (repo, _oid) = urm07_sqlite_repo();
@@ -1928,6 +1941,7 @@ fn urm07_remote_head_query_error_no_reflog() {
     urm07_assert_no_residue(p, "new");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn urm07_remote_branch_ref_query_error_no_residue() {
     let (repo, _oid) = urm07_sqlite_repo();
@@ -1943,6 +1957,7 @@ fn urm07_remote_branch_ref_query_error_no_residue() {
     urm07_assert_no_residue(p, "new");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn urm07_remote_branch_short_query_error_no_residue() {
     let (repo, _oid) = urm07_sqlite_repo();

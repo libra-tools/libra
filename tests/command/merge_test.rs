@@ -1160,7 +1160,7 @@ async fn test_merge_diverged_branch_creates_two_parent_commit() {
     );
     let (message, _) = parse_commit_msg(&commit.message);
     assert!(
-        message.starts_with("Merge branch2 into branch1"),
+        message.starts_with("Merge branch 'branch2'"),
         "merge commit must retain its generated message, got: {}",
         commit.message
     );
@@ -2120,7 +2120,7 @@ async fn test_merge_continue_after_resolving_conflict_creates_two_parent_commit(
     assert_eq!(commit.parent_commit_ids.len(), 2);
     let (message, _) = parse_commit_msg(&commit.message);
     assert!(
-        message.starts_with("Merge feature"),
+        message.starts_with("Merge branch 'feature'"),
         "merge --continue must retain its generated message, got: {}",
         commit.message
     );
@@ -2314,7 +2314,7 @@ fn test_merge_no_edit_accepts_default_message() {
     assert_cli_success(&output, "merge feature --no-edit");
     let log = run_libra_command(&["log", "--oneline", "-n", "1"], temp_path);
     assert!(
-        String::from_utf8_lossy(&log.stdout).contains("Merge feature"),
+        String::from_utf8_lossy(&log.stdout).contains("Merge branch 'feature'"),
         "merge commit landed with the default message: {:?}",
         String::from_utf8_lossy(&log.stdout)
     );

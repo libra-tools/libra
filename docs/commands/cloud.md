@@ -46,6 +46,13 @@ Right after that probe, still before any remote write, `cloud sync` freezes the 
 
 Backup persists the repository `core.objectformat` into D1 `repositories.object_format` (and tags `object_index` rows). Restore treats that metadata as the only authority for sha1/sha256/blake3 — it never guesses from `o_id` length. Snapshots without metadata that contain any 64-hex object id fail closed with `LBR-REPO-002` (exit 128) and a hint to re-run `libra cloud sync` on the source; all-40-hex catalogs without metadata remain sha1 for legacy compatibility. Clients older than REL-B3-02 must not restore new metadata-bearing backups.
 
+### Local object-index durability & drain diagnostics
+
+Local `object_index` bookkeeping and durable repair markers (`.libra/object-index-repair/`) are a local durability mechanism independent of whether cloud backup is configured. When a repository command's background object-index drain fails or times out:
+
+- If cloud backup is **not configured** (none of the 7 required D1/R2 keys are set), Libra keeps writing the durable repair markers locally for retry on the next command, emits a single `tracing::warn!` diagnostic (recording failed object count and timeout status), and does **not** print cloud-consequence stderr warnings or cause `--exit-code-on-warning` to exit 9.
+- If cloud backup is **configured** or **partially configured** (or the read-only probe returns `Unknown`, failing open), Libra preserves the post-envelope stderr warning(s) explaining that `libra cloud sync` will fail closed until repair succeeds, and `--exit-code-on-warning` exits 9.
+
 ## Global Config Schema Guard
 
 Configuration schema compatibility is role-scoped. Before `libra cloud` trusts

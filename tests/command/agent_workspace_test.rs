@@ -1,6 +1,8 @@
 //! Part C W4 machine interface: `libra agent workspace list|show`
 //! (read-only over `workspace_record`, keyset pagination §C.14).
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::path::Path;
 
 use libra::internal::workspace::{AcquireRequest, WorkspaceStore};

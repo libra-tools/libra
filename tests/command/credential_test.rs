@@ -392,7 +392,6 @@ fn credential_user_store_ciphertext_mode_expiry_and_isolation() {
         ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
         ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
         ("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap()),
-        ("LIBRA_STORAGE_BACKEND", "sqlite"),
     ];
 
     let store = run_libra_command_with_stdin_and_env(
@@ -457,7 +456,6 @@ fn credential_user_store_ciphertext_mode_expiry_and_isolation() {
         ("XDG_CONFIG_HOME", other_xdg.to_str().unwrap()),
         ("LIBRA_CONFIG_GLOBAL_DB", other_global.to_str().unwrap()),
         ("LIBRA_CONFIG_SYSTEM_DB", other_system.to_str().unwrap()),
-        ("LIBRA_STORAGE_BACKEND", "sqlite"),
     ];
     let isolated = run_libra_command_with_stdin_and_env(
         &["credential", "fill"],
@@ -491,7 +489,6 @@ fn credential_git_helper_fill_approve_reject() {
         ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
         ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
         ("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap()),
-        ("LIBRA_STORAGE_BACKEND", "sqlite"),
     ];
     let stored = run_libra_command_with_stdin_and_env(
         &["credential", "store"],

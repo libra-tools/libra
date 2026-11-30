@@ -9043,6 +9043,10 @@ mod tests {
             observer.events,
             vec![
                 SegmentOpEvent::AcquireAppendLock,
+                SegmentOpEvent::Phase1Classified {
+                    lane: QUEUE_LANE_PRIORITY_DIR,
+                    kind: "Case0bPreInitializedEmpty",
+                },
                 SegmentOpEvent::CapacityChecked {
                     priority_bytes: 0,
                     normal_bytes: 0,
@@ -13623,6 +13627,10 @@ mod tests {
             rot_obs.events,
             vec![
                 SegmentOpEvent::AcquireAppendLock,
+                SegmentOpEvent::Phase1Classified {
+                    lane: QUEUE_LANE_NORMAL_DIR,
+                    kind: "CaseAClean",
+                },
                 SegmentOpEvent::CapacityChecked {
                     priority_bytes: 0,
                     normal_bytes: old_seg0_len,

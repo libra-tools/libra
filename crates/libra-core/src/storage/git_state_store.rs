@@ -3800,7 +3800,8 @@ mod tests {
         let redb_store = RedbGitStateStore::create(&redb_path).expect("create RedbGitStateStore");
         assert_eq!(redb_store.backend(), StorageBackendKind::Redb);
 
-        let mut stores: Vec<Arc<dyn GitStateStore>> = Vec::new();
+        #[cfg_attr(not(feature = "storage-sqlite"), allow(unused_mut))]
+        let mut stores: Vec<Arc<dyn GitStateStore>> = vec![Arc::new(redb_store)];
         #[cfg(feature = "storage-sqlite")]
         {
             let sqlite_store = SqliteGitStateStore::create(dir.path().join("libra.db"))
@@ -3809,7 +3810,6 @@ mod tests {
             assert_eq!(sqlite_store.backend(), StorageBackendKind::Sqlite);
             stores.push(Arc::new(sqlite_store));
         }
-        stores.push(Arc::new(redb_store));
 
         run_all_rb05_ac_assertions(&stores).await;
 

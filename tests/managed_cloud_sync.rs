@@ -16,6 +16,8 @@
 #[path = "helpers/managed_storage_https_server.rs"]
 mod https_fixture;
 
+#[cfg(feature = "storage-sqlite")]
+use std::sync::atomic::AtomicUsize;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -26,25 +28,28 @@ use std::{
     process::{Command, Output},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::Duration,
 };
 
+#[cfg(feature = "storage-sqlite")]
+use https_fixture::TEST_PROFILE_DIGEST;
 use https_fixture::{
-    LoopbackHttpsFixture, ServerState, SubjectFixture, TEST_FROZEN_DOC_SHA256, TEST_PROFILE_DIGEST,
-    UploadSessionState,
+    LoopbackHttpsFixture, ServerState, SubjectFixture, TEST_FROZEN_DOC_SHA256, UploadSessionState,
 };
 use libra::command::cloud::{
-    managed_snapshot::{
-        ManagedCloudError, object_map_next, object_map_start, sha256_hex, stage_chain_start,
-    },
+    managed_snapshot::{ManagedCloudError, stage_chain_start},
     managed_sync::{
         MANAGED_CA_CERT_ENV, MANAGED_STORAGE_PROTOCOL_VERSION, MAX_DISCOVERY_PAGES,
-        MAX_ERROR_RESPONSE_BYTES, MAX_JSON_RESPONSE_BYTES, ManagedAbortOutput,
-        ManagedStorageClient, ManagedSyncOutput, classify_server_error,
+        ManagedAbortOutput, ManagedStorageClient, classify_server_error,
     },
+};
+#[cfg(feature = "storage-sqlite")]
+use libra::command::cloud::{
+    managed_snapshot::{object_map_next, object_map_start, sha256_hex},
+    managed_sync::{MAX_ERROR_RESPONSE_BYTES, MAX_JSON_RESPONSE_BYTES, ManagedSyncOutput},
 };
 use openssl::{
     asn1::Asn1Time,
@@ -197,6 +202,7 @@ fn default_state(token: &str) -> ServerState {
     st
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_sync_full_upload_chunk_reuse_resume_and_never_touches_is_synced() {
     let token = "tok-cs11-owner-1";
@@ -361,6 +367,7 @@ async fn managed_sync_full_upload_chunk_reuse_resume_and_never_touches_is_synced
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_sync_refuses_closed_gate_drill_revoked_quota_and_bad_protocol() {
     let token = "tok-cs11-faults";
@@ -686,6 +693,7 @@ fn generate_adversarial_loopback_tls() -> (Vec<u8>, Arc<SslAcceptor>) {
     (ca_pem, Arc::new(acceptor_builder.build()))
 }
 
+#[cfg(feature = "storage-sqlite")]
 struct CountingSinkListener {
     addr: String,
     hits: Arc<AtomicUsize>,
@@ -693,6 +701,7 @@ struct CountingSinkListener {
     handle: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl CountingSinkListener {
     fn start(tls: Option<Arc<SslAcceptor>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind sink");
@@ -752,6 +761,7 @@ impl CountingSinkListener {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl Drop for CountingSinkListener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -762,6 +772,7 @@ impl Drop for CountingSinkListener {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[derive(Clone)]
 enum AdversarialMode {
     Redirect302OnDiscovery {
@@ -803,6 +814,7 @@ enum AdversarialMode {
     },
 }
 
+#[cfg(feature = "storage-sqlite")]
 struct AdversarialHttpsServer {
     origin: String,
     ca_cert_path: PathBuf,
@@ -813,6 +825,7 @@ struct AdversarialHttpsServer {
     handle: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl AdversarialHttpsServer {
     fn start(initial_mode: AdversarialMode) -> Self {
         let dir = tempdir().expect("adv tempdir");
@@ -873,6 +886,7 @@ impl AdversarialHttpsServer {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl Drop for AdversarialHttpsServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -885,6 +899,7 @@ impl Drop for AdversarialHttpsServer {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn read_http_request<S: Read>(stream: &mut S) -> Option<(String, String, Vec<u8>)> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
@@ -928,6 +943,7 @@ fn read_http_request<S: Read>(stream: &mut S) -> Option<(String, String, Vec<u8>
     Some((method, path, body))
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn write_fixed_response<S: Write>(
     stream: &mut S,
     status: u16,
@@ -949,6 +965,7 @@ fn write_fixed_response<S: Write>(
     let _ = stream.flush();
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn write_chunked_response<S: Write>(
     stream: &mut S,
     status: u16,
@@ -979,6 +996,7 @@ fn write_chunked_response<S: Write>(
     let _ = stream.flush();
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn valid_discovery_json() -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "items": [{
@@ -1004,6 +1022,7 @@ fn valid_discovery_json() -> Vec<u8> {
     .expect("serialize discovery")
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn valid_open_session_json() -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "upload_id": "upl-adv-1",
@@ -1018,6 +1037,7 @@ fn valid_open_session_json() -> Vec<u8> {
     .expect("serialize open")
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn negotiate_json_from_req(req_body: &[u8], status_override: &str) -> Vec<u8> {
     let val: serde_json::Value = serde_json::from_slice(req_body).unwrap_or_default();
     let req_items = val
@@ -1048,6 +1068,7 @@ fn negotiate_json_from_req(req_body: &[u8], status_override: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({ "items": resp_items })).expect("serialize negotiate")
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn handle_adversarial_tls<S: Read + Write>(
     stream: &mut S,
     mode_lock: &Arc<Mutex<AdversarialMode>>,
@@ -1225,6 +1246,7 @@ fn handle_adversarial_tls<S: Read + Write>(
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_sync_refuses_302_and_307_redirects_with_zero_token_or_body_leak() {
     let http_sink = CountingSinkListener::start(None);
@@ -1331,6 +1353,7 @@ async fn managed_sync_refuses_302_and_307_redirects_with_zero_token_or_body_leak
     assert_eq!(http_sink.hits(), 0);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_client_ignores_unauthorized_ca_cert_for_non_loopback_and_enforces_https_only() {
     let tmp = tempdir().expect("tmp");
@@ -1575,6 +1598,7 @@ async fn managed_client_ignores_unauthorized_ca_cert_for_non_loopback_and_enforc
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_sync_aborts_oversized_error_and_json_bodies_and_sanitizes_errors() {
     let server = AdversarialHttpsServer::start(AdversarialMode::OversizedErrorWithContentLength {
@@ -1872,6 +1896,7 @@ async fn managed_sync_sends_version_header_tolerates_null_frozen_digest_on_disco
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_sync_202_pending_and_network_retries_reuse_same_idempotency_key_and_refuse_pending_resume()
  {
@@ -2128,6 +2153,7 @@ async fn managed_sync_202_pending_and_network_retries_reuse_same_idempotency_key
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_sync_resume_state_machine_inspect_first_staged_sealed_published_aborted_expired() {
     let token = "tok-sr11b1-resume";
@@ -2531,6 +2557,7 @@ async fn managed_sync_resume_state_machine_inspect_first_staged_sealed_published
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_sync_preserves_all_real_409_error_codes_and_scope_quota_metadata() {
     let token = "tok-sr11b1-409";
@@ -2628,6 +2655,7 @@ async fn managed_sync_preserves_all_real_409_error_codes_and_scope_quota_metadat
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_sync_streams_large_chunks_separates_timeouts_and_deduplicates_in_batch() {
     let token = "tok-sr11b2-stream";
@@ -3826,6 +3854,7 @@ fn self_managed_clear_metadata_cache_requires_force_and_preserves_hash_on_prefli
     assert_hash_intact("malformed repair marker preflight failure");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn p1_3_p2_3_p2_4_p2_1_sealed_resume_no_rescan_capability_flags_and_error_timeout() {
     let token = "tok-p1-3-sealed-no-rescan";
@@ -4249,6 +4278,7 @@ async fn p1_3_p2_3_p2_4_p2_1_sealed_resume_no_rescan_capability_flags_and_error_
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn r2_open_resume_outside_repo_no_panic_and_open_publish_validation() {
     let token = "tok-r2-sync-val";
@@ -4642,6 +4672,7 @@ async fn r2_open_resume_outside_repo_no_panic_and_open_publish_validation() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn r3_strict_open_base_gen_result_handle_stage_digest_frozen_digest_and_published_inspect_seal()
  {

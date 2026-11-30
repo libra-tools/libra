@@ -145,7 +145,7 @@ libra branch --json --show-current      # 面向代理的结构化 JSON 输出
 
 ## 人类可读输出
 
-- List：按 refname 打印分支列表，用 `*` 标记当前分支；`-v`/`-vv` 按最长名对齐名称列
+- List：按 refname 打印分支列表，用 `*` 标记当前分支；`-v`/`-vv` 按最长名对齐名称列。颜色启用时（`--color`/`--color=always`，或缺省 `auto` 且 stdout 为终端），普通与 `-v`/`-vv` 列表读取 `color.branch.current`（默认 `green`）、`color.branch.local`（默认无起始序列，仍带复位 `\x1b[m`）与 `color.branch.remote`（默认 `red`），按 Git 颜色名解析并在复位 `\x1b[m` 之前完成 `-v` 名称列填充（`color.branch`/`color.ui` 级联、`upstream`/`plain` 槽及 unborn/detached/`--column` 着色暂未实现）。
 - 安全删除：`Deleted branch feature (was abc123...)`
 - 重命名：`Renamed branch 'old' to 'new'`
 - 复制：`Copied branch 'old' to 'new'`

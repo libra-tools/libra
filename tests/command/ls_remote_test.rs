@@ -10,13 +10,8 @@ use git_internal::{
 };
 use libra::{
     command::save_object_to_storage,
-    internal::{branch::Branch, db::get_db_conn_instance_for_path, model::reference},
-    utils::{
-        client_storage::ClientStorage,
-        util::{DATABASE, ROOT_DIR},
-    },
+    utils::{client_storage::ClientStorage, util::ROOT_DIR},
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
 use super::*;
 
@@ -267,28 +262,39 @@ fn ls_remote_tags_recursively_peels_nested_annotated_tag_for_local_libra_remote(
 }
 
 fn create_nested_annotated_tag(repo: &Path) -> (String, String, String) {
+    use libra::storage::{
+        git_store::{RefKey, RefTarget},
+        runtime::open_git_store_read_write,
+    };
+
     let _hash_guard = set_hash_kind_for_test(HashKind::Sha1);
     let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
     runtime.block_on(async {
         let storage_path = repo.join(ROOT_DIR);
-        let db = get_db_conn_instance_for_path(&storage_path.join(DATABASE))
+        let store = open_git_store_read_write(&storage_path)
             .await
-            .expect("failed to open repository database");
-        let inner_ref = reference::Entity::find()
-            .filter(reference::Column::Name.eq("refs/tags/inner"))
-            .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
-            .one(&db)
+            .expect("failed to open repository git store");
+        let inner_target = store
+            .get_ref(&RefKey::Tag {
+                name: "refs/tags/inner".to_string(),
+            })
             .await
             .expect("failed to query inner tag ref")
             .expect("inner tag ref should exist");
-        let inner_tag_hash = inner_ref.commit.expect("inner tag should have a target");
+        let RefTarget::Direct(inner_tag_hash) = inner_target else {
+            panic!("inner tag ref should be direct");
+        };
         let inner_tag_id = ObjectHash::from_str(&inner_tag_hash).expect("inner tag hash is valid");
-        let commit_hash = Branch::find_branch_result_with_conn(&db, "main", None)
+        let main_target = store
+            .get_ref(&RefKey::LocalBranch {
+                name: "main".to_string(),
+            })
             .await
             .expect("failed to resolve main branch")
-            .expect("expected committed main branch")
-            .commit
-            .to_string();
+            .expect("expected committed main branch");
+        let RefTarget::Direct(commit_hash) = main_target else {
+            panic!("main branch should be direct");
+        };
         let outer_tag = GitTag::new(
             inner_tag_id,
             ObjectType::Tag,
@@ -304,16 +310,17 @@ fn create_nested_annotated_tag(repo: &Path) -> (String, String, String) {
         save_object_to_storage(&storage, &outer_tag, &outer_tag.id)
             .expect("failed to save outer tag object");
         let outer_tag_hash = outer_tag.id.to_string();
-        reference::ActiveModel {
-            name: Set(Some("refs/tags/outer".to_string())),
-            kind: Set(reference::ConfigKind::Tag),
-            commit: Set(Some(outer_tag_hash.clone())),
-            remote: Set(None),
-            ..Default::default()
-        }
-        .insert(&db)
-        .await
-        .expect("failed to insert outer tag ref");
+        store
+            .update_ref_cas(
+                &RefKey::Tag {
+                    name: "refs/tags/outer".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(outer_tag_hash.clone())),
+                &[],
+            )
+            .await
+            .expect("failed to insert outer tag ref");
 
         (commit_hash, inner_tag_hash, outer_tag_hash)
     })
@@ -523,4 +530,200 @@ fn ls_remote_issue1044_json_omits_from() {
     );
     let json = parse_json_stdout(&output);
     assert_eq!(json["data"]["remote"], "upstream");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1044 I1044-02: local `--upload-pack=<program>`
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn write_executable_helper(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write helper script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod helper script");
+    path
+}
+
+#[cfg(unix)]
+fn pkt_line(payload: &str) -> String {
+    format!("{:04x}{}", payload.len() + 4, payload)
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_argv() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success(), "git init --bare failed: {init:?}");
+    let bare_abs = fs::canonicalize(&bare).expect("canonicalize bare repo");
+
+    let local = create_committed_repo_via_cli();
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+            local.path(),
+        ),
+        "remote add origin",
+    );
+
+    let argv_file = tmp.path().join("argv.txt");
+    let oid = "1".repeat(40);
+    let adv = format!(
+        "{}{}",
+        pkt_line(&format!("{oid} refs/heads/main\n")),
+        "0000"
+    );
+    let helper = write_executable_helper(
+        tmp.path(),
+        "helper-argv.sh",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$0\" > \"{}\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s' '{}'\n",
+            argv_file.display(),
+            argv_file.display(),
+            adv
+        ),
+    );
+    let helper_s = helper.to_string_lossy().into_owned();
+    let flag = format!("--upload-pack={helper_s}");
+
+    let out = run_libra_command(&["ls-remote", &flag], local.path());
+    assert_cli_success(&out, "ls-remote --upload-pack with default origin");
+
+    let recorded: Vec<String> = fs::read_to_string(&argv_file)
+        .expect("read argv file")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![helper_s, bare_abs.to_string_lossy().into_owned()],
+        "helper must receive exactly [program_path, abs_bare_repo_path]"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_flush() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let oid = "2".repeat(40);
+    let adv = format!(
+        "{}{}{}",
+        pkt_line(&format!(
+            "{oid} HEAD\0symref=HEAD:refs/heads/main symref=refs/heads/alias:refs/heads/main\n"
+        )),
+        pkt_line(&format!("{oid} refs/heads/main\n")),
+        "0000"
+    );
+    let adv_file = tmp.path().join("adv.pkt");
+    fs::write(&adv_file, adv.as_bytes()).unwrap();
+    let helper = write_executable_helper(
+        tmp.path(),
+        "helper-flush.sh",
+        &format!(
+            "#!/bin/sh\nin=$(cat)\nif [ \"$in\" = \"0000\" ]; then\n  cat \"{}\"\nelse\n  exit 9\nfi\n",
+            adv_file.display()
+        ),
+    );
+    let flag = format!("--upload-pack={}", helper.display());
+    let out = run_libra_command(
+        &["ls-remote", "--symref", &flag, bare.to_str().unwrap()],
+        local.path(),
+    );
+    assert_cli_success(&out, "ls-remote --upload-pack flush check");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("{oid}\trefs/heads/main")),
+        "stdout must contain advertised refs/heads/main line, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("ref: refs/heads/main\tHEAD"),
+        "stdout must contain advertised symref line, got:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_output_limit() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let helper = write_executable_helper(
+        tmp.path(),
+        "helper-huge.sh",
+        "#!/bin/sh\npython3 -c 'import sys; sys.stdout.buffer.write(b\"0\" * (16777216 + 1024))'\n",
+    );
+    let flag = format!("--upload-pack={}", helper.display());
+    let out = run_libra_command(&["ls-remote", &flag, bare.to_str().unwrap()], local.path());
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "exceeding 16 MiB advertisement limit must exit 128, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_malformed_pkt_line() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let helper = write_executable_helper(
+        tmp.path(),
+        "helper-malformed.sh",
+        "#!/bin/sh\nprintf 'zzzzbadpkt'\n",
+    );
+    let flag = format!("--upload-pack={}", helper.display());
+    let out = run_libra_command(&["ls-remote", &flag, bare.to_str().unwrap()], local.path());
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "malformed pkt-line must exit 128, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_network_url_rejected() {
+    let tmp = tempdir().unwrap();
+    let local = create_committed_repo_via_cli();
+    let helper = write_executable_helper(tmp.path(), "helper-unused.sh", "#!/bin/sh\nexit 0\n");
+    let flag = format!("--upload-pack={}", helper.display());
+    let out = run_libra_command(
+        &["ls-remote", &flag, "https://example.invalid/repo.git"],
+        local.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "https:// URL with --upload-pack must exit 129, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

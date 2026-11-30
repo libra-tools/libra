@@ -13,7 +13,7 @@ libra am --abort
 
 ## 行为
 
-新 series 必须在已有提交的本地分支上启动，并且不能有 staged 或 tracked 工作树改动。无关的 untracked 文件会保留；但只要任一邮件会触及已有的 non-index 路径（包括 ignored 路径），命令就会在保存 sequencer 状态前拒绝。邮件总输入上限为 64 MiB，邮件数上限为 10,000。
+新 series 可在本地分支（含 unborn）或 detached HEAD 上启动，并且不能有 staged 或 tracked 工作树改动。无关的 untracked 文件会保留；但只要任一邮件会触及已有的 non-index 路径（包括 ignored 路径），命令就会在保存 sequencer 状态前拒绝。邮件总输入上限为 64 MiB，邮件数上限为 10,000。
 
 每个输入可以是单封邮件或一个 mbox：首行是 mbox `From ` envelope 行的文件（或
 stdin）会被切分为其中的每封邮件、按序应用。envelope 判定为 ctime 形状
@@ -41,7 +41,7 @@ transfer encoding 解码并按序拼接，HTML alternative 与二进制附件被
 
 每个目标都会拒绝绝对路径、空/`.`/`..` 路径组件、NUL、`.libra/` 和已有 symlink 路径组件。单封邮件中的所有文件会先全部试应用，再进行第一次写入。文件替换使用原子 rename；内容补丁保留已有 permission bits。
 
-工作树写入前会先持久化 sequencer 状态。每个成功提交会在同一个 SQLite transaction 中移动 branch、写 reflog，并推进或清除 `am` 位置。`--continue` / `--skip` 会拒绝 tip 已在 sequencer 之外移动的分支。如果中断发生在状态保存后、当前邮件尚未写入前（包括两次 commit 之间），`--continue` 会重试该邮件。`--abort` 恢复原始 branch tip、index 和 tracked 工作树；如果中断发生在新文件写入后、stage 前，也会清理该新文件目标。
+工作树写入前会先持久化 sequencer 状态，并显式记录分支或 detached HEAD 身份（兼容旧版 branch payload）。每个成功提交会在同一事务中推进当前分支（或仅推进当前 worktree 的 detached HEAD，不创建或改写任何分支引用）、写 reflog，并推进或清除 `am` 位置。`--continue`/`--skip`/`--abort` 拒绝分支与 detached HEAD 身份混用；`--continue`/`--skip` 拒绝在 sequencer 之外移动的 HEAD；`--abort` 在分支与 detached HEAD 下均保留暂停后新增提交的保护。如果中断发生在状态保存后、当前邮件尚未写入前（包括两次 commit 之间），`--continue` 会重试该邮件。`--abort` 恢复原始 HEAD、index 和 tracked 工作树；如果中断发生在新文件写入后、stage 前，也会清理该新文件目标。
 
 ## Hooks
 

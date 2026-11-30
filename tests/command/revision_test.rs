@@ -320,6 +320,7 @@ fn revision_import_materializes_unknown_history_and_is_idempotent() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn revision_import_rolls_back_the_first_revision_when_the_second_fails() {
     use sea_orm::{ConnectionTrait, DbBackend, Statement};

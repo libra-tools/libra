@@ -102,6 +102,7 @@ pub fn registered_tools() -> Vec<Tool> {
         tools.push(hash_kind_tool());
         tools.push(alloc_tool());
         tools.push(status_pause_tool());
+        tools.push(bounded_diff_tool());
     }
     tools.sort_by(|left, right| left.name.cmp(right.name));
     tools
@@ -560,4 +561,81 @@ fn status_pause_invoke(_arguments: &Value) -> Result<Value, String> {
         )
         .map_err(|error| error.to_string())?;
     Ok(serde_json::json!({"ran": true}))
+}
+
+#[cfg(debug_assertions)]
+fn bounded_diff_tool() -> Tool {
+    Tool::declare(
+        "libra_test_bounded_diff",
+        "Test-only tool that runs bounded MCP diff inside the read worker. Hidden unless LIBRA_TEST=1.",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "mode": {"type": "string", "enum": ["working_tree", "staged"]},
+                "limit": {"type": "integer"}
+            }
+        }),
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode", "files_changed", "files"],
+            "properties": {
+                "mode": {"type": "string"},
+                "old_ref": {"type": ["string", "null"]},
+                "new_ref": {"type": ["string", "null"]},
+                "files_changed": {"type": "integer"},
+                "insertions": {"type": "integer"},
+                "deletions": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "files": {"type": "array"}
+            }
+        }),
+        bounded_diff_fixture,
+        bounded_diff_invoke,
+    )
+}
+
+#[cfg(debug_assertions)]
+fn bounded_diff_fixture(_repo: &Path) -> ToolFixture {
+    ToolFixture::new(
+        serde_json::json!({"mode": "working_tree"}),
+        serde_json::json!({"mode": "invalid"}),
+    )
+}
+
+#[cfg(debug_assertions)]
+fn bounded_diff_invoke(arguments: &Value) -> Result<Value, String> {
+    use crate::internal::ai::agent_bridge::vcs::{DiffMode, diff_data_bounded};
+
+    let mode_str = arguments
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("working_tree");
+    let mode = match mode_str {
+        "working_tree" | "worktree" => DiffMode::Worktree,
+        "staged" => DiffMode::Staged,
+        other => return Err(format!("invalid mode '{other}'")),
+    };
+    let limit = arguments
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(100))
+        .unwrap_or(500);
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let result = std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                git_internal::hash::set_hash_kind(hash_kind);
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                rt.block_on(diff_data_bounded(mode, None, Vec::new(), limit, None))
+                    .map_err(|error| error.message)
+            })
+            .join()
+            .map_err(|_| "bounded diff worker thread panicked".to_string())?
+    })?;
+    Ok(result.0)
 }

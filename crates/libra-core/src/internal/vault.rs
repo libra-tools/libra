@@ -443,10 +443,26 @@ pub async fn generate_pgp_key(
     Err(last_err.unwrap_or_else(|| anyhow!("failed to generate GPG key after 8 collision retries")))
 }
 
-/// Sign data using the vault's PGP key.
+/// Sign data using the vault's default PGP key.
 ///
 /// `data` is the raw bytes to sign. Returns the hex-encoded detached signature.
 pub async fn pgp_sign(root_dir: &Path, unseal_key: &[u8], data: &[u8]) -> Result<String> {
+    pgp_sign_with_key(root_dir, unseal_key, data, None).await
+}
+
+/// Sign data using a specific repository PGP signing key selected by `keyid`,
+/// or the repository's default signing key when `keyid` is `None` or empty.
+///
+/// Selection searches the repository's existing signing keys (the vault
+/// generated key and any ADR-VG-12 imported key) by full fingerprint or 16-hex
+/// long key id (case-insensitive). Unknown selectors fail closed without
+/// falling back to the default key.
+pub async fn pgp_sign_with_key(
+    root_dir: &Path,
+    unseal_key: &[u8],
+    data: &[u8],
+    keyid: Option<&str>,
+) -> Result<String> {
     use crate::internal::config::ConfigKv;
 
     let source = ConfigKv::get("vault.gpg.source")
@@ -454,9 +470,174 @@ pub async fn pgp_sign(root_dir: &Path, unseal_key: &[u8], data: &[u8]) -> Result
         .ok()
         .flatten()
         .map(|e| e.value);
-    if source.as_deref() == Some("imported") {
-        return sign_with_imported_key(unseal_key, data).await;
+
+    let selector = keyid.map(str::trim).filter(|s| !s.is_empty());
+    let Some(selector) = selector else {
+        if source.as_deref() == Some("imported") {
+            return sign_with_imported_key(unseal_key, data).await;
+        }
+        return sign_with_generated_key(root_dir, unseal_key, data).await;
+    };
+
+    let active_pubkey = ConfigKv::get("vault.gpg.pubkey")
+        .await
+        .ok()
+        .flatten()
+        .map(|e| e.value)
+        .filter(|v| !v.is_empty());
+
+    // Candidate 1: ADR-VG-12 imported key (must have encrypted secret + signing key id).
+    let has_imported = ConfigKv::get("vault.gpg.seckey_enc")
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|e| !e.value.is_empty())
+        && ConfigKv::get("vault.gpg.signing_key_id")
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|e| !e.value.is_empty());
+
+    let matches_imported = if has_imported {
+        let imported_fp = ConfigKv::get("vault.gpg.fingerprint")
+            .await
+            .ok()
+            .flatten()
+            .map(|e| e.value)
+            .filter(|v| !v.is_empty());
+        let signing_key_id = ConfigKv::get("vault.gpg.signing_key_id")
+            .await
+            .ok()
+            .flatten()
+            .map(|e| e.value)
+            .filter(|v| !v.is_empty());
+        let imported_armor = if source.as_deref() == Some("imported") {
+            active_pubkey.as_deref()
+        } else {
+            None
+        };
+        let fp_match = imported_fp.as_deref().is_some_and(|fp| {
+            selector_matches_fingerprint_or_long_id(selector, fp, signing_key_id.as_deref())
+        });
+        let armor_match =
+            imported_armor.is_some_and(|armor| armor_matches_key_selector(armor, selector));
+        fp_match || armor_match
+    } else {
+        false
+    };
+
+    // Candidate 2: vault-generated key (public half stored in generated_pubkey,
+    // or in vault.gpg.pubkey when source != imported).
+    let generated_pubkey = ConfigKv::get("vault.gpg.generated_pubkey")
+        .await
+        .ok()
+        .flatten()
+        .map(|e| e.value)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            if source.as_deref() != Some("imported") {
+                active_pubkey.clone()
+            } else {
+                None
+            }
+        });
+    let matches_generated = generated_pubkey
+        .as_deref()
+        .is_some_and(|armor| armor_matches_key_selector(armor, selector));
+
+    match (matches_imported, matches_generated) {
+        (true, false) => sign_with_imported_key(unseal_key, data).await,
+        (false, true) => sign_with_generated_key(root_dir, unseal_key, data).await,
+        (true, true) => {
+            if source.as_deref() == Some("imported") {
+                sign_with_imported_key(unseal_key, data).await
+            } else {
+                sign_with_generated_key(root_dir, unseal_key, data).await
+            }
+        }
+        (false, false) => Err(anyhow!(
+            "signing key '{selector}' does not match any repository GPG key"
+        )),
     }
+}
+
+/// Normalize a user-supplied keyid selector (strip optional `0x`/`0X` prefix)
+/// and require valid non-empty ASCII hex.
+fn normalize_hex_key_selector(selector: &str) -> Option<&str> {
+    let trimmed = selector.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(stripped)
+}
+
+/// Match `selector` against a full fingerprint or 16-hex long key id
+/// (case-insensitive).
+fn selector_matches_fingerprint_or_long_id(
+    selector: &str,
+    fingerprint: &str,
+    extra_long_id: Option<&str>,
+) -> bool {
+    let Some(norm) = normalize_hex_key_selector(selector) else {
+        return false;
+    };
+    if !fingerprint.is_empty() && norm.eq_ignore_ascii_case(fingerprint) {
+        return true;
+    }
+    if norm.len() == 16 {
+        if fingerprint.len() >= 16
+            && norm.eq_ignore_ascii_case(&fingerprint[fingerprint.len() - 16..])
+        {
+            return true;
+        }
+        if extra_long_id.is_some_and(|id| norm.eq_ignore_ascii_case(id)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Match `selector` against an armored public/secret OpenPGP key's primary
+/// fingerprint or 16-hex long key id (or any subkey's fingerprint / long id).
+fn armor_matches_key_selector(armor: &str, selector: &str) -> bool {
+    use pgp::{
+        composed::{Deserializable, SignedPublicKey},
+        types::KeyDetails,
+    };
+
+    let Some(norm) = normalize_hex_key_selector(selector) else {
+        return false;
+    };
+    if let Ok((key, _)) = SignedPublicKey::from_armor_single(armor.as_bytes()) {
+        let primary_fp = format!("{:X}", key.primary_key.fingerprint());
+        let primary_id = key.primary_key.legacy_key_id().to_string();
+        if selector_matches_fingerprint_or_long_id(norm, &primary_fp, Some(&primary_id)) {
+            return true;
+        }
+        for sub in &key.public_subkeys {
+            let sub_fp = format!("{:X}", sub.key.fingerprint());
+            let sub_id = sub.key.legacy_key_id().to_string();
+            if selector_matches_fingerprint_or_long_id(norm, &sub_fp, Some(&sub_id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    key_fingerprint_from_armor(armor)
+        .ok()
+        .is_some_and(|fp| selector_matches_fingerprint_or_long_id(norm, &fp, None))
+}
+
+async fn sign_with_generated_key(
+    root_dir: &Path,
+    unseal_key: &[u8],
+    data: &[u8],
+) -> Result<String> {
+    use crate::internal::config::ConfigKv;
 
     // plan-20260921 VG-08 G6: a signature the repository cannot verify is
     // worse than no signature. The generated path signs through the vault by
@@ -2404,35 +2585,91 @@ pub async fn remove_imported_gpg_key() -> Result<()> {
             let store = crate::storage::runtime::open_current_repo_config_store_read_write()
                 .await
                 .map_err(|err| anyhow!("failed to open repository config store: {err}"))?;
-            snapshot_active_key_to_history_with_store(&*store).await?;
-            remove_failpoint(1)?;
 
-            for key in [
-                "vault.gpg.seckey_enc",
-                "vault.gpg.fingerprint",
-                "vault.gpg.signing_key_id",
-                "vault.gpg.uid",
-                "vault.gpg.imported_at",
-            ] {
-                ConfigKv::unset_with_store(&*store, key).await?;
+            // Capture before-images of every key mutated during removal so a
+            // failure at any of the four steps (VG-08 G9-G12) rolls back and
+            // leaves the imported key exactly as it was.
+            let mut watched_keys: Vec<String> = vec![
+                "vault.gpg.generated_pubkey".to_string(),
+                "vault.gpg.seckey_enc".to_string(),
+                "vault.gpg.fingerprint".to_string(),
+                "vault.gpg.signing_key_id".to_string(),
+                "vault.gpg.uid".to_string(),
+                "vault.gpg.imported_at".to_string(),
+                "vault.gpg.pubkey".to_string(),
+                "vault.gpg.source".to_string(),
+            ];
+            if let Ok(Some(active)) = ConfigKv::get_with_store(&*store, "vault.gpg.pubkey").await
+                && !active.value.is_empty()
+                && let Ok(fp) = key_fingerprint_from_armor(&active.value)
+                && !fp.is_empty()
+            {
+                watched_keys.push(format!("vault.gpg.history.{fp}.pubkey"));
             }
-            remove_failpoint(2)?;
 
-            let generated = ConfigKv::get_with_store(&*store, "vault.gpg.generated_pubkey")
-                .await
-                .ok()
-                .flatten()
-                .map(|e| e.value);
-            match generated.filter(|g| !g.is_empty()) {
-                Some(g) => ConfigKv::set_with_store(&*store, "vault.gpg.pubkey", &g, false).await?,
-                None => {
-                    let _ = ConfigKv::unset_with_store(&*store, "vault.gpg.pubkey").await;
+            let mut before_images = Vec::with_capacity(watched_keys.len());
+            for key in &watched_keys {
+                let entry = ConfigKv::get_with_store(&*store, key)
+                    .await
+                    .with_context(|| format!("failed to capture before-image for '{key}'"))?;
+                before_images.push((key.clone(), entry));
+            }
+
+            let outcome: Result<()> = async {
+                snapshot_active_key_to_history_with_store(&*store).await?;
+                remove_failpoint(1)?;
+
+                for key in [
+                    "vault.gpg.seckey_enc",
+                    "vault.gpg.fingerprint",
+                    "vault.gpg.signing_key_id",
+                    "vault.gpg.uid",
+                    "vault.gpg.imported_at",
+                ] {
+                    ConfigKv::unset_with_store(&*store, key).await?;
                 }
-            }
-            remove_failpoint(3)?;
+                remove_failpoint(2)?;
 
-            ConfigKv::set_with_store(&*store, "vault.gpg.source", "generated", false).await?;
-            remove_failpoint(4)?;
+                let generated = ConfigKv::get_with_store(&*store, "vault.gpg.generated_pubkey")
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|e| e.value);
+                match generated.filter(|g| !g.is_empty()) {
+                    Some(g) => {
+                        ConfigKv::set_with_store(&*store, "vault.gpg.pubkey", &g, false).await?;
+                    }
+                    None => {
+                        let _ = ConfigKv::unset_with_store(&*store, "vault.gpg.pubkey").await;
+                    }
+                }
+                remove_failpoint(3)?;
+
+                ConfigKv::set_with_store(&*store, "vault.gpg.source", "generated", false).await?;
+                remove_failpoint(4)?;
+                Ok(())
+            }
+            .await;
+
+            if let Err(err) = outcome {
+                for (key, before) in before_images.into_iter().rev() {
+                    match before {
+                        Some(entry) => {
+                            let _ = ConfigKv::set_with_store(
+                                &*store,
+                                &key,
+                                &entry.value,
+                                entry.encrypted,
+                            )
+                            .await;
+                        }
+                        None => {
+                            let _ = ConfigKv::unset_with_store(&*store, &key).await;
+                        }
+                    }
+                }
+                return Err(err);
+            }
             Ok(())
         }
         crate::storage::StorageBackendKind::Sqlite => {
@@ -4099,8 +4336,6 @@ mod gpg_history_order_gate_tests {
     #[tokio::test]
     #[serial_test::serial(env, cwd)]
     async fn generated_snapshot_is_written_before_overwrite() {
-        use sea_orm::TransactionTrait;
-
         let _env = crate::utils::test::ConfigDbFixture::new().expect("env sandbox");
         let repo = tempfile::tempdir().expect("temp repo");
         let _cwd = crate::utils::test::ChangeDirGuard::new(repo.path());
@@ -4117,12 +4352,9 @@ mod gpg_history_order_gate_tests {
             .await
             .expect("drop any snapshot");
 
-        let db = crate::internal::db::get_db_conn_instance().await;
-        let txn = db.begin().await.expect("transaction");
-        snapshot_active_key_to_history_with_conn(&txn)
+        snapshot_active_key_to_history()
             .await
             .expect("snapshot the active key");
-        txn.commit().await.expect("commit");
 
         let snapshot = ConfigKv::get("vault.gpg.generated_pubkey")
             .await

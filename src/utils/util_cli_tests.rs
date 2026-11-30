@@ -13,17 +13,20 @@ use git_internal::{
         },
     },
 };
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ActiveModelTrait, Set};
 use serial_test::serial;
 use tempfile::tempdir;
 
+#[cfg(feature = "storage-sqlite")]
+use crate::internal::{db::get_db_conn_instance, model::reference};
 use crate::{
     command::{
         add::{self, AddArgs},
         commit::{self, CommitArgs},
         load_object, save_object,
     },
-    internal::{db::get_db_conn_instance, head::Head, model::reference, tag as internal_tag},
+    internal::{head::Head, tag as internal_tag},
     utils::{
         path, test,
         util::{
@@ -49,6 +52,7 @@ fn test_tag_object(object_hash: ObjectHash, object_type: ObjectType, name: &str)
     )
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env)]
 async fn get_commit_base_typed_rejects_unborn_branch_before_hash_fallback() {
@@ -116,6 +120,7 @@ async fn get_commit_base_typed_rejects_unborn_branch_before_hash_fallback() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env)]
 async fn get_commit_base_typed_resolves_bare_remote_via_cached_head() {

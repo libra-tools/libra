@@ -587,22 +587,8 @@ mod tests {
         // The cwd is repository B; the pin is repository A.
         std::env::set_current_dir(repo_b.path()).expect("move the cwd");
 
-        let db = request_db()
-            .await
-            .expect("the pinned repository's database");
-        let path = {
-            use sea_orm::{ConnectionTrait, Statement};
-            let row = db
-                .query_one_raw(Statement::from_string(
-                    db.get_database_backend(),
-                    "PRAGMA database_list".to_string(),
-                ))
-                .await
-                .expect("query the open database")
-                .expect("a row");
-            row.try_get_by_index::<String>(2).expect("the file path")
-        };
-        let path = std::fs::canonicalize(&path).unwrap_or_else(|_| std::path::PathBuf::from(&path));
+        let path = active_request_database_path().await;
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
         let expected =
             std::fs::canonicalize(repo_a.path()).unwrap_or_else(|_| repo_a.path().to_path_buf());
         assert!(
@@ -648,8 +634,7 @@ mod tests {
                 "an unresolvable workdir installs no pin"
             );
 
-            let db = request_db().await.expect("resolves ambiently");
-            let path = open_database_path(&db).await;
+            let path = active_request_database_path().await;
             let path = std::fs::canonicalize(&path).unwrap_or(path);
             let expected = std::fs::canonicalize(ambient.path())
                 .unwrap_or_else(|_| ambient.path().to_path_buf());
@@ -663,6 +648,29 @@ mod tests {
         assert!(WorktreeScope::request_scope_is_pinned());
 
         std::env::set_current_dir(&original).expect("restore the cwd");
+    }
+
+    async fn active_request_database_path() -> std::path::PathBuf {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .expect("detect active repository backend")
+        {
+            crate::storage::StorageBackendKind::Redb => {
+                #[cfg(feature = "storage-redb")]
+                {
+                    request_redb_git_path().expect("the active redb git database path")
+                }
+                #[cfg(not(feature = "storage-redb"))]
+                {
+                    unreachable!("redb backend requires storage-redb feature")
+                }
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = request_db()
+                    .await
+                    .expect("the active repository's database");
+                open_database_path(&db).await
+            }
+        }
     }
 
     /// The file backing an open sea-orm SQLite connection.

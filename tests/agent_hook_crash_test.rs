@@ -8,7 +8,7 @@
 //! state visible through the CLI JSON surfaces, and never echoes raw stdin
 //! bytes to stderr.
 
-#![cfg(unix)]
+#![cfg(all(unix, feature = "storage-sqlite"))]
 
 use std::{
     io::Write,

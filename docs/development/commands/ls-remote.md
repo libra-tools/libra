@@ -48,7 +48,9 @@ flowchart TD
 
 - 公开状态：已公开；模块状态：已导出。
 - 用户文档：`docs/commands/ls-remote.md`。
-- 公开参数/子命令包括：`--heads`、`-t, --tags`、`--refs`、`--get-url`、`--exit-code`、`--sort <KEY>`、`--symref`、`[<repository>]`、`[patterns]...`。省略仓库参数时，ls-remote without a repository uses the only remote or origin（ADR-I1044-01）：仅在省略仓库且非 `--quiet`/`--json`/`--get-url` 时，在 discovery 成功后向 stderr 输出经 `visible_remote_url` 脱敏的 `From <url>`；无可用 remote 时返回 `LBR-REPO-003` 并退出 128。与 Git 的差异：Libra 的 `-q` 是全局 quiet，同时抑制 stdout 引用列表，Git 的 `-q` 仅抑制 `From` 行。`--sort` 当前支持 `refname`、`-refname`、`version:refname` / `v:refname` 和对应反向形式；未知 key 返回 `LBR-CLI-002`。`--exit-code` 在 discovery 成功但没有匹配 ref 时静默返回 2。`--symref` 先解析 capability，仅对过滤后仍存在的 name 输出 `ref: <target>\t<name>`；若 capability 缺失，则从 discovery 的 HEAD / heads 解析默认分支。本地 Libra 因而也可输出 `HEAD`；无可解析符号引用时 JSON 省略 `symrefs`。
+- 公开参数/子命令包括：`--heads`、`-t, --tags`、`--refs`、`--get-url`、`--exit-code`、`--sort <KEY>`、`--symref`、`--upload-pack <EXEC>`、`[<repository>]`、`[patterns]...`。省略仓库参数时，ls-remote without a repository uses the only remote or origin（ADR-I1044-01）：仅在省略仓库且非 `--quiet`/`--json`/`--get-url` 时，在 discovery 成功后向 stderr 输出经 `visible_remote_url` 脱敏的 `From <url>`；无可用 remote 时返回 `LBR-REPO-003` 并退出 128。与 Git 的差异：Libra 的 `-q` 是全局 quiet，同时抑制 stdout 引用列表，Git 的 `-q` 仅抑制 `From` 行。`--upload-pack=<program>`（ADR-I1044-02 / I1044-02）仅对本地路径与 `file://` 仓库生效（网络 URL 以 `LBR-CLI-002` 退出 129），直接以参数向量 `[<program>, <绝对仓库路径>]` 启动且不经 shell（与 Git 经 shell 执行 `<prog> '<path>'` 不同），先写 `0000` flush 并关闭 stdin 再读取上限 `16777216` 字节的 pkt-line 广告（与 Git 读完广告再写 flush 不同），超限或坏 pkt-line 以 `LBR-NET-002` 退出 128。`--sort` 当前支持 `refname`、`-refname`、`version:refname` / `v:refname` 和对应反向形式；未知 key 返回 `LBR-CLI-002`。`--exit-code` 在 discovery 成功但没有匹配 ref 时静默返回 2。`--symref` 先解析 capability，仅对过滤后仍存在的 name 输出 `ref: <target>\t<name>`；若 capability 缺失，则从 discovery 的 HEAD / heads 解析默认分支。本地 Libra 因而也可输出 `HEAD`；无可解析符号引用时 JSON 省略 `symrefs`。
+
+upload-pack is a program path plus the resolved repository, not a shell command
 
 
 ## 还未实现的功能

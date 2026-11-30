@@ -54,4 +54,6 @@
 
 调用现有共享状态入口并消费 `worktree_conversion` 的显式策略；保留原始快照/物化 API，未将其它命令的 raw blob 读取批量改成 clean。属性版本变化及读取失败不得复用旧的 clean 结论。回归位于既有 `command_test` 对应模块的 `i1062_` 用例（am 为 `worktree_isolation_test`）。
 
+- 2026-11-30（FIX-FP-AM / #529 承接 #547 AM-04 最小切片）：`AmPayload` 新增 `#[serde(default)] head_kind: AmHeadKind`（`branch` / `detached`，缺省为 `branch` 以兼容旧 payload）；`start_am`/`continue_am`/`skip_am`/`abort_am`/`commit_current` 现支持 detached HEAD，推进/回退仅作用于当前 worktree 的 `HEAD`（SQLite `Head::update_result_with_conn`、Redb `RefKey::LocalHead { worktree_id }`），不新建或改写无关 branch refs 或其它 worktree HEAD；保留外部 HEAD 漂移、abort 后续提交保护及 branch/detached 身份混用拒绝。回归：`compat_mail_am_basic::fix_fp_am_detached_*`（6 项）与 `command::am::tests::am_state_unborn_encoding_wiring`。
+
 am applies mail series to an unborn branch.

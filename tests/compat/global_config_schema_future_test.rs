@@ -1,3 +1,4 @@
+#![cfg(feature = "storage-sqlite")]
 //! Configuration-role compatibility policy and read-only dispatch guards.
 
 use std::{

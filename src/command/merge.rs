@@ -33,6 +33,7 @@ use crate::{
     command::{
         commit::{CleanupMode, cleanup_commit_message, parse_cleanup_mode},
         editor,
+        merge_message::{MergeTarget, MergeTargetKind, decorated_label, format_default_subject},
     },
     common_utils::{format_commit_msg, parse_commit_msg},
     info_println,
@@ -1278,9 +1279,7 @@ pub(crate) async fn preflight_before_operation_boundary(
             .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
     for target_ref in &args.branch {
-        let target_id = resolve_merge_target(target_ref)
-            .await
-            .map_err(|_| PullMergeError::InvalidTarget(target_ref.clone()))?;
+        let target_id = resolve_merge_target(target_ref).await?.oid;
         let target_commit: Commit =
             load_object(&target_id).map_err(|error| PullMergeError::TargetLoad {
                 commit_id: target_id.to_string(),
@@ -1530,9 +1529,7 @@ async fn run_external_merge_strategy(
     output: &OutputConfig,
 ) -> Result<MergeOutput, MergeError> {
     let target_ref = branches.first().ok_or(MergeError::MissingAction)?;
-    let target_id = resolve_merge_target(target_ref)
-        .await
-        .map_err(|_| MergeError::InvalidTarget(target_ref.clone()))?;
+    let target_id = resolve_merge_target(target_ref).await?.oid;
     let current_id = Head::current_commit()
         .await
         .ok_or(MergeError::HeadResolve("HEAD is unborn".to_string()))?;
@@ -2104,9 +2101,8 @@ async fn run_octopus_merge(
         })?;
     let mut requested = Vec::with_capacity(branches.len());
     for branch in branches {
-        let id = resolve_merge_target(branch)
-            .await
-            .map_err(|_| PullMergeError::InvalidTarget(branch.clone()))?;
+        let resolved = resolve_merge_target(branch).await?;
+        let id = resolved.oid;
         let commit: Commit = load_object(&id).map_err(|error| PullMergeError::TargetLoad {
             commit_id: id.to_string(),
             detail: error.to_string(),
@@ -2120,7 +2116,7 @@ async fn run_octopus_merge(
                 );
             }
         }
-        requested.push((branch.clone(), commit));
+        requested.push((resolved, commit));
     }
 
     // Git's `reduce_parents`: reduce HEAD and every requested tip together,
@@ -2134,13 +2130,17 @@ async fn run_octopus_merge(
         .map_err(|error| PullMergeError::History(error.to_string()))?;
     let reduced_set: HashSet<ObjectHash> = reduced.into_iter().collect();
     let mut selected_ids = HashSet::new();
-    let targets: Vec<(String, Commit)> = requested
+    let resolved_targets: Vec<(MergeTarget, Commit)> = requested
         .into_iter()
         .filter(|(_, commit)| {
             commit.id != current.id
                 && reduced_set.contains(&commit.id)
                 && selected_ids.insert(commit.id)
         })
+        .collect();
+    let targets: Vec<(String, Commit)> = resolved_targets
+        .iter()
+        .map(|(target, commit)| (target.literal.clone(), commit.clone()))
         .collect();
 
     if targets.is_empty() {
@@ -2187,7 +2187,7 @@ async fn run_octopus_merge(
     let upstream = target_refs.join(", ");
     let resolved_message = resolve_octopus_message(
         &current,
-        &targets,
+        &resolved_targets,
         &head_name,
         MergeMessageSettings::from_pull_options(&options),
     )
@@ -2472,40 +2472,50 @@ async fn run_octopus_merge(
 
 async fn resolve_octopus_message(
     current: &Commit,
-    targets: &[(String, Commit)],
+    targets: &[(MergeTarget, Commit)],
     head_name: &str,
     settings: MergeMessageSettings<'_>,
 ) -> Result<String, PullMergeError> {
-    let quoted: Vec<String> = targets
-        .iter()
-        .map(|(name, _)| format!("'{name}'"))
-        .collect();
-    let names = match quoted.as_slice() {
-        [] => String::new(),
-        [one] => one.clone(),
-        [one, two] => format!("{one} and {two}"),
-        many => {
-            let (last, rest) = many.split_last().expect("non-empty");
-            format!("{} and {last}", rest.join(", "))
-        }
+    let names = if targets.len() >= 2
+        && targets
+            .iter()
+            .all(|(target, _)| target.kind == MergeTargetKind::Branch)
+    {
+        let quoted: Vec<String> = targets
+            .iter()
+            .map(|(target, _)| format!("'{}'", target.name))
+            .collect();
+        let branch_list = match quoted.as_slice() {
+            [one, two] => format!("{one} and {two}"),
+            many => match many.split_last() {
+                Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+                None => String::new(),
+            },
+        };
+        format!("branches {branch_list}")
+    } else {
+        targets
+            .iter()
+            .map(|(target, _)| decorated_label(&target.kind, &target.name))
+            .collect::<Vec<String>>()
+            .join(", ")
     };
     let destination = settings.into_name.unwrap_or(head_name);
-    let suppress = merge_suppress_destination(destination).await?;
+    let suppress = merge_should_suppress_destination(head_name, settings.into_name).await?;
     let default_message = if suppress {
-        format!("Merge branches {names}")
+        format!("Merge {names}")
     } else {
-        format!("Merge branches {names} into {destination}")
+        format!("Merge {names} into {destination}")
     };
     let mut message = settings
         .message_override
         .cloned()
         .unwrap_or(default_message);
-    for (name, target) in targets {
+    for (target, _) in targets {
         message = crate::command::merge_message::append_shortlog(
             message,
             current.id,
-            target.id,
-            name,
+            target,
             settings.merge_log,
         )
         .map_err(PullMergeError::History)?;
@@ -2753,9 +2763,8 @@ pub(crate) async fn run_merge_for_pull_with_options(
     // object writes and stale-sidecar recovery below. The loaded commit is
     // passed through to the merge itself, so the verified object is exactly
     // the merged object (no time-of-check/time-of-use re-resolution gap).
-    let commit_hash = resolve_merge_target(target_ref)
-        .await
-        .map_err(|_| PullMergeError::InvalidTarget(upstream.to_string()))?;
+    let resolved_target = resolve_merge_target(target_ref).await?;
+    let commit_hash = resolved_target.oid;
     let target_commit: Commit =
         load_object(&commit_hash).map_err(|error| PullMergeError::TargetLoad {
             commit_id: commit_hash.to_string(),
@@ -2853,6 +2862,7 @@ pub(crate) async fn run_merge_for_pull_with_options(
     };
     let result = run_merge_for_pull_inner(
         target_commit,
+        &resolved_target,
         upstream,
         output,
         options,
@@ -3194,6 +3204,7 @@ async fn run_merge_for_pull_inner(
     // `run_merge_for_pull_with_options` BEFORE autostash/recovery mutations;
     // reusing the same loaded object keeps verify-and-merge TOCTOU-free.
     target_commit: Commit,
+    resolved_target: &MergeTarget,
     upstream: &str,
     output: &OutputConfig,
     options: PullMergeOptions,
@@ -3321,7 +3332,14 @@ async fn run_merge_for_pull_inner(
     };
     match options.strategy {
         Some(MergeStrategy::Ours) => {
-            perform_ours_merge(current_commit, target_commit, upstream, merge_options).await
+            perform_ours_merge(
+                current_commit,
+                target_commit,
+                resolved_target,
+                upstream,
+                merge_options,
+            )
+            .await
         }
         None
         | Some(
@@ -3333,6 +3351,7 @@ async fn run_merge_for_pull_inner(
             perform_three_way_merge(
                 current_commit,
                 target_commit,
+                resolved_target,
                 bases,
                 upstream,
                 merge_options,
@@ -3670,8 +3689,7 @@ fn finalize_merge_message(
 
 async fn resolve_merge_message(
     current: ObjectHash,
-    target: ObjectHash,
-    upstream: &str,
+    target: &MergeTarget,
     head_name: &str,
     settings: MergeMessageSettings<'_>,
 ) -> Result<String, PullMergeError> {
@@ -3680,17 +3698,15 @@ async fn resolve_merge_message(
             message.clone(),
             current,
             target,
-            upstream,
             settings.merge_log,
         )
         .map_err(PullMergeError::History),
         None => {
             let destination = settings.into_name.unwrap_or(head_name);
-            let suppress = merge_suppress_destination(destination).await?;
+            let suppress = merge_should_suppress_destination(head_name, settings.into_name).await?;
             crate::command::merge_message::default_message(
                 current,
                 target,
-                upstream,
                 (!suppress).then_some(destination),
                 settings.merge_log,
             )
@@ -3705,7 +3721,11 @@ async fn resolve_merge_message(
     finalize_merge_message(&message, settings.cleanup, settings.edit)
 }
 
-async fn merge_suppress_destination(destination: &str) -> Result<bool, PullMergeError> {
+async fn merge_should_suppress_destination(
+    head_name: &str,
+    into_name: Option<&str>,
+) -> Result<bool, PullMergeError> {
+    let destination = into_name.unwrap_or(head_name);
     let entries = crate::internal::config::ConfigKv::get_all("merge.suppressDest")
         .await
         .map_err(|error| {
@@ -3717,6 +3737,9 @@ async fn merge_suppress_destination(destination: &str) -> Result<bool, PullMerge
             )
         })?;
     if entries.is_empty() {
+        // Git fmt-merge-msg default `merge.suppressDest`: suppress `"main"` /
+        // `"master"` (both as default current branch and via `--into-name`);
+        // other destination names and detached `HEAD` append ` into <dest>`.
         return Ok(matches!(destination, "main" | "master"));
     }
     let mut patterns: Vec<String> = Vec::new();
@@ -3753,6 +3776,7 @@ fn glob_matches(pattern: &str, value: &str) -> bool {
 async fn perform_ours_merge(
     current_commit: Commit,
     target_commit: Commit,
+    resolved_target: &MergeTarget,
     upstream: &str,
     options: ThreeWayMergeOptions<'_>,
 ) -> Result<PullMergeSummary, PullMergeError> {
@@ -3765,8 +3789,7 @@ async fn perform_ours_merge(
     let head_name = current_head_name().await?;
     let resolved_message = resolve_merge_message(
         current_commit.id,
-        target_commit.id,
-        upstream,
+        resolved_target,
         &head_name,
         MergeMessageSettings::from_three_way_options(&options),
     )
@@ -3900,6 +3923,7 @@ async fn perform_ours_merge(
 async fn perform_three_way_merge(
     current_commit: Commit,
     target_commit: Commit,
+    resolved_target: &MergeTarget,
     base_commits: Vec<Commit>,
     upstream: &str,
     options: ThreeWayMergeOptions<'_>,
@@ -3958,6 +3982,7 @@ async fn perform_three_way_merge(
         && let Some(summary) = perform_incremental_three_way_merge(
             current_commit.clone(),
             target_commit.clone(),
+            resolved_target,
             base_commits.first(),
             head_name.clone(),
             upstream,
@@ -4181,8 +4206,7 @@ async fn perform_three_way_merge(
     let message_settings = MergeMessageSettings::from_three_way_options(&options);
     let resolved_message = match resolve_merge_message(
         current_commit.id,
-        target_commit.id,
-        upstream,
+        resolved_target,
         &head_name,
         message_settings,
     )
@@ -4197,8 +4221,7 @@ async fn perform_three_way_merge(
             if merge_result.conflicts.is_empty() && !options.squash && !options.no_commit {
                 let fallback = resolve_merge_message(
                     current_commit.id,
-                    target_commit.id,
-                    upstream,
+                    resolved_target,
                     &head_name,
                     MergeMessageSettings {
                         edit: false,
@@ -5028,9 +5051,27 @@ async fn run_merge_continue(
     // message resolved at merge start (including its source/cleanup result);
     // states written by older binaries carry no message and keep the plain
     // form. `--edit` may then replace either starting point.
-    let message = message_override
-        .or_else(|| state.message.clone())
-        .unwrap_or_else(|| format!("Merge {} into {}", state.target_ref, state.head_name));
+    let message = match message_override.or_else(|| state.message.clone()) {
+        Some(existing) => existing,
+        None => {
+            let fallback_target = match resolve_merge_target(&state.target_ref).await {
+                Ok(resolved) => resolved,
+                Err(_) => MergeTarget {
+                    kind: MergeTargetKind::Commit,
+                    name: state.target.clone(),
+                    literal: state.target_ref.clone(),
+                    oid: targets.first().copied().unwrap_or(orig_head),
+                    tag_message: None,
+                },
+            };
+            let suppress = merge_should_suppress_destination(&state.head_name, None).await?;
+            format_default_subject(
+                &fallback_target.kind,
+                &fallback_target.name,
+                (!suppress).then_some(state.head_name.as_str()),
+            )
+        }
+    };
     let message = if edit {
         edit_merge_message(&message).await?
     } else {
@@ -5337,32 +5378,197 @@ async fn run_merge_quit(output: &OutputConfig) -> Result<MergeOutput, MergeError
     })
 }
 
-async fn resolve_merge_target(target_ref: &str) -> Result<ObjectHash, Box<dyn std::error::Error>> {
+async fn resolve_remote_tracking_target(
+    short_name: &str,
+) -> Result<Option<MergeTarget>, PullMergeError> {
+    let mut slash_idx = 0usize;
+    while let Some(rel) = short_name[slash_idx..].find('/') {
+        let split = slash_idx + rel;
+        let remote = &short_name[..split];
+        let branch_part = &short_name[split + 1..];
+        if !remote.is_empty() && !branch_part.is_empty() {
+            let full_ref = format!("refs/remotes/{short_name}");
+            let found = match Branch::find_branch_result(&full_ref, Some(remote)).await {
+                Ok(Some(branch)) => Some(branch),
+                Ok(None) => Branch::find_branch_result(branch_part, Some(remote))
+                    .await
+                    .map_err(|error: BranchStoreError| {
+                        PullMergeError::History(error.to_string())
+                    })?,
+                Err(error) => return Err(PullMergeError::History(error.to_string())),
+            };
+            if let Some(branch) = found {
+                return Ok(Some(MergeTarget {
+                    kind: MergeTargetKind::RemoteTracking {
+                        remote: remote.to_string(),
+                    },
+                    name: short_name.to_string(),
+                    literal: short_name.to_string(),
+                    oid: branch.commit,
+                    tag_message: None,
+                }));
+            }
+        }
+        slash_idx = split + 1;
+    }
+    Ok(None)
+}
+
+async fn resolve_tag_target(tag_name: &str) -> Result<Option<MergeTarget>, PullMergeError> {
+    let tag_ref = crate::internal::tag::find_tag_ref(tag_name)
+        .await
+        .map_err(|error| PullMergeError::ObjectLoad {
+            object_id: format!("tag '{tag_name}'"),
+            detail: error.to_string(),
+        })?;
+    let Some(tag_ref) = tag_ref else {
+        return Ok(None);
+    };
+    let raw_oid_str = tag_ref.target.ok_or_else(|| PullMergeError::ObjectLoad {
+        object_id: format!("tag '{tag_name}'"),
+        detail: "tag reference is missing target object id".to_string(),
+    })?;
+    let raw_oid =
+        crate::internal::object_format::parse_repo_oid(&raw_oid_str).map_err(|error| {
+            PullMergeError::ObjectLoad {
+                object_id: format!("tag '{tag_name}' ({raw_oid_str})"),
+                detail: error.to_string(),
+            }
+        })?;
+    let storage = util::try_objects_storage().map_err(|error| PullMergeError::ObjectLoad {
+        object_id: format!("tag '{tag_name}' ({raw_oid})"),
+        detail: error.to_string(),
+    })?;
+    let mut current_oid = raw_oid;
+    let mut tag_message: Option<String> = None;
+    for _ in 0..16 {
+        let obj_type =
+            storage
+                .get_object_type(&current_oid)
+                .map_err(|error| PullMergeError::ObjectLoad {
+                    object_id: format!("tag '{tag_name}' ({current_oid})"),
+                    detail: error.to_string(),
+                })?;
+        match obj_type {
+            git_internal::internal::object::types::ObjectType::Commit => {
+                return Ok(Some(MergeTarget {
+                    kind: MergeTargetKind::Tag,
+                    name: tag_name.to_string(),
+                    literal: tag_name.to_string(),
+                    oid: current_oid,
+                    tag_message,
+                }));
+            }
+            git_internal::internal::object::types::ObjectType::Tag => {
+                let tag_obj: git_internal::internal::object::tag::Tag =
+                    load_object_raw(&current_oid).map_err(|error| PullMergeError::ObjectLoad {
+                        object_id: format!("tag '{tag_name}' ({current_oid})"),
+                        detail: error.to_string(),
+                    })?;
+                if tag_message.is_none() {
+                    let (body, _) = parse_commit_msg(&tag_obj.message);
+                    let trimmed = body.trim();
+                    if !trimmed.is_empty() {
+                        tag_message = Some(trimmed.to_string());
+                    }
+                }
+                current_oid = tag_obj.object_hash;
+            }
+            _ => {
+                return Err(PullMergeError::InvalidTarget(tag_name.to_string()));
+            }
+        }
+    }
+    Err(PullMergeError::ObjectLoad {
+        object_id: format!("tag '{tag_name}' ({raw_oid})"),
+        detail: "annotated tag nesting exceeded depth limit".to_string(),
+    })
+}
+
+async fn resolve_merge_target(target_ref: &str) -> Result<MergeTarget, PullMergeError> {
     if target_ref == crate::internal::pseudo_ref::PseudoRef::FetchHead.name() {
         let resolved = crate::internal::pseudo_ref::WorktreePseudoRefs::for_request()
             .resolve(crate::internal::pseudo_ref::PseudoRef::FetchHead)
             .await
-            .map_err(std::io::Error::other)?;
+            .map_err(|error| PullMergeError::History(error.to_string()))?;
         let Some(entry) = resolved else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "FETCH_HEAD has no mergeable ref",
-            )
-            .into());
+            return Err(PullMergeError::InvalidTarget(target_ref.to_string()));
         };
-        return get_target_commit(&entry.oid).await;
-    }
-
-    if let Some(remote) = target_ref.strip_prefix("refs/remotes/")
-        && let Some((remote_name, _)) = remote.split_once('/')
-        && let Some(branch) = Branch::find_branch_result(target_ref, Some(remote_name))
+        let commit_id = get_target_commit(&entry.oid)
             .await
-            .map_err(|error: BranchStoreError| Box::new(error) as Box<dyn std::error::Error>)?
-    {
-        return Ok(branch.commit);
+            .map_err(|_| PullMergeError::InvalidTarget(target_ref.to_string()))?;
+        return Ok(MergeTarget {
+            kind: MergeTargetKind::Commit,
+            name: commit_id.to_string(),
+            literal: target_ref.to_string(),
+            oid: commit_id,
+            tag_message: None,
+        });
     }
 
-    get_target_commit(target_ref).await
+    if let Some(branch_name) = target_ref.strip_prefix("refs/heads/")
+        && let Some(branch) = Branch::find_branch_result(branch_name, None)
+            .await
+            .map_err(|error: BranchStoreError| PullMergeError::History(error.to_string()))?
+    {
+        return Ok(MergeTarget {
+            kind: MergeTargetKind::Branch,
+            name: branch_name.to_string(),
+            literal: branch_name.to_string(),
+            oid: branch.commit,
+            tag_message: None,
+        });
+    }
+
+    if let Some(tag_name) = target_ref.strip_prefix("refs/tags/")
+        && let Some(target) = resolve_tag_target(tag_name).await?
+    {
+        return Ok(target);
+    }
+
+    if let Some(remote_rest) = target_ref.strip_prefix("refs/remotes/")
+        && let Some(target) = resolve_remote_tracking_target(remote_rest).await?
+    {
+        return Ok(target);
+    }
+
+    // DWIM short-name classification (ADR-I974-01 / AC24):
+    // branch-first (`refs/heads/<name>`) -> `refs/tags/<name>` -> `refs/remotes/<name>` -> raw ref/OID.
+    if !target_ref.starts_with("refs/") {
+        if let Some(branch) = Branch::find_branch_result(target_ref, None)
+            .await
+            .map_err(|error: BranchStoreError| PullMergeError::History(error.to_string()))?
+        {
+            return Ok(MergeTarget {
+                kind: MergeTargetKind::Branch,
+                name: target_ref.to_string(),
+                literal: target_ref.to_string(),
+                oid: branch.commit,
+                tag_message: None,
+            });
+        }
+
+        if let Some(target) = resolve_tag_target(target_ref).await? {
+            return Ok(target);
+        }
+
+        if target_ref.contains('/')
+            && let Some(target) = resolve_remote_tracking_target(target_ref).await?
+        {
+            return Ok(target);
+        }
+    }
+
+    let commit_id = get_target_commit(target_ref)
+        .await
+        .map_err(|_| PullMergeError::InvalidTarget(target_ref.to_string()))?;
+    Ok(MergeTarget {
+        kind: MergeTargetKind::Commit,
+        name: commit_id.to_string(),
+        literal: target_ref.to_string(),
+        oid: commit_id,
+        tag_message: None,
+    })
 }
 
 /// EVERY merge base of `lhs` and `rhs`, in the ascending-hex order
@@ -9883,6 +10089,7 @@ fn gitlink_gate_walk(
 async fn perform_incremental_three_way_merge(
     current_commit: Commit,
     target_commit: Commit,
+    resolved_target: &MergeTarget,
     base_commit: Option<&Commit>,
     head_name: String,
     upstream: &str,
@@ -10077,8 +10284,7 @@ async fn perform_incremental_three_way_merge(
     let message_settings = MergeMessageSettings::from_three_way_options(&options);
     let resolved_message = match resolve_merge_message(
         current_commit.id,
-        target_commit.id,
-        upstream,
+        resolved_target,
         &head_name,
         message_settings,
     )
@@ -10089,8 +10295,7 @@ async fn perform_incremental_three_way_merge(
             if conflicts.is_empty() && !options.squash && !options.no_commit {
                 let fallback = resolve_merge_message(
                     current_commit.id,
-                    target_commit.id,
-                    upstream,
+                    resolved_target,
                     &head_name,
                     MergeMessageSettings {
                         edit: false,
@@ -10942,6 +11147,7 @@ mod repository_fixture {
         ];
         let previous = keys.map(env::var_os);
         let mut paths = None;
+        #[cfg(feature = "storage-sqlite")]
         let mut pool = None;
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let fixture = MergeTestRepository::new();
@@ -10949,13 +11155,16 @@ mod repository_fixture {
                 fixture.repo.path().to_path_buf(),
                 fixture.config.root().to_path_buf(),
             ));
-            let conn = fixture
-                ._runtime
-                .block_on(crate::internal::db::get_db_conn_instance_for_path(
-                    &fixture.repo_path.join(ROOT_DIR).join(DATABASE),
-                ))
-                .expect("fixture's cached repository connection");
-            pool = Some(conn.get_sqlite_connection_pool().clone());
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let conn = fixture
+                    ._runtime
+                    .block_on(crate::internal::db::get_db_conn_instance_for_path(
+                        &fixture.repo_path.join(ROOT_DIR).join(DATABASE),
+                    ))
+                    .expect("fixture's cached repository connection");
+                pool = Some(conn.get_sqlite_connection_pool().clone());
+            }
             assert_eq!(
                 env::current_dir()
                     .expect("fixture CWD")
@@ -10982,6 +11191,7 @@ mod repository_fixture {
         assert_eq!(env::current_dir().expect("restored CWD"), original_cwd);
         assert_eq!(keys.map(env::var_os), previous);
         assert_eq!(git_internal::hash::get_hash_kind(), HashKind::Sha256);
+        #[cfg(feature = "storage-sqlite")]
         assert!(
             pool.expect("fixture pool was acquired").is_closed(),
             "cached pool must close before cleanup"
@@ -12627,6 +12837,167 @@ mod tests {
             !dot_libra.join("libra.db").exists(),
             "merge/rebase/cherry-pick/bisect on Redb must never create libra.db"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // issues/974 I974-01: target classification unit tests (AC1-AC4, AC24, AC35)
+    // -----------------------------------------------------------------------
+
+    async fn setup_classification_repo() -> Result<
+        (
+            tempfile::TempDir,
+            crate::utils::test::ChangeDirGuard,
+            ObjectHash,
+        ),
+        String,
+    > {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        crate::utils::test::setup_with_new_libra_in(dir.path()).await;
+        let guard = crate::utils::test::ChangeDirGuard::new(dir.path());
+        crate::internal::config::ConfigKv::set("user.name", "Tester", false)
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::internal::config::ConfigKv::set("user.email", "tester@example.com", false)
+            .await
+            .map_err(|e| e.to_string())?;
+        let blob = Blob::from_content("hello\n");
+        save_object(&blob, &blob.id).map_err(|e| e.to_string())?;
+        let tree =
+            Tree::from_tree_items(vec![git_internal::internal::object::tree::TreeItem::new(
+                TreeItemMode::Blob,
+                blob.id,
+                "a.txt".to_string(),
+            )])
+            .map_err(|e| e.to_string())?;
+        save_object(&tree, &tree.id).map_err(|e| e.to_string())?;
+        let sig = git_internal::internal::object::signature::Signature::new(
+            git_internal::internal::object::signature::SignatureType::Author,
+            "Tester".to_string(),
+            "tester@example.com".to_string(),
+        );
+        let commit = Commit::new(sig.clone(), sig, tree.id, vec![], "init\n");
+        save_object(&commit, &commit.id).map_err(|e| e.to_string())?;
+        Branch::update_branch("main", &commit.id.to_string(), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((dir, guard, commit.id))
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_local_branch_target() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        Branch::update_branch("side", &commit_id.to_string(), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let resolved = resolve_merge_target("side")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resolved.kind, MergeTargetKind::Branch);
+        assert_eq!(resolved.name, "side");
+        assert_eq!(resolved.oid, commit_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_tag_target() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        crate::internal::tag::create("v1", None, false, false)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let resolved = resolve_merge_target("v1")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resolved.kind, MergeTargetKind::Tag);
+        assert_eq!(resolved.name, "v1");
+        assert_eq!(resolved.oid, commit_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_remote_tracking_target() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        Branch::update_branch(
+            "refs/remotes/origin/x",
+            &commit_id.to_string(),
+            Some("origin"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let resolved = resolve_merge_target("refs/remotes/origin/x")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolved.kind,
+            MergeTargetKind::RemoteTracking {
+                remote: "origin".to_string()
+            }
+        );
+        assert_eq!(resolved.name, "origin/x");
+        assert_eq!(resolved.oid, commit_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_raw_oid_target() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        let hex = commit_id.to_string();
+        let resolved = resolve_merge_target(&hex)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resolved.kind, MergeTargetKind::Commit);
+        assert_eq!(resolved.name, hex);
+        assert_eq!(resolved.oid, commit_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_dwim_order_branch_first() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        Branch::update_branch("ambig", &commit_id.to_string(), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::internal::tag::create("ambig", None, false, false)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let resolved = resolve_merge_target("ambig")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolved.kind,
+            MergeTargetKind::Branch,
+            "branch-first DWIM must classify ambiguous name as Branch"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_remote_short_name() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        Branch::update_branch(
+            "refs/remotes/origin/x",
+            &commit_id.to_string(),
+            Some("origin"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let resolved = resolve_merge_target("origin/x")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolved.kind,
+            MergeTargetKind::RemoteTracking {
+                remote: "origin".to_string()
+            }
+        );
+        assert_eq!(resolved.name, "origin/x");
+        assert_eq!(resolved.oid, commit_id);
+        Ok(())
     }
 }
 

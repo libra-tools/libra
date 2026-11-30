@@ -66,6 +66,7 @@ fn args_with_filters(heads: bool, tags: bool, refs: bool) -> LsRemoteArgs {
         exit_code: false,
         sort: None,
         symref: false,
+        upload_pack: None,
         repository: Some("origin".to_string()),
         patterns: vec![],
     }
@@ -390,4 +391,39 @@ fn ls_remote_output_json_omits_empty_symrefs_and_includes_populated() {
         value["symrefs"],
         serde_json::json!([{"name": "HEAD", "target": "refs/heads/main"}]),
     );
+}
+
+#[test]
+fn write_ref_lines_emits_multiple_symrefs_in_order() {
+    let oid = "a".repeat(40);
+    let caps = vec![
+        "symref=HEAD:refs/heads/main".to_string(),
+        "symref=refs/heads/alias:refs/heads/main".to_string(),
+    ];
+    let entries = vec![
+        entry(&oid, "HEAD"),
+        entry(&oid, "refs/heads/alias"),
+        entry(&oid, "refs/heads/main"),
+    ];
+    let discovered = vec![
+        disc_ref("HEAD"),
+        disc_ref("refs/heads/alias"),
+        disc_ref("refs/heads/main"),
+    ];
+    let symrefs = resolve_output_symrefs(&caps, &entries, &discovered, true);
+    assert_eq!(symrefs.len(), 2);
+    let data = output_with(entries, symrefs);
+    let mut buf = Vec::new();
+    write_ref_lines(&mut buf, &data).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.contains("ref: refs/heads/main\tHEAD\n"));
+    assert!(text.contains("ref: refs/heads/main\trefs/heads/alias\n"));
+}
+
+#[test]
+fn parse_discovered_references_accepts_empty_flush_advertisement() {
+    let parsed =
+        super::parse_discovered_references(super::Bytes::from_static(b"0000"), super::UploadPack)
+            .expect("empty 0000 advertisement should parse cleanly");
+    assert!(parsed.refs.is_empty());
 }

@@ -11,6 +11,17 @@ use tempfile::tempdir;
 #[cfg(unix)]
 use super::{assert_cli_success, run_libra_command};
 
+#[cfg(unix)]
+fn active_repo_db_path(repo: &std::path::Path) -> std::path::PathBuf {
+    let dot_libra = repo.join(".libra");
+    let redb_git = dot_libra.join("redb/git.gen-00000001.redb");
+    if dot_libra.join("storage-format.json").is_file() && redb_git.is_file() {
+        redb_git
+    } else {
+        dot_libra.join("libra.db")
+    }
+}
+
 /// IN-06 (M-SLATER L1..L7): Verify that post-init writes (loose objects, fanout dirs,
 /// database/sidecars, index, pack/idx) respect the configured repository sharing mode.
 #[cfg(unix)]
@@ -81,9 +92,23 @@ fn test_shared_repo_later_writes_matrix() {
     // ─────────────────────────────────────────────────────────────────────────
     // L3: group shared repository: database files and index are 0664
     // ─────────────────────────────────────────────────────────────────────────
-    let db_path = repo_group.join(".libra/libra.db");
+    let db_path = active_repo_db_path(&repo_group);
     let db_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o7777;
-    assert_eq!(db_mode, 0o664, "libra.db must be 0664 in group repo");
+    // Redb repository stores start from `REPOSITORY_CONFIG_FILE_MODE` (0600), so
+    // `calc_shared_perm(0600, false, Group)` yields 0660; SQLite starts from
+    // umask 0644 and yields 0664.
+    let expected_group_db_mode = if db_path.extension().is_some_and(|ext| ext == "redb") {
+        0o660
+    } else {
+        0o664
+    };
+    assert_eq!(
+        db_mode,
+        expected_group_db_mode,
+        "repository database {} must be {:o} in group repo",
+        db_path.display(),
+        expected_group_db_mode
+    );
 
     for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = repo_group.join(format!(".libra/libra.db{suffix}"));
@@ -167,7 +192,7 @@ fn test_shared_repo_later_writes_matrix() {
         "commit 0640",
     );
 
-    let db_mode_0640 = fs::metadata(repo_0640.join(".libra/libra.db"))
+    let db_mode_0640 = fs::metadata(active_repo_db_path(&repo_0640))
         .unwrap()
         .permissions()
         .mode()

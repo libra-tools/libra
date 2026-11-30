@@ -7,6 +7,7 @@ use super::*;
 /// Plant one capture session per kind. The fixture drops the local
 /// `agent_session` CHECK first so a kind the repository schema does not know
 /// yet (a future kind) can be planted too.
+#[cfg(feature = "storage-sqlite")]
 fn plant_capture_kinds(repo: &std::path::Path, kinds: &[&str]) {
     let db = repo.join(".libra").join("libra.db");
     let script = r#"
@@ -40,14 +41,17 @@ conn.commit()
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn plant_unsupported_capture_kind(repo: &std::path::Path) {
     plant_capture_kinds(repo, &["hermes"]);
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn assert_unsupported_capture_kind_refused(output: &std::process::Output) {
     assert_capture_kind_refused(output, "hermes");
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn assert_capture_kind_refused(output: &std::process::Output, kind: &str) {
     assert_eq!(
         output.status.code(),
@@ -96,6 +100,7 @@ fn assert_capture_kind_refused(output: &std::process::Output, kind: &str) {
 }
 
 /// A local `hermes` capture row stops sync before D1/R2, including `--force`.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn unsupported_capture_kind_refuses_before_remote_write() {
     let repo = tempdir().unwrap();
@@ -110,6 +115,7 @@ fn unsupported_capture_kind_refuses_before_remote_write() {
 }
 
 /// JSON and progress mode use the same pre-write refusal and do not emit success.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn unsupported_capture_kind_json_and_progress_do_not_succeed() {
     let repo = tempdir().unwrap();
@@ -126,6 +132,7 @@ fn unsupported_capture_kind_json_and_progress_do_not_succeed() {
 /// PI-05: the fence allowlist is exactly the `agent_kind` set of the D1 DDL
 /// `cloud sync` creates, for both capture tables, and every kind in it
 /// passes the fence (the run stops later, at the credential preflight).
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn unsupported_capture_kind_allowlist_matches_d1_ddl() {
     use libra::utils::d1_client::{
@@ -175,6 +182,7 @@ fn unsupported_capture_kind_allowlist_matches_d1_ddl() {
 
 /// PI-05: an unknown future kind is refused like `hermes`, in every mode.
 /// PI-01 registers `pi` as a local-only identity; it stays refused too.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn unsupported_capture_kind_future_kind_is_refused() {
     let repo = tempdir().unwrap();
@@ -199,6 +207,7 @@ fn unsupported_capture_kind_future_kind_is_refused() {
 }
 
 /// Count TCP connections to a loopback listener that closes each one at once.
+#[cfg(feature = "storage-sqlite")]
 struct ConnectionCounter {
     url: String,
     count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -206,6 +215,7 @@ struct ConnectionCounter {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl ConnectionCounter {
     fn start() -> Self {
         use std::sync::{
@@ -249,6 +259,7 @@ impl ConnectionCounter {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl Drop for ConnectionCounter {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -262,6 +273,7 @@ impl Drop for ConnectionCounter {
 /// to a local counter, the refusal makes no remote request at all; the
 /// control run with an allowed kind shows the counter does see the first
 /// D1 request, so the zero is meaningful.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn unsupported_capture_kind_makes_no_remote_request() {
     let counter = ConnectionCounter::start();
@@ -353,8 +365,9 @@ fn test_cloud_status_json_output_empty_repo() {
 async fn packed_clone_fetch_and_divergent_commit_have_complete_cloud_coverage() {
     use std::collections::BTreeSet;
 
-    use libra::internal::model::object_index;
-    use sea_orm::{ColumnTrait, Database, EntityTrait, QueryFilter};
+    use libra::storage::runtime::{
+        open_git_store_read_only, open_git_store_read_write, open_repo_config_store_read_only,
+    };
 
     let (origin, _) = create_linear_git_repo(1);
     let work = tempdir().unwrap();
@@ -364,20 +377,28 @@ async fn packed_clone_fetch_and_divergent_commit_have_complete_cloud_coverage() 
         &run_libra_command(&["clone", "--no-local", url.as_str(), "clone"], work.path()),
         "packed clone",
     );
-    let db = Database::connect(format!(
-        "sqlite://{}",
-        repo.join(".libra/libra.db").display()
-    ))
-    .await
-    .unwrap();
-    let indexed = || async {
-        object_index::Entity::find()
-            .all(&db)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.o_id)
-            .collect::<BTreeSet<_>>()
+    let storage_dir = repo.join(".libra");
+    let repo_id = open_repo_config_store_read_only(&storage_dir)
+        .await
+        .unwrap()
+        .get("libra.repoid")
+        .await
+        .unwrap()
+        .expect("libra.repoid")
+        .value;
+    let indexed = || {
+        let storage_dir = storage_dir.clone();
+        let repo_id = repo_id.clone();
+        async move {
+            let store = open_git_store_read_only(&storage_dir).await.unwrap();
+            store
+                .list_object_index_by_repo(&repo_id, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.o_id)
+                .collect::<BTreeSet<_>>()
+        }
     };
     let origin_objects = || {
         let output = git_output(origin.path(), &["rev-list", "--objects", "--all"]);
@@ -447,11 +468,14 @@ async fn packed_clone_fetch_and_divergent_commit_have_complete_cloud_coverage() 
         assert!(local_rows.contains(oid), "missing locally written {oid}");
     }
     // Recreate a legacy gap underneath the already indexed local tree and on origin/main.
-    object_index::Entity::delete_many()
-        .filter(object_index::Column::OId.is_in(fetched.iter().cloned()))
-        .exec(&db)
-        .await
-        .unwrap();
+    {
+        let store = open_git_store_read_write(&storage_dir).await.unwrap();
+        let fetched_vec: Vec<String> = fetched.iter().cloned().collect();
+        store
+            .delete_object_index_rows(&repo_id, &fetched_vec)
+            .await
+            .unwrap();
+    }
     let expected_pending = indexed().await.len() + 6;
     let status = run_libra_command(&["--json", "cloud", "status"], &repo);
     assert_cli_success(&status, "cloud status");
@@ -473,8 +497,7 @@ async fn packed_clone_fetch_and_divergent_commit_have_complete_cloud_coverage() 
 
 #[tokio::test]
 async fn cloud_coverage_uses_repository_hash_and_requires_missing_blobs() {
-    use libra::internal::model::object_index;
-    use sea_orm::{ColumnTrait, Database, EntityTrait, QueryFilter};
+    use libra::storage::runtime::{open_git_store_read_write, open_repo_config_store_read_only};
 
     for format in ["sha1", "sha256", "blake3"] {
         let repo = create_committed_repo_with_format(format);
@@ -489,21 +512,25 @@ async fn cloud_coverage_uses_repository_hash_and_requires_missing_blobs() {
         assert_cli_success(&tree, "list committed tree");
         let tree = String::from_utf8(tree.stdout).unwrap();
         let blob = tree.split_whitespace().nth(2).unwrap();
-        let db = Database::connect(format!(
-            "sqlite://{}",
-            repo.join(".libra/libra.db").display()
-        ))
-        .await
-        .unwrap();
-        assert_eq!(
-            object_index::Entity::delete_many()
-                .filter(object_index::Column::OId.eq(blob))
-                .exec(&db)
-                .await
-                .unwrap()
-                .rows_affected,
-            1
-        );
+        let storage_dir = repo.join(".libra");
+        let repo_id = open_repo_config_store_read_only(&storage_dir)
+            .await
+            .unwrap()
+            .get("libra.repoid")
+            .await
+            .unwrap()
+            .expect("libra.repoid")
+            .value;
+        {
+            let store = open_git_store_read_write(&storage_dir).await.unwrap();
+            assert_eq!(
+                store
+                    .delete_object_index_rows(&repo_id, &[blob.to_string()])
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
         assert_eq!(
             status(),
             before,
@@ -816,4 +843,136 @@ fn test_cloud_help_lists_examples_banner() {
             "cloud --help should include `{invocation}`, stdout: {stdout}"
         );
     }
+}
+
+const CLOUD_TEST_OBJECT_INDEX_REJECTION_TRIGGER: &str = "test_reject_object_index_write";
+
+async fn set_object_index_write_rejection(repo: &std::path::Path, enabled: bool) {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let db_path = repo.join(".libra/libra.db");
+    let conn = Database::connect(format!("sqlite://{}", db_path.display()))
+        .await
+        .expect("open repository database for object-index fixture");
+    let sql = if enabled {
+        format!(
+            "CREATE TRIGGER {CLOUD_TEST_OBJECT_INDEX_REJECTION_TRIGGER} \
+             BEFORE INSERT ON object_index BEGIN \
+             SELECT RAISE(ABORT, 'test object-index write rejection'); END"
+        )
+    } else {
+        format!("DROP TRIGGER IF EXISTS {CLOUD_TEST_OBJECT_INDEX_REJECTION_TRIGGER}")
+    };
+    conn.execute_raw(Statement::from_string(conn.get_database_backend(), sql))
+        .await
+        .expect("install object-index rejection fixture");
+    conn.close()
+        .await
+        .expect("close object-index fixture connection");
+}
+
+#[tokio::test]
+async fn commit_with_index_failure_is_quiet_without_cloud_config() {
+    let repo = tempdir().expect("create temp repo");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    std::fs::write(p.join("indexed.txt"), "content\n").expect("write fixture");
+    assert_cli_success(
+        &run_libra_command(&["add", "indexed.txt"], p),
+        "stage fixture",
+    );
+
+    set_object_index_write_rejection(p, true).await;
+    let cleared_cloud_env = [
+        ("LIBRA_D1_ACCOUNT_ID", ""),
+        ("LIBRA_D1_API_TOKEN", ""),
+        ("LIBRA_D1_DATABASE_ID", ""),
+        ("LIBRA_STORAGE_ENDPOINT", ""),
+        ("LIBRA_STORAGE_BUCKET", ""),
+        ("LIBRA_STORAGE_ACCESS_KEY", ""),
+        ("LIBRA_STORAGE_SECRET_KEY", ""),
+    ];
+    let committed = run_libra_command_with_stdin_and_env(
+        &[
+            "--exit-code-on-warning",
+            "commit",
+            "-m",
+            "quiet local drain",
+            "--no-verify",
+        ],
+        p,
+        "",
+        &cleared_cloud_env,
+    );
+    assert_eq!(
+        committed.status.code(),
+        Some(0),
+        "without cloud config, drain failures must not exit 9 under --exit-code-on-warning; stderr={}",
+        String::from_utf8_lossy(&committed.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&committed.stderr);
+    assert!(
+        !stderr.contains("cloud object-index") && !stderr.contains("durable repair queue"),
+        "without cloud config, stderr must not contain cloud drain warnings: {stderr}"
+    );
+    let marker_dir = p.join(".libra/object-index-repair");
+    let pending = std::fs::read_dir(&marker_dir)
+        .expect("repair marker directory should exist")
+        .count();
+    assert!(
+        pending >= 2,
+        "durable repair markers must still be written locally (got {pending})"
+    );
+}
+
+#[tokio::test]
+async fn commit_with_index_failure_warns_when_cloud_configured() {
+    let repo = tempdir().expect("create temp repo");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    std::fs::write(p.join("indexed.txt"), "content\n").expect("write fixture");
+    assert_cli_success(
+        &run_libra_command(&["add", "indexed.txt"], p),
+        "stage fixture",
+    );
+
+    set_object_index_write_rejection(p, true).await;
+    let fake_cloud_env = [
+        ("LIBRA_D1_ACCOUNT_ID", "acct-test"),
+        ("LIBRA_D1_API_TOKEN", "tok-test"),
+        ("LIBRA_D1_DATABASE_ID", "db-test"),
+        ("LIBRA_STORAGE_ENDPOINT", "https://r2.invalid"),
+        ("LIBRA_STORAGE_BUCKET", "bucket-test"),
+        ("LIBRA_STORAGE_ACCESS_KEY", "ak-test"),
+        ("LIBRA_STORAGE_SECRET_KEY", "sk-test"),
+    ];
+    let committed = run_libra_command_with_stdin_and_env(
+        &[
+            "--exit-code-on-warning",
+            "commit",
+            "-m",
+            "warn configured drain",
+            "--no-verify",
+        ],
+        p,
+        "",
+        &fake_cloud_env,
+    );
+    assert_eq!(
+        committed.status.code(),
+        Some(9),
+        "with cloud config, drain failures must exit 9 under --exit-code-on-warning; stderr={}",
+        String::from_utf8_lossy(&committed.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&committed.stderr);
+    assert!(
+        stderr.contains("durable repair queue") && stderr.contains("libra cloud sync"),
+        "with cloud config, stderr must retain cloud drain warning: {stderr}"
+    );
+    assert!(
+        stderr.contains("LBR-WARN-001"),
+        "expected LBR-WARN-001 on --exit-code-on-warning: {stderr}"
+    );
 }

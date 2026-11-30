@@ -362,9 +362,9 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | Option | Description |
 |--------|-------------|
 | `<branch>...` | One or more target branches, commits, or remote-tracking refs. Two or more select the atomic octopus path. |
-| `-m, --message <MSG>` | Override the merge commit message (default `Merge <branch> into <head>`). Also accepted with `--continue`, where it overrides the message recorded when the conflicted merge started — a Libra extension, since Git's `--continue` takes no arguments. |
+| `-m, --message <MSG>` | Override the merge commit message (default decorated subject: `Merge branch '<name>'`, `Merge tag '<name>'`, `Merge remote-tracking branch '<remote>/<branch>'`, or `Merge commit '<full-oid>'`, plus ` into <dest>` when merging on detached `HEAD` or with `--into-name` different from the current branch). Also accepted with `--continue`, where it overrides the message recorded when the conflicted merge started — a Libra extension, since Git's `--continue` takes no arguments. |
 | `-F, --file <FILE>` | Read the merge message from a file. It is mutually exclusive with `-m`, and may also override the saved message during `--continue`. |
-| `--into-name <NAME>` | Use `NAME` as the destination in an automatically generated message (`Merge <branch> into <NAME>`). It does not alter an explicit `-m`/`-F` message and is unavailable with `--continue`. |
+| `--into-name <NAME>` | Use `NAME` as the destination in an automatically generated message (adds ` into <NAME>` when `NAME` differs from the current branch, or suppresses it when `NAME` matches the current branch; `merge.suppressDest` overrides the default rule). It does not alter an explicit `-m`/`-F` message and is unavailable with `--continue`. |
 | `-e, --edit` | Open `$GIT_EDITOR`, `core.editor`, `$VISUAL`, or `$EDITOR` on the resolved message. Libra does not edit by default; an empty edited result aborts before merge state or a commit is written. Available with `--continue`. |
 | `--cleanup=<MODE>` | Use `strip`, `whitespace`, `verbatim`, `scissors`, or `default` message cleanup. Without editing, `default` and `scissors` use the shared `whitespace` behavior; cleanup occurs before `--signoff`. |
 | `--ff` | Allow fast-forwarding when possible, overriding `merge.ff=false|only`. |
@@ -633,9 +633,9 @@ A binary rename/rename(1to2) whose content cannot be merged warns `Cannot merge 
 
 `--commit` forces the merge commit and overrides `branch.<name>.mergeOptions=--no-commit`; `--no-commit` and `--commit` are last-one-wins. `branch.<name>.mergeOptions` tokens `--commit`, `--no-commit`, and `--squash` are read for the current branch, with explicit CLI flags winning. `--squash` combined with an effective `--commit` fails with `options '--squash' and '--commit.' cannot be used together`.
 
-`--into-name <name>` replaces the destination branch in generated messages, and `merge.suppressDest` (repeatable glob; an empty value clears earlier values; unset defaults to `main`/`master`) omits the ` into <name>` suffix when the destination matches. Explicit `-m`/`-F` are unaffected.
+`--into-name <name>` replaces the destination branch in generated messages: `main` and `master` omit ` into <dest>` by default (matching Git's `merge.suppressDest`), non-suppressed branches / `--into-name <other>` append ` into <dest>`, detached HEAD appends ` into HEAD`, and explicit `merge.suppressDest` patterns (repeatable glob; an empty value clears earlier values) override suffix suppression. Explicit `-m`/`-F` are unaffected. Merge subjects are decorated by target kind: branch, tag, remote-tracking branch, or commit. Merge `--log` section headers use the same ref-kind prefixes (`* <branch>:` for local branches, `* tag '<name>':`, `* remote-tracking branch '<remote>/<branch>':`, `* commit '<literal>':`), fold annotated tag messages above the section header, and keep a literal user argument for commit targets.
 
-Automatic octopus messages list targets as Git does (`Merge branches 'a' and 'b'`, or `'a', 'b' and 'c'`), honor `--into-name`, and apply `merge.suppressDest` to omit the destination suffix.
+Automatic octopus messages pluralize all-branch merges (`Merge branches 'a' and 'b'`, `Merge branches 'a', 'b' and 'c'`) and decorate mixed/tag/commit targets by kind (`Merge branch 'a', tag 't'`, `Merge branch 'a', commit '<full-oid>'`), honor `--into-name`, and apply the same destination suffix rules.
 
 `-s` names are validated against Git's `[A-Za-z0-9_.-]+` whitelist (not `.`/`..`); a missing external `git-merge-<name>` reports `Could not find merge strategy '<name>'.` (exit 1), while an executable external strategy is still refused with `LBR-UNSUPPORTED-001` in this release.
 

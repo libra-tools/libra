@@ -70,6 +70,41 @@ pub(crate) struct CliErrorReport {
 
 #[cfg(unix)]
 pub(crate) const SSH_PUBLICKEY_AUTH_OUTPUT_MODES: [&str; 4] = ["human", "json", "machine", "debug"];
+
+/// Returns the primary repository metadata database file name for the compiled
+/// default storage backend (`git.redb` when `storage-redb` is compiled,
+/// `libra.db` for pure `storage-sqlite` builds).
+#[allow(dead_code)]
+pub(crate) fn repo_storage_db_filename() -> &'static str {
+    if cfg!(feature = "storage-redb") {
+        "git.redb"
+    } else {
+        "libra.db"
+    }
+}
+
+/// Returns the primary metadata database path inside a repository storage
+/// directory (`.libra` for non-bare repos or the bare repo directory itself),
+/// preferring whichever backend file actually exists on disk (`redb/git.gen-*.redb`
+/// via [`libra::storage::runtime::resolve_repo_git_redb_path`] or `libra.db`).
+#[allow(dead_code)]
+pub(crate) fn repo_storage_db_path(storage_dir: &Path) -> std::path::PathBuf {
+    #[cfg(feature = "storage-redb")]
+    if let Ok(redb) = libra::storage::runtime::resolve_repo_git_redb_path(storage_dir)
+        && redb.exists()
+    {
+        return redb;
+    }
+    let sqlite = storage_dir.join("libra.db");
+    if sqlite.exists() {
+        return sqlite;
+    }
+    #[cfg(feature = "storage-redb")]
+    if let Ok(redb) = libra::storage::runtime::resolve_repo_git_redb_path(storage_dir) {
+        return redb;
+    }
+    storage_dir.join(repo_storage_db_filename())
+}
 #[cfg(unix)]
 const SSH_PUBLICKEY_AUTH_MESSAGE: &str =
     "SSH public-key authentication failed: Permission denied (publickey)";
@@ -1053,6 +1088,7 @@ mod fsck_test;
 mod gc_test;
 mod grep_test;
 mod hash_object_test;
+#[cfg(feature = "storage-sqlite")]
 #[path = "../helpers/historical_schema.rs"]
 mod historical_schema;
 mod hooks_help_test;
@@ -1167,3 +1203,446 @@ mod worktree_test;
 mod write_tree_test;
 
 mod util_regression_test;
+
+#[path = "../helpers/snapshot.rs"]
+pub(crate) mod snapshot;
+
+mod snapshot_selftest {
+    use std::{
+        fs,
+        io::{Read, Write},
+        str::FromStr,
+    };
+
+    use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+    use git_internal::{
+        hash::ObjectHash,
+        internal::{
+            index::Index,
+            object::{
+                ObjectTrait,
+                blob::Blob,
+                commit::Commit,
+                signature::{Signature, SignatureType},
+            },
+        },
+    };
+    use libra::utils::{client_storage::ClientStorage, index_ext::set_skip_worktree};
+    use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+    use tempfile::tempdir;
+
+    use super::{
+        run_libra_command_with_env,
+        snapshot::{SnapCompareOptions, assert_snap_eq, assert_snap_ne, capture_snapshot},
+    };
+
+    fn run_isolated(
+        args: &[&str],
+        cwd: &std::path::Path,
+        env_root: &std::path::Path,
+    ) -> std::process::Output {
+        let home = env_root.join("home");
+        let global_db = env_root.join("global.db");
+        let system_db = env_root.join("system.db");
+        let _ = fs::create_dir_all(&home);
+        let home_s = home.to_string_lossy().into_owned();
+        let global_s = global_db.to_string_lossy().into_owned();
+        let system_s = system_db.to_string_lossy().into_owned();
+        run_libra_command_with_env(
+            args,
+            cwd,
+            &[
+                ("HOME", &home_s),
+                ("XDG_CONFIG_HOME", &home_s),
+                ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+                ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+                ("LIBRA_COMMITTER_NAME", "Snap Tester"),
+                ("LIBRA_COMMITTER_EMAIL", "snap@example.com"),
+                ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+            ],
+        )
+    }
+
+    fn init_repo_with_commit(root: &std::path::Path, env_root: &std::path::Path) -> String {
+        let out = run_isolated(&["init"], root, env_root);
+        assert!(
+            out.status.success(),
+            "init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = run_isolated(&["config", "user.name", "Snap Tester"], root, env_root);
+        assert!(out.status.success());
+        let out = run_isolated(
+            &["config", "user.email", "snap@example.com"],
+            root,
+            env_root,
+        );
+        assert!(out.status.success());
+        fs::write(root.join("a.txt"), b"hello world\n").unwrap();
+        let out = run_isolated(&["add", "a.txt"], root, env_root);
+        assert!(out.status.success());
+        let out = run_isolated(
+            &["commit", "--no-gpg-sign", "-m", "initial"],
+            root,
+            env_root,
+        );
+        assert!(
+            out.status.success(),
+            "commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = run_isolated(&["rev-parse", "HEAD"], root, env_root);
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    async fn exec_sql(repo: &std::path::Path, sql: &str) {
+        let db_url = format!("sqlite://{}", repo.join(".libra/libra.db").display());
+        let db = Database::connect(&db_url).await.expect("connect sqlite");
+        db.execute_raw(Statement::from_string(DbBackend::Sqlite, sql.to_string()))
+            .await
+            .expect("execute sql");
+        let _ = db.close().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_detects_single_component_changes() {
+        let tmp = tempdir().unwrap();
+        let env_root = tmp.path().join("env");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let head1 = init_repo_with_commit(&repo, &env_root);
+
+        // Create second commit, tag, and note so every table has baseline rows.
+        fs::write(repo.join("b.txt"), b"second file\n").unwrap();
+        assert!(
+            run_isolated(&["add", "b.txt"], &repo, &env_root)
+                .status
+                .success()
+        );
+        assert!(
+            run_isolated(
+                &["commit", "--no-gpg-sign", "-m", "second"],
+                &repo,
+                &env_root
+            )
+            .status
+            .success()
+        );
+        let head2 =
+            String::from_utf8_lossy(&run_isolated(&["rev-parse", "HEAD"], &repo, &env_root).stdout)
+                .trim()
+                .to_string();
+
+        assert!(
+            run_isolated(&["tag", "v1", &head1], &repo, &env_root)
+                .status
+                .success()
+        );
+        assert!(
+            run_isolated(&["notes", "add", "-m", "note1", &head2], &repo, &env_root)
+                .status
+                .success()
+        );
+
+        // Insert a deterministic encrypted config_kv row for the ciphertext test.
+        exec_sql(
+            &repo,
+            "INSERT INTO config_kv (key, value, encrypted) VALUES ('test.secret', 'deadbeef01', 1)",
+        )
+        .await;
+
+        let strict = SnapCompareOptions::strict();
+
+        // 1. Change only a `refs/tags/*` target.
+        let s0 = capture_snapshot(&repo).await.expect("s0");
+        exec_sql(
+            &repo,
+            &format!(
+                "UPDATE reference SET \"commit\" = '{head2}' WHERE kind = 'Tag' AND name = 'refs/tags/v1'"
+            ),
+        )
+        .await;
+        let s1 = capture_snapshot(&repo).await.expect("s1");
+        assert_snap_ne(&s0, &s1, &strict, "tag ref target change");
+        // Restore
+        exec_sql(
+            &repo,
+            &format!(
+                "UPDATE reference SET \"commit\" = '{head1}' WHERE kind = 'Tag' AND name = 'refs/tags/v1'"
+            ),
+        )
+        .await;
+
+        // 2. Change only one row's `blob` in `notes` table.
+        let s0 = capture_snapshot(&repo).await.expect("s0 notes");
+        exec_sql(
+            &repo,
+            &format!("UPDATE notes SET blob = '{head1}' WHERE object = '{head2}'"),
+        )
+        .await;
+        let s1 = capture_snapshot(&repo).await.expect("s1 notes");
+        assert_snap_ne(&s0, &s1, &strict, "notes blob change");
+        let orig_note_blob = s0.notes[0].blob.clone();
+        exec_sql(
+            &repo,
+            &format!("UPDATE notes SET blob = '{orig_note_blob}' WHERE object = '{head2}'"),
+        )
+        .await;
+
+        // 3. Replace a regular worktree file with a symlink pointing to a file with the same content.
+        #[cfg(unix)]
+        {
+            let s0 = capture_snapshot(&repo).await.expect("s0 symlink");
+            let outside = tmp.path().join("same-content.txt");
+            fs::write(&outside, b"hello world\n").unwrap();
+            fs::remove_file(repo.join("a.txt")).unwrap();
+            std::os::unix::fs::symlink(&outside, repo.join("a.txt")).unwrap();
+            let s1 = capture_snapshot(&repo).await.expect("s1 symlink");
+            assert_snap_ne(&s0, &s1, &strict, "regular file replaced by symlink");
+            fs::remove_file(repo.join("a.txt")).unwrap();
+            fs::write(repo.join("a.txt"), b"hello world\n").unwrap();
+        }
+
+        // 4. Change only one `operation_head` row's `generation`.
+        let s0 = capture_snapshot(&repo).await.expect("s0 op_head");
+        if s0.operation_log.heads.is_empty() {
+            exec_sql(
+                &repo,
+                "INSERT INTO operation_head (repo_id, scope_key, op_id, generation) VALUES ('r1', 'worktree:main', 'op-base', 1)",
+            )
+            .await;
+        }
+        let s0 = capture_snapshot(&repo).await.expect("s0 op_head 2");
+        exec_sql(
+            &repo,
+            "UPDATE operation_head SET generation = generation + 1 WHERE rowid = (SELECT MIN(rowid) FROM operation_head)",
+        )
+        .await;
+        let s1 = capture_snapshot(&repo).await.expect("s1 op_head");
+        assert_snap_ne(&s0, &s1, &strict, "operation_head generation change");
+        exec_sql(
+            &repo,
+            "UPDATE operation_head SET generation = generation - 1 WHERE rowid = (SELECT MIN(rowid) FROM operation_head)",
+        )
+        .await;
+
+        // 5. Append only one `operation` row.
+        let s0 = capture_snapshot(&repo).await.expect("s0 op row");
+        exec_sql(
+            &repo,
+            "INSERT INTO operation (op_id, repo_id, format_version, kind, status, command_name, scope_kind, pre_view_oid, post_view_oid, start_ts) VALUES ('op-synthetic-selftest', 'r1', 2, 'command', 'committed', 'synthetic', 'main', '0000000000000000000000000000000000000000', '0000000000000000000000000000000000000000', 1700000000)",
+        )
+        .await;
+        let s1 = capture_snapshot(&repo).await.expect("s1 op row");
+        assert_snap_ne(&s0, &s1, &strict, "append operation row");
+        exec_sql(
+            &repo,
+            "DELETE FROM operation WHERE op_id = 'op-synthetic-selftest'",
+        )
+        .await;
+
+        // 6. Rewrite only `.libra/info/operation-pointer.json`.
+        let pointer_path = repo.join(".libra/info/operation-pointer.json");
+        let s0 = capture_snapshot(&repo).await.expect("s0 pointer");
+        let orig_pointer = fs::read(&pointer_path).ok();
+        let _ = fs::create_dir_all(pointer_path.parent().unwrap());
+        fs::write(&pointer_path, b"{\"op_id\":\"mutated-pointer\"}").unwrap();
+        let s1 = capture_snapshot(&repo).await.expect("s1 pointer");
+        assert_snap_ne(&s0, &s1, &strict, "operation pointer file change");
+        match orig_pointer {
+            Some(bytes) => fs::write(&pointer_path, bytes).unwrap(),
+            None => {
+                let _ = fs::remove_file(&pointer_path);
+            }
+        }
+
+        // 7 & 8. Flip only `skip_worktree` and only `intent_to_add` in index.
+        let idx_path = repo.join(".libra/index");
+        let orig_index_bytes = fs::read(&idx_path).unwrap();
+        let s0 = capture_snapshot(&repo).await.expect("s0 index flags");
+        {
+            let mut idx = Index::load(&idx_path).unwrap();
+            assert!(set_skip_worktree(&mut idx, "a.txt", true));
+            idx.save(&idx_path).unwrap();
+        }
+        let s1 = capture_snapshot(&repo).await.expect("s1 skip_worktree");
+        assert_snap_ne(&s0, &s1, &strict, "skip_worktree flag change");
+        fs::write(&idx_path, &orig_index_bytes).unwrap();
+
+        {
+            let mut idx = Index::load(&idx_path).unwrap();
+            let mut entry = idx.remove("a.txt", 0).unwrap();
+            entry.flags.intent_to_add = true;
+            entry.flags.extended = entry.flags.extended_word().is_some();
+            idx.update(entry);
+            idx.save(&idx_path).unwrap();
+        }
+        let s1 = capture_snapshot(&repo).await.expect("s1 intent_to_add");
+        assert_snap_ne(&s0, &s1, &strict, "intent_to_add flag change");
+        fs::write(&idx_path, &orig_index_bytes).unwrap();
+
+        // 9. Rewrite a loose object with a different zlib compression level (⑤ unchanged, ⑧ changed).
+        let s0 = capture_snapshot(&repo).await.expect("s0 zlib");
+        let first_loose_rel = s0
+            .loose_files
+            .keys()
+            .next()
+            .expect("at least one loose object")
+            .clone();
+        let loose_path = repo.join(".libra/objects").join(&first_loose_rel);
+        let orig_loose_bytes = fs::read(&loose_path).unwrap();
+        let mut raw_decompressed = Vec::new();
+        ZlibDecoder::new(orig_loose_bytes.as_slice())
+            .read_to_end(&mut raw_decompressed)
+            .unwrap();
+        // Try Compression::none() (and fallback to Compression::best() if identical).
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::none());
+        enc.write_all(&raw_decompressed).unwrap();
+        let recompressed = enc.finish().unwrap();
+        assert_ne!(
+            recompressed, orig_loose_bytes,
+            "recompressed loose bytes must differ"
+        );
+        fs::write(&loose_path, &recompressed).unwrap();
+        let s1 = capture_snapshot(&repo).await.expect("s1 zlib");
+        assert_eq!(
+            s0.objects, s1.objects,
+            "⑤ logical objects must stay identical"
+        );
+        assert_snap_ne(&s0, &s1, &strict, "loose object different zlib level");
+        fs::write(&loose_path, &orig_loose_bytes).unwrap();
+
+        // 10. Move loose objects into a pack (`libra repack -a -d`) so ⑤ is unchanged while ⑧ changes.
+        let s0 = capture_snapshot(&repo).await.expect("s0 before repack");
+        let repack_out = run_isolated(&["repack", "-a", "-d"], &repo, &env_root);
+        assert!(
+            repack_out.status.success(),
+            "repack failed: {}",
+            String::from_utf8_lossy(&repack_out.stderr)
+        );
+        let s1 = capture_snapshot(&repo).await.expect("s1 after repack");
+        assert_eq!(
+            s0.objects, s1.objects,
+            "⑤ logical objects must stay identical after repack"
+        );
+        assert_snap_ne(&s0, &s1, &strict, "loose objects moved into pack");
+
+        // 11. Flip 1 byte in a pack file's trailing trailer checksum (filename & headers unchanged).
+        let pack_dir = repo.join(".libra/objects/pack");
+        let pack_file = fs::read_dir(&pack_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "pack"))
+            .expect("pack file exists after repack");
+        let orig_pack_bytes = fs::read(&pack_file).unwrap();
+        let mut tampered_pack = orig_pack_bytes.clone();
+        let last_idx = tampered_pack.len() - 1;
+        tampered_pack[last_idx] ^= 0x01;
+        fs::write(&pack_file, &tampered_pack).unwrap();
+        match capture_snapshot(&repo).await {
+            Err(_) => {} // Err on corrupt pack trailer is explicitly valid.
+            Ok(s_tampered) => assert_snap_ne(&s1, &s_tampered, &strict, "pack trailer 1-byte flip"),
+        }
+        fs::write(&pack_file, &orig_pack_bytes).unwrap();
+
+        // 12. Corrupt an `.idx` file to unparseable bytes -> capture_snapshot MUST return Err.
+        let idx_file = fs::read_dir(&pack_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "idx"))
+            .expect("idx file exists after repack");
+        let orig_idx_file_bytes = fs::read(&idx_file).unwrap();
+        fs::write(&idx_file, b"not-a-valid-pack-index").unwrap();
+        assert!(
+            capture_snapshot(&repo).await.is_err(),
+            "capture_snapshot must fail on unparseable pack .idx"
+        );
+        fs::write(&idx_file, &orig_idx_file_bytes).unwrap();
+
+        // 13. Failure-path ⑤ rule: adding only a blob -> equal; adding only a commit -> NOT equal.
+        let fail_opts = SnapCompareOptions::failed_command("commit");
+        let s0 = capture_snapshot(&repo).await.expect("s0 fail rule");
+        let storage = ClientStorage::try_init(repo.join(".libra/objects")).unwrap();
+        let blob = Blob::from_content("unreachable failure blob");
+        storage.put(&blob.id, &blob.data, blob.get_type()).unwrap();
+        let s_blob = capture_snapshot(&repo).await.expect("s_blob");
+        assert_snap_eq(&s0, &s_blob, &fail_opts);
+
+        let dummy_sig = Signature::new(
+            SignatureType::Author,
+            "Snap Tester".into(),
+            "snap@example.com".into(),
+        );
+        let tree_hash = ObjectHash::from_str(&head1).unwrap();
+        let commit = Commit::new(
+            dummy_sig.clone(),
+            Signature::new(
+                SignatureType::Committer,
+                "Snap Tester".into(),
+                "snap@example.com".into(),
+            ),
+            tree_hash,
+            vec![],
+            "unreachable failure commit",
+        );
+        let commit_bytes = commit.to_data().unwrap();
+        storage
+            .put(&commit.id, &commit_bytes, commit.get_type())
+            .unwrap();
+        let s_commit = capture_snapshot(&repo).await.expect("s_commit");
+        assert_snap_ne(
+            &s0,
+            &s_commit,
+            &fail_opts,
+            "new commit disallowed on failure path",
+        );
+
+        // 14. Replace ciphertext of an existing encrypted config_kv row -> NOT equal.
+        let s0 = capture_snapshot(&repo).await.expect("s0 enc");
+        exec_sql(
+            &repo,
+            "UPDATE config_kv SET value = 'deadbeef02' WHERE key = 'test.secret' AND encrypted = 1",
+        )
+        .await;
+        let s1 = capture_snapshot(&repo).await.expect("s1 enc");
+        assert_snap_ne(&s0, &s1, &strict, "encrypted config_kv ciphertext change");
+
+        // 15. `maintenance.last-run` change: strict -> NOT equal; ⑥ relaxed -> equal;
+        //     ⑥ relaxed + another config key changed -> NOT equal.
+        let s0 = capture_snapshot(&repo).await.expect("s0 maint");
+        exec_sql(
+            &repo,
+            "INSERT INTO config_kv (key, value, encrypted) VALUES ('maintenance.last-run', '1700000100', 0)",
+        )
+        .await;
+        let s1 = capture_snapshot(&repo).await.expect("s1 maint");
+        assert_snap_ne(
+            &s0,
+            &s1,
+            &strict,
+            "maintenance.last-run change under strict",
+        );
+        let maint_opts = SnapCompareOptions {
+            allow_maintenance_last_run: true,
+            ..SnapCompareOptions::strict()
+        };
+        assert_snap_eq(&s0, &s1, &maint_opts);
+        exec_sql(
+            &repo,
+            "INSERT INTO config_kv (key, value, encrypted) VALUES ('other.key', 'val', 0)",
+        )
+        .await;
+        let s2 = capture_snapshot(&repo).await.expect("s2 maint+other");
+        assert_snap_ne(
+            &s0,
+            &s2,
+            &maint_opts,
+            "other config key under maintenance relaxation",
+        );
+    }
+}

@@ -9804,6 +9804,7 @@ mod tests {
     /// the listing fail-closed, and `agent doctor --repair`'s retirement
     /// entry point RETIRES it (the drain classifies untrustworthy rows as
     /// retirable), after which the listing succeeds again.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn doctor_repair_retires_future_dated_marker_and_unblocks_listing() {
@@ -9856,6 +9857,7 @@ mod tests {
     /// W2 §C.4.3: the LISTING fails closed on a future-dated marker row —
     /// every destructive consumer (gc defer/roots, prune, erasure) stops
     /// instead of silently losing or trusting the row.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn listing_fails_closed_on_future_dated_marker_row() {

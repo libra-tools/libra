@@ -6,32 +6,36 @@ use std::{
     fs,
     path::Path,
     process::{Command, Output},
+    sync::Arc,
 };
 
-use libra::internal::{config::ConfigKv, db::get_db_conn_instance_for_path, model::config};
+use libra::storage::{
+    config_store::ConfigStore,
+    runtime::{open_repo_config_store_read_only, open_repo_config_store_read_write},
+};
 use pgp::composed::{Deserializable, SignedPublicKey};
-use sea_orm::EntityTrait;
 use serial_test::serial;
 use tempfile::tempdir;
 
-use super::{assert_cli_success, run_libra_command};
+use super::{assert_cli_success, repo_storage_db_path, run_libra_command};
 
 #[path = "init_home_test.rs"]
 mod home;
 
-async fn open_repo_conn(repo: &std::path::Path, bare: bool) -> sea_orm::DatabaseConnection {
-    let db_path = if bare {
-        repo.join("libra.db")
+async fn open_repo_conn(repo: &std::path::Path, bare: bool) -> Arc<dyn ConfigStore> {
+    let storage_dir = if bare {
+        repo.to_path_buf()
     } else {
-        repo.join(".libra").join("libra.db")
+        repo.join(".libra")
     };
-    get_db_conn_instance_for_path(&db_path)
+    open_repo_config_store_read_only(&storage_dir)
         .await
-        .expect("failed to open repository database")
+        .expect("failed to open repository config store")
 }
 
-async fn config_value(conn: &sea_orm::DatabaseConnection, key: &str) -> Option<String> {
-    ConfigKv::get_with_conn(conn, key)
+async fn config_value(store: &Arc<dyn ConfigStore>, key: &str) -> Option<String> {
+    store
+        .get(key)
         .await
         .expect("failed to query config_kv")
         .map(|entry| entry.value)
@@ -147,8 +151,8 @@ async fn init_vault_false_writes_seed_keys_and_human_summary() {
         .expect("libra.repoid should exist");
     uuid::Uuid::parse_str(&repo_id).expect("libra.repoid should be a valid UUID");
 
-    let legacy_rows = config::Entity::find()
-        .all(&conn)
+    let legacy_rows = conn
+        .list_legacy_entries()
         .await
         .expect("failed to inspect legacy config table");
     assert!(
@@ -403,7 +407,7 @@ fn bare_reinit_snapshot_excludes_repository_metadata() {
             "bare working-copy tree must be empty"
         );
         assert!(
-            repo.join("libra.db").is_file(),
+            repo_storage_db_path(&repo).is_file(),
             "metadata must remain on disk"
         );
     }
@@ -936,7 +940,7 @@ async fn init_from_home_ignores_libra_home_artifact_and_honors_global_config() {
         "init must succeed from a directory whose .libra is the Libra home",
     );
     assert!(
-        home.join("linked").join(".libra").join("libra.db").exists(),
+        repo_storage_db_path(&home.join("linked").join(".libra")).exists(),
         "the repository must be created at the requested target"
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1108,8 +1112,6 @@ fn reinit_same_object_format_tops_up() {
 
 #[test]
 fn reinit_unknown_stored_format_errors() {
-    use sea_orm::{ConnectionTrait, Database};
-
     let temp = tempdir().unwrap();
     let repo = temp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -1118,20 +1120,18 @@ fn reinit_unknown_stored_format_errors() {
         "initial init",
     );
 
-    let db_path = repo.join(".libra/libra.db");
-    let url = format!("sqlite:{}?mode=rwc", db_path.to_string_lossy());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let db = Database::connect(&url).await.expect("connect");
-        db.execute_unprepared(
-            "UPDATE config_kv SET value='not-a-real-format' WHERE key='core.objectformat'",
-        )
-        .await
-        .expect("poison objectformat");
-        db.close().await.ok();
+        let store = open_repo_config_store_read_write(&repo.join(".libra"))
+            .await
+            .expect("open repo config store");
+        store
+            .set("core.objectformat", "not-a-real-format", false)
+            .await
+            .expect("poison objectformat");
     });
 
     let pre_commit = repo.join(".libra/hooks/pre-commit.sh");
@@ -1219,7 +1219,10 @@ fn test_init_blank_template_matrix() {
 
     let out = run_libra_command(&["init", "--template="], &repo);
     assert_cli_success(&out, "blank template reinit");
-    assert!(repo.join(".libra/libra.db").exists(), "db preserved");
+    assert!(
+        repo_storage_db_path(&repo.join(".libra")).exists(),
+        "db preserved"
+    );
     assert!(
         !repo.join(".libra/stray.txt").exists(),
         "still no recursion"
@@ -1241,7 +1244,10 @@ fn test_init_template_self_reference_guard() {
     assert_eq!(out.status.code(), Some(129));
     let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
     assert_eq!(report.error_code, "LBR-CLI-002");
-    assert!(repo.join(".libra/libra.db").exists(), "db untouched");
+    assert!(
+        repo_storage_db_path(&repo.join(".libra")).exists(),
+        "db untouched"
+    );
 }
 
 /// IN-02 (M-REINIT R1/R2/R3/R7): a different `--object-format` on reinit is a
@@ -1295,11 +1301,14 @@ async fn test_init_reinit_unknown_stored_format() {
     let repo = root.path().join("repo");
     super::init_repo_via_cli(&repo);
     // Overwrite the stored format with an unknown value.
-    let conn = open_repo_conn(&repo, false).await;
-    ConfigKv::set_with_conn(&conn, "core.objectformat", "sha999", false)
+    let store = open_repo_config_store_read_write(&repo.join(".libra"))
+        .await
+        .expect("open repo config store");
+    store
+        .set("core.objectformat", "sha999", false)
         .await
         .unwrap();
-    drop(conn);
+    drop(store);
 
     let out = run_libra_command(&["init", "--object-format=sha256"], &repo);
     assert_eq!(out.status.code(), Some(128));
@@ -1631,7 +1640,7 @@ fn test_init_missing_parent_alias_uses_actual_storage_for_postcheck() {
         root.path(),
     );
     assert_cli_success(&result, "normalized init target");
-    assert!(root.path().join(".libra/libra.db").exists());
+    assert!(repo_storage_db_path(&root.path().join(".libra")).exists());
     assert!(!root.path().join("missing").exists());
     let status = run_libra_command(&["status", "--short"], root.path());
     assert_cli_success(&status, "status after normalized init target");
@@ -1732,7 +1741,7 @@ fn test_init_template_rejects_symlinked_storage_before_copy() {
     let (_human, report) = super::parse_cli_error_stderr(&result.stderr);
     assert_eq!(report.error_code, "LBR-REPO-002");
     assert!(
-        store.join("libra.db").exists(),
+        repo_storage_db_path(&store).exists(),
         "existing storage is untouched"
     );
     assert!(
@@ -1817,7 +1826,7 @@ fn test_init_shared_mode_parse_matrix() {
     );
     assert_cli_success(&out, "init --shared repo_p1");
     let repo_p1 = p1_dir.join("repo_p1");
-    assert!(repo_p1.join(".libra/libra.db").exists());
+    assert!(repo_storage_db_path(&repo_p1.join(".libra")).exists());
     let cfg = run_libra_command(
         &["config", "--local", "--get", "core.sharedRepository"],
         &repo_p1,
@@ -2171,7 +2180,7 @@ fn test_t0001_plain_bare_reinit_ports() {
     let plain = temp.path().join("plain");
     let out = run_libra_command(&["init", "--vault", "false", "plain"], temp.path());
     assert_cli_success(&out, "init plain");
-    assert!(plain.join(".libra/libra.db").exists());
+    assert!(repo_storage_db_path(&plain.join(".libra")).exists());
     let bare_cfg = run_libra_command(&["config", "--local", "--get", "core.bare"], &plain);
     assert_eq!(String::from_utf8_lossy(&bare_cfg.stdout).trim(), "false");
 
@@ -2182,7 +2191,7 @@ fn test_t0001_plain_bare_reinit_ports() {
         temp.path(),
     );
     assert_cli_success(&out, "init plain bare");
-    assert!(bare.join("libra.db").exists());
+    assert!(repo_storage_db_path(&bare).exists());
     let bare_cfg = run_libra_command(&["config", "--local", "--get", "core.bare"], &bare);
     assert_eq!(String::from_utf8_lossy(&bare_cfg.stdout).trim(), "true");
 
@@ -2207,7 +2216,7 @@ fn test_t0001_directory_creation_ports() {
     let newdir1 = temp.path().join("newdir1");
     let out = run_libra_command(&["init", "--vault", "false", "newdir1"], temp.path());
     assert_cli_success(&out, "init newdir1");
-    assert!(newdir1.join(".libra/libra.db").exists());
+    assert!(repo_storage_db_path(&newdir1.join(".libra")).exists());
 
     // :243 'init creates a new bare directory'
     let newdir2 = temp.path().join("newdir2");
@@ -2216,14 +2225,14 @@ fn test_t0001_directory_creation_ports() {
         temp.path(),
     );
     assert_cli_success(&out, "init bare newdir2");
-    assert!(newdir2.join("libra.db").exists());
+    assert!(repo_storage_db_path(&newdir2).exists());
 
     // :249 'init recreates a directory'
     let newdir3 = temp.path().join("newdir3");
     fs::create_dir_all(&newdir3).unwrap();
     let out = run_libra_command(&["init", "--vault", "false", "newdir3"], temp.path());
     assert_cli_success(&out, "init recreates newdir3");
-    assert!(newdir3.join(".libra/libra.db").exists());
+    assert!(repo_storage_db_path(&newdir3.join(".libra")).exists());
 
     // :256 'init recreates a new bare directory'
     let newdir4 = temp.path().join("newdir4");
@@ -2233,13 +2242,13 @@ fn test_t0001_directory_creation_ports() {
         temp.path(),
     );
     assert_cli_success(&out, "init recreates bare newdir4");
-    assert!(newdir4.join("libra.db").exists());
+    assert!(repo_storage_db_path(&newdir4).exists());
 
     // :263 'init creates a new deep directory'
     let deep = temp.path().join("deep/a/b/c");
     let out = run_libra_command(&["init", "--vault", "false", "deep/a/b/c"], temp.path());
     assert_cli_success(&out, "init deep directory");
-    assert!(deep.join(".libra/libra.db").exists());
+    assert!(repo_storage_db_path(&deep.join(".libra")).exists());
 }
 
 /// Upstream t0001:855, :890, :913 — initial branch configuration ports.
@@ -2324,8 +2333,8 @@ fn test_init_issue473_verified_ok_guards() {
         &run_libra_command(&["init", "--vault", "false", "sub/nested"], &repo_item4),
         "nested init",
     );
-    assert!(nested_sub.join(".libra/libra.db").exists());
-    assert!(repo_item4.join(".libra/libra.db").exists());
+    assert!(repo_storage_db_path(&nested_sub.join(".libra")).exists());
+    assert!(repo_storage_db_path(&repo_item4.join(".libra")).exists());
 
     // Item 6: template top-up preserves customized file, refuses symlink target
     let custom_exclude = repo_item4.join(".libra/info/exclude");

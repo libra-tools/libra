@@ -1,10 +1,17 @@
 //! Implements `ls-remote` to list refs advertised by a remote repository.
 
-use std::{io::Write, path::Path};
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
+use bytes::Bytes;
 use clap::Parser;
 use git_internal::errors::GitError;
+use path_absolutize::Absolutize;
 use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 use crate::{
@@ -12,7 +19,9 @@ use crate::{
     git_protocol::{PKT_LINE_PROTOCOL_ERROR_PREFIX, ServiceType::UploadPack},
     internal::{
         config::ConfigKv,
-        protocol::{DiscRef, ssh_client::is_ssh_spec},
+        protocol::{
+            DiscRef, DiscoveryResult, parse_discovered_references, ssh_client::is_ssh_spec,
+        },
     },
     utils::{
         error::{CliError, CliResult, StableErrorCode},
@@ -20,6 +29,9 @@ use crate::{
         util,
     },
 };
+
+/// Maximum pkt-line advertisement bytes accepted from a local `--upload-pack` helper (16 MiB).
+const UPLOAD_PACK_ADVERTISEMENT_LIMIT: usize = 16 * 1024 * 1024;
 
 #[path = "ls_remote_filter.rs"]
 mod ls_remote_filter;
@@ -76,6 +88,11 @@ pub struct LsRemoteArgs {
     /// `ref: refs/heads/main\tHEAD`)
     #[clap(long)]
     pub symref: bool,
+
+    /// Program path used instead of built-in upload-pack for local repositories
+    /// (executed directly as `[program, <repo_path>]`, not via a shell)
+    #[clap(long = "upload-pack", value_name = "EXEC")]
+    pub upload_pack: Option<String>,
 
     /// Remote name, URL, or local repository path (defaults to the sole
     /// configured remote or `origin`)
@@ -196,6 +213,8 @@ enum LsRemoteError {
     InvalidPattern { pattern: String, reason: String },
     #[error("unsupported ls-remote sort key '{0}'")]
     UnsupportedSortKey(String),
+    #[error("{0}")]
+    InvalidUploadPack(String),
     #[error("failed to discover references from '{remote}': {source}")]
     Discovery { remote: String, source: GitError },
 }
@@ -216,6 +235,8 @@ impl From<LsRemoteError> for CliError {
             LsRemoteError::UnsupportedSortKey(_) => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("use '--sort=refname' or '--sort=version:refname'."),
+            LsRemoteError::InvalidUploadPack(_) => CliError::command_usage(error.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
             LsRemoteError::Discovery { source, .. } => match source {
                 GitError::UnAuthorized(_) => CliError::fatal(error.to_string())
                     .with_stable_code(StableErrorCode::AuthPermissionDenied)
@@ -300,36 +321,40 @@ async fn run_ls_remote(
         });
     }
 
-    let host_key_confirmation =
-        crate::internal::protocol::ssh_client::host_key_confirmation_for_output(output);
-    let client = RemoteClient::from_spec_with_remote_and_confirmation(
-        &remote_url,
-        remote_name.as_deref(),
-        host_key_confirmation,
-    )
-    .await
-    .map_err(|reason| LsRemoteError::InvalidRemote {
-        spec: visible_remote.clone(),
-        reason: sanitize_remote_error_reason(&reason, &remote_url),
-    })?;
-    let discovery = client
-        .discovery_reference(UploadPack)
+    let discovery = if let Some(program) = args.upload_pack.as_deref() {
+        discover_via_local_upload_pack(program, &remote_url, &visible_remote).await?
+    } else {
+        let host_key_confirmation =
+            crate::internal::protocol::ssh_client::host_key_confirmation_for_output(output);
+        let client = RemoteClient::from_spec_with_remote_and_confirmation(
+            &remote_url,
+            remote_name.as_deref(),
+            host_key_confirmation,
+        )
         .await
-        .map_err(|source| {
-            let source = match &source {
-                GitError::IOError(error)
-                    if crate::internal::protocol::ssh_client::is_ssh_public_key_authentication_failed(error)
-                        || crate::internal::protocol::ssh_client::is_ssh_connection_failed(error) =>
-                {
-                    source
-                }
-                _ => sanitize_discovery_error(source, &remote_url),
-            };
-            LsRemoteError::Discovery {
-                remote: visible_remote.clone(),
-                source,
-            }
+        .map_err(|reason| LsRemoteError::InvalidRemote {
+            spec: visible_remote.clone(),
+            reason: sanitize_remote_error_reason(&reason, &remote_url),
         })?;
+        client
+            .discovery_reference(UploadPack)
+            .await
+            .map_err(|source| {
+                let source = match &source {
+                    GitError::IOError(error)
+                        if crate::internal::protocol::ssh_client::is_ssh_public_key_authentication_failed(error)
+                            || crate::internal::protocol::ssh_client::is_ssh_connection_failed(error) =>
+                    {
+                        source
+                    }
+                    _ => sanitize_discovery_error(source, &remote_url),
+                };
+                LsRemoteError::Discovery {
+                    remote: visible_remote.clone(),
+                    source,
+                }
+            })?
+    };
     let patterns = compile_patterns(&args.patterns)?;
     let mut entries: Vec<LsRemoteEntry> = discovery
         .refs
@@ -416,6 +441,162 @@ fn is_unambiguous_direct_remote_spec(repository: &str) -> bool {
         || repository.starts_with("../")
         || repository.starts_with(".\\")
         || repository.starts_with("..\\")
+}
+
+/// Resolve a remote specification to an absolute local directory path for
+/// `--upload-pack`. Network URLs (SSH, HTTP(S), Git, etc.) and bundle files are
+/// rejected with `InvalidUploadPack` (exit 129, `LBR-CLI-002`).
+fn resolve_local_upload_pack_target(
+    remote_url: &str,
+    visible_remote: &str,
+) -> Result<PathBuf, LsRemoteError> {
+    if is_ssh_spec(remote_url) {
+        return Err(LsRemoteError::InvalidUploadPack(
+            "--upload-pack is only supported for local repositories".to_string(),
+        ));
+    }
+
+    let local_path = if let Ok(url) = Url::parse(remote_url) {
+        if url.scheme() != "file" {
+            return Err(LsRemoteError::InvalidUploadPack(
+                "--upload-pack is only supported for local repositories".to_string(),
+            ));
+        }
+        url.to_file_path()
+            .map_err(|()| LsRemoteError::InvalidRemote {
+                spec: visible_remote.to_string(),
+                reason: "invalid file:// repository URL".to_string(),
+            })?
+    } else {
+        PathBuf::from(remote_url)
+    };
+
+    if local_path.is_file() {
+        return Err(LsRemoteError::InvalidUploadPack(
+            "--upload-pack is only supported for local repositories".to_string(),
+        ));
+    }
+
+    if let Ok(canon) = std::fs::canonicalize(&local_path) {
+        return Ok(canon);
+    }
+    let abs = local_path
+        .absolutize()
+        .map(|p| p.into_owned())
+        .map_err(|err| LsRemoteError::InvalidRemote {
+            spec: visible_remote.to_string(),
+            reason: format!("failed to resolve local repository path: {err}"),
+        })?;
+    Ok(abs)
+}
+
+/// Discover references by invoking a local `--upload-pack=<program>` executable
+/// directly as `[program, <absolute_repo_path>]` (no shell), writing pkt-line
+/// flush `0000` and closing stdin before reading up to
+/// [`UPLOAD_PACK_ADVERTISEMENT_LIMIT`] bytes of pkt-line advertisement.
+async fn discover_via_local_upload_pack(
+    program: &str,
+    remote_url: &str,
+    visible_remote: &str,
+) -> Result<DiscoveryResult, LsRemoteError> {
+    if program.is_empty() || program.starts_with('-') {
+        return Err(LsRemoteError::InvalidUploadPack(
+            "--upload-pack program path must be non-empty and must not start with '-'".to_string(),
+        ));
+    }
+
+    let target_path = resolve_local_upload_pack_target(remote_url, visible_remote)?;
+
+    let mut child = tokio::process::Command::new(program)
+        .arg(&target_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|err| LsRemoteError::Discovery {
+            remote: visible_remote.to_string(),
+            source: GitError::IOError(err),
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let write_res = stdin.write_all(b"0000").await;
+        if let Err(err) = write_res
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(LsRemoteError::Discovery {
+                remote: visible_remote.to_string(),
+                source: GitError::IOError(err),
+            });
+        }
+        let _ = stdin.shutdown().await;
+    }
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| LsRemoteError::Discovery {
+            remote: visible_remote.to_string(),
+            source: GitError::IOError(io::Error::other("upload-pack stdout pipe unavailable")),
+        })?;
+
+    let mut advertisement = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = stdout
+            .read(&mut chunk)
+            .await
+            .map_err(|err| LsRemoteError::Discovery {
+                remote: visible_remote.to_string(),
+                source: GitError::IOError(err),
+            })?;
+        if n == 0 {
+            break;
+        }
+        if advertisement.len().saturating_add(n) > UPLOAD_PACK_ADVERTISEMENT_LIMIT {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(LsRemoteError::Discovery {
+                remote: visible_remote.to_string(),
+                source: GitError::NetworkError(format!(
+                    "{PKT_LINE_PROTOCOL_ERROR_PREFIX}upload-pack advertisement exceeded {UPLOAD_PACK_ADVERTISEMENT_LIMIT} bytes"
+                )),
+            });
+        }
+        advertisement.extend_from_slice(&chunk[..n]);
+    }
+
+    let status = child.wait().await.map_err(|err| LsRemoteError::Discovery {
+        remote: visible_remote.to_string(),
+        source: GitError::IOError(err),
+    })?;
+    if !status.success() {
+        return Err(LsRemoteError::Discovery {
+            remote: visible_remote.to_string(),
+            source: GitError::IOError(io::Error::other(format!(
+                "upload-pack helper '{program}' exited with {status}"
+            ))),
+        });
+    }
+
+    parse_discovered_references(Bytes::from(advertisement), UploadPack).map_err(|err| {
+        let wrapped = match err {
+            GitError::NetworkError(detail)
+                if detail.starts_with(PKT_LINE_PROTOCOL_ERROR_PREFIX) =>
+            {
+                GitError::NetworkError(detail)
+            }
+            GitError::NetworkError(detail) => {
+                GitError::NetworkError(format!("{PKT_LINE_PROTOCOL_ERROR_PREFIX}{detail}"))
+            }
+            other => GitError::NetworkError(format!("{PKT_LINE_PROTOCOL_ERROR_PREFIX}{other}")),
+        };
+        LsRemoteError::Discovery {
+            remote: visible_remote.to_string(),
+            source: wrapped,
+        }
+    })
 }
 
 fn render_ls_remote_output(data: &LsRemoteOutput, output: &OutputConfig) -> CliResult<()> {
@@ -1463,12 +1644,7 @@ mod pkt_line_boundary_tests {
     #[serial(env, cwd, hash_kind)]
     #[serial]
     async fn pkt_line_empty_discovery_http_tail_maps_net_002() {
-        use sea_orm::{EntityTrait, QueryOrder};
-
-        use crate::{
-            git_protocol::{PktFrameError, PktLineError},
-            internal::{db::get_db_conn_instance, model::reference},
-        };
+        use crate::git_protocol::{PktFrameError, PktLineError};
 
         // Tokio block_on polls this root future on its calling thread.
         tokio::task::yield_now().await;
@@ -1533,10 +1709,10 @@ mod pkt_line_boundary_tests {
                             .await
                             .unwrap();
                     }
-                    let db = get_db_conn_instance().await;
-                    let refs_before = reference::Entity::find()
-                        .order_by_asc(reference::Column::Id)
-                        .all(&db)
+                    let refs_before = crate::storage::runtime::open_current_git_store_read_only()
+                        .await
+                        .unwrap()
+                        .list_refs(None)
                         .await
                         .unwrap();
                     let fetch_head = repo.path().join(".libra/FETCH_HEAD");
@@ -1628,9 +1804,10 @@ mod pkt_line_boundary_tests {
                         );
                     }
                     assert_eq!(
-                        reference::Entity::find()
-                            .order_by_asc(reference::Column::Id)
-                            .all(&db)
+                        crate::storage::runtime::open_current_git_store_read_only()
+                            .await
+                            .unwrap()
+                            .list_refs(None)
                             .await
                             .unwrap(),
                         refs_before

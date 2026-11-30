@@ -903,13 +903,22 @@ async fn run_init_internal(
     // A bare repository uses the target itself as storage. If the target
     // already exists, rollback must retain its user-owned entries and remove
     // only repository entries created by this conversion.
+    let is_redb_init = matches!(
+        crate::storage::runtime::select_init_backend(&root_dir),
+        Ok(crate::storage::StorageBackendKind::Redb)
+    );
     let bare_snapshot = if is_git_conversion && args.bare && target_dir_existed {
         let mut reserved = vec![
             DATABASE.to_string(),
             format!("{DATABASE}-wal"),
             format!("{DATABASE}-shm"),
             format!("{DATABASE}-journal"),
+            crate::storage::STORAGE_FORMAT_MANIFEST_FILE.to_string(),
+            crate::storage::REDB_SUBDIR.to_string(),
         ];
+        if is_redb_init {
+            reserved.push(crate::storage::PRIVATE_SUBDIR.to_string());
+        }
         if args.vault {
             reserved.extend(
                 [
@@ -1043,6 +1052,14 @@ async fn run_init_internal(
                     format!("{DATABASE}-journal"),
                 ] {
                     guard.record_created(&root_dir.join(name), false)?;
+                }
+                guard.record_created(
+                    &root_dir.join(crate::storage::STORAGE_FORMAT_MANIFEST_FILE),
+                    false,
+                )?;
+                guard.record_created(&root_dir.join(crate::storage::REDB_SUBDIR), true)?;
+                if is_redb_init {
+                    guard.record_created(&root_dir.join(crate::storage::PRIVATE_SUBDIR), true)?;
                 }
                 if args.vault {
                     for name in [
@@ -1446,11 +1463,10 @@ async fn reinitialize_existing(
     let (ref_format, repo_id, bare, vault_signing, initial_branch) = match backend {
         crate::storage::StorageBackendKind::Redb => {
             if let Some(shared_mode) = shared_mode {
+                let store = crate::storage::runtime::open_repo_config_store_read_write(root_dir)
+                    .await
+                    .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
                 if shared_mode.should_persist() {
-                    let store =
-                        crate::storage::runtime::open_repo_config_store_read_write(root_dir)
-                            .await
-                            .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
                     ConfigKv::set_with_store(
                         &*store,
                         "core.sharedRepository",
@@ -1459,7 +1475,12 @@ async fn reinitialize_existing(
                     )
                     .await
                     .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?;
+                } else {
+                    ConfigKv::unset_with_store(&*store, "core.sharedRepository")
+                        .await
+                        .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?;
                 }
+                drop(store);
                 crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(root_dir));
                 apply_shared(root_dir, shared_mode)?;
             }
@@ -2209,7 +2230,9 @@ async fn resolve_shared_mode(
 
     let root_dir = storage_root(target_dir, bare);
     let db_path = root_dir.join(DATABASE);
-    let local_target = if is_reinit(target_dir, bare) && db_path.is_file() {
+    let local_target = if is_reinit(target_dir, bare)
+        && (db_path.is_file() || crate::storage::runtime::has_redb_storage_markers(&root_dir))
+    {
         LocalIdentityTarget::ExplicitDb(&db_path)
     } else {
         LocalIdentityTarget::None
@@ -2308,6 +2331,7 @@ fn apply_shared_bare_created(
         format!("{DATABASE}-wal"),
         format!("{DATABASE}-shm"),
         format!("{DATABASE}-journal"),
+        crate::storage::STORAGE_FORMAT_MANIFEST_FILE.to_string(),
     ] {
         let p = root_dir.join(name);
         match adjust_shared_perm(&p, shared_mode) {
@@ -2315,6 +2339,10 @@ fn apply_shared_bare_created(
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
+    }
+    let redb_dir = root_dir.join(crate::storage::REDB_SUBDIR);
+    if redb_dir.is_dir() {
+        apply_shared(&redb_dir, shared_mode)?;
     }
     Ok(())
 }

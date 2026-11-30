@@ -123,12 +123,16 @@ libra restore --ignore-unmerged --source HEAD .
 
 ### 交互式 patch 模式（`restore -p` / `--patch`）
 
-使用 `libra restore -p` 可按 hunk 交互式丢弃工作树更改（提示 `Discard this hunk from worktree`，支持 `y`/`n`/`q` 等交互键），使用 `libra restore -p --staged` 可按 hunk 交互式取消暂存索引中的更改：
+使用 `libra restore -p` 可按 hunk 交互式丢弃工作树更改（提示 `Discard this hunk from worktree`），使用 `libra restore -p --staged` 可按 hunk 交互式取消暂存索引中的更改，使用 `libra restore -p --source <rev>` 可按指定提交或 merge-base（如 `side...`）交互恢复工作树并支持目录 pathspec 限定：
 
 ```bash
 libra restore -p -- a.txt
 libra restore -p --staged -- a.txt
+libra restore -p --source=HEAD^ -- dir
+libra restore -p --source=side... -- c.txt
 ```
+
+交互式控制键支持 `y`（应用/丢弃当前 hunk）、`n`（跳过）、`q`（退出）、`a`（应用/丢弃当前文件剩余全部 hunk）、`d`（跳过当前文件剩余全部 hunk）、`s`（将可拆 hunk 拆分为更小的 hunk 逐一确认）、`e`（调用 `$GIT_EDITOR`/`core.editor` 手工编辑当前 hunk），以及 `j`/`J`/`k`/`K`/`g`/`/` 导航、`p`/`P` 打印与 `?` 帮助。
 
 `-p`/`--patch` 与 `--pathspec-from-file` 互斥（以 `LBR-CLI-002`、退出码 129 拒绝，并输出 `options '--pathspec-from-file' and '--patch' cannot be used together`）。
 

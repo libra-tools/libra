@@ -18,32 +18,39 @@
 #[path = "helpers/managed_storage_https_server.rs"]
 mod https_fixture;
 
+#[cfg(feature = "storage-sqlite")]
+use std::{collections::BTreeMap, io::Write};
 use std::{
-    collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
 
+#[cfg(feature = "storage-sqlite")]
 use flate2::{Compression, write::ZlibEncoder};
+#[cfg(feature = "storage-sqlite")]
 use https_fixture::{LoopbackHttpsFixture, ServerState, SubjectFixture};
+use libra::command::cloud::managed_snapshot::{
+    ATOMIC_BOUNDARY_MARKER_FILE, AtomicBoundaryMarker, CanonicalManifestPage,
+    MANAGED_STAGING_ROOT_DIR, MAX_OCCURRENCES_PER_PAGE, MAX_PAGE_BYTES, MAX_ROWS_PER_PAGE,
+    ManagedCloudError, ManifestRow, cleanup_stale_staging_dirs, compute_manifest_chains,
+    manifest_chain_start, object_map_next, object_map_start, pack_manifest_pages, page_chain_next,
+    parse_canonical_manifest_page, sha256_hex, stage_chain_start,
+};
+#[cfg(feature = "storage-sqlite")]
 use libra::command::cloud::{
     managed_restore::ManagedRestoreOutput,
     managed_snapshot::{
-        ATOMIC_BOUNDARY_MARKER_FILE, ArchiveCatalogV1, AtomicBoundaryMarker, CanonicalManifestPage,
-        CaptureMode, LogicalDatabaseExport, LogicalSqlValue, MANAGED_STAGING_ROOT_DIR,
-        MAX_OCCURRENCES_PER_PAGE, MAX_PAGE_BYTES, MAX_ROWS_PER_PAGE, ManagedCloudError,
-        ManagedExportReport, ManagedProfile, ManagedSnapshotArgs, ManifestRow,
-        QuarantinedControlsManifest, StagedManagedSnapshot, atomic_rename_no_overwrite,
-        build_staged_managed_snapshot, build_staged_managed_snapshot_with_hooks,
-        cleanup_stale_staging_dirs, compute_manifest_chains, is_execution_surface_config_key,
-        manifest_chain_start, object_map_next, object_map_start, pack_manifest_pages,
-        page_chain_next, parse_canonical_manifest_page, sha256_hex, stage_chain_start,
+        ArchiveCatalogV1, CaptureMode, LogicalDatabaseExport, LogicalSqlValue, ManagedExportReport,
+        ManagedProfile, ManagedSnapshotArgs, QuarantinedControlsManifest, StagedManagedSnapshot,
+        atomic_rename_no_overwrite, build_staged_managed_snapshot,
+        build_staged_managed_snapshot_with_hooks, is_execution_surface_config_key,
     },
     managed_sync::MANAGED_CA_CERT_ENV,
 };
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::sqlx::{Connection, Executor, SqliteConnection, sqlite::SqliteConnectOptions};
+#[cfg(feature = "storage-sqlite")]
 use sha1::{Digest as _, Sha1};
 use tempfile::tempdir;
 
@@ -229,6 +236,7 @@ fn canonical_manifest_v1_codec_and_digests_match_protocol_spec() {
     assert!(err.to_string().contains("canonical"), "{err}");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn lock_mode_exports_repository_excludes_secrets_hooks_and_agent_configs() {
     let tmp = tempdir().expect("tempdir");
@@ -396,6 +404,7 @@ fn lock_mode_exports_repository_excludes_secrets_hooks_and_agent_configs() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn atomic_mode_refuses_without_boundary_and_isolates_post_boundary_writes() {
     let tmp = tempdir().expect("tempdir");
@@ -637,6 +646,7 @@ fn self_managed_cloud_prechecks_and_help_surface_stay_intact() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn committed_files_v1_profile_excludes_untracked_and_libra_internals() {
     let tmp = tempdir().expect("tempdir");
@@ -735,6 +745,7 @@ fn managed_snapshot_copy_dir(src: &Path, dst: &Path) {
 }
 
 /// Reconstruct all exported regular files from a `StagedManagedSnapshot` keyed by `/`-joined path.
+#[cfg(feature = "storage-sqlite")]
 fn extract_staged_archive_files(staged: &StagedManagedSnapshot) -> BTreeMap<String, Vec<u8>> {
     let mut chunk_bytes: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     for chunk in &staged.chunks {
@@ -787,6 +798,7 @@ fn extract_staged_archive_files(staged: &StagedManagedSnapshot) -> BTreeMap<Stri
     files
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn exec_sqlite(db_path: &Path, sql: &str) {
     let opts = SqliteConnectOptions::new()
         .filename(db_path)
@@ -800,6 +812,7 @@ async fn exec_sqlite(db_path: &Path, sql: &str) {
     conn.close().await.expect("close sqlite fixture");
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn write_loose_sha1_object(objects_dir: &Path, kind: &str, payload: &[u8]) -> [u8; 20] {
     let mut framed = format!("{kind} {}\0", payload.len()).into_bytes();
     framed.extend_from_slice(payload);
@@ -815,6 +828,7 @@ fn write_loose_sha1_object(objects_dir: &Path, kind: &str, payload: &[u8]) -> [u
     digest
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr09a_full_depth_case_insensitive_secrets_agent_dirs_and_attributes_quarantine() {
     let tmp = tempdir().expect("tempdir");
@@ -1203,6 +1217,7 @@ fn sr09a_internal_libra_symlinks_refused() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[tokio::test]
 async fn sr09a_worktree_absolute_escaping_chained_and_forbidden_symlinks_refused() {
@@ -1314,6 +1329,7 @@ async fn sr09a_worktree_absolute_escaping_chained_and_forbidden_symlinks_refused
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr09b_real_libra_preflight_paths_refused_and_private_capture_db_exported() {
     // 1. Canonical `.libra/private/capture-spool/ready` refused.
@@ -1489,6 +1505,7 @@ async fn sr09b_real_libra_preflight_paths_refused_and_private_capture_db_exporte
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr09b_committed_files_v1_exports_head_tree_ignores_dirty_and_refuses_unborn_unsafe_and_catalog_collision()
  {
@@ -1685,6 +1702,7 @@ async fn sr09b_committed_files_v1_exports_head_tree_ignores_dirty_and_refuses_un
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr09c_lock_mode_detects_new_file_deleted_empty_dir_symlink_change_sqlite_write_and_nofollow()
  {
@@ -1894,6 +1912,7 @@ async fn sr09c_lock_mode_detects_new_file_deleted_empty_dir_symlink_change_sqlit
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr09c_keyset_paginated_logical_export_streams_over_multiple_batches() {
     let tmp = tempdir().expect("tempdir");
@@ -2044,6 +2063,7 @@ fn sr09c_atomic_boundary_refuses_live_repo_same_dev_ino_and_oversized_marker() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn sr09c_atomic_output_delivery_refuses_empty_and_nonempty_dirs_and_supports_single_segment_relative()
  {
@@ -2149,6 +2169,7 @@ fn sr09c_atomic_output_delivery_refuses_empty_and_nonempty_dirs_and_supports_sin
     assert!(delivered.join("pages/page-0.json").is_file());
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn run_managed_snapshot_cli_with_ca(
     cwd: &Path,
     home: &Path,
@@ -2178,6 +2199,7 @@ fn run_managed_snapshot_cli_with_ca(
     cmd.output().expect("spawn libra binary")
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn seed_managed_snapshot_test_session(home: &Path, origin: &str, token: &str, user_id: &str) {
     static SEED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = SEED_LOCK.lock().await;
@@ -2219,6 +2241,7 @@ async fn seed_managed_snapshot_test_session(home: &Path, origin: &str, token: &s
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn make_private_dir(path: &Path) {
     fs::create_dir_all(path).expect("mkdir private dir");
     #[cfg(unix)]
@@ -2392,6 +2415,7 @@ fn sr09d_manifest_page_row_limit_greedy_split_and_parser_enforcement() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr09d_snapshot_over_8192_rows_splits_pages_and_restores_losslessly() {
     let tmp = tempdir().expect("tempdir");
@@ -2762,6 +2786,7 @@ fn p1_2_snapshot_refuses_symlink_targeting_gitmodules_and_non_regular_gitmodules
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn r2_unicode_casefold_forbidden_colons_benign_names_and_4mib_quarantine_cap() {
     let tmp = tempdir().expect("tmp");
@@ -2900,6 +2925,7 @@ async fn r2_unicode_casefold_forbidden_colons_benign_names_and_4mib_quarantine_c
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn r2_url_credential_query_params_filtered_and_atomic_binding_and_consistency_enforced() {
     let tmp = tempdir().expect("tmp");
@@ -3062,6 +3088,7 @@ async fn r2_url_credential_query_params_filtered_and_atomic_binding_and_consiste
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn r3_schemeless_proxy_percent_encoded_query_blob_config_collisions_symlinks_and_alternates()
 {
@@ -3417,6 +3444,7 @@ async fn r3_schemeless_proxy_percent_encoded_query_blob_config_collisions_symlin
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn r4_c1b_committed_files_inspects_symlinks_before_exclusions_and_blocks_unicode_catalog_collision()
  {

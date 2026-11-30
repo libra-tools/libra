@@ -617,13 +617,17 @@ async fn run_gc(
                             .with_stable_code(StableErrorCode::IoReadFailed)
                         })?;
                 let entries = meta_store
-                    .list_metadata(
+                    .list_metadata_scope(
                         crate::internal::metadata::MetadataScope::AgentTracesInflight.as_str(),
-                        "",
-                        None,
                     )
                     .await
-                    .unwrap_or_default();
+                    .map_err(|_| {
+                        CliError::fatal(
+                            "traces-inflight markers cannot be trusted before pruning; inspect them with `libra agent doctor`"
+                                .to_string(),
+                        )
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let mut live_ordinary = 0usize;
                 for row in entries {
@@ -2515,61 +2519,81 @@ async fn collect_reachable_objects_redb(storage: &ClientStorage) -> CliResult<Ha
     }
 
     // 4. Sequencer, rebase, and bisect state roots across all worktrees.
+    let walk_strict_oid = |table: &str,
+                           column: &str,
+                           raw: &str,
+                           reachable: &mut HashSet<ObjectHash>|
+     -> CliResult<()> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_null_oid(trimmed) {
+            return Ok(());
+        }
+        let hash = parse_object_hash(trimmed).ok_or_else(|| {
+            CliError::fatal(format!(
+                "{table}.{column} contains invalid object id '{trimmed}' while computing GC roots"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        walk_reachable(&hash, storage, boundaries, reachable)
+    };
+    let walk_v2_view_oid = |table: &str,
+                            column: &str,
+                            raw: &str,
+                            reachable: &mut HashSet<ObjectHash>|
+     -> CliResult<()> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_null_oid(trimmed) {
+            return Ok(());
+        }
+        let hash = parse_object_hash(trimmed).ok_or_else(|| {
+            CliError::fatal(format!(
+                "{table}.{column} contains invalid object id '{trimmed}' while computing GC roots"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        walk_reachable(&hash, storage, boundaries, reachable)?;
+        walk_v2_operation_view(&hash, storage, boundaries, reachable)
+    };
+
     for seq in state_store.list_sequence_states().await.map_err(|e| {
         CliError::fatal(format!("failed to load sequence_state GC roots: {e}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
     })? {
-        for raw in [seq.head_orig, seq.current_oid] {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && !is_null_oid(trimmed) {
-                let hash = parse_object_hash(trimmed).ok_or_else(|| {
-                    CliError::fatal(format!("sequence_state invalid oid '{trimmed}'"))
-                        .with_stable_code(StableErrorCode::RepoCorrupt)
-                })?;
-                walk_reachable(&hash, storage, boundaries, &mut reachable)?;
-            }
-        }
+        walk_strict_oid(
+            "sequence_state",
+            "head_orig",
+            &seq.head_orig,
+            &mut reachable,
+        )?;
+        walk_strict_oid(
+            "sequence_state",
+            "current_oid",
+            &seq.current_oid,
+            &mut reachable,
+        )?;
         for line in seq.todo.lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty()
-                && !is_null_oid(trimmed)
-                && let Some(hash) = parse_object_hash(trimmed)
-            {
-                walk_reachable(&hash, storage, boundaries, &mut reachable)?;
-            }
+            walk_strict_oid("sequence_state", "todo", line, &mut reachable)?;
         }
+        walk_payload_oids(&seq.payload, storage, boundaries, &mut reachable)?;
     }
     for reb in state_store.list_rebase_states().await.map_err(|e| {
         CliError::fatal(format!("failed to load rebase_state GC roots: {e}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
     })? {
-        for raw in [
-            Some(reb.onto),
-            Some(reb.orig_head),
-            Some(reb.current_head),
-            reb.stopped_sha,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && !is_null_oid(trimmed) {
-                let hash = parse_object_hash(trimmed).ok_or_else(|| {
-                    CliError::fatal(format!("rebase_state invalid oid '{trimmed}'"))
-                        .with_stable_code(StableErrorCode::RepoCorrupt)
-                })?;
-                walk_reachable(&hash, storage, boundaries, &mut reachable)?;
-            }
+        walk_strict_oid("rebase_state", "onto", &reb.onto, &mut reachable)?;
+        walk_strict_oid("rebase_state", "orig_head", &reb.orig_head, &mut reachable)?;
+        walk_strict_oid(
+            "rebase_state",
+            "current_head",
+            &reb.current_head,
+            &mut reachable,
+        )?;
+        if let Some(stopped) = reb.stopped_sha.as_deref() {
+            walk_strict_oid("rebase_state", "stopped_sha", stopped, &mut reachable)?;
         }
-        for list in [&reb.todo, &reb.done] {
+        for (column, list) in [("todo", &reb.todo), ("done", &reb.done)] {
             for line in list.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty()
-                    && !is_null_oid(trimmed)
-                    && let Some(hash) = parse_object_hash(trimmed)
-                {
-                    walk_reachable(&hash, storage, boundaries, &mut reachable)?;
-                }
+                walk_strict_oid("rebase_state", column, line, &mut reachable)?;
             }
         }
     }
@@ -2577,18 +2601,306 @@ async fn collect_reachable_objects_redb(storage: &ClientStorage) -> CliResult<Ha
         CliError::fatal(format!("failed to load bisect_state GC roots: {e}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
     })? {
-        for raw in [Some(bis.orig_head), bis.bad, bis.current]
-            .into_iter()
-            .flatten()
+        walk_strict_oid("bisect_state", "orig_head", &bis.orig_head, &mut reachable)?;
+        if let Some(bad) = bis.bad.as_deref() {
+            walk_strict_oid("bisect_state", "bad", bad, &mut reachable)?;
+        }
+        if let Some(current) = bis.current.as_deref() {
+            walk_strict_oid("bisect_state", "current", current, &mut reachable)?;
+        }
+        let good_oids: Vec<String> = serde_json::from_str(&bis.good).map_err(|error| {
+            CliError::fatal(format!(
+                "bisect_state.good contains invalid JSON while computing GC roots: {error}"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        for oid in good_oids {
+            walk_strict_oid("bisect_state", "good", &oid, &mut reachable)?;
+        }
+        if let Some(skipped_json) = bis.skipped.as_deref()
+            && !skipped_json.trim().is_empty()
         {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && !is_null_oid(trimmed) {
-                let hash = parse_object_hash(trimmed).ok_or_else(|| {
-                    CliError::fatal(format!("bisect_state invalid oid '{trimmed}'"))
-                        .with_stable_code(StableErrorCode::RepoCorrupt)
+            let skipped_oids: Vec<String> =
+                serde_json::from_str(skipped_json).map_err(|error| {
+                    CliError::fatal(format!(
+                        "bisect_state.skipped contains invalid JSON while computing GC roots: {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
                 })?;
-                walk_reachable(&hash, storage, boundaries, &mut reachable)?;
+            for oid in skipped_oids {
+                walk_strict_oid("bisect_state", "skipped", &oid, &mut reachable)?;
             }
+        }
+    }
+
+    // 4b. Registered GitStateStore roots: operation views/predecessor maps,
+    // operation journals, change lineage, and active workspace base commits.
+    for journal in state_store
+        .list_all_operation_journals()
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to load operation_journal GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?
+    {
+        if let Some(oid) = journal.pre_view_oid.as_deref() {
+            walk_strict_oid("operation_journal", "pre_view_oid", oid, &mut reachable)?;
+        }
+        if let Some(oid) = journal.target_view_oid.as_deref() {
+            walk_strict_oid("operation_journal", "target_view_oid", oid, &mut reachable)?;
+        }
+    }
+
+    let config_store = crate::storage::runtime::open_repo_config_store_read_only(storage_root)
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to open config store for GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let repo_id = crate::internal::config::ConfigKv::get_with_store(&*config_store, "libra.repoid")
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to read libra.repoid for GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?
+        .map(|entry| entry.value)
+        .filter(|value| !value.trim().is_empty());
+
+    if let Some(repo_id) = repo_id.as_deref() {
+        for (op, _parents) in state_store.list_operations(repo_id).await.map_err(|e| {
+            CliError::fatal(format!("failed to load operation GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })? {
+            walk_v2_view_oid(
+                "operation",
+                "pre_view_oid",
+                &op.pre_view_oid,
+                &mut reachable,
+            )?;
+            walk_v2_view_oid(
+                "operation",
+                "post_view_oid",
+                &op.post_view_oid,
+                &mut reachable,
+            )?;
+            if let Some(pred_map) = op.predecessor_map_oid.as_deref() {
+                walk_strict_oid("operation", "predecessor_map_oid", pred_map, &mut reachable)?;
+            }
+        }
+
+        let identities = state_store
+            .list_change_identities_by_prefix(repo_id, "")
+            .await
+            .map_err(|e| {
+                CliError::fatal(format!("failed to load change_identity GC roots: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        for identity in identities {
+            let revisions = state_store
+                .list_change_revisions(&identity.change_id)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!("failed to load change_revision GC roots: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            for rev in revisions {
+                walk_strict_oid(
+                    "change_revision",
+                    "commit_oid",
+                    &rev.commit_oid,
+                    &mut reachable,
+                )?;
+                let preds = state_store
+                    .list_change_predecessors(&rev.commit_oid)
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!("failed to load change_predecessor GC roots: {e}"))
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                for pred in preds {
+                    walk_strict_oid(
+                        "change_predecessor",
+                        "successor_oid",
+                        &pred.successor_oid,
+                        &mut reachable,
+                    )?;
+                    walk_strict_oid(
+                        "change_predecessor",
+                        "predecessor_oid",
+                        &pred.predecessor_oid,
+                        &mut reachable,
+                    )?;
+                }
+            }
+        }
+
+        for ws in state_store
+            .list_workspace_records(repo_id, None)
+            .await
+            .map_err(|e| {
+                CliError::fatal(format!("failed to load workspace_record GC roots: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?
+        {
+            if matches!(
+                ws.state,
+                crate::storage::WorkspaceRecordState::Provisioning
+                    | crate::storage::WorkspaceRecordState::Active
+                    | crate::storage::WorkspaceRecordState::Releasing
+                    | crate::storage::WorkspaceRecordState::Orphaned
+            ) && let Some(base_commit) = ws.base_commit.as_deref()
+            {
+                walk_strict_oid(
+                    "workspace_record",
+                    "base_commit",
+                    base_commit,
+                    &mut reachable,
+                )?;
+            }
+        }
+    }
+
+    // 4c. Registered CaptureStore roots: agent sessions, checkpoints, and
+    // bridge checkpoints.
+    match crate::storage::runtime::open_capture_store_read_only(storage_root).await {
+        Ok(capture_store) => {
+            let sessions = capture_store
+                .list_sessions_by_started_desc()
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!("failed to load agent_session GC roots: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            for session in sessions {
+                if let Some(parent) = session.parent_commit.as_deref() {
+                    walk_strict_oid("agent_session", "parent_commit", parent, &mut reachable)?;
+                }
+                let checkpoints = capture_store
+                    .list_checkpoints_by_session(&session.session_id)
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!("failed to load agent_checkpoint GC roots: {e}"))
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                for cp in checkpoints {
+                    if let Some(parent) = cp.parent_commit.as_deref() {
+                        walk_strict_oid(
+                            "agent_checkpoint",
+                            "parent_commit",
+                            parent,
+                            &mut reachable,
+                        )?;
+                    }
+                    walk_strict_oid("agent_checkpoint", "tree_oid", &cp.tree_oid, &mut reachable)?;
+                    walk_strict_oid(
+                        "agent_checkpoint",
+                        "metadata_blob_oid",
+                        &cp.metadata_blob_oid,
+                        &mut reachable,
+                    )?;
+                    walk_strict_oid(
+                        "agent_checkpoint",
+                        "traces_commit",
+                        &cp.traces_commit,
+                        &mut reachable,
+                    )?;
+                }
+            }
+
+            let bridge_events = capture_store
+                .list_bridge_events_by_time()
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!("failed to load agent_bridge_event GC roots: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            let mut bridge_sessions = HashSet::new();
+            for event in bridge_events {
+                bridge_sessions.insert(event.bridge_session_id);
+            }
+            for bridge_session_id in bridge_sessions {
+                let bridge_checkpoints = capture_store
+                    .list_bridge_checkpoints(&bridge_session_id)
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!(
+                            "failed to load agent_bridge_checkpoint GC roots: {e}"
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                for bcp in bridge_checkpoints {
+                    if let Some(target_oid) = bcp.target_oid.as_deref() {
+                        walk_strict_oid(
+                            "agent_bridge_checkpoint",
+                            "target_oid",
+                            target_oid,
+                            &mut reachable,
+                        )?;
+                    }
+                }
+            }
+        }
+        Err(crate::storage::StorageBackendError::NotFound { .. }) => {}
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to open the capture catalog for GC roots: {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    }
+
+    // 4d. MetadataStore roots: live/cleanup_pending traces-inflight markers
+    // and user metadata scopes.
+    let meta_store = crate::storage::runtime::open_repo_metadata_store_read_only(storage_root)
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to open metadata store for GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let inflight_rows = meta_store
+        .list_metadata_scope(crate::internal::metadata::MetadataScope::AgentTracesInflight.as_str())
+        .await
+        .map_err(|_| {
+            CliError::fatal(
+                "traces-inflight markers cannot be trusted while computing GC roots; destructive maintenance stopped and `libra agent doctor` must inspect them"
+                    .to_string(),
+            )
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+    for row in inflight_rows {
+        let marker: crate::internal::ai::history::TracesInflightMarker =
+            serde_json::from_str(&row.value).map_err(|_| {
+                CliError::fatal(
+                    "traces-inflight markers cannot be trusted while computing GC roots; destructive maintenance stopped and `libra agent doctor` must inspect them"
+                        .to_string(),
+                )
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+        if marker.is_live(now_ms) || marker.cleanup_pending {
+            let value = serde_json::to_value(&marker).map_err(|_| {
+                CliError::fatal(
+                    "traces-inflight marker cannot be re-encoded while computing GC roots; inspect it with `libra agent doctor`"
+                        .to_string(),
+                )
+                .with_stable_code(StableErrorCode::InternalInvariant)
+            })?;
+            walk_json_value_oids(value, storage, boundaries, &mut reachable)?;
+        }
+    }
+    for scope in [
+        crate::internal::metadata::MetadataScope::Branch,
+        crate::internal::metadata::MetadataScope::AgentImportIndexRepair,
+    ] {
+        let rows = meta_store
+            .list_metadata_scope(scope.as_str())
+            .await
+            .map_err(|e| {
+                CliError::fatal(format!("failed to load metadata_kv GC roots: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        for row in rows {
+            walk_payload_oids(&row.value, storage, boundaries, &mut reachable)?;
         }
     }
 
@@ -2645,6 +2957,29 @@ async fn collect_reachable_objects_redb(storage: &ClientStorage) -> CliResult<Ha
             for entry in index.tracked_entries(stage) {
                 if entry.mode == 0o160000 {
                     continue;
+                }
+                match storage.get_object_type(&entry.hash) {
+                    Ok(_) => {}
+                    Err(git_internal::errors::GitError::ObjectNotFound(_)) => {
+                        return Err(CliError::fatal(format!(
+                            "index GC root '{}' entry '{}' (stage {stage}) names object {}, \
+                              which does not exist — pruning would delete the remaining \
+                              anchors of state that is already damaged",
+                            index_path.display(),
+                            entry.name,
+                            entry.hash
+                        ))
+                        .with_stable_code(StableErrorCode::RepoCorrupt));
+                    }
+                    Err(error) => {
+                        return Err(CliError::fatal(format!(
+                            "failed to probe index GC root '{}' entry '{}' ({}): {error}",
+                            index_path.display(),
+                            entry.name,
+                            entry.hash
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed));
+                    }
                 }
                 reachable.insert(entry.hash);
             }

@@ -224,6 +224,9 @@ pub(crate) fn normalize_grep_argv(
                 "--or" => GrepExprTokenKind::Or,
                 _ => GrepExprTokenKind::Not,
             };
+            if seen_positional && first_expr_option_after_positional.is_none() {
+                first_expr_option_after_positional = Some(token.to_string());
+            }
             expr_tokens.push(GrepExprToken {
                 kind,
                 raw_option: token.to_string(),
@@ -244,7 +247,11 @@ pub(crate) fn normalize_grep_argv(
                 raw_option: token.to_string(),
                 after_positional: false,
             });
-            out_argv.push(raw_argv[idx].clone());
+            out_argv.push(OsString::from(if token == "(" {
+                "--__expr-open"
+            } else {
+                "--__expr-close"
+            }));
             idx += 1;
             continue;
         }

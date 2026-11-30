@@ -11,30 +11,33 @@ fn memory_repo() -> tempfile::TempDir {
 /// row (AC memory_writes_no_operation_row).
 #[tokio::test]
 async fn memory_writes_no_operation_row() {
+    use libra::storage::runtime::{
+        open_git_state_store_read_only, open_repo_config_store_read_only,
+    };
+
     let repo = memory_repo();
     let p = repo.path();
-    let db_path = p.join(".libra/libra.db");
-    let conn = libra::internal::db::establish_connection(db_path.to_str().unwrap())
+    let storage_dir = p.join(".libra");
+    let repo_id = open_repo_config_store_read_only(&storage_dir)
         .await
-        .expect("open repo DB");
+        .expect("open repo config store")
+        .get("libra.repoid")
+        .await
+        .expect("read libra.repoid")
+        .expect("libra.repoid present")
+        .value;
 
-    async fn operation_count<C: sea_orm::ConnectionTrait>(conn: &C) -> i64 {
-        use sea_orm::Statement;
-        let row = conn
-            .query_one_raw(Statement::from_string(
-                conn.get_database_backend(),
-                "SELECT COUNT(*) AS c FROM operation",
-            ))
+    async fn operation_count(storage_dir: &std::path::Path, repo_id: &str) -> usize {
+        let store = open_git_state_store_read_only(storage_dir)
             .await
-            .unwrap()
-            .expect("count row");
-        row.try_get("", "c").expect("count value")
+            .expect("open repo git state store");
+        store.list_operations(repo_id).await.unwrap().len()
     }
 
-    let before = operation_count(&conn).await;
+    let before = operation_count(&storage_dir, &repo_id).await;
     let run = run_libra_command(&["memory", "status", "--allow-stale"], p);
     assert_cli_success(&run, "memory status");
-    let after = operation_count(&conn).await;
+    let after = operation_count(&storage_dir, &repo_id).await;
     assert_eq!(
         before, after,
         "`libra memory status` must not write an operation row"

@@ -377,7 +377,7 @@ fn test_branch_set_upstream_surfaces_config_write_failure() {
         repo.path(),
     );
     assert_cli_success(&remote_add, "remote add origin");
-    let db_path = repo.path().join(".libra").join("libra.db");
+    let db_path = repo_storage_db_path(&repo.path().join(".libra"));
     let original_mode = fs::metadata(&db_path).unwrap().permissions().mode();
 
     fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
@@ -422,7 +422,7 @@ fn test_branch_set_upstream_idempotent_path_skips_redundant_write() {
     let first = run_libra_command(&["branch", "--set-upstream-to", "origin/main"], repo.path());
     assert_cli_success(&first, "initial set-upstream");
 
-    let db_path = repo.path().join(".libra").join("libra.db");
+    let db_path = repo_storage_db_path(&repo.path().join(".libra"));
     let original_mode = fs::metadata(&db_path).unwrap().permissions().mode();
 
     fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
@@ -3991,6 +3991,7 @@ fn column_golden_16_branch_columns_81() {
 }
 
 // issues/541 URM-08: branch inherit/startpoint DB errors fail closed.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn urm08_branch_startpoint_resolution_error_is_fail_closed() {
     use std::fs;
@@ -4296,4 +4297,220 @@ fn list_pattern() {
         .map(|line| line.split_whitespace().last().unwrap_or("").to_string())
         .collect();
     assert_eq!(subjects, vec!["two".to_string(), "one".to_string()]);
+}
+
+// ===========================================================================
+// BR-03 (#680): color.branch.{current,local,remote} slot coloring
+// ===========================================================================
+
+fn setup_br03_color_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
+    let repo = tempdir().expect("br03 repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+
+    let remote_parent = tempdir().expect("br03 remote parent");
+    let remote_path = remote_parent.path().join("origin");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                &root.to_string_lossy(),
+                &remote_path.to_string_lossy(),
+            ],
+            remote_parent.path(),
+        ),
+        "clone origin",
+    );
+
+    assert_cli_success(&run_libra_command(&["branch", "x"], root), "branch x");
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", &remote_path.to_string_lossy()],
+            root,
+        ),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], root),
+        "fetch origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "set-head", "origin", "-d"], root),
+        "remote set-head origin -d",
+    );
+
+    let remotes_pre = run_libra_command(&["branch", "-r"], root);
+    assert_cli_success(&remotes_pre, "precondition branch -r");
+    let remote_names: std::collections::HashSet<String> =
+        String::from_utf8_lossy(&remotes_pre.stdout)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+    assert_eq!(
+        remote_names,
+        std::collections::HashSet::from(["origin/main".to_string()])
+    );
+    let rev_remote = libra_stdout(&["rev-parse", "origin/main"], root);
+    let rev_main = libra_stdout(&["rev-parse", "main"], root);
+    assert_eq!(rev_remote.trim(), rev_main.trim());
+
+    (repo, remote_parent)
+}
+
+#[test]
+fn color_branch_default_slots_match_git() {
+    let (repo, _remote) = setup_br03_color_fixture();
+    let out = run_libra_command(&["branch", "--color=always", "-a"], repo.path());
+    assert_cli_success(&out, "branch --color=always -a");
+    assert_eq!(
+        out.stdout,
+        b"* \x1b[32mmain\x1b[m\n  x\x1b[m\n  \x1b[31mremotes/origin/main\x1b[m\n",
+        "actual stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn color_branch_custom_slots() {
+    // AC2: color.branch.current=cyan
+    {
+        let (repo, _remote) = setup_br03_color_fixture();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "color.branch.current", "cyan"], root),
+            "set color.branch.current",
+        );
+        let out = run_libra_command(&["branch", "--color=always"], root);
+        assert_cli_success(&out, "branch --color=always (current=cyan)");
+        let matches = out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|line| *line == b"* \x1b[36mmain\x1b[m")
+            .count();
+        assert_eq!(
+            matches,
+            1,
+            "AC2 stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // AC3: color.branch.local=blue
+    {
+        let (repo, _remote) = setup_br03_color_fixture();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "color.branch.local", "blue"], root),
+            "set color.branch.local",
+        );
+        let out = run_libra_command(&["branch", "--color=always"], root);
+        assert_cli_success(&out, "branch --color=always (local=blue)");
+        let matches = out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|line| *line == b"  \x1b[34mx\x1b[m")
+            .count();
+        assert_eq!(
+            matches,
+            1,
+            "AC3 stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // AC4: color.branch.remote=yellow
+    {
+        let (repo, _remote) = setup_br03_color_fixture();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "color.branch.remote", "yellow"], root),
+            "set color.branch.remote",
+        );
+        let out = run_libra_command(&["branch", "--color=always", "-r"], root);
+        assert_cli_success(&out, "branch --color=always -r (remote=yellow)");
+        assert_eq!(
+            out.stdout,
+            b"  \x1b[33morigin/main\x1b[m\n",
+            "AC4 stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn color_branch_verbose_all_layout() {
+    let (repo, _remote) = setup_br03_color_fixture();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.current", "cyan"], root),
+        "set color.branch.current",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.local", "blue"], root),
+        "set color.branch.local",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.remote", "yellow"], root),
+        "set color.branch.remote",
+    );
+
+    let short = libra_stdout(&["rev-parse", "--short", "HEAD"], root)
+        .trim()
+        .to_string();
+    let out = run_libra_command(&["branch", "--color=always", "-v", "-a"], root);
+    assert_cli_success(&out, "branch --color=always -v -a");
+    let expected = format!(
+        "* \x1b[36mmain               \x1b[m {short} one\n  \x1b[34mx                  \x1b[m {short} one\n  \x1b[33mremotes/origin/main\x1b[m {short} one\n"
+    );
+    assert_eq!(
+        out.stdout,
+        expected.as_bytes(),
+        "AC5 stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn color_branch_never_and_pipe_no_ansi() {
+    let (repo, _remote) = setup_br03_color_fixture();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.current", "cyan"], root),
+        "set color.branch.current",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.local", "blue"], root),
+        "set color.branch.local",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.remote", "yellow"], root),
+        "set color.branch.remote",
+    );
+
+    // AC6: --color=never produces no ANSI escapes.
+    let never = run_libra_command(&["branch", "--color=never", "-v", "-a"], root);
+    assert_cli_success(&never, "branch --color=never -v -a");
+    assert!(
+        !never.stdout.contains(&0x1b),
+        "AC6 expected NOESC, got: {:?}",
+        String::from_utf8_lossy(&never.stdout)
+    );
+
+    // AC7: piped stdout without --color produces no ANSI escapes.
+    let piped = run_libra_command(&["branch", "-v", "-a"], root);
+    assert_cli_success(&piped, "branch -v -a (piped)");
+    assert!(
+        !piped.stdout.contains(&0x1b),
+        "AC7 expected NOESC, got: {:?}",
+        String::from_utf8_lossy(&piped.stdout)
+    );
 }

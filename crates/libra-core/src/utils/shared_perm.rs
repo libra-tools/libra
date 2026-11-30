@@ -92,11 +92,19 @@ pub fn find_storage_root(path: &Path) -> Option<PathBuf> {
         if ancestor.file_name() == Some(std::ffi::OsStr::new(".libra")) && ancestor.is_dir() {
             return Some(ancestor.to_path_buf());
         }
-        if ancestor.join("libra.db").is_file() {
+        if ancestor.join("libra.db").is_file()
+            || ancestor
+                .join(crate::storage::manifest::STORAGE_FORMAT_MANIFEST_FILE)
+                .is_file()
+        {
             return Some(ancestor.to_path_buf());
         }
         let dot_libra = ancestor.join(".libra");
-        if dot_libra.join("libra.db").is_file() {
+        if dot_libra.join("libra.db").is_file()
+            || dot_libra
+                .join(crate::storage::manifest::STORAGE_FORMAT_MANIFEST_FILE)
+                .is_file()
+        {
             return Some(dot_libra);
         }
     }
@@ -122,16 +130,14 @@ pub fn get_repo_shared_mode(storage_root: &Path) -> io::Result<Option<SharedMode
     Ok(mode)
 }
 
-fn read_repo_shared_mode_uncached(storage_root: &Path) -> io::Result<Option<SharedMode>> {
-    let db_path = storage_root.join("libra.db");
+fn read_shared_mode_sqlite(db_path: PathBuf) -> io::Result<Option<String>> {
     match db_path.try_exists() {
         Ok(true) => {}
         Ok(false) => return Ok(None),
         Err(e) => return Err(e),
     }
 
-    let db_path_buf = db_path.clone();
-    let res = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -139,7 +145,7 @@ fn read_repo_shared_mode_uncached(storage_root: &Path) -> io::Result<Option<Shar
         rt.block_on(async move {
             // Permission reads must never migrate the schema: use a raw
             // connection and read only the one key, tried in both spellings.
-            let conn = crate::internal::db::open_database_without_migrations(&db_path_buf)
+            let conn = crate::internal::db::open_database_without_migrations(&db_path)
                 .await
                 .map_err(|e| io::Error::other(e.to_string()))?;
             let mut value = None;
@@ -156,7 +162,69 @@ fn read_repo_shared_mode_uncached(storage_root: &Path) -> io::Result<Option<Shar
         })
     })
     .join()
-    .map_err(|_| io::Error::other("thread panicked reading sharedRepository"))??;
+    .map_err(|_| io::Error::other("thread panicked reading sharedRepository"))?
+}
+
+#[cfg(feature = "storage-redb")]
+fn read_shared_mode_redb(git_db_path: PathBuf) -> io::Result<Option<String>> {
+    match git_db_path.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        rt.block_on(async move {
+            let store = crate::storage::RedbConfigStore::open_read_only(
+                &git_db_path,
+                crate::internal::db::schema::DatabaseRole::Repository,
+            )
+            .map_err(|e| io::Error::other(e.to_string()))?;
+            let mut value = None;
+            for key in ["core.sharedRepository", "core.sharedrepository"] {
+                if let Ok(Some(entry)) =
+                    crate::internal::config::ConfigKv::get_with_store(&store, key).await
+                {
+                    value = Some(entry.value);
+                    break;
+                }
+            }
+            Ok::<Option<String>, io::Error>(value)
+        })
+    })
+    .join()
+    .map_err(|_| io::Error::other("thread panicked reading sharedRepository"))?
+}
+
+fn read_repo_shared_mode_uncached(storage_root: &Path) -> io::Result<Option<SharedMode>> {
+    use crate::storage::{
+        backend::StorageBackendKind,
+        manifest::{StorageAuthority, detect_storage_authority},
+    };
+
+    let authority =
+        detect_storage_authority(storage_root).map_err(|e| io::Error::other(e.to_string()))?;
+
+    let res = match authority {
+        StorageAuthority::FreshEmpty => return Ok(None),
+        StorageAuthority::Manifest(layout) if layout.backend == StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                read_shared_mode_redb(layout.git_db_path)?
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = layout;
+                return Ok(None);
+            }
+        }
+        StorageAuthority::Manifest(layout) => read_shared_mode_sqlite(layout.git_db_path)?,
+        StorageAuthority::LegacySqlite { git_db_path } => read_shared_mode_sqlite(git_db_path)?,
+    };
 
     match res {
         Some(raw) => {

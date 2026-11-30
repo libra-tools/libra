@@ -8,11 +8,7 @@ use std::path::{Path, PathBuf};
 use std::{env, fs, process::Command, time::Duration};
 
 use clap::Parser;
-use libra::{
-    command::push,
-    internal::{db::get_db_conn_instance, reflog::Reflog},
-    utils::test::ChangeDirGuard,
-};
+use libra::{command::push, utils::test::ChangeDirGuard};
 #[cfg(unix)]
 use serde_json::Value;
 use serial_test::serial;
@@ -425,10 +421,14 @@ async fn test_push_file_remote_fails_without_reflog() {
     );
 
     // the remote-tracking ref reflog is now written
-    let db = get_db_conn_instance().await;
-    let entry = Reflog::find_one(&db, "refs/remotes/origin/main")
+    let store = libra::storage::runtime::open_git_store_read_only(&local_path.join(".libra"))
         .await
-        .expect("query reflog");
+        .expect("open git store");
+    let entries = store
+        .list_reflog("refs/remotes/origin/main", None, Some(1))
+        .await
+        .expect("list_reflog should succeed");
+    let entry = entries.into_iter().next();
     assert!(
         entry.is_some(),
         "remote-tracking reflog should be recorded after a successful local push"
@@ -4978,8 +4978,7 @@ impl Ps01Fixture {
             .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("LIBRA_CONFIG_GLOBAL_DB", self.home.join("global.db"))
-            .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system.db"))
-            .env("LIBRA_STORAGE_BACKEND", "sqlite");
+            .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system.db"));
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -5043,9 +5042,8 @@ impl Ps01Fixture {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Ps01RefRow {
-    id: i64,
     name: Option<String>,
     kind: String,
     commit: Option<String>,
@@ -5065,29 +5063,63 @@ struct Ps01StateSnapshot {
 }
 
 fn ps01_read_reference_rows(repo: &std::path::Path) -> Vec<Ps01RefRow> {
-    use libra::internal::{db::get_db_conn_instance_for_path, model::reference};
-    use sea_orm::{EntityTrait, QueryOrder};
+    use libra::storage::{
+        git_store::{RefKey, RefTarget},
+        runtime::open_git_store_read_only,
+    };
 
-    let db_path = repo.join(".libra/libra.db");
+    let storage_dir = repo.join(".libra");
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     runtime.block_on(async {
-        let db = get_db_conn_instance_for_path(&db_path)
+        let store = open_git_store_read_only(&storage_dir)
             .await
-            .expect("open repo sqlite db");
-        reference::Entity::find()
-            .order_by_asc(reference::Column::Id)
-            .all(&db)
+            .expect("open repo git store");
+        let mut rows: Vec<Ps01RefRow> = store
+            .list_refs(None)
             .await
             .expect("query reference rows")
             .into_iter()
-            .map(|row| Ps01RefRow {
-                id: row.id,
-                name: row.name,
-                kind: format!("{:?}", row.kind),
-                commit: row.commit,
-                remote: row.remote,
+            .map(|record| {
+                let (target_name, target_commit) = match record.target {
+                    RefTarget::Direct(oid) => (None, Some(oid)),
+                    RefTarget::Symbolic(sym) => (Some(sym), None),
+                };
+                match record.key {
+                    RefKey::LocalHead { .. } => Ps01RefRow {
+                        name: target_name,
+                        kind: "Head".to_string(),
+                        commit: target_commit,
+                        remote: None,
+                    },
+                    RefKey::RemoteHead { remote } => Ps01RefRow {
+                        name: target_name,
+                        kind: "Head".to_string(),
+                        commit: target_commit,
+                        remote: Some(remote),
+                    },
+                    RefKey::LocalBranch { name } => Ps01RefRow {
+                        name: Some(name),
+                        kind: "Branch".to_string(),
+                        commit: target_commit,
+                        remote: None,
+                    },
+                    RefKey::RemoteBranch { remote, name } => Ps01RefRow {
+                        name: Some(name),
+                        kind: "Branch".to_string(),
+                        commit: target_commit,
+                        remote: Some(remote),
+                    },
+                    RefKey::Tag { name } => Ps01RefRow {
+                        name: Some(name),
+                        kind: "Tag".to_string(),
+                        commit: target_commit,
+                        remote: None,
+                    },
+                }
             })
-            .collect()
+            .collect();
+        rows.sort();
+        rows
     })
 }
 
@@ -5707,8 +5739,10 @@ fn ps01_snapshot_detects_target_file() {
 
 #[test]
 fn ps01_snapshot_detects_source_ref_row() {
-    use libra::internal::{db::get_db_conn_instance_for_path, model::reference};
-    use sea_orm::{ActiveModelTrait, Set};
+    use libra::storage::{
+        git_store::{RefKey, RefTarget},
+        runtime::open_git_store_read_write,
+    };
 
     let fx = Ps01Fixture::new();
     let before = fx.snapshot(
@@ -5719,19 +5753,21 @@ fn ps01_snapshot_detects_source_ref_row() {
     );
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     runtime.block_on(async {
-        let db = get_db_conn_instance_for_path(&fx.src.join(".libra/libra.db"))
+        let store = open_git_store_read_write(&fx.src.join(".libra"))
             .await
-            .expect("open src db");
-        reference::ActiveModel {
-            name: Set(Some("refs/remotes/probe/main".to_string())),
-            kind: Set(reference::ConfigKind::Branch),
-            commit: Set(Some(fx.main_oid.clone())),
-            remote: Set(Some("probe".to_string())),
-            ..Default::default()
-        }
-        .insert(&db)
-        .await
-        .expect("insert probe reference row");
+            .expect("open src git store");
+        store
+            .update_ref_cas(
+                &RefKey::RemoteBranch {
+                    remote: "probe".to_string(),
+                    name: "refs/remotes/probe/main".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(fx.main_oid.clone())),
+                &[],
+            )
+            .await
+            .expect("insert probe reference row");
     });
     let after = fx.snapshot(
         &[fx.dst.as_path()],
@@ -5800,4 +5836,1278 @@ fn ps01_snapshot_detects_absent_created() {
         &[fx.absent.as_path()],
     );
     assert_ne!(before, after);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #531 PS-02: `--all`/`--branches` & mutual exclusions (117 gates)
+// ---------------------------------------------------------------------------
+
+struct Ps02Fixture {
+    _root: TempDir,
+    home: std::path::PathBuf,
+    src: std::path::PathBuf,
+    dst: std::path::PathBuf,
+    clean: std::path::PathBuf,
+    clean2: std::path::PathBuf,
+    up_git: std::path::PathBuf,
+    absent: std::path::PathBuf,
+}
+
+impl Ps02Fixture {
+    fn new() -> Self {
+        let root = TempDir::new().expect("ps02 tempdir");
+        let home = root.path().join(".isolated-home");
+        fs::create_dir_all(home.join(".config")).expect("create isolated home");
+
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        let clean = root.path().join("clean");
+        let clean2 = root.path().join("clean2");
+        let up_git = root.path().join("up.git");
+        let absent = src.join("nosuch");
+        fs::create_dir_all(&src).expect("create src");
+
+        let fx = Self {
+            _root: root,
+            home,
+            src,
+            dst,
+            clean,
+            clean2,
+            up_git,
+            absent,
+        };
+
+        // FX-SRC: main (one), b1 (two), b2 (three), annotated tag t1, lightweight tag light.
+        assert_cli_success(
+            &fx.run_libra(&["init", "--vault=false"], &fx.src, &[]),
+            "init src",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["config", "user.name", "Test User"], &fx.src, &[]),
+            "config name",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["config", "user.email", "test@example.com"], &fx.src, &[]),
+            "config email",
+        );
+        fs::write(fx.src.join("a"), "one\n").expect("write a");
+        assert_cli_success(&fx.run_libra(&["add", "a"], &fx.src, &[]), "add a");
+        assert_cli_success(
+            &fx.run_libra(&["commit", "-m", "one", "--no-verify"], &fx.src, &[]),
+            "commit one",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["tag", "-a", "t1", "-m", "tag t1"], &fx.src, &[]),
+            "annotated tag t1",
+        );
+        assert_cli_success(&fx.run_libra(&["tag", "light"], &fx.src, &[]), "light tag");
+
+        assert_cli_success(
+            &fx.run_libra(&["switch", "-c", "b1"], &fx.src, &[]),
+            "switch b1",
+        );
+        fs::write(fx.src.join("a"), "two\n").expect("write two");
+        assert_cli_success(
+            &fx.run_libra(&["commit", "-am", "two", "--no-verify"], &fx.src, &[]),
+            "commit two",
+        );
+
+        assert_cli_success(
+            &fx.run_libra(&["switch", "main"], &fx.src, &[]),
+            "switch main",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["switch", "-c", "b2"], &fx.src, &[]),
+            "switch b2",
+        );
+        fs::write(fx.src.join("a"), "three\n").expect("write three");
+        assert_cli_success(
+            &fx.run_libra(&["commit", "-am", "three", "--no-verify"], &fx.src, &[]),
+            "commit three",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["switch", "main"], &fx.src, &[]),
+            "back to main",
+        );
+
+        // FX-DST-SENTINEL at T/dst (`../dst` from T/src).
+        assert!(
+            fx.run_git(&["init", "--bare", fx.dst.to_str().unwrap()], &fx.src)
+                .status
+                .success()
+        );
+        let seed = TempDir::new().expect("sentinel seed");
+        assert!(fx.run_git(&["init"], seed.path()).status.success());
+        assert!(
+            fx.run_git(&["config", "user.name", "Seed"], seed.path())
+                .status
+                .success()
+        );
+        assert!(
+            fx.run_git(&["config", "user.email", "seed@example.com"], seed.path())
+                .status
+                .success()
+        );
+        fs::write(seed.path().join("sentinel.txt"), "sentinel\n").expect("write sentinel");
+        assert!(
+            fx.run_git(&["add", "sentinel.txt"], seed.path())
+                .status
+                .success()
+        );
+        assert!(
+            fx.run_git(&["commit", "-m", "sentinel"], seed.path())
+                .status
+                .success()
+        );
+        assert!(
+            fx.run_git(
+                &["push", fx.dst.to_str().unwrap(), "HEAD:refs/heads/sentinel"],
+                seed.path(),
+            )
+            .status
+            .success()
+        );
+
+        // FX-DST-CLEAN at T/clean and T/clean2.
+        assert!(
+            fx.run_git(&["init", "--bare", fx.clean.to_str().unwrap()], &fx.src)
+                .status
+                .success()
+        );
+        assert!(
+            fx.run_git(&["init", "--bare", fx.clean2.to_str().unwrap()], &fx.src)
+                .status
+                .success()
+        );
+
+        fx
+    }
+
+    fn setup_up(&self) {
+        assert!(
+            self.run_git(
+                &["init", "--bare", self.up_git.to_str().unwrap()],
+                &self.src
+            )
+            .status
+            .success()
+        );
+        assert_cli_success(
+            &self.run_libra(&["remote", "add", "up", "../up.git"], &self.src, &[]),
+            "remote add up",
+        );
+        assert_cli_success(
+            &self.run_libra(&["config", "branch.main.remote", "up"], &self.src, &[]),
+            "branch.main.remote",
+        );
+        assert_cli_success(
+            &self.run_libra(
+                &["config", "branch.main.merge", "refs/heads/main"],
+                &self.src,
+                &[],
+            ),
+            "branch.main.merge",
+        );
+    }
+
+    fn setup_non_ff(&self) {
+        // 1. Initial push --all ../clean2
+        assert_cli_success(
+            &self.run_libra(&["push", "--all", "../clean2"], &self.src, &[]),
+            "initial push --all ../clean2",
+        );
+        // 2. Advance b1 locally (legal fast-forward, alphabetically before b2).
+        assert_cli_success(
+            &self.run_libra(&["switch", "b1"], &self.src, &[]),
+            "switch b1",
+        );
+        fs::write(self.src.join("b1_ff.txt"), "ff\n").expect("write b1_ff");
+        assert_cli_success(
+            &self.run_libra(&["add", "b1_ff.txt"], &self.src, &[]),
+            "add b1_ff",
+        );
+        assert_cli_success(
+            &self.run_libra(&["commit", "-m", "b1 ff", "--no-verify"], &self.src, &[]),
+            "commit b1 ff",
+        );
+        // 3. Advance b2 in ../clean2 via a temp Git clone.
+        let work = TempDir::new().expect("clean2 clone");
+        assert!(
+            self.run_git(
+                &[
+                    "clone",
+                    self.clean2.to_str().unwrap(),
+                    work.path().to_str().unwrap(),
+                ],
+                &self.src,
+            )
+            .status
+            .success()
+        );
+        assert!(
+            self.run_git(&["config", "user.name", "Remote"], work.path())
+                .status
+                .success()
+        );
+        assert!(
+            self.run_git(&["config", "user.email", "remote@example.com"], work.path())
+                .status
+                .success()
+        );
+        assert!(
+            self.run_git(&["checkout", "b2"], work.path())
+                .status
+                .success()
+        );
+        fs::write(work.path().join("remote_b2.txt"), "remote\n").expect("write remote_b2");
+        assert!(
+            self.run_git(&["add", "remote_b2.txt"], work.path())
+                .status
+                .success()
+        );
+        assert!(
+            self.run_git(&["commit", "-m", "remote b2"], work.path())
+                .status
+                .success()
+        );
+        assert!(
+            self.run_git(&["push", "origin", "b2"], work.path())
+                .status
+                .success()
+        );
+        // 4. Diverge b2 locally, then switch back to main.
+        assert_cli_success(
+            &self.run_libra(&["switch", "b2"], &self.src, &[]),
+            "switch b2",
+        );
+        fs::write(self.src.join("local_b2.txt"), "local\n").expect("write local_b2");
+        assert_cli_success(
+            &self.run_libra(&["add", "local_b2.txt"], &self.src, &[]),
+            "add local_b2",
+        );
+        assert_cli_success(
+            &self.run_libra(&["commit", "-m", "local b2", "--no-verify"], &self.src, &[]),
+            "commit local b2",
+        );
+        assert_cli_success(
+            &self.run_libra(&["switch", "main"], &self.src, &[]),
+            "switch main",
+        );
+    }
+
+    fn src_heads_map(&self) -> std::collections::BTreeMap<String, String> {
+        let out = self.run_libra(&["show-ref", "--heads"], &self.src, &[]);
+        assert_cli_success(&out, "show-ref --heads");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (oid, name) = line.split_once(' ')?;
+                Some((name.trim().to_string(), oid.trim().to_string()))
+            })
+            .collect()
+    }
+
+    fn git_refs_map(
+        &self,
+        git_dir: &std::path::Path,
+    ) -> std::collections::BTreeMap<String, String> {
+        let out = self.run_git(
+            &[
+                "--git-dir",
+                git_dir.to_str().unwrap(),
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+            ],
+            &self.src,
+        );
+        assert!(out.status.success(), "git for-each-ref failed: {out:?}");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (name, oid) = line.split_once(' ')?;
+                Some((name.trim().to_string(), oid.trim().to_string()))
+            })
+            .collect()
+    }
+
+    fn run_libra(
+        &self,
+        args: &[&str],
+        cwd: &std::path::Path,
+        extra_env: &[(&str, &str)],
+    ) -> std::process::Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("LIBRA_CONFIG_GLOBAL_DB", self.home.join("global.db"))
+            .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system.db"));
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("execute libra")
+    }
+
+    fn run_git(&self, args: &[&str], cwd: &std::path::Path) -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("LIBRA_CONFIG_GLOBAL_DB", self.home.join("global.db"))
+            .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system.db"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("execute git")
+    }
+
+    fn snapshot(&self, git_targets: &[&std::path::Path]) -> Ps01StateSnapshot {
+        let src_refs = ps01_read_reference_rows(&self.src);
+        let cfg = self.run_libra(&["config", "--list"], &self.src, &[]);
+        assert_cli_success(&cfg, "config --list snapshot");
+        let git_snapshots = git_targets
+            .iter()
+            .map(|dir| (dir.to_path_buf(), ps01_hash_tree(dir)))
+            .collect();
+        Ps01StateSnapshot {
+            src_refs,
+            src_config: cfg.stdout,
+            git_snapshots,
+            libra_snapshots: Vec::new(),
+            plain_snapshots: Vec::new(),
+            absent_snapshots: vec![(self.absent.clone(), self.absent.exists())],
+        }
+    }
+}
+
+macro_rules! ps02_refusal_gates {
+    (
+        U {
+            msg_fn: $msg_fn:ident,
+            code_fn: $code_fn:ident,
+            exit_fn: $exit_fn:ident,
+            stdout_fn: $stdout_fn:ident,
+            state_fn: $state_fn:ident,
+            json_fn: $json_fn:ident,
+            machine_lines_fn: $machine_lines_fn:ident,
+            machine_json_fn: $machine_json_fn:ident,
+            argv: $argv:expr,
+            severity: $severity:expr,
+            prefix: $prefix:expr,
+            msg: $msg:expr,
+        }
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let fx = Ps02Fixture::new();
+            let out = fx.run_libra($argv, &fx.src, &[]);
+            let lines = ps01_stderr_lines(&out);
+            assert_eq!(
+                lines.first().map(String::as_str),
+                Some(concat!($prefix, $msg)),
+                "stderr={lines:?}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let fx = Ps02Fixture::new();
+            let out = fx.run_libra($argv, &fx.src, &[]);
+            let lines = ps01_stderr_lines(&out);
+            assert_eq!(
+                lines.get(1).map(String::as_str),
+                Some("Error-Code: LBR-CLI-002"),
+                "stderr={lines:?}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let fx = Ps02Fixture::new();
+            let out = fx.run_libra($argv, &fx.src, &[]);
+            assert_eq!(out.status.code(), Some(129), "stderr={:?}", ps01_stderr_lines(&out));
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let fx = Ps02Fixture::new();
+            let out = fx.run_libra($argv, &fx.src, &[]);
+            assert!(out.stdout.is_empty(), "stdout={:?}", out.stdout);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $state_fn() {
+            let fx = Ps02Fixture::new();
+            let before = fx.snapshot(&[fx.dst.as_path()]);
+            let _out = fx.run_libra($argv, &fx.src, &[]);
+            let after = fx.snapshot(&[fx.dst.as_path()]);
+            assert_eq!(before, after, "refusal must not mutate state");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let fx = Ps02Fixture::new();
+            let mut full = vec!["--json"];
+            full.extend_from_slice($argv);
+            let out = fx.run_libra(&full, &fx.src, &[]);
+            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
+                panic!("invalid json ({e}): {}", String::from_utf8_lossy(&out.stderr))
+            });
+            let want = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-CLI-002",
+                "category": "cli",
+                "exit_code": 129,
+                "severity": $severity,
+                "message": $msg,
+            });
+            assert_eq!(val, want);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let fx = Ps02Fixture::new();
+            let mut full = vec!["--machine"];
+            full.extend_from_slice($argv);
+            let out = fx.run_libra(&full, &fx.src, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "stderr={stderr:?}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let fx = Ps02Fixture::new();
+            let mut full = vec!["--machine"];
+            full.extend_from_slice($argv);
+            let out = fx.run_libra(&full, &fx.src, &[]);
+            let val: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
+                panic!("invalid machine json ({e}): {}", String::from_utf8_lossy(&out.stderr))
+            });
+            let want = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-CLI-002",
+                "category": "cli",
+                "exit_code": 129,
+                "severity": $severity,
+                "message": $msg,
+            });
+            assert_eq!(val, want);
+        }
+    };
+}
+
+ps02_refusal_gates!(U {
+    msg_fn: ps02_all_mirror__msg,
+    code_fn: ps02_all_mirror__code,
+    exit_fn: ps02_all_mirror__exit,
+    stdout_fn: ps02_all_mirror__stdout,
+    state_fn: ps02_all_mirror__state,
+    json_fn: ps02_all_mirror__json,
+    machine_lines_fn: ps02_all_mirror__machine_lines,
+    machine_json_fn: ps02_all_mirror__machine_json,
+    argv: &["push", "--all", "--mirror", "../dst"],
+    severity: "fatal",
+    prefix: "fatal: ",
+    msg: "options '--all/--branches' and '--mirror' cannot be used together",
+});
+
+ps02_refusal_gates!(U {
+    msg_fn: ps02_all_tags__msg,
+    code_fn: ps02_all_tags__code,
+    exit_fn: ps02_all_tags__exit,
+    stdout_fn: ps02_all_tags__stdout,
+    state_fn: ps02_all_tags__state,
+    json_fn: ps02_all_tags__json,
+    machine_lines_fn: ps02_all_tags__machine_lines,
+    machine_json_fn: ps02_all_tags__machine_json,
+    argv: &["push", "--all", "--tags", "../dst"],
+    severity: "fatal",
+    prefix: "fatal: ",
+    msg: "options '--tags' and '--all/--branches' cannot be used together",
+});
+
+ps02_refusal_gates!(U {
+    msg_fn: ps02_all_delete_noref__msg,
+    code_fn: ps02_all_delete_noref__code,
+    exit_fn: ps02_all_delete_noref__exit,
+    stdout_fn: ps02_all_delete_noref__stdout,
+    state_fn: ps02_all_delete_noref__state,
+    json_fn: ps02_all_delete_noref__json,
+    machine_lines_fn: ps02_all_delete_noref__machine_lines,
+    machine_json_fn: ps02_all_delete_noref__machine_json,
+    argv: &["push", "--all", "--delete", "../dst"],
+    severity: "fatal",
+    prefix: "fatal: ",
+    msg: "options '--delete' and '--all/--branches' cannot be used together",
+});
+
+ps02_refusal_gates!(U {
+    msg_fn: ps02_all_delete_ref__msg,
+    code_fn: ps02_all_delete_ref__code,
+    exit_fn: ps02_all_delete_ref__exit,
+    stdout_fn: ps02_all_delete_ref__stdout,
+    state_fn: ps02_all_delete_ref__state,
+    json_fn: ps02_all_delete_ref__json,
+    machine_lines_fn: ps02_all_delete_ref__machine_lines,
+    machine_json_fn: ps02_all_delete_ref__machine_json,
+    argv: &["push", "--all", "--delete", "../dst", "main"],
+    severity: "fatal",
+    prefix: "fatal: ",
+    msg: "options '--delete' and '--all/--branches' cannot be used together",
+});
+
+ps02_refusal_gates!(U {
+    msg_fn: ps02_three_way__msg,
+    code_fn: ps02_three_way__code,
+    exit_fn: ps02_three_way__exit,
+    stdout_fn: ps02_three_way__stdout,
+    state_fn: ps02_three_way__state,
+    json_fn: ps02_three_way__json,
+    machine_lines_fn: ps02_three_way__machine_lines,
+    machine_json_fn: ps02_three_way__machine_json,
+    argv: &["push", "--tags", "--all", "--mirror", "../dst"],
+    severity: "fatal",
+    prefix: "fatal: ",
+    msg: "options '--tags', '--all/--branches', and '--mirror' cannot be used together",
+});
+
+ps02_refusal_gates!(U {
+    msg_fn: ps02_four_way__msg,
+    code_fn: ps02_four_way__code,
+    exit_fn: ps02_four_way__exit,
+    stdout_fn: ps02_four_way__stdout,
+    state_fn: ps02_four_way__state,
+    json_fn: ps02_four_way__json,
+    machine_lines_fn: ps02_four_way__machine_lines,
+    machine_json_fn: ps02_four_way__machine_json,
+    argv: &["push", "--delete", "--all", "--tags", "--mirror", "../dst"],
+    severity: "fatal",
+    prefix: "fatal: ",
+    msg: "options '--delete', '--tags', '--all/--branches', and '--mirror' cannot be used together",
+});
+
+ps02_refusal_gates!(U {
+    msg_fn: ps02_all_refspec__msg,
+    code_fn: ps02_all_refspec__code,
+    exit_fn: ps02_all_refspec__exit,
+    stdout_fn: ps02_all_refspec__stdout,
+    state_fn: ps02_all_refspec__state,
+    json_fn: ps02_all_refspec__json,
+    machine_lines_fn: ps02_all_refspec__machine_lines,
+    machine_json_fn: ps02_all_refspec__machine_json,
+    argv: &["push", "--all", "../dst", "main"],
+    severity: "fatal",
+    prefix: "fatal: ",
+    msg: "--all can't be combined with refspecs",
+});
+
+ps02_refusal_gates!(U {
+    msg_fn: ps02_set_upstream_all__msg,
+    code_fn: ps02_set_upstream_all__code,
+    exit_fn: ps02_set_upstream_all__exit,
+    stdout_fn: ps02_set_upstream_all__stdout,
+    state_fn: ps02_set_upstream_all__state,
+    json_fn: ps02_set_upstream_all__json,
+    machine_lines_fn: ps02_set_upstream_all__machine_lines,
+    machine_json_fn: ps02_set_upstream_all__machine_json,
+    argv: &["push", "-u", "--all", "../dst"],
+    severity: "error",
+    prefix: "error: ",
+    msg: "--set-upstream requires exactly one branch refspec",
+});
+
+ps02_refusal_gates!(U {
+    msg_fn: ps02_tags_no_repo__msg,
+    code_fn: ps02_tags_no_repo__code,
+    exit_fn: ps02_tags_no_repo__exit,
+    stdout_fn: ps02_tags_no_repo__stdout,
+    state_fn: ps02_tags_no_repo__state,
+    json_fn: ps02_tags_no_repo__json,
+    machine_lines_fn: ps02_tags_no_repo__machine_lines,
+    machine_json_fn: ps02_tags_no_repo__machine_json,
+    argv: &["push", "--tags"],
+    severity: "error",
+    prefix: "error: ",
+    msg: "repository is required when specifying refspecs, --tags, or --mirror",
+});
+
+ps02_refusal_gates!(U {
+    msg_fn: ps02_mirror_no_repo__msg,
+    code_fn: ps02_mirror_no_repo__code,
+    exit_fn: ps02_mirror_no_repo__exit,
+    stdout_fn: ps02_mirror_no_repo__stdout,
+    state_fn: ps02_mirror_no_repo__state,
+    json_fn: ps02_mirror_no_repo__json,
+    machine_lines_fn: ps02_mirror_no_repo__machine_lines,
+    machine_json_fn: ps02_mirror_no_repo__machine_json,
+    argv: &["push", "--mirror"],
+    severity: "error",
+    prefix: "error: ",
+    msg: "repository is required when specifying refspecs, --tags, or --mirror",
+});
+
+// C-type refusal family: ps02_all_non_ff (9 gates)
+const PS02_NON_FF_MSG: &str = "cannot push to 'refs/heads/b2': non-fast-forward update";
+
+fn ps02_non_ff_json() -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CONFLICT-002",
+        "category": "conflict",
+        "exit_code": 128,
+        "severity": "fatal",
+        "message": PS02_NON_FF_MSG,
+        "hints": [
+            "pull and integrate remote changes first: 'libra pull'",
+            "or use --force to overwrite (data loss risk)",
+        ],
+    })
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps02_all_non_ff__msg() {
+    let fx = Ps02Fixture::new();
+    fx.setup_non_ff();
+    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("fatal: cannot push to 'refs/heads/b2': non-fast-forward update"),
+        "stderr={lines:?}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps02_all_non_ff__code() {
+    let fx = Ps02Fixture::new();
+    fx.setup_non_ff();
+    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.get(1).map(String::as_str),
+        Some("Error-Code: LBR-CONFLICT-002"),
+        "stderr={lines:?}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps02_all_non_ff__exit() {
+    let fx = Ps02Fixture::new();
+    fx.setup_non_ff();
+    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stderr={:?}",
+        ps01_stderr_lines(&out)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps02_all_non_ff__stdout() {
+    let fx = Ps02Fixture::new();
+    fx.setup_non_ff();
+    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    assert!(out.stdout.is_empty(), "stdout={:?}", out.stdout);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps02_all_non_ff__state() {
+    let fx = Ps02Fixture::new();
+    fx.setup_non_ff();
+    let before = fx.snapshot(&[fx.clean2.as_path()]);
+    let _out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let after = fx.snapshot(&[fx.clean2.as_path()]);
+    assert_eq!(
+        before, after,
+        "non-ff refusal must not write b1 or mutate state"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps02_all_non_ff__json() {
+    let fx = Ps02Fixture::new();
+    fx.setup_non_ff();
+    let out = fx.run_libra(&["--json", "push", "--all", "../clean2"], &fx.src, &[]);
+    let val: serde_json::Value = serde_json::from_slice(&out.stderr).expect("valid json");
+    assert_eq!(val, ps02_non_ff_json());
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps02_all_non_ff__machine_lines() {
+    let fx = Ps02Fixture::new();
+    fx.setup_non_ff();
+    let out = fx.run_libra(&["--machine", "push", "--all", "../clean2"], &fx.src, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "stderr={stderr:?}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps02_all_non_ff__machine_json() {
+    let fx = Ps02Fixture::new();
+    fx.setup_non_ff();
+    let out = fx.run_libra(&["--machine", "push", "--all", "../clean2"], &fx.src, &[]);
+    let val: serde_json::Value = serde_json::from_slice(&out.stderr).expect("valid json");
+    assert_eq!(val, ps02_non_ff_json());
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ps02_all_non_ff__hint() {
+    let fx = Ps02Fixture::new();
+    fx.setup_non_ff();
+    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let hints: Vec<String> = ps01_stderr_lines(&out)
+        .into_iter()
+        .filter(|l| l.starts_with("Hint: "))
+        .collect();
+    assert_eq!(
+        hints,
+        vec![
+            "Hint: pull and integrate remote changes first: 'libra pull'".to_string(),
+            "Hint: or use --force to overwrite (data loss risk)".to_string(),
+        ]
+    );
+}
+
+// 28 other integration gates for PS-02
+#[test]
+fn ps02_branches_mirror_same() {
+    let fx = Ps02Fixture::new();
+    let a = fx.run_libra(&["push", "--all", "--mirror", "../dst"], &fx.src, &[]);
+    let b = fx.run_libra(&["push", "--branches", "--mirror", "../dst"], &fx.src, &[]);
+    assert_eq!(b.stderr, a.stderr);
+}
+
+#[test]
+fn ps02_branches_tags_same() {
+    let fx = Ps02Fixture::new();
+    let a = fx.run_libra(&["push", "--all", "--tags", "../dst"], &fx.src, &[]);
+    let b = fx.run_libra(&["push", "--branches", "--tags", "../dst"], &fx.src, &[]);
+    assert_eq!(b.stderr, a.stderr);
+}
+
+#[test]
+fn ps02_branches_delete_same() {
+    let fx = Ps02Fixture::new();
+    let a = fx.run_libra(&["push", "--all", "--delete", "../dst"], &fx.src, &[]);
+    let b = fx.run_libra(&["push", "--branches", "--delete", "../dst"], &fx.src, &[]);
+    assert_eq!(b.stderr, a.stderr);
+}
+
+#[test]
+fn ps02_branches_refspec_same() {
+    let fx = Ps02Fixture::new();
+    let a = fx.run_libra(&["push", "--all", "../dst", "main"], &fx.src, &[]);
+    let b = fx.run_libra(&["push", "--branches", "../dst", "main"], &fx.src, &[]);
+    assert_eq!(b.stderr, a.stderr);
+}
+
+#[test]
+fn ps02_conflict_before_repo() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(&["push", "--all", "--mirror", "nosuch"], &fx.src, &[]);
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("fatal: options '--all/--branches' and '--mirror' cannot be used together")
+    );
+}
+
+#[test]
+fn ps02_conflict_before_repo_absent() {
+    let fx = Ps02Fixture::new();
+    let _out = fx.run_libra(&["push", "--all", "--mirror", "nosuch"], &fx.src, &[]);
+    assert!(!fx.absent.exists());
+}
+
+#[test]
+fn ps02_all_tags_no_repo_msg() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(&["push", "--all", "--tags"], &fx.src, &[]);
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("fatal: options '--tags' and '--all/--branches' cannot be used together")
+    );
+}
+
+#[test]
+fn ps02_branches_mirror_no_repo_msg() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(&["push", "--branches", "--mirror"], &fx.src, &[]);
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("fatal: options '--all/--branches' and '--mirror' cannot be used together")
+    );
+}
+
+#[test]
+fn ps02_all_ref_lines() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(&["push", "--all", "../clean"], &fx.src, &[]);
+    assert_cli_success(&out, "push --all ../clean");
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with(" * "))
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            " * [new branch]      b1 -> b1".to_string(),
+            " * [new branch]      b2 -> b2".to_string(),
+            " * [new branch]      main -> main".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn ps02_all_ref_set() {
+    let fx = Ps02Fixture::new();
+    let expected = fx.src_heads_map();
+    assert_eq!(expected.len(), 3);
+    let out = fx.run_libra(&["push", "--all", "../clean"], &fx.src, &[]);
+    assert_cli_success(&out, "push --all ../clean");
+    assert_eq!(fx.git_refs_map(&fx.clean), expected);
+}
+
+#[test]
+fn ps02_branches_ref_set() {
+    let fx = Ps02Fixture::new();
+    let expected = fx.src_heads_map();
+    let out = fx.run_libra(&["push", "--branches", "../clean2"], &fx.src, &[]);
+    assert_cli_success(&out, "push --branches ../clean2");
+    assert_eq!(fx.git_refs_map(&fx.clean2), expected);
+}
+
+#[test]
+fn ps02_all_default_remote() {
+    let fx = Ps02Fixture::new();
+    fx.setup_up();
+    let expected = fx.src_heads_map();
+    let out = fx.run_libra(&["push", "--all"], &fx.src, &[]);
+    assert_cli_success(&out, "push --all default remote");
+    let got: std::collections::BTreeSet<String> = fx
+        .git_refs_map(&fx.up_git)
+        .into_keys()
+        .filter(|k| k.starts_with("refs/heads/"))
+        .collect();
+    let want: std::collections::BTreeSet<String> = expected.into_keys().collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn ps02_all_dry_run() {
+    let fx = Ps02Fixture::new();
+    let before = fx.snapshot(&[fx.dst.as_path()]);
+    let out = fx.run_libra(&["push", "--all", "--dry-run", "../dst"], &fx.src, &[]);
+    assert_cli_success(&out, "push --all --dry-run ../dst");
+    let after = fx.snapshot(&[fx.dst.as_path()]);
+    assert_eq!(before, after);
+}
+
+#[test]
+fn ps02_all_json_updates() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(&["--json", "push", "--all", "../clean"], &fx.src, &[]);
+    assert_cli_success(&out, "--json push --all ../clean");
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    let remote_refs: Vec<&str> = val["data"]["updates"]
+        .as_array()
+        .expect("updates array")
+        .iter()
+        .map(|u| u["remote_ref"].as_str().expect("remote_ref string"))
+        .collect();
+    assert_eq!(
+        remote_refs,
+        vec!["refs/heads/b1", "refs/heads/b2", "refs/heads/main"]
+    );
+}
+
+#[test]
+fn ps02_all_follow_tags() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(
+        &["push", "--all", "--follow-tags", "../clean"],
+        &fx.src,
+        &[],
+    );
+    assert_cli_success(&out, "push --all --follow-tags ../clean");
+    let tags: std::collections::BTreeSet<String> = fx
+        .git_refs_map(&fx.clean)
+        .into_keys()
+        .filter(|k| k.starts_with("refs/tags/"))
+        .collect();
+    let want: std::collections::BTreeSet<String> =
+        ["refs/tags/t1".to_string()].into_iter().collect();
+    assert_eq!(tags, want);
+}
+
+#[test]
+fn ps02_help_lists_all() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(&["push", "--help"], &fx.src, &[]);
+    assert_cli_success(&out, "push --help");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--all"), "stdout={stdout}");
+}
+
+#[test]
+fn ps02_help_lists_branches() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(&["push", "--help"], &fx.src, &[]);
+    assert_cli_success(&out, "push --help");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--branches"), "stdout={stdout}");
+}
+
+#[test]
+fn ps02_all_repeated_ref_set() {
+    let fx = Ps02Fixture::new();
+    let expected = fx.src_heads_map();
+    let out = fx.run_libra(&["push", "--all", "--all", "../clean"], &fx.src, &[]);
+    assert_cli_success(&out, "push --all --all ../clean");
+    assert_eq!(fx.git_refs_map(&fx.clean), expected);
+}
+
+#[test]
+fn ps02_all_branches_mixed_ref_set() {
+    let fx = Ps02Fixture::new();
+    let expected = fx.src_heads_map();
+    let out = fx.run_libra(&["push", "--all", "--branches", "../clean"], &fx.src, &[]);
+    assert_cli_success(&out, "push --all --branches ../clean");
+    assert_eq!(fx.git_refs_map(&fx.clean), expected);
+}
+
+#[test]
+fn ps02_repeated_selector_conflict_msg() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(
+        &["push", "--all", "--branches", "--tags", "../dst"],
+        &fx.src,
+        &[],
+    );
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("fatal: options '--tags' and '--all/--branches' cannot be used together")
+    );
+}
+
+#[test]
+fn ps02_git_partial_msg() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(
+        &["push", "--all", "../clean"],
+        &fx.src,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_PUSH_FAIL_GIT_REF_AFTER_FIRST", "1"),
+        ],
+    );
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("fatal: local push failed: LIBRA_TEST_PUSH_FAIL_GIT_REF_AFTER_FIRST failpoint"),
+        "stderr={lines:?}"
+    );
+}
+
+#[test]
+fn ps02_git_partial_code() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(
+        &["push", "--all", "../clean"],
+        &fx.src,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_PUSH_FAIL_GIT_REF_AFTER_FIRST", "1"),
+        ],
+    );
+    let lines = ps01_stderr_lines(&out);
+    assert_eq!(
+        lines.get(1).map(String::as_str),
+        Some("Error-Code: LBR-REPO-003"),
+        "stderr={lines:?}"
+    );
+}
+
+#[test]
+fn ps02_git_partial_exit() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(
+        &["push", "--all", "../clean"],
+        &fx.src,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_PUSH_FAIL_GIT_REF_AFTER_FIRST", "1"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn ps02_git_partial_refs() {
+    let fx = Ps02Fixture::new();
+    let out = fx.run_libra(
+        &["push", "--all", "../clean"],
+        &fx.src,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_PUSH_FAIL_GIT_REF_AFTER_FIRST", "1"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(128));
+    let refs_out = fx.run_git(
+        &[
+            "--git-dir",
+            fx.clean.to_str().unwrap(),
+            "for-each-ref",
+            "--format=%(refname)",
+        ],
+        &fx.src,
+    );
+    assert!(refs_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&refs_out.stdout).trim(),
+        "refs/heads/b1"
+    );
+}
+
+#[test]
+fn ps02_git_partial_fetch_restores_tracking() {
+    let fx = Ps02Fixture::new();
+    assert_cli_success(
+        &fx.run_libra(&["remote", "add", "cl", "../clean2"], &fx.src, &[]),
+        "remote add cl",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["remote", "set-branches", "cl", "main"], &fx.src, &[]),
+        "remote set-branches cl main",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["push", "cl", "b1"], &fx.src, &[]),
+        "push cl b1",
+    );
+    assert_cli_success(&fx.run_libra(&["switch", "b1"], &fx.src, &[]), "switch b1");
+    fs::write(fx.src.join("b1_next.txt"), "next\n").expect("write b1_next");
+    assert_cli_success(
+        &fx.run_libra(&["add", "b1_next.txt"], &fx.src, &[]),
+        "add b1_next",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["commit", "-m", "b1 next", "--no-verify"], &fx.src, &[]),
+        "commit b1 next",
+    );
+    let b1_oid = String::from_utf8_lossy(
+        &fx.run_libra(&["rev-parse", "refs/heads/b1"], &fx.src, &[])
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &fx.run_libra(&["switch", "main"], &fx.src, &[]),
+        "switch main",
+    );
+
+    let fail_out = fx.run_libra(
+        &["push", "--all", "cl"],
+        &fx.src,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_PUSH_FAIL_GIT_REF_AFTER_FIRST", "1"),
+        ],
+    );
+    assert_eq!(fail_out.status.code(), Some(128));
+    assert_cli_success(
+        &fx.run_libra(&["push", "--all", "cl"], &fx.src, &[]),
+        "retry push --all cl",
+    );
+    assert_cli_success(
+        &fx.run_libra(
+            &["fetch", "cl", "+refs/heads/b1:refs/remotes/cl/b1"],
+            &fx.src,
+            &[],
+        ),
+        "fetch explicit +refspec",
+    );
+    let tracking = String::from_utf8_lossy(
+        &fx.run_libra(&["rev-parse", "refs/remotes/cl/b1"], &fx.src, &[])
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(tracking, b1_oid);
+}
+
+#[test]
+fn ps02_git_partial_force_target() {
+    let fx = Ps02Fixture::new();
+    assert_cli_success(
+        &fx.run_libra(&["remote", "add", "cl", "../clean2"], &fx.src, &[]),
+        "remote add cl",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["remote", "set-branches", "cl", "main"], &fx.src, &[]),
+        "remote set-branches cl main",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["push", "cl", "b1"], &fx.src, &[]),
+        "push cl b1",
+    );
+    assert_cli_success(&fx.run_libra(&["switch", "b1"], &fx.src, &[]), "switch b1");
+    assert_cli_success(
+        &fx.run_libra(
+            &["commit", "--amend", "-m", "rewritten b1", "--no-verify"],
+            &fx.src,
+            &[],
+        ),
+        "amend b1",
+    );
+    let b_oid = String::from_utf8_lossy(
+        &fx.run_libra(&["rev-parse", "refs/heads/b1"], &fx.src, &[])
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &fx.run_libra(&["switch", "main"], &fx.src, &[]),
+        "switch main",
+    );
+
+    let fail_out = fx.run_libra(
+        &["push", "--all", "--force", "cl"],
+        &fx.src,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_PUSH_FAIL_GIT_REF_AFTER_FIRST", "1"),
+        ],
+    );
+    assert_eq!(fail_out.status.code(), Some(128));
+    assert_cli_success(
+        &fx.run_libra(&["push", "--all", "--force", "cl"], &fx.src, &[]),
+        "retry push --all --force cl",
+    );
+    let target_oid = String::from_utf8_lossy(
+        &fx.run_git(
+            &[
+                "--git-dir",
+                fx.clean2.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/b1",
+            ],
+            &fx.src,
+        )
+        .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(target_oid, b_oid);
+}
+
+#[test]
+fn ps02_git_partial_force_restores_tracking() {
+    let fx = Ps02Fixture::new();
+    assert_cli_success(
+        &fx.run_libra(&["remote", "add", "cl", "../clean2"], &fx.src, &[]),
+        "remote add cl",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["remote", "set-branches", "cl", "main"], &fx.src, &[]),
+        "remote set-branches cl main",
+    );
+    assert_cli_success(
+        &fx.run_libra(&["push", "cl", "b1"], &fx.src, &[]),
+        "push cl b1",
+    );
+    assert_cli_success(&fx.run_libra(&["switch", "b1"], &fx.src, &[]), "switch b1");
+    assert_cli_success(
+        &fx.run_libra(
+            &["commit", "--amend", "-m", "rewritten b1", "--no-verify"],
+            &fx.src,
+            &[],
+        ),
+        "amend b1",
+    );
+    let b_oid = String::from_utf8_lossy(
+        &fx.run_libra(&["rev-parse", "refs/heads/b1"], &fx.src, &[])
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &fx.run_libra(&["switch", "main"], &fx.src, &[]),
+        "switch main",
+    );
+
+    let fail_out = fx.run_libra(
+        &["push", "--all", "--force", "cl"],
+        &fx.src,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_PUSH_FAIL_GIT_REF_AFTER_FIRST", "1"),
+        ],
+    );
+    assert_eq!(fail_out.status.code(), Some(128));
+    assert_cli_success(
+        &fx.run_libra(&["push", "--all", "--force", "cl"], &fx.src, &[]),
+        "retry push --all --force cl",
+    );
+    assert_cli_success(
+        &fx.run_libra(
+            &["fetch", "cl", "+refs/heads/b1:refs/remotes/cl/b1"],
+            &fx.src,
+            &[],
+        ),
+        "fetch +refspec after force push",
+    );
+    let tracking = String::from_utf8_lossy(
+        &fx.run_libra(&["rev-parse", "refs/remotes/cl/b1"], &fx.src, &[])
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(tracking, b_oid);
+}
+
+#[test]
+fn ps02_git_partial_retry_converges() {
+    let fx = Ps02Fixture::new();
+    let expected = fx.src_heads_map();
+    let fail_out = fx.run_libra(
+        &["push", "--all", "../clean"],
+        &fx.src,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_PUSH_FAIL_GIT_REF_AFTER_FIRST", "1"),
+        ],
+    );
+    assert_eq!(fail_out.status.code(), Some(128));
+    assert_cli_success(
+        &fx.run_libra(&["push", "--all", "../clean"], &fx.src, &[]),
+        "retry push --all ../clean",
+    );
+    assert_eq!(fx.git_refs_map(&fx.clean), expected);
 }

@@ -25,6 +25,7 @@
 
 ## 实现历史
 
+- 2026-11-30（DIFF-03 / #804）：`DiffFilesArgs` 为 `-p`/`--patch` 与 `-s`/`--no-patch` 增加双向 `overrides_with_all`，实现命令行 last-wins 覆盖（`--no-patch --patch`、`-s -p` 输出补丁，`--patch --no-patch`、`-p -s` 抑制输出）。回归：`diff_plumbing_test::diff_files_no_patch_then_patch_shows_patch`。
 - 2026-10-20（issues/479 DF-01）：默认退出码 1→0，新增 `--exit-code`/`--quiet`；worktree 侧改 stat-based（全零 sha 不哈希）；TC-0021 移植测试 `add_test::test_add_refresh_with_pathspec_tc0021` 与 TC-0044 stat-raciness 测试入 `diff_plumbing_test`。
 - 2026-06-30（GGT-11 diff-plumbing 部分）：与 `diff-tree`/`diff-index` 同批新增。
 

@@ -860,57 +860,51 @@ fn gc_runs_multi_worktree_and_keeps_private_and_registered_roots() {
 // ── PD-04: repo-level findings-blob reachability GC ─────────────────────────
 
 /// Resolve the repo id exactly like the object_index writer/delete predicate.
-async fn object_index_repo_id(conn: &sea_orm::DatabaseConnection) -> String {
-    use sea_orm::{ConnectionTrait, Statement};
-    let row = conn
-        .query_one_raw(Statement::from_string(
-            conn.get_database_backend(),
-            "SELECT value FROM config_kv WHERE key = 'libra.repoid' ORDER BY id DESC LIMIT 1"
-                .to_string(),
-        ))
+async fn object_index_repo_id(storage_dir: &std::path::Path) -> String {
+    let store = libra::storage::runtime::open_repo_config_store_read_only(storage_dir)
         .await
-        .expect("query libra.repoid");
-    match row {
-        Some(row) => {
-            let value: String = row.try_get_by("value").expect("decode repoid");
-            if value.trim().is_empty() {
-                "unknown-repo".to_string()
-            } else {
-                value
-            }
-        }
-        None => "unknown-repo".to_string(),
+        .expect("open repo config store");
+    match store.get("libra.repoid").await.expect("query libra.repoid") {
+        Some(entry) if !entry.value.trim().is_empty() => entry.value,
+        _ => "unknown-repo".to_string(),
     }
 }
 
-async fn insert_object_index_row(conn: &sea_orm::DatabaseConnection, repo_id: &str, oid: &str) {
-    use sea_orm::{ConnectionTrait, Statement};
-    conn.execute_raw(Statement::from_sql_and_values(
-        conn.get_database_backend(),
-        "INSERT OR IGNORE INTO object_index (o_id, o_type, o_size, repo_id, created_at, is_synced) \
-         VALUES (?, 'agent_findings', 1, ?, 0, 0)",
-        [oid.into(), repo_id.into()],
-    ))
-    .await
-    .expect("insert object_index row");
+async fn insert_object_index_row(storage_dir: &std::path::Path, repo_id: &str, oid: &str) {
+    let store = libra::storage::runtime::open_git_store_read_write(storage_dir)
+        .await
+        .expect("open git store");
+    if store
+        .get_object_index(repo_id, oid)
+        .await
+        .expect("check existing object_index row")
+        .is_none()
+    {
+        store
+            .upsert_object_index_batch(&[libra::storage::git_store::ObjectIndexRecord {
+                repo_id: repo_id.to_string(),
+                o_id: oid.to_string(),
+                o_type: "agent_findings".to_string(),
+                o_size: 1,
+                created_at: 0,
+                is_synced: false,
+            }])
+            .await
+            .expect("insert object_index row");
+    }
 }
 
-async fn object_index_row_count(
-    conn: &sea_orm::DatabaseConnection,
-    repo_id: &str,
-    oid: &str,
-) -> i64 {
-    use sea_orm::{ConnectionTrait, Statement};
-    let row = conn
-        .query_one_raw(Statement::from_sql_and_values(
-            conn.get_database_backend(),
-            "SELECT COUNT(*) AS n FROM object_index WHERE repo_id = ? AND o_id = ?",
-            [repo_id.into(), oid.into()],
-        ))
+async fn object_index_row_count(storage_dir: &std::path::Path, repo_id: &str, oid: &str) -> i64 {
+    let store = libra::storage::runtime::open_git_store_read_only(storage_dir)
         .await
-        .expect("count object_index rows")
-        .expect("count row present");
-    row.try_get_by("n").expect("decode count")
+        .expect("open git store");
+    i64::from(
+        store
+            .get_object_index(repo_id, oid)
+            .await
+            .expect("query object_index row")
+            .is_some(),
+    )
 }
 
 fn loose_object_file(repo: &std::path::Path, oid: &str) -> std::path::PathBuf {
@@ -953,14 +947,10 @@ async fn agent_object_gc_findings_reachability() {
     assert_ne!(orphan_oid, shared_oid);
 
     // Register BOTH blobs in object_index as agent findings.
-    let db_url = format!(
-        "sqlite://{}",
-        repo.path().join(".libra").join("libra.db").display()
-    );
-    let conn = sea_orm::Database::connect(&db_url).await.expect("open db");
-    let repo_id = object_index_repo_id(&conn).await;
-    insert_object_index_row(&conn, &repo_id, &orphan_oid).await;
-    insert_object_index_row(&conn, &repo_id, &shared_oid).await;
+    let storage_dir = repo.path().join(".libra");
+    let repo_id = object_index_repo_id(&storage_dir).await;
+    insert_object_index_row(&storage_dir, &repo_id, &orphan_oid).await;
+    insert_object_index_row(&storage_dir, &repo_id, &shared_oid).await;
 
     // Age the orphan past the prune grace window (backdate its mtime).
     let orphan_file = loose_object_file(repo.path(), &orphan_oid);
@@ -1022,7 +1012,7 @@ async fn agent_object_gc_findings_reachability() {
     );
     assert!(orphan_file.exists(), "dry-run must not delete the blob");
     assert_eq!(
-        object_index_row_count(&conn, &repo_id, &orphan_oid).await,
+        object_index_row_count(&storage_dir, &repo_id, &orphan_oid).await,
         1
     );
 
@@ -1036,7 +1026,7 @@ async fn agent_object_gc_findings_reachability() {
     );
     assert!(!orphan_file.exists(), "orphan blob reclaimed");
     assert_eq!(
-        object_index_row_count(&conn, &repo_id, &orphan_oid).await,
+        object_index_row_count(&storage_dir, &repo_id, &orphan_oid).await,
         0
     );
     assert!(
@@ -1044,7 +1034,7 @@ async fn agent_object_gc_findings_reachability() {
         "reachable shared blob survives"
     );
     assert_eq!(
-        object_index_row_count(&conn, &repo_id, &shared_oid).await,
+        object_index_row_count(&storage_dir, &repo_id, &shared_oid).await,
         1,
         "reachable blob keeps its object_index row"
     );
@@ -1101,6 +1091,7 @@ async fn gc_ten_thousand_objects_within_budget() {
 /// computing GC roots" and `gc`, `repack` and `prune` failed outright on
 /// every shallow repository — the one class of repository where routine
 /// maintenance matters most, because it was made small on purpose.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn gc_stops_at_a_shallow_boundary_instead_of_reporting_corruption() {
     let repo = create_committed_repo_via_cli();

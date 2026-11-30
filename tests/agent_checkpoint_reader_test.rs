@@ -28,14 +28,19 @@
 
 #![cfg(unix)]
 
+#[cfg(feature = "storage-sqlite")]
+use std::path::Path;
 use std::{
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output, Stdio},
 };
 
+#[cfg(feature = "storage-sqlite")]
 use libra::internal::ai::observed_agents::claude_project_slug;
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Statement};
+#[cfg(feature = "storage-sqlite")]
 use serde_json::{Value, json};
 
 // ---------------------------------------------------------------------------
@@ -136,16 +141,19 @@ impl ReaderRepo {
     }
 
     /// `libra agent hooks <agent> <verb>` with `envelope` piped via stdin.
+    #[cfg(feature = "storage-sqlite")]
     fn hook(&self, agent: &str, verb: &str, envelope: &str, extra_envs: &[(&str, &str)]) -> Output {
         self.run(&["agent", "hooks", agent, verb], Some(envelope), extra_envs)
     }
 
+    #[cfg(feature = "storage-sqlite")]
     fn libra_dir(&self) -> PathBuf {
         self.repo.join(".libra")
     }
 
     /// Direct connection to the repository's SQLite catalog (the same
     /// `.libra/libra.db` the CLI reads), for row seeding and EXPLAIN.
+    #[cfg(feature = "storage-sqlite")]
     async fn db(&self) -> DatabaseConnection {
         // Catalog rows live in `capture.db` once the capture store opens.
         let capture = self.libra_dir().join("private").join("capture.db");
@@ -161,6 +169,7 @@ impl ReaderRepo {
     }
 
     /// Canonical hook envelope with the repo as `cwd`.
+    #[cfg(feature = "storage-sqlite")]
     fn envelope(&self, hook_event_name: &str, session_id: &str, transcript_path: &Path) -> String {
         json!({
             "hook_event_name": hook_event_name,
@@ -174,6 +183,7 @@ impl ReaderRepo {
     /// Write a transcript under the fake home's `~/.claude` (the Claude
     /// Code provider's protected dir) so the checkpoint writer's
     /// provider-root trust gate accepts it.
+    #[cfg(feature = "storage-sqlite")]
     fn write_claude_transcript(&self, session_id: &str, content: &[u8]) -> PathBuf {
         let dir = self
             .home
@@ -188,6 +198,7 @@ impl ReaderRepo {
 
     /// Delete one loose object file from the repo's object store —
     /// simulates a transcript blob that is unavailable locally.
+    #[cfg(feature = "storage-sqlite")]
     fn delete_loose_object(&self, oid: &str) {
         let path = self
             .libra_dir()
@@ -209,6 +220,7 @@ fn describe(out: &Output) -> String {
 }
 
 /// Parse a `--json` envelope, asserting success and `ok: true`.
+#[cfg(feature = "storage-sqlite")]
 fn json_data(out: &Output) -> Value {
     assert!(out.status.success(), "CLI query failed: {}", describe(out));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -220,6 +232,7 @@ fn json_data(out: &Output) -> Value {
 
 /// One page of `checkpoint list --json` / `session list --json`: rows
 /// under `rows_key` plus the `next_cursor` (None when null/exhausted).
+#[cfg(feature = "storage-sqlite")]
 fn list_page(out: &Output, rows_key: &str) -> (Vec<Value>, Option<String>) {
     let data = json_data(out);
     assert_eq!(
@@ -239,6 +252,7 @@ fn list_page(out: &Output, rows_key: &str) -> (Vec<Value>, Option<String>) {
 // Catalog seeding (direct DB inserts, mirroring the hook writer's columns)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "storage-sqlite")]
 async fn seed_session(conn: &DatabaseConnection, session_id: &str, started_at: i64) {
     let backend = conn.get_database_backend();
     conn.execute_raw(Statement::from_sql_and_values(
@@ -259,6 +273,7 @@ async fn seed_session(conn: &DatabaseConnection, session_id: &str, started_at: i
 
 /// Insert checkpoints in batches (multi-row VALUES stay under SQLite's
 /// bind-parameter cap).
+#[cfg(feature = "storage-sqlite")]
 async fn seed_checkpoints(conn: &DatabaseConnection, session_id: &str, rows: &[(String, i64)]) {
     let backend = conn.get_database_backend();
     for batch in rows.chunks(100) {
@@ -285,6 +300,7 @@ async fn seed_checkpoints(conn: &DatabaseConnection, session_id: &str, rows: &[(
 
 /// Newest-first keyset order: `(timestamp DESC, id ASC)` — the exact shape
 /// of the 2026070802 pagination indexes.
+#[cfg(feature = "storage-sqlite")]
 fn sort_keyset(rows: &mut [(String, i64)]) {
     rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 }
@@ -296,6 +312,7 @@ fn sort_keyset(rows: &mut [(String, i64)]) {
 /// Seed 120 checkpoints (with shared timestamps so the id tiebreaker is
 /// exercised) and walk `checkpoint list` in default-limit pages: 50 + 50 +
 /// 20, no overlap, no gap, `next_cursor` null exactly at the end.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn checkpoint_list_walks_keyset_pages_without_overlap_or_gap() {
     let repo = ReaderRepo::init();
@@ -356,6 +373,7 @@ async fn checkpoint_list_walks_keyset_pages_without_overlap_or_gap() {
 
 /// `--limit` above the 500 cap clamps with a stderr note (stdout stays a
 /// clean JSON page); `--limit 0` is treated as 1.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn checkpoint_list_clamps_limit_and_floors_zero() {
     let repo = ReaderRepo::init();
@@ -445,6 +463,7 @@ fn list_rejects_malformed_cursors() {
 
 /// `session list` pages over `(started_at DESC, session_id ASC)` with the
 /// same cursor contract, and filters still compose with the cursor.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn session_list_walks_keyset_pages() {
     let repo = ReaderRepo::init();
@@ -496,6 +515,7 @@ async fn session_list_walks_keyset_pages() {
 /// README) plus the v1 tree chain — and assert `checkpoint show` remains
 /// readable without exposing the legacy metadata body or an object-layout
 /// JSON contract.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn v1_fixture_show_preserves_safe_summary_without_layout_contract() {
     let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join(
@@ -595,6 +615,7 @@ async fn v1_fixture_show_preserves_safe_summary_without_layout_contract() {
 
 /// Authorized show and ordinary export return a legacy Claude thinking body.
 /// List, graph, and doctor do not. The stored objects stay byte-identical.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn claude_legacy_show_and_export_keep_thinking_out_of_list_and_graph() {
     let canary = "CC06-THINKING-CANARY";
@@ -716,6 +737,7 @@ async fn claude_legacy_show_and_export_keep_thinking_out_of_list_and_graph() {
 /// catalog or legacy metadata blob may contain source locators, commitments,
 /// redaction details, or internal object identities; neither human nor JSON
 /// output may serialize any of them by default.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn checkpoint_show_hides_catalog_internals_and_metadata_in_human_and_json() {
     const CHECKPOINT_ID: &str = "show-safe-summary-0000-0000-0000-000000000001";
@@ -838,6 +860,7 @@ async fn checkpoint_show_hides_catalog_internals_and_metadata_in_human_and_json(
 /// A safe summary must fail closed when its mandatory catalog fields are
 /// corrupt. Substituting `0` or `false` would make damaged data look like a
 /// plausible 1970 checkpoint without a parent snapshot.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn checkpoint_show_rejects_corrupt_summary_columns_without_echoing_them() {
     const CHECKPOINT_ID: &str = "show-corrupt-summary-0000-0000-000000000001";
@@ -922,6 +945,7 @@ async fn checkpoint_show_rejects_corrupt_summary_columns_without_echoing_them() 
 
 /// Serialize one git tree object from pre-sorted `(mode, name, oid_hex)`
 /// entries and write it to the loose-object store, returning its OID.
+#[cfg(feature = "storage-sqlite")]
 fn write_tree(libra_dir: &Path, entries: &[(&str, &str, &str)]) -> String {
     let mut body = Vec::new();
     for (mode, name, oid) in entries {
@@ -942,6 +966,7 @@ fn write_tree(libra_dir: &Path, entries: &[(&str, &str, &str)]) -> String {
 
 /// Run one real hook ingest (SessionStart + Stop) and return the resulting
 /// checkpoint id from `checkpoint list --json`.
+#[cfg(feature = "storage-sqlite")]
 fn ingest_one_checkpoint(repo: &ReaderRepo, transcript: &[u8], envs: &[(&str, &str)]) -> String {
     let session = "sess-reader-e4";
     let transcript_path = repo.write_claude_transcript(session, transcript);
@@ -973,6 +998,7 @@ fn ingest_one_checkpoint(repo: &ReaderRepo, transcript: &[u8], envs: &[(&str, &s
 /// small-threshold chunking behavior is exercised in the in-crate history
 /// test; this fixture keeps the CLI reader contract independent of any
 /// process environment override.
+#[cfg(feature = "storage-sqlite")]
 async fn seed_chunked_e4_checkpoint(repo: &ReaderRepo, transcript: &[u8]) -> String {
     let checkpoint_id = "e5reader-0000-0000-0000-000000000001";
     let libra_dir = repo.libra_dir();
@@ -1066,6 +1092,7 @@ async fn seed_chunked_e4_checkpoint(repo: &ReaderRepo, transcript: &[u8]) -> Str
 /// `checkpoint show` does not turn manifest-derived layout details or
 /// metadata contents into a public JSON contract, even for a chunked
 /// checkpoint.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn chunked_show_keeps_safe_summary_json_contract() {
     // ~40 bytes per line × 40 lines ≈ 1.5 KiB; threshold 256 → ≥ 6 parts.
@@ -1101,6 +1128,7 @@ async fn chunked_show_keeps_safe_summary_json_contract() {
 
 /// Single-file E4-libra checkpoint: `show` exposes only the fixed safe
 /// summary, not metadata or transcript-derived layout details.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn show_does_not_expose_transcript_layout() {
     let transcript =
@@ -1141,6 +1169,7 @@ fn show_does_not_expose_transcript_layout() {
 /// `src/command/agent/{checkpoint,session}.rs`; the in-crate unit test
 /// `command::agent::checkpoint::tests::paginated_list_queries_hit_keyset_indexes`
 /// runs the same assertion on the builders themselves, guarding drift.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn explain_query_plan_hits_pagination_indexes_on_repo_db() {
     let repo = ReaderRepo::init();

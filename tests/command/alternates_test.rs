@@ -614,23 +614,20 @@ fn alternates_rejects_cross_kind_blake3() {
 
 #[test]
 fn alternates_rejects_unknown_base_format() {
-    use sea_orm::{ConnectionTrait, Database};
-
     let (base, _oid) = committed_repo("poison-base");
-    let db_path = base.path().join(".libra/libra.db");
-    let url = format!("sqlite:{}?mode=rwc", db_path.to_string_lossy());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let db = Database::connect(&url).await.expect("connect");
-        db.execute_unprepared(
-            "UPDATE config_kv SET value='not-a-real-format' WHERE key='core.objectformat'",
-        )
-        .await
-        .expect("poison");
-        db.close().await.ok();
+        let store =
+            libra::storage::runtime::open_repo_config_store_read_write(&base.path().join(".libra"))
+                .await
+                .expect("open repo config store");
+        store
+            .set("core.objectformat", "not-a-real-format", false)
+            .await
+            .expect("poison");
     });
 
     let borrower = tempfile::tempdir().expect("borrower");

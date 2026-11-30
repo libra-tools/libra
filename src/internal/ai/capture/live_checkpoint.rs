@@ -7025,7 +7025,7 @@ pub(crate) mod tests {
         .await
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     async fn deliver_without_deadline(
         conn: &sea_orm::DatabaseConnection,
         repo: &std::path::Path,
@@ -7195,7 +7195,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn reasoning_partial_outcome_reaches_actual_live_handlers() {
@@ -7322,7 +7322,7 @@ pub(crate) mod tests {
         assert_eq!(reserved, 0, "partial must release only fresh reservations");
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn reasoning_actual_terminal_seal_then_store_preserves_owned_carrier() {

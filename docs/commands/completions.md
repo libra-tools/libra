@@ -17,8 +17,12 @@ libra completions <shell>
 `completions` prints a static AOT completion script for the requested shell to stdout. The
 script is generated from Libra's live compiled clap command tree via the static completion
 metadata boundary (`src/internal/completion/`), so every public command path, nested
-subcommand, flag, visible alias, and feature-gated command matches the current build without
-duplicating a parser.
+subcommand, flag, visible alias, feature-gated command, and compile-time fixed option value
+(such as `--conflict`, `--algorithm`, `--object-format`, `--type`, `--profile`, `--state`,
+and supported agent slugs) matches the current build without duplicating a parser or
+restricting open-ended CLI inputs. Secret and creation-name parameters do not receive
+enumerated suggestions. (`bash`, `zsh`, and `fish` emit static option-value tables directly;
+`powershell` and `elvish` AOT scripts from `clap_complete` emit subcommands and flags.)
 
 The command reads no repository or configuration state and works outside a repository.
 

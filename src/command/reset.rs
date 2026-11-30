@@ -719,6 +719,18 @@ enum ResetError {
     #[error("refusing to reset locked current branch '{0}'")]
     LockedCurrentBranch(String),
 
+    #[error("this operation must be run in a work tree")]
+    WorkTreeRequired,
+
+    #[error("mixed reset is not allowed in a bare repository")]
+    MixedInBare,
+
+    #[error("invalid core.bare value '{0}': expected true/false/yes/no/on/off/1/0")]
+    InvalidCoreBare(String),
+
+    #[error("cannot read core.bare to classify this repository: {0}")]
+    CoreBareRead(String),
+
     #[error("{primary}; rollback failed: {rollback}")]
     Rollback {
         primary: Box<ResetError>,
@@ -756,6 +768,10 @@ impl ResetError {
             Self::PathspecFileRead { .. } => StableErrorCode::IoReadFailed,
             Self::LockedTarget(_) => StableErrorCode::CliInvalidTarget,
             Self::LockedCurrentBranch(_) => StableErrorCode::ConflictOperationBlocked,
+            Self::WorkTreeRequired => StableErrorCode::RepoStateInvalid,
+            Self::MixedInBare => StableErrorCode::RepoStateInvalid,
+            Self::InvalidCoreBare(_) => StableErrorCode::CliInvalidArguments,
+            Self::CoreBareRead(_) => StableErrorCode::IoReadFailed,
             Self::Rollback { primary, .. } => primary.stable_code(),
         }
     }
@@ -812,7 +828,11 @@ impl ResetError {
             Self::IndexSave(_)
             | Self::HeadUpdate(_)
             | Self::WorktreeRead(_)
-            | Self::WorktreeRestore(_) => None,
+            | Self::WorktreeRestore(_)
+            | Self::WorkTreeRequired
+            | Self::MixedInBare
+            | Self::InvalidCoreBare(_)
+            | Self::CoreBareRead(_) => None,
             Self::Rollback { primary, .. } => primary.hint(),
         }
     }
@@ -896,6 +916,55 @@ async fn reject_reset_on_ai_managed_current_branch() -> Result<(), ResetError> {
     }
 }
 
+/// Pre-operation-boundary `core.bare` validation for `libra reset` (RS-02 /
+/// ADR-RS-03). Wired into `src/cli.rs` before the Operation v2 middleware so
+/// an unparseable `core.bare` reports `LBR-CLI-002` (exit 129) instead of
+/// tripping Operation v2's `snapshot.rs` working-copy scan (`LBR-INTERNAL-001`).
+pub(crate) async fn validate_core_bare_preflight(args: &ResetArgs) -> CliResult<()> {
+    if args.soft || args.patch {
+        return Ok(());
+    }
+    if util::try_get_storage_path(None).is_err() {
+        return Ok(());
+    }
+    is_bare_repository()
+        .await
+        .map(|_| ())
+        .map_err(CliError::from)
+}
+
+async fn is_bare_repository() -> Result<bool, ResetError> {
+    #[cfg(debug_assertions)]
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_RESET_FAIL_CORE_BARE_READ").is_ok_and(|value| value == "1")
+    {
+        return Err(ResetError::CoreBareRead(
+            "test-injected core.bare read failure".to_string(),
+        ));
+    }
+
+    match crate::internal::config::ConfigKv::get("core.bare").await {
+        Ok(Some(entry)) => crate::internal::config::parse_git_bool(&entry.value)
+            .ok_or(ResetError::InvalidCoreBare(entry.value)),
+        Ok(None) => Ok(false),
+        Err(error) => Err(ResetError::CoreBareRead(error.to_string())),
+    }
+}
+
+async fn reject_bare_repository_for_mode(mode: ResetMode) -> Result<(), ResetError> {
+    if matches!(mode, ResetMode::Soft) {
+        return Ok(());
+    }
+    if !is_bare_repository().await? {
+        return Ok(());
+    }
+    match mode {
+        ResetMode::Soft => Ok(()),
+        ResetMode::Mixed => Err(ResetError::MixedInBare),
+        ResetMode::Hard | ResetMode::Merge | ResetMode::Keep => Err(ResetError::WorkTreeRequired),
+    }
+}
+
 struct ResetRequest {
     target: String,
     pathspecs: Vec<String>,
@@ -941,6 +1010,7 @@ async fn run_reset(
         }
 
         let target_commit_id = resolve_commit(&request.target).await?;
+        reject_bare_repository_for_mode(mode).await?;
         let changed_paths = reset_pathspecs(&request.pathspecs, &target_commit_id).await?;
         let subject = load_commit_summary_or_warn(&target_commit_id);
         let commit = target_commit_id.to_string();
@@ -968,6 +1038,7 @@ async fn run_reset(
     reject_reset_on_ai_managed_current_branch().await?;
 
     let target_commit_id = resolve_commit(&request.target).await?;
+    reject_bare_repository_for_mode(mode).await?;
 
     // ADR-HF-03 items 1, 4 and 5 (#477 HF-01): a user-invoked reset without
     // pathspecs concludes a stopped cherry-pick/revert. The state is snapshotted
@@ -1811,6 +1882,13 @@ fn write_guarded_worktree_value(
 fn apply_guarded_worktree_updates(
     updates: &[(PathBuf, Option<ResetIndexValue>)],
 ) -> Result<ResetStats, ResetError> {
+    apply_guarded_worktree_updates_with_snapshot(updates, None)
+}
+
+fn apply_guarded_worktree_updates_with_snapshot(
+    updates: &[(PathBuf, Option<ResetIndexValue>)],
+    snapshot: Option<&mut HardWorktreeSnapshot>,
+) -> Result<ResetStats, ResetError> {
     let mut deletions: Vec<_> = updates
         .iter()
         .filter(|(_, value)| value.is_none())
@@ -1820,7 +1898,7 @@ fn apply_guarded_worktree_updates(
     for path in &deletions {
         remove_worktree_path(path)?;
     }
-    let warnings = remove_empty_parents_after_guarded_delete(&deletions);
+    let warnings = remove_empty_parents_after_guarded_delete(&deletions, snapshot);
 
     let mut writes: Vec<_> = updates
         .iter()
@@ -1836,7 +1914,10 @@ fn apply_guarded_worktree_updates(
     })
 }
 
-fn remove_empty_parents_after_guarded_delete(paths: &[&PathBuf]) -> Vec<String> {
+fn remove_empty_parents_after_guarded_delete(
+    paths: &[&PathBuf],
+    mut snapshot: Option<&mut HardWorktreeSnapshot>,
+) -> Vec<String> {
     let workdir = util::working_dir();
     let mut parents: Vec<PathBuf> = paths
         .iter()
@@ -1853,8 +1934,27 @@ fn remove_empty_parents_after_guarded_delete(paths: &[&PathBuf]) -> Vec<String> 
             {
                 break;
             }
+            let dir_snapshot = snapshot.as_ref().and_then(|_| {
+                let rel_path = parent.strip_prefix(&workdir).ok()?.to_path_buf();
+                #[cfg(unix)]
+                let unix_mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::symlink_metadata(&parent).ok()?.permissions().mode() & 0o7777
+                };
+                Some(RemovedDirectorySnapshot {
+                    path: rel_path,
+                    #[cfg(unix)]
+                    unix_mode,
+                })
+            });
             match fs::remove_dir(&parent) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let (Some(snapshot), Some(dir_snapshot)) =
+                        (snapshot.as_deref_mut(), dir_snapshot)
+                    {
+                        snapshot.removed_empty_dirs.push(dir_snapshot);
+                    }
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -1974,6 +2074,108 @@ fn restore_worktree_snapshots(snapshots: &[WorktreePathSnapshot]) -> Result<(), 
     Ok(())
 }
 
+fn maybe_inject_rollback_failure(mode: ResetMode) -> Result<(), ResetError> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("LIBRA_TEST").is_some()
+        && std::env::var("LIBRA_TEST_RESET_FAIL_ROLLBACK")
+            .ok()
+            .as_deref()
+            == Some(mode.as_str())
+    {
+        return Err(ResetError::WorktreeRestore(format!(
+            "test-injected {} rollback failure",
+            mode.as_str()
+        )));
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = mode;
+    Ok(())
+}
+
+fn maybe_inject_merge_apply_failure() -> Result<(), ResetError> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("LIBRA_TEST").is_some()
+        && std::env::var_os("LIBRA_TEST_RESET_FAIL_AFTER_MERGE_WORKTREE").is_some()
+    {
+        return Err(ResetError::WorktreeRestore(
+            "test-injected merge failure after worktree updates".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn rollback_merge_side_effects(
+    worktree_snapshot: &HardWorktreeSnapshot,
+    index_snapshot: &IndexSnapshot,
+    index_written: bool,
+) -> Result<(), ResetError> {
+    maybe_inject_rollback_failure(ResetMode::Merge)?;
+    let worktree_rollback = worktree_snapshot.restore();
+    let index_rollback = if index_written {
+        restore_index_snapshot(index_snapshot)
+    } else {
+        Ok(())
+    };
+    worktree_rollback.and(index_rollback)
+}
+
+async fn perform_merge_reset_with_hook<F>(
+    target_commit_id: ObjectHash,
+    old_oid: ObjectHash,
+    current_head_state: Option<Head>,
+    target_ref_str: &str,
+    post_worktree_check: F,
+) -> Result<ResetStats, ResetError>
+where
+    F: FnOnce() -> Result<(), ResetError>,
+{
+    let current_index =
+        Index::load(path::index()).map_err(|error| ResetError::IndexLoad(error.to_string()))?;
+    let head_index = index_for_commit(&old_oid)?;
+    let target_index = index_for_commit(&target_commit_id)?;
+    let plan =
+        build_guarded_reset_plan(ResetMode::Merge, &current_index, &head_index, target_index)?;
+    let index_snapshot = capture_index_snapshot()?;
+    let mut worktree_snapshot =
+        HardWorktreeSnapshot::capture_guarded_updates(&plan.worktree_updates)?;
+
+    let mut index_written = false;
+    let apply_result = (|| {
+        let stats = apply_guarded_worktree_updates_with_snapshot(
+            &plan.worktree_updates,
+            Some(&mut worktree_snapshot),
+        )?;
+        post_worktree_check()?;
+        index_written = true;
+        plan.target_index
+            .save(path::index())
+            .map_err(|error| ResetError::IndexSave(error.to_string()))?;
+        Ok(stats)
+    })();
+    let stats = match apply_result {
+        Ok(stats) => stats,
+        Err(error) => {
+            let rollback =
+                rollback_merge_side_effects(&worktree_snapshot, &index_snapshot, index_written);
+            return Err(merge_reset_failure(error, rollback));
+        }
+    };
+
+    if let Some(current_head_state) = current_head_state
+        && let Err(error) = update_reset_reference(
+            current_head_state,
+            old_oid,
+            target_commit_id,
+            target_ref_str,
+        )
+        .await
+    {
+        let rollback = rollback_merge_side_effects(&worktree_snapshot, &index_snapshot, true);
+        return Err(merge_reset_failure(error, rollback));
+    }
+    Ok(stats)
+}
+
 async fn perform_guarded_reset(
     target_commit_id: ObjectHash,
     old_oid: ObjectHash,
@@ -1981,6 +2183,17 @@ async fn perform_guarded_reset(
     mode: ResetMode,
     target_ref_str: &str,
 ) -> Result<ResetStats, ResetError> {
+    if matches!(mode, ResetMode::Merge) {
+        return perform_merge_reset_with_hook(
+            target_commit_id,
+            old_oid,
+            current_head_state,
+            target_ref_str,
+            maybe_inject_merge_apply_failure,
+        )
+        .await;
+    }
+
     let current_index =
         Index::load(path::index()).map_err(|error| ResetError::IndexLoad(error.to_string()))?;
     let head_index = index_for_commit(&old_oid)?;
@@ -2277,6 +2490,27 @@ impl HardWorktreeSnapshot {
             snapshot_paths.insert(path.clone());
         }
 
+        Self::capture_path_sets(snapshot_paths, &target_path_set)
+    }
+
+    fn capture_guarded_updates(
+        updates: &[(PathBuf, Option<ResetIndexValue>)],
+    ) -> Result<Self, ResetError> {
+        let mut snapshot_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut write_target_paths: HashSet<PathBuf> = HashSet::new();
+        for (path, value) in updates {
+            snapshot_paths.insert(path.clone());
+            if value.is_some() {
+                write_target_paths.insert(path.clone());
+            }
+        }
+        Self::capture_path_sets(snapshot_paths, &write_target_paths)
+    }
+
+    fn capture_path_sets(
+        mut snapshot_paths: BTreeSet<PathBuf>,
+        target_path_set: &HashSet<PathBuf>,
+    ) -> Result<Self, ResetError> {
         let workdir = util::working_dir();
         let mut blocking_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
         let mut missing_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
@@ -3398,9 +3632,28 @@ fn worktree_entry_matches(
         }
     }
 
+    if metadata.is_dir() {
+        return Ok(false);
+    }
+
+    if crate::utils::lfs::is_lfs_tracked(path)
+        && crate::utils::lfs::parse_pointer_data(expected).is_some()
+    {
+        let (pointer, _) =
+            crate::utils::lfs::generate_pointer_file_result(path).map_err(|error| {
+                ResetError::WorktreeRead(format!(
+                    "failed to read file {}: {}",
+                    path.display(),
+                    error
+                ))
+            })?;
+        if pointer.as_bytes() == expected {
+            return Ok(true);
+        }
+    }
+
     match fs::read(path) {
         Ok(existing) => Ok(existing == expected),
-        Err(_) if metadata.is_dir() => Ok(false),
         Err(error) => Err(ResetError::WorktreeRead(format!(
             "failed to read file {}: {}",
             path.display(),
@@ -3671,9 +3924,11 @@ fn tracked_paths_from_index() -> Result<HashSet<PathBuf>, ResetError> {
     // either the user's submodule checkout or an unrelated file they left
     // there. (`tracked_paths_from_commit` gets this for free: `get_plain_items`
     // already skips gitlinks.)
-    Ok(index
-        .tracked_entries(0)
-        .into_iter()
+    // Include stages 0..=3 so unmerged paths (stage 1/2/3, e.g. modify/delete
+    // conflicts) are removed from the working tree when absent from the target
+    // commit (#1012).
+    Ok((0..=3)
+        .flat_map(|stage| index.tracked_entries(stage))
         .filter(|entry| entry.mode & 0o170000 != 0o160000)
         .map(|entry| PathBuf::from(&entry.name))
         .collect())
@@ -3916,6 +4171,22 @@ mod tests {
             ResetError::LockedCurrentBranch("traces".to_string()).to_string(),
             "refusing to reset locked current branch 'traces'",
         );
+        assert_eq!(
+            ResetError::WorkTreeRequired.to_string(),
+            "this operation must be run in a work tree",
+        );
+        assert_eq!(
+            ResetError::MixedInBare.to_string(),
+            "mixed reset is not allowed in a bare repository",
+        );
+        assert_eq!(
+            ResetError::InvalidCoreBare("maybe".to_string()).to_string(),
+            "invalid core.bare value 'maybe': expected true/false/yes/no/on/off/1/0",
+        );
+        assert_eq!(
+            ResetError::CoreBareRead("io failure".to_string()).to_string(),
+            "cannot read core.bare to classify this repository: io failure",
+        );
         // ObjectLoad — three structured fields.
         assert_eq!(
             ResetError::ObjectLoad {
@@ -4057,6 +4328,22 @@ mod tests {
         assert_eq!(
             ResetError::LockedCurrentBranch("ignored".to_string()).stable_code(),
             StableErrorCode::ConflictOperationBlocked,
+        );
+        assert_eq!(
+            ResetError::WorkTreeRequired.stable_code(),
+            StableErrorCode::RepoStateInvalid,
+        );
+        assert_eq!(
+            ResetError::MixedInBare.stable_code(),
+            StableErrorCode::RepoStateInvalid,
+        );
+        assert_eq!(
+            ResetError::InvalidCoreBare("ignored".to_string()).stable_code(),
+            StableErrorCode::CliInvalidArguments,
+        );
+        assert_eq!(
+            ResetError::CoreBareRead("ignored".to_string()).stable_code(),
+            StableErrorCode::IoReadFailed,
         );
         // Rollback delegates to its primary error's stable_code via
         // recursion; pinning the delegation surfaces a future change
@@ -4482,5 +4769,380 @@ mod tests {
 
             assert_no_lingering_snapshot_dirs(temp.path());
         }
+    }
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            // SAFETY: caller tests hold #[serial_test::serial(cwd, env)].
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            // SAFETY: caller tests hold #[serial_test::serial(cwd, env)].
+            unsafe {
+                match self.previous.take() {
+                    Some(val) => std::env::set_var(self.key, val),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn merge_defers_index_save_until_after_refresh() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("file.txt", b"v1\n").expect("write v1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        fs::write("file.txt", b"v2\n").expect("write v2");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        let reset_back =
+            ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        execute_safe(reset_back, &OutputConfig::default())
+            .await
+            .expect("reset back to commit1");
+
+        let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+        let head_state = Some(Head::current().await);
+        let mut saw_post_worktree_check = false;
+
+        let stats = perform_merge_reset_with_hook(
+            commit2,
+            commit1,
+            head_state,
+            &commit2.to_string(),
+            || {
+                saw_post_worktree_check = true;
+                // Worktree has already been updated, but index.save() must still be deferred.
+                assert_eq!(
+                    fs::read("file.txt").expect("read updated file.txt during check"),
+                    b"v2\n"
+                );
+                assert_eq!(
+                    fs::read(path::index()).expect("read index during post-worktree check"),
+                    pre_index,
+                    "Merge must defer index.save() until after worktree/refresh checks complete"
+                );
+                Ok(())
+            },
+        )
+        .await
+        .expect("merge reset should succeed");
+
+        assert!(saw_post_worktree_check);
+        assert_eq!(stats.files_restored, 1);
+        assert_eq!(Head::current_commit().await, Some(commit2));
+        assert_ne!(
+            fs::read(path::index()).expect("read post-merge index"),
+            pre_index,
+            "index.save() should persist updated index after checks complete"
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn merge_snapshot_restores_same_content_different_perms() {
+        #[cfg(not(unix))]
+        {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let temp = tempfile::tempdir().expect("create temp repo");
+            let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+            fs::write("perms.txt", b"same-content-v1\n").expect("write v1");
+            let commit1 = commit_all_for_reset_test("commit 1").await;
+
+            fs::write("perms.txt", b"changed-content-v2\n").expect("write v2");
+            let commit2 = commit_all_for_reset_test("commit 2").await;
+
+            let reset_back =
+                ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+            execute_safe(reset_back, &OutputConfig::default())
+                .await
+                .expect("reset back to commit1");
+
+            // Same content and non-executable bit as commit1, but custom 0o600 permissions.
+            fs::set_permissions("perms.txt", fs::Permissions::from_mode(0o600))
+                .expect("set perms.txt to 0o600");
+            let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+            let head_state = Some(Head::current().await);
+
+            let err = perform_merge_reset_with_hook(
+                commit2,
+                commit1,
+                head_state,
+                &commit2.to_string(),
+                || {
+                    assert_eq!(
+                        fs::read("perms.txt").expect("read overwritten file"),
+                        b"changed-content-v2\n"
+                    );
+                    Err(ResetError::WorktreeRestore(
+                        "injected merge failure after worktree write".to_string(),
+                    ))
+                },
+            )
+            .await
+            .expect_err("injected merge failure should return error");
+            assert!(matches!(err, ResetError::WorktreeRestore(_)));
+
+            assert_eq!(Head::current_commit().await, Some(commit1));
+            assert_eq!(fs::read(path::index()).expect("read index"), pre_index);
+            assert_eq!(
+                fs::read("perms.txt").expect("read restored perms.txt"),
+                b"same-content-v1\n"
+            );
+            let restored_mode = fs::symlink_metadata("perms.txt")
+                .expect("inspect restored perms.txt")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                restored_mode, 0o600,
+                "expected Merge rollback to restore exact 0o600 permissions, got {restored_mode:o}"
+            );
+            assert_no_lingering_snapshot_dirs(temp.path());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn merge_snapshot_restores_symlink_target() {
+        #[cfg(not(unix))]
+        {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let temp = tempfile::tempdir().expect("create temp repo");
+            let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+            let original_target = PathBuf::from("targets/first-link-target");
+            symlink(&original_target, "link_entry").expect("create commit1 symlink");
+            let commit1 = commit_all_for_reset_test("commit 1").await;
+
+            fs::remove_file("link_entry").expect("remove old symlink");
+            symlink("targets/second-link-target", "link_entry").expect("create commit2 symlink");
+            let commit2 = commit_all_for_reset_test("commit 2").await;
+
+            let reset_back =
+                ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+            execute_safe(reset_back, &OutputConfig::default())
+                .await
+                .expect("reset back to commit1");
+
+            let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+            let head_state = Some(Head::current().await);
+
+            let err = perform_merge_reset_with_hook(
+                commit2,
+                commit1,
+                head_state,
+                &commit2.to_string(),
+                || {
+                    assert_eq!(
+                        fs::read_link("link_entry").expect("read updated symlink during check"),
+                        PathBuf::from("targets/second-link-target")
+                    );
+                    Err(ResetError::WorktreeRestore(
+                        "injected merge failure after symlink update".to_string(),
+                    ))
+                },
+            )
+            .await
+            .expect_err("injected merge failure should return error");
+            assert!(matches!(err, ResetError::WorktreeRestore(_)));
+
+            assert_eq!(Head::current_commit().await, Some(commit1));
+            assert_eq!(fs::read(path::index()).expect("read index"), pre_index);
+            let meta =
+                fs::symlink_metadata("link_entry").expect("inspect restored link_entry symlink");
+            assert!(meta.file_type().is_symlink());
+            assert_eq!(
+                fs::read_link("link_entry").expect("read restored symlink target"),
+                original_target
+            );
+            assert_no_lingering_snapshot_dirs(temp.path());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn merge_rollback_failure_returns_rollback_error() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("file.txt", b"v1\n").expect("write v1");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        fs::write("file.txt", b"v2\n").expect("write v2");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        let reset_back =
+            ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        execute_safe(reset_back, &OutputConfig::default())
+            .await
+            .expect("reset back to commit1");
+
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_rollback = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_ROLLBACK", "merge");
+        let _env_apply = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_AFTER_MERGE_WORKTREE", "1");
+
+        let head_state = Some(Head::current().await);
+        let err = perform_guarded_reset(
+            commit2,
+            commit1,
+            head_state,
+            ResetMode::Merge,
+            &commit2.to_string(),
+        )
+        .await
+        .expect_err("merge rollback failure should return ResetError::Rollback");
+
+        assert!(
+            matches!(err, ResetError::Rollback { .. }),
+            "expected ResetError::Rollback, got {err:?}"
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn snapshot_restores_clean_materialized_lfs_file_losslessly() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write(".gitattributes", b"*.bin filter=lfs\n").expect("write .gitattributes");
+        let materialized_v1 = b"\x00\x01materialized-lfs-payload-v1\xff\xfe\n".to_vec();
+        fs::write("asset.bin", &materialized_v1).expect("write materialized LFS file v1");
+        assert!(
+            crate::utils::lfs::is_lfs_tracked(temp.path().join("asset.bin")),
+            "asset.bin should be tracked by LFS"
+        );
+        let commit1 = commit_all_for_reset_test("commit 1 with lfs v1").await;
+
+        let materialized_v2 = b"\x02\x03materialized-lfs-payload-v2\xaa\xbb\n".to_vec();
+        fs::write("asset.bin", &materialized_v2).expect("write materialized LFS file v2");
+        let commit2 = commit_all_for_reset_test("commit 2 with lfs v2").await;
+
+        // Reset index and HEAD to commit1, then ensure worktree has the clean
+        // materialized LFS bytes (not the raw LFS pointer text).
+        let reset_back =
+            ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        execute_safe(reset_back, &OutputConfig::default())
+            .await
+            .expect("reset back to commit1");
+        fs::write("asset.bin", &materialized_v1).expect("materialize LFS bytes for commit1");
+
+        // Sanity check: index stores the LFS pointer, not raw bytes.
+        let idx = Index::load(path::index()).expect("load index");
+        let entry = idx.get("asset.bin", 0).expect("asset.bin in index");
+        let blob: git_internal::internal::object::blob::Blob =
+            load_object(&entry.hash).expect("load LFS pointer blob");
+        assert!(
+            crate::utils::lfs::parse_pointer_data(&blob.data).is_some(),
+            "index blob for asset.bin should be an LFS pointer"
+        );
+
+        let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+        let head_state = Some(Head::current().await);
+
+        let err = perform_merge_reset_with_hook(
+            commit2,
+            commit1,
+            head_state,
+            &commit2.to_string(),
+            || {
+                // Worktree asset.bin was overwritten during merge apply before failure.
+                assert_ne!(
+                    fs::read("asset.bin").expect("read overwritten asset.bin"),
+                    materialized_v1
+                );
+                Err(ResetError::WorktreeRestore(
+                    "injected merge failure after LFS file overwrite".to_string(),
+                ))
+            },
+        )
+        .await
+        .expect_err("injected merge failure should return error");
+        assert!(matches!(err, ResetError::WorktreeRestore(_)));
+
+        assert_eq!(Head::current_commit().await, Some(commit1));
+        assert_eq!(fs::read(path::index()).expect("read index"), pre_index);
+        assert_eq!(
+            fs::read("asset.bin").expect("read restored materialized LFS asset.bin"),
+            materialized_v1,
+            "clean materialized LFS file must restore original worktree bytes, not LFS pointer"
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn validate_core_bare_preflight_rejects_invalid_and_read_failure() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        let hard_args = ResetArgs::try_parse_from(["reset", "--hard", "HEAD^"]).unwrap();
+        let soft_args = ResetArgs::try_parse_from(["reset", "--soft", "HEAD^"]).unwrap();
+
+        // Valid default repo passes preflight.
+        assert!(validate_core_bare_preflight(&hard_args).await.is_ok());
+
+        // Invalid core.bare fails closed with LBR-CLI-002 (exit 129) and exact ADR-RS-03 message.
+        crate::internal::config::ConfigKv::set("core.bare", "maybe", false)
+            .await
+            .expect("set core.bare=maybe");
+        let err = validate_core_bare_preflight(&hard_args)
+            .await
+            .expect_err("invalid core.bare must fail preflight");
+        assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert_eq!(err.exit_code(), 129);
+        assert_eq!(
+            err.message(),
+            "invalid core.bare value 'maybe': expected true/false/yes/no/on/off/1/0"
+        );
+        assert!(err.hints().is_empty());
+
+        // `--soft` bypasses bare-repo classification.
+        assert!(validate_core_bare_preflight(&soft_args).await.is_ok());
+
+        // Reset core.bare=false and exercise read-failure injection.
+        crate::internal::config::ConfigKv::set("core.bare", "false", false)
+            .await
+            .expect("set core.bare=false");
+        let _env_test = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _env_fail = ScopedEnvVar::set("LIBRA_TEST_RESET_FAIL_CORE_BARE_READ", "1");
+        let read_err = validate_core_bare_preflight(&hard_args)
+            .await
+            .expect_err("injected core.bare read failure must fail preflight");
+        assert_eq!(read_err.stable_code(), StableErrorCode::IoReadFailed);
+        assert_eq!(read_err.exit_code(), 128);
+        assert_eq!(
+            read_err.message(),
+            "cannot read core.bare to classify this repository: test-injected core.bare read failure"
+        );
     }
 }

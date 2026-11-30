@@ -8580,6 +8580,7 @@ fn grok_parser_delegates_without_observer_side_effects() {
 
 /// The `agent_session.agent_kind` SQL CHECK constraint, the Rust enum and
 /// the tracing/agent.md roster stay in sync.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_kind_enum_sql_check_and_doc_roster_stay_in_sync() {
     use sea_orm::{ConnectionTrait, Database, Statement};

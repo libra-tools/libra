@@ -1030,8 +1030,10 @@ fn hermes_role_stub_disables_capture_install_and_launch() {
 
 // ---- PI-01: Repository Pi identity and the `pi` agent_kind CHECK ----
 
+#[cfg(feature = "storage-sqlite")]
 const PI_KIND_VERSION: i64 = 2026103101;
 /// The complete set the `pi` CHECK starts from: every kind at the hermes tip.
+#[cfg(feature = "storage-sqlite")]
 const KINDS_BEFORE_PI: [&str; 9] = [
     "claude_code",
     "cursor",
@@ -1045,10 +1047,13 @@ const KINDS_BEFORE_PI: [&str; 9] = [
 ];
 /// The fixed old binary (DEP-PI-05): the signed v0.30.118 release, the last
 /// one without the `pi` receipt. Its absolute path comes from this variable.
+#[cfg(feature = "storage-sqlite")]
 const PI_ROLE_ORACLE_ENV: &str = "LIBRA_TEST_PI_ORACLE_BINARY";
+#[cfg(feature = "storage-sqlite")]
 const PI_ROLE_ORACLE_VERSION: &str = "libra 0.30.118";
 /// SHA-256 of each published v0.30.118 release binary, as listed in
 /// `https://download.libra.tools/libra/releases/v0.30.118/<binary>.sha256`.
+#[cfg(feature = "storage-sqlite")]
 const PI_ROLE_ORACLE_SHA256: [(&str, &str, &str); 4] = [
     (
         "macos",
@@ -1075,11 +1080,13 @@ const PI_ROLE_ORACLE_SHA256: [(&str, &str, &str); 4] = [
 /// A real repository (made by `libra init`) with the pre-Pi session CHECK,
 /// a session of every earlier kind, every table that references
 /// `agent_session` populated, and views and triggers that depend on it.
+#[cfg(feature = "storage-sqlite")]
 struct PiRoleRepo {
     root: TempDir,
     home: TempDir,
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl PiRoleRepo {
     fn db(&self) -> std::path::PathBuf {
         self.root.path().join(".libra").join("libra.db")
@@ -1168,6 +1175,7 @@ impl PiRoleRepo {
 /// `program` with an environment of its own under `home`: nothing the child
 /// reads is inherited, and the global and system configuration databases
 /// are files under `home`.
+#[cfg(feature = "storage-sqlite")]
 fn pi_role_libra(program: &std::path::Path, home: &std::path::Path) -> std::process::Command {
     let mut command = std::process::Command::new(program);
     command
@@ -1189,6 +1197,7 @@ fn pi_role_libra(program: &std::path::Path, home: &std::path::Path) -> std::proc
 
 /// The paths added, removed or rewritten between two [`PiRoleRepo::files`]
 /// snapshots.
+#[cfg(feature = "storage-sqlite")]
 fn pi_role_changed_files(
     before: &std::collections::BTreeMap<String, Vec<u8>>,
     after: &std::collections::BTreeMap<String, Vec<u8>>,
@@ -1203,12 +1212,14 @@ fn pi_role_changed_files(
         .collect()
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn pi_role_exec(conn: &DatabaseConnection, sql: &str) {
     conn.execute_unprepared(sql)
         .await
         .unwrap_or_else(|error| panic!("exec {sql}: {error}"));
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn pi_role_texts(conn: &DatabaseConnection, sql: &str) -> Vec<String> {
     conn.query_all_raw(Statement::from_string(conn.get_database_backend(), sql))
         .await
@@ -1218,6 +1229,7 @@ async fn pi_role_texts(conn: &DatabaseConnection, sql: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn pi_role_insert(conn: &DatabaseConnection, session_id: &str, kind: &str) -> ExecResult {
     conn.execute_raw(Statement::from_sql_and_values(
         conn.get_database_backend(),
@@ -1232,6 +1244,7 @@ async fn pi_role_insert(conn: &DatabaseConnection, session_id: &str, kind: &str)
     .unwrap_or_else(|error| panic!("insert {kind:?}: {error}"))
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl PiRoleRepo {
     /// A repository made by `libra init` at the current tip, in an isolated
     /// home.
@@ -1250,6 +1263,7 @@ impl PiRoleRepo {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn pi_role_repository() -> PiRoleRepo {
     let repo = PiRoleRepo::init();
     let conn = connect(&repo.url()).await;
@@ -1304,12 +1318,14 @@ async fn pi_role_repository() -> PiRoleRepo {
 }
 
 /// Every table's rows (by value), and the schema, of the repository.
+#[cfg(feature = "storage-sqlite")]
 #[derive(Debug, PartialEq, Eq)]
 struct PiRoleDigest {
     rows: std::collections::BTreeMap<String, Vec<String>>,
     schema: Vec<String>,
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl PiRoleDigest {
     /// The rows of every table except the schema_versions ledger.
     fn data(&self) -> std::collections::BTreeMap<String, Vec<String>> {
@@ -1328,6 +1344,7 @@ impl PiRoleDigest {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn pi_role_digest(repo: &PiRoleRepo) -> PiRoleDigest {
     digest_database(connect(&repo.url()).await).await
 }
@@ -1335,6 +1352,7 @@ async fn pi_role_digest(repo: &PiRoleRepo) -> PiRoleDigest {
 // A successful CLI open also applies migrations after Pi. Compare the exact
 // Pi-era rows and dependents on a disposable copy, keeping the real database
 // intact for crash recovery and repeat-open assertions.
+#[cfg(feature = "storage-sqlite")]
 async fn pi_role_digest_at_pi(repo: &PiRoleRepo) -> PiRoleDigest {
     let snapshot = tempfile::tempdir().expect("snapshot directory");
     let path = snapshot.path().join("snapshot.db");
@@ -1359,6 +1377,7 @@ async fn pi_role_digest_at_pi(repo: &PiRoleRepo) -> PiRoleDigest {
     digest_database(copy).await
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn digest_database(conn: DatabaseConnection) -> PiRoleDigest {
     let mut rows = std::collections::BTreeMap::new();
     for table in pi_role_texts(
@@ -1398,6 +1417,7 @@ async fn digest_database(conn: DatabaseConnection) -> PiRoleDigest {
 
 /// The quoted values of the `agent_kind IN (...)` list in the
 /// agent_session DDL, in declaration order.
+#[cfg(feature = "storage-sqlite")]
 async fn pi_role_check_values(repo: &PiRoleRepo) -> Vec<String> {
     let conn = connect(&repo.url()).await;
     let ddl = pi_role_texts(
@@ -1425,6 +1445,7 @@ async fn pi_role_check_values(repo: &PiRoleRepo) -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn pi_role_receipts(repo: &PiRoleRepo) -> Vec<String> {
     let conn = connect(&repo.url()).await;
     let receipts = pi_role_texts(
@@ -1441,6 +1462,7 @@ async fn pi_role_receipts(repo: &PiRoleRepo) -> Vec<String> {
 /// After a complete rebuild: one receipt, the CHECK lists every earlier kind
 /// and `pi`, every row, index, trigger and view as before, and a clean
 /// foreign-key and integrity check with foreign_keys ON.
+#[cfg(feature = "storage-sqlite")]
 async fn assert_pi_rebuilt(repo: &PiRoleRepo, before: &PiRoleDigest) {
     assert_eq!(
         pi_role_receipts(repo).await,
@@ -1480,6 +1502,7 @@ async fn assert_pi_rebuilt(repo: &PiRoleRepo, before: &PiRoleDigest) {
 
 /// PI-01 AC1/AC2: the new migration takes a unique ID above the hermes tip,
 /// and its CHECK accepts exactly the nine kinds it started from plus `pi`.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_check_adds_only_pi_above_the_tip() {
     let migrations = builtin_migrations();
@@ -1548,6 +1571,7 @@ async fn pi_role_check_adds_only_pi_above_the_tip() {
 }
 
 /// PI-01 AC3: the enum, its db and CLI round trips, and the CHECK agree.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_enum_and_parsers_match_the_check() {
     use libra::internal::ai::observed_agents::{AgentKind, registration_for};
@@ -1583,6 +1607,7 @@ async fn pi_role_enum_and_parsers_match_the_check() {
 
 /// PI-01 AC4: every read and install path of the `pi` stub refuses with an
 /// unsupported result, and no exhaustive dispatch panics on the new kind.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_stub_refuses_every_read_and_install() {
     use libra::internal::ai::{
@@ -1732,6 +1757,7 @@ async fn pi_role_stub_refuses_every_read_and_install() {
 /// PI-01 AC4, as PI-10 changed it: the public prepared-import API refused a
 /// `pi` request until PI-10 made `pi` importable. On the migrated schema it
 /// now stores the `pi` session the CLI also stores; the CHECK accepts the row.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_prepared_import_stores_a_pi_session() {
     use std::collections::BTreeMap;
@@ -1848,6 +1874,7 @@ async fn pi_role_prepared_import_stores_a_pi_session() {
 /// PI-01 AC6/AC7: the rebuild runs on the PI-07 dedicated connection (the
 /// SQL body alone aborts, and the dedicated path's own failpoint signals),
 /// and keeps every row and dependent.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_rebuild_keeps_every_row_and_dependent() {
     let repo = pi_role_repository().await;
@@ -1872,6 +1899,7 @@ async fn pi_role_rebuild_keeps_every_row_and_dependent() {
 }
 
 /// How a failure injected at one stage of the rebuild must end.
+#[cfg(feature = "storage-sqlite")]
 enum PiRoleOutcome {
     /// Nothing changed: the whole database equals the fixture.
     Unchanged(&'static str),
@@ -1882,6 +1910,7 @@ enum PiRoleOutcome {
 /// PI-01 AC7/AC8: a failure injected at any stage of the rebuild, with only the
 /// `pi` CHECK pending, leaves either the whole database exactly as it was or
 /// the complete rebuild, and says which; the next open finishes it.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_rebuild_fails_cleanly_at_every_stage() {
     let rolled_back = "agent_kind pi CHECK migration was rolled back and changed nothing (the CHECK and its schema_versions receipt are as before)";
@@ -1995,6 +2024,7 @@ async fn pi_role_rebuild_fails_cleanly_at_every_stage() {
 }
 
 /// The child was killed by `abort()` at the stage it signalled.
+#[cfg(feature = "storage-sqlite")]
 fn assert_pi_role_aborted_at(output: &std::process::Output, signal: &std::path::Path, stage: &str) {
     #[cfg(unix)]
     {
@@ -2023,6 +2053,7 @@ fn assert_pi_role_aborted_at(output: &std::process::Output, signal: &std::path::
 
 /// PI-01 AC7: a crash at any stage of the rebuild keeps either the old
 /// database or the complete rebuild; the next open finishes once.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_rebuild_survives_a_crash_at_every_stage() {
     let repo = pi_role_repository().await;
@@ -2098,6 +2129,7 @@ async fn pi_role_rebuild_survives_a_crash_at_every_stage() {
 /// PI-01 AC9: the `pi` receipt is Repository-only. Upgrading a repository
 /// writes neither configuration database, and no other role registers or
 /// takes the migration.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_writes_no_configuration_or_derived_database() {
     use libra::internal::db::{DatabaseRole, schema};
@@ -2213,6 +2245,7 @@ async fn pi_role_writes_no_configuration_or_derived_database() {
 
 /// The fixed pre-migration oracle (DEP-PI-05), checked before any use: a
 /// missing variable, another binary, or another version fails the gate.
+#[cfg(feature = "storage-sqlite")]
 fn pi_role_oracle(home: &std::path::Path) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
 
@@ -2257,6 +2290,7 @@ fn pi_role_oracle(home: &std::path::Path) -> std::path::PathBuf {
 
 /// The oracle refuses every repository command with the fixed message and
 /// changes no file under `.libra` or the isolated home.
+#[cfg(feature = "storage-sqlite")]
 fn assert_pi_role_oracle_refuses(repo: &PiRoleRepo, oracle: &std::path::Path) {
     let before = repo.files();
     for args in [
@@ -2295,6 +2329,7 @@ fn assert_pi_role_oracle_refuses(repo: &PiRoleRepo, oracle: &std::path::Path) {
 /// released binary, so it runs only on request:
 /// `LIBRA_TEST_PI_ORACLE_BINARY=<path> cargo test --test agent_capture_migration_test
 /// pi_role_oracle_refuses_a_fixture_receipt_without_writes -- --ignored --exact`.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[ignore = "needs the signed v0.30.118 release binary in LIBRA_TEST_PI_ORACLE_BINARY"]
 async fn pi_role_oracle_refuses_a_fixture_receipt_without_writes() {
@@ -2326,6 +2361,7 @@ async fn pi_role_oracle_refuses_a_fixture_receipt_without_writes() {
 
 /// PI-01 AC11 (DEP-PI-05): after the real `2026103101` migration, with a `pi`
 /// session, the same fixed binary refuses the repository and writes nothing.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[ignore = "needs the signed v0.30.118 release binary in LIBRA_TEST_PI_ORACLE_BINARY"]
 async fn pi_role_oracle_refuses_the_migrated_repository_without_writes() {
@@ -2347,6 +2383,7 @@ async fn pi_role_oracle_refuses_the_migrated_repository_without_writes() {
 
 /// PI-01 AC7: once the rebuild is complete, opening the repository again and
 /// a repeated in-process up change nothing; the receipt stays single.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_repeat_up_changes_nothing() {
     let repo = pi_role_repository().await;
@@ -2374,6 +2411,7 @@ async fn pi_role_repeat_up_changes_nothing() {
 }
 
 /// Count TCP connections to a loopback listener that closes each one at once.
+#[cfg(feature = "storage-sqlite")]
 struct PiRoleConnectionCounter {
     url: String,
     count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -2381,6 +2419,7 @@ struct PiRoleConnectionCounter {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl PiRoleConnectionCounter {
     fn start() -> Self {
         use std::sync::{
@@ -2424,6 +2463,7 @@ impl PiRoleConnectionCounter {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl Drop for PiRoleConnectionCounter {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2438,6 +2478,7 @@ impl Drop for PiRoleConnectionCounter {
 /// in every mode before any remote request. Every HTTP(S) request goes to a
 /// local counter; the control run with an allowed kind reaches it, so the
 /// zero is meaningful.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_cloud_sync_refuses_a_migrated_pi_session() {
     let counter = PiRoleConnectionCounter::start();
@@ -2505,6 +2546,7 @@ async fn pi_role_cloud_sync_refuses_a_migrated_pi_session() {
 
 /// Exercise Pi down against its historical schema. Roll back the physical
 /// effects and receipts of later migrations before taking the test snapshot.
+#[cfg(feature = "storage-sqlite")]
 async fn rollback_after_pi(conn: &DatabaseConnection) {
     let versions: Vec<_> = builtin_migrations()
         .into_iter()
@@ -2526,6 +2568,7 @@ async fn rollback_after_pi(conn: &DatabaseConnection) {
 /// PI-01 AC12: down refuses while a `pi` row exists, keeps it with its child,
 /// the receipt and the CHECK, and points at a forward fix rather than at
 /// deleting captured sessions.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_down_refuses_while_pi_rows_exist() {
     let repo = pi_role_repository().await;
@@ -2569,6 +2612,7 @@ async fn pi_role_down_refuses_while_pi_rows_exist() {
 
 /// PI-01 AC13: with no `pi` row, down restores the nine-kind CHECK (which
 /// rejects `pi` again) and keeps every other row and dependent.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_role_down_restores_the_nine_kind_check() {
     let repo = pi_role_repository().await;

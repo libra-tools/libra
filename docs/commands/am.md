@@ -15,11 +15,11 @@ libra am --abort
 
 ## Behavior
 
-A new series requires a local branch with an existing commit and no staged or
-tracked working-tree changes. Unrelated untracked files are preserved, but any
-existing non-index path that a mail would touch—including an ignored path—is
-rejected before sequencer state is saved. The aggregate mail input is limited
-to 64 MiB and 10,000 mails.
+A new series starts from a local branch (including unborn) or a detached HEAD
+with no staged or tracked working-tree changes. Unrelated untracked files are
+preserved, but any existing non-index path that a mail would touch—including an
+ignored path—is rejected before sequencer state is saved. The aggregate mail
+input is limited to 64 MiB and 10,000 mails.
 
 Each input may be a single mail or an mbox: a file (or stdin) whose first
 line is an mbox `From ` envelope line is split into its messages and
@@ -61,14 +61,18 @@ bytes, `.libra/`, and existing symlink path components. All files in one mail ar
 the first write. File replacements use atomic rename and content patches retain
 the existing permission bits.
 
-Sequencer state is saved before worktree writes. Each successful commit moves
-the branch, writes its reflog, and advances or clears the `am` position in one
-SQLite transaction. Resume and skip reject a branch whose tip moved outside
-the sequencer. If interruption occurs after state is saved but before the
-current mail writes anything—including between two commits—`--continue`
-retries that mail. `--abort` resets the original branch tip, index, and tracked
-worktree, and also removes a new-file target left by an interruption before it
-was staged.
+Sequencer state is saved before worktree writes, recording explicit branch vs
+detached HEAD identity (legacy branch payloads remain readable). Each successful
+commit moves the active branch (or the current worktree's detached HEAD without
+creating or rewriting any branch ref), writes its reflog, and advances or clears
+the `am` position in one transaction. Resume, skip, and abort reject a mismatched
+branch/detached HEAD identity; continue and skip reject a HEAD that moved outside
+the sequencer, and `--abort` refuses to discard descendant commits created after
+`am` paused (both on branches and on a detached HEAD). If interruption occurs
+after state is saved but before the current mail writes anything—including
+between two commits—`--continue` retries that mail. `--abort` resets the original
+HEAD tip, index, and tracked worktree, and also removes a new-file target left by
+an interruption before it was staged.
 
 ## Hooks
 

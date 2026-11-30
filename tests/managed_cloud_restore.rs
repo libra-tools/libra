@@ -30,20 +30,22 @@ use https_fixture::{
     TEST_FROZEN_DOC_SHA256, TEST_PROFILE_DIGEST,
 };
 use libra::command::cloud::{
-    managed_restore::{
-        ActivateQuarantinedOutput, ManagedReposOutput, ManagedRestoreFlags, ManagedRestoreOutput,
-        ManagedSubjectsOutput, RESTORED_QUARANTINE_REL_PATH, run_managed_restore_with_client,
-    },
+    managed_restore::RESTORED_QUARANTINE_REL_PATH,
     managed_snapshot::{
         ArchiveCatalogV1, ArchiveSymlinkEntry, ExportInventorySummary, LogicalDatabaseExport,
         LogicalSqlValue, ManagedCloudError, ManifestRow, QuarantinedControlEntry,
         QuarantinedControlsManifest, manifest_chain_start, object_map_next, object_map_start,
         pack_manifest_pages, page_chain_next, sha256_hex,
     },
-    managed_sync::{
-        MANAGED_CA_CERT_ENV, MANAGED_STORAGE_PROTOCOL_VERSION, ManagedStorageClient,
-        ManagedSyncOutput,
+    managed_sync::MANAGED_CA_CERT_ENV,
+};
+#[cfg(feature = "storage-sqlite")]
+use libra::command::cloud::{
+    managed_restore::{
+        ActivateQuarantinedOutput, ManagedReposOutput, ManagedRestoreFlags, ManagedRestoreOutput,
+        ManagedSubjectsOutput, run_managed_restore_with_client,
     },
+    managed_sync::{MANAGED_STORAGE_PROTOCOL_VERSION, ManagedStorageClient, ManagedSyncOutput},
 };
 use openssl::{
     asn1::Asn1Time,
@@ -57,6 +59,7 @@ use openssl::{
         extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName},
     },
 };
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ConnectionTrait, Database, Statement};
 use tempfile::tempdir;
 
@@ -220,6 +223,7 @@ fn multi_subject_state(token: &str) -> ServerState {
     st
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_restore_fresh_profile_discovery_range_resume_lease_retry_and_empty_target_refusal()
 {
@@ -486,6 +490,7 @@ async fn managed_restore_fresh_profile_discovery_range_resume_lease_retry_and_em
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_restore_refuses_corrupt_chunk_tampered_seal_and_escaping_symlink_without_creating_target()
  {
@@ -712,6 +717,7 @@ async fn managed_restore_refuses_corrupt_chunk_tampered_seal_and_escaping_symlin
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_restore_quarantines_sentinel_execution_surface_and_requires_explicit_activation() {
     let token = "tok-cs12-quarantine";
@@ -944,6 +950,7 @@ async fn managed_restore_quarantines_sentinel_execution_surface_and_requires_exp
     assert_eq!(String::from_utf8_lossy(&pager_val.stdout).trim(), pager_cmd);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn managed_restore_external_binary_reusable_fixture_for_cs14b() {
     // Reusable CS-14b proof: copy the compiled binary to a completely external temp path outside the
@@ -2030,6 +2037,7 @@ async fn sr08b_rejects_case_bypass_committed_files_injection_nfc_nfd_collisions_
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr08b_rejects_non_canonical_seal_decimals_and_supports_single_segment_relative_target() {
     let token = "tok-sr08b-seal";
@@ -2619,6 +2627,7 @@ async fn sr08d_rejects_alternates_active_attributes_gitmodules_agent_dirs_and_ve
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr08d_activate_quarantined_enforces_kind_allowlist_and_blocks_symlinks() {
     let tmp = tempdir().expect("tmp");
@@ -3653,6 +3662,7 @@ impl ValidPackedFixture {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr12a_valid_packed_repo_with_deltas_tags_lfs_and_capture_db_restores_cleanly() {
     let token = "tok-sr12a-valid";
@@ -5407,6 +5417,7 @@ async fn sr12b_rejects_seal_and_manifest_resource_limits_bad_parent_order_and_un
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn assert_zero_leaked_leases(fixture: &LoopbackHttpsFixture, context: &str) {
     let st = fixture.state.lock().expect("lock state");
     assert!(
@@ -5424,6 +5435,7 @@ fn assert_zero_leaked_leases(fixture: &LoopbackHttpsFixture, context: &str) {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn assert_all_restore_calls_sent_storage_version(fixture: &LoopbackHttpsFixture, context: &str) {
     let st = fixture.state.lock().expect("lock state");
     let restore_calls: Vec<_> = st
@@ -5444,6 +5456,7 @@ fn assert_all_restore_calls_sent_storage_version(fixture: &LoopbackHttpsFixture,
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn seed_rich_repo_via_snapshot(
     fixture: &LoopbackHttpsFixture,
     home: &Path,
@@ -5479,6 +5492,7 @@ fn seed_rich_repo_via_snapshot(
     (src_repo, stored)
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn connect_restore_client_with_timeouts(
     home: &Path,
     origin: &str,
@@ -5535,6 +5549,7 @@ async fn connect_restore_client_with_timeouts(
     client
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn make_managed_restore_flags(host: &str, target: PathBuf) -> ManagedRestoreFlags {
     ManagedRestoreFlags {
         managed: true,
@@ -5551,6 +5566,7 @@ fn make_managed_restore_flags(host: &str, target: PathBuf) -> ManagedRestoreFlag
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr13a_streaming_range_resume_multi_disconnect_and_storage_version_headers() {
     let token = "tok-sr13a-resume";
@@ -5633,6 +5649,7 @@ async fn sr13a_streaming_range_resume_multi_disconnect_and_storage_version_heade
     assert_zero_leaked_leases(&fixture, "sr13a multi-disconnect");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr13a_rejects_unsolicited_206_unexpected_200_mismatched_content_range_and_version_drift() {
     let token = "tok-sr13a-adv";
@@ -5785,6 +5802,7 @@ async fn sr13a_rejects_unsolicited_206_unexpected_200_mismatched_content_range_a
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr13a_aborts_oversized_manifest_page_and_chunk_streams_and_enforces_idle_timeout() {
     let token = "tok-sr13a-bounds";
@@ -5978,6 +5996,7 @@ async fn sr13a_aborts_oversized_manifest_page_and_chunk_streams_and_enforces_idl
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr13b_proactive_lease_renew_refreshes_expiry_without_extra_roundtrips_for_normal_restore()
 {
@@ -6134,6 +6153,7 @@ async fn sr13b_proactive_lease_renew_refreshes_expiry_without_extra_roundtrips_f
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr13b_renew_rejects_seal_tamper_and_expiry_downgrade_and_reacquire_verifies_full_seal() {
     let token = "tok-sr13b-verify";
@@ -6404,6 +6424,7 @@ async fn sr13b_renew_rejects_seal_tamper_and_expiry_downgrade_and_reacquire_veri
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sr13b_zero_lease_leak_on_validate_seal_failure_base_changed_and_future_cancellation() {
     let token = "tok-sr13b-noleak";
@@ -6613,6 +6634,7 @@ async fn sr13b_zero_lease_leak_on_validate_seal_failure_base_changed_and_future_
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn p1_1_rejects_ntfs_short_names_ads_hfs_ignorable_and_unicode_full_casefold_collisions() {
     let token = "tok-p1-1-paths";
@@ -6779,6 +6801,7 @@ async fn p1_1_rejects_ntfs_short_names_ads_hfs_ignorable_and_unicode_full_casefo
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn p1_2_gitmodules_round_trips_quarantined_in_both_profiles_while_raw_archive_is_refused() {
     let token = "tok-p1-2-gitmodules";
@@ -7129,6 +7152,7 @@ async fn p1_2_gitmodules_round_trips_quarantined_in_both_profiles_while_raw_arch
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn p1_2_codex_lease_release_survives_mid_release_cancel_and_retries_transient_503() {
     let token = "tok-codex-p1-2-release";
@@ -7576,6 +7600,7 @@ async fn r2_activate_quarantined_is_atomic_when_hooks_is_regular_file_and_reject
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn r2_multi_lease_retains_failed_old_lease_across_reacquire_and_releases_both() {
     let token = "tok-r2-multi-lease";
@@ -7667,6 +7692,7 @@ async fn r2_multi_lease_retains_failed_old_lease_across_reacquire_and_releases_b
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn r3_activate_quarantined_durable_journal_recovery_rollback_and_snapshot_block() {
     let tmp = tempdir().expect("tmp");
@@ -7898,6 +7924,7 @@ async fn r3_activate_quarantined_durable_journal_recovery_rollback_and_snapshot_
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn r4_c2c_activate_quarantined_2pc_recovery_commit_vs_abort_and_planned_temp_cleanup() {
     use sea_orm::{ConnectionTrait, Statement};

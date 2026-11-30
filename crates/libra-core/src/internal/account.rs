@@ -100,18 +100,45 @@ fn repair_global_modes() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for path in [
-            ConfigScope::Global.get_config_path(),
-            // Only the key Libra actually uses: a migrated legacy file is a
-            // user-owned backup and is left untouched (ADR-GCX-04).
-            crate::internal::vault::active_global_unseal_key_path(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if path.exists() {
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        if let Some(config_path) = ConfigScope::Global.get_config_path() {
+            let is_standard_name = config_path.file_name().is_some_and(|name| {
+                name == crate::storage::CONFIG_SQLITE_FILE_NAME
+                    || name == crate::storage::CONFIG_REDB_FILE_NAME
+            });
+            let target = if is_standard_name
+                && let Some(scope_dir) = config_path.parent().filter(|p| !p.as_os_str().is_empty())
+            {
+                let redb_path = crate::storage::config_redb_path_in_scope_dir(scope_dir);
+                let authority = crate::storage::inspect_config_scope_authority(
+                    scope_dir,
+                    crate::internal::db::schema::DatabaseRole::GlobalConfig,
+                );
+                let redb_owned = redb_path.exists()
+                    || matches!(
+                        authority,
+                        Ok(crate::storage::ConfigScopeAuthority::Manifest { ref manifest, .. })
+                            if manifest.backend == crate::storage::StorageBackendKind::Redb
+                    )
+                    || matches!(
+                        authority,
+                        Ok(crate::storage::ConfigScopeAuthority::UnmanifestedRedb { .. })
+                    )
+                    || crate::storage::is_config_sqlite_tombstone_sentinel(&config_path)
+                        .unwrap_or(false);
+                if redb_owned { redb_path } else { config_path }
+            } else {
+                config_path
+            };
+            if target.exists() {
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
             }
+        }
+        // Only the key Libra actually uses: a migrated legacy file is a
+        // user-owned backup and is left untouched (ADR-GCX-04).
+        if let Some(key_path) = crate::internal::vault::active_global_unseal_key_path()
+            && key_path.exists()
+        {
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
         }
     }
 }

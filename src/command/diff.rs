@@ -568,6 +568,13 @@ pub struct DiffFileStat {
     old_mode: Option<u32>,
     #[serde(skip)]
     new_mode: Option<u32>,
+    /// Set by bounded MCP diff (`run_diff_for_service_bounded`) when a file's
+    /// patch body is omitted due to per-file byte or line limits.
+    #[serde(skip)]
+    pub patch_omitted: bool,
+    /// Machine-readable reason why `patch_omitted` was set (e.g. `"too_large"`).
+    #[serde(skip)]
+    pub omitted_reason: Option<&'static str>,
 }
 
 impl DiffArgs {
@@ -1034,6 +1041,8 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
             new_id: None,
             old_mode: None,
             new_mode: None,
+            patch_omitted: false,
+            omitted_reason: None,
         });
     }
 
@@ -1178,6 +1187,43 @@ pub(crate) async fn run_diff_for_service(mut args: DiffArgs) -> Result<DiffOutpu
     // Same read-only sparse-view scoping as the CLI: only the pure-browsing
     // working-tree diff is filtered, never `--staged` or rev-vs-rev.
     if !result.external_diff_applied && !args.staged && args.new.is_none() {
+        apply_sparse_view_filter(&mut result).await;
+    }
+    Ok(result)
+}
+
+pub(crate) use self::compare::BoundedDiffSnapshot;
+
+/// Bounded service diff entry point reserved for MCP read tools (MC-31).
+///
+/// Enforces per-file pre-read byte bounds (1 MiB combined across old + new),
+/// per-file line bounds (10 000 combined lines), and always disables rename
+/// detection regardless of `diff.renames`. Accepts an optional pre-captured
+/// snapshot for staged-snapshot diffs (MC-27).
+pub(crate) async fn run_diff_for_service_bounded(
+    mut args: DiffArgs,
+    snapshot: Option<BoundedDiffSnapshot>,
+) -> Result<DiffOutput, DiffError> {
+    if util::require_repo().is_err() {
+        return Err(DiffError::NotInRepo);
+    }
+    if snapshot.is_none() {
+        resolve_positional_revisions(&mut args).await?;
+    }
+    let diff_algorithm = resolve_diff_algorithm(&args)?;
+    let mut config = resolve_diff_config(&args).await?;
+    // MC-31: bounded MCP diff always disables rename detection regardless of
+    // `diff.renames` so there is no unbounded rename post-pass.
+    config.rename_threshold = None;
+    let bounded = compare::BoundedDiffOptions {
+        max_file_bytes: compare::MCP_DIFF_MAX_FILE_BYTES,
+        max_file_lines: compare::MCP_DIFF_MAX_FILE_LINES,
+        captured_snapshot: snapshot,
+    };
+    let mut result = compare::run_diff_bounded(&args, &config, &diff_algorithm, bounded).await?;
+    apply_relative_filter(&args, &mut result);
+    apply_diff_prefixes(&mut result, &config.prefixes);
+    if !args.staged && args.new.is_none() {
         apply_sparse_view_filter(&mut result).await;
     }
     Ok(result)
@@ -2731,6 +2777,8 @@ fn append_mode_only_changes(
             new_id: Some(*new_hash),
             old_mode: Some(*old_mode),
             new_mode: Some(*new_mode),
+            patch_omitted: false,
+            omitted_reason: None,
         });
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -3164,6 +3212,8 @@ fn build_unmerged_diff_file(entry: &UnmergedEntry) -> Result<DiffFileStat, DiffE
         new_id: None,
         old_mode: None,
         new_mode: None,
+        patch_omitted: false,
+        omitted_reason: None,
     })
 }
 
@@ -3462,6 +3512,8 @@ fn build_rename_entry(
         new_id: None,
         old_mode: None,
         new_mode: None,
+        patch_omitted: false,
+        omitted_reason: None,
     }
 }
 
@@ -5661,6 +5713,8 @@ fn parse_diff_item(item: &git_internal::diff::DiffItem) -> DiffFileStat {
         new_id: None,
         old_mode: None,
         new_mode: None,
+        patch_omitted: false,
+        omitted_reason: None,
     }
 }
 
@@ -6102,6 +6156,8 @@ mod test {
             new_id: None,
             old_mode: None,
             new_mode: None,
+            patch_omitted: false,
+            omitted_reason: None,
         }
     }
 
@@ -6312,6 +6368,8 @@ mod test {
                 new_id: None,
                 old_mode: None,
                 new_mode: None,
+                patch_omitted: false,
+                omitted_reason: None,
             }],
             total_insertions: 1,
             total_deletions: 1,
@@ -6983,6 +7041,276 @@ mod test {
         assert_eq!(
             get_files_blobs(&paths, &index, IgnorePolicy::Respect).unwrap(),
             vec![(PathBuf::from("tracked.txt"), worktree_hash)]
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use serial_test::serial;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::utils::object_ext::BlobExt;
+
+    #[tokio::test]
+    #[serial(cwd, env, hash_kind)]
+    async fn bounded_marks_large_worktree_file_omitted() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let temp = tempdir().expect("tempdir");
+        crate::utils::test::setup_with_new_libra_in(temp.path()).await;
+        let _guard = crate::utils::test::ChangeDirGuard::new(temp.path());
+
+        fs::write("big.txt", "small\n").expect("write base");
+        let blob = Blob::from_content("small\n");
+        blob.try_save().expect("save blob");
+        let mut index = Index::new();
+        index.add(
+            IndexEntry::new_from_file(Path::new("big.txt"), blob.id, temp.path())
+                .expect("index entry"),
+        );
+        index.save(path::index()).expect("save index");
+
+        // Replace worktree file with a 2 MiB file (> 1 MiB MCP diff limit).
+        let two_mib = vec![b'a'; 2 * 1024 * 1024];
+        fs::write("big.txt", &two_mib).expect("write 2 MiB worktree file");
+
+        let args = DiffArgs::for_service(false, None, Vec::new());
+        let output = run_diff_for_service_bounded(args, None)
+            .await
+            .expect("bounded diff succeeds");
+        assert_eq!(output.files.len(), 1);
+        assert_eq!(output.files[0].path, "big.txt");
+        assert!(
+            output.files[0].patch_omitted,
+            "2 MiB worktree file must be omitted"
+        );
+        assert_eq!(output.files[0].omitted_reason, Some("too_large"));
+        assert!(output.files[0].raw_patch().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env, hash_kind)]
+    async fn bounded_marks_large_packed_delta_blob_omitted() {
+        use std::io::Write as _;
+
+        use flate2::{Compression, write::ZlibEncoder};
+
+        let _kind = git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let temp = tempdir().expect("tempdir");
+        crate::utils::test::setup_with_new_libra_in(temp.path()).await;
+        let _guard = crate::utils::test::ChangeDirGuard::new(temp.path());
+
+        let two_mib = 2 * 1024 * 1024u64;
+        let pack_type_and_size = |obj_type: u8, mut size: u64| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut first = (obj_type << 4) | ((size as u8) & 0x0f);
+            size >>= 4;
+            if size > 0 {
+                first |= 0x80;
+            }
+            out.push(first);
+            while size > 0 {
+                let mut byte = (size as u8) & 0x7f;
+                size >>= 7;
+                if size > 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+            }
+            out
+        };
+        let zlib = |raw: &[u8]| -> Vec<u8> {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(raw).expect("zlib write");
+            enc.finish().expect("zlib finish")
+        };
+
+        // Build a minimal pack containing a tiny base blob and an OFS_DELTA whose
+        // target size varint declares 2 MiB (never reconstructed by bounded diff).
+        let mut pack = Vec::new();
+        pack.extend_from_slice(b"PACK");
+        pack.extend_from_slice(&2u32.to_be_bytes());
+        pack.extend_from_slice(&2u32.to_be_bytes());
+        let base_at = pack.len() as u64;
+        pack.extend(pack_type_and_size(3, 1));
+        pack.extend(zlib(b"a"));
+        let delta_at = pack.len() as u64;
+        let mut delta = vec![0x01u8];
+        let mut target = two_mib;
+        loop {
+            let mut byte = (target as u8) & 0x7f;
+            target >>= 7;
+            if target > 0 {
+                byte |= 0x80;
+            }
+            delta.push(byte);
+            if target == 0 {
+                break;
+            }
+        }
+        delta.extend_from_slice(&[0x01, b'x']);
+        let distance = delta_at - base_at;
+        pack.extend(pack_type_and_size(6, delta.len() as u64));
+        pack.push(u8::try_from(distance).expect("distance fits"));
+        pack.extend(zlib(&delta));
+        pack.extend_from_slice(&[0u8; 20]);
+
+        let oid = ObjectHash::from_bytes_for_kind(git_internal::hash::HashKind::Sha1, &[0x42; 20])
+            .expect("delta oid");
+        let pack_dir = path::objects().join("pack");
+        fs::create_dir_all(&pack_dir).expect("pack dir");
+        fs::write(pack_dir.join("pack-mc31.pack"), &pack).expect("write pack");
+
+        // Build v1 idx for the single delta object.
+        let mut idx = Vec::new();
+        let first_byte = oid.as_ref()[0];
+        for b in 0u8..=255 {
+            let count: u32 = if b >= first_byte { 1 } else { 0 };
+            idx.extend_from_slice(&count.to_be_bytes());
+        }
+        idx.extend_from_slice(&(delta_at as u32).to_be_bytes());
+        idx.extend_from_slice(oid.as_ref());
+        idx.extend_from_slice(&[0u8; 40]);
+        fs::write(pack_dir.join("pack-mc31.idx"), &idx).expect("write idx");
+
+        let mut index = Index::new();
+        index.add(IndexEntry::new_from_blob(
+            "delta.bin".to_string(),
+            oid,
+            two_mib as u32,
+        ));
+        index.save(path::index()).expect("save index");
+
+        let args = DiffArgs::for_service(true, None, Vec::new());
+        let output = run_diff_for_service_bounded(args, None)
+            .await
+            .expect("bounded staged diff succeeds");
+        assert_eq!(output.files.len(), 1);
+        assert_eq!(output.files[0].path, "delta.bin");
+        assert!(
+            output.files[0].patch_omitted,
+            "2 MiB packed delta blob must be omitted via object_size pre-check"
+        );
+        assert_eq!(output.files[0].omitted_reason, Some("too_large"));
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env, hash_kind)]
+    async fn bounded_omits_too_many_lines() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let temp = tempdir().expect("tempdir");
+        crate::utils::test::setup_with_new_libra_in(temp.path()).await;
+        let _guard = crate::utils::test::ChangeDirGuard::new(temp.path());
+
+        // 25 000 old lines + 25 000 new lines = 50 000 lines (> 10 000), but only ~100 KiB (< 1 MiB).
+        let old_text = "a\n".repeat(25_000);
+        let new_text = "b\n".repeat(25_000);
+        assert!(old_text.len() + new_text.len() < 1024 * 1024);
+        fs::write("many.txt", &old_text).expect("write old");
+        let blob = Blob::from_content(&old_text);
+        blob.try_save().expect("save old blob");
+        let mut index = Index::new();
+        index.add(
+            IndexEntry::new_from_file(Path::new("many.txt"), blob.id, temp.path())
+                .expect("index entry"),
+        );
+        index.save(path::index()).expect("save index");
+
+        fs::write("many.txt", &new_text).expect("write new");
+
+        let args = DiffArgs::for_service(false, None, Vec::new());
+        let output = run_diff_for_service_bounded(args, None)
+            .await
+            .expect("bounded diff succeeds");
+        assert_eq!(output.files.len(), 1);
+        assert_eq!(output.files[0].path, "many.txt");
+        assert!(
+            output.files[0].patch_omitted,
+            "50 000 combined lines must set patch_omitted=true"
+        );
+        assert_eq!(output.files[0].omitted_reason, Some("too_large"));
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env, hash_kind)]
+    async fn bounded_disables_rename_detection() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let temp = tempdir().expect("tempdir");
+        crate::utils::test::setup_with_new_libra_in(temp.path()).await;
+        let _guard = crate::utils::test::ChangeDirGuard::new(temp.path());
+
+        ConfigKv::set("diff.renames", "true", false)
+            .await
+            .expect("set diff.renames=true");
+        ConfigKv::set("user.name", "Test User", false)
+            .await
+            .expect("set user.name");
+        ConfigKv::set("user.email", "test@example.com", false)
+            .await
+            .expect("set user.email");
+
+        let content = "line 1\nline 2\nline 3\nline 4\n";
+        fs::write("old.txt", content).expect("write old.txt");
+        let blob = Blob::from_content(content);
+        blob.try_save().expect("save blob");
+        let mut index = Index::new();
+        index.add(
+            IndexEntry::new_from_file(Path::new("old.txt"), blob.id, temp.path())
+                .expect("add old.txt"),
+        );
+        index.save(path::index()).expect("save index");
+
+        crate::command::commit::execute_safe(
+            crate::command::commit::CommitArgs {
+                message: Some("initial".to_string()),
+                disable_pre: true,
+                ..Default::default()
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("commit initial");
+
+        // Stage a pure rename old.txt -> new.txt.
+        fs::rename("old.txt", "new.txt").expect("rename file");
+        let mut index = Index::load(path::index()).expect("load index");
+        index.remove("old.txt", 0);
+        index.add(
+            IndexEntry::new_from_file(Path::new("new.txt"), blob.id, temp.path())
+                .expect("add new.txt"),
+        );
+        index.save(path::index()).expect("save index");
+
+        let args = DiffArgs::for_service(true, None, Vec::new());
+        let output = run_diff_for_service_bounded(args, None)
+            .await
+            .expect("bounded staged diff");
+        assert!(
+            output
+                .files
+                .iter()
+                .all(|f| f.status != "renamed" && f.rename_from.is_none()),
+            "bounded diff must never emit rename entries: {:?}",
+            output.files
+        );
+        assert!(
+            output
+                .files
+                .iter()
+                .any(|f| f.path == "old.txt" && f.status == "deleted"),
+            "expected D entry for old.txt: {:?}",
+            output.files
+        );
+        assert!(
+            output
+                .files
+                .iter()
+                .any(|f| f.path == "new.txt" && f.status == "added"),
+            "expected A entry for new.txt: {:?}",
+            output.files
         );
     }
 }

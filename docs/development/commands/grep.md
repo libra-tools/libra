@@ -14,7 +14,7 @@
 ## 设计方案
 
 - 入口与分发：已公开接入 `src/cli.rs::Commands`；已由 `src/command/mod.rs` 导出。CLI 层在 `src/cli.rs` 把解析后的参数交给命令模块，命令模块负责把领域错误转换为 `CliError` / `CliResult`。
-- 源码分层：主要实现文件为 `src/command/grep.rs` 与 `src/command/grep/argv.rs`（基于根命令元数据的原始 argv 预扫描与 `-e`/`-f` 值附着重写）。参数/子命令类型包括：`GrepArgs`、`argv::GrepArgvResolution`；输出、错误或状态类型包括：`GrepOutput`；主要执行函数包括：`execute`、`execute_safe`、`execute_safe_with_resolution`（含位置 `<rev>` 分类与修订树/blob 搜索）。
+- 源码分层：主要实现文件为 `src/command/grep.rs`、`src/command/grep/argv.rs`（基于根命令元数据的原始 argv 预扫描、`-e`/`-f` 值附着重写、`(`/`)` 隐藏旗标改写与位置参数后运算符拦截）与 `src/command/grep/expr.rs`（Git 兼容模式表达式解析树、右结合 OR 右脊 `--all-match` 收集与短路求值）。参数/子命令类型包括：`GrepArgs`、`argv::GrepArgvResolution`、`expr::Expr`；输出、错误或状态类型包括：`GrepOutput`；主要执行函数包括：`execute`、`execute_safe`、`execute_safe_with_resolution`（含位置 `<rev>` 分类与修订树/blob 搜索）。
 - 执行路径：`execute_safe` 负责 CLI 安全包装、错误映射和输出配置；索引路径会加载、比较、刷新或保存 `.libra/index`；对象路径会解析 revision 并读写 blob/tree/commit/tag 等对象；数据库路径会通过 SeaORM/SQLite 或 D1 客户端持久化元数据。
 
 - 流程图：以下流程图按当前源码分层展示主路径和底层对象边界，便于维护者把代码入口、执行函数和副作用范围对应起来。

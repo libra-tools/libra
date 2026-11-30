@@ -6457,6 +6457,7 @@ pub async fn load_existing_session_ownership_in_scope_with_capture(
 pub(crate) mod tests {
     use super::*;
 
+    #[cfg(feature = "storage-sqlite")]
     async fn cov2_import_test_setup()
     -> (tempfile::TempDir, DatabaseConnection, PathBuf, CaptureScope) {
         let tmp = tempfile::tempdir().unwrap();
@@ -7795,6 +7796,7 @@ pub(crate) mod tests {
     // current serializer. Raw 021eaae37ae7bfd4fa734e904198496be0ad081e89dedd47c6d18805af5a8b78,
     // 2026-10-15 01:00:59..01:32:18 UTC, old exact1/1 exit0. The path-bound
     // control and three unsampled DB helpers are not portable legacy oracles.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     async fn cov2_import_cursor_and_digest_golden() {
         {
@@ -7921,6 +7923,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[cfg(unix)]
     async fn cov2_stale_marker_keeps_cursor_unfinished() {
@@ -7986,6 +7989,7 @@ pub(crate) mod tests {
     /// refuse it at the kind gate. On Unix a `pi` request imports one
     /// checkpoint through the descriptor helper, and a second import of the
     /// same logical turn writes none.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     async fn pi_role_prepared_import_entries_accept_pi() {
         assert!(is_importable_kind(AgentKind::Pi));
@@ -8040,6 +8044,7 @@ pub(crate) mod tests {
     /// nothing. Once the crashed owner's lease has lapsed, the retry takes
     /// the identity over through the same claim store, commits each turn
     /// exactly once, and leaves no in-flight marker; a replay commits nothing.
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     #[tokio::test]
     async fn pi_explicit_import_recovers_after_a_crash() {
@@ -8128,6 +8133,7 @@ pub(crate) mod tests {
     /// 16 MiB cap) is grouped well inside its deadline. Each turn's report
     /// holds only its own block; a block naming no stored turn goes with the
     /// first turn.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     async fn pi_retained_thinking_groups_many_turns_in_linear_time() {
         const TURNS: usize = 40_000;
@@ -8175,6 +8181,7 @@ pub(crate) mod tests {
     /// object is written, on every platform. On Unix the same request as
     /// `codex` imports (through the descriptor helper), so the refusal is the
     /// kind gate's.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     async fn import_kind_gate_refuses_every_other_kind_before_any_write() {
         let (_tmp, conn, root, scope) = cov2_import_test_setup().await;
@@ -8287,6 +8294,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[cfg(unix)]
     async fn cov2_failed_claim_writes_no_import_artifact() {
@@ -8368,6 +8376,7 @@ pub(crate) mod tests {
         CaptureCommitDeadline::from_test_pair(monotonic, sqlite_not_after_millis)
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     fn native_import_test_request(
         root: &Path,
@@ -8439,6 +8448,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     async fn native_import_test_setup()
     -> (tempfile::TempDir, DatabaseConnection, PathBuf, CaptureScope) {
@@ -8468,6 +8478,7 @@ pub(crate) mod tests {
         (dir, conn, root, scope)
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     async fn native_import_test_identity_kinds(conn: &DatabaseConnection) -> Vec<String> {
         use crate::internal::{
@@ -8502,6 +8513,7 @@ pub(crate) mod tests {
         kinds
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     async fn native_import_test_count(conn: &DatabaseConnection, query: &str) -> i64 {
         conn.query_one_raw(Statement::from_string(
@@ -8515,6 +8527,7 @@ pub(crate) mod tests {
         .expect("decode native import count")
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     async fn native_import_test_replay_request(
         conn: &DatabaseConnection,
@@ -8538,6 +8551,7 @@ pub(crate) mod tests {
         request
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     fn native_import_test_transport_context(
         challenge: u8,
@@ -8559,6 +8573,7 @@ pub(crate) mod tests {
         .expect("construct synthetic import transport context")
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     fn native_import_test_verified_batch(
         challenge: u8,
@@ -8614,6 +8629,7 @@ pub(crate) mod tests {
 
     /// Evidence read back from the shared object store and private identity
     /// map after the production import path consumes an owned native batch.
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     pub(crate) struct NativeImportStoreEvidence {
         pub(crate) artifact_bytes: Vec<u8>,
@@ -8633,6 +8649,7 @@ pub(crate) mod tests {
 
     /// Let command unit tests hand their *parent-restored* native value to the
     /// real reservation, checkpoint writer and registered Libra object helper.
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     pub(crate) async fn import_verified_native_real_store_for_command_test(
         native: NativeProvenReasoning,
@@ -8875,6 +8892,7 @@ pub(crate) mod tests {
         })
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
@@ -9168,6 +9186,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]

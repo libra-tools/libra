@@ -864,7 +864,7 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
                     if let Some(mode) = applied.mode {
                         entry.mode = mode;
                     }
-                    index.update(entry);
+                    crate::utils::index_ext::update_preserving_flags(&mut index, entry);
                 }
             }
         }
@@ -1186,7 +1186,7 @@ async fn resolve_target_blobs(
                     .await
                     .map_err(map_restore_branch_store_error)?
                     .ok_or(RestoreError::ResolveSource)?
-            } else if src.contains('~') || src.contains('^') {
+            } else if src.contains('~') || src.contains('^') || src.contains("...") {
                 util::get_commit_base_typed(src)
                     .await
                     .map_err(|_| RestoreError::ResolveSource)?

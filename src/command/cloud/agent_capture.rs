@@ -94,8 +94,10 @@ fn artifact_integrity_failure() -> CloudError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "storage-sqlite")]
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    #[cfg(feature = "storage-sqlite")]
     use git_internal::internal::object::{
         ObjectTrait,
         commit::Commit,
@@ -110,6 +112,7 @@ mod tests {
         metadata::{MetadataKv, MetadataScope, MetadataValueType},
     };
 
+    #[cfg(feature = "storage-sqlite")]
     #[derive(Clone, Copy)]
     enum ArtifactFault {
         None,
@@ -118,6 +121,7 @@ mod tests {
         Digest,
     }
 
+    #[cfg(feature = "storage-sqlite")]
     struct FaultyArtifactStorage {
         remote: RemoteStorage,
         artifact: ObjectHash,
@@ -126,6 +130,7 @@ mod tests {
         artifact_writes: AtomicUsize,
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[async_trait::async_trait]
     impl Storage for FaultyArtifactStorage {
         async fn get(
@@ -194,6 +199,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn artifact_sync_fixture() -> (tempfile::TempDir, sea_orm::DatabaseConnection, ObjectHash)
     {
         use crate::internal::ai::checkpoint_reader::{
@@ -285,6 +291,7 @@ mod tests {
         (repo, conn, artifact)
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn assert_artifact_sync_boundary(fault: ArtifactFault) {
         let _env = crate::utils::test::ConfigDbFixture::new().unwrap();
         let (repo, conn, artifact) = artifact_sync_fixture().await;
@@ -343,6 +350,7 @@ mod tests {
     /// `libra.db` has no `agent_*` tables. Cloud sync still freezes the
     /// catalog, reading it from `capture.db`, and reads the traces head from
     /// `libra.db`.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn split_catalog_is_frozen_from_the_capture_database() {
@@ -380,24 +388,28 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn remote_missing_artifact_fails_sync() {
         assert_artifact_sync_boundary(ArtifactFault::Missing).await;
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn remote_size_mismatch_fails_sync() {
         assert_artifact_sync_boundary(ArtifactFault::Size).await;
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn remote_digest_mismatch_fails_sync() {
         assert_artifact_sync_boundary(ArtifactFault::Digest).await;
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn first_missing_artifact_is_uploaded_and_completed() {

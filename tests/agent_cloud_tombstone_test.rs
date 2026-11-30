@@ -22,6 +22,8 @@
 //! credentials; otherwise it prints `skipped` and returns without failing. The
 //! session-row mirror is a D1 concern, so the gate is D1-only.
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::{path::Path, process::Command, sync::Arc, time::Duration};
 
 use libra::{

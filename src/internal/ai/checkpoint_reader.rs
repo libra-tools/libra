@@ -2924,6 +2924,68 @@ mod tests {
     }
 
     async fn seed_catalog(storage: &Path, root: &str) {
+        #[cfg(feature = "storage-redb")]
+        if storage.join("storage-format.json").exists()
+            && matches!(
+                crate::storage::runtime::detect_repo_backend(storage),
+                Ok(StorageBackendKind::Redb)
+            )
+        {
+            use crate::storage::capture_store::{
+                AgentCheckpointRecord, AgentSessionRecord, CaptureAgentKind,
+                CaptureCheckpointScope, CaptureScopeState, CaptureSessionState,
+            };
+            let capture = crate::storage::runtime::open_capture_store_read_write(
+                storage,
+                crate::storage::opener::RedbRepairContext::WriteCommand,
+            )
+            .await
+            .unwrap();
+            capture
+                .upsert_session(&AgentSessionRecord {
+                    session_id: "core-fixture".to_string(),
+                    agent_kind: CaptureAgentKind::ClaudeCode,
+                    provider_session_id: "core-fixture".to_string(),
+                    thread_id: None,
+                    state: CaptureSessionState::Stopped,
+                    working_dir: "synthetic".to_string(),
+                    worktree_id: None,
+                    parent_commit: None,
+                    parent_session_id: None,
+                    metadata_json: "{}".to_string(),
+                    redaction_report: "{}".to_string(),
+                    started_at: 0,
+                    last_event_at: 0,
+                    stopped_at: None,
+                    schema_version: 2,
+                    sync_revision: 1,
+                    repo_id: None,
+                    workspace_id: None,
+                    workspace_fence: None,
+                    scope_state: CaptureScopeState::LegacyUnknown,
+                })
+                .await
+                .unwrap();
+            capture
+                .upsert_checkpoint(&AgentCheckpointRecord {
+                    checkpoint_id: RG03_CHECKPOINT_ID.to_string(),
+                    session_id: "core-fixture".to_string(),
+                    parent_checkpoint_id: None,
+                    scope: CaptureCheckpointScope::Committed,
+                    parent_commit: None,
+                    tree_oid: root.to_string(),
+                    metadata_blob_oid: root.to_string(),
+                    traces_commit: root.to_string(),
+                    tool_use_id: None,
+                    subagent_session_id: None,
+                    description: None,
+                    created_at: 0,
+                    sync_revision: 1,
+                })
+                .await
+                .unwrap();
+            return;
+        }
         let db = storage.join(crate::utils::util::DATABASE);
         let connection = if db.exists() {
             crate::internal::db::establish_connection(db.to_str().unwrap())

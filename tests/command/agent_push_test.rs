@@ -4,30 +4,30 @@
 //! transport. This test keeps the wrapper pinned to that private destination
 //! instead of accidentally publishing `traces` as a normal branch.
 
+#[cfg(all(unix, feature = "storage-sqlite"))]
+use std::sync::Arc;
 #[cfg(unix)]
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
     time::Duration,
 };
 
-#[cfg(unix)]
-use libra::{
-    internal::{
-        ai::{
-            history::{
-                CheckpointCommitParams, CheckpointScope, HistoryManager, TracesInflightMarker,
-                clear_traces_inflight_marker_if_generation, write_traces_inflight_marker,
-            },
-            observed_agents::Redactor,
-        },
-        branch::{Branch as InternalBranch, TRACES_BRANCH},
+#[cfg(all(unix, feature = "storage-sqlite"))]
+use libra::internal::ai::{
+    history::{
+        CheckpointCommitParams, CheckpointScope, HistoryManager, TracesInflightMarker,
+        clear_traces_inflight_marker_if_generation, write_traces_inflight_marker,
     },
-    utils::{client_storage::ClientStorage, test::ChangeDirGuard},
+    observed_agents::Redactor,
 };
 #[cfg(unix)]
+use libra::{
+    internal::branch::{Branch as InternalBranch, TRACES_BRANCH},
+    utils::{client_storage::ClientStorage, test::ChangeDirGuard},
+};
+#[cfg(all(unix, feature = "storage-sqlite"))]
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Statement, Value};
 #[cfg(unix)]
 use serial_test::serial;
@@ -157,7 +157,7 @@ fn init_repo_with_agent_traces_tip(local_dir: &Path) -> String {
     head
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "storage-sqlite"))]
 async fn connect_repo_db(repo: &Path) -> DatabaseConnection {
     let db_path = repo.join(".libra").join("libra.db");
     let mut opts = ConnectOptions::new(format!("sqlite://{}", db_path.display()));
@@ -168,7 +168,7 @@ async fn connect_repo_db(repo: &Path) -> DatabaseConnection {
         .expect("connect repository database")
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "storage-sqlite"))]
 async fn seed_stopped_session(conn: &DatabaseConnection, session_id: &str) {
     conn.execute_raw(Statement::from_sql_and_values(
         conn.get_database_backend(),
@@ -188,7 +188,7 @@ async fn seed_stopped_session(conn: &DatabaseConnection, session_id: &str) {
 
 /// Append a real checkpoint commit on the traces branch and insert its
 /// catalog row (same seeding shape as `agent_clean_test`).
-#[cfg(unix)]
+#[cfg(all(unix, feature = "storage-sqlite"))]
 async fn seed_checkpoint_commit(
     conn: &DatabaseConnection,
     repo: &Path,
@@ -276,7 +276,7 @@ async fn seed_checkpoint_commit(
     written.commit_hash.to_string()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "storage-sqlite"))]
 async fn local_traces_tip(conn: &DatabaseConnection) -> Option<String> {
     conn.query_one_raw(Statement::from_sql_and_values(
         conn.get_database_backend(),
@@ -289,7 +289,7 @@ async fn local_traces_tip(conn: &DatabaseConnection) -> Option<String> {
     .and_then(|row| row.try_get_by("commit").ok().flatten())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "storage-sqlite"))]
 fn remote_traces_ref(remote_dir: &Path) -> Option<String> {
     let out = Command::new("git")
         .args([
@@ -402,7 +402,7 @@ fn agent_push_writes_private_agent_traces_ref() {
 ///    last-pushed tip;
 /// 3. a divergent remote update behind our back still fails closed even
 ///    with `--force-rewrite` (the lease protects).
-#[cfg(unix)]
+#[cfg(all(unix, feature = "storage-sqlite"))]
 #[test]
 #[serial(cwd, env, hash_kind)]
 fn agent_push_after_prune_requires_force_rewrite_and_lease_protects() {
@@ -601,7 +601,7 @@ async fn wait_for_seeded_object_index(repo: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "storage-sqlite"))]
 #[test]
 #[serial(hash_kind)]
 fn agent_push_seed_drains_object_index_queue() {

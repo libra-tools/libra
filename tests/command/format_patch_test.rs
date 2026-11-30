@@ -10400,3 +10400,613 @@ fn fp10_interdiff_spaced_value() {
         "expected interdiff block:\n{stdout}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// issues/529 FP-11: committer identity rules (ADR-FP-07)
+// ---------------------------------------------------------------------------
+
+const FP11_COMMITTER_ENV: &[(&str, &str)] = &[
+    ("GIT_COMMITTER_NAME", "C O Mitter"),
+    ("GIT_COMMITTER_EMAIL", "committer@example.com"),
+];
+
+fn fp11_repo() -> tempfile::TempDir {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], repo.path()),
+        "fp11 set user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e"], repo.path()),
+        "fp11 set user.email",
+    );
+    repo
+}
+
+fn fp11_header_lines(mail: &str) -> Vec<&str> {
+    mail.split_once("\n\n")
+        .map(|(headers, _)| headers)
+        .unwrap_or(mail)
+        .lines()
+        .collect()
+}
+
+#[test]
+fn fp11_env_from_header() {
+    let repo = fp11_repo();
+    let output = run_libra_command_with_env(
+        &["format-patch", "-1", "--stdout", "--from"],
+        repo.path(),
+        FP11_COMMITTER_ENV,
+    );
+    assert_cli_success(&output, "fp11_env_from_header");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        fp11_header_lines(&stdout).contains(&"From: C O Mitter <committer@example.com>"),
+        "expected env committer From header:\n{stdout}"
+    );
+}
+
+#[test]
+fn fp11_env_signoff() {
+    let repo = fp11_repo();
+    let output = run_libra_command_with_env(
+        &["format-patch", "-s", "-1", "--stdout"],
+        repo.path(),
+        FP11_COMMITTER_ENV,
+    );
+    assert_cli_success(&output, "fp11_env_signoff");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "Signed-off-by: C O Mitter <committer@example.com>"),
+        "expected env committer Signed-off-by:\n{stdout}"
+    );
+}
+
+#[test]
+fn fp11_author_env_ignored() {
+    let repo = fp11_repo();
+    let output = run_libra_command_with_env(
+        &["format-patch", "-s", "-1", "--stdout"],
+        repo.path(),
+        &[("GIT_AUTHOR_NAME", "A"), ("GIT_AUTHOR_EMAIL", "a@x")],
+    );
+    assert_cli_success(&output, "fp11_author_env_ignored");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.lines().any(|line| line == "Signed-off-by: T <t@e>"),
+        "expected config identity, ignoring GIT_AUTHOR_*:\n{stdout}"
+    );
+}
+
+#[test]
+fn fp11_config_only_keeps_env() {
+    let repo = fp11_repo();
+    assert_cli_success(
+        &run_libra_command(&["config", "user.useConfigOnly", "true"], repo.path()),
+        "enable user.useConfigOnly",
+    );
+    let output = run_libra_command_with_env(
+        &["format-patch", "-s", "-1", "--stdout"],
+        repo.path(),
+        FP11_COMMITTER_ENV,
+    );
+    assert_cli_success(&output, "fp11_config_only_keeps_env");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "Signed-off-by: C O Mitter <committer@example.com>"),
+        "expected GIT_COMMITTER_* to work with user.useConfigOnly=true:\n{stdout}"
+    );
+}
+
+#[test]
+fn fp11_env_without_config() {
+    let repo = fp11_repo();
+    assert_cli_success(
+        &run_libra_command(&["config", "--unset", "user.name"], repo.path()),
+        "unset user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "--unset", "user.email"], repo.path()),
+        "unset user.email",
+    );
+    let output = run_libra_command_with_env(
+        &["format-patch", "-s", "-1", "--stdout"],
+        repo.path(),
+        FP11_COMMITTER_ENV,
+    );
+    assert_cli_success(&output, "fp11_env_without_config");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "Signed-off-by: C O Mitter <committer@example.com>"),
+        "expected env committer without config:\n{stdout}"
+    );
+}
+
+#[test]
+fn fp11_email_env_fallback() {
+    let repo = fp11_repo();
+    assert_cli_success(
+        &run_libra_command(&["config", "--unset", "user.email"], repo.path()),
+        "unset user.email",
+    );
+    let output = run_libra_command_with_env(
+        &["format-patch", "-s", "-1", "--stdout"],
+        repo.path(),
+        &[("EMAIL", "mail@x")],
+    );
+    assert_cli_success(&output, "fp11_email_env_fallback");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "Signed-off-by: T <mail@x>"),
+        "expected EMAIL fallback:\n{stdout}"
+    );
+}
+
+#[test]
+fn fp11_empty_env_email() {
+    let repo = fp11_repo();
+    let output = run_libra_command_with_env(
+        &["format-patch", "-s", "-1", "--stdout"],
+        repo.path(),
+        &[("GIT_COMMITTER_EMAIL", "")],
+    );
+    assert_cli_success(&output, "fp11_empty_env_email");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.lines().any(|line| line == "Signed-off-by: T <>"),
+        "expected empty angle brackets for empty GIT_COMMITTER_EMAIL:\n{stdout}"
+    );
+}
+
+#[test]
+fn fp11_cover_letter_from() {
+    let repo = fp11_repo();
+    let output = run_libra_command_with_env(
+        &["format-patch", "--cover-letter", "--from", "-2", "--stdout"],
+        repo.path(),
+        FP11_COMMITTER_ENV,
+    );
+    assert_cli_success(&output, "fp11_cover_letter_from");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let cover = stdout
+        .split_once("\nFrom ")
+        .map(|(head, _)| head)
+        .unwrap_or(&stdout);
+    assert!(
+        fp11_header_lines(cover).contains(&"From: C O Mitter <committer@example.com>"),
+        "expected cover letter From header from env committer:\n{cover}"
+    );
+}
+
+fn assert_fp11_f_refusal(
+    unset_keys: &[&str],
+    set_config: &[(&str, &str)],
+    env: &[(&str, &str)],
+    argv: &[&str],
+    message: &str,
+    gate: RefusalGate,
+) {
+    let repo = fp11_repo();
+    for key in unset_keys {
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", key], repo.path()),
+            &format!("unset {key}"),
+        );
+    }
+    for (key, value) in set_config {
+        assert_cli_success(
+            &run_libra_command(&["config", key, value], repo.path()),
+            &format!("set {key}={value}"),
+        );
+    }
+    let before = matches!(gate, RefusalGate::Files).then(|| format_patch_snapshot(repo.path()));
+    let mut args = argv.to_vec();
+    match gate {
+        RefusalGate::Json => args.push("--json"),
+        RefusalGate::Machine => args.push("--machine"),
+        _ => {}
+    }
+    let output = run_libra_command_with_env(&args, repo.path(), env);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match gate {
+        RefusalGate::Message => assert_eq!(
+            stderr.lines().next(),
+            Some(format!("fatal: {message}").as_str()),
+            "stderr:\n{stderr}"
+        ),
+        RefusalGate::Code => assert_eq!(
+            stderr.lines().nth(1),
+            Some("Error-Code: LBR-CLI-003"),
+            "stderr:\n{stderr}"
+        ),
+        RefusalGate::Exit => assert_eq!(output.status.code(), Some(129), "{stderr}"),
+        RefusalGate::Stdout => assert!(
+            output.stdout.is_empty(),
+            "unexpected stdout: {:?}",
+            output.stdout
+        ),
+        RefusalGate::Files => {
+            let before = before.expect("captured snapshot");
+            let after = format_patch_snapshot(repo.path());
+            let changed: std::collections::BTreeSet<_> = before
+                .keys()
+                .chain(after.keys())
+                .filter(|path| before.get(*path) != after.get(*path))
+                .collect();
+            assert!(changed.is_empty(), "refusal changed paths: {changed:?}");
+        }
+        RefusalGate::Json | RefusalGate::Machine => {
+            if matches!(gate, RefusalGate::Machine) {
+                assert_eq!(
+                    stderr.lines().count(),
+                    1,
+                    "machine error must be one JSON line"
+                );
+            }
+            let actual: serde_json::Value =
+                serde_json::from_slice(&output.stderr).expect("structured error");
+            assert_eq!(
+                actual,
+                serde_json::json!({
+                    "ok": false,
+                    "error_code": "LBR-CLI-003",
+                    "category": "cli",
+                    "exit_code": 129,
+                    "severity": "fatal",
+                    "message": message,
+                })
+            );
+        }
+    }
+}
+
+macro_rules! fp11_f_refusal_gates {
+    (
+        unset: $unset:expr,
+        config: $config:expr,
+        env: $env:expr,
+        args: $args:expr,
+        msg: $message:expr;
+        $($name:ident => $gate:ident),+ $(,)?
+    ) => {
+        $(
+            #[test]
+            #[allow(non_snake_case)]
+            fn $name() {
+                assert_fp11_f_refusal($unset, $config, $env, $args, $message, RefusalGate::$gate);
+            }
+        )+
+    };
+}
+
+fp11_f_refusal_gates!(
+    unset: &["user.name", "user.email"],
+    config: &[],
+    env: &[],
+    args: &["format-patch", "-s", "-1", "--stdout"],
+    msg: "identity unknown: user.name and user.email are not configured";
+    fp11_no_identity__msg => Message,
+    fp11_no_identity__code => Code,
+    fp11_no_identity__exit => Exit,
+    fp11_no_identity__stdout => Stdout,
+    fp11_no_identity__fs => Files,
+    fp11_no_identity__json => Json,
+    fp11_no_identity__machine => Machine,
+);
+
+fp11_f_refusal_gates!(
+    unset: &[],
+    config: &[],
+    env: &[("GIT_COMMITTER_NAME", "")],
+    args: &["format-patch", "-s", "-1", "--stdout"],
+    msg: "empty ident name (for <t@e>) not allowed";
+    fp11_empty_env_name__msg => Message,
+    fp11_empty_env_name__code => Code,
+    fp11_empty_env_name__exit => Exit,
+    fp11_empty_env_name__stdout => Stdout,
+    fp11_empty_env_name__fs => Files,
+    fp11_empty_env_name__json => Json,
+    fp11_empty_env_name__machine => Machine,
+);
+
+fp11_f_refusal_gates!(
+    unset: &["user.email"],
+    config: &[("user.useConfigOnly", "true")],
+    env: &[("EMAIL", "mail@x")],
+    args: &["format-patch", "-s", "-1", "--stdout"],
+    msg: "no email was given and auto-detection is disabled";
+    fp11_config_only_blocks_email_env__msg => Message,
+    fp11_config_only_blocks_email_env__code => Code,
+    fp11_config_only_blocks_email_env__exit => Exit,
+    fp11_config_only_blocks_email_env__stdout => Stdout,
+    fp11_config_only_blocks_email_env__fs => Files,
+    fp11_config_only_blocks_email_env__json => Json,
+    fp11_config_only_blocks_email_env__machine => Machine,
+);
+
+// ---------------------------------------------------------------------------
+// plan-20261117-format-patch FPG-04: multi-value format.headers (#883)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn format_headers_and_add_header() {
+    fn split_mails(output: &str) -> Vec<&str> {
+        let mut starts = Vec::new();
+        let mut offset = 0usize;
+        for line in output.split_inclusive('\n') {
+            if let Some(rest) = line.strip_prefix("From ") {
+                let first_tok = rest.split_whitespace().next().unwrap_or("");
+                if (first_tok.len() == 40 || first_tok.len() == 64)
+                    && first_tok.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    starts.push(offset);
+                }
+            }
+            offset += line.len();
+        }
+        let mut mails = Vec::with_capacity(starts.len());
+        for (i, &start) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).copied().unwrap_or(output.len());
+            mails.push(&output[start..end]);
+        }
+        mails
+    }
+
+    fn canonical_header_block(mail: &str) -> String {
+        let header_section = mail.split_once("\n\n").map(|(h, _)| h).unwrap_or(mail);
+        let mut out = Vec::new();
+        for (idx, line) in header_section.lines().enumerate() {
+            if idx == 0 && line.starts_with("From ") {
+                continue;
+            }
+            if line.starts_with("Date: ")
+                || line.starts_with("MIME-Version: ")
+                || line.starts_with("Content-Type: ")
+                || line.starts_with("Content-Transfer-Encoding: ")
+            {
+                continue;
+            }
+            out.push(line);
+        }
+        out.join("\n")
+    }
+
+    fn extract_header_with_continuations(canonical: &str, prefix: &str) -> Vec<String> {
+        let mut blocks = Vec::new();
+        let mut current: Option<String> = None;
+        for line in canonical.lines() {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if let Some(ref mut buf) = current {
+                    buf.push('\n');
+                    buf.push_str(line);
+                }
+            } else {
+                if let Some(buf) = current.take() {
+                    blocks.push(buf);
+                }
+                if line.starts_with(prefix) {
+                    current = Some(line.to_string());
+                }
+            }
+        }
+        if let Some(buf) = current {
+            blocks.push(buf);
+        }
+        blocks
+    }
+
+    fn make_paired_two_patch_repos() -> (tempfile::TempDir, tempfile::TempDir) {
+        let libra_repo = tempdir().expect("libra repo");
+        let git_repo = tempdir().expect("git repo");
+
+        assert_cli_success(
+            &run_libra_command(&["init", "--vault", "false"], libra_repo.path()),
+            "libra init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Author"], libra_repo.path()),
+            "libra name",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "user.email", "author@example.com"],
+                libra_repo.path(),
+            ),
+            "libra email",
+        );
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(git_repo.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Author"]);
+        run_git(&["config", "user.email", "author@example.com"]);
+
+        for (i, (content, msg)) in [
+            ("line0\n", "base commit"),
+            ("line1\n", "first patch"),
+            ("line2\n", "second patch"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("f{i}.txt");
+            fs::write(libra_repo.path().join(&name), content).expect("write libra file");
+            assert_cli_success(
+                &run_libra_command(&["add", &name], libra_repo.path()),
+                "libra add",
+            );
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", msg, "--no-verify"], libra_repo.path()),
+                "libra commit",
+            );
+
+            fs::write(git_repo.path().join(&name), content).expect("write git file");
+            run_git(&["add", &name]);
+            run_git(&["commit", "-q", "-m", msg]);
+        }
+
+        (libra_repo, git_repo)
+    }
+
+    fn run_pair(libra_headers: &[&str], git_headers: &[&str]) -> (Vec<String>, Vec<String>) {
+        let (libra_repo, git_repo) = make_paired_two_patch_repos();
+        for h in libra_headers {
+            assert_cli_success(
+                &run_libra_command(
+                    &["config", "set", "--add", "format.headers", h],
+                    libra_repo.path(),
+                ),
+                "libra config --add format.headers",
+            );
+        }
+        for h in git_headers {
+            let out = Command::new("git")
+                .args(["config", "--add", "format.headers", h])
+                .current_dir(git_repo.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git config --add");
+            assert!(out.status.success(), "git config --add failed");
+        }
+
+        let libra_out = run_libra_command(
+            &[
+                "format-patch",
+                "-2",
+                "--stdout",
+                "--no-thread",
+                "--no-signature",
+            ],
+            libra_repo.path(),
+        );
+        assert_cli_success(&libra_out, "libra format-patch");
+        let libra_stdout = String::from_utf8_lossy(&libra_out.stdout).into_owned();
+
+        let git_out = Command::new("git")
+            .args([
+                "format-patch",
+                "-2",
+                "--stdout",
+                "--no-thread",
+                "--no-signature",
+            ])
+            .current_dir(git_repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git format-patch");
+        assert!(git_out.status.success(), "git format-patch failed");
+        let git_stdout = String::from_utf8_lossy(&git_out.stdout).into_owned();
+
+        let libra_headers_vec: Vec<String> = split_mails(&libra_stdout)
+            .into_iter()
+            .map(canonical_header_block)
+            .collect();
+        let git_headers_vec: Vec<String> = split_mails(&git_stdout)
+            .into_iter()
+            .map(canonical_header_block)
+            .collect();
+        assert_eq!(libra_headers_vec.len(), 2, "expected 2 libra mails");
+        assert_eq!(git_headers_vec.len(), 2, "expected 2 git mails");
+        (libra_headers_vec, git_headers_vec)
+    }
+
+    // AC1 & AC2: multi-value To: and Cc: via format.headers (t4014#12/#13).
+    {
+        let headers = &[
+            "To: R E Cipient <rcipient@example.com>",
+            "Cc: S E Cipient <scipient@example.com>",
+        ];
+        let (libra_mails, git_mails) = run_pair(headers, headers);
+        for (l, g) in libra_mails.iter().zip(git_mails.iter()) {
+            assert_eq!(
+                extract_header_with_continuations(l, "To:"),
+                extract_header_with_continuations(g, "To:"),
+                "AC1 To: header mismatch"
+            );
+            assert_eq!(
+                extract_header_with_continuations(l, "Cc:"),
+                extract_header_with_continuations(g, "Cc:"),
+                "AC2 Cc: header mismatch"
+            );
+        }
+    }
+
+    // AC3: trailing newline in format.headers must not emit a blank line.
+    {
+        let headers = &["X-First: one\n", "X-Second: two"];
+        let (libra_mails, git_mails) = run_pair(headers, headers);
+        assert_eq!(
+            libra_mails.join("\n---\n"),
+            git_mails.join("\n---\n"),
+            "AC3 trailing newline mismatch"
+        );
+    }
+
+    // AC4: two To: values fold into one comma-terminated header + 4-space continuation (t4014#14).
+    {
+        let headers = &[
+            "To: First <first@example.com>",
+            "To: Second <second@example.com>",
+        ];
+        let (libra_mails, git_mails) = run_pair(headers, headers);
+        assert_eq!(
+            libra_mails.join("\n---\n"),
+            git_mails.join("\n---\n"),
+            "AC4 folded To: mismatch"
+        );
+    }
+
+    // AC5: CRLF injection is neutralized by stripping control characters (no separate Bcc: line).
+    {
+        let libra_headers = &["X-A: 1\r\nBcc: evil@example.com"];
+        let git_clean_headers = &["X-A: 1Bcc: evil@example.com"];
+        let (libra_mails, git_mails) = run_pair(libra_headers, git_clean_headers);
+        assert_eq!(
+            libra_mails.join("\n---\n"),
+            git_mails.join("\n---\n"),
+            "AC5 CRLF sanitization mismatch"
+        );
+        for mail in &libra_mails {
+            assert!(
+                !mail.lines().any(|line| line.starts_with("Bcc:")),
+                "AC5 must not emit injected Bcc header:\n{mail}"
+            );
+        }
+    }
+
+    // AC6: consecutive spaces in format.headers are preserved verbatim.
+    {
+        let headers = &["X-Note: a  b"];
+        let (libra_mails, git_mails) = run_pair(headers, headers);
+        assert_eq!(
+            libra_mails.join("\n---\n"),
+            git_mails.join("\n---\n"),
+            "AC6 consecutive space preservation mismatch"
+        );
+    }
+}

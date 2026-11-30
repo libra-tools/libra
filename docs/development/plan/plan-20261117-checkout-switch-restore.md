@@ -475,7 +475,7 @@ PY
 ### Task CSR-23: 补齐 `restore -p` `a`/`d`/`s`/`e` 控制键与 `--source` 恢复（#1037 部分 2/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`crates/libra-core/src/internal/patch_mode/{edit,mod,session,apply}.rs`、`src/command/restore.rs`、`tests/command/restore_test.rs` 与仓库内三处 restore 文档已落地；V1 `restore_patch_controls`、V2 `restore_patch_source` 与共享回归组 `restore_test::`、`add_patch_test::` 全绿；`COMPATIBILITY.md` 与网站 `restore.en.md` 交由协调者收口）
 **Description:** 解决 Issue #1037 扩展控制键与 `--source` 恢复轴（G-09：自 `CSR-01` 拆出；`REL-CSR-01` 子卡 2/2，经 `CSR-25` 联合发布）：在 `CSR-01` 的 `restore -p` 会话上接通 `a`/`d`/`s`/`e` 控制键（复用 `patch_mode` 的拆分与 `edit.rs` 编辑器流程），并支持 `--source=<rev>`（含 `HEAD^...` merge-base 写法）与 `-- <dir>` 目录限定。
 **Out of scope:** D15 解禁、`y`/`n`/`q`、`--staged` 与 `--pathspec-from-file` 互斥（`CSR-01` 已交付）。
 **Current evidence:**
@@ -483,15 +483,15 @@ PY
 |---|---|
 | `patch_mode` 已实现 `s` 拆分与 `e` 编辑（`add -p` 使用），`restore` 尚未接通 | `src/internal/patch_mode/mod.rs:1-6`、`src/internal/patch_mode/edit.rs:175`、`src/command/restore.rs:462-480` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra restore -p -- a.txt b.txt` 在 `a.txt` 首个 hunk 答 `a` 时丢弃 `a.txt` 当前及其后全部 hunk。
-- [ ] **AC2** 同夹具在 `a.txt` 首个 hunk 答 `d` 时不丢弃 `a.txt` 任何 hunk 并转入 `b.txt`。
-- [ ] **AC3** 对可拆分 hunk 答 `s` 后按拆出的小 hunk 逐个确认。
-- [ ] **AC4** 答 `e` 时按编辑器修改后的 hunk 应用。
-- [ ] **AC5** `libra restore -p --source=HEAD -- c.txt` 以 `HEAD` 为源交互恢复（TC-2607）。
-- [ ] **AC6** `libra restore -p --source=HEAD^ -- c.txt` 以 `HEAD^` 为源交互恢复（TC-2608）。
-- [ ] **AC7** `libra restore -p --source=side... -- c.txt` 以 `side` 与 `HEAD` 的 merge-base 为源交互恢复。
-- [ ] **AC8** `libra restore -p --source=HEAD^ -- dir` 只对 `dir/` 下的变更文件提示（TC-2614）。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-25` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra restore -p -- a.txt b.txt` 在 `a.txt` 首个 hunk 答 `a` 时丢弃 `a.txt` 当前及其后全部 hunk。
+- [x] **AC2** 同夹具在 `a.txt` 首个 hunk 答 `d` 时不丢弃 `a.txt` 任何 hunk 并转入 `b.txt`。
+- [x] **AC3** 对可拆分 hunk 答 `s` 后按拆出的小 hunk 逐个确认。
+- [x] **AC4** 答 `e` 时按编辑器修改后的 hunk 应用。
+- [x] **AC5** `libra restore -p --source=HEAD -- c.txt` 以 `HEAD` 为源交互恢复（TC-2607）。
+- [x] **AC6** `libra restore -p --source=HEAD^ -- c.txt` 以 `HEAD^` 为源交互恢复（TC-2608）。
+- [x] **AC7** `libra restore -p --source=side... -- c.txt` 以 `side` 与 `HEAD` 的 merge-base 为源交互恢复。
+- [x] **AC8** `libra restore -p --source=HEAD^ -- dir` 只对 `dir/` 下的变更文件提示（TC-2614）。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内三处 restore 文档已交付；`COMPATIBILITY.md` 与网站 `restore.en.md` 待协调者及发布点 `CSR-25` 收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F23：已提交 `a.txt`（20 行 `1`…`20`）与 `b.txt`=`b\n`；工作区 `a.txt` 第 3、17 行改为 `X3`、`X17`（2 个 hunk），`b.txt` 改为 `B\n`；`s` 场景另有已提交 `s.txt`（10 行 `1`…`10`），工作区改第 3、5 行（默认上下文下为 1 个可拆 hunk）；`e` 场景 `GIT_EDITOR` 为测试临时目录中的 `ed.sh`：`awk '{ if ($0=="+X3") print " X3"; else print }' "$1" > "$1.t" && mv "$1.t" "$1"`；`--source` 场景历史 C1（`c.txt`=`v1\n`、`dir/x.txt`=`x1\n`、`top.txt`=`t1\n`）→ C2=`HEAD`（三者改为 `v2`/`x2`/`t2`），另有自 C1 分出的分支 `side`（提交 C3 把 `c.txt` 改为 `s3\n`），工作区三者改为 `v3`/`x3`/`t3`；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具与同一 stdin/编辑器脚本，快照按第 6 项）
 - AC1 → V1：stdin `a\nn\n`；exit 0；`a.txt` 与 `b.txt` 字节等于 Git 期望（`a.txt` 回到已提交内容、`b.txt` 仍为 `B\n`）。
 - AC2 → V1：stdin `d\ny\n`；exit 0；`a.txt` 与 `b.txt` 字节等于 Git 期望（`a.txt` 保持运行前字节、`b.txt` 恢复为 `b\n`）。
@@ -503,10 +503,10 @@ PY
 - AC8 → V2：stdin `y\n`；exit 0；stdout 含 `dir/x.txt` 且不含 `top.txt`；`dir/x.txt` 与 `top.txt` 字节等于 Git 期望（`top.txt` 仍为 `t3\n`）。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_controls)'`（卡特有 `(new)`；覆盖 AC1–AC4；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_source)'`（卡特有 `(new)`；覆盖 AC5–AC8；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::restore_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_controls)'`（卡特有 `(new)`；覆盖 AC1–AC4；1/1 passed）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_source)'`（卡特有 `(new)`；覆盖 AC5–AC8；1/1 passed）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::restore_test::/)'`（全量通过；不计入 VER）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（全量通过；不计入 VER）
 **Full-suite trigger:** N/A（family child，由 `CSR-25` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** CSR-01, DEP-CSR-02, DEP-CSR-03, DEP-CSR-05, DEP-CSR-07, DEP-CSR-09
 **Deliverables:** N/A

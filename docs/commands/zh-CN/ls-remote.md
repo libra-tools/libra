@@ -16,6 +16,7 @@ libra ls-remote [OPTIONS] [<repository> [patterns...]]
 | `-t`, `--tags` | 只显示 `refs/tags/*` 标签引用 | `libra ls-remote --tags origin` |
 | `--refs` | 省略 `HEAD` 和以 `^{}` 结尾的 peeled 标签引用 | `libra ls-remote --refs origin` |
 | `--symref` | 在对应 OID 行之前打印 symbolic-ref 目标（如 `ref: refs/heads/main\tHEAD`）。远端通告的 `symref=` capability 优先；缺失 capability 时（尤其本地 Libra 源），使用与 fetch 相同的 HEAD OID / 分支 tip 解析器合成 `HEAD`。 | `libra ls-remote --symref origin` |
+| `--upload-pack <EXEC>` | 仅对本地路径或 `file://` 仓库用给定可执行程序代替内置 upload-pack（网络 URL 以退出码 129 拒绝） | `libra ls-remote --upload-pack=./helper /path/to/repo.git` |
 | `patterns...` | 匹配完整引用名或尾部路径组件；`*` 和 `?` 遵循 Git 风格 glob 行为，并且可以匹配 `/` | `libra ls-remote origin main 'refs/heads/*'` |
 
 ## 人类可读输出
@@ -85,6 +86,7 @@ HTTP(S) 发现也可在本地 Libra 仓库外执行：没有仓库配置时使�
 | 仓库/配置读取失败 | `LBR-IO-001` | 128 | -- |
 | 找不到具名远程、URL 无效或不受支持，或 ref pattern 无效 | `LBR-CLI-003` | 129 | 使用 `libra remote -v` 检查已配置的远程 |
 | 不支持的排序键 | `LBR-CLI-002` | 129 | 使用 `--sort=refname` 或 `--sort=version:refname` |
+| 网络 URL 使用 `--upload-pack` | `LBR-CLI-002` | 129 | `--upload-pack` 仅支持本地路径或 `file://` 仓库 |
 | 其它远端认证或授权拒绝 | `LBR-AUTH-002` | 128 | 检查 SSH key / HTTP 凭据与仓库权限 |
 | discovery 期间 SSH 公钥拒绝 | `LBR-AUTH-002` | 128 | 检查实际选择的密钥、SSH agent 与仓库权限；参阅 [SSH 设置指南](https://libra.tools/en/docs/getting-started/ssh) |
 | 网络或传输失败 | `LBR-NET-001` | 128 | 检查远程 URL 与网络连接 |
@@ -100,6 +102,9 @@ HTTP(S) 发现也可在本地 Libra 仓库外执行：没有仓库配置时使�
 - `ls-remote` 只执行协议发现（对本地 Git 仓库等价于 `git-upload-pack --advertise-refs`）。
 - 它不会写入对象、远程跟踪引用、配置或工作树文件。
 - `--heads` 和 `--tags` 可以组合使用，以同时显示分支和标签引用，同时排除 `HEAD`。
+- `--upload-pack=<program>` 仅对本地路径或 `file://` 仓库生效（网络 URL 以 `LBR-CLI-002` 退出 `129`）。Libra 直接以参数向量 `[<program>, <绝对仓库路径>]` 启动程序，不经 shell（与 Git 经 shell 执行 `<prog> '<path>'` 不同），并先向子进程 stdin 写入 `0000` flush 且关闭 stdin 再读取广告（与 Git 读完广告再写 flush 的顺序不同）；广告上限 16 MiB（`16777216` 字节），超限或坏 pkt-line 以 `LBR-NET-002` 退出 `128`。
+
+upload-pack is a program path plus the resolved repository, not a shell command
 
 ## 畸形 HTTP(S) discovery 响应
 

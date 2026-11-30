@@ -2501,14 +2501,27 @@ impl ClientStorage {
                                 storage_dir.display()
                             )
                         })?;
-                let expected_oid_len = match crate::internal::config::ConfigKv::get_with_store(
+                let object_format = crate::internal::config::ConfigKv::get_with_store(
                     &*config_store,
                     "core.objectformat",
                 )
                 .await
-                {
-                    Ok(Some(entry)) if entry.value.eq_ignore_ascii_case("sha256") => 64,
-                    _ => 40,
+                .map_err(|error| {
+                    format!("failed to read core.objectformat for object-index repair: {error}")
+                })?
+                .map(|entry| entry.value)
+                .unwrap_or_else(|| "sha1".to_string());
+                let kind = crate::internal::object_format::parse_config_value(object_format.trim())
+                    .map_err(|_| {
+                        format!(
+                            "unsupported core.objectformat '{object_format}' while validating object-index repair markers"
+                        )
+                    })?;
+                let expected_oid_len = match kind {
+                    git_internal::hash::HashKind::Sha1 => 40,
+                    git_internal::hash::HashKind::Sha256 | git_internal::hash::HashKind::Blake3 => {
+                        64
+                    }
                 };
                 let load_path = db_path.clone();
                 let page = tokio::task::spawn_blocking(move || {
@@ -4042,6 +4055,12 @@ fn detect_config_backend_for_path(
             }
         }
         DatabaseRole::GlobalConfig | DatabaseRole::SystemConfig => {
+            let is_standard_name = db_path.file_name().is_some_and(|name| {
+                name == crate::storage::CONFIG_SQLITE_FILE_NAME || name == CONFIG_REDB_FILE_NAME
+            });
+            if !is_standard_name {
+                return StorageBackendKind::Sqlite;
+            }
             match inspect_config_scope_authority(parent, role) {
                 Ok(ConfigScopeAuthority::Manifest { manifest, .. }) => manifest.backend,
                 Ok(ConfigScopeAuthority::UnmanifestedRedb { .. }) => StorageBackendKind::Redb,
@@ -5296,7 +5315,9 @@ mod tests {
             pack::{encode::PackEncoder, entry::Entry},
         },
     };
-    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+    #[cfg(feature = "storage-sqlite")]
+    use sea_orm::{ActiveModelTrait, Set};
+    use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
     use serial_test::serial;
     use tempfile::tempdir;
     use tokio::sync::mpsc;
@@ -5306,12 +5327,10 @@ mod tests {
         acquire_index_repair_lock, parse_commit_header_refs, remove_object_index_rows_with_conn,
         resolve_env_sync, update_object_index, update_object_index_once,
     };
+    #[cfg(feature = "storage-sqlite")]
+    use crate::internal::model::reference;
     use crate::{
-        internal::{
-            config::ConfigKv,
-            db,
-            model::{object_index, reference},
-        },
+        internal::{config::ConfigKv, db, model::object_index},
         utils::{
             object_ext::BlobExt,
             storage::Storage,
@@ -6479,6 +6498,7 @@ mod tests {
     /// hash, navigation like `main~1` must surface a fatal error rather than
     /// silently returning an empty match list. This protects users from acting on
     /// stale or corrupt references without realising it.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn test_search_result_surfaces_corrupt_branch_storage() {
@@ -6816,15 +6836,39 @@ mod tests {
         );
         ClientStorage::wait_for_background_tasks();
 
-        let db_conn = db::get_db_conn_instance().await;
-        assert_eq!(
-            object_index::Entity::find()
-                .filter(object_index::Column::OId.eq(oid))
-                .count(&db_conn)
-                .await
-                .expect("count object-index rows after legacy save retry"),
-            1
-        );
+        match crate::storage::runtime::detect_current_repo_backend()
+            .expect("detect repository backend")
+        {
+            crate::storage::StorageBackendKind::Redb => {
+                let repo_id = ConfigKv::get("libra.repoid")
+                    .await
+                    .expect("read repo id")
+                    .expect("repo id present")
+                    .value;
+                let git_store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .expect("open redb git store");
+                assert!(
+                    git_store
+                        .get_object_index(&repo_id, &oid)
+                        .await
+                        .expect("read object-index row after legacy save retry")
+                        .is_some(),
+                    "object-index row should exist after legacy save retry"
+                );
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = db::get_db_conn_instance().await;
+                assert_eq!(
+                    object_index::Entity::find()
+                        .filter(object_index::Column::OId.eq(oid))
+                        .count(&db_conn)
+                        .await
+                        .expect("count object-index rows after legacy save retry"),
+                    1
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -7973,6 +8017,7 @@ mod tests {
 
     /// B3-14: object-index repair OID width follows stored `core.objectformat`
     /// via `object_format::parse_config_value` (blake3 → 64; unknown fail-closed).
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn object_index_repair_uses_stored_object_format() {
@@ -8059,8 +8104,18 @@ mod tests {
         assert!(display.contains(error.variable()));
     }
 
+    fn active_repository_database_path(repo: &std::path::Path) -> PathBuf {
+        let storage_dir = repo.join(".libra");
+        #[cfg(feature = "storage-redb")]
+        if crate::storage::runtime::has_redb_storage_markers(&storage_dir) {
+            return crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
+                .expect("resolve redb repository database");
+        }
+        storage_dir.join(crate::utils::util::DATABASE)
+    }
+
     fn break_repository_database(repo: &std::path::Path) {
-        let db = repo.join(".libra").join(crate::utils::util::DATABASE);
+        let db = active_repository_database_path(repo);
         if db.exists() {
             fs::remove_file(&db).expect("remove repository database");
         }
@@ -8209,16 +8264,16 @@ mod tests {
         let _env = isolate_storage_env();
         let repo = tempdir().expect("temp");
         setup_with_new_libra_in(repo.path()).await;
-        let db = repo
-            .path()
-            .join(".libra")
-            .join(crate::utils::util::DATABASE);
+        let _cwd = ChangeDirGuard::new(repo.path());
+        ConfigKv::unset("libra.repoid")
+            .await
+            .expect("clear seeded repo id so storage resolution must write a new uuid");
+        let db = active_repository_database_path(repo.path());
         let before = fs::read(&db).expect("read database");
         let mut permissions = fs::metadata(&db).expect("metadata").permissions();
         use std::os::unix::fs::PermissionsExt;
         permissions.set_mode(0o444);
         fs::set_permissions(&db, permissions.clone()).expect("chmod");
-        let _cwd = ChangeDirGuard::new(repo.path());
         let _global = ScopedEnvVar::set(
             "LIBRA_CONFIG_GLOBAL_DB",
             repo.path().join("missing-global.db"),
@@ -8240,11 +8295,17 @@ mod tests {
         let _env = isolate_storage_env();
         let root = tempdir().expect("temp");
         setup_with_new_libra_in(root.path()).await;
-        let db = root
-            .path()
-            .join(".libra")
-            .join(crate::utils::util::DATABASE);
+        let storage_dir = root.path().join(".libra");
+        let db = active_repository_database_path(root.path());
         fs::remove_file(&db).expect("remove database");
+        let manifest = storage_dir.join(crate::storage::manifest::STORAGE_FORMAT_MANIFEST_FILE);
+        if manifest.exists() {
+            fs::remove_file(&manifest).expect("remove storage manifest");
+        }
+        let redb_dir = storage_dir.join(crate::storage::manifest::REDB_SUBDIR);
+        if redb_dir.exists() {
+            fs::remove_dir_all(&redb_dir).expect("remove redb dir");
+        }
         let _cwd = ChangeDirGuard::new(root.path());
         let _global = ScopedEnvVar::set(
             "LIBRA_CONFIG_GLOBAL_DB",
@@ -8256,6 +8317,7 @@ mod tests {
             "confirmed missing database is local-prefix absence, not a read error",
         );
         assert!(!db.exists());
+        assert!(!storage_dir.join(crate::utils::util::DATABASE).exists());
     }
 
     #[tokio::test]
@@ -8989,10 +9051,7 @@ mod tests {
         let _env = isolate_storage_env();
         let repo = tempdir().expect("temp");
         setup_with_new_libra_in(repo.path()).await;
-        let database = repo
-            .path()
-            .join(".libra")
-            .join(crate::utils::util::DATABASE);
+        let database = active_repository_database_path(repo.path());
         let saved = fs::read(&database).expect("save repository database");
         break_repository_database(repo.path());
         let _cwd = ChangeDirGuard::new(repo.path());
@@ -9070,6 +9129,7 @@ mod tests {
     /// dedicated OS thread and runtime, so no test worker can strand the pooled
     /// connection, until `release_when` reports true (or 30 s pass); then rolls
     /// back and writes the `released` marker. Returns once the lock is held.
+    #[cfg(feature = "storage-sqlite")]
     fn hold_repository_write_lock(
         repo: &std::path::Path,
         mut release_when: impl FnMut() -> bool + Send + 'static,
@@ -9118,6 +9178,7 @@ mod tests {
     /// Runs `storage_config_busy_probe` as its own process in `repo`, so the
     /// held repository, the process-wide wait budget and the cwd stay out of
     /// every other test in this binary.
+    #[cfg(feature = "storage-sqlite")]
     fn spawn_busy_probe(repo: &std::path::Path, mode: &str) -> std::process::Output {
         let home = repo.join("probe-home");
         fs::create_dir_all(&home).expect("probe home");
@@ -9141,6 +9202,7 @@ mod tests {
         command.output().expect("spawn the busy probe")
     }
 
+    #[cfg(feature = "storage-sqlite")]
     fn assert_busy_probe_passed(output: &std::process::Output) {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -9151,6 +9213,7 @@ mod tests {
     }
 
     /// Child side of the FIX-LTR-08 busy-lock cases; does nothing in a normal run.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[ignore]
     fn storage_config_busy_probe() {
@@ -9234,6 +9297,7 @@ mod tests {
 
     /// FIX-LTR-08: another process holding the repository database briefly is
     /// waited out instead of failing closed at the first 200 ms busy timeout.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn storage_config_busy_repository_lock_is_waited_out() {
@@ -9266,6 +9330,7 @@ mod tests {
     /// FIX-LTR-08: a lock that outlasts the process-wide budget still fails
     /// closed as before; once the budget is spent the next read gets a single
     /// attempt, and the released database resolves again.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn storage_config_busy_repository_lock_past_budget_fails_closed() {

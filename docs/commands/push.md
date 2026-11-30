@@ -131,7 +131,7 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 
 | Flag / Argument | Description | Example |
 |-----------------|-------------|---------|
-| `<repository>` | Remote name or local repository path/URL (including an unconfigured bare name that exists on disk). Required when `<refspec>`, `--tags`, or `--mirror` is used. | `libra push origin main` |
+| `<repository>` | Remote name or local repository path/URL (including an unconfigured bare name that exists on disk). May be omitted with `--all`/`--branches` (falls back to `branch.<current>.remote`); omitting it with `<refspec>`, `--tags`, or `--mirror` fails with `repository is required when specifying refspecs, --tags, or --mirror` (`LBR-CLI-002`). | `libra push origin main` |
 | `<refspec>...` | Local ref, `<src>:<dst>` mapping, or `:<dst>` deletion. Multiple values are sent as one update set. | `libra push origin main feature:release` |
 | `-u`, `--set-upstream` | Set the upstream tracking branch after a successful single branch push. | `libra push -u origin feature-x` |
 | `-f`, `--force` | Allow non-fast-forward updates that overwrite remote history. | `libra push --force origin main` |
@@ -143,6 +143,7 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 | `--no-progress` | Suppress the progress meter (the "Compressing objects" / "Writing objects" reporters) on stderr, matching `git push --no-progress`. | `libra push --no-progress origin main` |
 | `--porcelain` | Machine-readable output: a `To <url>` header then `<flag>\t<from>:<to>\t<summary>` per ref. Conflicts with `--json`/`--machine`. | `libra push --porcelain origin main` |
 | `-n`, `--dry-run` | Perform negotiation and object collection but skip the actual upload. Reports what would be pushed. | `libra push --dry-run` |
+| `--all`, `--branches` | Push all local branches under `refs/heads/*` to same-named remote branches (sorted by refname, excluding tags). May omit `<repository>` to use `branch.<current>.remote`. Conflicts with `--delete`, `--tags`, `--mirror`, and explicit refspecs. Repeatable (`--all --branches` is equivalent to `--all`). | `libra push --all origin` |
 | `--tags` | Push all local `refs/tags/*` refs. Existing identical remote tags are skipped. | `libra push --tags origin` |
 | `--mirror` | Mirror local `refs/heads/*` and `refs/tags/*` to the remote, deleting remote-only branch/tag refs. Use with `--dry-run` to preview. | `libra push --mirror --dry-run origin` |
 | `--json` | Emit structured JSON envelope to stdout (global flag). | `libra push --json` |
@@ -163,6 +164,7 @@ libra push --dry-run
 libra push origin local_branch:release
 libra push origin main feature:release
 libra push origin :stale-branch
+libra push --all origin
 libra push origin refs/tags/v1.0:refs/tags/v1.0
 libra push --tags origin
 libra push --mirror --dry-run origin
@@ -482,10 +484,21 @@ Git allows `git push origin` (push current branch to same-named remote branch) a
 `repository` and `refspec` as independent optional arguments with complex defaulting rules
 (`push.default`, `remote.pushDefault`, branch tracking config). This flexibility is a
 well-known source of accidental pushes to the wrong branch. Libra takes a deliberately
-restrictive stance: when you name a remote you must also name the ref. The bare
-`libra push` form (no arguments) uses the tracking configuration, which is unambiguous.
+restrictive stance: when you name a remote you must also name the ref — unless you explicitly
+pass a ref-set selector (`--all`/`--branches`, `--tags`, or `--mirror`) or configure
+`remote.<name>.push`. The bare `libra push` form (no arguments) and `libra push --all`
+use the tracking configuration (`branch.<current>.remote`), which is unambiguous.
 This eliminates an entire class of "I accidentally pushed to production" mistakes without
 reducing the expressiveness of the command for scripted or agent-driven workflows.
+
+Note on `--all`/`--branches` differences from Git: Libra validates all branch updates before
+sending (pre-send all-or-nothing: any non-fast-forward branch rejects the entire push with
+`LBR-CONFLICT-002` and exit 128 without writing other branches, whereas Git pushes fast-forward
+branches and exits 1). If a failure occurs *after* sending starts (for example, mid-way through
+committing refs on a local Git target), already-committed target refs are not rolled back —
+re-running `libra push --all` converges the target refs, and for a configured remote you can
+refresh local tracking refs with `libra fetch <remote> +refs/heads/<branch>:refs/remotes/<remote>/<branch>`.
+Additionally, `libra push --all` still refuses a detached `HEAD` (`LBR-REPO-003`), unlike Git.
 
 ### Pushing to a local repository
 
@@ -546,6 +559,7 @@ trigger a fuzzy match suggestion via edit distance.
 | No remote configured | `LBR-REPO-003` | 128 | "use 'libra remote add' to configure a remote" |
 | Remote not found (including an unconfigured bare name that does not exist on disk; Git exits 128 `does not appear to be a git repository`) | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + fuzzy "did you mean?" |
 | Invalid refspec | `LBR-CLI-002` | 129 | "use '\<name>' or '\<src>:\<dst>'" |
+| `--all`/`--branches` combined with `--delete`, `--tags`, `--mirror`, or refspecs (Git exits 128) | `LBR-CLI-002` | 129 | -- |
 | Source ref not found | `LBR-CLI-003` | 129 | "verify the local branch/ref exists" |
 | Delete target does not exist on remote | `LBR-CLI-003` | 129 | "check the remote's refs with 'libra ls-remote \<remote>'" |
 | Ambiguous delete target | `LBR-CLI-003` | 129 | "qualify the target as refs/heads/\<name> or refs/tags/\<name>" |

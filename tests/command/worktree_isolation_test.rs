@@ -12,9 +12,11 @@
 
 use std::fs;
 
+#[cfg(feature = "storage-sqlite")]
+use super::historical_schema;
 use super::{
-    LimitedChild, assert_cli_success, base_libra_command, historical_schema, parse_json_stdout,
-    run_libra_command, run_libra_command_with_stdin, run_libra_command_with_stdin_and_env,
+    LimitedChild, assert_cli_success, base_libra_command, parse_json_stdout, run_libra_command,
+    run_libra_command_with_stdin, run_libra_command_with_stdin_and_env,
 };
 
 /// A committed repo (a.txt @ c1) with a `feature` branch. Returns its dir.
@@ -575,6 +577,7 @@ fn a_linked_held_autostash_and_unmerged_stages_survive_gc() {
 /// recovery re-pointing HEAD at a missing object. This plants exactly that
 /// journal (dead command, otherwise-unanchored commit) and proves two aged
 /// gc passes keep the commit — and that a corrupt journal fails closed.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn stash_branch_journal_oids_survive_gc() {
     let repo = repo_with_feature();
@@ -733,6 +736,7 @@ fn a_corrupt_sidecar_root_fails_the_prune_closed() {
 /// W2 r6 #2: a journaled branch whose tip MOVED is kept — it carries the
 /// user's commits now — and recovery SAYS so instead of silently retaining a
 /// branch that would later look like corruption.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn recovery_keeps_and_reports_a_journaled_branch_the_user_committed_to() {
     let repo = repo_with_feature();
@@ -1116,6 +1120,7 @@ fn a_foreign_marked_autostash_is_refused_in_a_linked_worktree() {
 /// §C.10: an interrupted `stash branch` rollback is completed from its
 /// journal by the next stash invocation — HEAD restored, the branch deleted
 /// tip-conditionally, the journal removed, the working tree untouched.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn an_interrupted_stash_branch_rollback_completes_from_the_journal() {
     let repo = repo_with_feature();
@@ -4330,6 +4335,7 @@ fn bisect_reset_does_not_steal_branch_attached_elsewhere() {
 /// just the scope gc runs from. A commit anchored ONLY by a (foreign-scope)
 /// `rebase_state` row must survive `gc`; once the row is gone, the same
 /// commit is pruned (proving the positive case was not vacuous).
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn sequencer_state_rows_are_gc_roots_across_scopes() {
     let repo = repo_with_feature();
@@ -4497,6 +4503,7 @@ fn sequencer_state_rows_are_gc_roots_across_scopes() {
 /// row. Repack walks and rewrites the object store on its own path — a root
 /// registered for one and not the other loses the commit a stopped rebase
 /// needs to continue, which is unrecoverable for the worktree that stopped.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn rebase_stopped_sha_survives_incremental_repack() {
     let repo = repo_with_feature();
@@ -4575,6 +4582,7 @@ fn rebase_stopped_sha_survives_incremental_repack() {
 /// committed and visible — while the second claims in a different worktree, and
 /// the database is inspected to show two `running` rows with distinct
 /// `worktree_id`s. A repository-wide slot makes the second claim fail.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn concurrent_control_slots_are_held_per_worktree() {
     let repo = repo_with_feature();
@@ -4692,6 +4700,7 @@ fn concurrent_control_slots_are_held_per_worktree() {
 
 /// Query a repository database through python3's bundled sqlite3 module,
 /// returning the first column of each row.
+#[cfg(feature = "storage-sqlite")]
 fn sqlite_query(db: &std::path::Path, sql: &str) -> Vec<String> {
     let out = std::process::Command::new("python3")
         .arg("-c")
@@ -4712,6 +4721,7 @@ fn sqlite_query(db: &std::path::Path, sql: &str) -> Vec<String> {
 }
 
 /// Query without waiting on a concurrent writer so polling stays bounded.
+#[cfg(feature = "storage-sqlite")]
 fn sqlite_query_no_wait(db: &std::path::Path, sql: &str) -> Result<Vec<String>, String> {
     let out = std::process::Command::new("python3")
         .arg("-c")
@@ -5063,6 +5073,7 @@ fn legacy_rebase_merge_dir_not_auto_adopted_by_linked() {
 /// §C.12 named regression `cherry_pick_todo_commits_survive_gc`: the commits
 /// still queued in a scoped cherry-pick's todo are reachability roots. Pruning
 /// one leaves a sequence that cannot be continued and cannot be aborted back.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn cherry_pick_todo_commits_survive_gc() {
     let repo = repo_with_feature();
@@ -5091,6 +5102,7 @@ fn cherry_pick_todo_commits_survive_gc() {
 /// §C.12 named regression `bisect_state_oids_survive_gc`: the same, for the
 /// OIDs a bisect session holds. Losing `orig_head` means `bisect reset` cannot
 /// put the user back where they started.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn bisect_state_oids_survive_gc() {
     let repo = repo_with_feature();
@@ -5183,6 +5195,7 @@ fn run_in_pty(args: &[&str], cwd: &std::path::Path, extra_env: &[(&str, &str)]) 
 
 /// A commit on a deleted branch: reachable from nothing once the reflog is
 /// cleared, so whatever keeps it alive is exactly the root under test.
+#[cfg(feature = "storage-sqlite")]
 fn orphan_commit(main: &std::path::Path, label: &str) -> String {
     assert_cli_success(
         &run_libra_command(&["switch", "-c", label], main),
@@ -5206,6 +5219,7 @@ fn orphan_commit(main: &std::path::Path, label: &str) -> String {
 /// Run SQL against a repository's database through python3's bundled sqlite3
 /// module — `sqlite3(1)` is not installed here, and gating on it made an
 /// earlier test silently skip.
+#[cfg(feature = "storage-sqlite")]
 fn repo_sqlite(main: &std::path::Path) -> impl Fn(&str) + '_ {
     move |sql: &str| {
         let db = main.join(".libra/libra.db");
@@ -5452,6 +5466,7 @@ fn remove_gcs_private_head_rows() {
 /// (the directory still holds the user's state); only `--delete-dir` (and
 /// prune of a missing path) purges them. The add-time strict sweep still
 /// guarantees a fresh re-add never inherits stale rows.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 #[serial_test::serial(cwd)]
 fn worktree_remove_keep_dir_preserves_or_tombstones_scope() {
@@ -5857,6 +5872,7 @@ fn registry_mutators_serialize_on_worktrees_lock() {
 /// behind (planted here directly) must never be inherited by a new
 /// worktree at the same path: its sparse view starts disabled/empty and
 /// its layer registry starts empty.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 #[serial_test::serial(cwd)]
 fn worktree_add_sweeps_stale_scope_rows() {
@@ -5935,6 +5951,7 @@ fn worktree_add_sweeps_stale_scope_rows() {
 /// keeps the ownership rows — the retained `.libra` still operates as a
 /// repository, so the still-materialized overlay files must stay
 /// un-stageable (never-enters-commit).
+#[cfg(feature = "storage-sqlite")]
 #[test]
 #[serial_test::serial(cwd)]
 fn worktree_remove_purges_layer_scope_rows() {
@@ -6529,6 +6546,7 @@ fn worktree_repair_path_refuses_main_and_unregistered() {
 /// BEFORE any `worktrees.json` read or rewrite. A repo whose database predates
 /// the marker gains it from a plain `worktree list`, so an old binary is
 /// refused at connect time no matter which command first touches the v2 file.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn worktree_commands_apply_capability_marker_before_registry_io() {
     use sea_orm::{ConnectionTrait, Statement};
@@ -6584,6 +6602,7 @@ async fn worktree_commands_apply_capability_marker_before_registry_io() {
 /// chosen entry, records the SQL lifecycle mirror (the down-migration
 /// guard's only view), and clears both the mutation refusal and doctor's
 /// collision finding.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn resolve_identity_detaches_one_claimant_and_mirrors_the_lifecycle() {
     let dir = repo_with_feature();
@@ -6887,6 +6906,7 @@ fn resolve_identity_detaches_one_claimant_and_mirrors_the_lifecycle() {
 /// (capability marker round-trip + marker-before-registry-IO ordering) is
 /// pinned in `db_migration_test.rs` and
 /// `worktree_commands_apply_capability_marker_before_registry_io`.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn registry_v2_old_binary_refuses_before_rewrite() {
     let dir = repo_with_feature();
@@ -6950,6 +6970,7 @@ fn registry_v2_old_binary_refuses_before_rewrite() {
 /// linked worktree refuses `worktree remove`; letting it EXPIRE really
 /// unblocks (the refusal hint promises it); and a worktree with NO lease —
 /// the human path — was never affected.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn remove_is_lease_gated_and_expiry_unblocks() {
     let dir = repo_with_feature();
@@ -7646,6 +7667,7 @@ fn reattach_refuses_identity_mismatch() {
 /// simulated by planting the journal row and deleting the directory by
 /// hand — is completed by `worktree repair`: scoped rows purged, entry
 /// dropped, journal resolved.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn worktree_remove_delete_crash_repair() {
     use sea_orm::{ConnectionTrait, Database, Statement};
@@ -7806,6 +7828,7 @@ fn nix_effective_root() -> bool {
 /// `worktree remove --delete-dir --path .` run from INSIDE the target: the command
 /// must move its own cwd out before deleting, complete cleanly, and leave
 /// no journal/lifecycle residue.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn remove_delete_dir_dot_from_inside_worktree() {
     use sea_orm::{ConnectionTrait, Database, Statement};
@@ -7865,6 +7888,7 @@ async fn remove_delete_dir_dot_from_inside_worktree() {
 /// present (destination recreated by someone else) or BOTH missing, repair
 /// must KEEP the journal row and report — resolving would abandon a
 /// registry pointing at an unrelated directory.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn move_crash_ambiguous_states_keep_journal() {
     use sea_orm::{ConnectionTrait, Database, Statement};
@@ -7992,6 +8016,7 @@ async fn move_crash_ambiguous_states_keep_journal() {
 /// worktree X must never rename X's directory onto a path now occupied by
 /// a DIFFERENT registry entry (here: a tombstone Y at the old destination).
 /// The row is kept and nothing moves.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn move_crash_recovery_never_adopts_foreign_destination_entry() {
     use sea_orm::{ConnectionTrait, Database, Statement};
@@ -8099,6 +8124,7 @@ async fn move_crash_recovery_never_adopts_foreign_destination_entry() {
 /// path (linked ids are deterministic, so a delete/re-add/re-detach cycle
 /// reuses the id): repair rolls the stale intent back, the entry stays
 /// frozen, and the marker survives.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn stale_reattach_journal_does_not_unfreeze_later_detach() {
     use sea_orm::{ConnectionTrait, Database, Statement};
@@ -8573,6 +8599,7 @@ fn concurrent_add_same_new_branch_single_winner() {
 /// Crash window between `-b` branch creation and publication (§C.7): the
 /// add journal carries the branch identity, so repair rolls the branch
 /// back tip-conditionally — and REFUSES to delete it once the tip moved.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn interrupted_add_new_branch_crash_repair() {
     use sea_orm::{ConnectionTrait, Database, Statement};
@@ -9269,7 +9296,7 @@ fn legacy_layout_unmerged_index_refused_before_rename() {
 /// §C.6.2 crash matrix: repair converges from each journaled crash window
 /// by IDENTITY (symlink target, journal-stamped marker) — pre-backup rolls
 /// back, between-renames rolls forward, installed finishes.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "storage-sqlite"))]
 #[tokio::test]
 async fn layout_migration_crash_matrix() {
     use sea_orm::{ConnectionTrait, Database, Statement};
@@ -9815,6 +9842,7 @@ fn worktree_doctor_reports_scope_diagnostics_without_repairing() {
 /// The fixture is initialized from bootstrap through 2026073101. Its complete
 /// historical receipts and physical schema leave the later migrations pending,
 /// including forward-only changes that cannot be undone from the current tip.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn worktree_doctor_does_not_upgrade_a_behind_schema_repository() {
     // Given a real historical repository with later migrations still pending.
@@ -9864,6 +9892,7 @@ async fn worktree_doctor_does_not_upgrade_a_behind_schema_repository() {
 
 /// The highest version recorded in `schema_versions` — what the runner
 /// compares against to decide what is pending.
+#[cfg(feature = "storage-sqlite")]
 fn sqlite_max_schema_version(db: &std::path::Path) -> i64 {
     let out = std::process::Command::new("python3")
         .arg("-c")
@@ -9882,6 +9911,7 @@ fn sqlite_max_schema_version(db: &std::path::Path) -> i64 {
 
 /// Run statements against a repository database without pulling an async
 /// runtime into a synchronous test.
+#[cfg(feature = "storage-sqlite")]
 fn sqlite_exec(db: &std::path::Path, statements: &[&str]) -> bool {
     let script = statements
         .iter()
@@ -10142,6 +10172,7 @@ fn seam_branch_tip_collision_reports_a_conflict_not_a_write_fault() {
 /// named for: two sequencer states alive at once, each read and cleared by its
 /// own worktree. A single shared row would satisfy the old test and fail this
 /// one.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn two_linked_rebases_keep_independent_todo_and_abort() {
     let repo = repo_with_feature();
@@ -10726,6 +10757,7 @@ fn ambiguous_legacy_refusal_names_rebase_apply() {
 /// return HEAD there. If a rebase or cherry-pick could start in between, that
 /// reset would move HEAD away from the new work — so "completed" is not
 /// "finished with the scope".
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn a_converged_bisect_still_blocks_a_sequence_until_reset() {
     let repo = repo_with_feature();

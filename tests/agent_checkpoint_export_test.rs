@@ -908,7 +908,7 @@ async fn inflight_marker_lifecycle_and_expiry() {
 /// v1 fallback (manifest-less export/transcript) is the reader slice's job;
 /// this guard pins that a legacy catalog row remains readable without exposing
 /// its metadata blob through default show output.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "storage-sqlite"))]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn v1_fixture_checkpoint_remains_readable_via_checkpoint_show() {

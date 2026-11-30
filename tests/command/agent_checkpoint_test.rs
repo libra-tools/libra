@@ -1,5 +1,7 @@
 //! Integration coverage for `libra agent checkpoint` mutation paths.
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::{fs, path::Path, time::Duration};
 
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Statement, Value};

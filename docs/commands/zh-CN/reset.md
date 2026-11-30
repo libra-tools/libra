@@ -18,7 +18,7 @@ libra reset [<target>] --pathspec-from-file=<file> [--pathspec-file-nul]
 
 - **`--soft`**：只移动 HEAD。索引和工作树保持不变，因此旧 HEAD 和目标之间的所有差异都会表现为已暂存更改。适合 squash commits。
 - **`--mixed`**（默认）：移动 HEAD 并重置索引。工作树保持不变，因此更改表现为未暂存修改。适合取消暂存文件。
-- **`--hard`**：移动 HEAD、重置索引并恢复工作树。所有未提交更改都会被丢弃。适合完全回到已知状态。
+- **`--hard`**：移动 HEAD、重置索引并恢复工作树。所有未提交更改都会被丢弃；当前索引中存在未合并条目（stage 1–3，例如 modify/delete 冲突）且目标树不含该路径时，工作区中对应文件也会一并删除，不再残留为 untracked（gitlink `160000` 条目仍保持排除）。适合完全回到已知状态。
 - **`--merge`**：重置 HEAD/index，只更新可安全替换的路径并保留 unstaged 变更；若 target/index 变化会覆盖 unstaged 路径，则在写入前拒绝。
 - **`--keep`**：重置 HEAD/index，但 target 与旧 HEAD 不同的路径只要存在 staged 或 unstaged 本地变更就拒绝；不受影响路径的本地变更会保留。
 
@@ -38,6 +38,14 @@ libra reset [<target>] --pathspec-from-file=<file> [--pathspec-file-nul]
 
 带 pathspec 的 reset 会把 intent-to-add 条目（`libra add -N`）从索引中移除，
 工作树文件回到未跟踪状态，与 Git 的 `reset <path>` 一致；`libra restore --staged` 同理。
+
+### 裸仓库
+
+在裸仓库（`core.bare=true`）中仅允许 `--soft`：
+
+- `--hard`、`--merge`、`--keep` 在任何写入之前以 `fatal: this operation must be run in a work tree`（`LBR-REPO-003`，退出码 128，与 Git 一致）拒绝。
+- `--mixed`、无模式以及 pathspec 形式以 `fatal: mixed reset is not allowed in a bare repository`（`LBR-REPO-003`，退出码 128，与 Git 一致）拒绝。
+- `core.bare` 无法解析为布尔值时 fail-closed 报 `LBR-CLI-002`（退出码 129；Git 为 128）；读取失败时报 `LBR-IO-001`（退出码 128）。目标解析错误与 pathspec 模式冲突先于裸仓库检查报告，与 Git 一致。
 
 ## 选项
 
@@ -243,6 +251,10 @@ Mixed 模式是最安全的通用 reset：它取消暂存更改但不丢弃工�
 | `--merge`/`--keep` 与 pathspec 组合 | `LBR-CLI-002` | "--merge/--keep operate on the whole tree; omit pathspecs or use --mixed for specific paths." |
 | `--merge`/`--keep` 会覆盖本地变更 | `LBR-CONFLICT-002` | "commit or stash the local changes, then retry the reset." |
 | Pathspec 不匹配 | `LBR-CLI-003` | "check the path and try again." |
+| 裸仓库中运行 `--hard`/`--merge`/`--keep`（`this operation must be run in a work tree`） | `LBR-REPO-003` | --（退出码 128，与 Git 一致） |
+| 裸仓库中运行 `--mixed`、无模式或 pathspec 形式（`mixed reset is not allowed in a bare repository`） | `LBR-REPO-003` | --（退出码 128，与 Git 一致） |
+| `core.bare` 无法解析为布尔值 | `LBR-CLI-002` | --（退出码 129；Git 为 128） |
+| 读取 `core.bare` 配置失败 | `LBR-IO-001` | --（退出码 128） |
 | 回滚失败 | （主错误码） | （主提示） |
 
 Reset 在输出结果后将恢复及清理 warning 写入 stderr，`--json` 和 `--machine` 也如此。成功 JSON schema 不变；指定 `--exit-code-on-warning` 时，有此类 warning 会返回 9，即使 reset 本身已经完成。仅有未合并索引、没有停止的 pick/revert 时，不产生序列恢复 warning。

@@ -1396,3 +1396,341 @@ fn commit_cleanup_whitespace_and_comment_char() {
         "AC6 MSG mismatch"
     );
 }
+
+/// CS-14a AC1–AC5 (#982): `--cleanup=scissors` / `commit.cleanup=scissors` with
+/// `core.commentChar=;`:
+/// - Editor template includes `; ------------------------ >8 ------------------------`.
+/// - Editor commits truncate at cut-line and preserve `; keep` above it.
+/// - Non-editor commits (`-F`, `--no-edit` with `MERGE_MSG`) degrade to whitespace
+///   and retain the cut-line and everything below it.
+///
+/// Expected MSG byte constants measured with upstream Git 2.56.0 (matching pinned
+/// `6de20f6092`) via:
+/// - AC2/AC3: `git -c core.commentChar=';' commit --cleanup=scissors` with editor
+///   inserting `headline\n\n; keep\n` above cut-line and `\ndrop\n` below -> `"headline\n\n; keep"`
+/// - AC4: `git -c core.commentChar=';' commit -F <msg> --cleanup=scissors` ->
+///   `"body\n; ------------------------ >8 ------------------------\ntail"`
+/// - AC5: `git -c core.commentChar=';' -c commit.cleanup=scissors commit --no-edit`
+///   with `MERGE_MSG` containing `Merge branch 'x'`, blank line, cut-line, and
+///   `; Conflicts:\n;\ta` ->
+///   `"Merge branch 'x'\n\n; ------------------------ >8 ------------------------\n; Conflicts:\n;\ta"`
+#[cfg(unix)]
+#[test]
+fn commit_cleanup_scissors_editor_and_no_edit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CUT_LINE: &str = "; ------------------------ >8 ------------------------";
+    const EXPECTED_AC2_AC3: &str = "headline\n\n; keep";
+    const EXPECTED_AC4: &str = "body\n; ------------------------ >8 ------------------------\ntail";
+    const EXPECTED_AC5: &str = "Merge branch 'x'\n\n; ------------------------ >8 ------------------------\n; Conflicts:\n;\ta";
+
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    let global_db = temp.path().join("global.db");
+    let system_db = temp.path().join("system.db");
+    fs::create_dir_all(&home).unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+
+    let home_s = home.to_string_lossy().into_owned();
+    let global_s = global_db.to_string_lossy().into_owned();
+    let system_s = system_db.to_string_lossy().into_owned();
+    let base_env: Vec<(&str, &str)> = vec![
+        ("HOME", &home_s),
+        ("XDG_CONFIG_HOME", &home_s),
+        ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+        ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+        ("LIBRA_COMMITTER_NAME", "Tester"),
+        ("LIBRA_COMMITTER_EMAIL", "test@example.com"),
+        ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+        ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+    ];
+
+    assert!(
+        run_libra_env(&["config", "core.commentChar", ";"], &repo, &base_env)
+            .status
+            .success()
+    );
+
+    // Seed initial commit so branches can diverge for AC5 later.
+    stage_file(&repo, "a", "base\n");
+    assert!(
+        run_libra_env(&["commit", "--no-gpg-sign", "-m", "init"], &repo, &base_env)
+            .status
+            .success()
+    );
+
+    // Editor script that captures the template, inserts `headline\n\n; keep\n`
+    // above the cut-line and `\ndrop\n` below it.
+    let make_editor = |name: &str, capture_path: &Path| -> String {
+        let script = temp.path().join(name);
+        let body = format!(
+            "#!/bin/sh\ncp \"$1\" \"{}\"\npython3 - \"$1\" <<'PYEOF'\nimport sys\np = sys.argv[1]\ntxt = open(p, 'r', encoding='utf-8').read()\ncut = '; ------------------------ >8 ------------------------'\nidx = txt.index(cut)\nopen(p, 'w', encoding='utf-8').write('headline\\n\\n; keep\\n' + txt[idx:] + '\\ndrop\\n')\nPYEOF\n",
+            capture_path.display()
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script.to_string_lossy().into_owned()
+    };
+
+    // AC1 & AC2: `libra commit --cleanup=scissors` opens editor with cut-line, truncates below.
+    let tpl1 = temp.path().join("tpl-ac1.txt");
+    let ed1 = make_editor("ed-ac1.sh", &tpl1);
+    stage_file(&repo, "a", "ac1\n");
+    let mut env_ed1 = base_env.clone();
+    env_ed1.push(("GIT_EDITOR", &ed1));
+    let out = run_libra_env(
+        &["commit", "--no-gpg-sign", "--cleanup=scissors"],
+        &repo,
+        &env_ed1,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC1/AC2 commit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let template_text = fs::read_to_string(&tpl1).expect("read AC1 template");
+    assert!(
+        template_text.lines().any(|line| line == CUT_LINE),
+        "AC1: template must contain exact cut-line `{CUT_LINE}`:\n{template_text}"
+    );
+    let msg_ac2 = head_commit_msg_normalized(&repo, &base_env);
+    assert_eq!(msg_ac2, EXPECTED_AC2_AC3, "AC2 MSG mismatch");
+
+    // AC3: `commit.cleanup=scissors` via editor produces identical MSG byte-for-byte.
+    assert!(
+        run_libra_env(&["config", "commit.cleanup", "scissors"], &repo, &base_env)
+            .status
+            .success()
+    );
+    let tpl3 = temp.path().join("tpl-ac3.txt");
+    let ed3 = make_editor("ed-ac3.sh", &tpl3);
+    stage_file(&repo, "a", "ac3\n");
+    let mut env_ed3 = base_env.clone();
+    env_ed3.push(("GIT_EDITOR", &ed3));
+    let out = run_libra_env(&["commit", "--no-gpg-sign"], &repo, &env_ed3);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC3 commit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let msg_ac3 = head_commit_msg_normalized(&repo, &base_env);
+    assert_eq!(msg_ac3, msg_ac2, "AC3 MSG must match AC2 byte-for-byte");
+
+    // AC4: `-F <msg> --cleanup=scissors` (no editor) retains cut-line and `tail`.
+    let msg_file = temp.path().join("ac4-msg.txt");
+    fs::write(&msg_file, format!("body\n{CUT_LINE}\ntail\n")).unwrap();
+    let msg_file_s = msg_file.to_string_lossy().into_owned();
+    stage_file(&repo, "a", "ac4\n");
+    let out = run_libra_env(
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "-F",
+            &msg_file_s,
+            "--cleanup=scissors",
+        ],
+        &repo,
+        &base_env,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC4 commit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        head_commit_msg_normalized(&repo, &base_env),
+        EXPECTED_AC4,
+        "AC4 MSG mismatch"
+    );
+
+    // AC5: conflicted merge state with `commit.cleanup=scissors` and self-written
+    // `MERGE_MSG` containing `Merge branch 'x'`, blank line, cut-line, and `; Conflicts:`.
+    assert!(
+        run_libra_env(&["switch", "-c", "x"], &repo, &base_env)
+            .status
+            .success()
+    );
+    stage_file(&repo, "a", "branch x\n");
+    assert!(
+        run_libra_env(
+            &["commit", "--no-gpg-sign", "-m", "x commit"],
+            &repo,
+            &base_env
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_libra_env(&["switch", "main"], &repo, &base_env)
+            .status
+            .success()
+    );
+    stage_file(&repo, "a", "branch main\n");
+    assert!(
+        run_libra_env(
+            &["commit", "--no-gpg-sign", "-m", "main commit"],
+            &repo,
+            &base_env
+        )
+        .status
+        .success()
+    );
+    let merge_out = run_libra_env(&["merge", "x"], &repo, &base_env);
+    assert!(
+        !merge_out.status.success(),
+        "expected merge conflict to create stopped merge state"
+    );
+    stage_file(&repo, "a", "resolved\n");
+    fs::write(
+        repo.join(".libra/MERGE_MSG"),
+        format!("Merge branch 'x'\n\n{CUT_LINE}\n; Conflicts:\n;\ta\n"),
+    )
+    .unwrap();
+    let out = run_libra_env(&["commit", "--no-gpg-sign", "--no-edit"], &repo, &base_env);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC5 commit --no-edit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        head_commit_msg_normalized(&repo, &base_env),
+        EXPECTED_AC5,
+        "AC5 MSG mismatch"
+    );
+}
+
+/// CS-14a AC6 (#982): `SQUASH_MSG` produced by `libra merge --squash` (DEP-CS-01 / MP-05)
+/// under `core.commentChar=;` and `commit.cleanup=scissors` with `libra commit --no-edit`
+/// degrades scissors to whitespace and preserves the full `SQUASH_MSG` (including `; Conflicts:`).
+///
+/// Expected MSG byte constant matches Git's `git stripspace` (no `-s`, whitespace mode)
+/// on the `SQUASH_MSG` written by `merge --squash`.
+#[cfg(unix)]
+#[test]
+fn commit_cleanup_scissors_squash_msg() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    let global_db = temp.path().join("global.db");
+    let system_db = temp.path().join("system.db");
+    fs::create_dir_all(&home).unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+
+    let home_s = home.to_string_lossy().into_owned();
+    let global_s = global_db.to_string_lossy().into_owned();
+    let system_s = system_db.to_string_lossy().into_owned();
+    let base_env: Vec<(&str, &str)> = vec![
+        ("HOME", &home_s),
+        ("XDG_CONFIG_HOME", &home_s),
+        ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+        ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+        ("LIBRA_COMMITTER_NAME", "Tester"),
+        ("LIBRA_COMMITTER_EMAIL", "test@example.com"),
+        ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+        ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+    ];
+
+    assert!(
+        run_libra_env(&["config", "core.commentChar", ";"], &repo, &base_env)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_env(&["config", "commit.cleanup", "scissors"], &repo, &base_env)
+            .status
+            .success()
+    );
+
+    stage_file(&repo, "a", "base\n");
+    assert!(
+        run_libra_env(&["commit", "--no-gpg-sign", "-m", "base"], &repo, &base_env)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_env(&["switch", "-c", "feat"], &repo, &base_env)
+            .status
+            .success()
+    );
+    stage_file(&repo, "a", "feat\n");
+    assert!(
+        run_libra_env(
+            &["commit", "--no-gpg-sign", "-m", "feat change"],
+            &repo,
+            &base_env
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_libra_env(&["switch", "main"], &repo, &base_env)
+            .status
+            .success()
+    );
+    stage_file(&repo, "a", "main\n");
+    assert!(
+        run_libra_env(
+            &["commit", "--no-gpg-sign", "-m", "main change"],
+            &repo,
+            &base_env
+        )
+        .status
+        .success()
+    );
+
+    let sq_out = run_libra_env(&["merge", "--squash", "feat"], &repo, &base_env);
+    assert!(
+        !sq_out.status.success(),
+        "expected squash merge conflict to generate SQUASH_MSG with Conflicts list"
+    );
+    let squash_msg_path = repo.join(".libra/SQUASH_MSG");
+    assert!(
+        squash_msg_path.exists(),
+        "SQUASH_MSG must be generated by merge --squash (DEP-CS-01)"
+    );
+    let raw_squash_msg = fs::read_to_string(&squash_msg_path).expect("read SQUASH_MSG");
+    assert!(
+        raw_squash_msg.contains("; Conflicts:\n;\ta"),
+        "SQUASH_MSG must contain semicolon-prefixed Conflicts section:\n{raw_squash_msg}"
+    );
+    let feat_oid_out = run_libra_env(&["rev-parse", "feat"], &repo, &base_env);
+    assert!(feat_oid_out.status.success());
+    let feat_oid = String::from_utf8_lossy(&feat_oid_out.stdout)
+        .trim()
+        .to_string();
+    // Expected MSG under Git `get_cleanup_mode` (scissors -> whitespace when no editor opens)
+    // measured with upstream Git 2.56.0 `git stripspace` (no `-s`): trailing whitespace/blank
+    // lines are trimmed while `; Conflicts:\n;\ta` is preserved intact.
+    let expected_msg = raw_squash_msg
+        .lines()
+        .map(|l| l.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_matches('\n')
+        .to_string();
+    assert!(
+        expected_msg.contains(&format!("commit {feat_oid}"))
+            && expected_msg.contains("feat change")
+            && expected_msg.contains("; Conflicts:\n;\ta"),
+        "expected whitespace-cleaned SQUASH_MSG must contain commit {feat_oid} and `; Conflicts:`:\n{expected_msg}"
+    );
+
+    stage_file(&repo, "a", "resolved\n");
+    let out = run_libra_env(&["commit", "--no-gpg-sign", "--no-edit"], &repo, &base_env);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC6 commit --no-edit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        head_commit_msg_normalized(&repo, &base_env),
+        expected_msg,
+        "AC6 MSG mismatch"
+    );
+}

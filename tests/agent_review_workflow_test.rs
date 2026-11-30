@@ -189,6 +189,7 @@ async fn run_bounded(
 /// outlive [`run_bounded`]. Keep the test process live under unrelated queue
 /// trouble while making a subsequent child process or destructive assertion
 /// observe the producer's completed state.
+#[cfg(feature = "storage-sqlite")]
 async fn drain_review_object_index_updates(context: &str) {
     const DRAIN_BUDGET: Duration = Duration::from_secs(60);
     assert!(
@@ -1262,6 +1263,7 @@ fn findings_retention_manifest() {
 // ---------------------------------------------------------------------------
 
 /// Write one raw git tree object; entries are `(mode, name, oid)`.
+#[cfg(feature = "storage-sqlite")]
 fn write_tree_object(libra_dir: &Path, entries: &[(&str, &str, &str)]) -> String {
     let mut body = Vec::new();
     for (mode, name, oid) in entries {
@@ -1280,6 +1282,7 @@ fn write_tree_object(libra_dir: &Path, entries: &[(&str, &str, &str)]) -> String
 /// the `agent_session` / `agent_checkpoint` catalog rows — exactly the
 /// shape the pre-AG-20 writer produced. Returns
 /// `(metadata_oid, transcript_oid)`.
+#[cfg(feature = "storage-sqlite")]
 async fn seed_v1_checkpoint(
     repo: &Path,
     checkpoint_id: &str,
@@ -1347,6 +1350,7 @@ async fn seed_v1_checkpoint(
 /// materialized at all, and the engine's reviewers see exactly the
 /// checkpoint files. A missing checkpoint fails closed with NO run
 /// residue, and `agent doctor` reports zero findings afterwards.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn review_checkpoint_scoped() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1528,6 +1532,7 @@ async fn review_checkpoint_scoped() {
 
 /// Wrapped ordinary input materializes, and a parent-escaping spec is refused
 /// before any byte is written outside the run.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_02_review_revalidation() {
     use libra::internal::ai::checkpoint_input::{CheckpointInputFile, CheckpointInputSpec};
@@ -1646,6 +1651,7 @@ async fn fix_rg_scoped_02_review_revalidation() {
 /// A zero setup budget and a cancel raised before scoped materialization both
 /// stop before the ordinary payload exists. The zero budget stays an
 /// infrastructure error; cancel stays cancelled. Neither launches the reviewer.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_02_review_revalidation_setup_stop() {
     use libra::internal::ai::checkpoint_input::{CheckpointInputFile, CheckpointInputSpec};
@@ -1718,6 +1724,7 @@ async fn fix_rg_scoped_02_review_revalidation_setup_stop() {
 
 /// A synthetic firstpass releases its input; a retained owned 0555 attempt
 /// then exercises recovery when terminal cleanup was interrupted.
+#[cfg(feature = "storage-sqlite")]
 async fn scoped03_completed_fixture(root: &Path) -> (PathBuf, String, PathBuf) {
     let repo = init_committed_repo(root);
     let id = "cafe75d2-4c53-465a-b890-a9f861a50cc7";
@@ -1769,6 +1776,7 @@ async fn scoped03_completed_fixture(root: &Path) -> (PathBuf, String, PathBuf) {
     (repo, id, run_root)
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn scoped03_object_snapshot(repo: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     fn collect(path: &Path, base: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
         for entry in std::fs::read_dir(path).unwrap() {
@@ -1790,6 +1798,7 @@ fn scoped03_object_snapshot(repo: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_03_completed_review_clean() {
     let temp = tempfile::tempdir().unwrap();
@@ -1820,6 +1829,7 @@ async fn fix_rg_scoped_03_completed_review_clean() {
     assert_eq!(std::fs::read(repo.join("tracked.txt")).unwrap(), tracked);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_03_clean_all() {
     let temp = tempfile::tempdir().unwrap();
@@ -1956,6 +1966,7 @@ async fn fix_rg_scoped_03_clean_all() {
 
 /// Ordered finalization can leave state terminal while the matching manifest
 /// still has no terminal marker. Exercise both actual --all caller branches.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_03_interrupted_finalize_clean_all() {
     let temp = tempfile::tempdir().unwrap();
@@ -2018,6 +2029,7 @@ async fn fix_rg_scoped_03_interrupted_finalize_clean_all() {
 /// checkpoint/catalog and config. SQLite may checkpoint WAL/change its physical
 /// page header when the library's live connection and CLI open the same store.
 /// Hash values so a failure never prints repository metadata or credentials.
+#[cfg(feature = "storage-sqlite")]
 async fn scoped03_database_logical_snapshot(repo: &Path) -> Vec<(String, String)> {
     use sea_orm::{ConnectionTrait, Statement};
     use sha2::{Digest, Sha256};
@@ -2086,6 +2098,7 @@ async fn scoped03_database_logical_snapshot(repo: &Path) -> Vec<(String, String)
 
 /// Genuine setup infrastructure failure writes Error with no reviewer rows.
 /// Clean it through --run and both real review --all command branches.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_03_infrastructure_error_clean() {
     use libra::internal::ai::checkpoint_input::{CheckpointInputFile, CheckpointInputSpec};

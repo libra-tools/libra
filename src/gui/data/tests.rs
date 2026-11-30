@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use serial_test::serial;
 use tempfile::tempdir;
@@ -16,6 +17,7 @@ use crate::{internal::db, utils::test};
 
 /// A logical read-only fingerprint: SQLite file bytes legitimately change when a
 /// reader checkpoints a WAL, so compare schema and operation rows.
+#[cfg(feature = "storage-sqlite")]
 async fn count_rows_in(conn: &sea_orm::DatabaseConnection, sql: &str) -> i64 {
     conn.query_one_raw(sea_orm::Statement::from_string(
         conn.get_database_backend(),
@@ -27,6 +29,7 @@ async fn count_rows_in(conn: &sea_orm::DatabaseConnection, sql: &str) -> i64 {
     .unwrap_or(0)
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn receipt_fingerprint(db_path: &std::path::Path) -> (i64, Option<i64>) {
     let conn = db::open_database_without_migrations(db_path)
         .await
@@ -236,6 +239,7 @@ fn uid01_main_thread_read_count_zero() {
     assert!(handle.shutdown());
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid01_read_only_receipt_and_head() {
@@ -262,6 +266,7 @@ async fn uid01_read_only_receipt_and_head() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn operation_count(db_path: &std::path::Path) -> i64 {
     let conn = db::open_database_without_migrations(db_path)
         .await
@@ -277,6 +282,7 @@ async fn operation_count(db_path: &std::path::Path) -> i64 {
     row.try_get::<i64>("", "n").expect("operation count")
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid01_corrupt_and_schema_old() {
@@ -553,6 +559,7 @@ async fn uid02_empty_repository_has_no_rows() {
     assert!(rows.is_empty());
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid02_commit_keyed_attribution_batch() {
@@ -735,6 +742,7 @@ async fn uid02_commit_keyed_attribution_batch() {
     repo_conn.close().await.expect("close repository database");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid02_read_only_receipt() {
@@ -925,6 +933,7 @@ async fn uid02_malformed_shallow_metadata_is_an_error() {
     assert!(error.message.contains("shallow"));
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn scoped_capture(dir: &std::path::Path) -> (String, String, sea_orm::DatabaseConnection) {
     let storage = dir.join(crate::utils::util::ROOT_DIR);
     let conn = crate::internal::ai::capture::store::open(&storage, Duration::from_secs(2))
@@ -940,6 +949,7 @@ async fn scoped_capture(dir: &std::path::Path) -> (String, String, sea_orm::Data
     (scope.repo_id.clone(), scope.worktree_id.clone(), conn)
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn insert_session(
     conn: &sea_orm::DatabaseConnection,
     repo_id: &str,
@@ -960,6 +970,7 @@ async fn insert_session(
     .await;
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[allow(clippy::too_many_arguments)]
 async fn insert_session_for(
     conn: &sea_orm::DatabaseConnection,
@@ -981,6 +992,7 @@ async fn insert_session_for(
     .expect("insert session");
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn write_tree(
     storage: &std::path::Path,
     entries: &[(&str, &str, &str)],
@@ -1003,6 +1015,7 @@ fn write_tree(
 #[allow(clippy::too_many_arguments)]
 /// Write a real committed checkpoint whose metadata blob carries the summary
 /// facts the shared reader expects (the GUI never reads `metadata_json` facts).
+#[cfg(feature = "storage-sqlite")]
 async fn write_metadata_checkpoint(
     dir: &std::path::Path,
     conn: &sea_orm::DatabaseConnection,
@@ -1040,6 +1053,7 @@ async fn write_metadata_checkpoint(
     .expect("insert checkpoint");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_sessions_rows_and_usage() {
@@ -1111,6 +1125,7 @@ async fn uid03_sessions_rows_and_usage() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_summary_is_redacted() {
@@ -1173,6 +1188,7 @@ async fn uid03_capture_absent_has_no_rows() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_read_only_receipt() {
@@ -1218,6 +1234,7 @@ async fn uid03_read_only_receipt() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_cap_is_200_rows() {
@@ -1283,6 +1300,7 @@ fn uid03_catalog_transition_uses_real_rows() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_tombstoned_sessions_are_hidden() {
@@ -1326,6 +1344,7 @@ fn uid03_agent_labels_match_the_filter_chips() {
     assert_eq!(super::sessions::agent_label("custom"), "custom");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_other_scope_session_is_hidden() {
@@ -1361,6 +1380,7 @@ async fn uid03_other_scope_session_is_hidden() {
     assert_eq!(rows[0].id, "s-here", "foreign scope rows are excluded");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_corrupt_catalog_is_an_error() {
@@ -1389,6 +1409,7 @@ async fn uid03_corrupt_catalog_is_an_error() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_summary_cap_is_512_chars() {
@@ -1432,6 +1453,7 @@ async fn uid03_summary_cap_is_512_chars() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_session_detail_fields_are_real() {
@@ -1487,6 +1509,7 @@ async fn uid03_session_detail_fields_are_real() {
     assert_eq!(row.last_event_at, 1_700_000_000);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_other_consumers_preserved() {
@@ -1528,6 +1551,7 @@ async fn uid03_other_consumers_preserved() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_non_codex_checkpoint_metadata_is_read() {
@@ -1573,6 +1597,7 @@ fn scope_for(repo_dir: &tempfile::TempDir) -> crate::internal::worktree_scope::R
         .expect("repository")
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_commit_links_cap_per_session() {
@@ -1618,6 +1643,7 @@ async fn uid03_commit_links_cap_per_session() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_schema_mismatch_is_typed() {
@@ -1729,6 +1755,7 @@ fn uid03_readable_filter_choice_and_predicate_data() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_summary_completion_errors_are_typed() {
@@ -1935,6 +1962,7 @@ fn uid03_selection_and_state_messages_are_stable() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_catalog_level_preparation_failure_fails_the_page() {
@@ -2026,6 +2054,7 @@ fn uid03_busy_causes_map_to_busy() {
     assert_eq!(state::classify_error_chain(&corrupt), SourceState::Corrupt);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid03_active_and_stopped_sessions_render_distinctly() {
@@ -2124,6 +2153,7 @@ async fn uid03_active_and_stopped_sessions_render_distinctly() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn insert_operation(dir: &tempfile::TempDir, op_id: &str, command: &str, end_ts: i64) {
     let db_path = dir
         .path()
@@ -2150,6 +2180,7 @@ async fn insert_operation(dir: &tempfile::TempDir, op_id: &str, command: &str, e
     conn.close().await.ok();
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn insert_operations_bulk(dir: &tempfile::TempDir, count: usize) {
     let db_path = dir
         .path()
@@ -2188,6 +2219,7 @@ async fn insert_operations_bulk(dir: &tempfile::TempDir, count: usize) {
     conn.close().await.ok();
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid04_operation_rows() {
@@ -2270,6 +2302,7 @@ fn uid04_filter_and_search() {
     assert!(!super::operations::matches_filter(&row, "", "absent"));
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid04_read_only_receipt() {
@@ -2288,6 +2321,7 @@ async fn uid04_read_only_receipt() {
     assert_eq!(before, after, "operation reads write no rows");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid04_schema_mismatch_is_typed() {
@@ -2313,6 +2347,7 @@ async fn uid04_schema_mismatch_is_typed() {
     assert_eq!(error.state, SourceState::SchemaOld);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid04_description_is_redacted() {
@@ -2340,6 +2375,7 @@ async fn uid04_description_is_redacted() {
     assert!(read.rows[0].description.contains("pushed with"));
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid04_paths_are_sanitized() {
@@ -2474,6 +2510,7 @@ fn uid04_filter_before_paging_reaches_later_matches() {
     assert_eq!(page_count, 1, "page count follows the filtered sequence");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid04_snapshot_cap_truncated() {
@@ -2496,6 +2533,7 @@ async fn uid04_snapshot_cap_truncated() {
     assert!(read.truncated, "one past the cap is truncated");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid04_read_budget_10k() {
@@ -2541,6 +2579,7 @@ fn uid04_snapshot_reset_to_page_one() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid04_terminalization_no_duplicate() {
@@ -2586,6 +2625,7 @@ async fn uid04_terminalization_no_duplicate() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid04_missing_schema_ledger_is_schema_old() {
@@ -2625,6 +2665,7 @@ async fn uid04_missing_schema_ledger_is_schema_old() {
     assert_eq!(exists, 0, "the missing ledger was not recreated");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid04_summary_cap_is_200_chars() {
@@ -2651,6 +2692,7 @@ async fn uid04_summary_cap_is_200_chars() {
     assert_eq!(read.rows[0].description.chars().count(), 200);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid04_unreadable_database_is_an_error() {
@@ -2668,6 +2710,7 @@ async fn uid04_unreadable_database_is_an_error() {
     assert!(!error.message.is_empty());
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[tokio::test]
 #[serial(cwd)]
@@ -2718,6 +2761,7 @@ async fn rebuild_memory(dir: &tempfile::TempDir) {
     .expect("memory rebuild");
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn insert_ai_operation(dir: &tempfile::TempDir, op_id: &str) {
     let db_path = dir
         .path()
@@ -2777,6 +2821,7 @@ async fn uid05_episode_rows_and_fields() {
     assert!(row.ended_at >= row.started_at);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid05_stale_state_hides_rows() {
@@ -2805,6 +2850,7 @@ async fn uid05_absent_before_first_rebuild() {
     assert!(read.rows.is_empty());
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid05_bounded_children_and_signature() {
@@ -2841,6 +2887,7 @@ async fn uid05_bounded_children_and_signature() {
     conn.close().await.ok();
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid05_read_only_receipt() {
@@ -2899,6 +2946,7 @@ fn uid05_search_and_filter_use_real_fields() {
     assert!(!super::memory::matches_filter(&row, "", "absent"));
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid05_privacy_redacts_and_sanitizes() {
@@ -2940,6 +2988,7 @@ async fn uid05_privacy_redacts_and_sanitizes() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid05_bounded_children_match_selected_rows() {
@@ -3007,6 +3056,7 @@ async fn uid05_bounded_children_match_selected_rows() {
     conn.close().await.ok();
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid05_freshness_scale_and_separate_timings() {
@@ -3347,6 +3397,7 @@ async fn uid06_source_states() {
     assert!(read.rows.is_empty());
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid06_read_only() {
@@ -3872,6 +3923,7 @@ fn uid07_import_copy() {
     assert!(!crate::gui::screens::cloud::IMPORT_EXAMPLE.contains("acme"));
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid07_read_only_no_certificate() {
@@ -3960,6 +4012,7 @@ fn uid07_repo_failure_states_propagate() {
     assert_eq!(snapshot.history_state, SourceState::Worker);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid07_probe_real_fixtures_and_states() {
@@ -4056,6 +4109,7 @@ async fn uid07_probe_fifo_directory_does_not_block() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid07_probe_failure_classification() {
@@ -4092,6 +4146,7 @@ async fn uid07_probe_failure_classification() {
     assert_eq!(availability.repo, SourceState::SchemaOld);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[tokio::test]
 #[serial(cwd)]
@@ -4119,6 +4174,7 @@ async fn uid07_probe_permission_denied_is_unreadable() {
     fs::set_permissions(&db_path, permissions).expect("restore");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid07_probe_contention_is_busy() {
@@ -4160,6 +4216,7 @@ async fn uid07_probe_contention_is_busy() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid07_probe_capture_failures_and_future_schema() {
@@ -4233,6 +4290,7 @@ async fn uid07_probe_capture_failures_and_future_schema() {
     assert_eq!(availability.repo, SourceState::SchemaNew);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[tokio::test]
 #[serial(cwd)]
@@ -4308,6 +4366,7 @@ fn uid07_merge_preserves_independent_probe_sources() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn uid07_production_context_failure_preserves_probe() {

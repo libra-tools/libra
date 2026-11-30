@@ -10,17 +10,11 @@ use git_internal::{
     hash::ObjectHash,
     internal::object::{blob::Blob, commit::Commit, tree::Tree},
 };
-use libra::{
-    internal::{
-        db::{get_db_conn_instance, get_db_conn_instance_for_path},
-        model::reference,
-    },
-    utils::{object_ext::TreeExt, output::OutputConfig, pager::LIBRA_PAGER_ENV, util},
-};
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Set,
-    Statement,
-};
+#[cfg(feature = "storage-sqlite")]
+use libra::internal::{db::get_db_conn_instance, model::reference};
+use libra::utils::{object_ext::TreeExt, output::OutputConfig, pager::LIBRA_PAGER_ENV, util};
+#[cfg(feature = "storage-sqlite")]
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serial_test::serial;
 
 use super::*;
@@ -1483,6 +1477,7 @@ fn test_log_skip_omits_leading_commits() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn test_log_corrupt_head_reference_returns_repo_corrupt() {
@@ -1666,6 +1661,7 @@ fn test_log_invalid_decorate_uses_command_usage_error() {
     assert_eq!(report.message, "invalid --decorate option: bogus");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn test_log_decorate_no_skips_corrupt_reference_map() {
@@ -6754,67 +6750,35 @@ fn test_log_perl_regexp_grep() {
 }
 
 fn log_readonly_snapshot(repo: &std::path::Path) -> String {
+    use libra::storage::runtime::open_git_store_read_only;
     use sha2::{Digest, Sha256};
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("build snapshot runtime");
-    let database_path = repo.join(".libra").join(libra::utils::util::DATABASE);
+    let storage_dir = repo.join(".libra");
     let (references, notes) = runtime.block_on(async {
-        let db = get_db_conn_instance_for_path(&database_path)
+        let store = open_git_store_read_only(&storage_dir)
             .await
-            .expect("open repository database");
-        let references = db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "SELECT * FROM reference ORDER BY id",
-            ))
+            .expect("open repository git store");
+        let mut ref_rows: Vec<String> = store
+            .list_refs(None)
             .await
-            .expect("snapshot reference rows");
-        let notes = db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "SELECT * FROM notes ORDER BY id",
-            ))
+            .expect("snapshot reference rows")
+            .into_iter()
+            .map(|r| format!("{:?}|{:?}", r.key, r.target))
+            .collect();
+        ref_rows.sort();
+        let mut note_rows: Vec<String> = store
+            .list_all_notes()
             .await
-            .expect("snapshot notes rows");
-        let references = references
-            .iter()
-            .map(|row| {
-                format!(
-                    "{}|{:?}|{:?}|{:?}|{:?}|{:?}",
-                    row.try_get::<i64>("", "id").expect("reference id"),
-                    row.try_get::<Option<String>>("", "name")
-                        .expect("reference name"),
-                    row.try_get::<Option<String>>("", "kind")
-                        .expect("reference kind"),
-                    row.try_get::<Option<String>>("", "commit")
-                        .expect("reference commit"),
-                    row.try_get::<Option<String>>("", "remote")
-                        .expect("reference remote"),
-                    row.try_get::<Option<String>>("", "worktree_id")
-                        .expect("reference worktree_id"),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let notes = notes
-            .iter()
-            .map(|row| {
-                format!(
-                    "{}|{:?}|{:?}|{:?}",
-                    row.try_get::<i64>("", "id").expect("notes id"),
-                    row.try_get::<Option<String>>("", "notes_ref")
-                        .expect("notes ref"),
-                    row.try_get::<Option<String>>("", "object")
-                        .expect("notes object"),
-                    row.try_get::<Option<String>>("", "blob")
-                        .expect("notes blob"),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        (references, notes)
+            .expect("snapshot notes rows")
+            .into_iter()
+            .map(|n| format!("{}|{}|{}", n.notes_ref, n.object, n.blob))
+            .collect();
+        note_rows.sort();
+        (ref_rows.join("\n"), note_rows.join("\n"))
     });
     let mut snapshot = format!("reference:{references}\nnotes:{notes}\nrefs-files:\n");
     let refs_root = repo.join(".libra").join("refs");
@@ -7359,19 +7323,27 @@ fn log_clear_decorations_and_initial_decoration_set() {
         .trim()
         .to_string();
     // Libra has no command that writes a `refs/notes/*` reference row, so the
-    // fixture inserts one directly (the `reference` table accepts full names).
-    let db = p.join(".libra/libra.db");
-    let script = format!(
-        "import sqlite3\ncon=sqlite3.connect({db:?})\ncon.execute('INSERT INTO \"reference\" (\"name\",\"kind\",\"commit\",\"remote\") VALUES (?,?,?,?)',('refs/notes/custom','Branch',{oid:?},None))\ncon.commit()\n",
-        db = db.to_string_lossy(),
-        oid = oid
-    );
-    let status = std::process::Command::new("python3")
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("python3 available");
-    assert!(status.success(), "seeding the notes reference");
+    // fixture inserts one directly (the `reference` store accepts full names).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let store = libra::storage::runtime::open_git_store_read_write(&p.join(".libra"))
+            .await
+            .expect("open git store");
+        store
+            .update_ref_cas(
+                &libra::storage::git_store::RefKey::LocalBranch {
+                    name: "refs/notes/custom".to_string(),
+                },
+                None,
+                Some(&libra::storage::git_store::RefTarget::Direct(oid.clone())),
+                &[],
+            )
+            .await
+            .expect("seeding the notes reference");
+    });
 
     let decoration = |args: &[&str]| {
         let out = run_libra_command(args, p);

@@ -36,13 +36,14 @@ printing panic/backtrace or `Broken pipe` diagnostics.
 
 Exit codes follow Git's grep contract: matches exit 0, no selected matches exit 1 without an error diagnostic, and grep command errors (for example invalid regexes, unsupported `-P`, missing pattern files, or invalid `--tree` revisions) exit 2. Repository preflight errors such as running repository mode outside a Libra repository keep the standard Libra fatal exit code.
 
-### Boolean expressions
+### Pattern expressions
 
-Patterns from `-e` (and the positional pattern) form a boolean expression with
-`--and`, `--or`, `--not`, and parenthesized groups `(` `)`. Precedence is
-`--not` > `--and` > `--or`; adjacent operands without an operator are an
-implicit `--or`. A syntax error (dangling operator, unbalanced parenthesis,
-empty group) is a usage error with no output.
+Patterns from `-e`, `-f` (each non-empty line in order), and the positional pattern (split on `\n`, preserving empty fragments) form a Git-compatible boolean expression with `--and`, `--or`, `--not`, and parenthesized groups `(` `)`:
+
+- **Precedence:** `--not` (repeatable, e.g. `--not --not`) > `--and` > `--or`. Adjacent operands without an explicit operator are an implicit `--or`; leading or trailing `--or` is ignored, and a lone `--or` without other effective tokens leaves the first positional argument as the pattern.
+- **Line negation (`-v`):** Negates the entire evaluated expression for each line.
+- **File-level `--all-match`:** Collects requirements along the right spine of the top-level right-associative OR tree; every requirement must match at least one line in the file for any line from that file to be emitted. A parenthesized group on the left is one requirement, whereas a sole or rightmost group expands onto the right spine (matching Git).
+- **Syntax errors:** Dangling or misplaced operators (`--and not preceded by pattern expression`, `--and not followed by pattern expression`, `--not not followed by pattern expression`, `--not followed by non pattern expression`, `unmatched ( for expression group`, `incomplete pattern expression group: )`, or an operator after a positional argument `option '<op>' must come before non-option arguments`) fail before searching with `LBR-CLI-002` and exit code 2 (Git: 128).
 
 ## Options
 
@@ -52,9 +53,11 @@ empty group) is a usage error with no output.
 | Regexp | `-e` | `--regexp <PATTERN>` | Add a pattern to search for. Can be specified multiple times. |
 | Pattern file | `-f` | `--file <FILE>` | Read patterns from a file, one per line. Can be specified multiple times. |
 | All match | | `--all-match` | Require all patterns to match at least once in a file for that file to be included. |
-| And | | `--and` | Require every pattern to match the *same line*. |
-| Or | | `--or` | Match when any pattern matches the line (the default). |
-| Not | | `--not` | Negate the whole pattern set. |
+| And | | `--and` | Combine the preceding and following pattern expressions with logical AND (higher precedence than `--or`; repeatable). |
+| Or | | `--or` | Combine pattern expressions with logical OR (the default between adjacent patterns; repeatable; leading/trailing `--or` ignored). |
+| Not | | `--not` | Negate the following pattern expression (repeatable, e.g. `--not --not` or `--not ( ... )`). |
+| Open group | | `(` | Begin a parenthesized pattern expression group (before positional arguments). |
+| Close group | | `)` | End a parenthesized pattern expression group (before positional arguments). |
 | Show function | `-p` | `--show-function` | Print the nearest function header before each matching line as `<path>=<header>`. |
 | Function context | `-W` | `--function-context` | Print the whole function containing each match (`=` header, `-` non-matching body lines, `:` matches). |
 | Numeric context | `-<n>` | | Shorthand for `-C <n>` (`-1`..`-9`); the last context flag wins. |
@@ -440,6 +443,7 @@ Note: jj does not have a built-in grep command. Users rely on external tools lik
 | Invalid regex pattern | `LBR-CLI-002` (CliInvalidArguments) | 2 |
 | Revision not found (`--tree` or positional `<rev> --`) | `LBR-CLI-003` (CliInvalidTarget) | 2 (Git: 128) |
 | Ambiguous rev/path, missing unseparated path, option after positional, or rev conflict with `--cached`/`--tree`/`--no-index`/`--untracked` | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
+| Pattern expression syntax error (`--and not preceded by pattern expression`, `--and not followed by pattern expression`, `--not not followed by pattern expression`, `--not followed by non pattern expression`, `unmatched ( for expression group`, `incomplete pattern expression group: )`, `option '<op>' must come before non-option arguments`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
 | Repository read failure during revision resolution | `LBR-REPO-002` (RepoCorrupt) | 2 (Git: 128) |
 | No matches found | Status-only signal | 1 |
 | `--[no-]exclude-standard` on tracked contents (default / `--cached` / `--tree`) | `LBR-CLI-002` (CliInvalidArguments) | 2 |

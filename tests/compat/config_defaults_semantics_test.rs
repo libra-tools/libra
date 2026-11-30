@@ -8,6 +8,7 @@ use std::{
     process::{Command, Output},
 };
 
+#[cfg(feature = "storage-sqlite")]
 #[allow(deprecated)]
 use libra::internal::{config::Config, db::get_db_conn_instance_for_path};
 use serde_json::Value;
@@ -93,7 +94,6 @@ impl Fixture {
             .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
             .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
             .env("LIBRA_TEST", "1")
-            .env("LIBRA_STORAGE_BACKEND", "sqlite")
             .env("LANG", "C")
             .env("LC_ALL", "C");
         if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
@@ -151,6 +151,7 @@ impl Fixture {
         self.success(repo, &["config", "set", "user.email", "config@example.com"]);
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[allow(deprecated)]
     fn legacy_config(
         &self,
@@ -290,6 +291,7 @@ fn init_default_branch_local_scope_overrides_global_scope() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn init_default_branch_legacy_config_row_is_honored() {
     let fixture = Fixture::new();
@@ -476,7 +478,10 @@ fn pull_rebase_config_rebases_and_cli_no_rebase_overrides() {
 
     fixture.push_remote_commit(&work_dir, &branch, "remote.txt", "remote update");
     fixture.commit_file(&repo, "local.txt", "local change\n", "local update");
+    #[cfg(feature = "storage-sqlite")]
     fixture.legacy_config(&repo, "PULL", None, "Rebase", "true");
+    #[cfg(not(feature = "storage-sqlite"))]
+    fixture.success(&repo, &["config", "pull.rebase", "true"]);
     fixture.success(&repo, &["pull"]);
 
     let parents = stdout_trim(&fixture.success(&repo, &["log", "-1", "--format=%P"]));

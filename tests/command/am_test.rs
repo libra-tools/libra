@@ -578,7 +578,7 @@ fn am_unborn_abort_refuses_user_commit_after_first_pause() {
 }
 
 fn run_sqlite(args: &[&str], cwd: &std::path::Path) -> std::process::Output {
-    run_libra_command_with_env(args, cwd, &[("LIBRA_STORAGE_BACKEND", "sqlite")])
+    run_libra_command(args, cwd)
 }
 
 fn conflicting_two_patch_series() -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
@@ -674,10 +674,7 @@ fn am_unborn_abort_txn_rollback_then_retry() {
     let injected = run_libra_command_with_env(
         &["am", "--abort"],
         target.path(),
-        &[
-            ("LIBRA_STORAGE_BACKEND", "sqlite"),
-            ("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN", "1"),
-        ],
+        &[("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN", "1")],
     );
     assert!(!injected.status.success(), "{injected:?}");
     let (human, _report) = parse_cli_error_stderr(&injected.stderr);
@@ -703,10 +700,7 @@ fn am_unborn_abort_txn_rollback_then_retry() {
     let again = run_libra_command_with_env(
         &["am", "--abort"],
         target.path(),
-        &[
-            ("LIBRA_STORAGE_BACKEND", "sqlite"),
-            ("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN", "1"),
-        ],
+        &[("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN", "1")],
     );
     assert!(!again.status.success(), "{again:?}");
     let (human, _report) = parse_cli_error_stderr(&again.stderr);
@@ -758,10 +752,7 @@ fn am_unborn_abort_refuses_when_branch_moved_before_delete() {
     let abort = run_libra_command_with_env(
         &["am", "--abort"],
         target.path(),
-        &[
-            ("LIBRA_STORAGE_BACKEND", "sqlite"),
-            ("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &x),
-        ],
+        &[("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &x)],
     );
     assert!(!abort.status.success(), "{abort:?}");
     let (_human, report) = parse_cli_error_stderr(&abort.stderr);
@@ -778,10 +769,7 @@ fn am_unborn_abort_refuses_when_branch_moved_before_delete() {
     let again = run_libra_command_with_env(
         &["am", "--abort"],
         target.path(),
-        &[
-            ("LIBRA_STORAGE_BACKEND", "sqlite"),
-            ("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &x),
-        ],
+        &[("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &x)],
     );
     assert!(!again.status.success(), "{again:?}");
     let (_human, again_report) = parse_cli_error_stderr(&again.stderr);
@@ -802,10 +790,7 @@ fn am_unborn_abort_refuses_when_branch_moved_before_delete() {
     let abort = run_libra_command_with_env(
         &["am", "--abort"],
         target2.path(),
-        &[
-            ("LIBRA_STORAGE_BACKEND", "sqlite"),
-            ("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &y),
-        ],
+        &[("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &y)],
     );
     assert!(!abort.status.success(), "{abort:?}");
     let (_human, report) = parse_cli_error_stderr(&abort.stderr);
@@ -816,10 +801,7 @@ fn am_unborn_abort_refuses_when_branch_moved_before_delete() {
     let again = run_libra_command_with_env(
         &["am", "--abort"],
         target2.path(),
-        &[
-            ("LIBRA_STORAGE_BACKEND", "sqlite"),
-            ("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &y),
-        ],
+        &[("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO", &y)],
     );
     assert!(!again.status.success(), "{again:?}");
     let (_human, again_report) = parse_cli_error_stderr(&again.stderr);

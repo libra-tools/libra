@@ -1,5 +1,7 @@
 //! util remote-HEAD consumer error propagation (issues/541 URM-09).
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::fs;
 
 use sea_orm::{ConnectionTrait, Database, Statement};

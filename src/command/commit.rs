@@ -238,9 +238,11 @@ pub struct CommitArgs {
 
     /// Force signing with the repository vault key, even when configuration
     /// disables signing. Accepts attached `-S<keyid>` or `--gpg-sign=<keyid>`
-    /// (bare `-S`/`--gpg-sign` leaves following arguments as pathspecs); the
-    /// optional key id is currently accepted while signing uses the repository's
-    /// default signing key. With `--no-gpg-sign`, the last flag wins.
+    /// (bare `-S`/`--gpg-sign` leaves following arguments as pathspecs); when
+    /// `<keyid>` is given, selects among the repository's vault-generated and
+    /// imported GPG keys by full fingerprint or 16-hex long key id
+    /// (case-insensitive) and fails closed if no key matches. With
+    /// `--no-gpg-sign`, the last flag wins.
     #[arg(short = 'S', long = "gpg-sign", value_name = "KEYID", num_args = 0..=1, require_equals = true, overrides_with = "no_gpg_sign")]
     pub gpg_sign: Option<Option<String>>,
 
@@ -1610,9 +1612,23 @@ async fn run_commit_with_index(
     let parents_commit_ids = get_parents_ids(merge_state.as_ref()).await?;
 
     // Resolve the commit message (may open the editor for -e/-v or a bare commit).
-    let merge_message_seed = merge_state
-        .as_ref()
-        .map(crate::command::merge::merge_commit_message);
+    let merge_message_seed = if let Some(state) = merge_state.as_ref() {
+        let merge_msg_path = util::request_worktree_gitdir_strict().join("MERGE_MSG");
+        if merge_msg_path.exists() {
+            Some(
+                tokio::fs::read_to_string(&merge_msg_path)
+                    .await
+                    .map_err(|e| CommitError::MessageFileRead {
+                        path: merge_msg_path.display().to_string(),
+                        detail: e.to_string(),
+                    })?,
+            )
+        } else {
+            Some(crate::command::merge::merge_commit_message(state))
+        }
+    } else {
+        None
+    };
     let squash_message_seed = if merge_message_seed.is_none() {
         crate::command::merge::load_squash_message().map_err(CommitError::IndexLoad)?
     } else {
@@ -1812,27 +1828,34 @@ async fn run_commit_with_index(
             ));
         }
 
+        let gpg_sign_keyid = args
+            .gpg_sign
+            .as_ref()
+            .and_then(|v| v.as_deref())
+            .filter(|s| !s.is_empty());
         let gpg_sig = match signing_policy {
             crate::command::history_config::CommitSigningPolicy::Disable => None,
             crate::command::history_config::CommitSigningPolicy::Force => {
-                vault_sign_commit(
+                vault_sign_commit_with_key(
                     &tree.id,
                     &grandpa_commit_id,
                     &author,
                     &committer,
                     &commit_message,
                     true,
+                    gpg_sign_keyid,
                 )
                 .await?
             }
             crate::command::history_config::CommitSigningPolicy::InheritVault => {
-                vault_sign_commit(
+                vault_sign_commit_with_key(
                     &tree.id,
                     &grandpa_commit_id,
                     &author,
                     &committer,
                     &commit_message,
                     false,
+                    None,
                 )
                 .await?
             }
@@ -1911,6 +1934,12 @@ async fn run_commit_with_index(
             )
             .await;
         }
+        let notes_warnings = crate::command::notes::rewrite_notes_for_amend(
+            &parents_commit_ids[0].to_string(),
+            &commit.id.to_string(),
+        )
+        .await;
+        sequence_warnings.extend(notes_warnings);
 
         let conventional_result = if is_conventional && !skip_conventional_check {
             Some(true)
@@ -2012,27 +2041,34 @@ async fn run_commit_with_index(
         ));
     }
 
+    let gpg_sign_keyid = args
+        .gpg_sign
+        .as_ref()
+        .and_then(|v| v.as_deref())
+        .filter(|s| !s.is_empty());
     let gpg_sig = match signing_policy {
         crate::command::history_config::CommitSigningPolicy::Disable => None,
         crate::command::history_config::CommitSigningPolicy::Force => {
-            vault_sign_commit(
+            vault_sign_commit_with_key(
                 &tree.id,
                 &parents_commit_ids,
                 &author,
                 &committer,
                 &commit_message,
                 true,
+                gpg_sign_keyid,
             )
             .await?
         }
         crate::command::history_config::CommitSigningPolicy::InheritVault => {
-            vault_sign_commit(
+            vault_sign_commit_with_key(
                 &tree.id,
                 &parents_commit_ids,
                 &author,
                 &committer,
                 &commit_message,
                 false,
+                None,
             )
             .await?
         }
@@ -2180,7 +2216,7 @@ async fn resolve_final_message(
         verbose,
         editor_cmd,
     } = settings;
-    if keep_merge_comments {
+    if keep_merge_comments && mode != CleanupMode::Scissors {
         mode = CleanupMode::Verbatim;
     }
     let base: Option<String> = if let Some(spec) = &args.fixup {
@@ -2262,7 +2298,12 @@ async fn resolve_final_message(
             )
             .await?
         } else {
-            append_status_section(initial.clone(), status_section.as_deref())
+            append_status_section(
+                initial.clone(),
+                status_section.as_deref(),
+                mode,
+                comment_char,
+            )
         }
     } else {
         initial.clone()
@@ -2302,7 +2343,7 @@ async fn resolve_final_message(
         // `#` lines above the marker (matching Git, where the cleanup mode governs
         // the message regardless of `-v`).
         let edited = if verbose {
-            truncate_at_scissors(&raw)
+            truncate_at_scissors_with_comment_char(&raw, comment_char)
         } else {
             raw
         };
@@ -2461,9 +2502,15 @@ async fn build_verbose_template(
         }
         buffer.push_str(&format!("{comment_char}\n"));
     }
-    buffer.push_str("# ------------------------ >8 ------------------------\n");
-    buffer.push_str("# Do not modify or remove the line above.\n");
-    buffer.push_str("# Everything below it will be ignored.\n");
+    buffer.push_str(&format!(
+        "{comment_char} ------------------------ >8 ------------------------\n"
+    ));
+    buffer.push_str(&format!(
+        "{comment_char} Do not modify or remove the line above.\n"
+    ));
+    buffer.push_str(&format!(
+        "{comment_char} Everything below it will be ignored.\n"
+    ));
     buffer.push_str(&diff);
     if !diff.is_empty() && !diff.ends_with('\n') {
         buffer.push('\n');
@@ -2471,9 +2518,34 @@ async fn build_verbose_template(
     Ok(buffer)
 }
 
-/// Append a commented status section to a plain (non-verbose)
-/// editor buffer. Returns `buffer` unchanged when there is no section.
-fn append_status_section(mut buffer: String, status_section: Option<&str>) -> String {
+/// Append a scissors cut-line (when `mode == CleanupMode::Scissors`) and/or a
+/// commented status section to a plain (non-verbose) editor buffer.
+fn append_status_section(
+    mut buffer: String,
+    status_section: Option<&str>,
+    mode: CleanupMode,
+    comment_char: char,
+) -> String {
+    if mode == CleanupMode::Scissors {
+        if !buffer.is_empty() && !buffer.ends_with('\n') {
+            buffer.push('\n');
+        }
+        buffer.push('\n');
+        buffer.push_str(&format!(
+            "{comment_char} ------------------------ >8 ------------------------\n"
+        ));
+        buffer.push_str(&format!(
+            "{comment_char} Do not modify or remove the line above.\n"
+        ));
+        buffer.push_str(&format!(
+            "{comment_char} Everything below it will be ignored.\n"
+        ));
+        if let Some(section) = status_section {
+            buffer.push_str(&format!("{comment_char}\n"));
+            buffer.push_str(section);
+        }
+        return buffer;
+    }
     if let Some(section) = status_section {
         if !buffer.is_empty() && !buffer.ends_with('\n') {
             buffer.push('\n');
@@ -2597,18 +2669,18 @@ fn parse_git_config_bool(value: &str) -> Option<bool> {
 }
 
 /// Truncate a message at the scissors marker (everything from the marker line
-/// onward is dropped). Accepts both a bare marker and Git's comment-prefixed form
-/// (`# ------------------------ >8 ...`), so the `commit -v` template (Git-standard
-/// `#` form) and the staged diff below it are removed.
-fn truncate_at_scissors(message: &str) -> String {
+/// onward is dropped), matching `comment_char` (`core.commentChar`, default `#`).
+fn truncate_at_scissors_with_comment_char(message: &str, comment_char: char) -> String {
     message
         .lines()
         .take_while(|line| {
             !line
-                .trim()
-                .trim_start_matches('#')
                 .trim_start()
-                .starts_with("------------------------ >8 ")
+                .strip_prefix(comment_char)
+                .is_some_and(|rest| {
+                    rest.trim_start()
+                        .starts_with("------------------------ >8 ")
+                })
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -2620,7 +2692,7 @@ pub(crate) fn cleanup_commit_message(message: &str, mode: CleanupMode) -> String
 }
 
 /// Apply Git-style cleanup to a commit message using `comment_char` (`core.commentChar`,
-/// default `#`) when comment stripping is active.
+/// default `#`) when comment stripping or scissors truncation is active.
 pub(crate) fn cleanup_commit_message_with_comment_char(
     message: &str,
     mode: CleanupMode,
@@ -2631,9 +2703,10 @@ pub(crate) fn cleanup_commit_message_with_comment_char(
         CleanupMode::Scissors => {
             // Git's `scissors` is whitespace cleanup PLUS truncation at the marker:
             // the message above the marker keeps comment lines (unlike strip).
-            // The verbose path, which needs a post-truncation strip, calls
-            // `truncate_at_scissors` + `Strip` directly instead.
-            stripspace(&truncate_at_scissors(message), None)
+            stripspace(
+                &truncate_at_scissors_with_comment_char(message, comment_char),
+                None,
+            )
         }
         CleanupMode::Whitespace => stripspace(message, None),
         CleanupMode::Strip | CleanupMode::Default => stripspace(message, Some(comment_char)),
@@ -3334,6 +3407,14 @@ async fn persist_commit_and_conclude_stopped(
                 Ok(notes) => warnings.extend(notes),
                 Err(error) => warnings.push(error),
             }
+            let merge_msg_path = util::request_worktree_gitdir_strict().join("MERGE_MSG");
+            if merge_msg_path.exists()
+                && let Err(error) = crate::utils::atomic_write::remove_durably(&merge_msg_path)
+            {
+                warnings.push(format!(
+                    "commit completed, but MERGE_MSG could not be removed: {error}"
+                ));
+            }
         }
         Err(error) => warnings.push(format!(
             "commit completed, but the in-progress merge state could not be read: {error}; \
@@ -3627,6 +3708,20 @@ pub(crate) async fn vault_sign_commit(
     message: &str,
     force: bool,
 ) -> Result<Option<String>, CommitError> {
+    vault_sign_commit_with_key(tree_id, parent_ids, author, committer, message, force, None).await
+}
+
+/// Sign a commit using the repository's vault PGP key, optionally selecting a
+/// specific repository key by full fingerprint or 16-hex long key id.
+pub(crate) async fn vault_sign_commit_with_key(
+    tree_id: &ObjectHash,
+    parent_ids: &[ObjectHash],
+    author: &Signature,
+    committer: &Signature,
+    message: &str,
+    force: bool,
+    keyid: Option<&str>,
+) -> Result<Option<String>, CommitError> {
     use crate::internal::{config::ConfigKv, vault};
 
     // Check if vault signing is enabled (unless an explicit `--gpg-sign`
@@ -3675,7 +3770,7 @@ pub(crate) async fn vault_sign_commit(
 
     let root_dir = util::storage_path();
 
-    let sig_hex = vault::pgp_sign(&root_dir, &unseal_key, &content)
+    let sig_hex = vault::pgp_sign_with_key(&root_dir, &unseal_key, &content, keyid)
         .await
         .map_err(|e| CommitError::VaultSign(format!("vault PGP signing failed: {e}")))?;
     let gpgsig = vault::signature_to_gpgsig(&sig_hex)

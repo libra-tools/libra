@@ -1,5 +1,7 @@
 //! CLI regression coverage for operation ids attached to commit revisions.
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::path::Path;
 
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement};

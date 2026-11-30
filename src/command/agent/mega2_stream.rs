@@ -612,7 +612,7 @@ async fn open_repository(workdir: &Path) -> Result<DatabaseConnection, Mega2Stre
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "storage-sqlite"))]
 mod tests {
     use std::fs;
 

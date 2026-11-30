@@ -163,12 +163,24 @@ pub fn edited_hunk_applies(
     edited: &Hunk,
     old_bytes: &[u8],
 ) -> Result<(), PatchApplyError> {
+    edited_hunk_applies_with_mode(file, hunk_idx, edited, old_bytes, PatchApplyMode::Stage)
+}
+
+/// Apply-check the file with `edited` substituting the hunk at `hunk_idx`
+/// using the session's [`PatchApplyMode`].
+pub fn edited_hunk_applies_with_mode(
+    file: &FileDiff,
+    hunk_idx: usize,
+    edited: &Hunk,
+    old_bytes: &[u8],
+    mode: PatchApplyMode,
+) -> Result<(), PatchApplyError> {
     let mut trial = file.clone();
     if let Some(slot) = trial.hunks.get_mut(hunk_idx) {
         *slot = edited.clone();
         slot.use_decision = HunkUse::Use;
     }
-    apply_selected_hunks_to_blob(old_bytes, &trial, PatchApplyMode::Stage).map(|_| ())
+    apply_selected_hunks_to_blob(old_bytes, &trial, mode).map(|_| ())
 }
 
 /// Write `initial`, run `editor` on `path`, and return the file contents.

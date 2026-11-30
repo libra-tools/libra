@@ -1390,22 +1390,25 @@ mod tests {
         },
     };
     #[cfg(unix)]
+    use crate::internal::ai::{
+        capture::{
+            ingress::{CaptureDeadline, CaptureIngressCommand, CaptureIngressOutcome},
+            key::{CAPTURE_DEDUP_SECRET_DIR, CAPTURE_DEDUP_SECRET_FILE},
+            live::hook_execution_deadline,
+        },
+        hooks::{LifecycleEventKind, providers::claude_provider},
+    };
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     use crate::internal::{
         ai::{
-            capture::{
-                ingress::{CaptureDeadline, CaptureIngressCommand, CaptureIngressOutcome},
-                key::{
-                    CAPTURE_DEDUP_SECRET_DIR, CAPTURE_DEDUP_SECRET_FILE,
-                    CaptureSourceCommitmentDomain, derive_capture_source_commitment_in_scope_until,
-                },
-                live::hook_execution_deadline,
+            capture::key::{
+                CaptureSourceCommitmentDomain, derive_capture_source_commitment_in_scope_until,
             },
             capture_scope::CaptureScope,
-            hooks::{LifecycleEventKind, providers::claude_provider},
         },
         db,
     };
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     use crate::utils::util;
 
     #[cfg(windows)]
@@ -1923,7 +1926,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     #[tokio::test(flavor = "current_thread")]
     #[serial(cwd)]
     async fn expired_source_commitment_capability_cannot_create_a_private_key() {
@@ -1964,7 +1967,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     #[tokio::test(flavor = "current_thread")]
     #[serial(cwd)]
     async fn source_commitment_domains_produce_distinct_opaque_v2_ids() {

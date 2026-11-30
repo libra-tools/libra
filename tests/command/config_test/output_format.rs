@@ -559,7 +559,7 @@ fn test_cf_04_predicates() {
     let temp = tempdir().unwrap();
     let repo = temp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
-    let backend_env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let backend_env: [(&str, &str); 0] = [];
     assert_cli_success(
         &run_libra_command_with_env(&["init", "--vault=false"], &repo, &backend_env),
         "init",
@@ -576,8 +576,6 @@ fn test_cf_04_predicates() {
         ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
         ("LIBRA_CONFIG_GLOBAL_DB", global.to_str().unwrap()),
         ("LIBRA_CONFIG_SYSTEM_DB", system.to_str().unwrap()),
-        // Worktree scope is exercised on the SQLite configuration backend.
-        ("LIBRA_STORAGE_BACKEND", "sqlite"),
     ];
     assert_cli_success(
         &run_libra_command_with_env(&["config", "--local", "order.k", "local"], &repo, &envs),
@@ -687,7 +685,6 @@ fn test_worktree_scope_is_independent_per_worktree() {
         ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
         ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
         ("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap()),
-        ("LIBRA_STORAGE_BACKEND", "sqlite"),
     ];
     assert_cli_success(
         &run_libra_command_with_env(&["init", "--vault=false"], &repo, &envs),

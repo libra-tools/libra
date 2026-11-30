@@ -3095,3 +3095,456 @@ fn gp01_nested_tag_rev() {
     assert_cli_success(&out, "gp01_nested_tag_rev");
     assert_eq!(out.stdout, b"v1n:v:vvv\n");
 }
+
+// ── GP-02: Pattern expressions ───────────────────────────────────────
+
+grep_refusal_gates!(
+    U gp02_and_not_preceded__msg, gp02_and_not_preceded__code, gp02_and_not_preceded__exit,
+      gp02_and_not_preceded__stdout, gp02_and_not_preceded__json, gp02_and_not_preceded__machine_lines,
+      gp02_and_not_preceded__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "--and not preceded by pattern expression",
+    argv = &["grep", "--and", "-e", "bar", "and.txt"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp02_and_not_followed__msg, gp02_and_not_followed__code, gp02_and_not_followed__exit,
+      gp02_and_not_followed__stdout, gp02_and_not_followed__json, gp02_and_not_followed__machine_lines,
+      gp02_and_not_followed__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "--and not followed by pattern expression",
+    argv = &["grep", "-e", "foo", "--and", "and.txt"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp02_not_not_followed__msg, gp02_not_not_followed__code, gp02_not_not_followed__exit,
+      gp02_not_not_followed__stdout, gp02_not_not_followed__json, gp02_not_not_followed__machine_lines,
+      gp02_not_not_followed__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "--not not followed by pattern expression",
+    argv = &["grep", "--not", "and.txt"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp02_not_non_pattern__msg, gp02_not_non_pattern__code, gp02_not_non_pattern__exit,
+      gp02_not_non_pattern__stdout, gp02_not_non_pattern__json, gp02_not_non_pattern__machine_lines,
+      gp02_not_non_pattern__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "--not followed by non pattern expression",
+    argv = &["grep", "--not", "--and", "-e", "foo", "and.txt"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp02_unmatched_open__msg, gp02_unmatched_open__code, gp02_unmatched_open__exit,
+      gp02_unmatched_open__stdout, gp02_unmatched_open__json, gp02_unmatched_open__machine_lines,
+      gp02_unmatched_open__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "unmatched ( for expression group",
+    argv = &["grep", "(", "-e", "foo", "and.txt"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp02_stray_close__msg, gp02_stray_close__code, gp02_stray_close__exit,
+      gp02_stray_close__stdout, gp02_stray_close__json, gp02_stray_close__machine_lines,
+      gp02_stray_close__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "incomplete pattern expression group: )",
+    argv = &["grep", "-e", "foo", ")", "and.txt"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp02_operator_after_positional__msg, gp02_operator_after_positional__code, gp02_operator_after_positional__exit,
+      gp02_operator_after_positional__stdout, gp02_operator_after_positional__json, gp02_operator_after_positional__machine_lines,
+      gp02_operator_after_positional__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "option '--and' must come before non-option arguments",
+    argv = &["grep", "foo", "--and", "-e", "bar", "and.txt"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+#[test]
+fn gp02_and() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "-e", "foo", "--and", "-e", "bar", "and.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_and");
+    assert_eq!(out.stdout, b"and.txt:foo bar baz\n");
+}
+
+#[test]
+fn gp02_or_not() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "-e",
+            "ll",
+            "--or",
+            "--not",
+            "-e",
+            "_",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_or_not");
+    assert_eq!(
+        out.stdout,
+        b"hello_world:Hello world\nhello_world:HeLLo world\nhello_world:Hello_world\n"
+    );
+}
+
+#[test]
+fn gp02_not_and_not() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--not",
+            "-e",
+            "_",
+            "--and",
+            "--not",
+            "-e",
+            "ll",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_not_and_not");
+    assert_eq!(out.stdout, b"hello_world:HeLLo world\n");
+}
+
+#[test]
+fn gp02_invert_not_and_not() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "-v",
+            "--not",
+            "-e",
+            "_",
+            "--and",
+            "--not",
+            "-e",
+            "ll",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_invert_not_and_not");
+    assert_eq!(
+        out.stdout,
+        b"hello_world:Hello world\nhello_world:Hello_world\nhello_world:HeLLo_world\n"
+    );
+}
+
+#[test]
+fn gp02_and_binds_tighter() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "-e", "foo", "-e", "bar", "--and", "-e", "baz", "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_and_binds_tighter");
+    assert_eq!(out.stdout, b"and.txt:foo bar baz\nand.txt:foo only\n");
+}
+
+#[test]
+fn gp02_group_and() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "(", "-e", "foo", "--or", "-e", "bar", ")", "--and", "-e", "only", "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_group_and");
+    assert_eq!(out.stdout, b"and.txt:foo only\nand.txt:bar only\n");
+}
+
+#[test]
+fn gp02_not_group() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "--not", "(", "-e", "foo", "--or", "-e", "baz", ")", "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_not_group");
+    assert_eq!(out.stdout, b"and.txt:bar only\n");
+}
+
+#[test]
+fn gp02_double_not() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--not", "--not", "-e", "foo", "and.txt"], &repo);
+    assert_cli_success(&out, "gp02_double_not");
+    assert_eq!(out.stdout, b"and.txt:foo bar baz\nand.txt:foo only\n");
+}
+
+#[test]
+fn gp02_all_match_implicit() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--all-match", "-e", "foo", "-e", "baz", "and.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_all_match_implicit");
+    assert_eq!(out.stdout, b"and.txt:foo bar baz\nand.txt:foo only\n");
+}
+
+#[test]
+fn gp02_all_match_explicit_or() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--all-match",
+            "-e",
+            "foo",
+            "--or",
+            "-e",
+            "nope",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn gp02_all_match_group() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--all-match",
+            "(",
+            "-e",
+            "foo",
+            "--or",
+            "-e",
+            "nope",
+            ")",
+            "-e",
+            "bar",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_all_match_group");
+    assert_eq!(
+        out.stdout,
+        b"and.txt:foo bar baz\nand.txt:foo only\nand.txt:bar only\n"
+    );
+}
+
+#[test]
+fn gp02_all_match_sole_group() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--all-match",
+            "(",
+            "-e",
+            "foo",
+            "--or",
+            "-e",
+            "nope",
+            ")",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn gp02_all_match_rightmost_group() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--all-match",
+            "-e",
+            "bar",
+            "(",
+            "-e",
+            "foo",
+            "--or",
+            "-e",
+            "nope",
+            ")",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn gp02_newline_pattern_binding() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "-e", "foo\nbar", "--and", "-e", "only", "--", "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_newline_pattern_binding");
+    assert_eq!(
+        out.stdout,
+        b"and.txt:foo bar baz\nand.txt:foo only\nand.txt:bar only\n"
+    );
+}
+
+#[test]
+fn gp02_newline_positional() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "zzz\nonly", "--", "and.txt"], &repo);
+    assert_cli_success(&out, "gp02_newline_positional");
+    assert_eq!(out.stdout, b"and.txt:foo only\nand.txt:bar only\n");
+}
+
+#[test]
+fn gp02_newline_all_match() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--all-match", "-e", "foo\nnope", "--", "and.txt"],
+        &repo,
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn gp02_newline_empty_fragment() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "zzz\n", "--", "and.txt"], &repo);
+    assert_cli_success(&out, "gp02_newline_empty_fragment");
+    assert_eq!(
+        out.stdout,
+        b"and.txt:foo bar baz\nand.txt:foo only\nand.txt:bar only\n"
+    );
+}
+
+#[test]
+fn gp02_file_patterns_in_order() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let pats = root.path().join("pats.txt");
+    fs::write(&pats, "foo\nbar\n").unwrap();
+    let out = run_libra_command(
+        &[
+            "grep",
+            "-f",
+            pats.to_str().unwrap(),
+            "--and",
+            "-e",
+            "baz",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_file_patterns_in_order");
+    assert_eq!(out.stdout, b"and.txt:foo bar baz\nand.txt:foo only\n");
+}
+
+#[test]
+fn gp02_invert_and() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "-v", "-e", "foo", "--and", "-e", "bar", "and.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_invert_and");
+    assert_eq!(out.stdout, b"and.txt:foo only\nand.txt:bar only\n");
+}
+
+#[test]
+fn gp02_and_then_or() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "-e", "foo", "--and", "-e", "bar", "--or", "-e", "only", "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_and_then_or");
+    assert_eq!(
+        out.stdout,
+        b"and.txt:foo bar baz\nand.txt:foo only\nand.txt:bar only\n"
+    );
+}
+
+#[test]
+fn gp02_leading_or_ignored() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--or", "-e", "foo", "and.txt"], &repo);
+    assert_cli_success(&out, "gp02_leading_or_ignored");
+    assert_eq!(out.stdout, b"and.txt:foo bar baz\nand.txt:foo only\n");
+}
+
+#[test]
+fn gp02_json_total() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--json", "grep", "-e", "foo", "--and", "-e", "bar", "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp02_json_total");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["total_matches"], serde_json::json!(1));
+}
+
+#[test]
+fn gp02_or_only_positional_pattern() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--or", "and.txt"], &repo);
+    assert_cli_success(&out, "gp02_or_only_positional_pattern");
+    assert_eq!(out.stdout, b"refs.txt:see and.txt\n");
+}

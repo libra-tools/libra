@@ -46,11 +46,13 @@ pub mod review;
 pub mod investigate;
 mod rpc;
 mod session;
-pub(crate) use session::{CommitAttribution, SESSION_PAGE_COLUMNS, commit_attribution_batch};
+pub(crate) use session::CommitAttribution;
+#[cfg(feature = "storage-sqlite")]
+pub(crate) use session::{SESSION_PAGE_COLUMNS, commit_attribution_batch};
 mod skill;
 mod status;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "storage-sqlite"))]
 mod capture_store_reader_test;
 
 /// Entry for the hidden detached recovery child, recognized before normal

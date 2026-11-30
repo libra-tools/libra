@@ -44,6 +44,13 @@ D1 初始化之后、第一次远端写入之前，`cloud sync` 用只读的 `sq
 
 备份会把仓库的 `core.objectformat` 写入 D1 `repositories.object_format`（并标记 `object_index` 行）。恢复只以该元数据作为 sha1/sha256/blake3 权威，绝不根据 `o_id` 长度猜测。缺少元数据且存在任意 64-hex 对象 id 的快照会以 `LBR-REPO-002`（退出码 128）fail-closed，并提示在源仓重跑 `libra cloud sync`；无元数据且全部为 40-hex 的旧快照仍按 sha1 兼容。早于 REL-B3-02 的客户端不得通过宽度猜测恢复带元数据的新备份。
 
+### 本地 object-index 持久性与后台 drain 诊断
+
+`object_index` 记账与持久修复标记（`.libra/object-index-repair/`）是本地 durability 机制，与是否配置 cloud 备份无关。当命令收尾阶段的后台 object-index drain 失败或超时时：
+
+- 若仓库**未配置 cloud**（7 个必需的 D1/R2 键均未设置），Libra 仍照常写入本地修复标记供下条命令重试，仅发出一条 `tracing::warn!`（记录失败对象数与是否超时），**不再**向 stderr 打印云后果提示，也不会导致 `--exit-code-on-warning` 返回退出码 9。
+- 若仓库**已配置**或**部分配置** cloud（或只读探针返回 `Unknown` 按 fail-open 处理），Libra 保留原 post-envelope stderr 告警（说明 `libra cloud sync` 在修复成功前会 fail-closed），`--exit-code-on-warning` 仍返回退出码 9。
+
 ## 全局配置 Schema 保护
 
 配置 schema 兼容性按角色判定。`libra cloud` 在信任配置前，以只读方式检查 GlobalConfig 与 SystemConfig 元数据。真正的配置 future schema，或未注册／名称不匹配的迁移 receipt，在命令需要该作用域时以 `LBR-CONFIG-001` fail-closed。当前 manifest 已知的 Repository-only receipt（包括 `2026090801`）不会使配置库被误判为 future，受支持的配置值仍可读取。本 build 能识别 configuration-owned legacy-reader barrier；详见[配置兼容性](config.md#配置-schema-兼容性)。

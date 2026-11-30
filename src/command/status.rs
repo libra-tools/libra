@@ -2354,11 +2354,14 @@ mod test {
             crate::utils::error::StableErrorCode::RepoCorrupt
         );
     }
+    #[cfg(feature = "storage-sqlite")]
     use sea_orm::{ConnectionTrait, Statement};
+    #[cfg(feature = "storage-sqlite")]
     use serial_test::serial;
     use tempfile::tempdir;
 
     use super::*;
+    #[cfg(feature = "storage-sqlite")]
     use crate::{
         internal::db::reset_db_conn_instance_for_path,
         utils::{
@@ -2449,6 +2452,7 @@ mod test {
         assert!(!ignored.contains(&PathBuf::from("ignored-dir/nested/file.txt")));
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn sequence_notice_surfaces_corrupt_sequence_kind() {
@@ -2481,6 +2485,7 @@ mod test {
         reset_db_conn_instance_for_path(&db_path).await;
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn resolve_upstream_info_surfaces_branch_config_query_failures() {

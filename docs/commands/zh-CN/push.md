@@ -51,12 +51,13 @@ refspec 可含单个 `*` 通配符：`refs/heads/feature/*` 把每个匹配的�
 
 | 标志 / 参数 | 说明 | 示例 |
 |-------------|------|------|
-| `<repository>` | 远端名或本地仓库路径/URL（含未配置但在磁盘上存在的裸名）。使用 `<refspec>`、`--tags` 或 `--mirror` 时必需。 | `libra push origin main` |
+| `<repository>` | 远端名或本地仓库路径/URL（含未配置但在磁盘上存在的裸名）。使用 `--all`/`--branches` 时可省略（回落到 `branch.<当前分支>.remote`）；使用 `<refspec>`、`--tags` 或 `--mirror` 时省略仓库会报 `repository is required when specifying refspecs, --tags, or --mirror`（`LBR-CLI-002`）。 | `libra push origin main` |
 | `<refspec>...` | 本地 ref、`<src>:<dst>` 映射，或 `:<dst>` 删除。多个值作为一个更新集合发送。 | `libra push origin main feature:release` |
 | `-u`, `--set-upstream` | 单分支推送成功后设置上游跟踪分支。 | `libra push -u origin feature-x` |
 | `-f`, `--force` | 允许覆盖远程历史的非快进更新。 | `libra push --force origin main` |
 | `-d`, `--delete` | 删除命名的远程 ref（每个 `<refspec>` 改写为 `:<ref>` 删除）。至少需要一个 ref；与 `--set-upstream`/`--tags`/`--mirror` 互斥。 | `libra push -d origin feature-x` |
 | `-n`, `--dry-run` | 执行协商和对象收集，但跳过实际上传。报告会推送什么。 | `libra push --dry-run` |
+| `--all`, `--branches` | 按 refname 顺序推送全部本地 `refs/heads/*` 分支到同名远端分支（不含标签）；可省略 `<repository>`；与 `--delete`/`--tags`/`--mirror` 及显式 refspec 互斥；支持重复与混用别名。 | `libra push --all origin` |
 | `--tags` | 推送所有本地 `refs/tags/*` refs。已存在且相同的远程标签会跳过。 | `libra push --tags origin` |
 | `--mirror` | 将本地 `refs/heads/*` 和 `refs/tags/*` 镜像到远程，删除远程独有分支/标签 refs。配合 `--dry-run` 预览。 | `libra push --mirror --dry-run origin` |
 | `--signed` | 用**仓库签名 key**（生成或导入）构造 GPG 签名的推送证书；远程未宣告 `push-cert` 能力或缺签名 key 时报错。 | `libra push --signed origin main` |
@@ -336,7 +337,9 @@ Dry-run：
 
 ### 为什么要求显式的 repository+refspec 组合？
 
-Git 允许 `git push origin`（将当前分支推送到同名远程分支），并把 `repository` 与 `refspec` 视为相互独立的可选参数，带有复杂默认规则（`push.default`、`remote.pushDefault`、分支跟踪配置）。这种灵活性是意外推送到错误分支的知名来源。Libra 有意采取更受限的立场：命名远程时也必须命名 ref。裸 `libra push` 形式（无参数）使用跟踪配置，语义明确。这在不降低脚本化或 agent 驱动工作流表达力的前提下，消除了整类“我不小心推到了生产分支”的错误。
+Git 允许 `git push origin`（将当前分支推送到同名远程分支），并把 `repository` 与 `refspec` 视为相互独立的可选参数，带有复杂默认规则（`push.default`、`remote.pushDefault`、分支跟踪配置）。这种灵活性是意外推送到错误分支的知名来源。Libra 有意采取更受限的立场：命名远程时也必须命名 ref，除非显式给出集合选择器（`--all`/`--branches`、`--tags` 或 `--mirror`）或配置了 `remote.<name>.push`。裸 `libra push` 形式（无参数）和省略仓库的 `libra push --all` 使用当前分支的跟踪配置，语义明确。这在不降低脚本化或 agent 驱动工作流表达力的前提下，消除了整类“我不小心推到了生产分支”的错误。
+
+关于 `--all`/`--branches` 与 Git 的差异：发送前校验为全有或全无（任一分支非快进即以 `LBR-CONFLICT-002`、退出码 128 整次拒绝，不写入其它分支；Git 逐 ref 推送并退出 1）；发送后若中途失败（如本地 Git 目标逐 ref 写入中途出错），已提交的远端 ref 不会回滚，重跑 `libra push --all` 可使目标收敛，已配置远端可通过 `libra fetch <remote> +refs/heads/<branch>:refs/remotes/<remote>/<branch>` 恢复本地跟踪引用；此外分离 HEAD 下 `libra push --all` 仍报 `LBR-REPO-003`（Git 允许）。
 
 ### 为什么继续拒绝本地文件远程？
 
@@ -375,6 +378,7 @@ Git LFS 需要单独的二进制（`git-lfs`）和 post-push hook 来上传大�
 | 未配置远程 | `LBR-REPO-003` | 128 | "use 'libra remote add' to configure a remote" |
 | 找不到远程（含未配置且在磁盘上不存在的裸名；Git 退出 128 并报 `does not appear to be a git repository`） | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + 模糊 "did you mean?" |
 | 无效 refspec | `LBR-CLI-002` | 129 | "use '\<name>' or '\<src>:\<dst>'" |
+| `--all`/`--branches` 与 `--delete`/`--tags`/`--mirror` 或 refspec 互斥（Git 退出 128） | `LBR-CLI-002` | 129 | -- |
 | 找不到源 ref | `LBR-CLI-003` | 129 | "verify the local branch/ref exists" |
 | 无效远程 URL 或裸名指向非仓库路径 | `LBR-CLI-002` | 129 | "check the remote URL with 'libra remote get-url \<name>'" |
 | 读取远端配置失败 | `LBR-REPO-002` | 128 | "try 'libra status' to verify repository state" |

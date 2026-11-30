@@ -460,7 +460,7 @@
 ### Task BR-03: 支持 `color.branch.current`/`local`/`remote` 着色（#680）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`for_each_ref::color_spec_to_ansi` 提升为 `pub(crate)`，`branch.rs` 普通与 `-v`/`-vv` 列表读取 `color.branch.{current,local,remote}` 并按 Git 默认槽与 `\x1b[m` 复位渲染；4 项新增集成测试与 `color_spec_tests`/`branch::tests` 全部通过，中英开发文档同步；`COMPATIBILITY.md` 与 `../libra-backend` 网站页移交协调者收口。）
 **Description:** 解决 Issue #680 的验收项：颜色启用时（`--color`/`--color=always`，或缺省 `auto` 且 stdout 为终端），`libra branch` 的普通列表与 `-v` 列表读取 `color.branch.current`、`color.branch.local`、`color.branch.remote`，并按 Git 的默认槽颜色与转义序列（起始 `ESC[<n>m`、复位 `ESC[m`，颜色名解析复用 `for_each_ref` 已有的 Git 颜色解析）渲染当前、本地、远程追踪分支名；`-v` 列表中名称按最长项填充且填充位于着色区间内，普通列表不填充（与 pinned Git `builtin/branch.c` `build_format` 一致）。颜色是否启用沿用既有全局 `OutputConfig`（`--color`/`--no-color`/`NO_COLOR`/`TERM=dumb`/`--machine`），本卡不改该判定。
 **Out of scope:** `color.branch`/`color.ui` 模式级联、显式 `--color=auto` 与缺省区分、`NO_COLOR`/`TERM=dumb`/`--machine` 与 `color.branch` 的优先级、`color.branch.upstream`/`plain` 槽、unborn/detached HEAD/`--column` 着色路径（均为 `DEFER-BR-03`，原 `BR-37`/`BR-38`/`BR-39` 已撤回）；`--format` 中的 `%(color:...)`（已由 `for_each_ref` 处理）；基线 `list_name_column_width`（`branch.rs:3324-3339`）的名称列宽计算本身不改。
 **Current evidence:**
@@ -470,14 +470,14 @@
 | Git 颜色名到 ANSI 的解析已存在但为私有函数 | `src/command/for_each_ref.rs:2143`（`color_spec_to_ansi`）、测试模块 `src/command/for_each_ref.rs:2392` |
 | pinned Git 默认输出：`* ESC[32mmain ESC[m`、`  x ESC[m`、`  ESC[31mremotes/origin/main ESC[m`（本地非当前分支无起始序列、仍有复位）；`-v`/`-vv` 时填充位于复位之前（`  x   ESC[m 5b2aeba one`） | `/Volumes/Data/tmp/libra-testcases/git-build-6de20f6092/git branch --color=always -a` 与 `-vv` 实测（2026-11-18） |
 **Acceptance criteria:**
-- [ ] 未配置任何 `color.branch.*` 时，`libra branch --color=always -a` 的 stdout 字节恰为 `"* \x1b[32mmain\x1b[m\n  x\x1b[m\n  \x1b[31mremotes/origin/main\x1b[m\n"`（Rust 字节串字面量记法；与 pinned Git 对同形夹具的输出字节相同，本地非当前分支无起始序列但有复位 `\x1b[m`）（执行条件：退出码 0）。
-- [ ] `color.branch.current=cyan` 时，`libra branch --color=always` 的当前分支行字节恰为 `"* \x1b[36mmain\x1b[m"`（执行条件：退出码 0）。
-- [ ] `color.branch.local=blue` 时，`libra branch --color=always` 的本地非当前分支行字节恰为 `"  \x1b[34mx\x1b[m"`（执行条件：退出码 0）。
-- [ ] `color.branch.remote=yellow` 时，`libra branch --color=always -r` 的 stdout 字节恰为 `"  \x1b[33morigin/main\x1b[m\n"`（执行条件：退出码 0）。
-- [ ] 三槽同时配置（`cyan`/`blue`/`yellow`）时，`libra branch --color=always -v -a` 的 stdout 字节恰为把 `<s>` 替换为 `libra rev-parse --short HEAD` 输出后的 `"* \x1b[36mmain               \x1b[m <s> one\n  \x1b[34mx                  \x1b[m <s> one\n  \x1b[33mremotes/origin/main\x1b[m <s> one\n"`（名称按最长项 `remotes/origin/main` 填充且填充在复位之前；`#680` Acceptance 1、2、4；pinned Git 实测同形）（执行条件：退出码 0）。
-- [ ] 三槽已配置时 `libra branch --color=never -v -a` 的 stdout 满足 NOESC（执行条件：退出码 0）。
-- [ ] 三槽已配置、未传 `--color` 且 stdout 为管道（子进程默认）时，`libra branch -v -a` 的 stdout 满足 NOESC（执行条件：退出码 0）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 未配置任何 `color.branch.*` 时，`libra branch --color=always -a` 的 stdout 字节恰为 `"* \x1b[32mmain\x1b[m\n  x\x1b[m\n  \x1b[31mremotes/origin/main\x1b[m\n"`（Rust 字节串字面量记法；与 pinned Git 对同形夹具的输出字节相同，本地非当前分支无起始序列但有复位 `\x1b[m`）（执行条件：退出码 0）。
+- [x] `color.branch.current=cyan` 时，`libra branch --color=always` 的当前分支行字节恰为 `"* \x1b[36mmain\x1b[m"`（执行条件：退出码 0）。
+- [x] `color.branch.local=blue` 时，`libra branch --color=always` 的本地非当前分支行字节恰为 `"  \x1b[34mx\x1b[m"`（执行条件：退出码 0）。
+- [x] `color.branch.remote=yellow` 时，`libra branch --color=always -r` 的 stdout 字节恰为 `"  \x1b[33morigin/main\x1b[m\n"`（执行条件：退出码 0）。
+- [x] 三槽同时配置（`cyan`/`blue`/`yellow`）时，`libra branch --color=always -v -a` 的 stdout 字节恰为把 `<s>` 替换为 `libra rev-parse --short HEAD` 输出后的 `"* \x1b[36mmain               \x1b[m <s> one\n  \x1b[34mx                  \x1b[m <s> one\n  \x1b[33mremotes/origin/main\x1b[m <s> one\n"`（名称按最长项 `remotes/origin/main` 填充且填充在复位之前；`#680` Acceptance 1、2、4；pinned Git 实测同形）（执行条件：退出码 0）。
+- [x] 三槽已配置时 `libra branch --color=never -v -a` 的 stdout 满足 NOESC（执行条件：退出码 0）。
+- [x] 三槽已配置、未传 `--color` 且 stdout 为管道（子进程默认）时，`libra branch -v -a` 的 stdout 满足 NOESC（执行条件：退出码 0）。
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（仓库内中英开发文档已交付；`COMPATIBILITY.md` 与后端 `branch.en.md` 移交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；`main`（当前）上一个提交 `one`，另建本地分支 `x`；远端仓库以 `libra clone <被测仓库> <远端>` 生成，被测仓库再 `libra remote add origin <远端>` + `libra fetch origin`，使 `refs/remotes/origin/main` 与本地 `main` 同为 `one`（前置：`libra branch -r` 的名称集合恰为 `{origin/main}`，`libra rev-parse origin/main` 等于 `libra rev-parse main`）。
 - AC1 → `command::branch_test::color_branch_default_slots_match_git`：判据 stdout 字节等于 AC 所列字节串。
@@ -486,12 +486,12 @@
 - AC6、AC7 → `command::branch_test::color_branch_never_and_pipe_no_ansi`：判据 NOESC。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::color_branch_default_slots_match_git)'`（卡特有用例，new；覆盖 AC1）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::color_branch_custom_slots)'`（卡特有用例，new；覆盖 AC2–AC4）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::color_branch_verbose_all_layout)'`（卡特有用例，new；覆盖 AC5）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::color_branch_never_and_pipe_no_ansi)'`（卡特有用例，new；覆盖 AC6、AC7）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::for_each_ref::color_spec_tests::/)'`（共享回归组，不计入 G-03 VER）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::color_branch_default_slots_match_git)'`（卡特有用例，new；通过，覆盖 AC1）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::color_branch_custom_slots)'`（卡特有用例，new；通过，覆盖 AC2–AC4）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::color_branch_verbose_all_layout)'`（卡特有用例，new；通过，覆盖 AC5）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::color_branch_never_and_pipe_no_ansi)'`（卡特有用例，new；通过，覆盖 AC6、AC7）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::for_each_ref::color_spec_tests::/)'`（共享回归组，通过）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，通过）
 **Full-suite trigger:** T-1: 修改共享格式化引擎 `src/command/for_each_ref.rs`（仅把 `color_spec_to_ansi` 提升为 `pub(crate)` 供复用，不改其行为）；另因 `patch + 1` 修改 `install.sh`/`install.ps1`
 **Dependencies:** BR-02, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A

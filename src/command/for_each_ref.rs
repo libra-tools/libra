@@ -2149,7 +2149,7 @@ fn date_atom_value(token: &str, ctx: &DateAtomContext) -> Option<String> {
 /// foreground, the second is the background. Returns an empty string for a spec
 /// that requests no codes (e.g. `normal`), and a usage error for an
 /// unrecognized word (matching Git, which rejects bad color names).
-fn color_spec_to_ansi(spec: &str) -> CliResult<String> {
+pub(crate) fn color_spec_to_ansi(spec: &str) -> CliResult<String> {
     // Git parses the words then serializes in a fixed order — reset, then
     // attributes (ascending code), then foreground, then background — regardless
     // of input order, so e.g. `red reset` resets THEN reapplies red.

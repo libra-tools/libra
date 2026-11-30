@@ -84,6 +84,18 @@ async fn write_pack(objects_dir: &Path, objs: &HashSet<Entry>) -> Result<(), Str
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+fn should_fail_git_ref_after_first() -> bool {
+    std::env::var_os("LIBRA_TEST").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && std::env::var_os("LIBRA_TEST_PUSH_FAIL_GIT_REF_AFTER_FIRST").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(not(debug_assertions))]
+fn should_fail_git_ref_after_first() -> bool {
+    false
+}
+
 /// Apply ref updates to the Git target. Loose refs are written via a
 /// `<ref>.lock` atomic rename; refs living in `packed-refs` are rewritten
 /// under a `packed-refs.lock`. Deletions remove the loose ref and/or the
@@ -94,7 +106,7 @@ fn apply_refs(
     updates: &[crate::command::push::PushRefUpdate],
     hash_kind: HashKind,
 ) -> Result<(), String> {
-    for update in updates {
+    for (idx, update) in updates.iter().enumerate() {
         let ref_name = update.remote_ref.trim_start_matches("refs/");
         let ref_path = git_dir.join("refs").join(ref_name);
         match update.kind {
@@ -140,6 +152,9 @@ fn apply_refs(
                 rewrite_packed_refs(git_dir, &update.remote_ref)?;
                 write_reflog(target_path, git_dir, update)?;
             }
+        }
+        if idx == 0 && should_fail_git_ref_after_first() {
+            return Err("LIBRA_TEST_PUSH_FAIL_GIT_REF_AFTER_FIRST failpoint".to_string());
         }
     }
     Ok(())

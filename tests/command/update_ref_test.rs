@@ -722,6 +722,7 @@ fn update_ref_revision_foreign_hash_length_rejected() {
 
 /// Run SQL against a repository's database through python3's bundled sqlite3
 /// module; `sqlite3(1)` is not installed on every dev machine.
+#[cfg(feature = "storage-sqlite")]
 fn repo_sqlite(repo: &TempDir, sql: &str) {
     let db = repo.path().join(".libra/libra.db");
     let out = std::process::Command::new("python3")
@@ -936,10 +937,30 @@ fn repo_with_marked_absent_branch(key: &str) -> (TempDir, String) {
         repo.path(),
     );
     assert_eq!(set.status.code(), Some(0), "metadata: {}", stderr_of(&set));
-    repo_sqlite(
-        &repo,
-        "DELETE FROM reference WHERE name = 'fresh' AND kind = 'Branch';",
-    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use libra::storage::{
+            git_store::{RefKey, RefTarget},
+            runtime::open_git_store_read_write,
+        };
+        let store = open_git_store_read_write(&repo.path().join(".libra"))
+            .await
+            .expect("open git store");
+        store
+            .update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "fresh".to_string(),
+                },
+                Some(&RefTarget::Direct(c2.clone())),
+                None,
+                &[],
+            )
+            .await
+            .expect("delete fresh branch ref");
+    });
     let gone = run_libra_command(&["rev-parse", "refs/heads/fresh"], repo.path());
     assert!(!gone.status.success(), "the ref row should be gone");
     (repo, c2)
@@ -1007,6 +1028,7 @@ fn update_ref_policy_delete_archived() {
 /// A repository whose branch-policy metadata cannot be read at all. The write
 /// must be refused (fail-closed), with a repository code — never silently
 /// treated as "no policy set".
+#[cfg(feature = "storage-sqlite")]
 fn repo_with_unreadable_policy_metadata() -> (TempDir, String) {
     let (repo, _c1, c2) = repo_with_two_commits();
     assert_eq!(
@@ -1019,6 +1041,7 @@ fn repo_with_unreadable_policy_metadata() -> (TempDir, String) {
     (repo, c2)
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn update_ref_policy_update_storage_error() {
     let (repo, c2) = repo_with_unreadable_policy_metadata();
@@ -1027,6 +1050,7 @@ fn update_ref_policy_update_storage_error() {
     assert_refused_and_unchanged(&repo, "policy", before, &out, "LBR-REPO-003");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn update_ref_policy_create_storage_error() {
     let (repo, c2) = repo_with_unreadable_policy_metadata();
@@ -1037,6 +1061,7 @@ fn update_ref_policy_create_storage_error() {
     assert!(!after.status.success(), "the ref was not created");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn update_ref_policy_delete_storage_error() {
     let (repo, _c2) = repo_with_unreadable_policy_metadata();

@@ -486,7 +486,7 @@
 ### Task CS-01a: 按 `-S<keyid>` 在仓库现有签名密钥中选钥并对未知 keyid fail-closed（#787, #1006）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted` (2026-11-30 UTC)
 **Description:** 自 `CS-01` 拆出：keyid 在仓库现有两把签名密钥（vault 生成密钥与 ADR-VG-12 导入密钥）中按完整 fingerprint 或 16 位 long key id（大小写不敏感）选择签名密钥；无匹配时 fail-closed，不回退默认密钥。不新增密钥存储或导入/替换/删除生命周期。本卡同时交付全计划共用的 SNAP 读取 helper（`tests/helpers/snapshot.rs`，`command_test` 与 compat target 以 `#[path]` 引入）及其负向自检。
 **Out of scope:** `-S` 解析（由 `CS-01` 承接）；多密钥存储与密钥生命周期（永久非目标：现有 vault 已同时保存生成与导入两把密钥）；`gpg.program`/SSH 下 keyid 的含义（由 `CS-03a`、`CS-03b` 承接）。
 
@@ -494,26 +494,27 @@
 
 | 事实 | 证据 |
 |---|---|
-| `pgp_sign` 只按 `vault.gpg.source` 在导入密钥与生成密钥之间二选一，无 keyid 入参 | `src/internal/vault.rs:417-427,507-527` |
-| 签名失败映射 `LBR-AUTH-001` | `src/command/commit.rs:566-568` |
+| `vault::pgp_sign_with_key` 支持按完整 fingerprint 或 16 位 long key id（大小写不敏感）在 vault 生成密钥（G）与 ADR-VG-12 导入密钥（I）之间选钥，未知 keyid 返回错误映射 `LBR-AUTH-001` | `crates/libra-core/src/internal/vault.rs`, `src/command/commit.rs` |
+| 全量 SNAP ①–⑨ helper 与 15 项负向自检已交付 | `tests/helpers/snapshot.rs`, `tests/command/mod.rs`, `tests/fixtures/cs-01-signing/imported-secret.asc` |
+| 2026-11-30 UTC 本地验收：`commit_gpg_sign_keyid_selects_key` 1/1 PASS，`snapshot_detects_single_component_changes` 1/1 PASS，A 组 focused `commit_test` + `commit_editor_test` + `notes_test` + `push_test` + `ls_remote_test` + `snapshot_selftest` 411/411 PASS，`libra-core` `vault::` 59/59 PASS，`libra --lib` 53/53 PASS；仓库内命令文档已同步（SHA-256：`docs/commands/commit.md`=`c19f71da…`，`docs/commands/zh-CN/commit.md`=`70de371e…`，`docs/development/commands/commit.md`=`61bbdda3…`）；`COMPATIBILITY.md`、`CLAUDE.md` 与网站 `commit.en.md` 交由 Coordinator 合并收口 | Wave-C `C3` 本地验证（2026-11-30） |
 
 **夹具（FX-BASE 之外的差异化条件）:** 夹具一：同一仓库同时具备 vault 生成密钥 G 与导入密钥 I，`vault.gpg.source=imported`（默认签名者为 I）；夹具二：同样两把密钥但 `vault.gpg.source=generated`（默认签名者为 G）；I 的测试私钥材料放在 `tests/fixtures/cs-01-signing/`。各 AC 以实际公钥对去除签名的提交载荷验签（`pgp` crate）判定签名者，能区分「忽略 keyid、总用默认密钥」或只改写 issuer 字段的错误实现。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：夹具一中 `libra commit -S<G 的完整 fingerprint> -m a` 生成的提交，其 `gpgsig` 用 G 的公钥验签通过。
-- [ ] AC2：夹具一中 `libra commit -S<G 的 16 位 long key id 小写形式> -m b` 生成的提交，其 `gpgsig` 用 G 的公钥验签通过。
-- [ ] AC3：夹具二中 `libra commit -S<I 的完整 fingerprint> -m e` 生成的提交，其 `gpgsig` 用 I 的公钥验签通过。
-- [ ] AC4：夹具一中 `libra commit -S -m c` 生成的提交，其 `gpgsig` 用 I 的公钥验签通过。
-- [ ] AC5：对照：AC1 的提交的 `gpgsig` 用 I 的公钥验签失败。
-- [ ] AC6：`libra commit -S<不匹配任何仓库密钥的 keyid> -m d` 以 `LBR-AUTH-001` 失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：夹具一中 `libra commit -S<G 的完整 fingerprint> -m a` 生成的提交，其 `gpgsig` 用 G 的公钥验签通过。
+- [x] AC2：夹具一中 `libra commit -S<G 的 16 位 long key id 小写形式> -m b` 生成的提交，其 `gpgsig` 用 G 的公钥验签通过。
+- [x] AC3：夹具二中 `libra commit -S<I 的完整 fingerprint> -m e` 生成的提交，其 `gpgsig` 用 I 的公钥验签通过。
+- [x] AC4：夹具一中 `libra commit -S -m c` 生成的提交，其 `gpgsig` 用 I 的公钥验签通过。
+- [x] AC5：对照：AC1 的提交的 `gpgsig` 用 I 的公钥验签失败。
+- [x] AC6：`libra commit -S<不匹配任何仓库密钥的 keyid> -m d` 以 `LBR-AUTH-001` 失败。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。（仓库内 EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md`、`CLAUDE.md`、网站待 Coordinator 收口）
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_sign_keyid_selects_key)'`（V-2；new；覆盖 AC1–AC6）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::snapshot_selftest::snapshot_detects_single_component_changes)'`（V-2；new；SNAP helper 交付门的独立验证门，计入本卡 G-03 Verification；`tests/command/mod.rs` 以 `#[path = "../helpers/snapshot.rs"]` 引入 SNAP helper 并新增该自检模块；逐项覆盖「SNAP helper 交付门」所列全部单分量变化、不可解析 idx 的取快照失败与 ⑥ 放宽口径）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_gpg_sign_keyid_selects_key)'`（V-2；new；覆盖 AC1–AC6）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::snapshot_selftest::snapshot_detects_single_component_changes)'`（V-2；new；SNAP helper 交付门的独立验证门，计入本卡 G-03 Verification；`tests/command/mod.rs` 以 `#[path = "../helpers/snapshot.rs"]` 引入 SNAP helper 并新增该自检模块；逐项覆盖「SNAP helper 交付门」所列全部单分量变化、不可解析 idx 的取快照失败与 ⑥ 放宽口径）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `T-1`：修改共享签名 helper `src/internal/vault.rs`；同时命中 `T-4`：新增被多 target 复用的 SNAP helper（`tests/helpers/snapshot.rs`、`tests/command/mod.rs`）
 **Dependencies:** `CS-01`, `DEP-CS-07`
@@ -1922,7 +1923,7 @@
 ### Task CS-14a: 完善 `--cleanup=scissors` / `commit.cleanup=scissors` 与 cut-line（#982）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted` (2026-11-30 UTC)
 **Description:** 自 `CS-14` 拆出：`scissors` 在打开编辑器时插入以 `core.commentChar` 开头的 cut-line，并截断 cut-line 及其以下内容、保留其上的注释行；不打开编辑器时（`-F`、`--no-edit`）按 Git `get_cleanup_mode` 退化为 `whitespace`，保留 cut-line 及以下内容。`MERGE_MSG` 由本卡自建夹具写入；`SQUASH_MSG` 消费 `DEP-CS-01`（`MP-05`）。
 **Out of scope:** 修改 `src/command/merge.rs` 的消息生成（由 `MP-05` 承接）。
 
@@ -1930,25 +1931,26 @@
 
 | 事实 | 证据 |
 |---|---|
-| `append_status_section` 不在 `Scissors` 模式插入 cut-line；`truncate_at_scissors` 硬编码 `#` | `src/command/commit.rs:2098-2107,2222-2234` |
+| `append_status_section` / `build_verbose_template` 在 `Scissors` 模式按 `core.commentChar` 插入 cut-line；`truncate_at_scissors_with_comment_char` 按 `core.commentChar` 截断；未打开编辑器（`-F`、`--no-edit` 含 `MERGE_MSG`/`SQUASH_MSG`）退化为 `Whitespace` 保留 cut-line 及以下内容 | `src/command/commit.rs`, `tests/command/commit_editor_test.rs` |
+| 2026-11-30 UTC 本地验收：`commit_cleanup_scissors_editor_and_no_edit` 1/1 PASS，`commit_cleanup_scissors_squash_msg` 1/1 PASS，A 组 focused `commit_editor_test` PASS（411/411 回归通过）；常量经本机 Git 2.56.0 实测核对；仓库内命令文档已同步（SHA-256：`docs/commands/commit.md`=`c19f71da…`，`docs/commands/zh-CN/commit.md`=`70de371e…`，`docs/development/commands/commit.md`=`61bbdda3…`）；`COMPATIBILITY.md` 与网站 `commit.en.md` 交由 Coordinator 收口 | Wave-C `C3` 本地验证（2026-11-30） |
 
 **夹具（FX-BASE 之外的差异化条件）:** `core.commentChar=;`；AC4 的 `-F` 消息文件 `<msg>` 依次为 `body`、`; ------------------------ >8 ------------------------`、`tail` 三行（不打开编辑器时 cut-line 及 `tail` 必须保留，按 cut-line 截断的错误实现只得到 `body`）；编辑器在 cut-line 上方追加 `; keep` 行、下方追加 `drop` 行；冲突合并状态下的 `MERGE_MSG` 由测试写入 `Merge branch 'x'`、空行、cut-line 与 `; Conflicts:` 列表；期望字节由执行者用 pinned `6de20f6092` 构建的 git 对同一输入实测得到，作为常量写入用例，并在用例注释记录来源命令。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --cleanup=scissors`（打开编辑器）的模板含一行 `; ------------------------ >8 ------------------------`。
-- [ ] AC2：该提交的最终消息 MSG 与固定期望字节一致（cut-line 及其下方 `drop` 行被截断，其上方 `; keep` 行保留）。
-- [ ] AC3：`commit.cleanup=scissors` 配置下经编辑器提交的最终消息与 AC2 的消息逐字节一致。
-- [ ] AC4：`libra commit -F <msg> --cleanup=scissors`（不打开编辑器）的提交消息保留 cut-line 及其以下内容，MSG 与固定期望字节一致。
-- [ ] AC5：冲突合并状态下 `commit.cleanup=scissors` 时 `libra commit --no-edit` 使用自建 `MERGE_MSG` 生成的提交消息 MSG 与固定期望字节一致。
-- [ ] AC6：`DEP-CS-01` 提供的 `SQUASH_MSG` 在 `commit.cleanup=scissors` 下经 `libra commit --no-edit` 生成的提交消息 MSG 与固定期望字节一致。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --cleanup=scissors`（打开编辑器）的模板含一行 `; ------------------------ >8 ------------------------`。
+- [x] AC2：该提交的最终消息 MSG 与固定期望字节一致（cut-line 及其下方 `drop` 行被截断，其上方 `; keep` 行保留）。
+- [x] AC3：`commit.cleanup=scissors` 配置下经编辑器提交的最终消息与 AC2 的消息逐字节一致。
+- [x] AC4：`libra commit -F <msg> --cleanup=scissors`（不打开编辑器）的提交消息保留 cut-line 及其以下内容，MSG 与固定期望字节一致。
+- [x] AC5：冲突合并状态下 `commit.cleanup=scissors` 时 `libra commit --no-edit` 使用自建 `MERGE_MSG` 生成的提交消息 MSG 与固定期望字节一致。
+- [x] AC6：`DEP-CS-01` 提供的 `SQUASH_MSG` 在 `commit.cleanup=scissors` 下经 `libra commit --no-edit` 生成的提交消息 MSG 与固定期望字节一致。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。（仓库内 EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站待 Coordinator 收口）
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_cleanup_scissors_editor_and_no_edit)'`（V-2；new；覆盖 AC1–AC5）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_cleanup_scissors_squash_msg)'`（V-2；new；覆盖 AC6）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_cleanup_scissors_editor_and_no_edit)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_cleanup_scissors_squash_msg)'`（V-2；new；覆盖 AC6）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-14`, `DEP-CS-01`, `DEP-CS-07`
@@ -3285,7 +3287,7 @@
 ### Task CS-19: 支持 `libra commit --amend` 按 `notes.rewrite.amend` / `notes.rewriteRef` 复制 notes（#777）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted` (2026-11-30 UTC)
 **Description:** 按 Git 语义（`notes.rewriteRef` 无默认值、未配置则不复制；`notes.rewrite.amend` 默认 true；`notes-utils.c:120-129` 拒绝 `refs/notes/` 之外的 ref）：amend 成功后在第二个 operation 阶段把原提交在单个精确 `notes.rewriteRef` 上的 note 复制（不移动）到新提交（Libra 的 notes 是 `notes` 表中 `(notes_ref, object) → blob` 映射，复制即为新提交新增一行、指向同一 blob）；目标提交已有 note 时按 `notes.rewriteMode` 的 Git 默认值 `concatenate` 合并（`notes-utils.c:108-118,144`）；`notes.rewriteMode` 的非默认值由 `CS-19c` 承接；`refs/notes/` 之外的值以 Git 同款警告 `Refusing to rewrite notes in <ref> (outside of refs/notes/)` 拒绝。多值与 glob 展开由 `CS-19b` 承接；第二阶段的锁序、持锁基线比较与失败语义由 `CS-19a` 承接；四卡经 `REL-CS-08` 同版发布。已拆出 `CS-19c`、`CS-19b`、`CS-19a`。
 **Out of scope:** 多值与 glob 形式的 `notes.rewriteRef`（由 `CS-19b` 承接）；第二阶段的锁、基线比较与失败语义（由 `CS-19a` 承接）；`rebase` 的 `notes.rewrite.rebase`（尚未排期）；`GIT_NOTES_REWRITE_REF`（尚未排期）。
 
@@ -3293,30 +3295,28 @@
 
 | 事实 | 证据 |
 |---|---|
-| amend 路径只运行 `PostRewrite` hook，不复制 notes | `src/command/commit.rs:1580-1590` |
-| repository 先于 worktree 的锁序；`command_may_mutate_shared_refs` 不含 `commit` | `src/internal/operation/middleware.rs:125-154,389-398` |
-| Git `notes.rewriteMode` 解析与默认 `concatenate` | `notes-utils.c:108-118,144,178-184` @ `6de20f6092` |
-| Libra notes 以 blob 存储、映射写入 SQLite `notes` 表（`notes_ref`、`object`、`blob`，唯一键 `(notes_ref, object)`），不建立 `refs/notes/*` ref、notes 树或提交对象 | `src/internal/notes.rs:1-5,212,567-584`; `sql/migrations/2026061401_notes.sql:1-9` |
+| `notes::rewrite_notes_for_amend` 按 `notes.rewrite.amend`（默认 `true`）与单个精确 `notes.rewriteRef`（必须以 `refs/notes/` 开头，否则发出 Git 同款警告）复制 note（目标无 note 时直接复用原 blob OID，已有 note 时按 `concatenate` 合并为 `"t1\n\nn1\n"`）并在 `commit.rs` amend 路径中调用 | `src/command/notes.rs`, `src/command/commit.rs`, `tests/command/commit_test.rs` |
+| 2026-11-30 UTC 本地验收：`commit_amend_notes_rewrite` 1/1 PASS（AC1–AC8 全覆盖含 SNAP-Δ）；A 组 focused `commit_test` 与 `notes_test` PASS（411/411 回归通过）；仓库内命令文档已同步（SHA-256：`docs/commands/commit.md`=`c19f71da…`，`docs/commands/zh-CN/commit.md`=`70de371e…`，`docs/development/commands/commit.md`=`61bbdda3…`）；`COMPATIBILITY.md` 与网站 `commit.en.md` 交由 Coordinator 收口 | Wave-C `C3` 本地验证（2026-11-30） |
 
 **夹具（FX-BASE 之外的差异化条件）:** 原提交在 `refs/notes/commits` 上有 note `n1`，另有无关提交在 `refs/notes/commits` 上带 note `m1`；`notes.rewriteRef=refs/notes/commits`；对照夹具分别设 `notes.rewrite.amend=false`、不设 `notes.rewriteRef`、设 `notes.rewriteRef=refs/heads/main`。另一夹具中，执行者先在独立副本上以固定的 `GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE` 运行同一 amend 求得新提交 OID，再在被测副本上为该 OID 预先添加 note `t1`；期望的合并后 note 字节由 pinned `6de20f6092` 构建的 git 对同一输入实测并写入用例常量。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`notes.rewrite.amend` 未设置时 `libra commit --amend -m x` 后新提交在 `refs/notes/commits` 上的 note 内容为 `n1`。
-- [ ] AC2：同一 amend 前后 SNAP-Δ 只含：① 当前分支 ref、② 其 reflog、⑤ 新提交对象、⑨ `notes` 表新增一行 `(refs/notes/commits, <新提交>, <n1 的 blob>)`（原提交上的 `n1` 行与无关提交上的 `m1` 行不变）。
-- [ ] AC3：`notes.rewrite.amend=false` 时 amend 前后 SNAP-Δ 只含当前分支 ref、其 reflog 与新提交对象的变化。
-- [ ] AC4：未设置 `notes.rewriteRef` 时 amend 前后 SNAP-Δ 只含当前分支 ref、其 reflog 与新提交对象的变化。
-- [ ] AC5：`notes.rewriteRef=refs/heads/main` 时 `libra commit --amend -m y` 的 stderr 含 `Refusing to rewrite notes in refs/heads/main (outside of refs/notes/)`。
-- [ ] AC6：同一场景 amend 前后 SNAP-Δ 只含当前分支 ref、其 reflog 与新提交对象的变化。
-- [ ] AC7：新提交 OID 已有 note `t1` 时，amend 后新提交在 `refs/notes/commits` 上的 note 字节与 pinned Git `concatenate` 实测常量一致。
-- [ ] AC8：AC7 的 amend 前后 SNAP-Δ 只含：① 当前分支 ref、② 其 reflog、⑤ 新提交对象与合并后 note 的新 blob、⑨ `(refs/notes/commits, <新提交>)` 行的 `blob` 由 `t1` 的 blob 变为合并后 blob（原提交 `n1` 行与 `m1` 行不变）。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`notes.rewrite.amend` 未设置时 `libra commit --amend -m x` 后新提交在 `refs/notes/commits` 上的 note 内容为 `n1`。
+- [x] AC2：同一 amend 前后 SNAP-Δ 只含：① 当前分支 ref、② 其 reflog、⑤ 新提交对象、⑨ `notes` 表新增一行 `(refs/notes/commits, <新提交>, <n1 的 blob>)`（原提交上的 `n1` 行与无关提交上的 `m1` 行不变）。
+- [x] AC3：`notes.rewrite.amend=false` 时 amend 前后 SNAP-Δ 只含当前分支 ref、其 reflog 与新提交对象的变化。
+- [x] AC4：未设置 `notes.rewriteRef` 时 amend 前后 SNAP-Δ 只含当前分支 ref、其 reflog 与新提交对象的变化。
+- [x] AC5：`notes.rewriteRef=refs/heads/main` 时 `libra commit --amend -m y` 的 stderr 含 `Refusing to rewrite notes in refs/heads/main (outside of refs/notes/)`。
+- [x] AC6：同一场景 amend 前后 SNAP-Δ 只含当前分支 ref、其 reflog 与新提交对象的变化。
+- [x] AC7：新提交 OID 已有 note `t1` 时，amend 后新提交在 `refs/notes/commits` 上的 note 字节与 pinned Git `concatenate` 实测常量一致。
+- [x] AC8：AC7 的 amend 前后 SNAP-Δ 只含：① 当前分支 ref、② 其 reflog、⑤ 新提交对象与合并后 note 的新 blob、⑨ `(refs/notes/commits, <新提交>)` 行的 `blob` 由 `t1` 的 blob 变为合并后 blob（原提交 `n1` 行与 `m1` 行不变）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。（仓库内 EN/zh-CN/dev 文档已完成；`COMPATIBILITY.md` 与网站待 Coordinator 收口）
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_amend_notes_rewrite)'`（V-2；new；覆盖 AC1–AC8）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_amend_notes_rewrite)'`（V-2；new；覆盖 AC1–AC8）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::notes_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::notes_test::/)'`（V-3 共享回归组）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-08` 的 `T-2` 覆盖）
 **Dependencies:** `CS-18c`, `DEP-CS-04`, `DEP-CS-07`

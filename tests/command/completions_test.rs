@@ -433,3 +433,387 @@ Write-Output ("RESTORE:" + (($r2.CompletionMatches | ForEach-Object {{ $_.Comple
         assert!(stdout.contains("--patch"), "pwsh stdout:\n{stdout}");
     }
 }
+
+// ============================================================================
+// CP-02: Complete static fixed-value suggestions
+// ============================================================================
+
+#[test]
+fn completions_static_values_every_fixed_row_emits_expected_suggestions() {
+    use libra::internal::completion::static_metadata::{
+        apply_static_metadata, find_command_by_path, registered_fixed_value_entries,
+    };
+
+    let dir = tempdir().unwrap();
+    let prepared = apply_static_metadata(libra::cli::build_cli_command())
+        .expect("apply_static_metadata must succeed on live CLI tree");
+
+    // 1. Every registered fixed-value row must attach the exact expected vocabulary.
+    let mut row_count = 0usize;
+    for (key, expected_values) in registered_fixed_value_entries() {
+        row_count += 1;
+        let arg_id = key.arg_id.expect("fixed value key must name an arg_id");
+        let cmd = find_command_by_path(&prepared, key.command_path)
+            .expect("fixed value command path must exist");
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id().as_str() == arg_id)
+            .expect("fixed value arg_id must exist");
+        let actual: Vec<String> = arg
+            .get_possible_values()
+            .into_iter()
+            .map(|pv| pv.get_name().to_string())
+            .collect();
+        let expected: Vec<String> = expected_values.iter().map(|v| (*v).to_string()).collect();
+        assert_eq!(
+            actual, expected,
+            "attached possible values mismatch for `{}` / `{arg_id}`",
+            key.command_path
+        );
+    }
+    assert!(
+        row_count >= 20,
+        "expected comprehensive fixed-value coverage across core + Libra-only commands (got {row_count})"
+    );
+
+    // 2. Generated scripts for shells whose clap_complete 4.6 AOT backend emits
+    //    static option-value tables (bash, zsh, fish) must contain representative
+    //    fixed choices across core Git-compatible commands and Libra-only filters.
+    for shell in ["bash", "zsh", "fish"] {
+        let out = run_libra_command(&["completions", shell], dir.path());
+        assert_eq!(out.status.code(), Some(0));
+        let script = String::from_utf8(out.stdout).expect("UTF-8 completion script");
+        for needle in [
+            "diff3",
+            "myersMinimal",
+            "histogram",
+            "blake3",
+            "filesystem",
+            "bool-or-str",
+            "expiry-date",
+            "octopus",
+            "repository-v1",
+            "committed-files-v1",
+            "claude-code",
+            "opencode",
+            "hermes",
+            "active",
+            "stopped",
+            "cache-evict",
+            "weekly",
+        ] {
+            assert!(
+                script.contains(needle),
+                "{shell} completion script missing fixed-value suggestion `{needle}`"
+            );
+        }
+    }
+
+    // 3. PowerShell and Elvish AOT generators in clap_complete 4.6 emit
+    //    subcommand + parameter names rather than per-option value tables;
+    //    confirm both still generate cleanly with all fixed-value option flags.
+    for shell in ["powershell", "elvish"] {
+        let out = run_libra_command(&["completions", shell], dir.path());
+        assert_eq!(out.status.code(), Some(0));
+        let script = String::from_utf8(out.stdout).expect("UTF-8 completion script");
+        for flag in [
+            "--conflict",
+            "--algorithm",
+            "--object-format",
+            "--ref-format",
+            "--profile",
+            "--capture-mode",
+            "--state",
+            "--agent",
+            "--task",
+            "--schedule",
+        ] {
+            assert!(
+                script.contains(flag),
+                "{shell} completion script missing fixed-value option flag `{flag}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn completions_static_values_open_ended_params_retain_accepted_inputs() {
+    let dir = tempdir().unwrap();
+
+    // Completion-only fixed-value metadata must NEVER restrict live CLI parsing.
+    let live = libra::cli::build_cli_command();
+    for argv in [
+        &["libra", "init", "--object-format", "SHA256"][..],
+        &["libra", "agent", "enable", "--agent", "claude"][..],
+        &["libra", "agent", "enable", "--agent", "claude_code"][..],
+        &["libra", "agent", "disable", "--agent", "gemini"][..],
+        &[
+            "libra",
+            "agent",
+            "session",
+            "list",
+            "--state",
+            "custom-state",
+        ][..],
+        &[
+            "libra",
+            "agent",
+            "session",
+            "list",
+            "--agent",
+            "claude_code",
+        ][..],
+        &["libra", "diff", "--color-moved=dimmed_zebra"][..],
+        &[
+            "libra",
+            "maintenance",
+            "register",
+            "--schedule",
+            "0 * * * *",
+        ][..],
+    ] {
+        live.clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|err| {
+                panic!("live CLI must still accept open-ended input {argv:?}: {err}")
+            });
+    }
+
+    // End-to-end binary check: `init --object-format SHA256` succeeds cleanly.
+    let init_dir = dir.path().join("upper-sha256");
+    std::fs::create_dir_all(&init_dir).unwrap();
+    let res = run_libra_command(&["init", "--object-format", "SHA256"], &init_dir);
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "uppercase --object-format SHA256 must stay accepted; stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+}
+
+#[test]
+fn completions_static_values_secrets_have_no_enumerated_suggestions() {
+    use libra::internal::completion::static_metadata::{
+        SECRET_EXCLUDED_ARG_KEYS, StaticMetadataEntry, StaticMetadataHint, apply_static_metadata,
+        find_command_by_path, validate_registrations,
+    };
+
+    let raw = libra::cli::build_cli_command();
+    let prepared = apply_static_metadata(libra::cli::build_cli_command())
+        .expect("apply_static_metadata must succeed");
+
+    for key in SECRET_EXCLUDED_ARG_KEYS {
+        let arg_id = key.arg_id.expect("secret key has arg_id");
+        let cmd =
+            find_command_by_path(&prepared, key.command_path).expect("secret command path exists");
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id().as_str() == arg_id)
+            .expect("secret arg_id exists");
+        assert!(
+            !arg.get_action().takes_values() || arg.get_possible_values().is_empty(),
+            "secret value-taking arg `{arg_id}` on `{}` must have zero enumerated suggestions",
+            key.command_path
+        );
+
+        // Guard must fail closed if someone attempts to attach FixedValues to a secret arg.
+        let forbidden = [StaticMetadataEntry {
+            key: key.clone(),
+            hint: StaticMetadataHint::FixedValues(&["dummy"]),
+        }];
+        assert!(
+            validate_registrations(&raw, &forbidden).is_err(),
+            "guard must reject FixedValues on secret arg `{arg_id}` of `{}`",
+            key.command_path
+        );
+    }
+}
+
+#[test]
+fn completions_static_values_creation_names_not_populated_as_existing_selectors() {
+    use libra::internal::completion::static_metadata::{
+        CREATION_NAME_ARG_KEYS, StaticMetadataEntry, StaticMetadataHint, apply_static_metadata,
+        find_command_by_path, validate_registrations,
+    };
+
+    let raw = libra::cli::build_cli_command();
+    let prepared = apply_static_metadata(libra::cli::build_cli_command())
+        .expect("apply_static_metadata must succeed");
+
+    for key in CREATION_NAME_ARG_KEYS {
+        let arg_id = key.arg_id.expect("creation-name key has arg_id");
+        let cmd = find_command_by_path(&prepared, key.command_path)
+            .expect("creation-name command path exists");
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id().as_str() == arg_id)
+            .expect("creation-name arg_id exists");
+        assert!(
+            arg.get_possible_values().is_empty(),
+            "creation-name arg `{arg_id}` on `{}` must not have enumerated selectors",
+            key.command_path
+        );
+
+        let forbidden = [StaticMetadataEntry {
+            key: key.clone(),
+            hint: StaticMetadataHint::FixedValues(&["existing"]),
+        }];
+        assert!(
+            validate_registrations(&raw, &forbidden).is_err(),
+            "guard must reject FixedValues on creation-name arg `{arg_id}` of `{}`",
+            key.command_path
+        );
+    }
+}
+
+#[test]
+fn completions_static_values_shell_fixtures() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+
+    // Bash behavioral fixture (isolated --noprofile --norc).
+    if Command::new("bash").arg("--version").output().is_ok() {
+        let bash_script_out = run_libra_command(&["completions", "bash"], dir.path());
+        assert_eq!(bash_script_out.status.code(), Some(0));
+        let script_path = dir.path().join("libra-values.bash");
+        std::fs::write(&script_path, &bash_script_out.stdout).unwrap();
+
+        let probe = format!(
+            r#"
+set -eo pipefail
+source "{}"
+COMP_WORDS=(libra restore --conflict "")
+COMP_CWORD=3
+_libra libra "" "--conflict"
+printf 'CONFLICT:%s\n' "${{COMPREPLY[*]}}"
+COMP_WORDS=(libra init --object-format "")
+COMP_CWORD=3
+_libra libra "" "--object-format"
+printf 'OBJFMT:%s\n' "${{COMPREPLY[*]}}"
+COMP_WORDS=(libra diff --algorithm "")
+COMP_CWORD=3
+_libra libra "" "--algorithm"
+printf 'DIFFALG:%s\n' "${{COMPREPLY[*]}}"
+COMP_WORDS=(libra agent session list --state "")
+COMP_CWORD=5
+_libra libra "" "--state"
+printf 'SESSSTATE:%s\n' "${{COMPREPLY[*]}}"
+COMP_WORDS=(libra agent enable --agent "")
+COMP_CWORD=4
+_libra libra "" "--agent"
+printf 'AGENTENABLE:%s\n' "${{COMPREPLY[*]}}"
+COMP_WORDS=(libra cloud snapshot --profile "")
+COMP_CWORD=4
+_libra libra "" "--profile"
+printf 'CLOUDPROF:%s\n' "${{COMPREPLY[*]}}"
+"#,
+            script_path.display()
+        );
+        let res = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &probe])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .expect("run bash fixed-value fixture");
+        assert!(
+            res.status.success(),
+            "bash fixed-value fixture failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains("CONFLICT:") && stdout.contains("merge") && stdout.contains("diff3"),
+            "bash conflict stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("OBJFMT:")
+                && stdout.contains("sha1")
+                && stdout.contains("sha256")
+                && stdout.contains("blake3"),
+            "bash object-format stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("DIFFALG:")
+                && stdout.contains("myersMinimal")
+                && stdout.contains("histogram"),
+            "bash diff algorithm stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("SESSSTATE:")
+                && stdout.contains("active")
+                && stdout.contains("stopped"),
+            "bash agent session state stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("AGENTENABLE:")
+                && stdout.contains("claude-code")
+                && stdout.contains("codex")
+                && stdout.contains("opencode"),
+            "bash agent enable stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("CLOUDPROF:")
+                && stdout.contains("repository-v1")
+                && stdout.contains("committed-files-v1"),
+            "bash cloud profile stdout:\n{stdout}"
+        );
+    }
+
+    // PowerShell behavioral fixture (isolated -NoProfile -NonInteractive).
+    // Note: clap_complete 4.6's PowerShell AOT backend emits subcommand and
+    // parameter-name completions rather than per-option value lists; verify
+    // the script loads cleanly and completes the fixed-value option flags.
+    if Command::new("pwsh").arg("--version").output().is_ok() {
+        let ps_script_out = run_libra_command(&["completions", "powershell"], dir.path());
+        assert_eq!(ps_script_out.status.code(), Some(0));
+        let script_path = dir.path().join("libra-values.ps1");
+        std::fs::write(&script_path, &ps_script_out.stdout).unwrap();
+
+        let probe = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+. "{}"
+$r1 = TabExpansion2 -inputScript 'libra restore --con' -cursorColumn 19
+Write-Output ("CONFLICT:" + (($r1.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) -join ' '))
+$r2 = TabExpansion2 -inputScript 'libra init --object-' -cursorColumn 20
+Write-Output ("OBJFMT:" + (($r2.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) -join ' '))
+$r3 = TabExpansion2 -inputScript 'libra agent session list --st' -cursorColumn 29
+Write-Output ("SESSSTATE:" + (($r3.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) -join ' '))
+$r4 = TabExpansion2 -inputScript 'libra cloud snapshot --pro' -cursorColumn 26
+Write-Output ("CLOUDPROF:" + (($r4.CompletionMatches | ForEach-Object {{ $_.CompletionText }}) -join ' '))
+"#,
+            script_path.display()
+        );
+        let res = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &probe])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .output()
+            .expect("run pwsh fixed-value fixture");
+        assert!(
+            res.status.success(),
+            "pwsh fixed-value fixture failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains("CONFLICT:") && stdout.contains("--conflict"),
+            "pwsh conflict stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("OBJFMT:") && stdout.contains("--object-format"),
+            "pwsh object-format stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("SESSSTATE:") && stdout.contains("--state"),
+            "pwsh agent session state stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("CLOUDPROF:") && stdout.contains("--profile"),
+            "pwsh cloud profile stdout:\n{stdout}"
+        );
+    }
+}

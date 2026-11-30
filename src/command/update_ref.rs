@@ -1134,8 +1134,156 @@ async fn apply_prepared_batch(
                     CliError::fatal(error.to_string())
                         .with_stable_code(StableErrorCode::IoReadFailed)
                 })?;
+
+            // Phase 1: validate every policy gate and CAS/verify precondition
+            // across the entire batch before mutating any ref, tracking
+            // simulated intra-batch mutations on the same ref.
+            let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind());
+            let mut simulated: std::collections::HashMap<String, Option<String>> =
+                std::collections::HashMap::new();
             for command in &prepared {
-                let res = match &command.kind {
+                if !simulated.contains_key(&command.branch) {
+                    let current =
+                        Branch::find_branch_result_with_store(&*git_store, &command.branch, None)
+                            .await
+                            .map_err(|error| {
+                                CliError::fatal(error.to_string())
+                                    .with_exit_code(128)
+                                    .with_stable_code(StableErrorCode::RepoStateInvalid)
+                            })?
+                            .map(|b| b.commit.to_string());
+                    simulated.insert(command.branch.clone(), current);
+                }
+                let current = simulated.get(&command.branch).cloned().flatten();
+
+                let check_policy = !matches!(command.kind, PreparedKind::Verify { .. });
+                if check_policy {
+                    let protected = crate::internal::metadata::MetadataKv::is_protected_with_store(
+                        &*meta_store,
+                        &command.branch,
+                    )
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(error.to_string())
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::RepoStateInvalid)
+                    })?;
+                    if protected {
+                        return Err(CliError::fatal(
+                            UpdateRefTxError::PolicyBlocked {
+                                branch: command.branch.clone(),
+                                policy: "protected".to_string(),
+                            }
+                            .to_string(),
+                        )
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::RepoStateInvalid));
+                    }
+                    let archived = crate::internal::metadata::MetadataKv::is_archived_with_store(
+                        &*meta_store,
+                        &command.branch,
+                    )
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(error.to_string())
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::RepoStateInvalid)
+                    })?;
+                    if archived {
+                        return Err(CliError::fatal(
+                            UpdateRefTxError::PolicyBlocked {
+                                branch: command.branch.clone(),
+                                policy: "archived".to_string(),
+                            }
+                            .to_string(),
+                        )
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::RepoStateInvalid));
+                    }
+                }
+
+                let check_cas =
+                    |expected: &OldValue, current: &Option<String>| match (expected, current) {
+                        (OldValue::MustNotExist, Some(actual)) => {
+                            Err(UpdateRefTxError::MustNotExist {
+                                ref_name: command.full_ref.clone(),
+                                actual: actual.clone(),
+                            })
+                        }
+                        (OldValue::MustNotExist, None) => Ok(()),
+                        (OldValue::Exact(want), actual)
+                            if actual.as_deref() != Some(want.as_str()) =>
+                        {
+                            Err(UpdateRefTxError::CasMismatch {
+                                ref_name: command.full_ref.clone(),
+                                expected: want.clone(),
+                                actual: actual.clone().unwrap_or_else(|| zero.clone()),
+                            })
+                        }
+                        (OldValue::Exact(_), _) => Ok(()),
+                    };
+
+                let preflight = match &command.kind {
+                    PreparedKind::Update { new, old } => {
+                        let res = match old.as_ref() {
+                            Some(expected) => check_cas(expected, &current),
+                            None => Ok(()),
+                        };
+                        if res.is_ok() {
+                            simulated.insert(command.branch.clone(), Some(new.clone()));
+                        }
+                        res
+                    }
+                    PreparedKind::Create { new } => {
+                        let res = check_cas(&OldValue::MustNotExist, &current);
+                        if res.is_ok() {
+                            simulated.insert(command.branch.clone(), Some(new.clone()));
+                        }
+                        res
+                    }
+                    PreparedKind::Delete { old } => {
+                        let res = match old.as_ref() {
+                            Some(expected) => check_cas(expected, &current),
+                            None => Ok(()),
+                        };
+                        if res.is_ok() {
+                            simulated.insert(command.branch.clone(), None);
+                        }
+                        res
+                    }
+                    PreparedKind::Verify { old } => match old.as_ref() {
+                        Some(expected) => check_cas(expected, &current),
+                        None if current.is_none() => Err(UpdateRefTxError::DoesNotExist {
+                            ref_name: command.full_ref.clone(),
+                        }),
+                        None => Ok(()),
+                    },
+                };
+                preflight.map_err(|error| {
+                    CliError::fatal(error.to_string())
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::RepoStateInvalid)
+                })?;
+            }
+
+            // Phase 2: apply commands, recording each committed mutation so any
+            // unexpected mid-batch error/CAS conflict rolls back prior writes.
+            struct AppliedMutation {
+                branch: String,
+                full_ref: String,
+                pre_oid: Option<String>,
+                post_oid: Option<String>,
+                pre_reflog_max_id: i64,
+            }
+            let mut applied: Vec<AppliedMutation> = Vec::new();
+            for command in &prepared {
+                let pre_reflog_max_id = git_store
+                    .list_reflog(&command.full_ref, None, None)
+                    .await
+                    .ok()
+                    .and_then(|entries| entries.iter().map(|e| e.id).max())
+                    .unwrap_or(0);
+                let res: Result<Option<UpdateRefOutcome>, UpdateRefTxError> = match &command.kind {
                     PreparedKind::Update { new, old } => apply_ref_update_with_store(
                         &*git_store,
                         &*config_store,
@@ -1147,7 +1295,7 @@ async fn apply_prepared_batch(
                         &message,
                     )
                     .await
-                    .map(|_| ()),
+                    .map(Some),
                     PreparedKind::Create { new } => {
                         let must_not_exist = OldValue::MustNotExist;
                         apply_ref_update_with_store(
@@ -1161,7 +1309,7 @@ async fn apply_prepared_batch(
                             &message,
                         )
                         .await
-                        .map(|_| ())
+                        .map(Some)
                     }
                     PreparedKind::Delete { old } => apply_ref_update_with_store(
                         &*git_store,
@@ -1174,22 +1322,66 @@ async fn apply_prepared_batch(
                         &message,
                     )
                     .await
-                    .map(|_| ()),
-                    PreparedKind::Verify { old } => {
-                        verify_ref_value_with_store(
-                            &*git_store,
-                            &command.branch,
-                            &command.full_ref,
-                            old.as_ref(),
-                        )
-                        .await
-                    }
+                    .map(Some),
+                    PreparedKind::Verify { old } => verify_ref_value_with_store(
+                        &*git_store,
+                        &command.branch,
+                        &command.full_ref,
+                        old.as_ref(),
+                    )
+                    .await
+                    .map(|()| None),
                 };
-                res.map_err(|error| {
-                    CliError::fatal(error.to_string())
-                        .with_exit_code(128)
-                        .with_stable_code(StableErrorCode::RepoStateInvalid)
-                })?;
+                match res {
+                    Ok(Some(outcome)) if outcome.old != outcome.new => {
+                        applied.push(AppliedMutation {
+                            branch: command.branch.clone(),
+                            full_ref: command.full_ref.clone(),
+                            pre_oid: outcome.old,
+                            post_oid: outcome.new,
+                            pre_reflog_max_id,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        for mutation in applied.into_iter().rev() {
+                            let key = crate::storage::git_store::RefKey::LocalBranch {
+                                name: mutation.branch,
+                            };
+                            let expected_target = mutation
+                                .post_oid
+                                .map(crate::storage::git_store::RefTarget::Direct);
+                            let restore_target = mutation
+                                .pre_oid
+                                .map(crate::storage::git_store::RefTarget::Direct);
+                            let _ = git_store
+                                .update_ref_cas(
+                                    &key,
+                                    expected_target.as_ref(),
+                                    restore_target.as_ref(),
+                                    &[],
+                                )
+                                .await;
+                            if let Ok(entries) =
+                                git_store.list_reflog(&mutation.full_ref, None, None).await
+                            {
+                                let added_ids: Vec<i64> = entries
+                                    .into_iter()
+                                    .filter(|e| e.id > mutation.pre_reflog_max_id)
+                                    .map(|e| e.id)
+                                    .collect();
+                                if !added_ids.is_empty() {
+                                    let _ = git_store
+                                        .delete_reflog_entries(&mutation.full_ref, None, &added_ids)
+                                        .await;
+                                }
+                            }
+                        }
+                        return Err(CliError::fatal(error.to_string())
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::RepoStateInvalid));
+                    }
+                }
             }
         }
         crate::storage::StorageBackendKind::Sqlite => {

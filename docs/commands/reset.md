@@ -18,7 +18,7 @@ libra reset [<target>] --pathspec-from-file=<file> [--pathspec-file-nul]
 
 - **`--soft`**: moves HEAD only. The index and working tree are untouched, so all differences between the old HEAD and the target appear as staged changes. Useful for squashing commits.
 - **`--mixed`** (default): moves HEAD and resets the index. The working tree is untouched, so changes appear as unstaged modifications. Useful for un-staging files.
-- **`--hard`**: moves HEAD, resets the index, and restores the working tree. All uncommitted changes are discarded. Useful for fully reverting to a known state.
+- **`--hard`**: moves HEAD, resets the index, and restores the working tree. All uncommitted changes are discarded. Any unmerged index paths (stages 1–3, such as modify/delete conflicts) that do not exist in the target tree are removed from the working tree rather than left behind as untracked files; gitlink (`160000`) entries remain excluded. Useful for fully reverting to a known state.
 - **`--merge`**: resets HEAD/index and updates paths changed between the old HEAD and target, while preserving unstaged changes whose index entry already matches the target. It refuses before mutation when a target/index change would overwrite an unstaged path.
 - **`--keep`**: resets HEAD/index and updates paths changed between the old HEAD and target, but refuses when any such path has staged or unstaged local changes. Local changes on unaffected paths are preserved.
 
@@ -72,6 +72,14 @@ Revert currently stores textual conflicts as stage-0 blobs. A whole-tree reset a
 Each item is taken **literally**. Unlike Git's default line mode, Libra does **not** perform C-style quoted-path decoding — a line such as `"a b.txt"` is interpreted as a path that literally contains the quote characters, not as `a b.txt`. For paths with special characters (spaces, newlines), use `--pathspec-file-nul` and emit the raw bytes. This matches Libra's existing literal handling of command-line pathspecs.
 
 Supplying both `--pathspec-from-file` and command-line pathspecs is a usage error (`LBR-CLI-002`). Every pathspec — from either source — is normalised relative to the working directory and rejected if it escapes the repository (`../` traversal → `LBR-CLI-002`).
+
+### Bare repositories
+
+In a bare repository (`core.bare=true`), only `--soft` is permitted:
+
+- `--hard`, `--merge`, and `--keep` refuse before any write with `fatal: this operation must be run in a work tree` (`LBR-REPO-003`, exit 128, matching Git).
+- `--mixed`, default mode, and pathspec resets refuse before any write with `fatal: mixed reset is not allowed in a bare repository` (`LBR-REPO-003`, exit 128, matching Git).
+- An invalid `core.bare` value fails closed with `LBR-CLI-002` (exit 129; Git exits 128), and an unreadable `core.bare` config fails closed with `LBR-IO-001` (exit 128). Target resolution and pathspec mode conflicts are reported before the bare-repository check, matching Git.
 
 ### Why `--no-refresh` is a no-op
 
@@ -272,6 +280,10 @@ Mixed mode is the safest general-purpose reset: it un-stages changes without dis
 | `--pathspec-from-file` with command-line pathspecs | `LBR-CLI-002` | "provide pathspecs either on the command line or via --pathspec-from-file, not both." |
 | Pathspec escapes the working directory | `LBR-CLI-002` | "pathspecs must stay within the repository working directory." |
 | Pathspec file/stdin read failure | `LBR-IO-001` | "check that the pathspec file exists and is readable." |
+| `--hard`/`--merge`/`--keep` in a bare repository (`this operation must be run in a work tree`) | `LBR-REPO-003` | -- (exit 128, matches Git) |
+| `--mixed`, default, or pathspec reset in a bare repository (`mixed reset is not allowed in a bare repository`) | `LBR-REPO-003` | -- (exit 128, matches Git) |
+| Invalid `core.bare` boolean value | `LBR-CLI-002` | -- (exit 129; Git exits 128) |
+| Failed to read `core.bare` config | `LBR-IO-001` | -- (exit 128) |
 | Rollback failure | (primary code) | (primary hint) |
 
 Reset emits recovery and cleanup warnings to stderr after rendering its result, including with `--json` and `--machine`. The success JSON schema stays unchanged; `--exit-code-on-warning` returns 9 when such a warning occurs, even though the reset itself completed. An unmerged index without a stopped pick/revert does not produce a sequence-recovery warning.

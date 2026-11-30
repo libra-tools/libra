@@ -6,7 +6,7 @@ Create, list, or delete tags.
 
 ```
 libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f] [-s]
-libra tag -l [-n <lines>] [--points-at <object>] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]]
+libra tag -l [-n <lines>] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]]
 libra tag -v <name>
 libra tag -d <name>
 ```
@@ -35,7 +35,7 @@ List forms (`-l`, `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`
 | `-e` | `--edit` | | Open an editor to compose or edit the annotated-tag message. With `-m`/`-F` the editor is pre-filled with that message; without them it composes a new one. `-a` alone is the same editor path. Comment lines are stripped; an empty result aborts. |
 | `-f` | `--force` | | Overwrite an existing tag |
 | `-n` | `--n-lines` | `<lines>` | Number of annotation lines to display when listing (0 = names only) |
-| | `--points-at` | `<object>` | List only tags pointing at the given object (peeled to its commit); implies list mode. Each tag is peeled through its whole tag chain (a tag of a tag peels to the final commit); a tag whose chain ends at a tree or blob never matches. |
+| | `--points-at` | `[<object>]` | List only tags pointing at the given object (defaults to `HEAD` when omitted); implies list mode. This option may be given more than once to list tags matching any of the given objects (union). The argument itself is not peeled — naming an annotated tag matches that tag object and any nested tags pointing to it (use `<tag>^{}` to match the peeled commit), and tree or blob objects are accepted as well. Each tag matches if its ref value or any object along its tag peel chain equals one of the target objects. |
 | `-s` | `--sign` | | Sign the annotated tag with a vault PGP key (requires `-m`; not Git GPG-interoperable) |
 | | `--no-sign` | | Do not sign the tag, countermanding an earlier `-s`/`--sign` (last one on the command line wins). Tags are unsigned by default, so on its own this is a no-op. |
 | `-v` | `--verify` | `<name>` | Verify a tag's PGP signature against the repository's configured public keys (active, generated, or historical; exit 0 good, exit 1 bad) |
@@ -242,7 +242,8 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | `<commit>` cannot be read: "failed to resolve '<commit>': the object store could not be read" | `LBR-IO-001` | "check that the repository is readable and retry." (exit 128) |
 | `<commit>`'s object graph is corrupt (e.g. a tag whose target is missing): "failed to resolve '<commit>': its object graph is corrupt or incomplete" | `LBR-REPO-002` | "run 'libra fsck' to inspect missing objects." (exit 128) |
 | Tag not found (delete/show) | `LBR-CLI-003` | "use 'libra tag -l' to list available tags." |
-| Unresolvable `--points-at` object | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." |
+| Unresolvable `--points-at` object (`error: malformed object name '<x>'`) | `LBR-CLI-003` | -- (exit 129, matches Git) |
+| Unresolvable `--contains`/`--no-contains`/`--merged`/`--no-merged` object (`fatal: not a valid object name: '<x>'`) | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." |
 | Missing tag name for --delete/--message/--file/--edit/--annotate/--force | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag" (for `--edit`: "tag name is required when using --edit"; for `--annotate`: "tag name is required when using --annotate") |
 | `-m`/`-F`/`-e`/`-a` combined with a non-create mode (list/delete/verify/filters) | `LBR-CLI-002` | "-m/--message, -F/--file, -e/--edit, and -a/--annotate are only valid when creating a tag" |
 | Empty edited message (`-e` buffer is all comments/blank) | `LBR-REPO-003` | "write a non-comment message in the editor, or pass -m/--message." |

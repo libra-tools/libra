@@ -13,7 +13,8 @@ pub mod session;
 pub use apply::{AppliedIndexBlob, PatchApplyError, PatchApplyMode, apply_selected_hunks_to_blob};
 pub use edit::{
     CANNOT_EDIT, EDIT_RETRY_PROMPT, EditedHunk, MANUAL_HUNK_HEADER, edited_hunk_applies,
-    format_edit_buffer, is_editable, parse_edited_buffer, run_editor,
+    edited_hunk_applies_with_mode, format_edit_buffer, is_editable, parse_edited_buffer,
+    run_editor,
 };
 pub use model::{
     FileDiff, Hunk, HunkLine, HunkUse, ParseError, parse_unified_diff, reassemble_file_patch,

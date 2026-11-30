@@ -246,7 +246,7 @@ fn usage_error(message: String) -> CliError {
 /// multi-valued keys that single-value `metadata set/unset --repo` refuses.
 fn map_repo_store_error(key: &str, error: anyhow::Error) -> CliError {
     let message = error.to_string();
-    if message.contains("values exist") {
+    if message.contains("values exist") || message.contains("multi-valued config key") {
         usage_error(format!(
             "repo metadata key '{key}' has multiple values (created via `config --add`)"
         ))

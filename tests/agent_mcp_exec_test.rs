@@ -348,10 +348,12 @@ fn read_worker_uses_repo_hash_kind() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn db_path(repo: &Path) -> std::path::PathBuf {
     repo.join(".libra").join("libra.db")
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn max_schema(db: &Path) -> i64 {
     let output = Command::new("python3")
         .args([
@@ -373,6 +375,7 @@ fn max_schema(db: &Path) -> i64 {
         .expect("version")
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn rollback_schema(db: &Path) {
     let output = Command::new("python3")
         .args([
@@ -389,6 +392,7 @@ fn rollback_schema(db: &Path) {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn read_worker_refuses_outdated_schema() {
     let repo = init_repo(None);
@@ -412,6 +416,7 @@ fn read_worker_refuses_outdated_schema() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn read_worker_does_not_migrate() {
     let repo = init_repo(None);
@@ -1202,4 +1207,147 @@ fn read_worker_status_tree_gone_after_timeout() {
     }
     assert!(!pid_exists(worker), "worker {worker} still exists");
     assert!(descendant_pids(worker).is_empty());
+}
+
+#[test]
+fn real_bounded_diff_times_out() {
+    let repo = init_repo(None);
+    for (k, v) in [
+        ("user.name", "Test User"),
+        ("user.email", "test@example.com"),
+    ] {
+        let out = isolated_command(&["config", k, v], repo.path(), &[])
+            .output()
+            .expect("config");
+        assert!(out.status.success());
+    }
+
+    // Create 400 files, each with 5 000 lines (~40 KiB each < 1 MiB, combined
+    // old + new = 10 000 lines <= 10 000 line cap) so bounded diff actually runs
+    // Myers diff across all 400 files and exceeds the 2 s read deadline.
+    let base_body: String = (0..5_000).map(|i| format!("old_line_{i:04}\n")).collect();
+    let mod_body: String = (0..5_000)
+        .map(|i| {
+            if i % 2 == 0 {
+                format!("new_line_{i:04}\n")
+            } else {
+                format!("old_line_{i:04}\n")
+            }
+        })
+        .collect();
+    for idx in 0..400 {
+        fs::write(repo.path().join(format!("f{idx:03}.txt")), &base_body).expect("write base file");
+    }
+    let add = isolated_command(&["add", "."], repo.path(), &[])
+        .output()
+        .expect("add");
+    assert!(
+        add.status.success(),
+        "add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let commit = isolated_command(&["commit", "-m", "base", "--no-verify"], repo.path(), &[])
+        .output()
+        .expect("commit");
+    assert!(
+        commit.status.success(),
+        "commit failed: {}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+
+    for idx in 0..400 {
+        fs::write(repo.path().join(format!("f{idx:03}.txt")), &mod_body)
+            .expect("write modified file");
+    }
+
+    let call = tool_call(2, "libra_test_bounded_diff", r#"{"mode":"working_tree"}"#);
+    let started = Instant::now();
+    let output = run_mcp(
+        repo.path(),
+        &session(&call),
+        &[("LIBRA_MCP_TEST_READ_DEADLINE_MS", "2000")],
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "bounded diff timeout took {elapsed:?}, expected < 5s"
+    );
+    assert!(
+        output.status.success(),
+        "mcp server failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf-8");
+    let message = response_with_id(&stdout, 2);
+    assert_eq!(
+        message["result"]["structuredContent"]["stable_code"], "LBR-AGENT-036",
+        "expected LBR-AGENT-036 timeout response: {message}"
+    );
+}
+
+#[test]
+fn bounded_diff_works_in_sha256_repo() {
+    let repo = init_repo(Some("sha256"));
+    for (k, v) in [
+        ("user.name", "Test User"),
+        ("user.email", "test@example.com"),
+    ] {
+        let out = isolated_command(&["config", k, v], repo.path(), &[])
+            .output()
+            .expect("config");
+        assert!(out.status.success());
+    }
+    fs::write(repo.path().join("notes.txt"), "initial line\n").expect("write initial");
+    assert!(
+        isolated_command(&["add", "notes.txt"], repo.path(), &[])
+            .output()
+            .expect("add")
+            .status
+            .success()
+    );
+    assert!(
+        isolated_command(&["commit", "-m", "init", "--no-verify"], repo.path(), &[])
+            .output()
+            .expect("commit")
+            .status
+            .success()
+    );
+
+    fs::write(
+        repo.path().join("notes.txt"),
+        "initial line\nsha256 added line\n",
+    )
+    .expect("modify notes.txt");
+    assert!(
+        isolated_command(&["add", "notes.txt"], repo.path(), &[])
+            .output()
+            .expect("stage")
+            .status
+            .success()
+    );
+
+    let call = tool_call(2, "libra_test_bounded_diff", r#"{"mode":"staged"}"#);
+    let output = run_mcp(repo.path(), &session(&call), &[]);
+    assert!(
+        output.status.success(),
+        "mcp server failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf-8");
+    let message = response_with_id(&stdout, 2);
+    assert_ne!(
+        message["result"]["isError"],
+        Value::Bool(true),
+        "expected success in sha256 repo: {message}"
+    );
+    let files = message["result"]["structuredContent"]["files"]
+        .as_array()
+        .expect("files array");
+    assert_eq!(files.len(), 1, "expected 1 staged file: {message}");
+    assert_eq!(files[0]["path"], "notes.txt");
+    let patch = files[0]["patch"].as_str().expect("patch string");
+    assert!(
+        patch.contains("+sha256 added line"),
+        "expected added line in sha256 staged patch:\n{patch}"
+    );
 }

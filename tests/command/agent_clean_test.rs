@@ -3,6 +3,8 @@
 //! The clean command is destructive over the external-agent checkpoint catalog,
 //! so the stopped-vs-active session boundary is part of the command contract.
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::{path::Path, str::FromStr, sync::Arc, time::Duration};
 
 use git_internal::{
@@ -27,7 +29,7 @@ use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Sta
 
 use super::{
     assert_cli_success, init_repo_via_cli, parse_json_stdout, run_libra_command,
-    run_libra_command_with_stdin,
+    run_libra_command_with_stdin_and_env,
 };
 
 const OBJECT_INDEX_REJECTION_TRIGGER: &str = "test_reject_object_index_write";
@@ -1042,10 +1044,11 @@ async fn agent_clean_fails_closed_until_pending_index_marker_repairs() {
     conn.close().await.expect("close seed connection");
 
     set_object_index_write_rejection(repo.path(), true).await;
-    let indexed = run_libra_command_with_stdin(
+    let indexed = run_libra_command_with_stdin_and_env(
         &["hash-object", "--stdin", "-w"],
         repo.path(),
         "marker retirement must fence cleanup",
+        &[("LIBRA_D1_ACCOUNT_ID", "test-account")],
     );
     assert_cli_success(
         &indexed,

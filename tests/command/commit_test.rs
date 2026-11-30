@@ -2,12 +2,14 @@
 //!
 //! **Layer:** L1 — deterministic, no external dependencies.
 
+#[cfg(feature = "storage-sqlite")]
 use std::path::Path;
 
 use libra::{
     command::commit::CleanupMode,
     utils::{object_ext::TreeExt, output::OutputConfig},
 };
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ConnectionTrait, Database, Statement};
 use serial_test::serial;
 use tempfile::tempdir;
@@ -17,8 +19,10 @@ mod env_restore_tests;
 
 mod unmerged;
 
+#[cfg(feature = "storage-sqlite")]
 const OBJECT_INDEX_REJECTION_TRIGGER: &str = "test_reject_object_index_write";
 
+#[cfg(feature = "storage-sqlite")]
 async fn set_object_index_write_rejection(repo: &Path, enabled: bool) {
     let db_path = repo.join(".libra/libra.db");
     let conn = Database::connect(format!("sqlite://{}", db_path.display()))
@@ -2896,6 +2900,7 @@ fn test_commit_amend_no_edit_signed_parent_does_not_leak_gpgsig() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn commit_with_terminal_index_failure_is_repaired_without_recommitting() {
     let repo = tempdir().expect("create temp repo");
@@ -2909,10 +2914,11 @@ async fn commit_with_terminal_index_failure_is_repaired_without_recommitting() {
     );
 
     set_object_index_write_rejection(p, true).await;
-    let committed = run_libra_command_with_stdin(
+    let committed = run_libra_command_with_stdin_and_env(
         &["commit", "-m", "durable index repair", "--no-verify"],
         p,
         "",
+        &[("LIBRA_D1_ACCOUNT_ID", "test-account")],
     );
     assert_cli_success(
         &committed,
@@ -3761,14 +3767,32 @@ fn commit_gpg_sign_flag_is_accepted() {
             "{flag} must force signing despite commit.gpgSign=false"
         );
     }
-    // The key-id form is accepted (and ignored: one vault key per repository).
+    // CS-01a: `-S=<keyid>` selects a matching repository GPG key by fingerprint or
+    // 16-hex long key id, and fails closed on an unknown keyid.
+    let pub_out = run_libra_command(&["config", "get", "vault.gpg.pubkey"], root);
+    super::assert_cli_success(&pub_out, "read vault.gpg.pubkey");
+    let (repo_pub, _) = {
+        use pgp::composed::Deserializable;
+        pgp::composed::SignedPublicKey::from_armor_single(pub_out.stdout.as_slice())
+            .expect("parse vault.gpg.pubkey")
+    };
+    let repo_fp = {
+        use pgp::types::KeyDetails;
+        format!("{:X}", repo_pub.primary_key.fingerprint())
+    };
     fs::write(root.join("keyed.txt"), "k\n").expect("write keyed file");
     super::assert_cli_success(
         &run_libra_command(&["add", "keyed.txt"], root),
         "stage keyed",
     );
-    let keyed = run_libra_command(&["commit", "-S=DEADBEEF", "-m", "keyed"], root);
-    super::assert_cli_success(&keyed, "commit -S=<keyid>");
+    let unknown_keyed = run_libra_command(&["commit", "-S=DEADBEEF", "-m", "keyed"], root);
+    assert!(
+        !unknown_keyed.status.success(),
+        "unknown -S=<keyid> must fail closed"
+    );
+    let keyed_flag = format!("-S={repo_fp}");
+    let keyed = run_libra_command(&["commit", &keyed_flag, "-m", "keyed"], root);
+    super::assert_cli_success(&keyed, "commit -S=<repo_fp>");
     let raw = run_libra_command(&["cat-file", "-p", "HEAD"], root);
     assert!(String::from_utf8_lossy(&raw.stdout).contains("gpgsig"));
 
@@ -4236,5 +4260,765 @@ fn commit_gpg_sign_attached_keyid_e2e() {
     assert!(
         verified,
         "gpgsig must verify against the repository default vault.gpg.pubkey"
+    );
+}
+
+/// CS-01a AC1–AC6 (#787, #1006): `-S<keyid>` selects among the repository's
+/// vault-generated key (G) and ADR-VG-12 imported key (I) by full fingerprint
+/// or 16-hex lowercase long key id, and fails closed with `LBR-AUTH-001` (and
+/// V-6 SNAP-EQ) on unknown keyid.
+#[tokio::test]
+async fn commit_gpg_sign_keyid_selects_key() {
+    use pgp::{
+        composed::{Deserializable, DetachedSignature, SignedPublicKey},
+        types::KeyDetails,
+    };
+
+    use super::snapshot::{SnapCompareOptions, assert_snap_eq, capture_snapshot};
+
+    fn verify_commit_with_pubkey(root: &Path, pubkey: &SignedPublicKey) -> bool {
+        let raw_out = run_libra_command(&["cat-file", "commit", "HEAD"], root);
+        assert_cli_success(&raw_out, "cat-file commit HEAD");
+        let raw_commit = String::from_utf8_lossy(&raw_out.stdout).into_owned();
+        let (headers, body) = raw_commit
+            .split_once("\n\n")
+            .expect("commit object has headers and body");
+
+        let mut unsigned_headers: Vec<&str> = Vec::new();
+        let mut armor_lines: Vec<&str> = Vec::new();
+        let mut in_gpgsig = false;
+        for line in headers.lines() {
+            if let Some(first) = line.strip_prefix("gpgsig ") {
+                in_gpgsig = true;
+                armor_lines.push(first);
+            } else if in_gpgsig {
+                if let Some(cont) = line.strip_prefix(' ') {
+                    armor_lines.push(cont);
+                } else {
+                    in_gpgsig = false;
+                    unsigned_headers.push(line);
+                }
+            } else {
+                unsigned_headers.push(line);
+            }
+        }
+        assert!(
+            !armor_lines.is_empty(),
+            "commit must contain a gpgsig header:\n{raw_commit}"
+        );
+
+        let armor = format!("{}\n", armor_lines.join("\n"));
+        let payload = format!("{}\n\n{}", unsigned_headers.join("\n"), body);
+        let (sig, _) = DetachedSignature::from_armor_single(armor.as_bytes())
+            .expect("parse embedded gpgsig armor");
+        sig.verify(pubkey, payload.as_bytes()).is_ok()
+            || pubkey
+                .public_subkeys
+                .iter()
+                .any(|sub| sig.verify(sub, payload.as_bytes()).is_ok())
+    }
+
+    fn setup_dual_key_repo() -> (
+        tempfile::TempDir,
+        SignedPublicKey,
+        String,
+        SignedPublicKey,
+        String,
+    ) {
+        let repo = commit_fixture();
+        let root = repo.path();
+
+        // Capture vault-generated key G before import.
+        let g_out = run_libra_command(&["config", "get", "vault.gpg.pubkey"], root);
+        assert_cli_success(&g_out, "read generated pubkey G");
+        let g_armor = String::from_utf8_lossy(&g_out.stdout).into_owned();
+        let (g_pub, _) =
+            SignedPublicKey::from_armor_single(g_armor.as_bytes()).expect("parse pubkey G");
+        let g_fp = format!("{:X}", g_pub.primary_key.fingerprint());
+
+        // Import key I from CS-01a fixture (`vault.gpg.source=imported`).
+        let secret_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/cs-01-signing/imported-secret.asc"
+        );
+        let import_out = run_libra_command(
+            &[
+                "config",
+                "import-gpg-key",
+                "--replace",
+                "--file",
+                secret_path,
+            ],
+            root,
+        );
+        assert_cli_success(&import_out, "import key I");
+
+        let i_out = run_libra_command(&["config", "get", "vault.gpg.pubkey"], root);
+        assert_cli_success(&i_out, "read imported pubkey I");
+        let i_armor = String::from_utf8_lossy(&i_out.stdout).into_owned();
+        let (i_pub, _) =
+            SignedPublicKey::from_armor_single(i_armor.as_bytes()).expect("parse pubkey I");
+        let i_fp = format!("{:X}", i_pub.primary_key.fingerprint());
+        assert_ne!(g_fp, i_fp, "G and I must have distinct fingerprints");
+
+        (repo, g_pub, g_fp, i_pub, i_fp)
+    }
+
+    // Fixture 1: both G and I exist, `vault.gpg.source=imported` (default signer = I).
+    let (repo1, g_pub, g_fp, i_pub, _i_fp) = setup_dual_key_repo();
+    let root1 = repo1.path();
+
+    // AC1 & AC5: `-S<G full fingerprint>` signs with G (and fails verification with I).
+    fs::write(root1.join("f_ac1.txt"), "ac1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f_ac1.txt"], root1), "add ac1");
+    let flag_g_fp = format!("-S{g_fp}");
+    let out = run_libra_command(&["commit", &flag_g_fp, "-m", "a"], root1);
+    assert_cli_success(&out, "AC1 commit -S<G_fp>");
+    assert!(
+        verify_commit_with_pubkey(root1, &g_pub),
+        "AC1: commit signed with -S<G_fp> must verify with G's pubkey"
+    );
+    assert!(
+        !verify_commit_with_pubkey(root1, &i_pub),
+        "AC5: AC1 commit must NOT verify with I's pubkey"
+    );
+
+    // AC2: `-S<G 16-char lowercase long key id>` signs with G.
+    let g_long_lower = g_fp[g_fp.len() - 16..].to_ascii_lowercase();
+    fs::write(root1.join("f_ac2.txt"), "ac2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f_ac2.txt"], root1), "add ac2");
+    let flag_g_long = format!("-S{g_long_lower}");
+    let out = run_libra_command(&["commit", &flag_g_long, "-m", "b"], root1);
+    assert_cli_success(&out, "AC2 commit -S<G_long_lower>");
+    assert!(
+        verify_commit_with_pubkey(root1, &g_pub),
+        "AC2: commit signed with 16-hex lowercase long key id must verify with G's pubkey"
+    );
+
+    // AC4: bare `-S` uses default signer (I in fixture 1).
+    fs::write(root1.join("f_ac4.txt"), "ac4\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f_ac4.txt"], root1), "add ac4");
+    let out = run_libra_command(&["commit", "-S", "-m", "c"], root1);
+    assert_cli_success(&out, "AC4 commit -S");
+    assert!(
+        verify_commit_with_pubkey(root1, &i_pub),
+        "AC4: bare -S in fixture 1 must verify with default key I"
+    );
+
+    // AC6: unknown keyid fails closed with `LBR-AUTH-001` and V-6 SNAP-EQ.
+    fs::write(root1.join("f_ac6.txt"), "ac6\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f_ac6.txt"], root1), "add ac6");
+    let snap_before = capture_snapshot(root1).await.expect("snap before AC6");
+    let out = run_libra_command_with_env(
+        &["commit", "-SDEADBEEF00001111", "-m", "d"],
+        root1,
+        &[("LIBRA_ERROR_JSON", "1")],
+    );
+    assert!(!out.status.success(), "AC6: unknown keyid must fail closed");
+    let (_human, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(
+        report.error_code, "LBR-AUTH-001",
+        "AC6: unknown keyid must fail with LBR-AUTH-001, got: {:?}",
+        report
+    );
+    let snap_after = capture_snapshot(root1).await.expect("snap after AC6");
+    assert_snap_eq(
+        &snap_before,
+        &snap_after,
+        &SnapCompareOptions::failed_command("commit"),
+    );
+
+    // Fixture 2: both G and I exist, `vault.gpg.source=generated` (default signer = G).
+    let (repo2, g_pub2, _g_fp2, i_pub2, i_fp2) = setup_dual_key_repo();
+    let root2 = repo2.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "vault.gpg.source", "generated"], root2),
+        "switch source to generated",
+    );
+
+    // AC3: `-S<I full fingerprint>` signs with I even when default is G.
+    fs::write(root2.join("f_ac3.txt"), "ac3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f_ac3.txt"], root2), "add ac3");
+    let flag_i_fp = format!("-S{i_fp2}");
+    let out = run_libra_command(&["commit", &flag_i_fp, "-m", "e"], root2);
+    assert_cli_success(&out, "AC3 commit -S<I_fp>");
+    assert!(
+        verify_commit_with_pubkey(root2, &i_pub2),
+        "AC3: commit signed with -S<I_fp> in fixture 2 must verify with I's pubkey"
+    );
+    assert!(
+        !verify_commit_with_pubkey(root2, &g_pub2),
+        "AC3 control: commit signed with -S<I_fp> must NOT verify with G's pubkey"
+    );
+}
+
+/// CS-19 AC1–AC8 (#777): `libra commit --amend` copies notes according to
+/// `notes.rewrite.amend` (default `true`) and `notes.rewriteRef`, rejects refs
+/// outside `refs/notes/` with Git's warning, concatenates when the target OID
+/// already carries a note, and satisfies SNAP-Δ on every case.
+///
+/// Expected concatenated note bytes measured with upstream Git 2.56.0
+/// (`notes.c:combine_notes_concatenate`) via `git notes add -m t1 <new_oid>` +
+/// `git commit --amend -m amended` on a commit bearing note `n1`: `"t1\n\nn1\n"`.
+#[tokio::test]
+async fn commit_amend_notes_rewrite() {
+    use super::snapshot::{
+        NoteRow, RepoSnapshot, SnapCompareOptions, capture_snapshot, diff_snapshots,
+    };
+
+    const EXPECTED_CONCATENATED: &str = "t1\n\nn1\n";
+
+    fn run_iso(args: &[&str], cwd: &Path, env_root: &Path) -> std::process::Output {
+        let home = env_root.join("home");
+        let global_db = env_root.join("global.db");
+        let system_db = env_root.join("system.db");
+        let _ = fs::create_dir_all(&home);
+        let home_s = home.to_string_lossy().into_owned();
+        let global_s = global_db.to_string_lossy().into_owned();
+        let system_s = system_db.to_string_lossy().into_owned();
+        run_libra_command_with_env(
+            args,
+            cwd,
+            &[
+                ("HOME", &home_s),
+                ("XDG_CONFIG_HOME", &home_s),
+                ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+                ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+                ("LIBRA_COMMITTER_NAME", "Notes Tester"),
+                ("LIBRA_COMMITTER_EMAIL", "notes@example.com"),
+                ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+            ],
+        )
+    }
+
+    /// Build a fixture repo with:
+    /// - unrelated commit `c0` carrying note `m1` in `refs/notes/commits`
+    /// - HEAD commit `c1` carrying note `n1` in `refs/notes/commits`
+    fn make_notes_fixture(env_root: &Path, repo: &Path) -> (String, String) {
+        fs::create_dir_all(repo).unwrap();
+        assert_cli_success(&run_iso(&["init"], repo, env_root), "init");
+        assert_cli_success(
+            &run_iso(&["config", "user.name", "Notes Tester"], repo, env_root),
+            "user.name",
+        );
+        assert_cli_success(
+            &run_iso(
+                &["config", "user.email", "notes@example.com"],
+                repo,
+                env_root,
+            ),
+            "user.email",
+        );
+        fs::write(repo.join("f.txt"), "v0\n").unwrap();
+        assert_cli_success(&run_iso(&["add", "f.txt"], repo, env_root), "add v0");
+        assert_cli_success(
+            &run_iso(&["commit", "--no-gpg-sign", "-m", "base"], repo, env_root),
+            "commit c0",
+        );
+        let c0 = String::from_utf8_lossy(&run_iso(&["rev-parse", "HEAD"], repo, env_root).stdout)
+            .trim()
+            .to_string();
+        assert_cli_success(
+            &run_iso(&["notes", "add", "-m", "m1", &c0], repo, env_root),
+            "add note m1 on c0",
+        );
+
+        fs::write(repo.join("f.txt"), "v1\n").unwrap();
+        assert_cli_success(&run_iso(&["add", "f.txt"], repo, env_root), "add v1");
+        assert_cli_success(
+            &run_iso(&["commit", "--no-gpg-sign", "-m", "orig"], repo, env_root),
+            "commit c1",
+        );
+        let c1 = String::from_utf8_lossy(&run_iso(&["rev-parse", "HEAD"], repo, env_root).stdout)
+            .trim()
+            .to_string();
+        assert_cli_success(
+            &run_iso(&["notes", "add", "-m", "n1", &c1], repo, env_root),
+            "add note n1 on c1",
+        );
+        (c0, c1)
+    }
+
+    /// Collect exact operation-v2 view manifest/facet/snapshot metadata blob OIDs
+    /// referenced by newly created `operation` rows (so ⑤/⑧ delta checks remain
+    /// airtight against any spurious commit, tree, tag, or note blob).
+    fn collect_new_oplog_metadata_oids(
+        repo: &Path,
+        before: &RepoSnapshot,
+        after: &RepoSnapshot,
+    ) -> std::collections::BTreeSet<String> {
+        use std::str::FromStr;
+
+        use libra::internal::operation::view::{RepoViewV2, WorkspaceSnapshotV2};
+
+        let before_op_ids: std::collections::BTreeSet<&str> = before
+            .operation_log
+            .operations
+            .iter()
+            .map(|op| op.op_id.as_str())
+            .collect();
+        let storage =
+            libra::utils::client_storage::ClientStorage::try_init(repo.join(".libra/objects"))
+                .expect("open objects for op-log view inspection");
+        let mut oids = std::collections::BTreeSet::new();
+        for op in &after.operation_log.operations {
+            if before_op_ids.contains(op.op_id.as_str()) {
+                continue;
+            }
+            if let Some(pred) = &op.predecessor_map_oid {
+                oids.insert(pred.clone());
+            }
+            for view_oid in [&op.pre_view_oid, &op.post_view_oid] {
+                if view_oid.chars().all(|c| c == '0') {
+                    continue;
+                }
+                oids.insert(view_oid.clone());
+                let Ok(oid) = git_internal::hash::ObjectHash::from_str(view_oid) else {
+                    continue;
+                };
+                let Ok(bytes) = storage.get(&oid) else {
+                    continue;
+                };
+                let Ok(view) = RepoViewV2::from_canonical_bytes(&bytes) else {
+                    continue;
+                };
+                oids.insert(view.refs_facet_oid.to_string());
+                for facet_oid in view.extension_facets.values() {
+                    oids.insert(facet_oid.to_string());
+                }
+                for ws_oid in view.workspaces.values() {
+                    oids.insert(ws_oid.to_string());
+                    if let Ok(ws_bytes) = storage.get(ws_oid)
+                        && let Ok(ws) = WorkspaceSnapshotV2::from_canonical_bytes(&ws_bytes)
+                    {
+                        oids.insert(ws.raw_index_blob_oid.to_string());
+                        oids.insert(ws.untracked_manifest_oid.to_string());
+                        if let Some(sparse) = ws.sparse_facet_oid {
+                            oids.insert(sparse.to_string());
+                        }
+                        if let Some(seq) = ws.sequencer_facet_oid {
+                            oids.insert(seq.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        oids
+    }
+
+    /// Assert SNAP-Δ for an amend that only changes ① main branch ref, ② its
+    /// reflog, ⑤ new commit (+ optional extra blob, plus op-log view metadata blobs),
+    /// ⑧ corresponding loose files, and ⑨ notes rows as specified by `expected_notes`.
+    fn assert_amend_snap_delta(
+        repo: &Path,
+        before: &RepoSnapshot,
+        after: &RepoSnapshot,
+        new_commit_oid: &str,
+        allowed_extra_blob_oid: Option<&str>,
+        expected_notes: &[(&str, &str, &str)], // (notes_ref, object, blob)
+        label: &str,
+    ) {
+        // Check unchanged components: symbolic_refs, ③ index, ④ worktree, ⑥ config, ⑦ op-log (unified)
+        let mut normalized_after = after.clone();
+
+        // ① Only the `main` Branch ref commit should move to `new_commit_oid`.
+        let mut expected_refs = before.refs.clone();
+        let mut moved = false;
+        for r in &mut expected_refs {
+            if r.kind == "Branch" && r.name.as_deref() == Some("main") && r.remote.is_none() {
+                r.commit = Some(new_commit_oid.to_string());
+                moved = true;
+            }
+        }
+        assert!(moved, "{label}: main branch row must exist");
+        assert_eq!(after.refs, expected_refs, "{label}: ① refs delta mismatch");
+        normalized_after.refs = before.refs.clone();
+
+        // ② Only reflog entries pointing to `new_commit_oid` (HEAD / refs/heads/main) may be appended.
+        assert!(
+            after.reflog.len() > before.reflog.len(),
+            "{label}: ② reflog must grow"
+        );
+        assert_eq!(
+            &after.reflog[..before.reflog.len()],
+            before.reflog.as_slice(),
+            "{label}: ② existing reflog entries must not change"
+        );
+        for entry in &after.reflog[before.reflog.len()..] {
+            assert_eq!(
+                entry.new_oid, new_commit_oid,
+                "{label}: ② unexpected reflog entry: {entry:?}"
+            );
+        }
+        normalized_after.reflog = before.reflog.clone();
+
+        // ⑤ & ⑧ Only `new_commit_oid` (type commit), optional `allowed_extra_blob_oid` (type blob),
+        // and operation-v2 view/facet metadata blobs referenced by the newly added operation row
+        // may be added as new loose objects.
+        let mut expected_new_oids = std::collections::BTreeSet::new();
+        expected_new_oids.insert(new_commit_oid.to_string());
+        if let Some(blob_oid) = allowed_extra_blob_oid {
+            expected_new_oids.insert(blob_oid.to_string());
+        }
+        let oplog_meta_oids = collect_new_oplog_metadata_oids(repo, before, after);
+        for oid in &oplog_meta_oids {
+            if !before.objects.contains_key(oid) {
+                assert_eq!(
+                    after.objects.get(oid).map(|o| o.obj_type.as_str()),
+                    Some("blob"),
+                    "{label}: op-log metadata object {oid} must be a blob"
+                );
+                expected_new_oids.insert(oid.clone());
+            }
+        }
+        for (oid, info) in &before.objects {
+            assert_eq!(
+                after.objects.get(oid),
+                Some(info),
+                "{label}: ⑤ existing object {oid} mutated"
+            );
+        }
+        let actual_new_oids: std::collections::BTreeSet<String> = after
+            .objects
+            .keys()
+            .filter(|k| !before.objects.contains_key(*k))
+            .cloned()
+            .collect();
+        assert_eq!(
+            actual_new_oids, expected_new_oids,
+            "{label}: ⑤ new objects set mismatch"
+        );
+        assert_eq!(
+            after.objects[new_commit_oid].obj_type, "commit",
+            "{label}: new commit object type"
+        );
+        if let Some(blob_oid) = allowed_extra_blob_oid {
+            assert_eq!(
+                after.objects[blob_oid].obj_type, "blob",
+                "{label}: merged note object type"
+            );
+        }
+        assert_eq!(
+            after.pack_files, before.pack_files,
+            "{label}: ⑧ pack_files must not change"
+        );
+        for (rel, hash) in &before.loose_files {
+            assert_eq!(
+                after.loose_files.get(rel),
+                Some(hash),
+                "{label}: ⑧ existing loose file {rel} mutated"
+            );
+        }
+        let actual_new_loose_oids: std::collections::BTreeSet<String> = after
+            .loose_files
+            .keys()
+            .filter(|k| !before.loose_files.contains_key(*k))
+            .map(|k| k.replace('/', ""))
+            .collect();
+        assert_eq!(
+            actual_new_loose_oids, expected_new_oids,
+            "{label}: ⑧ new loose files must correspond 1-to-1 with ⑤"
+        );
+        normalized_after.objects = before.objects.clone();
+        normalized_after.loose_files = before.loose_files.clone();
+
+        // ⑨ Notes table exact rows (ignoring autoincrement id).
+        let mut actual_notes: Vec<(String, String, String)> = after
+            .notes
+            .iter()
+            .map(|n: &NoteRow| (n.notes_ref.clone(), n.object.clone(), n.blob.clone()))
+            .collect();
+        actual_notes.sort();
+        let mut want_notes: Vec<(String, String, String)> = expected_notes
+            .iter()
+            .map(|(r, o, b)| ((*r).to_string(), (*o).to_string(), (*b).to_string()))
+            .collect();
+        want_notes.sort();
+        assert_eq!(actual_notes, want_notes, "{label}: ⑨ notes rows mismatch");
+        normalized_after.notes = before.notes.clone();
+
+        let diffs = diff_snapshots(
+            before,
+            &normalized_after,
+            &SnapCompareOptions::succeeded_command("commit"),
+        );
+        assert!(
+            diffs.is_empty(),
+            "{label}: unexpected SNAP-Δ diffs:\n{}",
+            diffs.join("\n")
+        );
+    }
+
+    let tmp = tempdir().unwrap();
+    let env_root = tmp.path().join("env");
+
+    // --- AC1 & AC2: default notes.rewrite.amend (unset => true) + notes.rewriteRef=refs/notes/commits ---
+    let repo1 = tmp.path().join("r1");
+    let (c0_1, c1_1) = make_notes_fixture(&env_root, &repo1);
+    assert_cli_success(
+        &run_iso(
+            &["config", "notes.rewriteRef", "refs/notes/commits"],
+            &repo1,
+            &env_root,
+        ),
+        "set notes.rewriteRef",
+    );
+    let snap_b1 = capture_snapshot(&repo1).await.expect("snap_b1");
+    let m1_blob = snap_b1
+        .notes
+        .iter()
+        .find(|n| n.object == c0_1)
+        .expect("m1 note row")
+        .blob
+        .clone();
+    let n1_blob = snap_b1
+        .notes
+        .iter()
+        .find(|n| n.object == c1_1)
+        .expect("n1 note row")
+        .blob
+        .clone();
+    let out1 = run_iso(
+        &["commit", "--no-gpg-sign", "--amend", "-m", "x"],
+        &repo1,
+        &env_root,
+    );
+    assert_cli_success(&out1, "AC1 amend");
+    let new1 = String::from_utf8_lossy(&run_iso(&["rev-parse", "HEAD"], &repo1, &env_root).stdout)
+        .trim()
+        .to_string();
+    let show1 = run_iso(&["notes", "show", &new1], &repo1, &env_root);
+    assert_cli_success(&show1, "AC1 notes show");
+    assert_eq!(
+        String::from_utf8_lossy(&show1.stdout),
+        "n1",
+        "AC1: new commit must carry copied note n1"
+    );
+    let snap_a1 = capture_snapshot(&repo1).await.expect("snap_a1");
+    assert_amend_snap_delta(
+        &repo1,
+        &snap_b1,
+        &snap_a1,
+        &new1,
+        None,
+        &[
+            ("refs/notes/commits", &c0_1, &m1_blob),
+            ("refs/notes/commits", &c1_1, &n1_blob),
+            ("refs/notes/commits", &new1, &n1_blob),
+        ],
+        "AC2",
+    );
+
+    // --- AC3: notes.rewrite.amend=false ---
+    let repo3 = tmp.path().join("r3");
+    let (c0_3, c1_3) = make_notes_fixture(&env_root, &repo3);
+    assert_cli_success(
+        &run_iso(
+            &["config", "notes.rewriteRef", "refs/notes/commits"],
+            &repo3,
+            &env_root,
+        ),
+        "set rewriteRef",
+    );
+    assert_cli_success(
+        &run_iso(
+            &["config", "notes.rewrite.amend", "false"],
+            &repo3,
+            &env_root,
+        ),
+        "disable notes.rewrite.amend",
+    );
+    let snap_b3 = capture_snapshot(&repo3).await.expect("snap_b3");
+    assert_cli_success(
+        &run_iso(
+            &["commit", "--no-gpg-sign", "--amend", "-m", "x"],
+            &repo3,
+            &env_root,
+        ),
+        "AC3 amend",
+    );
+    let new3 = String::from_utf8_lossy(&run_iso(&["rev-parse", "HEAD"], &repo3, &env_root).stdout)
+        .trim()
+        .to_string();
+    let snap_a3 = capture_snapshot(&repo3).await.expect("snap_a3");
+    assert_amend_snap_delta(
+        &repo3,
+        &snap_b3,
+        &snap_a3,
+        &new3,
+        None,
+        &[
+            ("refs/notes/commits", &c0_3, &m1_blob),
+            ("refs/notes/commits", &c1_3, &n1_blob),
+        ],
+        "AC3",
+    );
+
+    // --- AC4: notes.rewriteRef unset ---
+    let repo4 = tmp.path().join("r4");
+    let (c0_4, c1_4) = make_notes_fixture(&env_root, &repo4);
+    let snap_b4 = capture_snapshot(&repo4).await.expect("snap_b4");
+    assert_cli_success(
+        &run_iso(
+            &["commit", "--no-gpg-sign", "--amend", "-m", "x"],
+            &repo4,
+            &env_root,
+        ),
+        "AC4 amend",
+    );
+    let new4 = String::from_utf8_lossy(&run_iso(&["rev-parse", "HEAD"], &repo4, &env_root).stdout)
+        .trim()
+        .to_string();
+    let snap_a4 = capture_snapshot(&repo4).await.expect("snap_a4");
+    assert_amend_snap_delta(
+        &repo4,
+        &snap_b4,
+        &snap_a4,
+        &new4,
+        None,
+        &[
+            ("refs/notes/commits", &c0_4, &m1_blob),
+            ("refs/notes/commits", &c1_4, &n1_blob),
+        ],
+        "AC4",
+    );
+
+    // --- AC5 & AC6: notes.rewriteRef=refs/heads/main (outside refs/notes/) ---
+    let repo5 = tmp.path().join("r5");
+    let (c0_5, c1_5) = make_notes_fixture(&env_root, &repo5);
+    assert_cli_success(
+        &run_iso(
+            &["config", "notes.rewriteRef", "refs/heads/main"],
+            &repo5,
+            &env_root,
+        ),
+        "set invalid rewriteRef",
+    );
+    let snap_b5 = capture_snapshot(&repo5).await.expect("snap_b5");
+    let out5 = run_iso(
+        &["commit", "--no-gpg-sign", "--amend", "-m", "y"],
+        &repo5,
+        &env_root,
+    );
+    assert_cli_success(&out5, "AC5 amend");
+    let stderr5 = String::from_utf8_lossy(&out5.stderr);
+    assert!(
+        stderr5.contains("Refusing to rewrite notes in refs/heads/main (outside of refs/notes/)"),
+        "AC5: expected outside-refs/notes warning in stderr, got:\n{stderr5}"
+    );
+    let new5 = String::from_utf8_lossy(&run_iso(&["rev-parse", "HEAD"], &repo5, &env_root).stdout)
+        .trim()
+        .to_string();
+    let snap_a5 = capture_snapshot(&repo5).await.expect("snap_a5");
+    assert_amend_snap_delta(
+        &repo5,
+        &snap_b5,
+        &snap_a5,
+        &new5,
+        None,
+        &[
+            ("refs/notes/commits", &c0_5, &m1_blob),
+            ("refs/notes/commits", &c1_5, &n1_blob),
+        ],
+        "AC6",
+    );
+
+    // --- AC7 & AC8: pre-existing note `t1` on the predicted new commit OID -> concatenate ---
+    // Step 1: Compute the exact new commit OID in an independent fixture copy with identical dates.
+    let repo7_probe = tmp.path().join("r7-probe");
+    let (_c0_p, _c1_p) = make_notes_fixture(&env_root, &repo7_probe);
+    assert_cli_success(
+        &run_iso(
+            &["commit", "--no-gpg-sign", "--amend", "-m", "concat-target"],
+            &repo7_probe,
+            &env_root,
+        ),
+        "probe amend",
+    );
+    let predicted_new_oid =
+        String::from_utf8_lossy(&run_iso(&["rev-parse", "HEAD"], &repo7_probe, &env_root).stdout)
+            .trim()
+            .to_string();
+
+    // Step 2: Build the tested repo, seed a pre-existing note row `(refs/notes/commits, predicted_new_oid, t1_blob)`
+    // in the notes table + object store, then run amend.
+    let repo7 = tmp.path().join("r7");
+    let (c0_7, c1_7) = make_notes_fixture(&env_root, &repo7);
+    assert_cli_success(
+        &run_iso(
+            &["config", "notes.rewriteRef", "refs/notes/commits"],
+            &repo7,
+            &env_root,
+        ),
+        "set rewriteRef on r7",
+    );
+    // Persist blob `t1` and insert `(refs/notes/commits, predicted_new_oid, t1_blob)` directly
+    // (the commit object `predicted_new_oid` does not exist in `r7` yet prior to amend).
+    let t1_blob_obj = git_internal::internal::object::blob::Blob::from_content("t1");
+    let t1_blob_oid = t1_blob_obj.id.to_string();
+    {
+        use git_internal::internal::object::ObjectTrait;
+        use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+        let storage =
+            libra::utils::client_storage::ClientStorage::try_init(repo7.join(".libra/objects"))
+                .unwrap();
+        storage
+            .put(&t1_blob_obj.id, &t1_blob_obj.data, t1_blob_obj.get_type())
+            .unwrap();
+        let db_url = format!("sqlite://{}", repo7.join(".libra/libra.db").display());
+        let db = Database::connect(&db_url).await.unwrap();
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO notes (notes_ref, object, blob) VALUES (?, ?, ?)",
+            [
+                "refs/notes/commits".into(),
+                predicted_new_oid.clone().into(),
+                t1_blob_oid.clone().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        let _ = db.close().await;
+    }
+
+    let snap_b7 = capture_snapshot(&repo7).await.expect("snap_b7");
+    let out7 = run_iso(
+        &["commit", "--no-gpg-sign", "--amend", "-m", "concat-target"],
+        &repo7,
+        &env_root,
+    );
+    assert_cli_success(&out7, "AC7 amend");
+    let new7 = String::from_utf8_lossy(&run_iso(&["rev-parse", "HEAD"], &repo7, &env_root).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        new7, predicted_new_oid,
+        "AC7: amended commit OID must equal predicted OID"
+    );
+    let show7 = run_iso(&["notes", "show", &new7], &repo7, &env_root);
+    assert_cli_success(&show7, "AC7 notes show");
+    assert_eq!(
+        String::from_utf8_lossy(&show7.stdout),
+        EXPECTED_CONCATENATED,
+        "AC7: concatenated note bytes must match pinned Git concatenate output"
+    );
+    let merged_blob_oid =
+        git_internal::internal::object::blob::Blob::from_content(EXPECTED_CONCATENATED)
+            .id
+            .to_string();
+    let snap_a7 = capture_snapshot(&repo7).await.expect("snap_a7");
+    assert_amend_snap_delta(
+        &repo7,
+        &snap_b7,
+        &snap_a7,
+        &new7,
+        Some(&merged_blob_oid),
+        &[
+            ("refs/notes/commits", &c0_7, &m1_blob),
+            ("refs/notes/commits", &c1_7, &n1_blob),
+            ("refs/notes/commits", &new7, &merged_blob_oid),
+        ],
+        "AC8",
     );
 }

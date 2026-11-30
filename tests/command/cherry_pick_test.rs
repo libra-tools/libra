@@ -2395,7 +2395,7 @@ fn cherry_pick_continue_on_wrong_branch_rejected() {
 /// A malformed `todo` OID in the persisted state surfaces as an error, never a panic.
 #[tokio::test]
 async fn cherry_pick_malformed_todo_oid_errors_not_panics() {
-    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+    use libra::storage::runtime::open_git_state_store_read_write;
 
     let (repo, f1, f2) = conflict_sequence_repo();
     let p = repo.path().to_path_buf();
@@ -2406,18 +2406,23 @@ async fn cherry_pick_malformed_todo_oid_errors_not_panics() {
             .code(),
         Some(128)
     );
-    // Corrupt the persisted todo OID directly in the repo database.
-    let db_url = format!("sqlite://{}?mode=rwc", p.join(".libra/libra.db").display());
-    let conn = Database::connect(db_url).await.expect("connect repo db");
-    // lore.md 2.6: cherry-pick state now lives in the unified `sequence_state`
-    // table (kind='cherry_pick'), not the retired `cherry_pick_state` table.
-    conn.execute_raw(Statement::from_string(
-        DatabaseBackend::Sqlite,
-        "UPDATE sequence_state SET todo = 'not-a-valid-oid' WHERE kind = 'cherry_pick'".to_string(),
-    ))
-    .await
-    .expect("corrupt todo");
-    drop(conn);
+    // Corrupt the persisted todo OID directly in the repo store.
+    let store = open_git_state_store_read_write(&p.join(".libra"))
+        .await
+        .expect("open repo git state store");
+    let mut record = store
+        .list_sequence_states()
+        .await
+        .expect("list sequence states")
+        .into_iter()
+        .find(|row| row.kind == "cherry_pick")
+        .expect("expected cherry_pick sequence_state row");
+    record.todo = "not-a-valid-oid".to_string();
+    store
+        .put_sequence_state(&record)
+        .await
+        .expect("corrupt todo");
+    drop(store);
 
     let out = run_libra_command(&["cherry-pick", "--continue"], &p);
     // Must fail gracefully (non-zero), not panic/crash.
@@ -3026,46 +3031,69 @@ pub(crate) struct RefusalSnapshot {
     pub(crate) worktree: std::collections::BTreeMap<PathBuf, Vec<u8>>,
 }
 
-/// Rows of a repository database table rendered with SQLite `quote()` in rowid
-/// order, so any insert, update or delete changes the result.
+/// Rows of a repository metadata table rendered deterministically across
+/// backends, so any insert, update or delete changes the result.
 pub(crate) fn repo_table_rows(repo: &std::path::Path, table: &str) -> Vec<String> {
-    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+    use libra::storage::runtime::{open_git_state_store_read_only, open_git_store_read_only};
 
-    let db = repo.join(".libra/libra.db");
+    let storage_dir = repo.join(".libra");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("build runtime");
     runtime.block_on(async {
-        let conn = Database::connect(format!("sqlite://{}?mode=ro", db.display()))
-            .await
-            .expect("open repo db");
-        let columns: Vec<String> = conn
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                format!("SELECT name FROM pragma_table_info('{table}')"),
-            ))
-            .await
-            .expect("read table columns")
-            .iter()
-            .map(|row| row.try_get_by_index::<String>(0).expect("column name"))
-            .collect();
-        assert!(!columns.is_empty(), "table {table} must exist");
-        let expr = columns
-            .iter()
-            .map(|column| format!("quote(\"{column}\")"))
-            .collect::<Vec<_>>()
-            .join(" || '|' || ");
-        let rows = conn
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                format!("SELECT {expr} FROM \"{table}\" ORDER BY rowid"),
-            ))
-            .await
-            .expect("read table rows");
-        rows.iter()
-            .map(|row| row.try_get_by_index::<String>(0).expect("row text"))
-            .collect()
+        match table {
+            "reflog" => {
+                let store = open_git_store_read_only(&storage_dir)
+                    .await
+                    .expect("open repo git store");
+                store
+                    .list_all_reflogs()
+                    .await
+                    .expect("read reflog rows")
+                    .into_iter()
+                    .map(|r| {
+                        format!(
+                            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                            r.id,
+                            r.ref_name,
+                            r.worktree_id.as_deref().unwrap_or(""),
+                            r.old_oid,
+                            r.new_oid,
+                            r.committer_name,
+                            r.committer_email,
+                            r.timestamp,
+                            r.message
+                        )
+                    })
+                    .collect()
+            }
+            "sequence_state" => {
+                let store = open_git_state_store_read_only(&storage_dir)
+                    .await
+                    .expect("open repo git state store");
+                store
+                    .list_sequence_states()
+                    .await
+                    .expect("read sequence_state rows")
+                    .into_iter()
+                    .map(|r| {
+                        format!(
+                            "{}|{}|{}|{}|{}|{}|{}|{}",
+                            r.worktree_id,
+                            r.kind,
+                            r.head_name,
+                            r.head_orig,
+                            r.current_oid,
+                            r.todo,
+                            r.payload,
+                            r.updated_at
+                        )
+                    })
+                    .collect()
+            }
+            other => panic!("unsupported repo_table_rows table: {other}"),
+        }
     })
 }
 
@@ -3801,26 +3829,31 @@ fn test_cherry_pick_sequence_survives_interruption_matrix() {
 }
 
 fn set_sequence_payload(repo: &std::path::Path, payload: &str) {
-    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+    use libra::storage::runtime::open_git_state_store_read_write;
 
-    let db = repo.join(".libra/libra.db");
+    let storage_dir = repo.join(".libra");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("build runtime");
     runtime.block_on(async {
-        let conn = Database::connect(format!("sqlite://{}?mode=rw", db.display()))
+        let store = open_git_state_store_read_write(&storage_dir)
             .await
-            .expect("open repo db");
-        let result = conn
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Sqlite,
-                "UPDATE sequence_state SET payload = ? WHERE kind = 'cherry_pick'",
-                [payload.into()],
-            ))
+            .expect("open repo git state store");
+        let mut matches: Vec<_> = store
+            .list_sequence_states()
+            .await
+            .expect("list sequence states")
+            .into_iter()
+            .filter(|row| row.kind == "cherry_pick")
+            .collect();
+        assert_eq!(matches.len(), 1, "exactly one cherry-pick row");
+        let mut record = matches.pop().unwrap();
+        record.payload = payload.to_string();
+        store
+            .put_sequence_state(&record)
             .await
             .expect("rewrite sequence payload");
-        assert_eq!(result.rows_affected(), 1, "exactly one cherry-pick row");
     });
 }
 
@@ -4854,29 +4887,8 @@ fn cherry_pick_quit_is_idempotent() {
 /// SA-01: an empty replay under the default `--empty=stop` is a resumable stop.
 #[test]
 fn cherry_pick_empty_stop_message_exit_and_state() {
-    use sea_orm::{ConnectOptions, ConnectionTrait, Database, Statement};
-
     fn current_oid(repo: &std::path::Path) -> Option<String> {
-        let url = format!(
-            "sqlite://{}",
-            repo.join(".libra").join("libra.db").display()
-        );
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        runtime.block_on(async {
-            let mut opts = ConnectOptions::new(url);
-            opts.sqlx_logging(false);
-            let conn = Database::connect(opts).await.expect("connect");
-            let row = conn
-                .query_one_raw(Statement::from_string(
-                    sea_orm::DatabaseBackend::Sqlite,
-                    "SELECT current_oid FROM sequence_state WHERE kind = 'cherry_pick' LIMIT 1"
-                        .to_string(),
-                ))
-                .await
-                .expect("query sequence_state");
-            conn.close().await.ok();
-            row.and_then(|row| row.try_get::<String>("", "current_oid").ok())
-        })
+        sequence_current_oid(repo)
     }
 
     // AC1/AC2/AC5: human message, exit code 1, and the stop row.
@@ -5081,26 +5093,21 @@ fn cherry_pick_range_later_untracked_overwrite_stops_cleanly() {
 
 /// Read `sequence_state.current_oid` for a cherry-pick row (tests only).
 fn sequence_current_oid(repo: &std::path::Path) -> Option<String> {
-    use sea_orm::{ConnectOptions, ConnectionTrait, Database, Statement};
-    let url = format!(
-        "sqlite://{}",
-        repo.join(".libra").join("libra.db").display()
-    );
+    use libra::storage::runtime::open_git_state_store_read_only;
+
+    let storage_dir = repo.join(".libra");
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     runtime.block_on(async {
-        let mut opts = ConnectOptions::new(url);
-        opts.sqlx_logging(false);
-        let conn = Database::connect(opts).await.expect("connect");
-        let row = conn
-            .query_one_raw(Statement::from_string(
-                sea_orm::DatabaseBackend::Sqlite,
-                "SELECT current_oid FROM sequence_state WHERE kind = 'cherry_pick' LIMIT 1"
-                    .to_string(),
-            ))
+        let store = open_git_state_store_read_only(&storage_dir)
             .await
-            .expect("query sequence_state");
-        conn.close().await.ok();
-        row.and_then(|row| row.try_get::<String>("", "current_oid").ok())
+            .expect("open repo git state store");
+        store
+            .list_sequence_states()
+            .await
+            .expect("query sequence_state")
+            .into_iter()
+            .find(|row| row.kind == "cherry_pick")
+            .map(|row| row.current_oid)
     })
 }
 

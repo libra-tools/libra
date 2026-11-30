@@ -33,14 +33,8 @@ fn borrowers_file(objects_dir: &Path) -> PathBuf {
 }
 
 /// Parse one on-disk list file into resolved absolute object-dir paths (a
-/// relative entry is joined to `objects_dir`). Missing file → empty. Comment
-/// (`#`) and blank lines are skipped.
-fn read_list(path: &Path, objects_dir: &Path) -> Vec<PathBuf> {
-    read_list_result(path, objects_dir).unwrap_or_default()
-}
-
-/// [`read_list`], but distinguishing "no such file" (an empty list — the
-/// normal case) from "cannot be read" (unknown contents).
+/// relative entry is joined to `objects_dir`), distinguishing "no such file"
+/// (an empty list — the normal case) from "cannot be read" (unknown contents).
 ///
 /// The difference is the whole deletion gate: an unreadable `borrowers` file
 /// collapsed into "no borrowers", which is permission to delete objects a
@@ -144,24 +138,88 @@ fn update_list(
     Ok(true)
 }
 
+fn read_list_bytes_result(path: &Path, objects_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    parse_list_bytes(&bytes, objects_dir)
+}
+
+fn trim_ascii_bytes(mut line: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = line.split_first() {
+        if first.is_ascii_whitespace() {
+            line = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = line.split_last() {
+        if last.is_ascii_whitespace() {
+            line = rest;
+        } else {
+            break;
+        }
+    }
+    line
+}
+
+fn parse_list_bytes(bytes: &[u8], objects_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let trimmed = trim_ascii_bytes(raw_line);
+        if trimmed.is_empty() || trimmed.starts_with(b"#") {
+            continue;
+        }
+        #[cfg(unix)]
+        let p = {
+            use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+            PathBuf::from(OsString::from_vec(trimmed.to_vec()))
+        };
+        #[cfg(not(unix))]
+        let p = {
+            let s = std::str::from_utf8(trimmed).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+            })?;
+            PathBuf::from(s)
+        };
+        if p.is_absolute() {
+            out.push(p);
+        } else {
+            out.push(objects_dir.join(p));
+        }
+    }
+    Ok(out)
+}
+
+/// The alternate object dirs this store borrows FROM (direct, unresolved),
+/// preserving raw path bytes on Unix and propagating non-`NotFound` I/O errors.
+pub fn list_result(objects_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    read_list_bytes_result(&alternates_file(objects_dir), objects_dir)
+}
+
 /// The alternate object dirs this store borrows FROM (direct, unresolved).
 pub fn list(objects_dir: &Path) -> Vec<PathBuf> {
-    read_list(&alternates_file(objects_dir), objects_dir)
+    list_result(objects_dir).unwrap_or_default()
 }
 
 /// The FLATTENED, transitive alternate chain for `objects_dir` (git alternates
-/// are transitive). Cycle-safe (canonicalized visited set, with a raw-path
-/// fallback when a dir cannot be canonicalized) and depth-capped. Non-existent
-/// alternate dirs are skipped (a dangling alternate is a warning, surfaced by
-/// fsck — never a hard read failure here).
-pub fn resolve_chain(objects_dir: &Path) -> Vec<PathBuf> {
+/// are transitive), preserving declaration order and recursively expanding
+/// descendants depth-first (matching Git's `odb/source-files.c`). Cycle-safe
+/// and depth-capped. Non-existent alternate dirs are skipped. Propagates
+/// non-`NotFound` I/O errors when reading alternates files.
+pub fn resolve_chain_result(objects_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     visited.insert(canon(objects_dir));
 
-    let mut frontier: Vec<(PathBuf, usize)> =
-        list(objects_dir).into_iter().map(|p| (p, 1usize)).collect();
+    let mut frontier: Vec<(PathBuf, usize)> = list_result(objects_dir)?
+        .into_iter()
+        .rev()
+        .map(|p| (p, 1usize))
+        .collect();
     while let Some((dir, depth)) = frontier.pop() {
         if depth > MAX_DEPTH {
             tracing::warn!(dir = %dir.display(), "alternates chain exceeds max depth; truncating");
@@ -176,11 +234,20 @@ pub fn resolve_chain(objects_dir: &Path) -> Vec<PathBuf> {
             continue;
         }
         out.push(dir.clone());
-        for next in list(&dir) {
+        for next in list_result(&dir)?.into_iter().rev() {
             frontier.push((next, depth + 1));
         }
     }
-    out
+    Ok(out)
+}
+
+/// The FLATTENED, transitive alternate chain for `objects_dir` (git alternates
+/// are transitive). Cycle-safe (canonicalized visited set, with a raw-path
+/// fallback when a dir cannot be canonicalized) and depth-capped. Non-existent
+/// alternate dirs are skipped (a dangling alternate is a warning, surfaced by
+/// fsck — never a hard read failure here).
+pub fn resolve_chain(objects_dir: &Path) -> Vec<PathBuf> {
+    resolve_chain_result(objects_dir).unwrap_or_default()
 }
 
 /// Register `alternate_objects_dir` as an alternate of `objects_dir` (append if

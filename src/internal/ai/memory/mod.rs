@@ -22,7 +22,9 @@ pub use episode::{
     episode_id,
 };
 pub use error::MemoryError;
-pub use projection::{RebuildReport, commit_fingerprint, meta, project_episodes, rebuild};
+pub use projection::{
+    RebuildReport, commit_fingerprint, meta, project_episodes, rebuild, rebuild_with_store,
+};
 pub use reader::{
     EPISODE_SELECTOR_VERSION, EpisodeView, ProjectionStatus, list_episodes, normalize_path_text,
     projection_is_stale, read_episode, read_status, render_code_path,

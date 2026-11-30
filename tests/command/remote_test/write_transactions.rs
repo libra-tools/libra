@@ -1,3 +1,5 @@
+#![cfg(feature = "storage-sqlite")]
+
 use std::time::Duration;
 
 use libra::{

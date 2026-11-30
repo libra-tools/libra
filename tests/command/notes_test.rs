@@ -2226,10 +2226,12 @@ fn notes_merge_manual_conflict_materializes_state() {
 /// PM-29: `notes merge --commit` applies the materialized resolutions in one
 /// transaction and cleans up every state file.
 mod notes_merge_commit_support {
+    #[cfg(feature = "storage-sqlite")]
     use sea_orm::{ConnectOptions, ConnectionTrait, Database, Statement};
 
     use super::*;
 
+    #[cfg(feature = "storage-sqlite")]
     pub(super) fn db_uri(repo: &std::path::Path) -> String {
         format!(
             "sqlite://{}",
@@ -2238,33 +2240,59 @@ mod notes_merge_commit_support {
     }
 
     pub(super) fn rows(repo: &std::path::Path) -> Vec<(i64, String, String, String)> {
+        #[cfg(feature = "storage-sqlite")]
+        if repo.join(".libra").join("libra.db").exists() {
+            let rt = tokio::runtime::Runtime::new().expect("runtime");
+            return rt.block_on(async {
+                let mut opts = ConnectOptions::new(db_uri(repo));
+                opts.sqlx_logging(false);
+                let conn = Database::connect(opts).await.expect("connect");
+                let result = conn
+                    .query_all_raw(Statement::from_string(
+                        sea_orm::DatabaseBackend::Sqlite,
+                        "SELECT id, notes_ref, object, blob FROM notes ORDER BY id".to_string(),
+                    ))
+                    .await
+                    .expect("read notes rows")
+                    .into_iter()
+                    .map(|row| {
+                        (
+                            row.try_get::<i64>("", "id").unwrap_or_default(),
+                            row.try_get::<String>("", "notes_ref").unwrap_or_default(),
+                            row.try_get::<String>("", "object").unwrap_or_default(),
+                            row.try_get::<String>("", "blob").unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                conn.close().await.expect("close");
+                result
+            });
+        }
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         rt.block_on(async {
-            let mut opts = ConnectOptions::new(db_uri(repo));
-            opts.sqlx_logging(false);
-            let conn = Database::connect(opts).await.expect("connect");
-            let result = conn
-                .query_all_raw(Statement::from_string(
-                    sea_orm::DatabaseBackend::Sqlite,
-                    "SELECT id, notes_ref, object, blob FROM notes ORDER BY id".to_string(),
-                ))
+            let store = libra::storage::runtime::open_git_store_read_only(&repo.join(".libra"))
+                .await
+                .expect("open git store");
+            let mut result: Vec<(i64, String, String, String)> = store
+                .list_all_notes()
                 .await
                 .expect("read notes rows")
                 .into_iter()
-                .map(|row| {
-                    (
-                        row.try_get::<i64>("", "id").unwrap_or_default(),
-                        row.try_get::<String>("", "notes_ref").unwrap_or_default(),
-                        row.try_get::<String>("", "object").unwrap_or_default(),
-                        row.try_get::<String>("", "blob").unwrap_or_default(),
-                    )
+                .map(|note| {
+                    let mut h = DefaultHasher::new();
+                    note.notes_ref.hash(&mut h);
+                    note.object.hash(&mut h);
+                    (h.finish() as i64, note.notes_ref, note.object, note.blob)
                 })
                 .collect();
-            conn.close().await.expect("close");
+            result.sort();
             result
         })
     }
 
+    #[cfg(feature = "storage-sqlite")]
     pub(super) fn exec(repo: &std::path::Path, sql: &str) {
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         rt.block_on(async {
@@ -2283,6 +2311,7 @@ mod notes_merge_commit_support {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn notes_merge_commit_applies_resolutions() {
     use notes_merge_commit_support::{blob, exec, rows};
@@ -2502,6 +2531,7 @@ fn notes_merge_commit_applies_resolutions() {
 
 /// PM-38: retrying `notes merge --commit` after a crash under the
 /// `NOTES_MERGE_COMMITTING` marker only confirms, never replays.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn notes_merge_commit_retry_after_crash() {
     use notes_merge_commit_support::{blob, exec, rows};

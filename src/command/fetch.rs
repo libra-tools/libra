@@ -6347,7 +6347,24 @@ async fn update_references(
                 }
             }
 
+            struct PreparedRedbRefUpdate {
+                key: RefKey,
+                destination: String,
+                existing: Option<RefTarget>,
+                new_target: RefTarget,
+                reflog_write: crate::storage::ReflogWrite,
+                forced: bool,
+                old_oid: Option<String>,
+                new_oid: String,
+            }
+
+            // Phase 1: Validate every planned ref update before mutating any ref
+            // so a rejected destination (e.g., checked-out branch or non-FF) leaves
+            // every other ref untouched, matching the SQLite transaction contract.
             let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
+            let mut prepared = Vec::new();
+            let mut staged_targets: std::collections::HashMap<RefKey, Option<RefTarget>> =
+                std::collections::HashMap::new();
             for plan in plans {
                 if !plan.update_tracking {
                     continue;
@@ -6377,7 +6394,9 @@ async fn update_references(
                         update_head_ok,
                     )?;
                 }
-                let existing =
+                let existing = if let Some(staged) = staged_targets.get(&key) {
+                    staged.clone()
+                } else {
                     git_store
                         .get_ref(&key)
                         .await
@@ -6386,7 +6405,8 @@ async fn update_references(
                                 "failed to inspect fetch destination '{}': {error}",
                                 plan.destination
                             ),
-                        })?;
+                        })?
+                };
                 let old_oid = existing.as_ref().map(|t| match t {
                     RefTarget::Direct(o) | RefTarget::Symbolic(o) => o.clone(),
                 });
@@ -6411,30 +6431,66 @@ async fn update_references(
                     Reflog::build_reflog_write_with_store(&*cfg_store, &context, &plan.destination)
                         .await;
                 let new_target = RefTarget::Direct(plan.reference._hash.clone());
-                match git_store
-                    .update_ref_cas(&key, existing.as_ref(), Some(&new_target), &[reflog_write])
+                staged_targets.insert(key.clone(), Some(new_target.clone()));
+                prepared.push(PreparedRedbRefUpdate {
+                    key,
+                    destination: plan.destination.clone(),
+                    existing,
+                    new_target,
+                    reflog_write,
+                    forced,
+                    old_oid,
+                    new_oid: plan.reference._hash.clone(),
+                });
+            }
+
+            // Phase 2: Apply all validated ref updates, rolling back earlier
+            // applied refs if a concurrent conflict or write failure occurs.
+            let mut applied: Vec<(RefKey, Option<RefTarget>, RefTarget)> = Vec::new();
+            for item in prepared {
+                let cas_result = git_store
+                    .update_ref_cas(
+                        &item.key,
+                        item.existing.as_ref(),
+                        Some(&item.new_target),
+                        &[item.reflog_write],
+                    )
                     .await
                     .map_err(|source| FetchError::UpdateRefs {
                         message: format!(
                             "failed to persist fetch destination '{}': {source}",
-                            plan.destination
+                            item.destination
                         ),
-                    })? {
-                    RefCasOutcome::Applied { .. } => {}
-                    RefCasOutcome::CasConflict { .. } => {
-                        return Err(FetchError::UpdateRefs {
-                            message: format!(
-                                "concurrent modification while persisting fetch destination '{}'",
-                                plan.destination
-                            ),
-                        });
+                    });
+                let apply_err = match cas_result {
+                    Ok(RefCasOutcome::Applied { .. }) => None,
+                    Ok(RefCasOutcome::CasConflict { .. }) => Some(FetchError::UpdateRefs {
+                        message: format!(
+                            "concurrent modification while persisting fetch destination '{}'",
+                            item.destination
+                        ),
+                    }),
+                    Err(err) => Some(err),
+                };
+                if let Some(err) = apply_err {
+                    for (prev_key, prev_target, written_target) in applied.into_iter().rev() {
+                        let _ = git_store
+                            .update_ref_cas(
+                                &prev_key,
+                                Some(&written_target),
+                                prev_target.as_ref(),
+                                &[],
+                            )
+                            .await;
                     }
+                    return Err(err);
                 }
+                applied.push((item.key, item.existing, item.new_target));
                 updates.push(FetchRefUpdate {
-                    remote_ref: plan.destination.clone(),
-                    forced,
-                    old_oid,
-                    new_oid: plan.reference._hash.clone(),
+                    remote_ref: item.destination,
+                    forced: item.forced,
+                    old_oid: item.old_oid,
+                    new_oid: item.new_oid,
                 });
             }
 

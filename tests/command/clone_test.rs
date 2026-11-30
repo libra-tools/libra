@@ -2694,7 +2694,7 @@ fn test_clone_separate_git_dir_and_bare_mutex() {
     );
     assert_cli_success(&out, "clone --separate-git-dir");
     assert!(
-        git_dir.join("libra.db").is_file(),
+        super::repo_storage_db_path(&git_dir).is_file(),
         "AC1: the metadata database lives in <G>"
     );
     let pointer = std::fs::read_to_string(work.join(".libra")).expect("read the pointer file");
@@ -5586,7 +5586,10 @@ fn test_clone_from_bundle_matrix() {
         ),
         "U5 clone --bare",
     );
-    assert!(bare_dest.join("libra.db").exists(), "U5 bare dest");
+    assert!(
+        super::repo_storage_db_path(&bare_dest).exists(),
+        "U5 bare dest"
+    );
     assert!(
         !bare_dest.join("tracked.txt").exists(),
         "U5 bare has no worktree"
@@ -5704,8 +5707,11 @@ fn test_clone_bare_and_mirror_default_names_and_layout() {
         "A1 clone --bare gdeep",
     );
     let a1 = parent.path().join("gdeep.git");
-    assert!(a1.join("libra.db").exists(), "A1 dest is gdeep.git");
-    assert!(!parent.path().join("gdeep").join("libra.db").exists());
+    assert!(
+        super::repo_storage_db_path(&a1).exists(),
+        "A1 dest is gdeep.git"
+    );
+    assert!(!super::repo_storage_db_path(&parent.path().join("gdeep")).exists());
 
     let src2 = committed_named_repo(parent.path(), "mirror-src");
     assert_cli_success(
@@ -5716,11 +5722,7 @@ fn test_clone_bare_and_mirror_default_names_and_layout() {
         "A2 clone --mirror mirror-src",
     );
     assert!(
-        parent
-            .path()
-            .join("mirror-src.git")
-            .join("libra.db")
-            .exists(),
+        super::repo_storage_db_path(&parent.path().join("mirror-src.git")).exists(),
         "A2 dest is mirror-src.git"
     );
 
@@ -5737,7 +5739,10 @@ fn test_clone_bare_and_mirror_default_names_and_layout() {
         ),
         "A3 intermediate dirs",
     );
-    assert!(nested.join("libra.db").exists(), "A3 created intermediates");
+    assert!(
+        super::repo_storage_db_path(&nested).exists(),
+        "A3 created intermediates"
+    );
 
     assert!(
         !a1.join("index").exists() && !a1.join(".libra").exists(),
@@ -5775,7 +5780,7 @@ fn test_clone_bare_and_mirror_default_names_and_layout() {
         "A5 clone --bare bundle",
     );
     assert!(
-        parent.path().join("b1.git").join("libra.db").exists(),
+        super::repo_storage_db_path(&parent.path().join("b1.git")).exists(),
         "A5 bare bundle dest is b1.git"
     );
     assert_cli_success(

@@ -2,6 +2,7 @@
 //! with regex support, pathspec filtering, and various output formatting options.
 
 pub(crate) mod argv;
+mod expr;
 
 use std::{
     fs,
@@ -207,17 +208,25 @@ pub struct GrepArgs {
     #[clap(short = 'v', long)]
     invert_match: bool,
 
-    /// Require every pattern to match the same line (Git's `--and`).
-    #[clap(long, overrides_with = "or")]
-    and: bool,
+    /// Combine pattern expressions with logical AND (Git's `--and`).
+    #[clap(long, action = clap::ArgAction::Count)]
+    and: u8,
 
-    /// Match when any pattern matches the line (Git's `--or`; the default).
-    #[clap(long, overrides_with = "and")]
-    or: bool,
+    /// Combine pattern expressions with logical OR (Git's `--or`; the default).
+    #[clap(long, action = clap::ArgAction::Count)]
+    or: u8,
 
-    /// Negate the whole pattern set (Git's `--not`).
-    #[clap(long)]
-    not: bool,
+    /// Negate the following pattern expression (Git's `--not`).
+    #[clap(long, action = clap::ArgAction::Count)]
+    not: u8,
+
+    /// Internal hidden flag rewritten from `(` by `argv.rs` pre-scanner.
+    #[clap(long = "__expr-open", hide = true, action = clap::ArgAction::Count)]
+    expr_open: u8,
+
+    /// Internal hidden flag rewritten from `)` by `argv.rs` pre-scanner.
+    #[clap(long = "__expr-close", hide = true, action = clap::ArgAction::Count)]
+    expr_close: u8,
 
     /// Print the 1-based byte column of the first match on each line.
     #[clap(long)]
@@ -759,9 +768,20 @@ fn looks_like_valid_unseparated_path(arg: &str, cur_dir: &Path, workdir: Option<
 
 struct ResolvedGrepInputs {
     patterns: Vec<String>,
-    expression: Expr,
+    expression: expr::Expr,
     revs: Vec<ResolvedGrepRev>,
     pathspecs: Vec<String>,
+}
+
+fn push_newline_split_pattern(
+    raw: &str,
+    operands: &mut Vec<String>,
+    tokens: &mut Vec<expr::ExprToken>,
+) {
+    for fragment in raw.split('\n') {
+        operands.push(fragment.to_string());
+        tokens.push(expr::ExprToken::Operand(operands.len() - 1));
+    }
 }
 
 async fn resolve_grep_inputs(
@@ -785,14 +805,13 @@ async fn resolve_grep_inputs(
     }
 
     let mut operands: Vec<String> = Vec::new();
-    let mut tokens: Vec<ExprToken> = Vec::new();
+    let mut tokens: Vec<expr::ExprToken> = Vec::new();
     let mut has_effective_expr_token = false;
 
     for tok in &res.expr_tokens {
         match &tok.kind {
             argv::GrepExprTokenKind::Regexp(pat) => {
-                operands.push(pat.clone());
-                tokens.push(ExprToken::Operand(operands.len() - 1));
+                push_newline_split_pattern(pat, &mut operands, &mut tokens);
                 has_effective_expr_token = true;
             }
             argv::GrepExprTokenKind::PatternFile(file) => {
@@ -802,27 +821,27 @@ async fn resolve_grep_inputs(
                 })?;
                 for line in content.lines().filter(|line| !line.is_empty()) {
                     operands.push(line.to_string());
-                    tokens.push(ExprToken::Operand(operands.len() - 1));
+                    tokens.push(expr::ExprToken::Operand(operands.len() - 1));
                     has_effective_expr_token = true;
                 }
             }
             argv::GrepExprTokenKind::And => {
-                tokens.push(ExprToken::And);
+                tokens.push(expr::ExprToken::And);
                 has_effective_expr_token = true;
             }
             argv::GrepExprTokenKind::Or => {
-                tokens.push(ExprToken::Or);
+                tokens.push(expr::ExprToken::Or);
             }
             argv::GrepExprTokenKind::Not => {
-                tokens.push(ExprToken::Not);
+                tokens.push(expr::ExprToken::Not);
                 has_effective_expr_token = true;
             }
             argv::GrepExprTokenKind::LParen => {
-                tokens.push(ExprToken::LParen);
+                tokens.push(expr::ExprToken::LParen);
                 has_effective_expr_token = true;
             }
             argv::GrepExprTokenKind::RParen => {
-                tokens.push(ExprToken::RParen);
+                tokens.push(expr::ExprToken::RParen);
                 has_effective_expr_token = true;
             }
         }
@@ -841,13 +860,14 @@ async fn resolve_grep_inputs(
             argv::GrepRawPositional::DashDash => "--".to_string(),
         };
         pos_slice = &pos_slice[1..];
-        operands.push(positional_pattern);
         // A lone `--or` before a positional pattern does not take a left operand.
-        if tokens.iter().all(|t| *t == ExprToken::Or) {
+        if tokens.iter().all(|t| *t == expr::ExprToken::Or) {
             tokens.clear();
         }
-        tokens.push(ExprToken::Operand(operands.len() - 1));
+        push_newline_split_pattern(&positional_pattern, &mut operands, &mut tokens);
     }
+
+    let expression = expr::parse_expression(&tokens)?;
 
     if operands.is_empty() {
         return Err(grep_usage_error("at least one search pattern is required"));
@@ -963,15 +983,6 @@ async fn resolve_grep_inputs(
         paths_before_dashdash
     };
 
-    if tokens.is_empty() {
-        tokens = (0..operands.len()).map(ExprToken::Operand).collect();
-    }
-    let mut position = 0;
-    let expression = parse_or_expression(&tokens, &mut position)?;
-    if position != tokens.len() {
-        return Err(expression_error("unexpected trailing token"));
-    }
-
     Ok(ResolvedGrepInputs {
         patterns: operands,
         expression,
@@ -1084,27 +1095,29 @@ async fn run_grep(
             }
             file_matches = truncated;
         }
-        let all_patterns_match = if !args.all_match || matcher.len() <= 1 {
+        let all_patterns_match = if !args.all_match {
             true
         } else {
-            let mut all = true;
-            for pattern_matcher in &matcher {
-                let mut matched = false;
-                for line in content
-                    .split(|&byte| byte == b'\n')
-                    .map(String::from_utf8_lossy)
-                {
-                    if pattern_matcher.is_match(&line)? {
-                        matched = true;
+            let reqs = expr::collect_all_match_requirements(&expression);
+            if reqs.len() <= 1 {
+                true
+            } else {
+                let text = String::from_utf8_lossy(&content);
+                let mut satisfied = vec![false; reqs.len()];
+                let mut remaining = reqs.len();
+                for line in text.lines() {
+                    for (idx, req) in reqs.iter().enumerate() {
+                        if !satisfied[idx] && expr::eval_expression(req, &matcher, line)? {
+                            satisfied[idx] = true;
+                            remaining -= 1;
+                        }
+                    }
+                    if remaining == 0 {
                         break;
                     }
                 }
-                if !matched {
-                    all = false;
-                    break;
-                }
+                remaining == 0
             }
-            all
         };
         // Count only real matches, not the surrounding -A/-B/-C context lines.
         let actual_match_count = file_matches.iter().filter(|entry| !entry.3).count();
@@ -1308,38 +1321,9 @@ fn build_matcher(
     compile_grep_patterns_with_options(patterns, dialect, args.ignore_case, args.word_regexp)
 }
 
-/// Evaluate the pattern set against one line: `--and` requires every pattern,
-/// otherwise any pattern; `-v`/`--not` then negate the result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExprToken {
-    Operand(usize),
-    And,
-    Or,
-    Not,
-    LParen,
-    RParen,
-}
-
-#[derive(Debug)]
-enum Expr {
-    Operand(usize),
-    Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
-}
-
-fn expression_error(message: impl Into<String>) -> CliError {
-    CliError::command_usage(format!("invalid boolean expression: {}", message.into()))
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-}
-
-/// Rebuild `-e`/`--and`/`--or`/`--not`/`(`/`)` in command-line order. Clap
-/// stores the boolean switches separately, but Git's expression semantics
-/// depend on their positions (ADR-LG-08).
-fn build_pattern_expression(args: &GrepArgs) -> CliResult<(Vec<String>, Expr)> {
-    // `-f` pattern files are expanded by `collect_patterns`; expression
-    // operators are not applied to file-supplied patterns (a plain implicit
-    // OR over every pattern keeps Git's practical behaviour).
+/// Rebuild `-e`/`--and`/`--or`/`--not`/`(`/`)` in command-line order when
+/// invoked directly without the CLI argv pre-scanner.
+fn build_pattern_expression(args: &GrepArgs) -> CliResult<(Vec<String>, expr::Expr)> {
     if !args.pattern_file.is_empty() {
         let patterns = collect_patterns(args)?;
         if patterns.is_empty() {
@@ -1348,15 +1332,15 @@ fn build_pattern_expression(args: &GrepArgs) -> CliResult<(Vec<String>, Expr)> {
                     .with_stable_code(StableErrorCode::CliInvalidArguments),
             );
         }
-        let tokens: Vec<ExprToken> = (0..patterns.len()).map(ExprToken::Operand).collect();
-        let mut position = 0;
-        let expr = parse_or_expression(&tokens, &mut position)?;
-        return Ok((patterns, expr));
+        let tokens: Vec<expr::ExprToken> =
+            (0..patterns.len()).map(expr::ExprToken::Operand).collect();
+        let expression = expr::parse_expression(&tokens)?;
+        return Ok((patterns, expression));
     }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let pattern = args.pattern.clone();
     let mut operands: Vec<String> = Vec::new();
-    let mut tokens: Vec<ExprToken> = Vec::new();
+    let mut tokens: Vec<expr::ExprToken> = Vec::new();
     let mut positional_used = false;
     let mut index = 0;
     while index < argv.len() {
@@ -1369,31 +1353,27 @@ fn build_pattern_expression(args: &GrepArgs) -> CliResult<(Vec<String>, Expr)> {
             break;
         }
         match arg.as_str() {
-            "--and" => tokens.push(ExprToken::And),
-            "--or" => tokens.push(ExprToken::Or),
-            "--not" => tokens.push(ExprToken::Not),
-            "(" => tokens.push(ExprToken::LParen),
-            ")" => tokens.push(ExprToken::RParen),
+            "--and" => tokens.push(expr::ExprToken::And),
+            "--or" => tokens.push(expr::ExprToken::Or),
+            "--not" => tokens.push(expr::ExprToken::Not),
+            "(" => tokens.push(expr::ExprToken::LParen),
+            ")" => tokens.push(expr::ExprToken::RParen),
             "-e" | "--regexp" => {
                 if let Some(value) = argv.get(index + 1) {
-                    operands.push(value.clone());
-                    tokens.push(ExprToken::Operand(operands.len() - 1));
+                    push_newline_split_pattern(value, &mut operands, &mut tokens);
                     index += 1;
                 }
             }
             _ => {
                 if let Some(value) = arg.strip_prefix("--regexp=") {
-                    operands.push(value.to_string());
-                    tokens.push(ExprToken::Operand(operands.len() - 1));
+                    push_newline_split_pattern(value, &mut operands, &mut tokens);
                 } else if let Some(value) = arg.strip_prefix("-e").filter(|v| !v.is_empty()) {
-                    operands.push(value.to_string());
-                    tokens.push(ExprToken::Operand(operands.len() - 1));
+                    push_newline_split_pattern(value, &mut operands, &mut tokens);
                 } else if !arg.starts_with('-')
                     && !positional_used
                     && pattern.as_deref() == Some(arg.as_str())
                 {
-                    operands.push(arg.clone());
-                    tokens.push(ExprToken::Operand(operands.len() - 1));
+                    push_newline_split_pattern(arg, &mut operands, &mut tokens);
                     positional_used = true;
                 }
             }
@@ -1401,113 +1381,29 @@ fn build_pattern_expression(args: &GrepArgs) -> CliResult<(Vec<String>, Expr)> {
         index += 1;
     }
 
-    if operands.is_empty() {
+    if operands.is_empty() && tokens.is_empty() {
         return Err(
             CliError::command_usage("at least one search pattern is required")
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         );
     }
     if tokens.is_empty() {
-        tokens = (0..operands.len()).map(ExprToken::Operand).collect();
+        tokens = (0..operands.len()).map(expr::ExprToken::Operand).collect();
     }
-    let mut position = 0;
-    let expr = parse_or_expression(&tokens, &mut position)?;
-    if position != tokens.len() {
-        return Err(expression_error("unexpected trailing token"));
-    }
-    Ok((operands, expr))
-}
-
-fn parse_or_expression(tokens: &[ExprToken], position: &mut usize) -> CliResult<Expr> {
-    let mut left = parse_and_expression(tokens, position)?;
-    loop {
-        match tokens.get(*position).copied() {
-            Some(ExprToken::Or) => {
-                *position += 1;
-                let right = parse_and_expression(tokens, position)?;
-                left = Expr::Or(Box::new(left), Box::new(right));
-            }
-            Some(ExprToken::Operand(_) | ExprToken::LParen | ExprToken::Not) => {
-                // Adjacent operands without an explicit operator are an
-                // implicit `--or`, matching Git.
-                let right = parse_and_expression(tokens, position)?;
-                left = Expr::Or(Box::new(left), Box::new(right));
-            }
-            _ => break,
-        }
-    }
-    Ok(left)
-}
-
-fn parse_and_expression(tokens: &[ExprToken], position: &mut usize) -> CliResult<Expr> {
-    let mut left = parse_not_expression(tokens, position)?;
-    while tokens.get(*position).copied() == Some(ExprToken::And) {
-        *position += 1;
-        let right = parse_not_expression(tokens, position)?;
-        left = Expr::And(Box::new(left), Box::new(right));
-    }
-    Ok(left)
-}
-
-fn parse_not_expression(tokens: &[ExprToken], position: &mut usize) -> CliResult<Expr> {
-    if tokens.get(*position).copied() == Some(ExprToken::Not) {
-        *position += 1;
-        let inner = parse_not_expression(tokens, position)?;
-        return Ok(Expr::Not(Box::new(inner)));
-    }
-    parse_atom(tokens, position)
-}
-
-fn parse_atom(tokens: &[ExprToken], position: &mut usize) -> CliResult<Expr> {
-    match tokens.get(*position).copied() {
-        Some(ExprToken::Operand(index)) => {
-            *position += 1;
-            Ok(Expr::Operand(index))
-        }
-        Some(ExprToken::LParen) => {
-            *position += 1;
-            let inner = parse_or_expression(tokens, position)?;
-            if tokens.get(*position).copied() != Some(ExprToken::RParen) {
-                return Err(expression_error("missing ')'"));
-            }
-            *position += 1;
-            Ok(inner)
-        }
-        Some(ExprToken::And) | Some(ExprToken::Or) => {
-            Err(expression_error("operator without a left operand"))
-        }
-        Some(ExprToken::RParen) => Err(expression_error("unexpected ')'")),
-        Some(ExprToken::Not) => Err(expression_error("unexpected --not")),
-        None => Err(expression_error("missing operand")),
-    }
-}
-
-fn eval_expression(expr: &Expr, matchers: &[GrepMatcher], line: &str) -> CliResult<bool> {
-    Ok(match expr {
-        Expr::Operand(index) => match matchers.get(*index) {
-            Some(matcher) => matcher.is_match(line)?,
-            None => false,
-        },
-        Expr::Not(inner) => !eval_expression(inner, matchers, line)?,
-        Expr::And(left, right) => {
-            eval_expression(left, matchers, line)? && eval_expression(right, matchers, line)?
-        }
-        Expr::Or(left, right) => {
-            eval_expression(left, matchers, line)? || eval_expression(right, matchers, line)?
-        }
-    })
+    let expression = expr::parse_expression(&tokens)?;
+    Ok((operands, expression))
 }
 
 fn line_matches(
     matchers: &[GrepMatcher],
-    expr: Option<&Expr>,
+    expr: Option<&expr::Expr>,
     args: &GrepArgs,
     line: &str,
 ) -> CliResult<bool> {
     let matched = match expr {
-        Some(expr) => eval_expression(expr, matchers, line)?,
+        Some(expr) => expr::eval_expression(expr, matchers, line)?,
         None => {
-            // Legacy implicit form used by unit tests and `--all-match` scans.
+            // Legacy implicit form used by unit tests.
             let mut any = false;
             for matcher in matchers {
                 if matcher.is_match(line)? {
@@ -2379,7 +2275,7 @@ fn context_window(args: &GrepArgs) -> (usize, usize) {
 fn search_in_content(
     content: &[u8],
     matchers: &[GrepMatcher],
-    expr: Option<&Expr>,
+    expr: Option<&expr::Expr>,
     args: &GrepArgs,
 ) -> CliResult<Vec<GrepRow>> {
     let content_str = String::from_utf8_lossy(content);
@@ -2612,8 +2508,9 @@ fn render_grep_output(
             };
             let rendered = if match_item.is_context || match_item.line_prefix.is_some() {
                 match_item.line.clone()
-            } else if let Some(matcher) =
-                matcher.as_ref().filter(|_| !args.invert_match && !args.not)
+            } else if let Some(matcher) = matcher
+                .as_ref()
+                .filter(|_| !args.invert_match && args.not == 0)
             {
                 colorize_match(&match_item.line, matcher)
             } else {
@@ -2812,6 +2709,8 @@ mod tests {
 
     #[test]
     fn test_boolean_expression_precedence() {
+        use expr::{Expr, ExprToken, parse_expression};
+
         // `a OR b AND c` groups as `a OR (b AND c)`.
         let tokens = [
             ExprToken::Operand(0),
@@ -2820,10 +2719,8 @@ mod tests {
             ExprToken::And,
             ExprToken::Operand(2),
         ];
-        let mut position = 0;
-        let expr = parse_or_expression(&tokens, &mut position).unwrap();
-        assert_eq!(position, tokens.len());
-        match expr {
+        let parsed = parse_expression(&tokens).unwrap();
+        match parsed {
             Expr::Or(left, right) => {
                 assert!(matches!(*left, Expr::Operand(0)));
                 assert!(matches!(*right, Expr::And(_, _)));
@@ -2841,40 +2738,35 @@ mod tests {
             ExprToken::And,
             ExprToken::Operand(2),
         ];
-        let mut position = 0;
-        let expr = parse_or_expression(&tokens, &mut position).unwrap();
-        assert!(matches!(expr, Expr::And(_, _)));
+        let parsed = parse_expression(&tokens).unwrap();
+        assert!(matches!(parsed, Expr::And(_, _)));
     }
 
     #[test]
     fn test_boolean_expression_syntax_errors() {
-        let mut position = 0;
-        assert!(parse_or_expression(&[ExprToken::And], &mut position).is_err());
-        let mut position = 0;
-        assert!(
-            parse_or_expression(&[ExprToken::LParen, ExprToken::Operand(0)], &mut position)
-                .is_err()
-        );
-        let mut position = 0;
-        assert!(parse_or_expression(&[ExprToken::RParen], &mut position).is_err());
+        use expr::{ExprToken, parse_expression};
+
+        assert!(parse_expression(&[ExprToken::And]).is_err());
+        assert!(parse_expression(&[ExprToken::LParen, ExprToken::Operand(0)]).is_err());
+        assert!(parse_expression(&[ExprToken::RParen]).is_err());
     }
 
     #[test]
     fn test_boolean_expression_evaluation() {
+        use expr::{ExprToken, eval_expression, parse_expression};
+
         let args = GrepArgs::parse_from(["grep", "-e", "foo"]);
         let patterns = vec!["foo".to_string(), "word".to_string()];
         let matchers = build_matcher(&patterns, &args, GrepPatternType::Basic).unwrap();
         let tokens = [ExprToken::Operand(0), ExprToken::And, ExprToken::Operand(1)];
-        let mut position = 0;
-        let expr = parse_or_expression(&tokens, &mut position).unwrap();
-        assert!(eval_expression(&expr, &matchers, "word foo").unwrap());
-        assert!(!eval_expression(&expr, &matchers, "word only").unwrap());
+        let parsed = parse_expression(&tokens).unwrap();
+        assert!(eval_expression(&parsed, &matchers, "word foo").unwrap());
+        assert!(!eval_expression(&parsed, &matchers, "word only").unwrap());
 
         let tokens = [ExprToken::Not, ExprToken::Operand(0)];
-        let mut position = 0;
-        let expr = parse_or_expression(&tokens, &mut position).unwrap();
-        assert!(eval_expression(&expr, &matchers, "other").unwrap());
-        assert!(!eval_expression(&expr, &matchers, "foo").unwrap());
+        let parsed = parse_expression(&tokens).unwrap();
+        assert!(eval_expression(&parsed, &matchers, "other").unwrap());
+        assert!(!eval_expression(&parsed, &matchers, "foo").unwrap());
     }
 
     #[test]

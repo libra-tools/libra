@@ -311,6 +311,7 @@ fn json_check_dirty_stale_fallback_warning() {
 /// R0-8b: a stale scan lock (dead pid, timestamp beyond the steal window) is
 /// stolen with the structured `dirty_cache_lock_stolen` warning — JSON rides
 /// `data.warnings[]` with a clean stderr, and 9≻1 arbitration applies.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 #[serial(cwd)]
 fn scan_lock_stolen_warning() {
@@ -401,6 +402,7 @@ fn scan_lock_stolen_warning() {
 /// P0-06 × R0-8b: closing the stdout read end mid-render must stay silent —
 /// zero stderr — even when a stolen-lock warning is pending (EPIPE maps to a
 /// silent exit, so neither the renderer nor the wrapper fallback may write).
+#[cfg(feature = "storage-sqlite")]
 #[test]
 #[serial(cwd)]
 fn scan_stale_lock_broken_pipe_stays_silent() {

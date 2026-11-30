@@ -154,12 +154,16 @@ libra restore --ignore-unmerged --source HEAD .
 
 ### Interactive patch mode (`restore -p` / `--patch`)
 
-Use `libra restore -p` to interactively choose hunks to discard from the working tree (or `libra restore -p --staged` to interactively unstage hunks from the index):
+Use `libra restore -p` to interactively choose hunks to discard from the working tree (or `libra restore -p --staged` to interactively unstage hunks from the index, or `libra restore -p --source <rev>` to interactively apply hunks from a commit or merge-base such as `side...`):
 
 ```bash
 libra restore -p -- a.txt
 libra restore -p --staged -- a.txt
+libra restore -p --source=HEAD^ -- dir
+libra restore -p --source=side... -- c.txt
 ```
+
+Supported interactive hunk controls include `y` (apply/discard hunk), `n` (skip hunk), `q` (quit), `a` (apply/discard this and all remaining hunks in the file), `d` (skip this and all remaining hunks in the file), `s` (split a splittable hunk into smaller hunks), `e` (manually edit the hunk in `$GIT_EDITOR`/`core.editor`), `j`/`J`/`k`/`K`/`g`/`/` navigation, `p`/`P` print, and `?` help. Pathspecs (including directory prefixes like `-- dir`) restrict which modified files are prompted.
 
 `-p`/`--patch` is mutually exclusive with `--pathspec-from-file` (failing with `LBR-CLI-002` / exit 129 and `options '--pathspec-from-file' and '--patch' cannot be used together`).
 

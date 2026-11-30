@@ -1,6 +1,6 @@
 //! Manages tags by resolving target commits, creating lightweight or annotated tag objects, storing refs, and listing existing tags.
 
-use std::io;
+use std::{collections::HashSet, io};
 
 use clap::Parser;
 use git_internal::{errors::GitError, hash::ObjectHash, internal::object::types::ObjectType};
@@ -93,9 +93,17 @@ pub struct TagArgs {
     #[clap(short, long)]
     pub n_lines: Option<usize>,
 
-    /// Only list tags pointing at the given object (peeled to its commit). Implies list mode.
-    #[clap(long = "points-at", value_name = "object")]
-    pub points_at: Option<String>,
+    /// Only list tags pointing at the given object (default: HEAD; may be given
+    /// more than once; argument is not peeled). Implies list mode.
+    #[clap(
+        long = "points-at",
+        value_name = "object",
+        action = clap::ArgAction::Append,
+        num_args = 0..=1,
+        default_missing_value = "HEAD",
+        allow_hyphen_values = true
+    )]
+    pub points_at: Vec<String>,
 
     /// Only list tags whose commit contains COMMIT (COMMIT is an ancestor). Implies list mode.
     #[clap(long, value_name = "commit")]
@@ -216,7 +224,7 @@ pub(crate) fn validate_cli_args(args: &TagArgs) -> CliResult<()> {
 fn tag_requests_list(args: &TagArgs) -> bool {
     args.list
         || args.n_lines.is_some()
-        || args.points_at.is_some()
+        || !args.points_at.is_empty()
         || args.contains.is_some()
         || args.no_contains.is_some()
         || args.merged.is_some()
@@ -349,6 +357,9 @@ enum TagError {
 
     #[error("malformed object name '{0}'")]
     InvalidPointsAtObject(String),
+
+    #[error("malformed object name '{0}'")]
+    MalformedPointsAt(String),
 
     #[error(
         "failed to compute reachability for --contains/--no-contains/--merged/--no-merged: {0}"
@@ -494,6 +505,10 @@ impl From<TagError> for CliError {
                 CliError::fatal(format!("not a valid object name: '{object}'"))
                     .with_stable_code(StableErrorCode::CliInvalidTarget)
                     .with_hint("use 'libra log --oneline' to see available commits.")
+            }
+            TagError::MalformedPointsAt(object) => {
+                CliError::failure(format!("malformed object name '{object}'"))
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
             }
             TagError::Reachability(_) => {
                 CliError::fatal(message).with_stable_code(StableErrorCode::IoReadFailed)
@@ -727,12 +742,13 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
     }
 
     if tag_is_list_mode(args) {
-        // `--points-at` peels each tag to its commit and keeps only those that
-        // resolve to the requested object, mirroring `git tag --points-at`.
-        // Like `-n`, it forces list mode even when a name is also supplied.
-        let points_at = match args.points_at.as_deref() {
-            Some(object) => Some(resolve_points_at_object(object).await?),
-            None => None,
+        // `--points-at` may be repeated (union semantics), defaults to HEAD
+        // when given without a value, and resolves each argument without
+        // peeling so tag/tree/blob objects match by their exact identity.
+        let points_at = if args.points_at.is_empty() {
+            None
+        } else {
+            Some(resolve_points_at_set(&args.points_at).await?)
         };
         // `--contains`/`--no-contains` resolve to a commit and keep (or drop)
         // tags whose peeled commit has that commit as an ancestor.
@@ -1014,7 +1030,7 @@ async fn run_delete_tag(tag_name: &str) -> Result<TagOutput, TagError> {
 
 async fn collect_tags(
     show_lines: usize,
-    points_at: Option<&ObjectHash>,
+    points_at: Option<&HashSet<ObjectHash>>,
     pattern: Option<&regex::Regex>,
     contains: Option<&ObjectHash>,
     no_contains: Option<&ObjectHash>,
@@ -1022,13 +1038,12 @@ async fn collect_tags(
     no_merged: Option<&ObjectHash>,
 ) -> Result<Vec<TagListEntry>, TagError> {
     let tags = tag::list().await.map_err(TagError::ListFailed)?;
-    // The commit filters compare each tag's fully peeled commit; peeling only
-    // when one of them is active keeps a plain listing free of extra reads.
-    let commit_filters_active = points_at.is_some()
-        || contains.is_some()
-        || no_contains.is_some()
-        || merged.is_some()
-        || no_merged.is_some();
+    // Reachability filters compare each tag's fully peeled commit; `--points-at`
+    // compares against the unpeeled ref value and every object along the tag's
+    // peel chain (so tags pointing to trees, blobs, or other tag objects match
+    // without requiring a commit endpoint).
+    let commit_filters_active =
+        contains.is_some() || no_contains.is_some() || merged.is_some() || no_merged.is_some();
     let mut entries = Vec::with_capacity(tags.len());
     for tag in tags {
         // `tag -l <pattern>` keeps only tags whose name matches the fnmatch glob.
@@ -1037,21 +1052,20 @@ async fn collect_tags(
         {
             continue;
         }
+        if let Some(targets) = points_at
+            && !tag_points_at_matches(&tag, targets)?
+        {
+            continue;
+        }
         if !commit_filters_active {
             entries.push(tag_to_list_entry(tag, show_lines));
             continue;
         }
         // A tag whose chain ends at a tree or blob matches none of the commit
-        // filters (Git's ref-filter drops such tags from the reachability
-        // filters too).
+        // reachability filters (Git's ref-filter drops such tags too).
         let Some(peeled) = tag_filter_commit(&tag)? else {
             continue;
         };
-        if let Some(target) = points_at
-            && &peeled != target
-        {
-            continue;
-        }
         // `--contains`/`--no-contains`: walk the tag's peeled commit's history
         // and keep (or drop) tags that reach the requested commit.
         if contains.is_some() || no_contains.is_some() {
@@ -1169,10 +1183,91 @@ fn compile_tag_glob(glob: &str) -> regex::Regex {
     })
 }
 
-/// Resolve the `--points-at` argument to an object hash, mapping an
-/// unresolvable revision to [`TagError::InvalidPointsAtObject`] so the CLI
-/// reports `not a valid object name` (LBR-CLI-003, exit 129) rather than a
-/// raw resolver error.
+/// Resolve `--points-at` arguments without peeling (matching Git's
+/// `repo_get_oid` behavior for `--points-at`). Each argument must resolve to
+/// an existing object of any type (commit, tag, tree, or blob).
+async fn resolve_points_at_set(specs: &[String]) -> Result<HashSet<ObjectHash>, TagError> {
+    let mut targets = HashSet::with_capacity(specs.len());
+    for spec in specs {
+        let resolved = if tag_target_read_failpoint() {
+            Err(CommitBaseError::ReadFailure(
+                "LIBRA_TEST_TAG_FAIL_TARGET_READ failpoint".to_string(),
+            ))
+        } else if spec.is_empty() {
+            Err(CommitBaseError::InvalidReference(
+                "empty object name".to_string(),
+            ))
+        } else {
+            match util::resolve_object_spec_typed(spec).await {
+                Ok(id) => util::require_object_exists_typed(id, spec),
+                Err(err) => Err(err),
+            }
+        };
+        let id = resolved.map_err(|error| match error {
+            CommitBaseError::InvalidReference(detail) => {
+                tracing::debug!(points_at = %spec, %detail, "points-at object does not resolve");
+                TagError::MalformedPointsAt(spec.clone())
+            }
+            CommitBaseError::HeadUnborn => TagError::MalformedPointsAt(spec.clone()),
+            CommitBaseError::Ambiguous { name, candidates } => {
+                tracing::debug!(points_at = %spec, %name, "points-at object is ambiguous");
+                TagError::AmbiguousTarget(crate::utils::util::ambiguous_short_oid_error(
+                    &name,
+                    &candidates,
+                ))
+            }
+            CommitBaseError::ReadFailure(detail) => {
+                tracing::warn!(points_at = %spec, %detail, "failed to read points-at object");
+                TagError::TargetReadFailed(spec.clone())
+            }
+            CommitBaseError::CorruptReference(detail) => {
+                tracing::warn!(points_at = %spec, %detail, "points-at object graph is corrupt");
+                TagError::TargetCorrupt(spec.clone())
+            }
+        })?;
+        targets.insert(id);
+    }
+    Ok(targets)
+}
+
+/// Check whether `tag` points at any object in `targets` — either directly via
+/// its ref value or via any object along its annotated tag peel chain.
+/// Broken chains and read failures fail closed.
+fn tag_points_at_matches(tag: &tag::Tag, targets: &HashSet<ObjectHash>) -> Result<bool, TagError> {
+    let tag_object = match &tag.object {
+        TagObject::Commit(commit) => return Ok(targets.contains(&commit.id)),
+        TagObject::Tree(tree) => return Ok(targets.contains(&tree.id)),
+        TagObject::Blob(blob) => return Ok(targets.contains(&blob.id)),
+        TagObject::Tag(tag_object) => tag_object,
+    };
+    let chain = if tag_chain_read_failpoint(&tag.name) {
+        Err(CommitBaseError::ReadFailure(
+            "LIBRA_TEST_TAG_FAIL_CHAIN_READ failpoint".to_string(),
+        ))
+    } else {
+        util::peel_chain_typed(tag_object.id, &tag.name)
+    };
+    match chain {
+        Ok(ids) => Ok(ids.iter().any(|id| targets.contains(id))),
+        Err(CommitBaseError::ReadFailure(detail)) => {
+            tracing::warn!(tag = %tag.name, %detail, "failed to read tag chain");
+            Err(TagError::TagChainRead {
+                name: tag.name.clone(),
+            })
+        }
+        Err(error) => {
+            tracing::warn!(tag = %tag.name, detail = %error, "tag chain cannot be peeled");
+            Err(TagError::TagChainBroken {
+                name: tag.name.clone(),
+            })
+        }
+    }
+}
+
+/// Resolve a commit-filter argument (`--contains`, `--no-contains`, `--merged`,
+/// `--no-merged`) to a commit hash, mapping an unresolvable revision to
+/// [`TagError::InvalidPointsAtObject`] so the CLI reports `not a valid object
+/// name` (LBR-CLI-003, exit 129) rather than a raw resolver error.
 async fn resolve_points_at_object(object: &str) -> Result<ObjectHash, TagError> {
     crate::command::get_target_commit(object)
         .await
@@ -1688,7 +1783,7 @@ mod tests {
     #[test]
     fn parses_points_at_flag() {
         let args = TagArgs::try_parse_from(["tag", "--points-at", "HEAD"]).unwrap();
-        assert_eq!(args.points_at.as_deref(), Some("HEAD"));
+        assert_eq!(args.points_at, vec!["HEAD"]);
         assert!(!args.list);
         assert!(args.name.is_none());
     }

@@ -26,11 +26,11 @@ plumbing raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），�
 
 | 选项 | 说明 | 示例 |
 |------|------|------|
-| `-p`, `--patch` | 输出补丁而非 raw 记录。 | `libra diff-files -p` |
+| `-p`, `--patch` | 输出补丁而非 raw 记录。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--no-patch --patch` 输出补丁）。 | `libra diff-files -p` |
 | `--raw` | 强制 raw 记录（默认）。 | `libra diff-files --raw` |
 | `--name-only` | 只打印变更路径名。 | `libra diff-files --name-only` |
 | `--name-status` | 为每个变更路径打印状态字母。 | `libra diff-files --name-status` |
-| `-s`, `--no-patch` | 完全抑制 diff 输出体。 | `libra diff-files -s` |
+| `-s`, `--no-patch` | 完全抑制 diff 输出体。与 `-p`/`--patch` 遵循命令行后出现优先语义（`--patch --no-patch` 抑制输出，`--no-patch --patch` 输出补丁）。 | `libra diff-files -s` |
 | `--exit-code` | 有差异时退出 1（默认 0）。 | `libra diff-files --exit-code` |
 | `--quiet` | 不打印任何输出，有差异时退出 1。 | `libra diff-files --quiet` |
 | `-- <path>...` | 将 diff 限定到路径。 | `libra diff-files -- src/` |

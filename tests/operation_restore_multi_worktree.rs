@@ -10,10 +10,11 @@ use git_internal::{
         types::ObjectType,
     },
 };
+#[cfg(feature = "storage-sqlite")]
+use libra::{internal::db::get_db_conn_instance_for_path, utils::util};
 use libra::{
     internal::{
-        config::ConfigKv,
-        db::{self, get_db_conn_instance_for_path},
+        db,
         operation::{
             CapturePolicy, Completeness, HeadState, OperationKind, OperationMetaV2,
             OperationStatusV2, OperationStoreV2, OperationV2, ReconcileEngine, ReconcileOutcome,
@@ -21,7 +22,8 @@ use libra::{
         },
         worktree_scope::{RequestScope, WorktreeScope},
     },
-    utils::{client_storage::ClientStorage, util},
+    storage::{StorageBackendKind, runtime},
+    utils::client_storage::ClientStorage,
 };
 use tempfile::tempdir;
 
@@ -32,6 +34,47 @@ async fn lock_cli_repository_tests() -> tokio::sync::MutexGuard<'static, ()> {
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
         .await
+}
+
+async fn open_repo_operation_store(
+    pinned: &RequestScope,
+) -> (String, OperationStoreV2, ClientStorage) {
+    let config_store = runtime::open_repo_config_store_read_only(&pinned.storage)
+        .await
+        .expect("repo config store");
+    let repo_id = config_store
+        .get("libra.repoid")
+        .await
+        .expect("repo id")
+        .expect("repo id entry")
+        .value;
+    drop(config_store);
+    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
+    let store = match runtime::detect_repo_backend(&pinned.storage) {
+        Ok(StorageBackendKind::Redb) => {
+            let state_store = runtime::open_git_state_store_read_write(&pinned.storage)
+                .await
+                .expect("redb git state store");
+            OperationStoreV2::new_for_repo_with_store(&repo_id, state_store, storage.clone())
+        }
+        Ok(StorageBackendKind::Sqlite) | Err(_) => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
+                    .await
+                    .expect("database");
+                OperationStoreV2::new_for_repo(&repo_id, database, storage.clone())
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                panic!(
+                    "SQLite backend detected at {} without `storage-sqlite` feature",
+                    pinned.storage.display()
+                );
+            }
+        }
+    };
+    (repo_id, store, storage)
 }
 
 fn scope(worktree_root: &std::path::Path, repo_root: &std::path::Path) -> RequestScope {
@@ -493,16 +536,7 @@ async fn reconcile_conflict_exits_non_zero_with_stable_code() {
         assert!(output.status.success());
     }
     let pinned = RequestScope::resolve(repository.path().to_path_buf()).expect("scope");
-    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
-        .await
-        .expect("database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id")
-        .expect("repo id entry")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database, storage.clone());
+    let (repo_id, store, storage) = open_repo_operation_store(&pinned).await;
     let baseline_id = store
         .read_heads(&repo_id, pinned.scope.storage_key())
         .await
@@ -583,6 +617,7 @@ async fn reconcile_conflict_exits_non_zero_with_stable_code() {
         )
         .await
         .expect("retain both conflict heads");
+    drop(store);
 
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
         .env("LIBRA_SKIP_WEB_BUILD", "1")
@@ -602,6 +637,7 @@ async fn reconcile_conflict_exits_non_zero_with_stable_code() {
     );
 
     // The head set is preserved on conflict.
+    let (_, store, _) = open_repo_operation_store(&pinned).await;
     let mut heads = store
         .read_heads(&repo_id, pinned.scope.storage_key())
         .await
@@ -638,16 +674,7 @@ async fn reconcile_nothing_to_do_on_single_head() {
     assert!(output.status.success());
 
     let pinned = RequestScope::resolve(repository.path().to_path_buf()).expect("scope");
-    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
-        .await
-        .expect("database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id")
-        .expect("repo id entry")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database, storage);
+    let (repo_id, store, _storage) = open_repo_operation_store(&pinned).await;
 
     // A single-head repository has nothing to reconcile.
     let scope = RequestScope::resolve(repository.path().to_path_buf()).expect("scope");
@@ -682,16 +709,7 @@ async fn restore_is_available_after_reconcile_converges() {
         );
     }
     let pinned = RequestScope::resolve(repository.path().to_path_buf()).expect("scope");
-    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
-        .await
-        .expect("database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id")
-        .expect("repo id entry")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database.clone(), storage.clone());
+    let (repo_id, store, _storage) = open_repo_operation_store(&pinned).await;
     let baseline_id = store
         .read_heads(&repo_id, pinned.scope.storage_key())
         .await
@@ -759,6 +777,7 @@ async fn restore_is_available_after_reconcile_converges() {
         )
         .await
         .expect("retain both heads");
+    drop(store);
 
     // While the head set is forked, the transition refuses to guess.
     let output = Command::new(env!("CARGO_BIN_EXE_libra"))
@@ -789,10 +808,12 @@ async fn restore_is_available_after_reconcile_converges() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let (_, store, _) = open_repo_operation_store(&pinned).await;
     let heads = store
         .read_heads(&repo_id, pinned.scope.storage_key())
         .await
         .expect("heads");
+    drop(store);
     assert_eq!(heads.len(), 1, "reconcile converges to a single head");
 
     // A dry-run undo of the converged head is available again.

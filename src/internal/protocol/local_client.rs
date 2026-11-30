@@ -703,6 +703,9 @@ impl LocalClient {
                                 .map_err(|error| GitError::CustomError(error.to_string()))?,
                         );
                     }
+                    let current_head = Head::current_result()
+                        .await
+                        .map_err(|error| GitError::CustomError(error.to_string()))?;
                     let head_commit = Head::current_commit_result()
                         .await
                         .map_err(|error| GitError::CustomError(error.to_string()))?;
@@ -713,9 +716,13 @@ impl LocalClient {
                     for tag in tags {
                         tag_references.extend(tag_refs(tag).await?);
                     }
-                    // Advertise object-format for non-SHA-1 repos only (sha1
-                    // remains the protocol default and stays unadvertised).
+                    // Advertise `symref=HEAD:<target>` and object-format for
+                    // non-SHA-1 repos only (sha1 remains the protocol default
+                    // and stays unadvertised).
                     let mut capabilities = Vec::new();
+                    if let Head::Branch(branch) = current_head {
+                        capabilities.push(format!("symref=HEAD:refs/heads/{branch}"));
+                    }
                     if !matches!(repo_hash_kind, HashKind::Sha1) {
                         capabilities.push(format!(
                             "object-format={}",

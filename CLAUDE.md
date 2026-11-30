@@ -234,7 +234,7 @@ docs(readme): update provider table
 - Keep changes small and cohesive
 - Update README/CLI docs when adding flags or altering behavior
 - Version bumps must update all three version faces together — `Cargo.toml`, `install.sh` `DEFAULT_VERSION`, `install.ps1` `$DefaultVersion` — or `compat_version_surface_sync` fails; never hand-edit `Cargo.lock`. Releases are cut by pushing a `v<version>` tag (`release.yml`)
-- Commit with `libra commit -s` (DCO `Signed-off-by` trailer). GPG signing comes from the repository vault key by default (`vault.signing` / `commit.gpgSign`); `libra commit` also accepts `-S` / `--gpg-sign` to force the same repository vault signature (the optional key ID is ignored; the last explicit `-S` / `--no-gpg-sign` flag wins)
+- Commit with `libra commit -s` (DCO `Signed-off-by` trailer). GPG signing comes from the repository vault key by default (`vault.signing` / `commit.gpgSign`); `libra commit` also accepts `-S[<keyid>]` / `--gpg-sign[=<keyid>]` to force signing (selecting between the repository's existing vault-generated and imported GPG keys by full fingerprint or 16-hex long key id and failing closed with `LBR-AUTH-001` on unknown keyid; the last explicit `-S` / `--no-gpg-sign` flag wins)
 
 ## Database Schema
 

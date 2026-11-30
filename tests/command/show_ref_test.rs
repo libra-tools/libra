@@ -4,9 +4,10 @@
 
 use std::{fs, io::Write, process::Command};
 
-use libra::internal::{
-    branch::Branch, config::ConfigKv, db::get_db_conn_instance, model::reference,
-};
+use libra::internal::{branch::Branch, config::ConfigKv};
+#[cfg(feature = "storage-sqlite")]
+use libra::internal::{db::get_db_conn_instance, model::reference};
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ActiveModelTrait, Set};
 use serial_test::serial;
 use tempfile::tempdir;
@@ -290,6 +291,7 @@ async fn test_show_ref_json_lists_remote_tracking_refs() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn test_show_ref_surfaces_corrupt_branch_storage() {
@@ -349,6 +351,7 @@ async fn test_show_ref_lists_tag() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn test_show_ref_surfaces_corrupt_tag_storage() {
@@ -583,6 +586,7 @@ fn test_show_ref_help_lists_examples_banner() {
 }
 
 // issues/541 URM-03: a corrupt cached remote HEAD is a contextual error, not a panic.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn urm03_corrupt_remote_head_error() {
     use sea_orm::{ConnectionTrait, Database, Statement};

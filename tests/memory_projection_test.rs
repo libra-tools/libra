@@ -6,6 +6,7 @@
 //! `setup_with_new_libra_in`), so they exercise the full change/operation/commit
 //! read path and the projection write path against the DM-01/DM-10 tables.
 
+#[cfg(feature = "storage-sqlite")]
 use libra::{
     internal::{
         ai::memory::{Outcome, SourceKind, derive_commit_episodes},
@@ -14,8 +15,10 @@ use libra::{
     },
     utils::test::{ChangeDirGuard, setup_with_new_libra_in},
 };
+#[cfg(feature = "storage-sqlite")]
 use tempfile::tempdir;
 
+#[cfg(feature = "storage-sqlite")]
 async fn setup_repo_with_commit(
     message: &str,
 ) -> (
@@ -55,6 +58,7 @@ async fn setup_repo_with_commit(
     (dir, conn, repo_id, guard)
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn commit_golden_row_matches_mapping() {
     let (_dir, conn, repo_id, _guard) = setup_repo_with_commit("golden subject\n\nbody text").await;
@@ -83,6 +87,7 @@ async fn commit_golden_row_matches_mapping() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn commit_evidence_edges_match_adr_dm_11() {
     let (_dir, conn, repo_id, _guard) = setup_repo_with_commit("evidence edges").await;
@@ -104,6 +109,7 @@ async fn commit_evidence_edges_match_adr_dm_11() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn commit_outcome_maps_every_operation_status() {
     let (_dir, conn, repo_id, _guard) = setup_repo_with_commit("successful commit").await;
@@ -123,6 +129,7 @@ async fn commit_outcome_maps_every_operation_status() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn commit_text_control_char_canary() {
     // ANSI escape + OSC sequence in the commit subject must be stripped before
@@ -147,6 +154,7 @@ async fn commit_text_control_char_canary() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn multi_revision_change_aggregation_is_frozen() {
     // A single-revision change still aggregates deterministically: the derived
@@ -197,6 +205,7 @@ async fn freshness_detects_same_ms_and_below_max_terminalization() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn horizon_truncation_is_reported() {
     use libra::internal::ai::memory::{meta, rebuild};
@@ -212,6 +221,7 @@ async fn horizon_truncation_is_reported() {
     assert!(state.1, "horizon_truncated is persisted as 1");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn rebuild_matches_gc_dm_01_comparison() {
     use libra::internal::ai::memory::{meta, rebuild};
@@ -226,6 +236,7 @@ async fn rebuild_matches_gc_dm_01_comparison() {
     assert!(!state.0.is_empty(), "state fingerprint is persisted");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn incremental_matches_same_horizon_rebuild() {
     use libra::internal::ai::memory::{meta, rebuild};
@@ -248,6 +259,7 @@ async fn incremental_matches_same_horizon_rebuild() {
     assert_eq!(m1.1, m2.1, "horizon_truncated is stable");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn commit_window_persists_revoked_and_aged_out_counts() {
     use libra::internal::ai::memory::{meta, rebuild};
@@ -263,6 +275,7 @@ async fn commit_window_persists_revoked_and_aged_out_counts() {
     assert_eq!(aged_out, 0);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn horizon_follows_first_parent_not_revision_ordinal() {
     // The fingerprint/horizon is driven by commit membership, not by

@@ -3467,10 +3467,13 @@ async fn default_tracked_branch(
 /// Unit tests for the clone module
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "storage-sqlite")]
     use serial_test::serial;
+    #[cfg(feature = "storage-sqlite")]
     use tempfile::tempdir;
 
     use super::*;
+    #[cfg(feature = "storage-sqlite")]
     use crate::utils::test::{ChangeDirGuard, ScopedEnvVar};
 
     #[test]
@@ -3829,6 +3832,7 @@ mod tests {
         assert!(!is_removed_publish_restore_source("file:///tmp/repo"));
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn normalize_mirror_refs_promotes_branches_and_clears_tracking() {
@@ -3901,6 +3905,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn config_value(key: &str) -> Option<String> {
         ConfigKv::get(key)
             .await

@@ -2,10 +2,13 @@
 //!
 //! **Layer:** L1 — deterministic, no external dependencies.
 
+#[cfg(feature = "storage-sqlite")]
+use libra::internal::{db::get_db_conn_instance, model::reference};
 use libra::{
-    internal::{branch::TRACES_BRANCH, db::get_db_conn_instance, head::Head, model::reference},
+    internal::{branch::TRACES_BRANCH, head::Head},
     utils::test::ChangeDirGuard,
 };
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ActiveModelTrait, Set};
 
 use super::*;
@@ -94,6 +97,7 @@ fn test_restore_pathspec_from_file_restores_listed_paths() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn test_restore_source_does_not_fall_back_from_unborn_branch_to_hash_prefix() {
@@ -2340,4 +2344,489 @@ fn restore_patch_rejects_pathspec_from_file() {
         std::fs::read(repo.path().join(".libra/index")).expect("index unchanged"),
         index_before
     );
+}
+
+fn run_git_command_with_stdin_and_env(
+    args: &[&str],
+    cwd: &Path,
+    stdin_data: &str,
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn git");
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(stdin_data.as_bytes())
+            .expect("write git stdin");
+    }
+    child.wait_with_output().expect("wait git")
+}
+
+fn setup_restore_patch_f23_controls(use_git: bool) -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    if use_git {
+        let init =
+            run_git_command_with_stdin_and_env(&["init", "-b", "main"], repo.path(), "", &[]);
+        assert!(init.status.success(), "git init failed: {init:?}");
+        for (k, v) in [
+            ("user.name", "Test User"),
+            ("user.email", "test@example.com"),
+        ] {
+            let cfg = run_git_command_with_stdin_and_env(&["config", k, v], repo.path(), "", &[]);
+            assert!(cfg.status.success(), "git config {k} failed");
+        }
+    } else {
+        init_repo_via_cli(repo.path());
+        configure_identity_via_cli(repo.path());
+    }
+
+    let base_a: String = (1..=20).map(|i| format!("{i}\n")).collect();
+    let base_s: String = (1..=10).map(|i| format!("{i}\n")).collect();
+    std::fs::write(repo.path().join("a.txt"), &base_a).expect("write a.txt");
+    std::fs::write(repo.path().join("b.txt"), "b\n").expect("write b.txt");
+    std::fs::write(repo.path().join("s.txt"), &base_s).expect("write s.txt");
+
+    if use_git {
+        assert!(
+            run_git_command_with_stdin_and_env(
+                &["add", "a.txt", "b.txt", "s.txt"],
+                repo.path(),
+                "",
+                &[]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            run_git_command_with_stdin_and_env(&["commit", "-m", "base"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+    } else {
+        assert_cli_success(
+            &run_libra_command(&["add", "a.txt", "b.txt", "s.txt"], repo.path()),
+            "add f23 base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], repo.path()),
+            "commit f23 base",
+        );
+    }
+
+    let mut mod_a: Vec<String> = (1..=20).map(|i| format!("{i}\n")).collect();
+    mod_a[2] = "X3\n".to_string();
+    mod_a[16] = "X17\n".to_string();
+    std::fs::write(repo.path().join("a.txt"), mod_a.concat()).expect("modify a.txt");
+    std::fs::write(repo.path().join("b.txt"), "B\n").expect("modify b.txt");
+
+    let mut mod_s: Vec<String> = (1..=10).map(|i| format!("{i}\n")).collect();
+    mod_s[2] = "S3\n".to_string();
+    mod_s[4] = "S5\n".to_string();
+    std::fs::write(repo.path().join("s.txt"), mod_s.concat()).expect("modify s.txt");
+
+    repo
+}
+
+#[test]
+fn restore_patch_controls() {
+    // AC1: answer `a` on a.txt hunk 1, then `n` on b.txt -> discards all hunks of a.txt, keeps b.txt.
+    {
+        let libra_repo = setup_restore_patch_f23_controls(false);
+        let git_repo = setup_restore_patch_f23_controls(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--", "a.txt", "b.txt"],
+            libra_repo.path(),
+            "a\nn\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "a.txt", "b.txt"],
+            git_repo.path(),
+            "a\nn\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p a/n");
+        assert!(g_out.status.success(), "git restore -p a/n: {g_out:?}");
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("a.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("a.txt")).unwrap(),
+            "AC1 a.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("b.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("b.txt")).unwrap(),
+            "AC1 b.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read_to_string(libra_repo.path().join("b.txt")).unwrap(),
+            "B\n"
+        );
+    }
+
+    // AC2: answer `d` on a.txt hunk 1, then `y` on b.txt -> keeps all hunks of a.txt, restores b.txt.
+    {
+        let libra_repo = setup_restore_patch_f23_controls(false);
+        let git_repo = setup_restore_patch_f23_controls(true);
+        let a_before = std::fs::read(libra_repo.path().join("a.txt")).unwrap();
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--", "a.txt", "b.txt"],
+            libra_repo.path(),
+            "d\ny\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "a.txt", "b.txt"],
+            git_repo.path(),
+            "d\ny\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p d/y");
+        assert!(g_out.status.success(), "git restore -p d/y: {g_out:?}");
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("a.txt")).unwrap(),
+            a_before,
+            "AC2 a.txt must remain unchanged"
+        );
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("a.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("a.txt")).unwrap(),
+            "AC2 a.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("b.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("b.txt")).unwrap(),
+            "AC2 b.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read_to_string(libra_repo.path().join("b.txt")).unwrap(),
+            "b\n"
+        );
+    }
+
+    // AC3: `s` splits hunk on s.txt; `s\ny\nn\n` restores line 3 and keeps line 5.
+    {
+        let libra_repo = setup_restore_patch_f23_controls(false);
+        let git_repo = setup_restore_patch_f23_controls(true);
+        let git_control = setup_restore_patch_f23_controls(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--", "s.txt"],
+            libra_repo.path(),
+            "s\ny\nn\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "s.txt"],
+            git_repo.path(),
+            "s\ny\nn\n",
+            &[],
+        );
+        let g_ctrl = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "s.txt"],
+            git_control.path(),
+            "y\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p s/y/n");
+        assert!(g_out.status.success(), "git restore -p s/y/n: {g_out:?}");
+        assert!(g_ctrl.status.success());
+        let libra_s = std::fs::read(libra_repo.path().join("s.txt")).unwrap();
+        let git_s = std::fs::read(git_repo.path().join("s.txt")).unwrap();
+        let ctrl_s = std::fs::read(git_control.path().join("s.txt")).unwrap();
+        assert_eq!(libra_s, git_s, "AC3 split result must match Git");
+        assert_ne!(git_s, ctrl_s, "AC3 control: full y must differ from s/y/n");
+    }
+
+    // AC4: `e` opens GIT_EDITOR and applies edited hunk.
+    {
+        let ed_dir = tempdir().expect("editor tempdir");
+        let ed_script = ed_dir.path().join("ed.sh");
+        std::fs::write(
+            &ed_script,
+            "#!/bin/sh\nawk '{ if ($0==\"+X3\") print \" X3\"; else print }' \"$1\" > \"$1.t\" && mv \"$1.t\" \"$1\"\n",
+        )
+        .expect("write ed.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&ed_script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&ed_script, perms).unwrap();
+        }
+        let ed_str = ed_script.to_str().expect("utf8 ed path");
+
+        let libra_repo = setup_restore_patch_f23_controls(false);
+        let git_repo = setup_restore_patch_f23_controls(true);
+        let git_control = setup_restore_patch_f23_controls(true);
+
+        let l_out = run_libra_command_with_stdin_and_env(
+            &["restore", "-p", "--", "a.txt"],
+            libra_repo.path(),
+            "e\nn\n",
+            &[("GIT_EDITOR", ed_str)],
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "a.txt"],
+            git_repo.path(),
+            "e\nn\n",
+            &[("GIT_EDITOR", ed_str)],
+        );
+        let g_ctrl = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "a.txt"],
+            git_control.path(),
+            "y\nn\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p e/n");
+        assert!(g_out.status.success(), "git restore -p e/n: {g_out:?}");
+        assert!(g_ctrl.status.success());
+        let libra_a = std::fs::read(libra_repo.path().join("a.txt")).unwrap();
+        let git_a = std::fs::read(git_repo.path().join("a.txt")).unwrap();
+        let ctrl_a = std::fs::read(git_control.path().join("a.txt")).unwrap();
+        assert_eq!(libra_a, git_a, "AC4 edited hunk result must match Git");
+        assert_ne!(git_a, ctrl_a, "AC4 control: y/n must differ from e/n");
+    }
+}
+
+fn setup_restore_patch_f23_source(use_git: bool) -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    if use_git {
+        let init =
+            run_git_command_with_stdin_and_env(&["init", "-b", "main"], repo.path(), "", &[]);
+        assert!(init.status.success(), "git init failed: {init:?}");
+        for (k, v) in [
+            ("user.name", "Test User"),
+            ("user.email", "test@example.com"),
+        ] {
+            let cfg = run_git_command_with_stdin_and_env(&["config", k, v], repo.path(), "", &[]);
+            assert!(cfg.status.success());
+        }
+    } else {
+        init_repo_via_cli(repo.path());
+        configure_identity_via_cli(repo.path());
+    }
+
+    std::fs::create_dir_all(repo.path().join("dir")).expect("mkdir dir");
+    std::fs::write(repo.path().join("c.txt"), "v1\n").expect("c1 c.txt");
+    std::fs::write(repo.path().join("dir/x.txt"), "x1\n").expect("c1 dir/x.txt");
+    std::fs::write(repo.path().join("top.txt"), "t1\n").expect("c1 top.txt");
+    if use_git {
+        assert!(
+            run_git_command_with_stdin_and_env(&["add", "."], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        assert!(
+            run_git_command_with_stdin_and_env(&["commit", "-m", "c1"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        // Branch `side` from C1 with C3 modifying c.txt to s3\n
+        assert!(
+            run_git_command_with_stdin_and_env(&["checkout", "-b", "side"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        std::fs::write(repo.path().join("c.txt"), "s3\n").expect("c3 c.txt");
+        assert!(
+            run_git_command_with_stdin_and_env(&["add", "c.txt"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        assert!(
+            run_git_command_with_stdin_and_env(&["commit", "-m", "c3"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        assert!(
+            run_git_command_with_stdin_and_env(&["checkout", "main"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        // Commit C2 on main
+        std::fs::write(repo.path().join("c.txt"), "v2\n").expect("c2 c.txt");
+        std::fs::write(repo.path().join("dir/x.txt"), "x2\n").expect("c2 dir/x.txt");
+        std::fs::write(repo.path().join("top.txt"), "t2\n").expect("c2 top.txt");
+        assert!(
+            run_git_command_with_stdin_and_env(&["add", "."], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        assert!(
+            run_git_command_with_stdin_and_env(&["commit", "-m", "c2"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+    } else {
+        assert_cli_success(&run_libra_command(&["add", "."], repo.path()), "add c1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c1", "--no-verify"], repo.path()),
+            "commit c1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "side"], repo.path()),
+            "switch -c side",
+        );
+        std::fs::write(repo.path().join("c.txt"), "s3\n").expect("c3 c.txt");
+        assert_cli_success(&run_libra_command(&["add", "c.txt"], repo.path()), "add c3");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c3", "--no-verify"], repo.path()),
+            "commit c3",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "main"], repo.path()),
+            "switch main",
+        );
+        std::fs::write(repo.path().join("c.txt"), "v2\n").expect("c2 c.txt");
+        std::fs::write(repo.path().join("dir/x.txt"), "x2\n").expect("c2 dir/x.txt");
+        std::fs::write(repo.path().join("top.txt"), "t2\n").expect("c2 top.txt");
+        assert_cli_success(&run_libra_command(&["add", "."], repo.path()), "add c2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c2", "--no-verify"], repo.path()),
+            "commit c2",
+        );
+    }
+
+    // Worktree changes
+    std::fs::write(repo.path().join("c.txt"), "v3\n").expect("wt c.txt");
+    std::fs::write(repo.path().join("dir/x.txt"), "x3\n").expect("wt dir/x.txt");
+    std::fs::write(repo.path().join("top.txt"), "t3\n").expect("wt top.txt");
+    repo
+}
+
+#[test]
+fn restore_patch_source() {
+    // AC5: --source=HEAD
+    let git_head_bytes = {
+        let libra_repo = setup_restore_patch_f23_source(false);
+        let git_repo = setup_restore_patch_f23_source(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--source=HEAD", "--", "c.txt"],
+            libra_repo.path(),
+            "y\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--source=HEAD", "--", "c.txt"],
+            git_repo.path(),
+            "y\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p --source=HEAD");
+        assert!(g_out.status.success(), "git restore -p --source=HEAD");
+        let l_c = std::fs::read(libra_repo.path().join("c.txt")).unwrap();
+        let g_c = std::fs::read(git_repo.path().join("c.txt")).unwrap();
+        assert_eq!(l_c, g_c, "AC5 c.txt must match Git");
+        assert_eq!(l_c, b"v2\n");
+        g_c
+    };
+
+    // AC6: --source=HEAD^
+    {
+        let libra_repo = setup_restore_patch_f23_source(false);
+        let git_repo = setup_restore_patch_f23_source(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--source=HEAD^", "--", "c.txt"],
+            libra_repo.path(),
+            "y\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--source=HEAD^", "--", "c.txt"],
+            git_repo.path(),
+            "y\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p --source=HEAD^");
+        assert!(g_out.status.success(), "git restore -p --source=HEAD^");
+        let l_c = std::fs::read(libra_repo.path().join("c.txt")).unwrap();
+        let g_c = std::fs::read(git_repo.path().join("c.txt")).unwrap();
+        assert_eq!(l_c, g_c, "AC6 c.txt must match Git");
+        assert_eq!(l_c, b"v1\n");
+        assert_ne!(
+            g_c, git_head_bytes,
+            "AC6 control: HEAD^ must differ from HEAD"
+        );
+    }
+
+    // AC7: --source=side... (merge-base of side and HEAD = C1 -> v1\n)
+    {
+        let libra_repo = setup_restore_patch_f23_source(false);
+        let git_repo = setup_restore_patch_f23_source(true);
+        let git_side = setup_restore_patch_f23_source(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--source=side...", "--", "c.txt"],
+            libra_repo.path(),
+            "y\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--source=side...", "--", "c.txt"],
+            git_repo.path(),
+            "y\n",
+            &[],
+        );
+        let g_side_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--source=side", "--", "c.txt"],
+            git_side.path(),
+            "y\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p --source=side...");
+        assert!(g_out.status.success(), "git restore -p --source=side...");
+        assert!(g_side_out.status.success());
+        let l_c = std::fs::read(libra_repo.path().join("c.txt")).unwrap();
+        let g_c = std::fs::read(git_repo.path().join("c.txt")).unwrap();
+        let g_side_c = std::fs::read(git_side.path().join("c.txt")).unwrap();
+        assert_eq!(l_c, g_c, "AC7 c.txt must match Git merge-base");
+        assert_eq!(l_c, b"v1\n");
+        assert_eq!(g_side_c, b"s3\n", "AC7 control: --source=side yields s3");
+    }
+
+    // AC8: --source=HEAD^ -- dir only prompts for dir/x.txt and leaves top.txt untouched.
+    {
+        let libra_repo = setup_restore_patch_f23_source(false);
+        let git_repo = setup_restore_patch_f23_source(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--source=HEAD^", "--", "dir"],
+            libra_repo.path(),
+            "y\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--source=HEAD^", "--", "dir"],
+            git_repo.path(),
+            "y\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p --source=HEAD^ -- dir");
+        assert!(
+            g_out.status.success(),
+            "git restore -p --source=HEAD^ -- dir"
+        );
+        let stdout = String::from_utf8_lossy(&l_out.stdout);
+        assert!(
+            stdout.contains("dir/x.txt"),
+            "AC8 stdout must mention dir/x.txt:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("top.txt"),
+            "AC8 stdout must not mention top.txt:\n{stdout}"
+        );
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("dir/x.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("dir/x.txt")).unwrap(),
+            "AC8 dir/x.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("top.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("top.txt")).unwrap(),
+            "AC8 top.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read_to_string(libra_repo.path().join("top.txt")).unwrap(),
+            "t3\n"
+        );
+    }
 }

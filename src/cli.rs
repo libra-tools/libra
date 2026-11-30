@@ -4898,6 +4898,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 set_local_hash_kind_for_storage_without_schema_guard(storage).await?;
             }
         }
+        if let Commands::Reset(reset_args) = &args.command {
+            command::reset::validate_core_bare_preflight(reset_args).await?;
+        }
     } else if preflight.set_hash_kind {
         set_hash_kind(HashKind::Sha1);
     }
@@ -5398,6 +5401,9 @@ fn operation_error_to_cli(
         || lower.contains("readonly database")
         || lower.contains("read-only database")
         || lower.contains("database is locked")
+        || lower.contains("verify redb write access before repair")
+        || (lower.contains("storage i/o failure")
+            && (lower.contains("permissiondenied") || lower.contains("permission denied")))
     {
         let message = remote_prune_name.map_or_else(
             || detail.clone(),
@@ -5407,6 +5413,106 @@ fn operation_error_to_cli(
             .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed);
     }
     CliError::fatal(detail)
+}
+
+const BACKGROUND_INDEX_DRAIN_BUDGET_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainWarningPlan {
+    timeout: Option<u64>,
+    failures: Option<usize>,
+}
+
+fn drain_warning_plan(
+    state: command::cloud::CloudBackupConfiguration,
+    drained: bool,
+    new_failures: usize,
+    command_handles_failures: bool,
+) -> DrainWarningPlan {
+    if command_handles_failures {
+        return DrainWarningPlan {
+            timeout: None,
+            failures: None,
+        };
+    }
+    match state {
+        command::cloud::CloudBackupConfiguration::NotConfigured => DrainWarningPlan {
+            timeout: None,
+            failures: None,
+        },
+        command::cloud::CloudBackupConfiguration::Configured
+        | command::cloud::CloudBackupConfiguration::PartiallyConfigured
+        | command::cloud::CloudBackupConfiguration::Unknown => DrainWarningPlan {
+            timeout: (!drained).then_some(BACKGROUND_INDEX_DRAIN_BUDGET_SECS),
+            failures: (new_failures > 0).then_some(new_failures),
+        },
+    }
+}
+
+fn emit_background_index_drain_diagnostics(
+    state: command::cloud::CloudBackupConfiguration,
+    drained: bool,
+    new_failures: usize,
+    command_handles_failures: bool,
+) {
+    if command_handles_failures || (drained && new_failures == 0) {
+        return;
+    }
+    let plan = drain_warning_plan(state, drained, new_failures, command_handles_failures);
+    if matches!(
+        state,
+        command::cloud::CloudBackupConfiguration::NotConfigured
+    ) {
+        let timed_out = !drained;
+        tracing::warn!(
+            target: "libra::object_index_drain",
+            failed_objects = new_failures,
+            timed_out,
+            "local object-index updates remain queued for retry (failed_objects={new_failures}, timed_out={timed_out}); cloud backup is not configured"
+        );
+        return;
+    }
+    if matches!(state, command::cloud::CloudBackupConfiguration::Unknown) {
+        tracing::warn!(
+            target: "libra::object_index_drain",
+            failed_objects = new_failures,
+            timed_out = !drained,
+            "cloud backup configuration probe returned Unknown; failing open with post-envelope warnings"
+        );
+    }
+    if let Some(budget_secs) = plan.timeout {
+        // Post-envelope: the command (and any JSON envelope) already
+        // rendered — stderr is the only channel left (§B.5).
+        utils::error::emit_post_envelope_warning(format!(
+            "cloud object-index updates did not drain within {budget_secs} seconds; their durable repair markers remain pending and the next repository command will retry them"
+        ));
+    }
+    if let Some(count) = plan.failures {
+        // Post-envelope: the command's envelope has already rendered, so this
+        // must reach stderr in every output mode or an --exit-code-on-warning
+        // exit 9 would have no visible reason (§B.5).
+        utils::error::emit_post_envelope_warning(format!(
+            "{count} cloud object-index update(s) remain in the durable repair queue; the next repository command will retry them, and `libra cloud sync` will fail closed until repair succeeds"
+        ));
+    }
+}
+
+async fn finish_background_index_drain_with_probe<F, Fut>(
+    drained: bool,
+    failures_before: usize,
+    failures_after: usize,
+    command_handles_failures: bool,
+    probe: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = command::cloud::CloudBackupConfiguration>,
+{
+    let new_failures = failures_after.saturating_sub(failures_before);
+    if command_handles_failures || (drained && new_failures == 0) {
+        return;
+    }
+    let state = probe().await;
+    emit_background_index_drain_diagnostics(state, drained, new_failures, command_handles_failures);
 }
 
 struct BackgroundIndexDrainGuard {
@@ -5429,7 +5535,7 @@ impl BackgroundIndexDrainGuard {
     }
 
     async fn finish(self) {
-        const DRAIN_BUDGET: Duration = Duration::from_secs(60);
+        const DRAIN_BUDGET: Duration = Duration::from_secs(BACKGROUND_INDEX_DRAIN_BUDGET_SECS);
         #[cfg(debug_assertions)]
         if let Ok(path) = std::env::var("LIBRA_TEST_OBJECT_INDEX_GENERATION_LOCK_COUNT_PATH") {
             // Debug-build test hook for M-BATCH B1: report how many repository-wide
@@ -5441,37 +5547,26 @@ impl BackgroundIndexDrainGuard {
             Instant::now() + DRAIN_BUDGET,
         )
         .await;
-        if !drained && !self.command_handles_failures {
-            // Post-envelope: the command (and any JSON envelope) already
-            // rendered — stderr is the only channel left (§B.5).
-            utils::error::emit_post_envelope_warning(format!(
-                "cloud object-index updates did not drain within {} seconds; their durable repair markers remain pending and the next repository command will retry them",
-                DRAIN_BUDGET.as_secs()
-            ));
-        }
-        report_background_index_update_outcome(
+        finish_background_index_drain_with_probe(
+            drained,
             self.failures_before,
             self.failure_scope.failure_count(),
             self.command_handles_failures,
-        );
+            command::cloud::cloud_backup_configuration,
+        )
+        .await;
     }
 }
 
+#[cfg(test)]
 fn report_background_index_update_outcome(
     failures_before: usize,
     failures_after: usize,
     command_handles_failures: bool,
+    state: command::cloud::CloudBackupConfiguration,
 ) {
     let new_failures = failures_after.saturating_sub(failures_before);
-    if new_failures == 0 || command_handles_failures {
-        return;
-    }
-    // Post-envelope: the command's envelope has already rendered, so this
-    // must reach stderr in every output mode or an --exit-code-on-warning
-    // exit 9 would have no visible reason (§B.5).
-    utils::error::emit_post_envelope_warning(format!(
-        "{new_failures} cloud object-index update(s) remain in the durable repair queue; the next repository command will retry them, and `libra cloud sync` will fail closed until repair succeeds"
-    ));
+    emit_background_index_drain_diagnostics(state, true, new_failures, command_handles_failures);
 }
 
 #[cfg(test)]
@@ -6058,15 +6153,282 @@ mod tests {
     #[test]
     #[serial(cwd, env, warning_tracker)]
     fn background_index_failures_warn_unless_command_owns_stricter_barrier() {
-        output::reset_warning_tracker();
-        report_background_index_update_outcome(4, 6, false);
-        assert!(output::warning_was_emitted());
+        use command::cloud::CloudBackupConfiguration;
+
+        for state in [
+            CloudBackupConfiguration::Configured,
+            CloudBackupConfiguration::PartiallyConfigured,
+            CloudBackupConfiguration::Unknown,
+        ] {
+            output::reset_warning_tracker();
+            report_background_index_update_outcome(4, 6, false, state);
+            assert!(
+                output::warning_was_emitted(),
+                "{state:?} should emit post-envelope warning on new failures"
+            );
+
+            output::reset_warning_tracker();
+            report_background_index_update_outcome(4, 6, true, state);
+            assert!(!output::warning_was_emitted());
+            report_background_index_update_outcome(6, 6, false, state);
+            assert!(!output::warning_was_emitted());
+        }
 
         output::reset_warning_tracker();
-        report_background_index_update_outcome(4, 6, true);
-        assert!(!output::warning_was_emitted());
-        report_background_index_update_outcome(6, 6, false);
-        assert!(!output::warning_was_emitted());
+        report_background_index_update_outcome(
+            4,
+            6,
+            false,
+            CloudBackupConfiguration::NotConfigured,
+        );
+        assert!(
+            !output::warning_was_emitted(),
+            "NotConfigured must not emit a post-envelope warning"
+        );
+    }
+
+    #[test]
+    #[serial(cwd, env, warning_tracker)]
+    fn background_index_post_envelope_level_matrix() {
+        use command::cloud::CloudBackupConfiguration;
+
+        let cases = [
+            (CloudBackupConfiguration::NotConfigured, false),
+            (CloudBackupConfiguration::Configured, true),
+            (CloudBackupConfiguration::PartiallyConfigured, true),
+            (CloudBackupConfiguration::Unknown, true),
+        ];
+        for (state, expect_warning) in cases {
+            // Timeout only
+            output::reset_warning_tracker();
+            emit_background_index_drain_diagnostics(state, false, 0, false);
+            assert_eq!(
+                output::warning_was_emitted(),
+                expect_warning,
+                "timeout-only warning expectation failed for {state:?}"
+            );
+
+            // Failures only
+            output::reset_warning_tracker();
+            emit_background_index_drain_diagnostics(state, true, 3, false);
+            assert_eq!(
+                output::warning_was_emitted(),
+                expect_warning,
+                "failures-only warning expectation failed for {state:?}"
+            );
+
+            // Combined timeout + failures
+            output::reset_warning_tracker();
+            emit_background_index_drain_diagnostics(state, false, 2, false);
+            assert_eq!(
+                output::warning_was_emitted(),
+                expect_warning,
+                "combined warning expectation failed for {state:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial(cwd, env, warning_tracker)]
+    fn background_index_quiet_diagnostic_names_counts() {
+        use std::sync::{Arc, Mutex};
+
+        use command::cloud::CloudBackupConfiguration;
+        use tracing::{Event, Level, Metadata, Subscriber, field::Visit, span};
+
+        #[derive(Default)]
+        struct FieldRecorder {
+            fields: Vec<(String, String)>,
+        }
+
+        impl Visit for FieldRecorder {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.fields
+                    .push((field.name().to_string(), value.to_string()));
+            }
+
+            fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+                self.fields
+                    .push((field.name().to_string(), value.to_string()));
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.fields
+                    .push((field.name().to_string(), format!("{value:?}")));
+            }
+        }
+
+        type CapturedWarnEvent = (Level, Vec<(String, String)>);
+
+        struct WarnCapture {
+            events: Arc<Mutex<Vec<CapturedWarnEvent>>>,
+        }
+
+        impl Subscriber for WarnCapture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.target() == "libra::object_index_drain"
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut recorder = FieldRecorder::default();
+                event.record(&mut recorder);
+                self.events
+                    .lock()
+                    .expect("lock warn capture")
+                    .push((*event.metadata().level(), recorder.fields));
+            }
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = WarnCapture {
+            events: Arc::clone(&events),
+        };
+        output::reset_warning_tracker();
+        tracing::subscriber::with_default(subscriber, || {
+            emit_background_index_drain_diagnostics(
+                CloudBackupConfiguration::NotConfigured,
+                false,
+                3,
+                false,
+            );
+        });
+        assert!(
+            !output::warning_was_emitted(),
+            "NotConfigured must not trigger post-envelope warning tracker"
+        );
+        let captured = events.lock().expect("lock captured");
+        assert_eq!(
+            captured.len(),
+            1,
+            "NotConfigured must emit exactly one tracing::warn! event"
+        );
+        assert_eq!(captured[0].0, Level::WARN);
+        assert!(
+            captured[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "failed_objects" && v == "3"),
+            "warn event must record failed_objects=3: {:?}",
+            captured[0].1
+        );
+        assert!(
+            captured[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "timed_out" && v == "true"),
+            "warn event must record timed_out=true: {:?}",
+            captured[0].1
+        );
+    }
+
+    #[test]
+    fn drain_warning_plan_timeout_suppressed_when_not_configured() {
+        use command::cloud::CloudBackupConfiguration;
+
+        let plan = drain_warning_plan(CloudBackupConfiguration::NotConfigured, false, 0, false);
+        assert_eq!(
+            plan,
+            DrainWarningPlan {
+                timeout: None,
+                failures: None,
+            }
+        );
+    }
+
+    #[test]
+    fn drain_warning_plan_timeout_kept_when_cloud_configured() {
+        use command::cloud::CloudBackupConfiguration;
+
+        for state in [
+            CloudBackupConfiguration::Configured,
+            CloudBackupConfiguration::PartiallyConfigured,
+            CloudBackupConfiguration::Unknown,
+        ] {
+            let plan = drain_warning_plan(state, false, 0, false);
+            assert_eq!(
+                plan,
+                DrainWarningPlan {
+                    timeout: Some(BACKGROUND_INDEX_DRAIN_BUDGET_SECS),
+                    failures: None,
+                },
+                "timeout must be kept for {state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drain_warning_plan_combined_kept_when_cloud_configured() {
+        use command::cloud::CloudBackupConfiguration;
+
+        let plan = drain_warning_plan(CloudBackupConfiguration::Configured, false, 2, false);
+        assert_eq!(
+            plan,
+            DrainWarningPlan {
+                timeout: Some(BACKGROUND_INDEX_DRAIN_BUDGET_SECS),
+                failures: Some(2),
+            }
+        );
+    }
+
+    #[test]
+    fn drain_warning_plan_combined_suppressed_when_not_configured() {
+        use command::cloud::CloudBackupConfiguration;
+
+        let plan = drain_warning_plan(CloudBackupConfiguration::NotConfigured, false, 2, false);
+        assert_eq!(
+            plan,
+            DrainWarningPlan {
+                timeout: None,
+                failures: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn background_index_probe_skipped_when_fully_drained() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use command::cloud::CloudBackupConfiguration;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        finish_background_index_drain_with_probe(true, 4, 4, false, || {
+            let calls_ref = Arc::clone(&calls_ref);
+            async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                CloudBackupConfiguration::NotConfigured
+            }
+        })
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "fully drained with zero new failures must skip cloud config probe"
+        );
+
+        let calls_ref2 = Arc::clone(&calls);
+        finish_background_index_drain_with_probe(false, 4, 5, true, || {
+            let calls_ref2 = Arc::clone(&calls_ref2);
+            async move {
+                calls_ref2.fetch_add(1, Ordering::SeqCst);
+                CloudBackupConfiguration::NotConfigured
+            }
+        })
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "commands owning a stricter barrier must also skip the probe"
+        );
     }
 
     #[test]

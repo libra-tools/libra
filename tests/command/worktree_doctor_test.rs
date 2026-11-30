@@ -14,6 +14,8 @@
 //!    a silently truncated report; and mixing the single-scope id with
 //!    `--limit`/`--cursor` is a usage error (`LBR-CLI-002`).
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::path::Path;
 
 use libra::internal::workspace::{AcquireRequest, WorkspaceStore, now_ms};

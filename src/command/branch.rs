@@ -3388,17 +3388,18 @@ async fn render_branch_output(
                 sort_entries_default_refname(&mut sorted, *ignore_case);
             }
 
+            use std::io::IsTerminal;
+            let color_enabled = match output.color {
+                crate::utils::output::ColorChoice::Always => true,
+                crate::utils::output::ColorChoice::Never => false,
+                crate::utils::output::ColorChoice::Auto => std::io::stdout().is_terminal(),
+            };
+
             // `--format`: render each branch via the for-each-ref atom engine,
             // replacing the default `* name` listing, `-v`, and `--column`. A
             // remote entry's `plain_name` carries the `<remote>/<branch>` form
             // (so `plain_name != name`); a local entry's matches its `name`.
             if let Some(fmt) = format {
-                use std::io::IsTerminal;
-                let color_enabled = match output.color {
-                    crate::utils::output::ColorChoice::Always => true,
-                    crate::utils::output::ColorChoice::Never => false,
-                    crate::utils::output::ColorChoice::Auto => std::io::stdout().is_terminal(),
-                };
                 let refs: Vec<(String, String)> = sorted
                     .iter()
                     .map(|b| {
@@ -3469,6 +3470,7 @@ async fn render_branch_output(
                     };
                     println!("* {}{suffix}", name.green());
                 }
+                let branch_colors = load_branch_list_colors(color_enabled).await?;
                 for branch in sorted {
                     // Remote HEAD symlinks never carry `-v`/`-vv` tip metadata
                     // (matches `git branch -a -v`: `remotes/origin/HEAD -> …`).
@@ -3479,12 +3481,18 @@ async fn render_branch_output(
                     };
                     let name =
                         format_list_name_column(&branch.plain_name, name_width, verbose >= 1);
-                    if branch.current {
-                        println!("* {}{suffix}", name.green());
-                    } else if is_remote_list_entry(&branch) {
-                        println!("  {}{suffix}", name.red());
+                    let prefix = if branch.current { "* " } else { "  " };
+                    if let Some(colors) = &branch_colors {
+                        let slot = if branch.current {
+                            &colors.current
+                        } else if is_remote_list_entry(&branch) {
+                            &colors.remote
+                        } else {
+                            &colors.local
+                        };
+                        println!("{prefix}{slot}{name}{GIT_COLOR_RESET}{suffix}");
                     } else {
-                        println!("  {}{suffix}", name);
+                        println!("{prefix}{name}{suffix}");
                     }
                 }
             }
@@ -3766,6 +3774,46 @@ async fn resolve_commits(commits: &[String]) -> Result<HashSet<ObjectHash>, Bran
 /// Read the Git-compatible `branch.sort` default through the strict
 /// local → global → system cascade (P1-05d). Empty values are rejected by the
 /// caller via [`sort_branch_entries`]'s key validation.
+const GIT_COLOR_RESET: &str = "\x1b[m";
+const DEFAULT_BRANCH_COLOR_CURRENT: &str = "\x1b[32m";
+const DEFAULT_BRANCH_COLOR_LOCAL: &str = "";
+const DEFAULT_BRANCH_COLOR_REMOTE: &str = "\x1b[31m";
+
+struct BranchListColors {
+    current: String,
+    local: String,
+    remote: String,
+}
+
+async fn resolve_branch_color_slot(key: &str, default_ansi: &str) -> CliResult<String> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        key,
+    )
+    .await
+    .map_err(|error| {
+        CliError::fatal(format!("failed to read config '{key}': {error:#}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    match raw {
+        Some(spec) => super::for_each_ref::color_spec_to_ansi(spec.trim()),
+        None => Ok(default_ansi.to_string()),
+    }
+}
+
+async fn load_branch_list_colors(color_enabled: bool) -> CliResult<Option<BranchListColors>> {
+    if !color_enabled {
+        return Ok(None);
+    }
+    Ok(Some(BranchListColors {
+        current: resolve_branch_color_slot("color.branch.current", DEFAULT_BRANCH_COLOR_CURRENT)
+            .await?,
+        local: resolve_branch_color_slot("color.branch.local", DEFAULT_BRANCH_COLOR_LOCAL).await?,
+        remote: resolve_branch_color_slot("color.branch.remote", DEFAULT_BRANCH_COLOR_REMOTE)
+            .await?,
+    }))
+}
+
 async fn configured_branch_sort() -> Result<Option<String>, BranchError> {
     crate::internal::config::read_cascaded_config_value_strict(
         crate::internal::config::LocalIdentityTarget::CurrentRepo,

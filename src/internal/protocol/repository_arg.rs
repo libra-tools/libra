@@ -42,9 +42,12 @@ pub fn is_existing_local_repository_arg(spec: &str) -> bool {
 }
 
 /// Whether `path` is a Libra repository: a working-tree checkout carries a
-/// `.libra` directory, a bare one keeps `libra.db` at its root.
+/// `.libra` directory, a bare one keeps `libra.db` or Redb storage markers at
+/// its root.
 fn is_libra_repository_dir(path: &Path) -> bool {
-    path.join(".libra").is_dir() || path.join("libra.db").is_file()
+    path.join(".libra").is_dir()
+        || path.join("libra.db").is_file()
+        || crate::storage::runtime::has_redb_storage_markers(path)
 }
 
 /// Opt-in variant of [`is_anonymous_repository_spec`] that also treats a bare

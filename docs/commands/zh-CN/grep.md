@@ -35,11 +35,14 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 
 退出码遵循 Git 的 grep 合同：有匹配时退出 0；没有选中匹配时退出 1，且不打印错误诊断；grep 命令错误（例如无效正则、不支持的 `-P`、缺失 pattern 文件或无效 `--tree` 修订）退出 2。仓库模式在 Libra 仓库外运行等仓库预检错误仍使用标准 Libra fatal 退出码。
 
-## 布尔表达式
+## 模式表达式
 
-`-e` 模式（与位置模式）由 `--and`、`--or`、`--not` 与括号 `(` `)` 组成布尔表达式；
-优先级 `--not` > `--and` > `--or`，相邻操作数之间为隐式 `--or`。语法错误
-（悬空运算符、括号不配对、空分组）为用法错误且零输出。
+`-e`、`-f`（按顺序展开每个非空行）与位置模式（按 `\n` 拆分为有序原子并保留空片段）可与 `--and`、`--or`、`--not` 和括号 `(` `)` 组成 Git 兼容的模式表达式：
+
+- **优先级：** `--not`（可重复，如 `--not --not`）> `--and` > `--or`。相邻模式之间为隐式 `--or`；开头或结尾的 `--or` 被忽略；仅给 `--or` 而无其它有效记号时，第一个位置参数仍作模式。
+- **整式取反（`-v`）：** 对整个表达式的求值结果取反。
+- **文件级 `--all-match`：** 沿顶层右结合 OR 树的右脊收集要求，每项须在文件中至少有一行命中才输出该文件命中行；位于左侧的括号组算一项，而唯一或最右侧的括号组会展开到右脊（与 Git 一致）。
+- **语法错误：** 下列 7 类错误均在搜索前以 `LBR-CLI-002`、退出码 2（Git 为 128）拒绝并零输出：`--and not preceded by pattern expression`、`--and not followed by pattern expression`、`--not not followed by pattern expression`、`--not followed by non pattern expression`、`unmatched ( for expression group`、`incomplete pattern expression group: )`、`option '<op>' must come before non-option arguments`。
 
 ## 选项
 
@@ -48,7 +51,12 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 | Pattern | | 位置参数 | 要搜索的模式。除非指定 `-e` 或 `-f`，否则必需。 |
 | Regexp | `-e` | `--regexp <PATTERN>` | 添加要搜索的模式。可多次指定。 |
 | Pattern file | `-f` | `--file <FILE>` | 从文件读取模式，每行一个。可多次指定。 |
-| All match | | `--all-match` | 要求所有模式都至少在一个文件中匹配一次，该文件才会被包含。 |
+| All match | | `--all-match` | 要求顶层右结合 OR 树右脊上的每一项都至少在文件中匹配一次，该文件才会被包含。 |
+| And | | `--and` | 以逻辑 AND 连接前后模式表达式（优先级高于 `--or`；可重复）。 |
+| Or | | `--or` | 以逻辑 OR 连接模式表达式（相邻模式默认即隐式 `--or`；可重复；开头/结尾被忽略）。 |
+| Not | | `--not` | 对紧随其后的模式表达式取反（可重复，如 `--not --not`、`--not ( ... )`）。 |
+| 左括号分组 | | `(` | 开启括号分组（须位于位置参数之前）。 |
+| 右括号分组 | | `)` | 结束括号分组（须位于位置参数之前）。 |
 | 显示函数 | `-p` | `--show-function` | 在每个匹配行前输出最近的函数头，格式 `<path>=<header>`。 |
 | 函数上下文 | `-W` | `--function-context` | 输出匹配所在函数的完整范围（函数头 `=`、非匹配行 `-`、匹配行 `:`）。 |
 | 数字上下文 | `-<n>` | | 等价于 `-C <n>`（`-1`..`-9`），后出现的上下文标志生效。 |
@@ -427,6 +435,7 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | 无效正则模式 | `LBR-CLI-002`（CliInvalidArguments） | 2 |
 | 找不到修订（`--tree` 或位置 `<rev> --`） | `LBR-CLI-003`（CliInvalidTarget） | 2（Git 为 128） |
 | 歧义修订/路径、未分隔缺失路径、位置参数后出现表达式选项或修订与 `--cached`/`--tree`/`--no-index`/`--untracked` 冲突 | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
+| 模式表达式语法错误（`--and not preceded by pattern expression`、`--and not followed by pattern expression`、`--not not followed by pattern expression`、`--not followed by non pattern expression`、`unmatched ( for expression group`、`incomplete pattern expression group: )`、`option '<op>' must come before non-option arguments`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
 | 修订解析时的仓库读取失败 | `LBR-REPO-002`（RepoCorrupt） | 2（Git 为 128） |
 | 未找到匹配 | 仅状态信号 | 1 |
 | 在已跟踪内容上使用 `--[no-]exclude-standard`（默认 / `--cached` / `--tree`） | `LBR-CLI-002`（CliInvalidArguments） | 2 |

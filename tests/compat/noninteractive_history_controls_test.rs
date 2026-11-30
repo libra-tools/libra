@@ -742,7 +742,10 @@ fn merge_log_with_custom_message_survives_conflict_continue() {
     let message = fixture.success(&repo, &["log", "-1", "--pretty=%B"]);
     let message = String::from_utf8_lossy(&message.stdout);
     assert!(message.starts_with("custom merge\n"), "{message}");
-    assert!(message.contains("* feature:\n  feature-note"), "{message}");
+    assert!(
+        message.contains("* feature: (2 commits)\n  feature-note\n  ..."),
+        "{message}"
+    );
     assert!(
         !message.contains("feature-conflict"),
         "--log=1 exceeded its limit: {message}"

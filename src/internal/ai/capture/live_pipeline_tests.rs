@@ -6605,6 +6605,7 @@ mod codex_terminal_local {
 /// shipped `ingest_agent_traces` entry runs. That file still supplies
 /// repository metadata. This fixture is test-only: production still keeps
 /// the old tables until a later card deletes them.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn capture_store_writer_hook_catalog_lands_in_capture_database() {
     let repo = tempfile::tempdir().expect("create capture-store writer repository");

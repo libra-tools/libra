@@ -3692,3 +3692,894 @@ fn rs01_keep_main_parent() {
     );
     assert_eq!(libra_stdout(&["rev-parse", "HEAD"], root).trim(), one);
 }
+
+// ===========================================================================
+// RS-02: Bare repository refusals + reusable GC-RS-04/05 fixtures & gates
+// ===========================================================================
+
+struct RsFixture {
+    _temp: tempfile::TempDir,
+    _extra: Option<tempfile::TempDir>,
+    root: std::path::PathBuf,
+    bare: bool,
+    one: String,
+    #[allow(dead_code)]
+    two: String,
+}
+
+fn rs_f_lin() -> RsFixture {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path().to_path_buf();
+    init_repo_via_cli(&root);
+    configure_identity_via_cli(&root);
+
+    fs::write(root.join("file1"), "a1\n").expect("write file1");
+    fs::write(root.join("file2"), "a2\n").expect("write file2");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "file2"], &root),
+        "add one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], &root),
+        "commit one",
+    );
+    let one = libra_stdout(&["rev-parse", "HEAD"], &root)
+        .trim()
+        .to_string();
+
+    fs::write(root.join("file1"), "a1\nb1\n").expect("update file1");
+    assert_cli_success(&run_libra_command(&["add", "file1"], &root), "add two");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two", "--no-verify"], &root),
+        "commit two",
+    );
+    let two = libra_stdout(&["rev-parse", "HEAD"], &root)
+        .trim()
+        .to_string();
+
+    RsFixture {
+        _temp: repo,
+        _extra: None,
+        root,
+        bare: false,
+        one,
+        two,
+    }
+}
+
+fn rs_f_bare() -> RsFixture {
+    let src = rs_f_lin();
+    let parent = tempdir().expect("bare parent tempdir");
+    let src_str = src.root.to_str().expect("utf-8 src path");
+    assert_cli_success(
+        &run_libra_command(&["clone", "--bare", src_str, "bare.git"], parent.path()),
+        "clone --bare",
+    );
+    let bare_root = parent.path().join("bare.git");
+    RsFixture {
+        _temp: parent,
+        _extra: Some(src._temp),
+        root: bare_root,
+        bare: true,
+        one: src.one,
+        two: src.two,
+    }
+}
+
+fn rs_f_bad_core_bare() -> RsFixture {
+    let fx = rs_f_lin();
+    assert_cli_success(
+        &run_libra_command(&["config", "core.bare", "maybe"], &fx.root),
+        "set core.bare=maybe",
+    );
+    fx
+}
+
+fn rs_storage_dir(root: &std::path::Path, bare: bool) -> std::path::PathBuf {
+    if bare {
+        root.to_path_buf()
+    } else {
+        root.join(".libra")
+    }
+}
+
+fn rs_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn rs_file_digest(path: &std::path::Path) -> (bool, String) {
+    match fs::read(path) {
+        Ok(bytes) => (true, rs_sha256_hex(&bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, String::new()),
+        Err(err) => panic!("failed to read {}: {err}", path.display()),
+    }
+}
+
+fn rs_read_head(root: &std::path::Path) -> String {
+    let sym = run_libra_command(&["symbolic-ref", "HEAD"], root);
+    if sym.status.success() {
+        format!("ref:{}", String::from_utf8_lossy(&sym.stdout))
+    } else {
+        format!("detached:{}", libra_stdout(&["rev-parse", "HEAD"], root))
+    }
+}
+
+fn rs_read_refs(root: &std::path::Path) -> String {
+    libra_stdout(&["show-ref", "--head"], root)
+}
+
+fn rs_read_reflog(root: &std::path::Path) -> String {
+    let mut out = String::new();
+    let head_log = run_libra_command(&["reflog", "show", "HEAD"], root);
+    out.push_str(&format!(
+        "HEAD:{:?}:{}\n",
+        head_log.status.code(),
+        String::from_utf8_lossy(&head_log.stdout)
+    ));
+    let refs = rs_read_refs(root);
+    let mut branches: Vec<String> = refs
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .filter_map(|refname| refname.strip_prefix("refs/heads/"))
+        .map(ToString::to_string)
+        .collect();
+    branches.sort();
+    branches.dedup();
+    for branch in branches {
+        let log = run_libra_command(&["reflog", "show", &branch], root);
+        out.push_str(&format!(
+            "{branch}:{:?}:{}\n",
+            log.status.code(),
+            String::from_utf8_lossy(&log.stdout)
+        ));
+    }
+    out
+}
+
+fn rs_read_index(root: &std::path::Path, bare: bool) -> (bool, String) {
+    rs_file_digest(&rs_storage_dir(root, bare).join("index"))
+}
+
+fn rs_read_merge_state(root: &std::path::Path, bare: bool) -> ((bool, String), (bool, String)) {
+    let dir = rs_storage_dir(root, bare);
+    (
+        rs_file_digest(&dir.join("merge-state.json")),
+        rs_file_digest(&dir.join("merge-autostash.json")),
+    )
+}
+
+fn rs_read_revert_state(root: &std::path::Path, bare: bool) -> (bool, String) {
+    rs_file_digest(&rs_storage_dir(root, bare).join("revert-state.json"))
+}
+
+fn rs_read_sequence(root: &std::path::Path, bare: bool) -> Vec<String> {
+    let dir = rs_storage_dir(root, bare);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    runtime.block_on(async {
+        let store = libra::storage::runtime::open_git_state_store_read_only(&dir)
+            .await
+            .expect("open git state store read-only");
+        let mut records = store
+            .list_sequence_states()
+            .await
+            .expect("list sequence_state");
+        records.sort_by(|a, b| a.worktree_id.cmp(&b.worktree_id));
+        records.into_iter().map(|rec| format!("{rec:?}")).collect()
+    })
+}
+
+fn rs_walk_tree(
+    base: &std::path::Path,
+    dir: &std::path::Path,
+    out: &mut Vec<(String, String, String, bool)>,
+) {
+    for entry in fs::read_dir(dir).expect("read_dir") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        let rel = path.strip_prefix(base).expect("strip_prefix");
+        if let Some(first) = rel.components().next() {
+            let name = first.as_os_str();
+            if name == ".libra" || name == ".libra-test-home" {
+                continue;
+            }
+        }
+        let meta = fs::symlink_metadata(&path).expect("symlink_metadata");
+        let rel_str = rel.to_string_lossy().into_owned();
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path).expect("read_link");
+            out.push((
+                rel_str,
+                "symlink".to_string(),
+                rs_sha256_hex(target.to_string_lossy().as_bytes()),
+                false,
+            ));
+        } else if meta.is_dir() {
+            out.push((rel_str, "dir".to_string(), String::new(), false));
+            rs_walk_tree(base, &path, out);
+        } else {
+            let bytes = fs::read(&path).expect("read file");
+            #[cfg(unix)]
+            let exec = meta.permissions().mode() & 0o111 != 0;
+            #[cfg(not(unix))]
+            let exec = false;
+            out.push((rel_str, "file".to_string(), rs_sha256_hex(&bytes), exec));
+        }
+    }
+}
+
+fn rs_read_tree(root: &std::path::Path, bare: bool) -> Vec<(String, String, String, bool)> {
+    if bare {
+        return ["file1", "file2"]
+            .into_iter()
+            .map(|name| {
+                let exists = root.join(name).exists();
+                (
+                    name.to_string(),
+                    if exists { "present" } else { "absent" }.to_string(),
+                    String::new(),
+                    false,
+                )
+            })
+            .collect();
+    }
+    let mut entries = Vec::new();
+    rs_walk_tree(root, root, &mut entries);
+    entries.sort();
+    entries
+}
+
+fn rs_run_argv(
+    root: &std::path::Path,
+    argv: &[&str],
+    envs: &[(&str, &str)],
+) -> std::process::Output {
+    if envs.is_empty() {
+        run_libra_command(argv, root)
+    } else {
+        run_libra_command_with_env(argv, root, envs)
+    }
+}
+
+macro_rules! reset_refusal_gates {
+    (
+        @common
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
+        fixture = $fixture:expr,
+        argv = $argv:expr,
+        envs = $envs:expr,
+        msg = $msg:expr,
+        code = $code:expr,
+        exit = $exit:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_msg() {
+            let fx = $fixture();
+            let out = rs_run_argv(&fx.root, $argv, $envs);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first_line = stderr.lines().next().unwrap_or("");
+            assert_eq!(first_line, format!("fatal: {}", $msg), "stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_code() {
+            let fx = $fixture();
+            let out = rs_run_argv(&fx.root, $argv, $envs);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second_line = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(
+                second_line,
+                format!("Error-Code: {}", $code),
+                "stderr={stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_exit() {
+            let fx = $fixture();
+            let out = rs_run_argv(&fx.root, $argv, $envs);
+            assert_eq!(
+                out.status.code(),
+                Some($exit),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_stdout() {
+            let fx = $fixture();
+            let out = rs_run_argv(&fx.root, $argv, $envs);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte stdout, got: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_head() {
+            let fx = $fixture();
+            let before = rs_read_head(&fx.root);
+            let _ = rs_run_argv(&fx.root, $argv, $envs);
+            let after = rs_read_head(&fx.root);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_refs() {
+            let fx = $fixture();
+            let before = rs_read_refs(&fx.root);
+            let _ = rs_run_argv(&fx.root, $argv, $envs);
+            let after = rs_read_refs(&fx.root);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_reflog() {
+            let fx = $fixture();
+            let before = rs_read_reflog(&fx.root);
+            let _ = rs_run_argv(&fx.root, $argv, $envs);
+            let after = rs_read_reflog(&fx.root);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_index() {
+            let fx = $fixture();
+            let before = rs_read_index(&fx.root, fx.bare);
+            let _ = rs_run_argv(&fx.root, $argv, $envs);
+            let after = rs_read_index(&fx.root, fx.bare);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_merge() {
+            let fx = $fixture();
+            let before = rs_read_merge_state(&fx.root, fx.bare);
+            let _ = rs_run_argv(&fx.root, $argv, $envs);
+            let after = rs_read_merge_state(&fx.root, fx.bare);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_revert() {
+            let fx = $fixture();
+            let before = rs_read_revert_state(&fx.root, fx.bare);
+            let _ = rs_run_argv(&fx.root, $argv, $envs);
+            let after = rs_read_revert_state(&fx.root, fx.bare);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_seq() {
+            let fx = $fixture();
+            let before = rs_read_sequence(&fx.root, fx.bare);
+            let _ = rs_run_argv(&fx.root, $argv, $envs);
+            let after = rs_read_sequence(&fx.root, fx.bare);
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_tree() {
+            let fx = $fixture();
+            let before = rs_read_tree(&fx.root, fx.bare);
+            let _ = rs_run_argv(&fx.root, $argv, $envs);
+            let after = rs_read_tree(&fx.root, fx.bare);
+            assert_eq!(before, after);
+        }
+    };
+    (
+        @structured
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
+        $f_json:ident, $f_mlines:ident, $f_mjson:ident,
+        fixture = $fixture:expr,
+        argv = $argv:expr,
+        envs = $envs:expr,
+        msg = $msg:expr,
+        code = $code:expr,
+        category = $category:expr,
+        exit = $exit:expr
+    ) => {
+        reset_refusal_gates!(
+            @common
+            $f_msg, $f_code, $f_exit, $f_stdout,
+            $f_head, $f_refs, $f_reflog, $f_index,
+            $f_merge, $f_revert, $f_seq, $f_tree,
+            fixture = $fixture,
+            argv = $argv,
+            envs = $envs,
+            msg = $msg,
+            code = $code,
+            exit = $exit
+        );
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_json() {
+            let fx = $fixture();
+            let mut argv = vec!["--json"];
+            argv.extend_from_slice($argv);
+            let out = rs_run_argv(&fx.root, &argv, $envs);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let actual: serde_json::Value =
+                serde_json::from_str(&stderr).expect("parse --json stderr");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $category,
+                "exit_code": $exit,
+                "severity": "fatal",
+                "message": $msg,
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_mlines() {
+            let fx = $fixture();
+            let mut argv = vec!["--machine"];
+            argv.extend_from_slice($argv);
+            let out = rs_run_argv(&fx.root, &argv, $envs);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_mjson() {
+            let fx = $fixture();
+            let mut argv = vec!["--machine"];
+            argv.extend_from_slice($argv);
+            let out = rs_run_argv(&fx.root, &argv, $envs);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let actual: serde_json::Value =
+                serde_json::from_str(line).expect("parse --machine stderr");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $category,
+                "exit_code": $exit,
+                "severity": "fatal",
+                "message": $msg,
+            });
+            assert_eq!(actual, expected);
+        }
+    };
+    (
+        R
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
+        $f_json:ident, $f_mlines:ident, $f_mjson:ident;
+        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
+    ) => {
+        reset_refusal_gates!(
+            @structured
+            $f_msg, $f_code, $f_exit, $f_stdout,
+            $f_head, $f_refs, $f_reflog, $f_index,
+            $f_merge, $f_revert, $f_seq, $f_tree,
+            $f_json, $f_mlines, $f_mjson,
+            fixture = $fixture,
+            argv = $argv,
+            envs = &[],
+            msg = $msg,
+            code = "LBR-REPO-003",
+            category = "repo",
+            exit = 128
+        );
+    };
+    (
+        V
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
+        $f_json:ident, $f_mlines:ident, $f_mjson:ident;
+        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
+    ) => {
+        reset_refusal_gates!(
+            @structured
+            $f_msg, $f_code, $f_exit, $f_stdout,
+            $f_head, $f_refs, $f_reflog, $f_index,
+            $f_merge, $f_revert, $f_seq, $f_tree,
+            $f_json, $f_mlines, $f_mjson,
+            fixture = $fixture,
+            argv = $argv,
+            envs = &[],
+            msg = $msg,
+            code = "LBR-CLI-002",
+            category = "cli",
+            exit = 129
+        );
+    };
+    (
+        F
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident;
+        fixture = $fixture:expr, argv = $argv:expr, envs = $envs:expr, msg = $msg:expr
+    ) => {
+        reset_refusal_gates!(
+            @common
+            $f_msg, $f_code, $f_exit, $f_stdout,
+            $f_head, $f_refs, $f_reflog, $f_index,
+            $f_merge, $f_revert, $f_seq, $f_tree,
+            fixture = $fixture,
+            argv = $argv,
+            envs = $envs,
+            msg = $msg,
+            code = "LBR-IO-001",
+            exit = 128
+        );
+    };
+}
+
+const RS02_MSG_WORKTREE: &str = "this operation must be run in a work tree";
+const RS02_MSG_MIXED_BARE: &str = "mixed reset is not allowed in a bare repository";
+const RS02_MSG_BAD_CORE_BARE: &str =
+    "invalid core.bare value 'maybe': expected true/false/yes/no/on/off/1/0";
+const RS02_MSG_CORE_BARE_READ: &str =
+    "cannot read core.bare to classify this repository: test-injected core.bare read failure";
+
+reset_refusal_gates!(
+    R rs02_bare_hard__msg, rs02_bare_hard__code, rs02_bare_hard__exit, rs02_bare_hard__stdout,
+      rs02_bare_hard__head, rs02_bare_hard__refs, rs02_bare_hard__reflog, rs02_bare_hard__index,
+      rs02_bare_hard__merge_state, rs02_bare_hard__revert_state, rs02_bare_hard__sequence, rs02_bare_hard__tree,
+      rs02_bare_hard__json, rs02_bare_hard__machine_lines, rs02_bare_hard__machine_json;
+    fixture = rs_f_bare,
+    argv = &["reset", "--hard", "HEAD^"],
+    msg = RS02_MSG_WORKTREE
+);
+reset_refusal_gates!(
+    R rs02_bare_merge__msg, rs02_bare_merge__code, rs02_bare_merge__exit, rs02_bare_merge__stdout,
+      rs02_bare_merge__head, rs02_bare_merge__refs, rs02_bare_merge__reflog, rs02_bare_merge__index,
+      rs02_bare_merge__merge_state, rs02_bare_merge__revert_state, rs02_bare_merge__sequence, rs02_bare_merge__tree,
+      rs02_bare_merge__json, rs02_bare_merge__machine_lines, rs02_bare_merge__machine_json;
+    fixture = rs_f_bare,
+    argv = &["reset", "--merge", "HEAD^"],
+    msg = RS02_MSG_WORKTREE
+);
+reset_refusal_gates!(
+    R rs02_bare_keep__msg, rs02_bare_keep__code, rs02_bare_keep__exit, rs02_bare_keep__stdout,
+      rs02_bare_keep__head, rs02_bare_keep__refs, rs02_bare_keep__reflog, rs02_bare_keep__index,
+      rs02_bare_keep__merge_state, rs02_bare_keep__revert_state, rs02_bare_keep__sequence, rs02_bare_keep__tree,
+      rs02_bare_keep__json, rs02_bare_keep__machine_lines, rs02_bare_keep__machine_json;
+    fixture = rs_f_bare,
+    argv = &["reset", "--keep", "HEAD^"],
+    msg = RS02_MSG_WORKTREE
+);
+reset_refusal_gates!(
+    R rs02_bare_mixed__msg, rs02_bare_mixed__code, rs02_bare_mixed__exit, rs02_bare_mixed__stdout,
+      rs02_bare_mixed__head, rs02_bare_mixed__refs, rs02_bare_mixed__reflog, rs02_bare_mixed__index,
+      rs02_bare_mixed__merge_state, rs02_bare_mixed__revert_state, rs02_bare_mixed__sequence, rs02_bare_mixed__tree,
+      rs02_bare_mixed__json, rs02_bare_mixed__machine_lines, rs02_bare_mixed__machine_json;
+    fixture = rs_f_bare,
+    argv = &["reset", "--mixed", "HEAD^"],
+    msg = RS02_MSG_MIXED_BARE
+);
+reset_refusal_gates!(
+    R rs02_bare_default__msg, rs02_bare_default__code, rs02_bare_default__exit, rs02_bare_default__stdout,
+      rs02_bare_default__head, rs02_bare_default__refs, rs02_bare_default__reflog, rs02_bare_default__index,
+      rs02_bare_default__merge_state, rs02_bare_default__revert_state, rs02_bare_default__sequence, rs02_bare_default__tree,
+      rs02_bare_default__json, rs02_bare_default__machine_lines, rs02_bare_default__machine_json;
+    fixture = rs_f_bare,
+    argv = &["reset", "HEAD^"],
+    msg = RS02_MSG_MIXED_BARE
+);
+reset_refusal_gates!(
+    R rs02_bare_pathspec__msg, rs02_bare_pathspec__code, rs02_bare_pathspec__exit, rs02_bare_pathspec__stdout,
+      rs02_bare_pathspec__head, rs02_bare_pathspec__refs, rs02_bare_pathspec__reflog, rs02_bare_pathspec__index,
+      rs02_bare_pathspec__merge_state, rs02_bare_pathspec__revert_state, rs02_bare_pathspec__sequence, rs02_bare_pathspec__tree,
+      rs02_bare_pathspec__json, rs02_bare_pathspec__machine_lines, rs02_bare_pathspec__machine_json;
+    fixture = rs_f_bare,
+    argv = &["reset", "HEAD", "--", "file1"],
+    msg = RS02_MSG_MIXED_BARE
+);
+reset_refusal_gates!(
+    V rs02_bad_core_bare__msg, rs02_bad_core_bare__code, rs02_bad_core_bare__exit, rs02_bad_core_bare__stdout,
+      rs02_bad_core_bare__head, rs02_bad_core_bare__refs, rs02_bad_core_bare__reflog, rs02_bad_core_bare__index,
+      rs02_bad_core_bare__merge_state, rs02_bad_core_bare__revert_state, rs02_bad_core_bare__sequence, rs02_bad_core_bare__tree,
+      rs02_bad_core_bare__json, rs02_bad_core_bare__machine_lines, rs02_bad_core_bare__machine_json;
+    fixture = rs_f_bad_core_bare,
+    argv = &["reset", "--hard", "HEAD^"],
+    msg = RS02_MSG_BAD_CORE_BARE
+);
+reset_refusal_gates!(
+    F rs02_core_bare_read_fails__msg, rs02_core_bare_read_fails__code, rs02_core_bare_read_fails__exit, rs02_core_bare_read_fails__stdout,
+      rs02_core_bare_read_fails__head, rs02_core_bare_read_fails__refs, rs02_core_bare_read_fails__reflog, rs02_core_bare_read_fails__index,
+      rs02_core_bare_read_fails__merge_state, rs02_core_bare_read_fails__revert_state, rs02_core_bare_read_fails__sequence, rs02_core_bare_read_fails__tree;
+    fixture = rs_f_lin,
+    argv = &["reset", "--hard", "HEAD^"],
+    envs = &[("LIBRA_TEST_RESET_FAIL_CORE_BARE_READ", "1")],
+    msg = RS02_MSG_CORE_BARE_READ
+);
+
+#[test]
+fn rs02_bare_soft_moves_head() {
+    let fx = rs_f_bare();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--soft", "HEAD^"], &fx.root),
+        "reset --soft HEAD^ in bare repo",
+    );
+    assert_eq!(
+        libra_stdout(&["rev-parse", "HEAD"], &fx.root).trim(),
+        fx.one
+    );
+}
+
+#[test]
+fn rs02_bare_bad_target_first() {
+    let fx = rs_f_bare();
+    let out = run_libra_command(&["reset", "--hard", "nosuch"], &fx.root);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().nth(1).unwrap_or(""),
+        "Error-Code: LBR-CLI-003",
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn rs02_bare_path_mode_conflict_first() {
+    let fx = rs_f_bare();
+    let out = run_libra_command(&["reset", "--hard", "HEAD", "--", "file1"], &fx.root);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().nth(1).unwrap_or(""),
+        "Error-Code: LBR-CLI-002",
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn rs02_core_bare_false_resets() {
+    let fx = rs_f_lin();
+    assert_cli_success(
+        &run_libra_command(&["config", "core.bare", "false"], &fx.root),
+        "set core.bare=false",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD^"], &fx.root),
+        "reset --hard HEAD^ with core.bare=false",
+    );
+    assert_eq!(
+        libra_stdout(&["rev-parse", "HEAD"], &fx.root).trim(),
+        fx.one
+    );
+}
+
+// ===========================================================================
+// WC-11 (#1012): `reset --hard` removes unmerged worktree files
+// ===========================================================================
+
+#[test]
+fn reset_hard_removes_unmerged_worktree_file() {
+    // Part 1 (AC1-AC4): modify/delete conflict on `deletion` merging `side`.
+    {
+        let repo = tempdir().expect("tempdir");
+        let root = repo.path();
+        init_repo_via_cli(root);
+        configure_identity_via_cli(root);
+
+        fs::write(root.join("file1"), b"base\n").expect("write file1");
+        assert_cli_success(&run_libra_command(&["add", "file1"], root), "add file1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+            "commit base",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "side"], root),
+            "checkout -b side",
+        );
+        fs::write(root.join("file1"), b"side\n").expect("modify file1 on side");
+        assert_cli_success(
+            &run_libra_command(&["add", "file1"], root),
+            "add side file1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "side", "--no-verify"], root),
+            "commit side",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["checkout", "main"], root),
+            "checkout main",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "deletion"], root),
+            "checkout -b deletion",
+        );
+        assert_cli_success(&run_libra_command(&["rm", "file1"], root), "rm file1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "delete file1", "--no-verify"], root),
+            "commit deletion",
+        );
+
+        let merge_out = run_libra_command(&["merge", "side"], root);
+        assert!(
+            !merge_out.status.success(),
+            "expected modify/delete merge conflict"
+        );
+        let stages = libra_stdout(&["ls-files", "-s", "file1"], root);
+        assert!(
+            stages.lines().any(|l| l.contains(" 1\tfile1"))
+                && stages.lines().any(|l| l.contains(" 3\tfile1")),
+            "expected stage 1 and stage 3 for file1, got:\n{stages}"
+        );
+
+        fs::write(root.join("untracked.txt"), b"untracked\n").expect("write untracked.txt");
+
+        // AC1: `libra reset --hard` removes unmerged worktree file1 and clears its stages.
+        let reset_out = run_libra_command(&["reset", "--hard"], root);
+        assert_cli_success(&reset_out, "reset --hard after modify/delete conflict");
+        assert!(
+            !root.join("file1").exists(),
+            "AC1: file1 must be deleted from worktree"
+        );
+        assert!(
+            libra_stdout(&["ls-files", "-s", "file1"], root)
+                .trim()
+                .is_empty(),
+            "AC1: ls-files -s file1 must be empty"
+        );
+
+        // AC2: `libra status --short` lists only untracked.txt.
+        let status_out = run_libra_command(&["status", "--short"], root);
+        assert_cli_success(&status_out, "status --short");
+        assert_eq!(
+            String::from_utf8_lossy(&status_out.stdout),
+            "?? untracked.txt\n",
+            "AC2: status --short must only list untracked.txt"
+        );
+
+        // AC4: pre-existing untracked.txt is preserved verbatim.
+        assert_eq!(
+            fs::read(root.join("untracked.txt")).expect("read untracked.txt"),
+            b"untracked\n",
+            "AC4: untracked.txt must be preserved"
+        );
+
+        // AC3: `libra checkout side` succeeds and restores side's file1.
+        let co_out = run_libra_command(&["checkout", "side"], root);
+        assert_cli_success(&co_out, "checkout side");
+        assert_eq!(
+            libra_stdout(&["symbolic-ref", "--short", "HEAD"], root).trim(),
+            "side"
+        );
+        assert_eq!(
+            fs::read(root.join("file1")).expect("read side file1"),
+            b"side\n"
+        );
+    }
+
+    // Part 2 (AC5): upstream t6411#18 (TC-1919) & #19 delete/modechange conflict + reset --hard + checkout.
+    {
+        let repo = tempdir().expect("tempdir");
+        let root = repo.path();
+        init_repo_via_cli(root);
+        configure_identity_via_cli(root);
+
+        fs::write(root.join("file1"), b"").expect("write empty file1");
+        assert_cli_success(&run_libra_command(&["add", "file1"], root), "add file1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+            "commit initial",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "a1", "main"], root),
+            "checkout -b a1",
+        );
+        fs::write(root.join("dummy"), b"").expect("write empty dummy");
+        assert_cli_success(&run_libra_command(&["add", "dummy"], root), "add dummy");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "a1", "--no-verify"], root),
+            "commit a1",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "b1", "main"], root),
+            "checkout -b b1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["add", "--chmod=+x", "file1"], root),
+            "add --chmod=+x file1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "b1", "--no-verify"], root),
+            "commit b1",
+        );
+        // `add --chmod=+x` updates the index mode without chmod'ing the worktree
+        // file on disk; align the worktree with `b1` before branching `deletion`.
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard"], root),
+            "sync worktree mode on b1",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "deletion", "main"], root),
+            "checkout -b deletion",
+        );
+        assert_cli_success(&run_libra_command(&["rm", "file1"], root), "rm file1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "deletion", "--no-verify"], root),
+            "commit deletion",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard"], root),
+            "reset --hard before #18",
+        );
+        assert_cli_success(&run_libra_command(&["checkout", "b1"], root), "checkout b1");
+        let merge_out = run_libra_command(&["merge", "-s", "resolve", "deletion"], root);
+        assert!(
+            !merge_out.status.success(),
+            "expected delete/modechange conflict in merge -s resolve deletion"
+        );
+
+        let stages = libra_stdout(&["ls-files", "-s", "file1"], root);
+        let stage_lines: Vec<&str> = stages.lines().collect();
+        assert_eq!(
+            stage_lines.len(),
+            2,
+            "expected exactly stage 1 and stage 2 for file1, got:\n{stages}"
+        );
+        assert!(
+            stage_lines[0].starts_with("100644 ") && stage_lines[0].ends_with(" 1\tfile1"),
+            "expected stage 1 100644, got: {}",
+            stage_lines[0]
+        );
+        assert!(
+            stage_lines[1].starts_with("100755 ") && stage_lines[1].ends_with(" 2\tfile1"),
+            "expected stage 2 100755, got: {}",
+            stage_lines[1]
+        );
+        let status_before = libra_stdout(&["status", "--short"], root);
+        assert!(
+            status_before.lines().any(|line| line == "UD file1"),
+            "expected UD file1 in status --short, got:\n{status_before}"
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard"], root),
+            "reset --hard after #18",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "deletion"], root),
+            "checkout deletion after #18 reset --hard",
+        );
+        let status_after = libra_stdout(&["status", "--short"], root);
+        assert!(
+            !status_after.contains("file1"),
+            "AC5: status --short must not mention file1, got:\n{status_after}"
+        );
+    }
+}

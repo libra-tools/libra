@@ -36,7 +36,7 @@ libra tag -d <name>
 | `-n` | `--n-lines` | `<lines>` | 列出时显示的附注行数（0 = 只显示名称） |
 | | `--column` | `[options]` | 以多列布局列出标签。逗号/空格分隔的选项：启用 `always`/`auto`/`never`（缺省 = `always`）、填充顺序 `column`（自上而下，默认）/ `row`（自左而右）/ `plain`（单列）、列宽 `dense`（每列自适应）/ `nodense`（等宽，默认）。与 `git tag --column` 字节一致。不能与 `-n` 同用。 |
 | | `--no-column` | | 不以多列布局列出标签（等价于 `--column=never`），撤销先前的 `--column`（最后出现者生效）。标签默认每行一个，故单独使用时为 no-op。 |
-| | `--points-at` | `<object>` | 只列出指向给定对象（peel 到其提交）的标签；隐含列表模式。每个标签沿整条标签链完全 peel（标签的标签 peel 到最终提交）；链终点为 tree 或 blob 的标签不参与该过滤。 |
+| | `--points-at` | `[<object>]` | 只列出指向给定对象的标签（省略值时默认为 `HEAD`）；隐含列表模式。可重复给出（取并集）。参数本身不 peel——给出附注标签名时只匹配该标签对象及指向它的嵌套标签（要匹配其提交请写 `<tag>^{}`），并接受树或 blob 对象。只要标签的 ref 值或沿其标签链上的任一对象命中集合，即列出该标签。 |
 | | `--contains` | `<commit>` | 只列出 tip 以 `<commit>` 为祖先的标签。每个标签沿整条标签链完全 peel（标签的标签 peel 到最终提交）；链终点为 tree 或 blob 的标签不参与该过滤。 |
 | | `--no-contains` | `<commit>` | 只列出 tip 不以 `<commit>` 为祖先的标签。每个标签沿整条标签链完全 peel（标签的标签 peel 到最终提交）；链终点为 tree 或 blob 的标签不参与该过滤。 |
 | | `--merged` | `<commit>` | 只列出可从 `<commit>` 到达的标签。每个标签沿整条标签链完全 peel（标签的标签 peel 到最终提交）；链终点为 tree 或 blob 的标签不参与该过滤。 |
@@ -235,6 +235,8 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | `<commit>` 无法读取："failed to resolve '<commit>': the object store could not be read" | `LBR-IO-001` | "check that the repository is readable and retry."（退出码 128） |
 | `<commit>` 的对象图损坏（如标签的目标缺失）："failed to resolve '<commit>': its object graph is corrupt or incomplete" | `LBR-REPO-002` | "run 'libra fsck' to inspect missing objects."（退出码 128） |
 | 标签未找到（delete/show） | `LBR-CLI-003` | "use 'libra tag -l' to list available tags." |
+| 无法解析的 `--points-at` 对象（`error: malformed object name '<x>'`） | `LBR-CLI-003` | --（退出码 129，与 Git 一致） |
+| 无法解析的 `--contains`/`--no-contains`/`--merged`/`--no-merged` 对象（`fatal: not a valid object name: '<x>'`） | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." |
 | --delete/--message/--file/--edit/--force 缺少标签名 | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag"（`--edit` 为 "tag name is required when using --edit"） |
 | `-m`/`-F`/`-e` 与非创建模式（list/delete/verify/过滤）组合 | `LBR-CLI-002` | "-m/--message, -F/--file, and -e/--edit are only valid when creating a tag" |
 | 编辑消息为空（`-e` 缓冲全为注释/空白） | `LBR-REPO-003` | "write a non-comment message in the editor, or pass -m/--message." |

@@ -1541,3 +1541,465 @@ pub(crate) fn apply_rename_detection(
     *files = rebuilt;
     Ok(skips)
 }
+
+/// Per-file combined (old + new) byte cap for bounded MCP diff (1 MiB, MC-31).
+pub(crate) const MCP_DIFF_MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Per-file combined (old + new) line cap for bounded MCP diff (10 000 lines, MC-31).
+pub(crate) const MCP_DIFF_MAX_FILE_LINES: usize = 10_000;
+
+/// Pre-captured diff sides (used by MC-27 staged snapshot reads).
+#[derive(Debug, Clone)]
+pub(crate) struct BoundedDiffSnapshot {
+    pub(crate) old_label: String,
+    pub(crate) old_blobs: Vec<(PathBuf, ObjectHash)>,
+    pub(crate) old_modes: HashMap<PathBuf, u32>,
+    pub(crate) new_label: String,
+    pub(crate) new_blobs: Vec<(PathBuf, ObjectHash)>,
+    pub(crate) new_modes: HashMap<PathBuf, u32>,
+}
+
+/// Resource limits and optional snapshot for [`run_diff_bounded`].
+#[derive(Debug, Clone)]
+pub(crate) struct BoundedDiffOptions {
+    pub(crate) max_file_bytes: u64,
+    pub(crate) max_file_lines: usize,
+    pub(crate) captured_snapshot: Option<BoundedDiffSnapshot>,
+}
+
+fn count_diff_lines(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+fn make_omitted_file_stat(
+    path: String,
+    status: &'static str,
+    old_id: Option<ObjectHash>,
+    new_id: Option<ObjectHash>,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+    reason: &'static str,
+) -> DiffFileStat {
+    DiffFileStat {
+        path,
+        status: status.to_string(),
+        insertions: 0,
+        deletions: 0,
+        hunks: Vec::new(),
+        raw_diff: String::new(),
+        rename_from: None,
+        similarity: None,
+        binary: None,
+        check_trailing_blank_start: None,
+        old_id,
+        new_id,
+        old_mode,
+        new_mode,
+        patch_omitted: true,
+        omitted_reason: Some(reason),
+    }
+}
+
+/// Bounded diff engine for MCP read tools (MC-31).
+///
+/// - Checks object sizes via delta-aware `crate::command::object_size` BEFORE
+///   reading repo blob contents.
+/// - Reads worktree sides via single-handle `read_worktree_blob_bytes_bounded`
+///   enforcing the remaining byte budget without loading oversized files.
+/// - Omits patches whose combined old+new bytes exceed `max_file_bytes` (1 MiB)
+///   or whose combined old+new line count exceeds `max_file_lines` (10 000),
+///   setting `patch_omitted = true` and `omitted_reason = Some("too_large")`.
+/// - Always skips rename detection regardless of `diff.renames`.
+pub(crate) async fn run_diff_bounded(
+    args: &DiffArgs,
+    config: &ResolvedDiffConfig,
+    diff_algorithm: &DiffAlgorithm,
+    bounded: BoundedDiffOptions,
+) -> Result<DiffOutput, DiffError> {
+    use std::collections::BTreeSet;
+
+    use crate::command::{WorktreeBlobBoundError, object_size, read_worktree_blob_bytes_bounded};
+
+    util::require_repo().map_err(|_| DiffError::NotInRepo)?;
+    let file_mode = crate::internal::config::core_file_mode()
+        .await
+        .map_err(|error| DiffError::InvalidConfig(error.to_string()))?;
+
+    let (old_side, new_side) = if let Some(snapshot) = bounded.captured_snapshot {
+        (
+            DiffSide {
+                label: snapshot.old_label,
+                blobs: snapshot.old_blobs,
+                modes: snapshot.old_modes,
+                worktree_entries: WorktreeContents::default(),
+                is_worktree: false,
+            },
+            DiffSide {
+                label: snapshot.new_label,
+                blobs: snapshot.new_blobs,
+                modes: snapshot.new_modes,
+                worktree_entries: WorktreeContents::default(),
+                is_worktree: false,
+            },
+        )
+    } else {
+        let index = Index::load(path::index()).map_err(|e| DiffError::IndexLoad(e.to_string()))?;
+        let old_side =
+            resolve_diff_side(&args.old, args.staged, false, &index, file_mode, false).await?;
+        // Use stat-only worktree resolution so dirty multi-MiB worktree files
+        // are NEVER hashed/read into memory prior to the bounded per-file read.
+        let new_side =
+            resolve_diff_side(&args.new, args.staged, true, &index, file_mode, true).await?;
+        (old_side, new_side)
+    };
+
+    let pathspecs =
+        PathspecSet::from_workdir(&args.pathspec, &util::cur_dir(), &util::working_dir())
+            .map_err(pathspec_error_to_diff)?;
+    let workdir = util::working_dir();
+
+    let (
+        first_blobs,
+        second_blobs,
+        first_modes,
+        second_modes,
+        first_is_worktree,
+        second_is_worktree,
+        old_label,
+        new_label,
+    ) = if args.reverse {
+        (
+            new_side.blobs,
+            old_side.blobs,
+            new_side.modes,
+            old_side.modes,
+            new_side.is_worktree,
+            old_side.is_worktree,
+            new_side.label,
+            old_side.label,
+        )
+    } else {
+        (
+            old_side.blobs,
+            new_side.blobs,
+            old_side.modes,
+            new_side.modes,
+            old_side.is_worktree,
+            new_side.is_worktree,
+            old_side.label,
+            new_side.label,
+        )
+    };
+
+    let first_map: HashMap<PathBuf, ObjectHash> = first_blobs.into_iter().collect();
+    let second_map: HashMap<PathBuf, ObjectHash> = second_blobs.into_iter().collect();
+
+    let mut all_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for path in first_map.keys().chain(second_map.keys()) {
+        if pathspecs.is_empty() || pathspecs.matches_path(path) {
+            all_paths.insert(path.clone());
+        }
+    }
+
+    let mut files: Vec<DiffFileStat> = Vec::new();
+    let max_bytes = bounded.max_file_bytes;
+    let max_lines = bounded.max_file_lines;
+
+    for path in all_paths {
+        let old_hash = first_map.get(&path).copied();
+        let new_hash = second_map.get(&path).copied();
+        let old_mode = first_modes.get(&path).copied();
+        let new_mode = second_modes.get(&path).copied();
+
+        if old_hash == new_hash && old_mode == new_mode {
+            continue;
+        }
+
+        let display_path = path.to_string_lossy().into_owned();
+        let status = match (old_hash.is_some(), new_hash.is_some()) {
+            (false, true) => "added",
+            (true, false) => "deleted",
+            _ => "modified",
+        };
+        let old_meta_id = (!first_is_worktree).then_some(old_hash).flatten();
+        let new_meta_id = (!second_is_worktree).then_some(new_hash).flatten();
+
+        // Step 1: pre-check non-worktree object sizes via delta-aware `object_size`
+        // BEFORE reading/allocating any blob payload.
+        let mut known_size = 0u64;
+        if let Some(hash) = old_hash
+            && !first_is_worktree
+        {
+            let size = object_size(&hash).map_err(|error| DiffError::ObjectLoad {
+                kind: "blob",
+                object_id: hash.to_string(),
+                detail: error.to_string(),
+            })?;
+            known_size = known_size.saturating_add(size);
+        }
+        if let Some(hash) = new_hash
+            && !second_is_worktree
+        {
+            let size = object_size(&hash).map_err(|error| DiffError::ObjectLoad {
+                kind: "blob",
+                object_id: hash.to_string(),
+                detail: error.to_string(),
+            })?;
+            known_size = known_size.saturating_add(size);
+        }
+        if known_size > max_bytes {
+            files.push(make_omitted_file_stat(
+                display_path,
+                status,
+                old_meta_id,
+                new_meta_id,
+                old_mode,
+                new_mode,
+                "too_large",
+            ));
+            continue;
+        }
+
+        // Step 2: read worktree side(s) with single-handle bounded reader.
+        let mut worktree_old_bytes: Option<Vec<u8>> = None;
+        let mut worktree_new_bytes: Option<Vec<u8>> = None;
+        let mut budget_remaining = max_bytes.saturating_sub(known_size);
+        let mut omitted_for_size = false;
+
+        if old_hash.is_some() && first_is_worktree {
+            match read_worktree_blob_bytes_bounded(workdir.join(&path), budget_remaining) {
+                Ok(bytes) => {
+                    budget_remaining = budget_remaining.saturating_sub(bytes.len() as u64);
+                    worktree_old_bytes = Some(bytes);
+                }
+                Err(WorktreeBlobBoundError::TooLarge) => {
+                    omitted_for_size = true;
+                }
+                Err(WorktreeBlobBoundError::Io(err)) => {
+                    return Err(DiffError::FileRead {
+                        path: display_path,
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+        if !omitted_for_size && new_hash.is_some() && second_is_worktree {
+            match read_worktree_blob_bytes_bounded(workdir.join(&path), budget_remaining) {
+                Ok(bytes) => {
+                    worktree_new_bytes = Some(bytes);
+                }
+                Err(WorktreeBlobBoundError::TooLarge) => {
+                    omitted_for_size = true;
+                }
+                Err(WorktreeBlobBoundError::Io(err)) => {
+                    return Err(DiffError::FileRead {
+                        path: display_path,
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+        if omitted_for_size {
+            files.push(make_omitted_file_stat(
+                display_path,
+                status,
+                old_meta_id,
+                new_meta_id,
+                old_mode,
+                new_mode,
+                "too_large",
+            ));
+            continue;
+        }
+
+        // If the worktree side was stat-dirty with placeholder zero hash, verify
+        // whether content actually differs from the repo side before diffing.
+        if first_is_worktree
+            && !second_is_worktree
+            && let (Some(wt), Some(repo_hash)) = (&worktree_old_bytes, new_hash)
+            && calculate_object_hash(ObjectType::Blob, wt) == repo_hash
+            && old_mode == new_mode
+        {
+            continue;
+        }
+        if second_is_worktree
+            && !first_is_worktree
+            && let (Some(wt), Some(repo_hash)) = (&worktree_new_bytes, old_hash)
+            && calculate_object_hash(ObjectType::Blob, wt) == repo_hash
+            && old_mode == new_mode
+        {
+            continue;
+        }
+
+        // Step 3: load repo blob side(s) (already proven <= max_bytes combined).
+        let old_bytes = if let Some(wt) = worktree_old_bytes {
+            wt
+        } else if let Some(hash) = old_hash {
+            load_repo_blob_content(&hash)?
+        } else {
+            Vec::new()
+        };
+        let new_bytes = if let Some(wt) = worktree_new_bytes {
+            wt
+        } else if let Some(hash) = new_hash {
+            load_repo_blob_content(&hash)?
+        } else {
+            Vec::new()
+        };
+
+        if (old_bytes.len() as u64).saturating_add(new_bytes.len() as u64) > max_bytes {
+            files.push(make_omitted_file_stat(
+                display_path,
+                status,
+                old_meta_id,
+                new_meta_id,
+                old_mode,
+                new_mode,
+                "too_large",
+            ));
+            continue;
+        }
+
+        if old_bytes == new_bytes && old_mode == new_mode {
+            continue;
+        }
+
+        // Step 4: binary detection (NUL byte in first 8000 bytes).
+        let is_bin = |bytes: &[u8]| bytes.iter().take(8000).any(|&b| b == 0);
+        if is_bin(&old_bytes) || is_bin(&new_bytes) {
+            let raw_diff = format!(
+                "diff --git a/{display_path} b/{display_path}\nBinary files a/{display_path} and b/{display_path} differ\n"
+            );
+            files.push(DiffFileStat {
+                path: display_path,
+                status: status.to_string(),
+                insertions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+                raw_diff,
+                rename_from: None,
+                similarity: None,
+                binary: Some((old_bytes.len() as u64, new_bytes.len() as u64)),
+                check_trailing_blank_start: None,
+                old_id: old_meta_id,
+                new_id: new_meta_id,
+                old_mode,
+                new_mode,
+                patch_omitted: false,
+                omitted_reason: None,
+            });
+            continue;
+        }
+
+        // Step 5: line count bound (10 000 combined lines) BEFORE running diff.
+        let total_lines = count_diff_lines(&old_bytes).saturating_add(count_diff_lines(&new_bytes));
+        if total_lines > max_lines {
+            files.push(make_omitted_file_stat(
+                display_path,
+                status,
+                old_meta_id,
+                new_meta_id,
+                old_mode,
+                new_mode,
+                "too_large",
+            ));
+            continue;
+        }
+
+        // Step 6: render bounded unified diff body.
+        let old_text = String::from_utf8_lossy(&old_bytes);
+        let new_text = String::from_utf8_lossy(&new_bytes);
+        let hunks_body = if old_text == new_text {
+            String::new()
+        } else {
+            compute_unified_hunks(&old_text, &new_text, config.context, diff_algorithm)
+        };
+        let mut raw_diff = format!("diff --git a/{display_path} b/{display_path}\n");
+        if status == "added" {
+            if let Some(mode) = new_mode {
+                let _ = writeln!(raw_diff, "new file mode {mode:06o}");
+            }
+        } else if status == "deleted" {
+            if let Some(mode) = old_mode {
+                let _ = writeln!(raw_diff, "deleted file mode {mode:06o}");
+            }
+        } else if let (Some(om), Some(nm)) = (old_mode, new_mode)
+            && om != nm
+        {
+            let _ = writeln!(raw_diff, "old mode {om:06o}\nnew mode {nm:06o}");
+        }
+        let old_hex = old_meta_id
+            .or_else(|| old_hash.map(|_| calculate_object_hash(ObjectType::Blob, &old_bytes)))
+            .map(|h| h.to_string()[..7].to_string())
+            .unwrap_or_else(|| "0000000".to_string());
+        let new_hex = new_meta_id
+            .or_else(|| new_hash.map(|_| calculate_object_hash(ObjectType::Blob, &new_bytes)))
+            .map(|h| h.to_string()[..7].to_string())
+            .unwrap_or_else(|| "0000000".to_string());
+        if let Some(mode) = new_mode.or(old_mode)
+            && old_mode.zip(new_mode).is_none_or(|(a, b)| a == b)
+        {
+            let _ = writeln!(raw_diff, "index {old_hex}..{new_hex} {mode:06o}");
+        } else {
+            let _ = writeln!(raw_diff, "index {old_hex}..{new_hex}");
+        }
+        if !hunks_body.is_empty() {
+            let old_header = if status == "added" {
+                "/dev/null".to_string()
+            } else {
+                format!("a/{display_path}")
+            };
+            let new_header = if status == "deleted" {
+                "/dev/null".to_string()
+            } else {
+                format!("b/{display_path}")
+            };
+            let _ = writeln!(raw_diff, "--- {old_header}\n+++ {new_header}");
+            raw_diff.push_str(&hunks_body);
+        }
+
+        let (insertions, deletions) = count_hunk_line_changes(&raw_diff);
+        let hunks = parse_diff_hunks(&raw_diff);
+        files.push(DiffFileStat {
+            path: display_path,
+            status: status.to_string(),
+            insertions,
+            deletions,
+            hunks,
+            raw_diff,
+            rename_from: None,
+            similarity: None,
+            binary: None,
+            check_trailing_blank_start: None,
+            old_id: old_meta_id,
+            new_id: new_meta_id,
+            old_mode,
+            new_mode,
+            patch_omitted: false,
+            omitted_reason: None,
+        });
+    }
+
+    let total_insertions = files.iter().map(|f| f.insertions).sum();
+    let total_deletions = files.iter().map(|f| f.deletions).sum();
+    let files_changed = files.len();
+
+    Ok(DiffOutput {
+        old_ref: old_label,
+        new_ref: new_label,
+        files,
+        total_insertions,
+        total_deletions,
+        files_changed,
+        external_diff_applied: false,
+        binary_patch: false,
+    })
+}

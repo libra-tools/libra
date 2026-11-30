@@ -1033,6 +1033,122 @@ impl From<NotesCliError> for CliError {
     }
 }
 
+/// Combine two note bodies using Git's default `concatenate` rewrite mode
+/// (`notes.c:combine_notes_concatenate`): append a blank-line separator after
+/// `existing`, followed by `incoming`, ensuring a trailing newline.
+fn concatenate_notes(existing: &str, incoming: &str) -> String {
+    let mut out = existing.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(incoming);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Insert a `(notes_ref, object, blob)` mapping directly, reusing an existing
+/// blob OID without writing a duplicate object file.
+async fn insert_note_blob_ref(
+    notes_ref: &str,
+    object_oid: &str,
+    blob_oid: &str,
+) -> Result<(), notes::NotesError> {
+    use sea_orm::{ConnectionTrait, Statement};
+
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| notes::NotesError::from(sea_orm::DbErr::Custom(err.to_string())))?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|err| notes::NotesError::from(sea_orm::DbErr::Custom(err.to_string())))?;
+            notes::add_with_store(store.as_ref(), notes_ref, object_oid, blob_oid, false).await?;
+            Ok(())
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::db::get_db_conn_instance().await;
+            db.execute_raw(Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Sqlite,
+                "INSERT OR IGNORE INTO notes (notes_ref, object, blob) VALUES (?, ?, ?)",
+                [notes_ref.into(), object_oid.into(), blob_oid.into()],
+            ))
+            .await?;
+            Ok(())
+        }
+    }
+}
+
+/// Copy notes from `old_oid` to `new_oid` after a successful `commit --amend`,
+/// respecting `notes.rewrite.amend` (default `true`) and `notes.rewriteRef`
+/// (no default; refs outside `refs/notes/` are refused with Git's warning).
+/// Returns advisory warnings to surface on stderr after commit completion.
+pub(crate) async fn rewrite_notes_for_amend(old_oid: &str, new_oid: &str) -> Vec<String> {
+    use crate::internal::config::{LocalIdentityTarget, read_cascaded_config_value};
+
+    if old_oid == new_oid {
+        return Vec::new();
+    }
+
+    let rewrite_enabled =
+        match read_cascaded_config_value(LocalIdentityTarget::CurrentRepo, "notes.rewrite.amend")
+            .await
+            .ok()
+            .flatten()
+        {
+            Some(raw) => !matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "false" | "no" | "off" | "0"
+            ),
+            None => true,
+        };
+    if !rewrite_enabled {
+        return Vec::new();
+    }
+
+    let Some(rewrite_ref) =
+        read_cascaded_config_value(LocalIdentityTarget::CurrentRepo, "notes.rewriteRef")
+            .await
+            .ok()
+            .flatten()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    else {
+        return Vec::new();
+    };
+
+    if !rewrite_ref.starts_with("refs/notes/") {
+        return vec![format!(
+            "Refusing to rewrite notes in {rewrite_ref} (outside of refs/notes/)"
+        )];
+    }
+
+    let (_old_obj, src_blob, src_text) = match notes::show(&rewrite_ref, Some(old_oid)).await {
+        Ok(found) => found,
+        Err(notes::NotesError::NotFound { .. }) => return Vec::new(),
+        Err(err) => return vec![format!("notes rewrite skipped: {err}")],
+    };
+
+    match notes::show(&rewrite_ref, Some(new_oid)).await {
+        Err(notes::NotesError::NotFound { .. }) => {
+            if let Err(err) = insert_note_blob_ref(&rewrite_ref, new_oid, &src_blob).await {
+                return vec![format!("notes rewrite skipped: {err}")];
+            }
+        }
+        Ok((_, _, existing_text)) => {
+            let merged = concatenate_notes(&existing_text, &src_text);
+            if let Err(err) = notes::add(&rewrite_ref, new_oid, &merged, true).await {
+                return vec![format!("notes rewrite skipped: {err}")];
+            }
+        }
+        Err(err) => return vec![format!("notes rewrite skipped: {err}")],
+    }
+
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

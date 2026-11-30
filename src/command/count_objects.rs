@@ -148,7 +148,8 @@ pub async fn execute_safe(args: CountObjectsArgs, output: &OutputConfig) -> CliR
 
     let hexsz = get_hash_kind().size() * 2;
     let alternates = if args.verbose {
-        alternates::resolve_chain(&objects_dir)
+        alternates::resolve_chain_result(&objects_dir)
+            .map_err(|error| CliError::io(format!("failed to read alternates: {error}")))?
     } else {
         Vec::new()
     };

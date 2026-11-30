@@ -552,8 +552,13 @@ fn count_objects_garbage_matrix() {
 
 #[test]
 fn count_objects_alternates_matrix() {
+    // A1 + A5 + P5: single alternate with pack + pack garbage; alternate packs stay excluded from local totals.
     let repo = committed_repo();
     let alt = committed_repo();
+    assert_cli_success(
+        &run_libra_command(&["repack"], alt.path()),
+        "repack alternate repo",
+    );
     let alt_objects = alt.path().join(".libra").join("objects");
     fs::create_dir_all(alt_objects.join("pack")).expect("alt pack dir");
     fs::write(alt_objects.join("pack").join("junkfile"), b"x").expect("alt garbage");
@@ -568,8 +573,142 @@ fn count_objects_alternates_matrix() {
         count_verbose_field(&output, "garbage") >= 1,
         "alternate pack garbage is counted"
     );
-    // Local pack fields stay local: the alternate has no packs.
+    // Local pack fields stay local even though the alternate has a pack.
     assert_eq!(count_verbose_field(&output, "in-pack"), 0);
+    assert_eq!(count_verbose_field(&output, "packs"), 0);
+
+    // A2: multiple direct alternates [A, B] where A -> [A1, A2] preserves exact DFS declaration order [A, A1, A2, B].
+    let repo_order = committed_repo();
+    let alt_a = committed_repo();
+    let alt_a1 = committed_repo();
+    let alt_a2 = committed_repo();
+    let alt_b = committed_repo();
+    let objs_a = alt_a.path().join(".libra/objects");
+    let objs_a1 = alt_a1.path().join(".libra/objects");
+    let objs_a2 = alt_a2.path().join(".libra/objects");
+    let objs_b = alt_b.path().join(".libra/objects");
+    fs::create_dir_all(objs_a.join("info")).unwrap();
+    fs::write(
+        objs_a.join("info/alternates"),
+        format!("{}\n{}\n", objs_a1.display(), objs_a2.display()),
+    )
+    .unwrap();
+    let repo_info = repo_order.path().join(".libra/objects/info");
+    fs::create_dir_all(&repo_info).unwrap();
+    fs::write(
+        repo_info.join("alternates"),
+        format!("{}\n{}\n", objs_a.display(), objs_b.display()),
+    )
+    .unwrap();
+
+    let expected_order = vec![
+        objs_a.display().to_string(),
+        objs_a1.display().to_string(),
+        objs_a2.display().to_string(),
+        objs_b.display().to_string(),
+    ];
+    let text_order = count_output(repo_order.path(), &["-v"]);
+    let actual_human_order: Vec<String> = text_order
+        .lines()
+        .filter_map(|l| l.strip_prefix("alternate: "))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        actual_human_order, expected_order,
+        "A2 human alternate order must be [A, A1, A2, B]"
+    );
+    let json_order_out = run_libra_command(&["--json", "count-objects", "-v"], repo_order.path());
+    assert_cli_success(&json_order_out, "A2 json alternates");
+    let json_order = parse_json_stdout(&json_order_out);
+    assert_eq!(
+        json_order["data"]["alternates"],
+        serde_json::json!(expected_order),
+        "A2 JSON alternate order must be [A, A1, A2, B]"
+    );
+
+    // A3: cycle (A -> B -> A) and dangling/missing directory terminate cleanly and skip missing dirs.
+    let repo_cycle = committed_repo();
+    let cyc_a = committed_repo();
+    let cyc_b = committed_repo();
+    let cyc_a_objs = cyc_a.path().join(".libra/objects");
+    let cyc_b_objs = cyc_b.path().join(".libra/objects");
+    let missing_objs = repo_cycle.path().join("does-not-exist/objects");
+    fs::create_dir_all(cyc_a_objs.join("info")).unwrap();
+    fs::create_dir_all(cyc_b_objs.join("info")).unwrap();
+    fs::write(
+        cyc_a_objs.join("info/alternates"),
+        format!("{}\n", cyc_b_objs.display()),
+    )
+    .unwrap();
+    fs::write(
+        cyc_b_objs.join("info/alternates"),
+        format!("{}\n", cyc_a_objs.display()),
+    )
+    .unwrap();
+    let cyc_info = repo_cycle.path().join(".libra/objects/info");
+    fs::create_dir_all(&cyc_info).unwrap();
+    fs::write(
+        cyc_info.join("alternates"),
+        format!("{}\n{}\n", missing_objs.display(), cyc_a_objs.display()),
+    )
+    .unwrap();
+    let cyc_out = count_output(repo_cycle.path(), &["-v"]);
+    let cyc_alts: Vec<String> = cyc_out
+        .lines()
+        .filter_map(|l| l.strip_prefix("alternate: "))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        cyc_alts,
+        vec![
+            cyc_a_objs.display().to_string(),
+            cyc_b_objs.display().to_string(),
+        ],
+        "A3 must skip missing directory and terminate cycle without duplicates"
+    );
+
+    // A4 (Unix): raw non-UTF-8 byte path in objects/info/alternates -> C-style escaped in text, LBR-IO-001 in JSON.
+    #[cfg(unix)]
+    {
+        use std::{
+            ffi::OsString,
+            os::unix::ffi::{OsStrExt, OsStringExt},
+        };
+
+        let repo_raw = committed_repo();
+        let raw_parent = tempdir().expect("raw alt parent");
+        let mut raw_name = b"alt-".to_vec();
+        raw_name.push(0xff);
+        let raw_alt_objs = raw_parent
+            .path()
+            .join(OsString::from_vec(raw_name))
+            .join("objects");
+        fs::create_dir_all(&raw_alt_objs).expect("create non-utf8 alternate objects dir");
+
+        let raw_info = repo_raw.path().join(".libra/objects/info");
+        fs::create_dir_all(&raw_info).unwrap();
+        let mut raw_file_bytes = raw_alt_objs.as_os_str().as_bytes().to_vec();
+        raw_file_bytes.push(b'\n');
+        fs::write(raw_info.join("alternates"), &raw_file_bytes).unwrap();
+
+        let text_raw = count_output(repo_raw.path(), &["-v"]);
+        let alt_line = text_raw
+            .lines()
+            .find(|l| l.starts_with("alternate: "))
+            .unwrap_or_else(|| panic!("expected alternate line in:\n{text_raw}"));
+        assert!(
+            alt_line.contains("\\377") && alt_line.starts_with("alternate: \""),
+            "A4 human output must quote and octal-escape raw non-UTF-8 byte: {alt_line}"
+        );
+
+        let json_raw = run_libra_command(&["--json", "count-objects", "-v"], repo_raw.path());
+        assert!(
+            !json_raw.status.success(),
+            "A4 JSON mode must reject non-UTF-8 alternate path"
+        );
+        let (_human, report) = parse_cli_error_stderr(&json_raw.stderr);
+        assert_eq!(report.error_code, "LBR-IO-001");
+    }
 }
 
 #[test]

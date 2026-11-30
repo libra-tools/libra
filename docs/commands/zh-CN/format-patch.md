@@ -55,14 +55,15 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `format.useAutoBase`（配置） | | `true` 等价 `--base=auto`；`whenAble` 仅在能确定唯一上游 merge base 时自动取基线、否则静默省略 base 区块；`false` 关闭。`--no-base` 与显式 `--base` 覆盖配置 | — |
 | `format.commitListFormat`（配置） | | 封面信列表默认格式（语法同 `--commit-list-format`，含 `log:`/原子）；命令行选项优先，且与命令行不同，配置本身不隐含封面信；`full` 按无效格式串拒绝 | — |
 | `format.thread`（配置） | | `true`/`shallow`（不区分大小写）为浅线程，`deep` 为深线程，`false`/空值关闭；本地层覆盖全局层，同层后写者生效；命令行 flag 覆盖配置，且 `--thread`/`--thread=<style>`/`--no-thread` 以最后者为准 | — |
+| `format.headers`（配置） | | 多值附加邮件头，按 Git 顺序（`system` → `global` → `local`，同层保留写入顺序）读取并插入每封补丁与封面信。多个 `To:`/`Cc:` 折叠为逗号结尾加 4 空格续行；尾随换行不产生空行。与 Git 的有意差异：移除 CR/LF 及其它控制字符（同时保留普通空格含连续空格）以防头注入 | — |
 | `--in-reply-to <MESSAGE_ID>` | | 让第一封邮件回复给定 Message-ID | 无 |
 | `--to <ADDRESS>` | | 添加 `To:` header（可重复；多个地址像 git 一样折叠）。放在 MIME headers 之后，应用于每个 patch 和 cover letter | 无 |
 | `--cc <ADDRESS>` | | 添加 `Cc:` header（可重复；像 git 一样折叠） | 无 |
 | `--no-to` / `--no-cc` | | 抑制 `To:` / `Cc:` headers（Libra 没有可重置的 `format.to`/`format.cc` config） | false |
-| `--from[=<IDENT>]` | | 在 `From:` header 中使用 `<IDENT>` 而不是 commit author（裸 `--from` 使用 committer 配置身份）。当它不同于 author 时，原 author 会作为正文内 `From:` 行保留，便于 `git am` 还原 | author  `<IDENT>` 必须是合法 ident 行（`<` 与其后的 `>` 成对；`Name <>` 合法），并在 revision 解析前校验，因此空范围下 `--from=foo` 仍失败；裸 `--from` 使用执行时提交者身份（含 `GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`）。 未给 CLI flag 时由 `format.from` 提供同值（`true`=提交者身份，`false`=保持作者，其它值=ident 行）。 |
+| `--from[=<IDENT>]` | | 在 `From:` header 中使用 `<IDENT>` 而不是 commit author。裸 `--from` 按 Git 规则解析提交者身份：姓名取 `GIT_COMMITTER_NAME`（为空时以 `empty ident name (for <email>) not allowed` 失败），否则 `user.name`；邮箱取 `GIT_COMMITTER_EMAIL`（为空时输出 `<>`），否则 `user.email`，仍无时若未开启 `user.useConfigOnly` 则回退 `EMAIL`（开启时以 `no email was given and auto-detection is disabled` 失败）。忽略 `GIT_AUTHOR_*`，且 Libra 不做系统身份自动探测（缺失时以 `LBR-CLI-003` 失败）。`<IDENT>` 必须是合法 ident 行（`<` 与其后的 `>` 成对；`Name <>` 合法），并在 revision 解析前校验，因此空范围下 `--from=foo` 仍失败。当它不同于 author 时，原 author 会作为正文内 `From:` 行保留，便于 `git am` 还原；未给 CLI flag 时由 `format.from` 提供同值（`true`=提交者身份，`false`=保持作者，其它值=ident 行）。 | author |
 | `--no-from` | | 不改写 `From:` 头；覆盖 `format.from`。`--from` 与 `--no-from` 同时出现时以最后者为准 | 作者 |
 | `--reroll-count <N>` | `-v` | 标记为版本 `N`（把 `[PATCH]` 改为 `[PATCH vN]`） | 无 |
-| `--signoff` | `-s` | 向每个 commit message 追加 `Signed-off-by` trailer | false |
+| `--signoff` | `-s` | 向每个 commit message 追加 `Signed-off-by` trailer，提交者身份解析顺序与裸 `--from` 相同（`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL` → `user.name`/`user.email` → 非 `user.useConfigOnly` 下的 `EMAIL`；忽略 `GIT_AUTHOR_*`；不做系统身份自动探测） | false |
 | `--no-signoff` | | 禁用 signoff，并覆盖 `format.signOff` | false |
 | `--notes[=<REF>]` | | 将每个 commit 的 notes 追加到 `---` 行之后、diffstat 之前。裸 `--notes` 使用默认 ref（`refs/notes/commits`）；`--notes=<ref>` 读取 `<ref>`。渲染为 `Notes:`（默认 ref）或 `Notes (<ref>):`，每行缩进四个空格；没有 note 的 commit 保持不变 | off |
 | `--attach[=<BOUNDARY>]` | | 生成 multipart/mixed，提交日志在正文、补丁作为独立 `attachment` 部分；可选 boundary 变为 `------------<BOUNDARY>`（空格形式会被当作修订参数，boundary 须用 `=`） | 关闭 |

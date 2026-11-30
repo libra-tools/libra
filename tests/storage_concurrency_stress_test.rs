@@ -4443,18 +4443,21 @@ mod final_default_keyring_audit {
 
 #[cfg(feature = "storage-redb")]
 #[test]
+#[ignore = "requires prebuilt LIBRA_DEFAULT_KEYRING_BIN release artifact (RB-34)"]
 fn default_redb_keyring_binary_init_and_unmigrated_repo_fail_closed() {
     final_default_keyring_audit::init_and_unmigrated_repo_fail_closed_impl();
 }
 
 #[cfg(feature = "storage-redb")]
 #[test]
+#[ignore = "requires prebuilt LIBRA_DEFAULT_KEYRING_BIN release artifact (RB-34)"]
 fn final_default_keyring_binary_rejects_unmigrated_global_get_and_set() {
     final_default_keyring_audit::rejects_unmigrated_global_get_and_set_impl();
 }
 
 #[cfg(feature = "storage-redb")]
 #[test]
+#[ignore = "requires prebuilt LIBRA_DEFAULT_KEYRING_BIN release artifact (RB-34)"]
 fn final_default_keyring_binary_rejects_unmigrated_system_get_and_set() {
     final_default_keyring_audit::rejects_unmigrated_system_get_and_set_impl();
 }

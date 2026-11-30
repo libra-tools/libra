@@ -35,7 +35,10 @@ use serde_json::{Value, json};
 
 use super::protocol::{BridgeError, MAX_PAGE};
 use crate::{
-    command::diff::{DiffArgs, DiffError, run_diff_for_service},
+    command::diff::{
+        BoundedDiffSnapshot, DiffArgs, DiffError, run_diff_for_service,
+        run_diff_for_service_bounded,
+    },
     internal::{
         ai::{
             observed_agents::launchable_review_slugs,
@@ -395,6 +398,103 @@ pub async fn diff_data(
         "deletions": output.total_deletions,
         "limit": limit,
         "files": files});
+    Ok((data, warnings))
+}
+
+/// Bounded MCP variant of [`diff_data`] (plan-20261019 MC-31).
+///
+/// Uses [`run_diff_for_service_bounded`] so per-file byte bounds (1 MiB),
+/// per-file line bounds (10 000 lines), and disabled rename detection are
+/// enforced before reading/allocating large bodies. Leaves [`diff_data`] and
+/// CLI diff untouched.
+pub(crate) async fn diff_data_bounded(
+    mode: DiffMode,
+    against: Option<ObjectHash>,
+    paths: Vec<String>,
+    limit: usize,
+    snapshot: Option<BoundedDiffSnapshot>,
+) -> Result<(Value, Vec<Value>), BridgeError> {
+    let old_side = if mode == DiffMode::Checkpoint {
+        let oid = against.ok_or_else(|| {
+            BridgeError::invalid_params(
+                "diff.get mode 'checkpoint' requires a checkpoint that pins a commit",
+            )
+        })?;
+        Some(oid.to_string())
+    } else {
+        None
+    };
+    for path in &paths {
+        canonicalize_existing_spelling(path)?;
+    }
+    let args = DiffArgs::for_service(mode == DiffMode::Staged, old_side, paths);
+    let output = run_diff_for_service_bounded(args, snapshot)
+        .await
+        .map_err(map_diff_error)?;
+
+    let mut warnings: Vec<Value> = Vec::new();
+    let total_files = output.files.len();
+    let mut budget = MAX_DIFF_PATCH_BYTES;
+    let mut files: Vec<Value> = Vec::with_capacity(total_files.min(limit));
+    let mut budget_exhausted = false;
+    for file in output.files.iter().take(limit) {
+        canonicalize_existing_spelling(&file.path)?;
+        let (body, omitted, omitted_reason) = if file.patch_omitted {
+            (None, true, file.omitted_reason.or(Some("too_large")))
+        } else {
+            let patch = file.raw_patch();
+            if patch.len() <= budget {
+                budget -= patch.len();
+                (Some(patch.to_string()), false, None)
+            } else {
+                budget_exhausted = true;
+                (None, true, Some("budget_exhausted"))
+            }
+        };
+        let mut entry = json!({
+            "path": file.path,
+            "status": file.status,
+            "insertions": file.insertions,
+            "deletions": file.deletions,
+            "rename_from": file.rename_from,
+            "binary": file.binary.is_some(),
+            "patch": body,
+            "patch_omitted": omitted,
+        });
+        if let Some(reason) = omitted_reason
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("omitted_reason".to_string(), json!(reason));
+        }
+        files.push(entry);
+    }
+    if total_files > limit {
+        warnings.push(json!({
+        "code": "diff_truncated",
+        "message": format!(
+            "{total_files} files changed; this page returns the first {limit}. Narrow the \
+             request with 'paths' or raise 'limit' (cap {MAX_PAGE})."
+        )}));
+    }
+    if budget_exhausted {
+        warnings.push(json!({
+        "code": "diff_patch_budget_exhausted",
+        "message": format!(
+            "the {MAX_DIFF_PATCH_BYTES}-byte patch budget was exhausted; files after the cut \
+             report stats only (patch_omitted=true). Request them individually with 'paths'."
+        )}));
+    }
+
+    let data = json!({
+        "mode": mode.as_str(),
+        "old_ref": output.old_ref,
+        "new_ref": output.new_ref,
+        "files_changed": output.files_changed,
+        "insertions": output.total_insertions,
+        "deletions": output.total_deletions,
+        "limit": limit,
+        "files": files,
+    });
     Ok((data, warnings))
 }
 

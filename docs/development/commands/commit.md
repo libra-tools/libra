@@ -95,7 +95,9 @@ flowchart TD
 ## 当前状态
 
 - 签名默认：`commit.gpgSign=true|false` 按 local→global→system 严格级联读取并优先于 `vault.signing`；显式 `-S[<keyid>]`/`--gpg-sign[=<keyid>]` 强制使用仓库签名来源，`--no-gpg-sign` 强制跳过，最后一个 CLI 签名标志生效。
-- `-S[<keyid>]` 解析与分离守卫（#787, #1006，CS-01）：`CommitArgs::gpg_sign` 保持 `require_equals = true` 防止裸 `-S <path>` 吞参（`<path>` 保留给位置 `paths`），并由 `rewrite_commit_gpg_sign_args` / `CommitArgs::try_parse_from` 将贴合 `-S<keyid>`（含 `-S"ssh-ed25519 ..."` 与堆叠 `-aS<keyid>`）规范化为 `-S=<keyid>`；当前阶段 keyid 尚不参与选钥，仍使用仓库默认签名密钥。
+- `-S[<keyid>]` 解析、分离守卫与 keyid 选钥（#787, #1006，CS-01 / CS-01a）：`CommitArgs::gpg_sign` 保持 `require_equals = true` 防止裸 `-S <path>` 吞参（`<path>` 保留给位置 `paths`），并由 `rewrite_commit_gpg_sign_args` / `CommitArgs::try_parse_from` 将贴合 `-S<keyid>`（含 `-S"ssh-ed25519 ..."` 与堆叠 `-aS<keyid>`）规范化为 `-S=<keyid>`；`vault::pgp_sign_with_key` 在仓库现有两把签名密钥（vault 生成密钥与 ADR-VG-12 导入密钥）之间按完整 fingerprint 或 16 位 long key id（大小写不敏感）选钥，未知 keyid 以 `LBR-AUTH-001` fail-closed 拒绝，不回退默认密钥。
+- `scissors` 清理与 cut-line（#982，CS-14a）：打开编辑器时 `append_status_section` 与 `build_verbose_template` 使用 `core.commentChar` 插入 `<commentChar> ------------------------ >8 ------------------------` cut-line，`truncate_at_scissors_with_comment_char` 按 `core.commentChar` 截断 cut-line 及以下内容并保留上方注释行；不打开编辑器时（`-F`、`--no-edit` 含 `MERGE_MSG`/`SQUASH_MSG`）退化为 `whitespace` 并保留 cut-line 及以下内容。
+- `--amend` 复制 notes（#777，CS-19）：amend 成功后调用 `notes::rewrite_notes_for_amend`，遵循 `notes.rewrite.amend`（默认 `true`）与 `notes.rewriteRef`（无默认值；`refs/notes/` 之外输出 `Refusing to rewrite notes in <ref> (outside of refs/notes/)` 警告并跳过），无目标 note 时直接复用原 blob OID，目标已有 note 时按 Git 默认 `concatenate` 合并。
 - 消息清理与 `core.commentChar`（#794，CS-14）：未指定 `--cleanup` 与 `commit.cleanup` 时默认为 `CleanupMode::Default`（使用编辑器时等同 `strip`，否则等同 `whitespace`）；`stripspace` 统一去除行尾空白与首尾空行并合并连续空行为一行，`whitespace` 保留全部注释行，`strip` 按 `core.commentChar`（local→global→system 级联读取，默认 `#`；`auto` 暂未排期）删除注释行而非替换为空行，编辑器模板中的 status/verbose 注释前缀同步使用该注释字符。
 
 - 公开状态：已公开；模块状态：已导出。

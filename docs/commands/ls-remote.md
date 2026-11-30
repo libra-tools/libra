@@ -19,6 +19,7 @@ libra ls-remote [OPTIONS] [<repository> [patterns...]]
 | `--exit-code` | Exit with status 2 when discovery succeeds but no refs match | `libra ls-remote --exit-code origin main` |
 | `--sort <KEY>` | Sort refs by `refname`, `-refname`, `version:refname`, or `-version:refname` | `libra ls-remote --sort=version:refname --tags origin` |
 | `--symref` | Print symbolic-ref targets advertised by the remote (e.g. `ref: refs/heads/main\tHEAD`) above the matching ref | `libra ls-remote --symref origin` |
+| `--upload-pack <EXEC>` | Override built-in upload-pack with a local executable for local path or `file://` repositories (rejected with exit 129 on network URLs) | `libra ls-remote --upload-pack=./helper /path/to/repo.git` |
 | `patterns...` | Match full ref names or trailing path components; `*` and `?` follow Git-style glob behavior and can match `/` | `libra ls-remote origin main 'refs/heads/*'` |
 
 ## Human Output
@@ -118,6 +119,9 @@ HTTP(S) discovery also works outside a local Libra repository: without repositor
 - `ls-remote` performs only protocol discovery (the in-process equivalent of `git-upload-pack --advertise-refs` for local Git repositories — Libra reads their refs directly).
 - It does not write objects, remote-tracking refs, config, or working-tree files.
 - `--heads` and `--tags` can be combined to show both branch and tag refs while excluding `HEAD`.
+- `--upload-pack=<program>` applies only to local repository paths and `file://` URLs (network URLs such as `https://` or `ssh://` exit `129` with `LBR-CLI-002`). Unlike Git, which runs `<prog> '<path>'` through a shell and reads the advertisement before writing flush, Libra executes the helper directly with an argument vector (no shell) and writes the `0000` flush packet and closes stdin before reading up to 16 MiB (`16777216` bytes) of pkt-line advertisement (exceeding the limit or malformed pkt-line exits `128` with `LBR-NET-002`).
+
+upload-pack is a program path plus the resolved repository, not a shell command
 - `--get-url` exits before protocol discovery and prints the same redacted URL form used by remote diagnostics.
 - `--exit-code` is a silent script signal: no matches returns status 2 without rendering an error.
 - `--symref` prints a `ref: <target>\t<name>` line above a symbolic ref's own OID line when its name survives the active filters. Advertised `symref=` capabilities remain authoritative. If a transport omits that capability (notably a local Libra source), Libra derives `HEAD` from the advertised HEAD OID and branch tips using the same deterministic resolver as fetch (OID match, then `main`, `master`, first branch). JSON reports the same result in `symrefs[]`.

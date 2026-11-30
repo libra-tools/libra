@@ -1685,6 +1685,7 @@ mod tests {
     /// gets `SQLITE_BUSY` immediately — SQLite does not run the busy handler
     /// for that case — so before `db::begin_write_transaction` a second writer
     /// anywhere in the repository made these fail outright rather than wait.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn a_ref_mutation_waits_for_a_concurrent_writer() {

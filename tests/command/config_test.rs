@@ -20,6 +20,7 @@ mod subcommands;
 mod types;
 mod validation;
 
+#[cfg(feature = "storage-sqlite")]
 async fn fix_npr_config_rows(
     path: &std::path::Path,
 ) -> Vec<libra::internal::model::config_kv::Model> {
@@ -37,6 +38,7 @@ async fn fix_npr_config_rows(
     rows
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn fix_npr_config_encrypted_case_replacement() {
     for scope in ["--local", "--global"] {
@@ -90,6 +92,7 @@ async fn fix_npr_config_encrypted_case_replacement() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn fix_npr_config_plaintext_existing_encrypted_rejected() {
     for scope in ["--local", "--global"] {
@@ -187,6 +190,7 @@ async fn fix_npr_config_plaintext_existing_encrypted_rejected() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn fix_npr_config_import_refuses_plaintext_over_encrypted() {
     // `config import` goes through the same shared writer guard as `set`:
@@ -363,6 +367,7 @@ async fn fix_npr_config_import_refuses_plaintext_over_encrypted() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn fix_npr_config_selection_and_system_guard() {
     use libra::internal::{config::ConfigKv, db::open_database_without_migrations};
@@ -444,6 +449,7 @@ async fn fix_npr_config_selection_and_system_guard() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn npr_19_cli_registry() {
     use libra::internal::{db::open_database_without_migrations, model::config_kv};
@@ -527,6 +533,7 @@ async fn npr_19_cli_registry() {
         .expect("close isolated config CLI database");
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn assert_configuration_role_writer(scope: config::ConfigScope, flag: &str) {
     use libra::internal::{
         config::ConfigKv,
@@ -631,12 +638,14 @@ async fn assert_configuration_role_writer(scope: config::ConfigScope, flag: &str
     conn.close().await.expect("close fixture writer");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(env, cwd)]
 async fn global_config_create_uses_global_role() {
     assert_configuration_role_writer(config::ConfigScope::Global, "--global").await;
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(env, cwd)]
 async fn system_config_create_uses_system_role() {
@@ -1293,6 +1302,7 @@ async fn test_config_system_rename_into_vault_namespace_rejected() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(env, cwd)]
 async fn test_config_system_set_rejected_when_existing_row_is_encrypted() {
@@ -1668,17 +1678,13 @@ async fn test_config_list_defaults_to_all_scopes_and_local_restricts() {
         .await
         .unwrap();
 
-    let child_home = temp_path.path().join(".libra-test-home");
-    let child_global_dir = child_home.join(".libra");
-    std::fs::create_dir_all(&child_global_dir).unwrap();
-    let child_global_db = child_global_dir.join("config.db");
-    let global_conn =
-        libra::internal::db::create_database(child_global_db.to_string_lossy().as_ref())
-            .await
-            .unwrap();
-    libra::internal::config::ConfigKv::set_with_conn(&global_conn, "core.editor", "vim", false)
-        .await
-        .unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--global", "core.editor", "vim"],
+            temp_path.path(),
+        ),
+        "seed global core.editor",
+    );
 
     // Default list includes all scopes (global + local)
     let output = run_libra_command(&["config", "list"], temp_path.path());
@@ -3160,6 +3166,7 @@ fn test_config_upgrade_mode_corrupt_file_is_strict_error() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn test_config_upgrade_mode_list_uses_file_and_suppresses_sqlite() {
@@ -4482,24 +4489,21 @@ fn config_bare_read_protected_key_interactive_pty() {
 }
 
 /// The raw `config_kv` row as stored on disk, so a test can assert on the
-/// ciphertext itself rather than on a re-rendering of it. Uses python3's
-/// bundled sqlite3 — `sqlite3(1)` is not installed on every dev machine.
+/// ciphertext itself rather than on a re-rendering of it.
 fn stored_config_value(repo: &std::path::Path, key: &str) -> String {
-    let db = repo.join(".libra/libra.db");
-    let out = Command::new("python3")
-        .arg("-c")
-        .arg(format!(
-            "import sqlite3\nc = sqlite3.connect({db:?})\nr = c.execute('SELECT value FROM \
-             config_kv WHERE key = ?', ({key:?},)).fetchone()\nprint(r[0] if r else '')\n"
-        ))
-        .output()
-        .expect("read config_kv through python3 sqlite3");
-    assert!(
-        out.status.success(),
-        "sqlite read failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    let storage_dir = repo.join(".libra");
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let store = libra::storage::runtime::open_repo_config_store_read_only(&storage_dir)
+            .await
+            .expect("open repo config store");
+        store
+            .get(key)
+            .await
+            .expect("read config_kv entry")
+            .map(|entry| entry.value)
+            .unwrap_or_default()
+    })
 }
 
 /// Run a libra command on a pty and feed it `input`, so branches gated on
@@ -4619,6 +4623,7 @@ fn run_config_in_pty(args: &[&str], cwd: &std::path::Path, input: &str) -> (bool
 /// Build `<home>/.libra/config.db` the way a pre-XDG release would have, by
 /// pointing the explicit override at the legacy location for the seed writes
 /// only. The override is never set for the assertions themselves.
+#[cfg(feature = "storage-sqlite")]
 fn seed_legacy_global_config(
     home: &Path,
     cwd: &Path,
@@ -4677,6 +4682,7 @@ fn digest(path: &Path) -> String {
 /// ADR-GCX-02: the first global-configuration access moves the legacy database
 /// into the XDG layout, keeps the legacy file as an untouched backup, and
 /// reports the new layout through `config path --json`.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn test_global_config_migrates_legacy_on_first_use() {
@@ -4772,6 +4778,7 @@ async fn test_global_config_migrates_legacy_on_first_use() {
 
 /// The migration runs once: a later access adopts the published file byte for
 /// byte instead of copying the legacy database again.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn test_global_config_migration_is_idempotent() {
@@ -4819,7 +4826,7 @@ async fn test_global_config_migration_is_idempotent() {
 /// Failure injection (ER-GCX-02): an unwritable configuration directory keeps
 /// reads working against the untouched legacy database with an actionable
 /// warning, while a write fails closed with the IO write code.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "storage-sqlite"))]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn test_global_config_migration_failure_keeps_legacy_and_warns() {
@@ -7070,7 +7077,7 @@ async fn generate_pgp_key_propagates_config_write_error() {
     test::setup_with_new_libra_in(temp_path.path()).await;
     let _guard = test::ChangeDirGuard::new(temp_path.path());
 
-    let db = temp_path.path().join(".libra").join("libra.db");
+    let db = repo_storage_db_path(&temp_path.path().join(".libra"));
     let original = std::fs::metadata(&db).unwrap().permissions();
     let mut readonly = original.clone();
     #[cfg(unix)]
@@ -7153,6 +7160,7 @@ fn config_import_gpg_key_failure_leaves_no_metadata() {
 }
 
 /// Every `vault.gpg.*` row, read straight from the repository database.
+#[cfg(feature = "storage-sqlite")]
 async fn gpg_config_rows(db_path: &Path) -> std::collections::BTreeMap<String, String> {
     use sea_orm::{ConnectionTrait, Database, Statement};
 
@@ -7178,6 +7186,7 @@ async fn gpg_config_rows(db_path: &Path) -> std::collections::BTreeMap<String, S
 }
 
 /// Make writes to `key` abort, so the caller fails *mid-sequence*.
+#[cfg(feature = "storage-sqlite")]
 async fn inject_config_write_failure(db_path: &Path, key: &str) {
     use sea_orm::{ConnectionTrait, Database, Statement};
 
@@ -7201,6 +7210,7 @@ async fn inject_config_write_failure(db_path: &Path, key: &str) {
 /// plan-20260921 VG-02/VG-03 (`import_partial_failure_rolls_back`): a failure in
 /// the middle of the metadata write sequence must leave the repository exactly
 /// as it was — never half-switched to the imported key.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn import_partial_failure_rolls_back() {

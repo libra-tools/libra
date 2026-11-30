@@ -1970,3 +1970,89 @@ fn diff_tree_find_renames() {
     assert!(l_ac6.stderr.is_empty());
     assert_eq!(out_str(&l_ac6), out_str(&g_ac6));
 }
+
+#[test]
+fn diff_files_no_patch_then_patch_shows_patch() {
+    use std::process::Command;
+
+    fn run_git(repo: &std::path::Path, args: &[&str]) -> Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("spawn git")
+    }
+
+    let libra_repo = TempDir::new().expect("libra repo");
+    init_repo_via_cli(libra_repo.path());
+    configure_identity_via_cli(libra_repo.path());
+    fs::write(libra_repo.path().join("a.txt"), "1\n2\n").expect("write libra a.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], libra_repo.path()),
+        "libra add a.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], libra_repo.path()),
+        "libra commit init",
+    );
+    fs::write(libra_repo.path().join("a.txt"), "1\n3\n").expect("modify libra a.txt");
+
+    let git_repo = TempDir::new().expect("git repo");
+    assert!(run_git(git_repo.path(), &["init", "-q"]).status.success());
+    assert!(
+        run_git(git_repo.path(), &["config", "user.name", "Test User"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(
+            git_repo.path(),
+            &["config", "user.email", "test@example.com"]
+        )
+        .status
+        .success()
+    );
+    fs::write(git_repo.path().join("a.txt"), "1\n2\n").expect("write git a.txt");
+    assert!(run_git(git_repo.path(), &["add", "a.txt"]).status.success());
+    assert!(
+        run_git(git_repo.path(), &["commit", "-q", "-m", "init"])
+            .status
+            .success()
+    );
+    fs::write(git_repo.path().join("a.txt"), "1\n3\n").expect("modify git a.txt");
+
+    // AC1: `--no-patch --patch` outputs unified patch matching Git verbatim.
+    let g_ac1 = run_git(git_repo.path(), &["diff-files", "--no-patch", "--patch"]);
+    assert!(g_ac1.status.success());
+    let l_ac1 = run_libra_command(&["diff-files", "--no-patch", "--patch"], libra_repo.path());
+    assert_cli_success(&l_ac1, "AC1 --no-patch --patch");
+    assert!(l_ac1.stderr.is_empty());
+    assert_eq!(out_str(&l_ac1), out_str(&g_ac1));
+    assert!(out_str(&l_ac1).contains("diff --git a/a.txt b/a.txt"));
+
+    // AC2: `--patch --no-patch` suppresses patch output.
+    let g_ac2 = run_git(git_repo.path(), &["diff-files", "--patch", "--no-patch"]);
+    assert!(g_ac2.status.success());
+    assert!(g_ac2.stdout.is_empty());
+    let l_ac2 = run_libra_command(&["diff-files", "--patch", "--no-patch"], libra_repo.path());
+    assert_cli_success(&l_ac2, "AC2 --patch --no-patch");
+    assert!(l_ac2.stdout.is_empty());
+    assert!(l_ac2.stderr.is_empty());
+
+    // AC3: `-s -p` outputs unified patch matching Git verbatim.
+    let g_ac3 = run_git(git_repo.path(), &["diff-files", "-s", "-p"]);
+    assert!(g_ac3.status.success());
+    let l_ac3 = run_libra_command(&["diff-files", "-s", "-p"], libra_repo.path());
+    assert_cli_success(&l_ac3, "AC3 -s -p");
+    assert!(l_ac3.stderr.is_empty());
+    assert_eq!(out_str(&l_ac3), out_str(&g_ac3));
+
+    // AC4: `-p -s` suppresses patch output.
+    let g_ac4 = run_git(git_repo.path(), &["diff-files", "-p", "-s"]);
+    assert!(g_ac4.status.success());
+    assert!(g_ac4.stdout.is_empty());
+    let l_ac4 = run_libra_command(&["diff-files", "-p", "-s"], libra_repo.path());
+    assert_cli_success(&l_ac4, "AC4 -p -s");
+    assert!(l_ac4.stdout.is_empty());
+    assert!(l_ac4.stderr.is_empty());
+}

@@ -2023,3 +2023,361 @@ fn am_rejects_shift_jis_charset() {
     assert_failure(&out, "unsupported text charset 'Shift_JIS'");
     assert_eq!(out.status.code(), Some(129), "Shift_JIS exit code");
 }
+
+// ---------------------------------------------------------------------------
+// issues/529 FIX-FP-AM (AM-04 slice): detached HEAD am lifecycle
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fix_fp_am_detached_apply_advances_head_without_touching_branches() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("lorem.txt", "line1\nline2\nline3\n", "base");
+    fixture.commit_file("extra.txt", "extra\n", "add extra");
+    // Rename lorem.txt -> ipsum.txt (mirrors TC-0072 rename patch on detached HEAD).
+    fixture.success(&fixture.repo, &["mv", "lorem.txt", "ipsum.txt"]);
+    fixture.success(&fixture.repo, &["commit", "-m", "rename lorem to ipsum"]);
+    let expected_tree = fixture.rev_parse("HEAD^{tree}");
+    let patches = fixture.format_series(&base);
+    assert_eq!(patches.len(), 2);
+
+    // Move main to a separate commit and detach HEAD at base.
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let main_tip = fixture.commit_file("main-only.txt", "main\n", "main branch tip");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &base]);
+
+    let patch_args: Vec<&str> = std::iter::once("am")
+        .chain(patches.iter().map(|p| p.to_str().expect("utf8 patch")))
+        .collect();
+    fixture.success(&fixture.repo, &patch_args);
+
+    let new_head = fixture.rev_parse("HEAD");
+    assert_ne!(new_head, base, "detached HEAD must advance");
+    assert_eq!(
+        fixture.rev_parse("HEAD^{tree}"),
+        expected_tree,
+        "detached am must produce the expected tree"
+    );
+    let show_current = stdout_trim(&fixture.success(&fixture.repo, &["branch", "--show-current"]));
+    assert!(
+        show_current.starts_with("HEAD detached at "),
+        "HEAD must stay detached, got: {show_current}"
+    );
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["symbolic-ref", "HEAD"])
+            .status
+            .success(),
+        "HEAD must not be symbolic after detached am"
+    );
+    assert_eq!(
+        fixture.rev_parse("refs/heads/main"),
+        main_tip,
+        "detached am must not move or overwrite main branch ref"
+    );
+    let branches = stdout_trim(&fixture.success(&fixture.repo, &["branch", "--list"]));
+    assert_eq!(
+        branches
+            .lines()
+            .filter(|line| !line.contains("HEAD detached"))
+            .count(),
+        1,
+        "detached am must not create new branches: {branches}"
+    );
+}
+
+#[test]
+fn fix_fp_am_detached_conflict_continue() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let patch = three_way_fixture(
+        &fixture,
+        "one\ntwo\nthree\nfour\nfive\nsix\nseven\nCHANGED-EIGHT\nnine\n",
+    );
+    let main_tip = fixture.rev_parse("HEAD");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &main_tip]);
+    let patch_path = patch.to_str().expect("utf8 patch");
+
+    let out = fixture.run(&fixture.repo, &["am", "-3", patch_path]);
+    assert!(!out.status.success(), "conflicting detached am must pause");
+    let marked = fs::read_to_string(fixture.repo.join("file.txt")).expect("read marked file");
+    assert!(marked.contains("<<<<<<<"), "conflict markers present");
+
+    let resolved = "one\ntwo\nthree\nfour\nfive\nsix\nseven\nRESOLVED-EIGHT\nnine\n";
+    fs::write(fixture.repo.join("file.txt"), resolved).expect("write resolution");
+    fixture.success(&fixture.repo, &["add", "file.txt"]);
+    fixture.success(&fixture.repo, &["am", "--continue"]);
+
+    let continued_head = fixture.rev_parse("HEAD");
+    assert_ne!(
+        continued_head, main_tip,
+        "continue must advance detached HEAD"
+    );
+    let show_current = stdout_trim(&fixture.success(&fixture.repo, &["branch", "--show-current"]));
+    assert!(
+        show_current.starts_with("HEAD detached at "),
+        "HEAD must remain detached after continue, got: {show_current}"
+    );
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["symbolic-ref", "HEAD"])
+            .status
+            .success(),
+        "HEAD must not be symbolic after detached continue"
+    );
+    assert_eq!(
+        fixture.rev_parse("refs/heads/main"),
+        main_tip,
+        "main branch ref must stay untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("file.txt")).expect("read resolved"),
+        resolved
+    );
+    let status = stdout_trim(&fixture.success(&fixture.repo, &["status", "--short"]));
+    assert!(
+        status.is_empty(),
+        "worktree and index must be clean: {status}"
+    );
+}
+
+#[test]
+fn fix_fp_am_detached_skip() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("a.txt", "patch1\n", "patch 1");
+    fixture.commit_file("b.txt", "patch2\n", "patch 2");
+    let patches = fixture.format_series(&base);
+    assert_eq!(patches.len(), 2);
+
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let diverged = fixture.commit_file("a.txt", "diverged\n", "diverge a");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &diverged]);
+
+    let p1 = patches[0].to_str().expect("p1");
+    let p2 = patches[1].to_str().expect("p2");
+    let out = fixture.run(&fixture.repo, &["am", p1, p2]);
+    assert!(!out.status.success(), "patch 1 must conflict");
+
+    fixture.success(&fixture.repo, &["am", "--skip"]);
+
+    let skipped_head = fixture.rev_parse("HEAD");
+    assert_ne!(
+        skipped_head, diverged,
+        "skip must apply patch 2 and advance HEAD"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("a.txt")).expect("a.txt"),
+        "diverged\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("b.txt")).expect("b.txt"),
+        "patch2\n"
+    );
+    assert_eq!(
+        fixture.rev_parse("refs/heads/main"),
+        diverged,
+        "main ref must remain unchanged"
+    );
+    let show_current = stdout_trim(&fixture.success(&fixture.repo, &["branch", "--show-current"]));
+    assert!(
+        show_current.starts_with("HEAD detached at "),
+        "HEAD must remain detached after skip, got: {show_current}"
+    );
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["symbolic-ref", "HEAD"])
+            .status
+            .success(),
+        "HEAD must not be symbolic after detached skip"
+    );
+}
+
+#[test]
+fn fix_fp_am_detached_abort() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("first.txt", "first\n", "patch 1");
+    fixture.commit_file("a.txt", "second\n", "patch 2");
+    let patches = fixture.format_series(&base);
+    assert_eq!(patches.len(), 2);
+
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let diverged = fixture.commit_file("a.txt", "diverged\n", "diverge a");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &diverged]);
+
+    let p1 = patches[0].to_str().expect("p1");
+    let p2 = patches[1].to_str().expect("p2");
+    let out = fixture.run(&fixture.repo, &["am", p1, p2]);
+    assert!(
+        !out.status.success(),
+        "patch 2 must conflict after patch 1 applied"
+    );
+    assert_ne!(
+        fixture.rev_parse("HEAD"),
+        diverged,
+        "patch 1 should have advanced detached HEAD"
+    );
+
+    fixture.success(&fixture.repo, &["am", "--abort"]);
+
+    assert_eq!(
+        fixture.rev_parse("HEAD"),
+        diverged,
+        "abort must restore original detached HEAD"
+    );
+    assert!(
+        !fixture.repo.join("first.txt").exists(),
+        "abort must revert patch 1 file"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("a.txt")).expect("a.txt"),
+        "diverged\n"
+    );
+    assert_eq!(fixture.rev_parse("refs/heads/main"), diverged);
+    let show_current = stdout_trim(&fixture.success(&fixture.repo, &["branch", "--show-current"]));
+    assert!(
+        show_current.starts_with("HEAD detached at "),
+        "HEAD must remain detached after abort, got: {show_current}"
+    );
+    assert!(
+        !fixture
+            .run(&fixture.repo, &["symbolic-ref", "HEAD"])
+            .status
+            .success(),
+        "HEAD must not be symbolic after detached abort"
+    );
+}
+
+#[test]
+fn fix_fp_am_detached_head_drift_and_abort_protects_new_commit() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("a.txt", "patch1\n", "patch 1");
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let diverged = fixture.commit_file("a.txt", "diverged\n", "diverge");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &diverged]);
+
+    let p1 = patches[0].to_str().expect("p1");
+    let out = fixture.run(&fixture.repo, &["am", p1]);
+    assert!(!out.status.success(), "patch 1 must pause");
+
+    // Make a manual commit on top of the paused detached HEAD.
+    let manual_tip = fixture.commit_file("manual.txt", "manual\n", "manual commit on detached");
+
+    // External HEAD drift blocks continue and skip.
+    let cont = fixture.run(&fixture.repo, &["am", "--continue"]);
+    assert!(
+        !cont.status.success(),
+        "continue must refuse moved detached HEAD"
+    );
+    let skip = fixture.run(&fixture.repo, &["am", "--skip"]);
+    assert!(
+        !skip.status.success(),
+        "skip must refuse moved detached HEAD"
+    );
+
+    // Abort must refuse to discard the descendant commit made after am paused.
+    let abort = fixture.run(&fixture.repo, &["am", "--abort"]);
+    assert!(
+        !abort.status.success(),
+        "abort must refuse to discard descendant commit on detached HEAD"
+    );
+    assert_eq!(
+        fixture.rev_parse("HEAD"),
+        manual_tip,
+        "refused abort must leave the new commit intact"
+    );
+    assert!(fixture.repo.join("manual.txt").exists());
+}
+
+#[test]
+fn fix_fp_am_detached_identity_mismatch_rejected() {
+    // 1. Started detached, switched to branch -> refused.
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("a.txt", "patch1\n", "patch 1");
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let diverged = fixture.commit_file("a.txt", "diverged\n", "diverge");
+    fixture.success(&fixture.repo, &["checkout", "--detach", &diverged]);
+
+    let p1 = patches[0].to_str().expect("p1");
+    assert!(!fixture.run(&fixture.repo, &["am", p1]).status.success());
+
+    fixture.success(&fixture.repo, &["checkout", "main"]);
+    for verb in ["--continue", "--skip", "--abort"] {
+        let out = fixture.run(&fixture.repo, &["am", verb]);
+        assert!(
+            !out.status.success(),
+            "detached session must reject {verb} after switching to branch"
+        );
+    }
+
+    // 2. Started on branch, detached HEAD -> refused.
+    let fixture2 = CliFixture::new();
+    fixture2.init_repo();
+    let base2 = fixture2.commit_file("a.txt", "base\n", "base");
+    fixture2.commit_file("a.txt", "patch1\n", "patch 1");
+    let patches2 = fixture2.format_series(&base2);
+    fixture2.success(&fixture2.repo, &["reset", "--hard", &base2]);
+    let diverged2 = fixture2.commit_file("a.txt", "diverged\n", "diverge");
+
+    let p1_2 = patches2[0].to_str().expect("p1");
+    assert!(!fixture2.run(&fixture2.repo, &["am", p1_2]).status.success());
+
+    fixture2.success(&fixture2.repo, &["checkout", "--detach", &diverged2]);
+    for verb in ["--continue", "--skip", "--abort"] {
+        let out = fixture2.run(&fixture2.repo, &["am", verb]);
+        assert!(
+            !out.status.success(),
+            "branch session must reject {verb} after detaching HEAD"
+        );
+    }
+}
+
+#[test]
+fn fix_fp_am_linked_worktree_detached_isolated() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    let base = fixture.commit_file("a.txt", "base\n", "base");
+    fixture.commit_file("b.txt", "from-patch\n", "add b");
+    let patches = fixture.format_series(&base);
+    fixture.success(&fixture.repo, &["reset", "--hard", &base]);
+    let main_tip = fixture.commit_file("main.txt", "main\n", "main commit");
+
+    let linked = fixture.root.join("linked-wt");
+    fixture.success(
+        &fixture.repo,
+        &[
+            "worktree",
+            "add",
+            "linked-wt",
+            "--path",
+            linked.to_str().expect("utf8 linked"),
+            "--detach",
+            &base,
+        ],
+    );
+
+    let p1 = patches[0].to_str().expect("p1");
+    fixture.success(&linked, &["am", p1]);
+
+    let linked_head = stdout_trim(&fixture.success(&linked, &["rev-parse", "HEAD"]));
+    assert_ne!(linked_head, base, "linked detached HEAD must advance");
+    assert_eq!(
+        fixture.rev_parse("HEAD"),
+        main_tip,
+        "main worktree HEAD must remain untouched"
+    );
+    assert_eq!(
+        fixture.rev_parse("refs/heads/main"),
+        main_tip,
+        "main branch ref must remain untouched"
+    );
+}

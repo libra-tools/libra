@@ -138,10 +138,10 @@ async fn status_redb(repo_id: &str, allow_stale: bool, output: &OutputConfig) ->
     let state_store = crate::storage::runtime::open_current_git_state_store_read_only()
         .await
         .map_err(|e| CliError::fatal(format!("failed to open redb memory store: {e}")))?;
-    let projection = state_store
-        .get_memory_projection_state(repo_id, crate::storage::MemorySourceKind::Commit)
-        .await
-        .map_err(|e| CliError::fatal(format!("failed to read memory projection status: {e}")))?;
+    let projection =
+        crate::internal::ai::memory::reader::read_status_with_store(state_store.as_ref(), repo_id)
+            .await
+            .map_err(|e| map_memory_error("failed to read memory projection status", e))?;
     let Some(projection) = projection else {
         let report = StatusOutput {
             schema_version: 0,
@@ -155,7 +155,7 @@ async fn status_redb(repo_id: &str, allow_stale: bool, output: &OutputConfig) ->
         };
         return emit_status(report, true, allow_stale, output);
     };
-    let stale = projection.schema_version <= 0;
+    let stale = !projection.is_fresh;
     if stale && !allow_stale {
         return Err(CliError::failure(
             "the memory projection is stale; run 'libra memory rebuild' or pass --allow-stale",
@@ -231,11 +231,13 @@ async fn list_redb(repo_id: &str, allow_stale: bool, output: &OutputConfig) -> C
     let state_store = crate::storage::runtime::open_current_git_state_store_read_only()
         .await
         .map_err(|e| CliError::fatal(format!("failed to open redb memory store: {e}")))?;
-    if let Some(proj) = state_store
-        .get_memory_projection_state(repo_id, crate::storage::MemorySourceKind::Commit)
-        .await
-        .map_err(|e| CliError::fatal(format!("failed to read memory projection freshness: {e}")))?
-        && proj.schema_version <= 0
+    let stale = crate::internal::ai::memory::reader::projection_is_stale_with_store(
+        state_store.as_ref(),
+        repo_id,
+    )
+    .await
+    .map_err(|e| map_memory_error("failed to check memory projection freshness", e))?;
+    if let Some(true) = stale
         && !allow_stale
     {
         return Err(CliError::failure(
@@ -290,11 +292,13 @@ async fn show_redb(
         .with_stable_code(StableErrorCode::MemoryEpisodeNotFound)
         .with_hint("run 'libra memory list' to see available episode ids"));
     };
-    if let Some(proj) = state_store
-        .get_memory_projection_state(repo_id, crate::storage::MemorySourceKind::Commit)
-        .await
-        .map_err(|e| CliError::fatal(format!("failed to read memory projection freshness: {e}")))?
-        && proj.schema_version <= 0
+    let stale = crate::internal::ai::memory::reader::projection_is_stale_with_store(
+        state_store.as_ref(),
+        repo_id,
+    )
+    .await
+    .map_err(|e| map_memory_error("failed to check memory projection freshness", e))?;
+    if let Some(true) = stale
         && !allow_stale
     {
         return Err(CliError::failure(
@@ -340,36 +344,10 @@ async fn rebuild_redb(repo_id: &str, output: &OutputConfig) -> CliResult<()> {
     let state_store = crate::storage::runtime::open_current_git_state_store_read_write()
         .await
         .map_err(|e| CliError::fatal(format!("failed to open redb memory store: {e}")))?;
-    let existing = state_store
-        .list_memory_episodes(repo_id)
-        .await
-        .map_err(|e| CliError::fatal(format!("failed to read existing memory episodes: {e}")))?;
-    let projected = existing.len().min(horizon);
-    let horizon_truncated = existing.len() > horizon;
-    let now = chrono::Utc::now().timestamp();
-    let proj = crate::storage::MemoryProjectionStateRecord {
-        repo_id: repo_id.to_string(),
-        source_kind: crate::storage::MemorySourceKind::Commit,
-        cursor_json: "{}".to_string(),
-        fingerprint: format!("redb-rebuild-{projected}-{now}"),
-        rules_version: 1,
-        schema_version: 1,
-        horizon_truncated,
-        revoked_count: 0,
-        aged_out_count: 0,
-        rebuilt_at: now,
-    };
-    state_store
-        .upsert_memory_projection_state(&proj)
-        .await
-        .map_err(|e| CliError::fatal(format!("memory rebuild failed: {e}")))?;
-    let report = crate::internal::ai::memory::RebuildReport {
-        repo_id: repo_id.to_string(),
-        projected,
-        horizon_truncated,
-        revoked_count: 0,
-        aged_out_count: 0,
-    };
+    let report =
+        crate::internal::ai::memory::rebuild_with_store(state_store.as_ref(), repo_id, horizon)
+            .await
+            .map_err(|e| map_memory_error("memory rebuild failed", e))?;
     if output.is_json() {
         return emit_json_data("memory", &report, output);
     }

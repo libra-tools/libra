@@ -108,6 +108,7 @@ async fn stage(paths: &[&str]) {
 
 /// Commit through the ordinary CLI path (test fixture setup, not the code
 /// under test).
+#[cfg(feature = "storage-sqlite")]
 async fn delete_publication(operation_id: &str) {
     use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
@@ -357,6 +358,7 @@ async fn bridge_publication_refuses_a_head_changed_after_admission() {
 }
 
 /// A child holding a SQLite write transaction advances HEAD while publication waits.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn bridge_publication_refuses_overlapping_external_ref_transaction() {
@@ -501,6 +503,7 @@ async fn bridge_publication_refuses_head_advanced_by_another_process() {
 }
 
 /// A broken HEAD store cannot be mistaken for an unborn branch on mutation.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn commit_create_refuses_an_unreadable_head() {
@@ -531,6 +534,7 @@ async fn commit_create_refuses_an_unreadable_head() {
 }
 
 /// A publication table created before the phase column still accepts a commit.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn commit_create_upgrades_a_publication_table_without_phase() {
@@ -678,6 +682,7 @@ async fn commit_create_commits_the_index_and_replays_idempotently() {
 }
 
 /// An intent without a publication record cannot identify a completed commit.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn commit_create_refuses_an_intent_without_a_publication_record() {
@@ -726,6 +731,7 @@ async fn commit_create_refuses_an_intent_without_a_publication_record() {
 }
 
 /// A later commit with the same message is not this operation's result.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn commit_create_replay_uses_the_publication_not_a_lookalike() {
@@ -796,6 +802,7 @@ async fn commit_create_replay_uses_the_publication_not_a_lookalike() {
 }
 
 /// A retry resumes a prepared commit after acquiring the stopped owner's lock.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn commit_create_recovers_a_prepared_object_after_owner_stops() {
@@ -981,6 +988,7 @@ async fn commit_create_keeps_the_commit_id_when_association_fails() {
 }
 
 /// Recovery must not adopt a commit whose tree differs from the recorded intent.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn commit_create_recovery_rejects_a_different_tree() {
@@ -1030,6 +1038,7 @@ async fn commit_create_recovery_rejects_a_different_tree() {
 }
 
 /// Recovery must not adopt a commit that was created before the operation existed.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn commit_create_recovery_rejects_a_commit_that_predates_the_operation() {
@@ -1084,6 +1093,7 @@ async fn commit_create_recovery_rejects_a_commit_that_predates_the_operation() {
 }
 
 /// A replay does not terminalize a commit while another process owns the bridge claim.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 #[cfg(unix)]
@@ -1343,6 +1353,7 @@ async fn commit_create_replay_restores_a_deleted_association() {
 }
 
 /// Recovering a published commit must also restore its association link.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn commit_create_recovery_restores_the_missing_association() {
@@ -1792,6 +1803,7 @@ async fn a_bridge_publication_blocks_another_libra_index_writer() {
 /// The bridge is a long-lived `agent` process, which does not hold the CLI's
 /// command-level maintenance lock. Each in-process mutation must therefore
 /// acquire the repository lock for its complete check-and-publish interval.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 #[serial(cwd, env, hash_kind)]
 #[cfg(unix)]
@@ -2083,6 +2095,7 @@ async fn vcs_fence_is_disabled_after_minor_one_handshake() {
 }
 
 /// A `vcs.commit` retry resumes its prepared object after its owner stops.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_commit_recovers_a_prepared_object_after_owner_stops() {
@@ -6469,6 +6482,7 @@ async fn vcs_stage_replay_recovers_a_publication_that_was_not_recorded() {
 }
 
 /// A replay that finalizes an operation stops the original from writing.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_stage_replay_finalization_stops_the_original_execution() {
@@ -7690,6 +7704,7 @@ async fn a_busy_claim_refuses_the_operation_and_keeps_the_id_retryable() {
 }
 
 /// A crashed `vcs.commit` reaches a terminal outcome instead of staying pending.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_commit_replay_finalizes_an_operation_that_never_started() {
@@ -7762,6 +7777,7 @@ async fn vcs_commit_replay_finalizes_an_operation_that_never_started() {
 }
 
 /// A pending stage whose recorded effect is not the live index is terminal.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_stage_replay_refuses_an_intent_that_never_landed() {

@@ -33,10 +33,14 @@ use git_internal::{
         signature::{Signature, SignatureType},
     },
 };
-use libra::internal::{db::get_db_conn_instance, log::date_parser::parse_date, model::reference};
+use libra::internal::log::date_parser::parse_date;
+#[cfg(feature = "storage-sqlite")]
+use libra::internal::{db::get_db_conn_instance, model::reference};
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serial_test::serial;
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn test_shortlog_corrupt_head_reference_returns_repo_corrupt() {

@@ -44,13 +44,15 @@
 
 #![cfg(unix)]
 
+#[cfg(feature = "storage-sqlite")]
+use std::ffi::OsString;
 use std::{
-    ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 
+#[cfg(feature = "storage-sqlite")]
 use git_internal::{
     hash::ObjectHash,
     internal::object::{
@@ -60,6 +62,7 @@ use git_internal::{
         tree::{Tree, TreeItem, TreeItemMode},
     },
 };
+#[cfg(feature = "storage-sqlite")]
 use libra::internal::ai::{
     capture::{
         ingress::lower_in_process_capture_frame_for_test,
@@ -890,12 +893,17 @@ async fn agent_commit_recovery_linked_worktree_uses_common_journal() {
     let parsed: Value = serde_json::from_slice(&doctor.stdout).expect("linked doctor JSON");
     assert_eq!(parsed["data"]["commit_links"]["repaired_links"], 1);
 }
+#[cfg(feature = "storage-sqlite")]
 use ring::{digest, hmac};
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 use serde_json::{Value, json};
+#[cfg(feature = "storage-sqlite")]
 use serial_test::serial;
+#[cfg(feature = "storage-sqlite")]
 use uuid::Uuid;
 
+#[cfg(feature = "storage-sqlite")]
 async fn ingest_agent_traces_payload(
     payload: &[u8],
     command: ProviderHookCommand,
@@ -929,8 +937,10 @@ struct DoctorRepo {
 /// The in-process fixture must use the same provider root as the child hook
 /// process. This is a test-only environment adaptation, kept RAII-scoped so
 /// a failed assertion cannot leak it into an unrelated test.
+#[cfg(feature = "storage-sqlite")]
 struct ClaudeHomeGuard(Option<OsString>);
 
+#[cfg(feature = "storage-sqlite")]
 impl ClaudeHomeGuard {
     fn install(home: &Path) -> Self {
         let prior = std::env::var_os("LIBRA_TEST_HOME");
@@ -943,6 +953,7 @@ impl ClaudeHomeGuard {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl Drop for ClaudeHomeGuard {
     fn drop(&mut self) {
         // SAFETY: restores the variable installed by `ClaudeHomeGuard`.
@@ -1082,6 +1093,7 @@ impl DoctorRepo {
     /// verified repository cwd and provider session id. The hook deliberately
     /// ignores the envelope's transcript pointer, so source-fence tests must
     /// use this canonical layout rather than the generic fixture above.
+    #[cfg(feature = "storage-sqlite")]
     fn write_claude_session_transcript(&self, session_id: &str, content: &str) -> PathBuf {
         let slug: String = self
             .repo
@@ -1104,6 +1116,7 @@ impl DoctorRepo {
 
     /// SessionStart + Stop for one provider session id — ingests exactly
     /// one committed checkpoint through the real writer.
+    #[cfg(feature = "storage-sqlite")]
     fn ingest_checkpoint(&self, session: &str, transcript_content: &str) {
         let transcript = self.write_claude_transcript(transcript_content);
         let out = self.hook(
@@ -1122,12 +1135,14 @@ impl DoctorRepo {
 
     /// Fresh sea-orm connection to the repo database. Callers drop it
     /// before the next CLI invocation (sequential access only).
+    #[cfg(feature = "storage-sqlite")]
     async fn db(&self) -> DatabaseConnection {
         Self::connect_sqlite(&self.repo.join(".libra").join("libra.db")).await
     }
 
     /// Catalog rows live in `capture.db` after the capture store opens.
     /// Before that file exists they are still in `libra.db`.
+    #[cfg(feature = "storage-sqlite")]
     async fn catalog_db(&self) -> DatabaseConnection {
         let capture = self.repo.join(".libra").join("private").join("capture.db");
         if capture.is_file() {
@@ -1137,6 +1152,7 @@ impl DoctorRepo {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn connect_sqlite(path: &Path) -> DatabaseConnection {
         let db_url = format!("sqlite://{}", path.display());
         let mut opts = sea_orm::ConnectOptions::new(db_url);
@@ -1146,6 +1162,7 @@ impl DoctorRepo {
             .expect("open sqlite database")
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn exec_sql(&self, sql: &str, values: Vec<sea_orm::Value>) {
         let conn = if sql.contains("agent_") {
             self.catalog_db().await
@@ -1159,6 +1176,7 @@ impl DoctorRepo {
     }
 
     /// All `agent_checkpoint` rows, oldest first.
+    #[cfg(feature = "storage-sqlite")]
     async fn checkpoint_rows(&self) -> Vec<RowSnapshot> {
         let conn = self.catalog_db().await;
         let backend = conn.get_database_backend();
@@ -1188,6 +1206,7 @@ impl DoctorRepo {
 
     /// `object_index` rows for the given OIDs as `(o_id, o_type, o_size,
     /// repo_id)`, ordered by o_id.
+    #[cfg(feature = "storage-sqlite")]
     async fn object_index_rows(&self, oids: &[&str]) -> Vec<(String, String, i64, String)> {
         let conn = self.db().await;
         let backend = conn.get_database_backend();
@@ -1232,6 +1251,7 @@ impl DoctorRepo {
 
     /// Read the durable session state through the public CLI surface, rather
     /// than coupling recovery assertions to the private receipt ledger.
+    #[cfg(feature = "storage-sqlite")]
     fn session_show(&self, session: &str) -> Value {
         let out = self.run(&["agent", "session", "show", session, "--json"], None);
         assert!(
@@ -1251,6 +1271,7 @@ impl DoctorRepo {
     }
 
     /// Bytes of one loose object file in the repo store.
+    #[cfg(feature = "storage-sqlite")]
     fn loose_object_bytes(&self, oid: &str) -> Vec<u8> {
         let path = self
             .repo
@@ -1267,6 +1288,7 @@ impl DoctorRepo {
 /// terminal receipt with no checkpoint, which is the only valid way to
 /// exercise doctor’s pending/quarantine recovery path without fabricating the
 /// private receipt ledger.
+#[cfg(feature = "storage-sqlite")]
 async fn persist_no_repository_terminal_receipt(repo: &DoctorRepo, session: &str) {
     persist_no_repository_terminal_receipt_with_transcript(repo, session, TRANSCRIPT).await;
 }
@@ -1274,6 +1296,7 @@ async fn persist_no_repository_terminal_receipt(repo: &DoctorRepo, session: &str
 /// The variant used by source-fence recovery tests: the initial no-repository
 /// receipt has the same authorized fixture bytes whose digest is later bound
 /// into its terminal attempt.
+#[cfg(feature = "storage-sqlite")]
 async fn persist_no_repository_terminal_receipt_with_transcript(
     repo: &DoctorRepo,
     session: &str,
@@ -1315,6 +1338,7 @@ async fn persist_no_repository_terminal_receipt_with_transcript(
 /// marker registration, before the checkpoint writer can publish a ref. The
 /// fixture changes only durable, content-free fence metadata; it never
 /// fabricates a checkpoint or a source payload.
+#[cfg(feature = "storage-sqlite")]
 async fn bind_expired_terminal_marker(
     repo: &DoctorRepo,
     provider_session_id: &str,
@@ -1410,6 +1434,7 @@ async fn bind_expired_terminal_marker(
 /// Runtime source-binding itself is covered by the source-fence hook tests;
 /// this helper keeps the doctor test focused on recovery of valid durable
 /// evidence.
+#[cfg(feature = "storage-sqlite")]
 fn fixture_snapshot_source_commitment(repo: &DoctorRepo, source: &str) -> String {
     let secret = std::fs::read(
         repo.repo
@@ -1435,6 +1460,7 @@ fn fixture_snapshot_source_commitment(repo: &DoctorRepo, source: &str) -> String
 /// repository-private key so the in-process crash fixture and the later CLI
 /// replay address the *same* receipt. This copies the documented current
 /// ingress HMAC shape, not any transcript content.
+#[cfg(feature = "storage-sqlite")]
 fn cli_claude_terminal_identity(
     repo: &DoctorRepo,
     provider_session_id: &str,
@@ -1484,6 +1510,7 @@ fn cli_claude_terminal_identity(
 /// Make the fixture receipt belong to that real CLI scope before replaying it,
 /// so this test exercises terminal source fencing rather than a deliberate
 /// cross-scope rejection.
+#[cfg(feature = "storage-sqlite")]
 async fn align_pending_session_with_cli_scope(
     repo: &DoctorRepo,
     provider_session_id: &str,
@@ -1543,6 +1570,7 @@ async fn align_pending_session_with_cli_scope(
 
 /// Keep the integration fixture aligned with the capture boundary's stable
 /// committed-checkpoint name without making its crate-private helper public.
+#[cfg(feature = "storage-sqlite")]
 fn committed_capture_checkpoint_id(event_id: Uuid) -> String {
     const NAMESPACE: Uuid = Uuid::from_bytes([
         0x46, 0x10, 0x71, 0x1d, 0x6e, 0x76, 0x49, 0x2f, 0xa1, 0x24, 0x11, 0x98, 0x52, 0x4d, 0x2c,
@@ -1558,6 +1586,7 @@ fn committed_capture_checkpoint_id(event_id: Uuid) -> String {
 /// runtime. This is a fixture-level database inconsistency, not a hook-host
 /// clock override: the test preserves every identity/fence field and changes
 /// only the historical fact doctor must classify.
+#[cfg(feature = "storage-sqlite")]
 async fn age_existing_pending_finalizer_receipt(
     repo: &DoctorRepo,
     session: &str,
@@ -1602,6 +1631,7 @@ async fn age_existing_pending_finalizer_receipt(
     .expect("persist aged terminal receipt metadata");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[derive(Debug, Clone, PartialEq)]
 struct RowSnapshot {
     checkpoint_id: String,
@@ -1643,6 +1673,7 @@ fn assert_store_clean(report: &Value) {
 const TRANSCRIPT: &str =
     "{\"type\":\"user\",\"text\":\"hello doctor\"}\n{\"type\":\"assistant\",\"text\":\"done\"}\n";
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn doctor_reports_and_repairs_expired_empty_inflight_marker() {
     let repo = DoctorRepo::init();
@@ -1686,6 +1717,7 @@ async fn doctor_reports_and_repairs_expired_empty_inflight_marker() {
 /// An expired marker repair can be blocked by another live writer. Its
 /// session and attempt are private writer identities, so neither doctor
 /// output format may render the guard error that carries them.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn expired_marker_repair_redacts_live_writer_identity_in_human_and_json_output() {
     const LIVE_SESSION: &str = "live-provider-session-secret-doctor-output";
@@ -1769,6 +1801,7 @@ async fn expired_marker_repair_redacts_live_writer_identity_in_human_and_json_ou
 /// marker, but a replay whose source differs from the elected source must
 /// remain repair-required: it must not publish a mixed checkpoint/ref or a
 /// false terminal state.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(env)]
 async fn doctor_repair_never_rebinds_an_expired_terminal_marker_to_changed_source() {
@@ -1944,6 +1977,7 @@ async fn doctor_repair_never_rebinds_an_expired_terminal_marker_to_changed_sourc
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn foreign_scoped_pending_session_does_not_abort_current_repo_diagnosis() {
     let repo = DoctorRepo::init();
@@ -1982,6 +2016,7 @@ async fn foreign_scoped_pending_session_does_not_abort_current_repo_diagnosis() 
 /// fixture ages only its existing finalizer timestamp. Durable-checkpoint replay is covered by the
 /// in-process coordinator fault matrix, where the test-only typed failure
 /// seam is available without shipping a CLI environment switch.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pending_finalize_is_classified_and_repairable() {
     // A no-repository terminal path has no checkpoint to prove. A fresh
@@ -2121,6 +2156,7 @@ async fn pending_finalize_is_classified_and_repairable() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn doctor_surfaces_malformed_inflight_marker_as_manual_required() {
     let repo = DoctorRepo::init();
@@ -2163,6 +2199,7 @@ async fn doctor_surfaces_malformed_inflight_marker_as_manual_required() {
 /// checkpoint UUID) is reported as-is for both expired and malformed
 /// markers, while a non-canonical stored key falls back to the opaque
 /// per-report label and never reaches either output format.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn doctor_marker_findings_report_canonical_checkpoint_ids() {
     const HOSTILE_KEY: &str = "hostile-attempt-key";
@@ -2238,6 +2275,7 @@ async fn doctor_marker_findings_report_canonical_checkpoint_ids() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn doctor_surfaces_conflicted_coverage_claim_without_raw_identity() {
     let repo = DoctorRepo::init();
@@ -2346,6 +2384,7 @@ async fn doctor_surfaces_conflicted_coverage_claim_without_raw_identity() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn reasoning_identity_conflict_has_payload_free_doctor_reason() {
     let repo = DoctorRepo::init();
@@ -2427,6 +2466,7 @@ async fn reasoning_identity_conflict_has_payload_free_doctor_reason() {
 // ---------------------------------------------------------------------------
 
 /// Read + zlib-decode one loose object, returning `(type, body)`.
+#[cfg(feature = "storage-sqlite")]
 fn read_loose(repo: &DoctorRepo, oid: &str) -> (String, Vec<u8>) {
     let raw = repo.loose_object_bytes(oid);
     let mut decoder = flate2::read::ZlibDecoder::new(&raw[..]);
@@ -2446,6 +2486,7 @@ fn read_loose(repo: &DoctorRepo, oid: &str) -> (String, Vec<u8>) {
 }
 
 /// Parse a (SHA-1) tree object's entries as `(mode, name, oid)`.
+#[cfg(feature = "storage-sqlite")]
 fn tree_entries(repo: &DoctorRepo, oid: &str) -> Vec<(String, String, String)> {
     let (object_type, body) = read_loose(repo, oid);
     assert_eq!(object_type, "tree", "object {oid} must be a tree");
@@ -2477,6 +2518,7 @@ fn tree_entries(repo: &DoctorRepo, oid: &str) -> Vec<(String, String, String)> {
     entries
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn subtree_oid(repo: &DoctorRepo, tree: &str, name: &str) -> String {
     tree_entries(repo, tree)
         .into_iter()
@@ -2488,6 +2530,7 @@ fn subtree_oid(repo: &DoctorRepo, tree: &str, name: &str) -> String {
 /// All blob entries of the checkpoint's inner E4 tree as
 /// `path → oid` pairs (top-level sidecars plus `events/…` and
 /// `transcript/…` leaves).
+#[cfg(feature = "storage-sqlite")]
 fn checkpoint_sidecars(repo: &DoctorRepo, row: &RowSnapshot) -> Vec<(String, String)> {
     let checkpoint = subtree_oid(repo, &row.tree_oid, "checkpoint");
     let prefix = subtree_oid(repo, &checkpoint, &row.checkpoint_id[..2]);
@@ -2505,6 +2548,7 @@ fn checkpoint_sidecars(repo: &DoctorRepo, row: &RowSnapshot) -> Vec<(String, Str
     out
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn sidecar_oid(repo: &DoctorRepo, row: &RowSnapshot, path: &str) -> String {
     checkpoint_sidecars(repo, row)
         .into_iter()
@@ -2513,6 +2557,7 @@ fn sidecar_oid(repo: &DoctorRepo, row: &RowSnapshot, path: &str) -> String {
         .1
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn delete_loose_object(repo: &DoctorRepo, oid: &str) -> Vec<u8> {
     let path = repo
         .repo
@@ -2525,6 +2570,7 @@ fn delete_loose_object(repo: &DoctorRepo, oid: &str) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn restore_loose_object(repo: &DoctorRepo, oid: &str, bytes: &[u8]) {
     let path = repo
         .repo
@@ -2543,6 +2589,7 @@ fn restore_loose_object(repo: &DoctorRepo, oid: &str, bytes: &[u8]) {
 /// `missing_catalog_row`; `--repair` re-INSERTs the row with the original
 /// key fields (including `parent_commit`, reconstructed from the
 /// `Libra-Parent-Commit` trailer); a second run of either mode is clean.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn class2_missing_catalog_row_detected_and_repaired() {
     let repo = DoctorRepo::init();
@@ -2610,6 +2657,7 @@ async fn class2_missing_catalog_row_detected_and_repaired() {
 /// A checkpoint tree entry is not a trusted catalog key. A malformed name can
 /// still point at otherwise valid metadata/session state, so class 2 must keep
 /// it out of both the reachable map and the repair INSERT path.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn class2_noncanonical_checkpoint_identity_is_manual_and_never_inserted() {
     const MALFORMED_CHECKPOINT_ID: &str = "zznot-a-canonical-uuid";
@@ -2769,6 +2817,7 @@ async fn class2_noncanonical_checkpoint_identity_is_manual_and_never_inserted() 
 /// either presentation format. In particular, provider session identifiers
 /// can occur in SQLite/ownership failures, but are never safe to expose from
 /// doctor output.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn scoped_catalog_repair_failure_redacts_provider_identity_in_human_and_json_output() {
     const PROVIDER_SESSION_ID: &str = "provider-session-secret-doctor-output";
@@ -2848,6 +2897,7 @@ async fn scoped_catalog_repair_failure_redacts_provider_identity_in_human_and_js
 /// Corrupt all three OID columns of a ref-reachable row: doctor reports
 /// `stale_catalog_row`; `--repair` rebuilds the columns from
 /// `refs/libra/traces`; second run clean.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn class1_stale_row_repaired_from_ref() {
     let repo = DoctorRepo::init();
@@ -2914,6 +2964,7 @@ async fn class1_stale_row_repaired_from_ref() {
 /// fully fixed by a SINGLE `doctor --repair` run — an auto-repairable
 /// stale finding must not suppress the ref-side class-3 check, or
 /// cloud-sync visibility would stay broken until a second invocation.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn stale_row_and_missing_object_index_fixed_in_single_repair() {
     let repo = DoctorRepo::init();
@@ -3006,6 +3057,7 @@ async fn stale_row_and_missing_object_index_fixed_in_single_repair() {
 /// Genuinely missing objects (and no ref to rebuild from) are reported as
 /// `missing_objects`, require manual action, and are never "repaired" by
 /// destructive means — the row survives `--repair` untouched.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn class1_missing_objects_reported_manual_only() {
     let repo = DoctorRepo::init();
@@ -3055,6 +3107,7 @@ async fn class1_missing_objects_reported_manual_only() {
 /// DELETE the `object_index` rows of a checkpoint's three OIDs: doctor
 /// detects `missing_object_index`; `--repair` re-inserts rows equivalent
 /// to the writer's enqueue (same o_type/o_size/repo_id); second run clean.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn class3_missing_object_index_reinserted() {
     let repo = DoctorRepo::init();
@@ -3125,6 +3178,7 @@ async fn class3_missing_object_index_reinserted() {
 /// cloud index. If a later transcript object fails descriptor-pinned zlib/hash
 /// validation, doctor must mark the whole checkpoint manual and leave even
 /// earlier missing rows untouched rather than publishing a partial capture.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn class3_corrupt_object_requires_manual_without_partial_index_repair() {
     let repo = DoctorRepo::init();
@@ -3187,6 +3241,7 @@ async fn class3_corrupt_object_requires_manual_without_partial_index_repair() {
 /// the sidecar; `--repair` cannot resurrect a lost blob (manual only, no
 /// destructive action), and the store reports healthy again only once the
 /// object returns.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn class1_missing_sidecar_blob_detected_manual_only() {
     let repo = DoctorRepo::init();
@@ -3226,6 +3281,7 @@ async fn class1_missing_sidecar_blob_detected_manual_only() {
 /// legacy-v1 (the tree entry still exists; legacy means the entry is
 /// absent) — and one missing manifest must not hide other missing
 /// sidecars: a simultaneously deleted `content_hash.txt` is named too.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn class1_missing_manifest_is_not_legacy_and_other_sidecars_still_checked() {
     let repo = DoctorRepo::init();
@@ -3266,6 +3322,7 @@ async fn class1_missing_manifest_is_not_legacy_and_other_sidecars_still_checked(
 /// and `--repair` re-inserts rows equal to the writer-enqueued baseline —
 /// in particular the transcript blob keeps the writer's distinguished
 /// `agent_transcript` o_type.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn class3_missing_sidecar_object_index_rows_reinserted() {
     let repo = DoctorRepo::init();
@@ -3343,6 +3400,7 @@ async fn class3_missing_sidecar_object_index_rows_reinserted() {
 
 /// Everything seeded for the v1 fixture checkpoint: object OIDs (for the
 /// byte-identity check) plus its catalog row.
+#[cfg(feature = "storage-sqlite")]
 struct V1Seed {
     checkpoint_id: String,
     object_oids: Vec<String>,
@@ -3357,6 +3415,7 @@ struct V1Seed {
 /// `agent_session` / `agent_checkpoint` rows the v1 writer would have
 /// written. Deliberately does NOT seed `object_index` rows — legacy-v1
 /// checkpoints are exempt from class 3 too.
+#[cfg(feature = "storage-sqlite")]
 fn seed_v1_fixture(repo: &DoctorRepo) -> V1Seed {
     let libra_dir = repo.repo.join(".libra");
     let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join(
@@ -3465,6 +3524,7 @@ fn seed_v1_fixture(repo: &DoctorRepo) -> V1Seed {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn seed_v1_rows(repo: &DoctorRepo, seed: &V1Seed) {
     let session_id = "claude__fixture-v1-claude";
     let root_tree = &seed.object_oids[6];
@@ -3516,6 +3576,7 @@ async fn seed_v1_rows(repo: &DoctorRepo, seed: &V1Seed) {
 /// never enters the three classes even though its `object_index` rows are
 /// absent, and survives `--repair` byte-identical (objects, catalog row,
 /// and ref all unchanged).
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn legacy_v1_fixture_classified_and_never_repaired() {
     let repo = DoctorRepo::init();
@@ -3617,6 +3678,7 @@ async fn session_without_checkpoint_is_never_flagged() {
 /// write (`hooksConfig.enabled` + the seven Libra-managed hook entries
 /// pointing at the current binary), so `hooks_are_installed()` reports
 /// remnants.
+#[cfg(feature = "storage-sqlite")]
 fn write_gemini_remnant_settings(repo: &DoctorRepo) {
     let binary =
         std::fs::canonicalize(env!("CARGO_BIN_EXE_libra")).expect("canonicalize libra binary path");
@@ -3658,6 +3720,7 @@ fn write_gemini_remnant_settings(repo: &DoctorRepo) {
 /// Leftover gemini hook configuration triggers the uninstall-channel hint
 /// (`libra agent remove gemini`); existing gemini `agent_session` rows are
 /// legal read-only data and produce no findings.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn gemini_remnant_hint_and_readonly_rows() {
     let repo = DoctorRepo::init();
@@ -3714,6 +3777,7 @@ async fn gemini_remnant_hint_and_readonly_rows() {
 /// content never reaches the sink. Asserted through the CLI's own tracing
 /// stack via `LIBRA_LOG` + `LIBRA_LOG_FILE` (span fields render as the
 /// event's span scope), so no in-process fake sink is needed.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn repair_span_carries_required_fields_without_transcript() {
     let repo = DoctorRepo::init();
@@ -3788,6 +3852,7 @@ async fn repair_span_carries_required_fields_without_transcript() {
 /// bounded streaming validation of the descriptor-pinned object (it never
 /// trusts a manifest `byte_len` or retains transcript bytes) and `--repair`
 /// UPDATEs the row in place back to the writer baseline.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn class3_drifted_object_index_row_updated_in_place() {
     let repo = DoctorRepo::init();
@@ -3855,6 +3920,7 @@ async fn class3_drifted_object_index_row_updated_in_place() {
 // A0-02 — subagent-scope crash-window-B repair parity
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "storage-sqlite")]
 async fn subagent_parent_link(repo: &DoctorRepo, checkpoint_id: &str) -> Option<String> {
     let conn = repo.catalog_db().await;
     let backend = conn.get_database_backend();
@@ -3875,6 +3941,7 @@ async fn subagent_parent_link(repo: &DoctorRepo, checkpoint_id: &str) -> Option<
 /// auto-repaired by `doctor --repair`, which rebuilds a first-class
 /// `scope='subagent'` row — including its `parent_checkpoint_id` linkage —
 /// from the commit's metadata.json, at parity with the committed class-2 path.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn class2_missing_subagent_catalog_row_repaired() {
     let repo = DoctorRepo::init();
@@ -3978,6 +4045,7 @@ async fn class2_missing_subagent_catalog_row_repaired() {
 // ---------------------------------------------------------------------------
 
 /// Resolve the OID of a named entry among parsed `(mode, name, oid)` tree rows.
+#[cfg(feature = "storage-sqlite")]
 fn subagent_entry_oid(entries: &[(String, String, String)], name: &str) -> String {
     entries
         .iter()
@@ -3990,6 +4058,7 @@ fn subagent_entry_oid(entries: &[(String, String, String)], name: &str) -> Strin
 /// transcript path must NOT persist that local path in the subagent
 /// checkpoint's syncable `events/lifecycle.jsonl` blob — the writer clears
 /// `session_ref` on the sidecar event before serialization.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn subagent_checkpoint_sidecar_omits_transcript_path() {
     let repo = DoctorRepo::init();
@@ -4047,6 +4116,7 @@ async fn subagent_checkpoint_sidecar_omits_transcript_path() {
 /// `parent_commit` points at an object missing from the store) fails closed
 /// with the stable `LBR-AGENT-009` (`AgentCheckpointStoreInconsistent`) code,
 /// not a bare fatal.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn checkpoint_store_inconsistent_emits_lbr_agent_009() {
     let repo = DoctorRepo::init();
@@ -4092,6 +4162,7 @@ async fn checkpoint_store_inconsistent_emits_lbr_agent_009() {
 /// A0-03 (Codex re-review): a rewind whose parent tree's ROOT is present but a
 /// nested subtree object is missing must fail closed with `LBR-AGENT-009`, not
 /// panic through `Tree::load`. Regression for the recursive tree-walk path.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn checkpoint_store_missing_nested_tree_emits_lbr_agent_009() {
     let repo = DoctorRepo::init();
@@ -4162,8 +4233,10 @@ async fn checkpoint_store_missing_nested_tree_emits_lbr_agent_009() {
 /// Kills and reaps a helper process on drop, including on an assertion
 /// unwind — a leaked holder would keep an exclusive lock (and a 600-second
 /// sleep) alive for every later test in the process.
+#[cfg(feature = "storage-sqlite")]
 struct ChildGuard(std::process::Child);
 
+#[cfg(feature = "storage-sqlite")]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -4186,6 +4259,7 @@ impl Drop for ChildGuard {
 /// existing IS the evidence that it waited. On a loaded machine a sleep would
 /// prove nothing — a descheduled process looks exactly like a blocked one —
 /// and removing the acquisition would make the marker never appear.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn findings_object_repair_waits_for_the_maintenance_lock() {
     use std::io::{BufRead, BufReader};
@@ -4304,6 +4378,7 @@ async fn findings_object_repair_waits_for_the_maintenance_lock() {
 /// refuses a symlink outright; this pins that, because a regression to
 /// `fs::write` would follow it and the contention test alone would not
 /// notice.
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[tokio::test]
 async fn the_contention_marker_never_follows_a_planted_symlink() {
@@ -4422,6 +4497,7 @@ async fn the_contention_marker_never_follows_a_planted_symlink() {
 /// `findings.md` remains is detected as `missing_findings_object` and
 /// auto-repaired by `doctor --repair` (content-addressed rewrite from
 /// findings.md), idempotently.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn findings_object_repair() {
     use libra::internal::ai::review::{
@@ -4515,6 +4591,7 @@ async fn findings_object_repair() {
 
 /// A future run format must never authorize findings repair. Both supported
 /// generations retain the same object repair behavior once the format is known.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn findings_repair_gates_unknown_manifest_schema_and_supports_v1_v2() {
     use libra::internal::ai::review::{
@@ -4767,6 +4844,7 @@ fn managed_task_workspace_doctor_reports_orphans_without_removing_files() {
 /// seen as a transcript) with the correct size must NOT be flagged as
 /// `missing_findings_object_index` drift — otherwise doctor and the index
 /// writer (which refuses to retag an `agent_*` row) fight a tag-war forever.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn findings_object_index_tolerates_agent_transcript_tag() {
     use libra::internal::ai::review::{
@@ -4995,6 +5073,7 @@ fn doctor_in_detached_linked_worktree_keeps_repo_state_remedy() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn doctor_missing_repository_database_is_repo_corrupt_without_path() {
     let repo = DoctorRepo::init();
@@ -5018,6 +5097,7 @@ fn doctor_missing_repository_database_is_repo_corrupt_without_path() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn doctor_unsupported_object_format_is_repo_corrupt_without_value() {
     const CANARY: &str = "doctor-object-format-canary";
@@ -5050,6 +5130,7 @@ async fn doctor_unsupported_object_format_is_repo_corrupt_without_value() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn doctor_unopenable_repository_database_is_io_read_failed_without_path() {
     let repo = DoctorRepo::init();
@@ -5083,6 +5164,7 @@ async fn doctor_unopenable_repository_database_is_io_read_failed_without_path() 
 
 /// Pure local catalog/template diagnostics: no OpenCode process, exporter,
 /// Session capture, account or model is started by this test.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn opencode_legacy_capture_is_visible() {
     let repo = DoctorRepo::init();

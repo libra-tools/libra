@@ -241,7 +241,7 @@ Libra 接受 `conflict`，以及 `true`/`false` 的 Git 兼容布尔拼写（包
 | 选项 | 说明 |
 |--------|-------------|
 | `<branch>...` | 一个或多个目标分支、提交或远程跟踪引用；两个及以上进入原子 octopus 路径。 |
-| `-m, --message <MSG>` | 覆盖合并提交消息（默认 `Merge <branch> into <head>`）。也可与 `--continue` 同用，覆盖冲突合并开始时记录的消息——这是 Libra 扩展：Git 的 `--continue` 不接受参数。 |
+| `-m, --message <MSG>` | 覆盖合并提交消息（默认修饰标题：`Merge branch '<name>'`、`Merge tag '<name>'`、`Merge remote-tracking branch '<remote>/<branch>'` 或 `Merge commit '<full-oid>'`，在 detached `HEAD` 或 `--into-name` 与当前分支不同时追加 ` into <dest>`）。也可与 `--continue` 同用，覆盖冲突合并开始时记录的消息——这是 Libra 扩展：Git 的 `--continue` 不接受参数。 |
 | `--ff` | 允许可行的快进，覆盖 `merge.ff=false|only`。 |
 | `--ff-only` | 仅当单头合并可快进时才合并；非 already-up-to-date 的 octopus 永不快进，因此会被拒绝。 |
 | `--no-ff` | 单头可快进时仍强制生成 merge commit；octopus 本来就总会生成。 |
@@ -254,7 +254,7 @@ Libra 接受 `conflict`，以及 `true`/`false` 的 Git 兼容布尔拼写（包
 | `--no-commit` | 执行合并但停在提交之前。干净 octopus 状态保留全部目标供 `--continue`/`--abort`；octopus 冲突原子拒绝且不创建状态。单头冲突仍保留可解决状态。 |
 | `--no-verify` | 本次 merge 跳过全部 `.libra/hooks`；与 `--continue` 一起使用时绕过待执行的 commit/消息/post hooks。 |
 | `-F`, `--file <FILE>` | 从文件读取合并消息；与 `-m` 互斥，也可在 `--continue` 时覆盖已保存的消息。 |
-| `--into-name <NAME>` | 自动消息中以 `NAME` 替代当前分支名（`Merge <branch> into <NAME>`）；不改变显式 `-m`/`-F` 消息，且不能与 `--continue` 共用。 |
+| `--into-name <NAME>` | 自动消息中以 `NAME` 作为目标名（当 `NAME` 与当前分支不同时追加 ` into <NAME>`，相同时省略；显式 `merge.suppressDest` 配置优先于默认规则）；不改变显式 `-m`/`-F` 消息，且不能与 `--continue` 共用。 |
 | `-e`, `--edit` | 在已解析消息上打开 `$GIT_EDITOR`、`core.editor`、`$VISUAL` 或 `$EDITOR`。Libra 默认不编辑；编辑后为空会在写入 merge state 或提交前中止。可与 `--continue` 使用。 |
 | `--cleanup=<MODE>` | 使用 `strip`、`whitespace`、`verbatim`、`scissors` 或 `default` 清理消息。未编辑时 `default` 和 `scissors` 使用共享的 `whitespace` 行为；清理发生在 `--signoff` 前。 |
 | `--no-edit` | 不打开编辑器并接受已解析消息（默认行为）；与 `--edit` 互斥。 |
@@ -491,9 +491,9 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 
 `--commit` 强制创建合并提交并覆盖 `branch.<name>.mergeOptions=--no-commit`；`--no-commit`/`--commit` last-one-wins。读取当前分支的 `branch.<name>.mergeOptions` 中 `--commit`/`--no-commit`/`--squash`，显式 CLI 优先；`--squash` 与最终生效的 `--commit` 组合以 `options '--squash' and '--commit.' cannot be used together` 拒绝。
 
-`--into-name <name>` 替换自动消息中的目标分支；`merge.suppressDest`（可重复 glob，空值清空先前值，未配置时默认 `main`/`master`）在目标匹配时省略 ` into <name>`；显式 `-m`/`-F` 不受影响。
+`--into-name <name>` 替换自动消息中的目标分支：默认按 Git `merge.suppressDest` 规则在目标为 `main`/`master` 时省略 ` into <dest>`，其余分支与 `--into-name <other>` 追加 ` into <dest>`，detached HEAD 追加 ` into HEAD`；显式配置 `merge.suppressDest`（可重复 glob，空值清空先前值）按模式覆盖默认规则；显式 `-m`/`-F` 不受影响。默认合并标题按目标类型装饰（`Merge branch '<name>'`、`Merge tag '<name>'`、`Merge remote-tracking branch '<remote>/<branch>'`、`Merge commit '<full-oid>'`）；`--log` 段头复用同一分类（本地分支为 `* <branch>:`，tag 为 `* tag '<name>':`，远程跟踪分支为 `* remote-tracking branch '<remote>/<branch>':`，commit 保留字面参数 `* commit '<literal>':`），并把 annotated tag 消息折入段头之上。
 
-八爪鱼自动消息按 Git 列举目标（`Merge branches 'a' and 'b'` 或 `'a', 'b' and 'c'`），支持 `--into-name`，并由 `merge.suppressDest` 决定是否省略目标后缀。
+八爪鱼自动消息对全分支目标沿用复数形态（`Merge branches 'a' and 'b'`、`Merge branches 'a', 'b' and 'c'`），对含 tag/commit 的混合目标按类型逐项装饰（`Merge branch 'a', tag 't'`、`Merge branch 'a', commit '<full-oid>'`），支持 `--into-name` 并沿用同一目的地后缀规则。
 
 `-s` 名称按 `[A-Za-z0-9_.-]+` 白名单校验（排除 `.`/`..`）；找不到外部 `git-merge-<name>` 时输出 `Could not find merge strategy '<name>'.`（退出 1），找到可执行策略在本版仍以 `LBR-UNSUPPORTED-001` 拒绝。
 

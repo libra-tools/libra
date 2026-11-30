@@ -1433,7 +1433,7 @@ PY
 ### Task WC-11: 修复 `reset --hard` 清理 unmerged 工作区文件（#1012）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`src/command/reset.rs` 的 `tracked_paths_from_index` 改为遍历 stage `0..=3` 并保留 `160000` gitlink 排除逻辑；新增 `reset_hard_removes_unmerged_worktree_file`（AC1–AC5）与既有 `merge_gitlink_hard_reset_keeps_a_file_left_where_the_index_records_a_pointer`（AC6）全部通过，中英开发文档同步；`COMPATIBILITY.md` 与后端 `reset.en.md` 移交协调者收口，family child 不 bump/不推送。）
 **Description:** 修复 `reset.rs` 中 `tracked_paths_from_index` 仅调用 `index.tracked_entries(0)` 的问题，将当前索引中存在任意 stage（含 stage 1/2/3 unmerged 条目）的路径纳入 `previously_tracked_paths`（保留 `reset.rs:3667-3678` 的 gitlink 排除逻辑 `ADR-MG-01`），使 `reset --hard` 删除目标树中不存在的 unmerged 工作区文件并使后续 `libra checkout side` 正常成功。恢复状态机、no-replace 安装、并发保护与崩溃重开拆出 `WC-11a` 承接（`WC-11a` 再拆出统一 CLI 守卫 `WC-11b` 与锁协议 spike `WC-11s`）；本卡只交付 unmerged 路径识别与正常 reset 行为，不提前声明完整恢复协议。本卡在 `WC-11s` 达到 `locally-accepted`（按 `ADR-WC-02` 判定 Go 并取得 Codex PASS）且取得 `DEP-WC-07` 窗口后开工；家族窗口内提交只在本地保留，未经 `WC-11R` 不得推送或发布。
 **Out of scope:** `reset --merge` / `reset --keep` 语义。
 
@@ -1444,13 +1444,13 @@ PY
 | `tracked_paths_from_index` 仅调用 `index.tracked_entries(0)`，遗漏 stage 1/2/3 unmerged 路径；现有进程内快照回滚无落盘恢复协议 | `src/command/reset.rs:2846-2961,3665-3679,3693-3701` |
 
 **Acceptance criteria:**
-- [ ] AC1：modify/delete 冲突（当前分支删除、对方修改）产生 unmerged 条目后执行 `libra reset --hard`，目标树中不存在的该路径工作区文件被删除，不残留为 untracked。
-- [ ] AC2：重置后 `libra status --short` 不再列出该路径。
-- [ ] AC3：紧接着 `libra checkout side` exit 0 并切换成功。
-- [ ] AC4：重置前已存在的纯 untracked 文件保留。
-- [ ] AC5：上游 `t6411#18`（`TC-1919`）及 `#19` 起始的 `reset --hard` + `checkout` 序列等价场景通过。
-- [ ] AC6：索引记录 gitlink（`160000`）而目标树不含该指针时，`reset --hard` 不删除该路径上的工作区文件（`ADR-MG-01` 排除保持不变，`src/command/reset.rs:3667-3678`）。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
+- [x] AC1：modify/delete 冲突（当前分支删除、对方修改）产生 unmerged 条目后执行 `libra reset --hard`，目标树中不存在的该路径工作区文件被删除，不残留为 untracked。
+- [x] AC2：重置后 `libra status --short` 不再列出该路径。
+- [x] AC3：紧接着 `libra checkout side` exit 0 并切换成功。
+- [x] AC4：重置前已存在的纯 untracked 文件保留。
+- [x] AC5：上游 `t6411#18`（`TC-1919`）及 `#19` 起始的 `reset --hard` + `checkout` 序列等价场景通过。
+- [x] AC6：索引记录 gitlink（`160000`）而目标树不含该指针时，`reset --hard` 不删除该路径上的工作区文件（`ADR-MG-01` 排除保持不变，`src/command/reset.rs:3667-3678`）。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内中英开发文档已交付；`COMPATIBILITY.md` 与后端 `reset.en.md` 移交协调者统一收口（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
 - 共同前置：按「验证执行协议」第 9 条隔离运行；`main` 提交 `file1`（内容 `base\n`）；分支 `side` 把 `file1` 改为 `side\n`；分支 `deletion` 删除 `file1`；在 `deletion` 上执行 `libra merge side`（期望非零退出，`libra ls-files -s file1` 含 stage 1 与 3）；另建未跟踪 `untracked.txt`（内容 `untracked\n`）。
@@ -1463,9 +1463,9 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步（含后端 `--write --only reset`、`typecheck`/`build`、本卡页面的独立 Claude Code `VERDICT: PASS` 与签名+DCO 本地提交；按第 5 步不推送）；推送、聚合评审与第 6 步部署由 `WC-11R` 执行；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_removes_unmerged_worktree_file)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC5）
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::merge_gitlink_hard_reset_keeps_a_file_left_where_the_index_records_a_pointer)'`（既有测试，`tests/command/merge_test.rs:5540`；按「验证执行协议」第 1–4 条；覆盖 AC6）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::reset_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_removes_unmerged_worktree_file)'` (new)（通过，覆盖 AC1–AC5）
+- [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::merge_gitlink_hard_reset_keeps_a_file_left_where_the_index_records_a_pointer)'`（既有测试，通过，覆盖 AC6）
+- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::reset_test::/)'`（由协调者于 `src/cli.rs` 接入后统一复跑）
 
 **Full-suite trigger:** `N/A（family child；由 WC-11R 统一 T-2）`
 **Dependencies:** `WC-11s`（Go 且按用户 2026-11-30 指令经 Codex PASS 达 `locally-accepted`；`WC-10` 经 `WC-13`、`WC-11s` 传递满足）, `DEP-WC-05`（`COMPATIBILITY.md` 家族窗口自本卡开工前取得，持有至 `WC-11R`）, `DEP-WC-07`（`src/cli.rs` 短期独占窗口已授予并记录 `W0`）, `DEP-WC-08`（后端 `cf` 推送冻结窗口已授予）

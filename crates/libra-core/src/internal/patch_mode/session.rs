@@ -6,9 +6,10 @@ use std::{
 };
 
 use super::{
+    apply::PatchApplyMode,
     edit::{
-        CANNOT_EDIT, EDIT_RETRY_PROMPT, EditedHunk, edited_hunk_applies, format_edit_buffer,
-        is_editable, parse_edited_buffer, run_editor,
+        CANNOT_EDIT, EDIT_RETRY_PROMPT, EditedHunk, edited_hunk_applies_with_mode,
+        format_edit_buffer, is_editable, parse_edited_buffer, run_editor,
     },
     model::{FileDiff, HunkUse},
 };
@@ -31,6 +32,16 @@ pub enum PatchSessionKind {
     ApplyToIndex,
     DiscardWorktree,
     ApplyToWorktree,
+}
+
+impl PatchSessionKind {
+    pub const fn apply_mode(self) -> PatchApplyMode {
+        match self {
+            Self::Stage | Self::ApplyToWorktree => PatchApplyMode::Stage,
+            Self::Unstage | Self::DiscardWorktree => PatchApplyMode::ResetHead,
+            Self::ApplyToIndex => PatchApplyMode::ResetNotHead,
+        }
+    }
 }
 
 impl StagePrompt {
@@ -683,9 +694,14 @@ where
             }
             Ok(EditedHunk::Hunk(edited)) => {
                 let applies = match options.index_blobs.get(file_i) {
-                    Some(bytes) => {
-                        edited_hunk_applies(&files[file_i], hunk_idx, &edited, bytes).is_ok()
-                    }
+                    Some(bytes) => edited_hunk_applies_with_mode(
+                        &files[file_i],
+                        hunk_idx,
+                        &edited,
+                        bytes,
+                        options.kind.apply_mode(),
+                    )
+                    .is_ok(),
                     None => true,
                 };
                 if applies {

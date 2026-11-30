@@ -13,10 +13,9 @@
 use std::{fs, io::Write};
 
 use libra::{
-    internal::{ai::automation::AutomationHistory, db::get_db_conn_instance},
+    internal::ai::automation::AutomationHistory,
     utils::{error::StableErrorCode, output::OutputConfig},
 };
-use sea_orm::{ConnectionTrait, Statement};
 
 use super::*;
 
@@ -420,20 +419,24 @@ async fn test_add_reports_marker_registration_failure_without_panicking() {
     .await
     .expect("a normal retry should stage and re-register the existing blob");
     libra::utils::client_storage::ClientStorage::wait_for_background_tasks();
-    let conn = get_db_conn_instance().await;
-    let row = conn
-        .query_one_raw(Statement::from_string(
-            conn.get_database_backend(),
-            "SELECT COUNT(*) AS n FROM object_index WHERE o_type = 'blob' AND o_size = 7"
-                .to_string(),
-        ))
+    let repo_id = libra::internal::config::ConfigKv::get("libra.repoid")
         .await
-        .expect("query retried blob index row")
-        .expect("count query should return one row");
+        .ok()
+        .flatten()
+        .map(|entry| entry.value)
+        .unwrap_or_else(|| "unknown-repo".to_string());
+    let store = libra::storage::runtime::open_git_store_read_only(&test_dir.path().join(".libra"))
+        .await
+        .expect("open git store for retried blob index row");
+    let matching_count = store
+        .list_object_index_by_repo(&repo_id, None)
+        .await
+        .expect("query retried blob index rows")
+        .into_iter()
+        .filter(|record| record.o_type == "blob" && record.o_size == 7)
+        .count();
     assert_eq!(
-        row.try_get_by::<i64, _>("n")
-            .expect("decode retried blob count"),
-        1,
+        matching_count, 1,
         "retry staged the existing blob without restoring its cloud index row"
     );
 }
@@ -483,8 +486,13 @@ async fn test_add_dispatches_vcs_automation_history() {
     .await
     .unwrap();
 
-    let db = get_db_conn_instance().await;
-    let rows = AutomationHistory::list_recent(&db, 10).await.unwrap();
+    let store =
+        libra::storage::runtime::open_git_state_store_read_only(&test_dir.path().join(".libra"))
+            .await
+            .unwrap();
+    let rows = AutomationHistory::list_recent_with_store(store.as_ref(), 10)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].rule_id, "index_summary");
     assert_eq!(rows[0].trigger_kind, "vcs");
@@ -536,8 +544,13 @@ async fn test_add_dry_run_does_not_dispatch_vcs_automation_history() {
     .await
     .unwrap();
 
-    let db = get_db_conn_instance().await;
-    let rows = AutomationHistory::list_recent(&db, 10).await.unwrap();
+    let store =
+        libra::storage::runtime::open_git_state_store_read_only(&test_dir.path().join(".libra"))
+            .await
+            .unwrap();
+    let rows = AutomationHistory::list_recent_with_store(store.as_ref(), 10)
+        .await
+        .unwrap();
     assert!(rows.is_empty());
 }
 
@@ -3224,8 +3237,13 @@ async fn test_add_ignored_dispatch_before_exit_one() {
     .expect_err("mixed ignored add must return the silent exit-1 error");
     assert_eq!(error.exit_code(), 1, "{error}");
 
-    let db = get_db_conn_instance().await;
-    let rows = AutomationHistory::list_recent(&db, 10).await.unwrap();
+    let store =
+        libra::storage::runtime::open_git_state_store_read_only(&test_dir.path().join(".libra"))
+            .await
+            .unwrap();
+    let rows = AutomationHistory::list_recent_with_store(store.as_ref(), 10)
+        .await
+        .unwrap();
     assert!(
         rows.iter().any(|row| row.rule_id == "index_summary"),
         "POST_ADD must be dispatched before the non-zero return: {rows:?}"
@@ -5610,10 +5628,7 @@ fn test_add_sparse_chmod_opt_out_tc0052() {
 fn add_replays_object_index_markers_in_batches() {
     let repo = tempfile::tempdir().unwrap();
     let p = repo.path();
-    assert_cli_success(
-        &run_libra_command_with_env(&["init"], p, &[("LIBRA_STORAGE_BACKEND", "sqlite")]),
-        "init sqlite",
-    );
+    assert_cli_success(&run_libra_command(&["init"], p), "init repo");
     configure_identity_via_cli(p);
     for index in 0..200 {
         std::fs::write(p.join(format!("f{index}.txt")), format!("{index}\n")).unwrap();

@@ -2341,7 +2341,6 @@ pub(crate) fn cloud_backup_required_keys(skip_r2: bool) -> &'static [&'static st
 
 /// Configuration completeness of the 7 required cloud backup keys (`D1` + `R2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by I1063-01 in src/cli.rs.
 pub(crate) enum CloudBackupConfiguration {
     /// All 7 required keys resolve to non-empty values.
     Configured,
@@ -2388,7 +2387,6 @@ where
 ///
 /// Never mutates config, never emits or returns key values, and maps any local
 /// DB path or config resolution error to [`CloudBackupConfiguration::Unknown`].
-#[allow(dead_code)] // Consumed by I1063-01 in src/cli.rs.
 pub(crate) async fn cloud_backup_configuration() -> CloudBackupConfiguration {
     probe_cloud_backup_configuration_with(cloud_local_db_path(), |key, db_path| async move {
         resolve_cloud_env(key, Some(&db_path)).await
@@ -3669,6 +3667,7 @@ mod tests {
     /// plan-20261116 FIX-CQ-02: restoring into a split repository writes the
     /// catalog rows into `capture.db` and the traces ref into `libra.db`;
     /// `libra.db` gains no `agent_*` table.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn cloud_restore_writes_a_split_catalog_into_the_capture_database() {
@@ -4090,9 +4089,11 @@ mod tests {
     }
 
     /// Pre-GK-01 D1 `agent_kind` CHECK: the original seven kinds, no `grok`.
+    #[cfg(feature = "storage-sqlite")]
     const PRE_GROK_KINDS: &str =
         "'claude_code', 'cursor', 'codex', 'gemini', 'opencode', 'copilot', 'factory_ai'";
 
+    #[cfg(feature = "storage-sqlite")]
     async fn insert_local_capture_session(kind: &str) {
         use sea_orm::Statement;
 
@@ -4110,6 +4111,7 @@ mod tests {
         .expect("insert local capture session");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn remote_table_present(
         mock: &crate::utils::d1_client::test_support::MockD1,
         table: &str,
@@ -4132,11 +4134,13 @@ mod tests {
 
     /// Index one local object as not yet synced, so a sync that got past the
     /// probe would upload it to R2.
+    #[cfg(feature = "storage-sqlite")]
     async fn insert_unsynced_local_object() {
         index_local_object(b"pi-18 unsynced object\n").await;
     }
 
     /// Store `data` as a local blob and index it as not yet synced.
+    #[cfg(feature = "storage-sqlite")]
     async fn index_local_object(data: &[u8]) -> ObjectHash {
         use crate::internal::model::object_index;
 
@@ -4162,6 +4166,7 @@ mod tests {
         hash
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn r2_object_count(store: &InMemory) -> usize {
         use futures::TryStreamExt;
         use object_store::ObjectStore;
@@ -4177,6 +4182,7 @@ mod tests {
     /// Run a sync against `mock` that must be refused by the PI-18 probe, and
     /// assert that D1 saw exactly the `sqlite_master` probes of
     /// `probed_tables`, in order, and that nothing reached R2.
+    #[cfg(feature = "storage-sqlite")]
     async fn assert_sync_refused_before_remote_write(
         mock: &crate::utils::d1_client::test_support::MockD1,
         probed_tables: &[&str],
@@ -4231,6 +4237,7 @@ mod tests {
         detail
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn assert_pre_grok_table_refuses_local_grok(table: &str) {
         let _repo = enter_isolated_libra_repo().await;
         insert_local_capture_session("grok").await;
@@ -4255,12 +4262,14 @@ mod tests {
         assert!(detail.contains("grok"), "{detail}");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn d1_effective_kind_check_refuses_grok_on_pre_gk01_agent_session() {
         assert_pre_grok_table_refuses_local_grok("agent_session").await;
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn d1_effective_kind_check_refuses_grok_on_pre_gk01_capture_session_v2() {
@@ -4334,6 +4343,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn d1_effective_kind_check_fails_closed_without_local_sessions() {
@@ -4357,6 +4367,7 @@ mod tests {
         assert!(detail.contains("could not be read"), "{detail}");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn d1_effective_kind_check_fails_closed_on_failed_check_read() {
@@ -4396,6 +4407,7 @@ mod tests {
             .expect("a CHECK that already lists every local kind must not refuse");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn d1_effective_kind_check_force_backfill_covers_local_object_index() {
@@ -4485,6 +4497,7 @@ mod tests {
         assert!(r2_object_count(&r2).await >= expected.len());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn incomplete_cloud_index_roundtrips_both_ref_histories() {
@@ -4660,6 +4673,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn cloud_coverage_rechecks_a_ref_pruned_during_backfill() {
@@ -4718,6 +4732,7 @@ mod tests {
 
     // ---- PI-09: frozen snapshot spool --------------------------------------
 
+    #[cfg(feature = "storage-sqlite")]
     async fn insert_branch_ref(name: &str) {
         use crate::internal::model::reference::{self, ConfigKind};
 
@@ -4734,6 +4749,7 @@ mod tests {
         .expect("insert local ref");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn local_is_synced(hash: &ObjectHash) -> i32 {
         use crate::internal::model::object_index;
 
@@ -4785,6 +4801,7 @@ mod tests {
     }
 
     /// Hook that records the run directory and then runs `extra`.
+    #[cfg(feature = "storage-sqlite")]
     fn recording_hook(
         seen: Arc<std::sync::Mutex<Vec<PathBuf>>>,
         extra: impl Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
@@ -4797,6 +4814,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_excludes_writes_after_the_freeze() {
@@ -4878,6 +4896,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_uses_a_unique_run_dir_under_snapshots() {
@@ -4914,6 +4933,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     #[tokio::test]
     #[serial(cwd, env)]
@@ -5184,6 +5204,7 @@ mod tests {
         assert_eq!(r2_object_count(&r2).await, 0);
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     #[tokio::test]
     #[serial(cwd, env)]
@@ -5291,6 +5312,7 @@ mod tests {
         assert_eq!(r2_object_count(&r2).await, 0);
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_writes_owner_marker() {
@@ -5330,6 +5352,7 @@ mod tests {
         assert!(!marker.host.is_empty(), "{marker:?}");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_is_released_on_success_and_failure() {
@@ -5484,6 +5507,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_write_failure_precedes_remote_side_effects() {
@@ -5518,6 +5542,7 @@ mod tests {
         assert!(spool_runs().is_empty(), "the failed spool is released");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_marks_only_frozen_identities() {
@@ -5573,6 +5598,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_leaves_failed_identities_unsynced() {
@@ -5641,16 +5667,19 @@ mod tests {
     }
 
     /// Progress that records spool warnings instead of printing them.
+    #[cfg(feature = "storage-sqlite")]
     struct RecordingSpoolProgress {
         notes: std::sync::Mutex<Vec<String>>,
     }
 
+    #[cfg(feature = "storage-sqlite")]
     impl CloudSyncProgress for RecordingSpoolProgress {
         fn on_spool_warning(&self, note: &str) {
             self.notes.lock().unwrap().push(note.to_string());
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_routes_its_warning_through_progress() {
@@ -5773,6 +5802,7 @@ mod tests {
         fs::remove_dir_all(&retained[0]).unwrap();
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_rejects_extra_or_unterminated_records() {
@@ -5839,6 +5869,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_warning_follows_each_output_mode() {
@@ -5940,6 +5971,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_cancelled_run_keeps_ndjson_clean() {
@@ -5996,6 +6028,7 @@ mod tests {
         fs::remove_dir_all(&runs[0]).unwrap();
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_failures_follow_each_output_mode() {
@@ -6085,6 +6118,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_freeze_does_not_block_other_writers() {
@@ -6160,6 +6194,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_ref_pages_do_not_block_other_writers() {
@@ -6263,6 +6298,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_ref_pages_stop_when_refs_keep_changing() {
@@ -6314,6 +6350,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn insert_ref_row(
         name: Option<&str>,
         kind: crate::internal::model::reference::ConfigKind,
@@ -6337,6 +6374,7 @@ mod tests {
     }
 
     /// The refs projection as the pre-PI-27 whole-collection path built it.
+    #[cfg(feature = "storage-sqlite")]
     async fn whole_reference_projection() -> Vec<u8> {
         use crate::internal::model::reference;
 
@@ -6349,6 +6387,7 @@ mod tests {
             .1
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn uploaded_metadata(r2: &Arc<InMemory>) -> Vec<u8> {
         RemoteStorage::new(r2.clone())
             .get_metadata()
@@ -6417,6 +6456,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no note names {path}: {notes:#?}"))
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_spool_owner_marker_is_valid_before_any_snapshot_data() {
@@ -6613,7 +6653,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_spool_owner_reports_every_kept_run() {
@@ -7139,6 +7179,7 @@ mod tests {
 
     /// An in-memory R2 that rejects uploads of objects or of `metadata.json`
     /// and counts each rejection, so a test can see the fault fired (PI-28).
+    #[cfg(feature = "storage-sqlite")]
     #[derive(Debug)]
     struct FailingR2 {
         inner: Arc<InMemory>,
@@ -7147,6 +7188,7 @@ mod tests {
         rejected: Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    #[cfg(feature = "storage-sqlite")]
     impl FailingR2 {
         fn rejects(&self, location: &object_store::path::Path) -> bool {
             let metadata = location.as_ref().ends_with("metadata.json");
@@ -7163,12 +7205,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     impl std::fmt::Display for FailingR2 {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("FailingR2")
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     fn injected_r2_failure() -> object_store::Error {
         object_store::Error::Generic {
             store: "failing-r2",
@@ -7176,6 +7220,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[async_trait::async_trait]
     impl object_store::ObjectStore for FailingR2 {
         async fn put_opts(
@@ -7248,6 +7293,7 @@ mod tests {
     /// The output configuration each mode resolves to from its command
     /// line, as `main` resolves it (`--json` alone also turns on NDJSON
     /// progress).
+    #[cfg(feature = "storage-sqlite")]
     fn report_modes() -> [(&'static str, OutputConfig); 4] {
         let resolve = |flags: &[&str]| {
             let argv: Vec<String> = std::iter::once("libra")
@@ -7268,6 +7314,7 @@ mod tests {
     /// Run a sync from the snapshot as `execute_safe` does in `mode`
     /// (renderer from `sync_progress_for`, decision from `conclude_sync`),
     /// capturing human and NDJSON progress.
+    #[cfg(feature = "storage-sqlite")]
     async fn drive_sync_in_mode(
         mode: &OutputConfig,
         mock: &crate::utils::d1_client::test_support::MockD1,
@@ -7305,6 +7352,7 @@ mod tests {
     /// Whether `text` announces success: a whole word "complete",
     /// "completed", "success", "succeeded" or "successful(ly)" ("incomplete"
     /// is not one).
+    #[cfg(feature = "storage-sqlite")]
     fn claims_success(text: &str) -> bool {
         text.to_lowercase()
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -7321,6 +7369,7 @@ mod tests {
             })
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_report_never_claims_success_on_failure() {
@@ -7477,6 +7526,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_report_announces_success_only_at_the_end() {
@@ -7529,6 +7579,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_reads_objects_page_by_page() {
@@ -7591,6 +7642,7 @@ mod tests {
         assert!(spool.finish().is_none());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_syncs_far_beyond_one_page() {
@@ -7634,6 +7686,7 @@ mod tests {
         assert_eq!(rows.len(), 40);
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_streams_refs_one_page_at_a_time() {
@@ -7702,6 +7755,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_metadata_matches_whole_serialization() {
@@ -7764,6 +7818,7 @@ mod tests {
         assert!(matches!(report.metadata, MetadataSyncOutcome::Skipped));
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_rewrites_ref_pages_on_retry() {
@@ -7866,6 +7921,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_retries_when_the_connection_is_replaced_during_ref_setup() {
@@ -7913,6 +7969,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_retries_when_the_connection_is_replaced_during_refs() {
@@ -7951,6 +8008,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_reports_a_marker_write_failure() {
@@ -7983,6 +8041,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_records_the_hash_only_after_upload() {
@@ -8040,6 +8099,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_rejects_a_changed_refs_spool() {
@@ -8089,6 +8149,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_refuses_refs_changed_before_upload() {
@@ -8172,6 +8233,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_retries_or_stops_when_rows_change() {
@@ -8273,6 +8335,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_keeps_a_row_promoted_after_the_freeze_unsynced() {
@@ -8310,6 +8373,7 @@ mod tests {
         assert_eq!(local_is_synced(&kept).await, 1);
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_retries_when_the_freeze_connection_is_replaced() {
@@ -8346,6 +8410,7 @@ mod tests {
         assert!(!attempts.contains(&3), "{attempts:?}");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_freezes_the_fallback_project_name() {
@@ -8389,6 +8454,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_config_read_failure_precedes_remote_side_effects() {
@@ -8414,6 +8480,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_reports_marker_and_read_failures() {
@@ -8496,11 +8563,14 @@ mod tests {
 
     // ---- PI-26: the agent-capture catalog in the frozen snapshot -----------
 
+    #[cfg(feature = "storage-sqlite")]
     const PI26_SESSION: &str = "pi26-session";
     /// What a note about a kept run directory says about its catalog file.
+    #[cfg(feature = "storage-sqlite")]
     const PI26_CATALOG_LISTING: &str = "catalog.json (agent-capture catalog: sessions, checkpoints, prune and import tombstones, the traces head, subagent claims, revisions and links, legacy Claude mirror rows)";
 
     /// Every loose object id under the repository's `objects` directory.
+    #[cfg(feature = "storage-sqlite")]
     fn loose_object_ids() -> std::collections::BTreeSet<String> {
         let mut ids = std::collections::BTreeSet::new();
         let objects = util::storage_path().join("objects");
@@ -8517,6 +8587,7 @@ mod tests {
     }
 
     /// Write the traces commit of checkpoint `checkpoint_id` over `tree`.
+    #[cfg(feature = "storage-sqlite")]
     fn write_traces_commit(
         tree: &str,
         parent: Option<ObjectHash>,
@@ -8547,6 +8618,7 @@ mod tests {
     }
 
     /// Index on `conn`, with `is_synced`, every loose object not in `before`.
+    #[cfg(feature = "storage-sqlite")]
     async fn index_loose_objects_since<C: sea_orm::ConnectionTrait>(
         conn: &C,
         repo_id: &str,
@@ -8587,6 +8659,7 @@ mod tests {
     /// (PI-26): its session and checkpoint rows, the traces ref at its
     /// commit, and every object it added indexed with `is_synced`. Returns
     /// the traces commit, the root tree and the indexed objects.
+    #[cfg(feature = "storage-sqlite")]
     async fn seed_agent_capture_checkpoint(is_synced: i32) -> (ObjectHash, String, Vec<String>) {
         use sea_orm::Statement;
 
@@ -8647,6 +8720,7 @@ mod tests {
         (commit, root, indexed)
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn insert_pi26_session<C: sea_orm::ConnectionTrait>(
         conn: &C,
         session_id: &str,
@@ -8665,6 +8739,7 @@ mod tests {
     }
 
     /// Run `sql` on a second connection, as another process would.
+    #[cfg(feature = "storage-sqlite")]
     async fn run_on_other_connection(sql: &str) {
         use sea_orm::ConnectionTrait;
 
@@ -8678,6 +8753,7 @@ mod tests {
 
     /// A second connection to the repository database with a 200 ms busy
     /// timeout, as another process would open one.
+    #[cfg(feature = "storage-sqlite")]
     async fn other_connection() -> sea_orm::DatabaseConnection {
         let db_path = util::storage_path().join(util::DATABASE);
         crate::internal::db::establish_connection_with_busy_timeout(
@@ -8689,6 +8765,7 @@ mod tests {
     }
 
     /// Hook that records the `catalog.json` each successful freeze wrote.
+    #[cfg(feature = "storage-sqlite")]
     fn catalog_recorder(
         seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         extra: impl Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
@@ -8702,6 +8779,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn remote_catalog(
         mock: &crate::utils::d1_client::test_support::MockD1,
         repo_id: &str,
@@ -8728,6 +8806,7 @@ mod tests {
 
     /// No agent-capture catalog row, and no generation, reached D1 (its
     /// tables may exist).
+    #[cfg(feature = "storage-sqlite")]
     async fn assert_no_remote_catalog(
         label: &str,
         mock: &crate::utils::d1_client::test_support::MockD1,
@@ -8759,6 +8838,7 @@ mod tests {
     }
 
     /// The live catalog as a sync would freeze it.
+    #[cfg(feature = "storage-sqlite")]
     async fn frozen_catalog(
         conn: &sea_orm::DatabaseConnection,
     ) -> Box<super::agent_capture::FrozenAgentCaptureCatalog> {
@@ -8768,6 +8848,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     fn refused_with(label: &str, report: &CloudSyncReport, expected: &str) {
         match &report.agent_capture {
             AgentCaptureSyncOutcome::Failed { error } => {
@@ -8778,6 +8859,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_is_frozen_in_the_same_view() {
@@ -8913,6 +8995,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_pages_do_not_block_other_writers() {
@@ -8979,6 +9062,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_never_publishes_erased_or_changed_rows() {
@@ -9024,6 +9108,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_excludes_uncommitted_trace_intents() {
@@ -9173,6 +9258,7 @@ mod tests {
         assert_no_remote_catalog("committed after the freeze", &mock).await;
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_publishes_only_after_every_check() {
@@ -9250,6 +9336,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_kept_runs_list_their_catalog_file() {
@@ -9363,6 +9450,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_rechecks_the_generation_before_publishing() {
@@ -9408,23 +9496,27 @@ mod tests {
 
     /// R2 that runs `hook` once, at the first object read that is neither a
     /// HEAD nor the metadata JSON (PI-26).
+    #[cfg(feature = "storage-sqlite")]
     struct ObjectReadHookR2 {
         inner: Arc<InMemory>,
         hook: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
     }
 
+    #[cfg(feature = "storage-sqlite")]
     impl std::fmt::Debug for ObjectReadHookR2 {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("ObjectReadHookR2")
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     impl std::fmt::Display for ObjectReadHookR2 {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("ObjectReadHookR2")
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[async_trait::async_trait]
     impl object_store::ObjectStore for ObjectReadHookR2 {
         async fn put_opts(
@@ -9496,6 +9588,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_pages_every_table_by_key() {
@@ -9665,6 +9758,7 @@ mod tests {
         assert!(frozen.claude_legacy_rows.is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_recheck_reads_one_consistent_view() {
@@ -9733,6 +9827,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_spools_only_the_cloud_projection() {
@@ -10207,6 +10302,7 @@ mod tests {
     /// `remote = NULL` does not match existing rows, so the restore must use
     /// `IS NULL` and update the existing HEAD/branch rows instead of inserting
     /// duplicates that leave HEAD pointing at the init-time repository state.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_metadata_updates_existing_null_remote_references() {
@@ -10268,6 +10364,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_metadata_never_moves_generation_fenced_traces_ref() {
@@ -10334,6 +10431,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_metadata_reinstates_legacy_traces_ref_without_a_generation() {
@@ -11005,6 +11103,7 @@ mod tests {
     /// `RAISE(ABORT)` instead of quietly declining rows the user already
     /// erased. Both the session and its checkpoints must be dropped, and
     /// everything else must still restore.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_skips_locally_tombstoned_sessions_and_their_checkpoints() {
@@ -11105,6 +11204,7 @@ mod tests {
     /// Codex Q5 fixture: a fresh restore inserts both sessions and
     /// checkpoints into the local catalog. Smoke-tests the happy path
     /// without spinning up a D1 client.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_inserts_fresh_rows() {
@@ -11163,6 +11263,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_rejects_locally_pruned_remote_checkpoint() {
@@ -11282,6 +11383,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_round_trips_subagent_companion_relations() {
@@ -11374,6 +11476,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_subagent_revision_conflict_rolls_back_claim_advance_atomically() {
@@ -12001,6 +12104,7 @@ mod tests {
         assert!(error.to_string().contains("aggregate"));
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn agent_capture_snapshot_never_publishes_catalog_beyond_object_generation() {
@@ -12098,6 +12202,7 @@ mod tests {
     /// with the same `(agent_kind, provider_session_id)` MUST update the
     /// existing row in place rather than inserting a duplicate or erroring
     /// on the unique index (`idx_agent_session_provider`).
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_upserts_existing_session_on_conflict() {
@@ -12165,6 +12270,7 @@ mod tests {
 
     /// Immutable checkpoint fields never change merely because a remote row
     /// carries a generation number.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_rejects_immutable_checkpoint_conflict() {
@@ -12215,6 +12321,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_applies_newer_checkpoint_prune_rewrite() {
@@ -12276,6 +12383,7 @@ mod tests {
     /// A row-level failure must roll back the entire local restore generation;
     /// otherwise claims/checkpoints from a partially applied remote snapshot
     /// can become visible together with stale local companions.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_partial_failure_returns_err() {
@@ -12375,6 +12483,7 @@ mod tests {
     /// must take the warning-and-bail path rather than proceed to insert
     /// rows into a half-built catalogue. This test simulates that
     /// scenario by dropping the checkpoint table after init.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_warns_when_checkpoint_table_missing() {
@@ -12475,6 +12584,7 @@ mod tests {
     ///    `run_cloud_sync_with_clients(..., force: true)` uploads and lets us
     ///    independently read back object_index from new D1, objects from new R2,
     ///    and refs metadata from new R2.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn managed_to_new_self_managed_target_restores_refs() {

@@ -743,7 +743,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`crates/libra-core/src/internal/config.rs` 新增 `read_cascaded_config_values_strict`（system → global → local，同层写入序，全局/本地严格失败）；`src/command/format_patch.rs` 接入多值 `format.headers`、仅移除控制字符的 `strip_header_control_chars`（保留连续空格）及 `To:`/`Cc:` 折叠；AC1–AC8 全过：`libra-core --lib` 2/2、`format_headers_and_add_header` 1/1、完整 `format_patch_test` 383/383、compat 14/14 + 1/1；strict Clippy 与 rustfmt 通过。`COMPATIBILITY.md`、`../libra-backend` 网站同步、`tests/SERIAL_REGISTRY.tsv` 与 `plan-status.md` 交由协调者统一合入。）
 
 **Description:** 在 `src/internal/config.rs` 新增按 Git 顺序（system → global → local，同层按写入顺序）返回同一键全部值的严格级联读取 helper（`read_format_config` 只返回首个值，不能满足多值键），并在 `resolve_format_config` 用它读取多值 `format.headers`，原样插入每封邮件头区（带尾随换行的取值不产生空行，同名 `To:`/`Cc:` 按 Git 折叠为逗号结尾的头加缩进续行，续行缩进以 Git 黄金值为准，现行 `fold_addresses` 为四个空格）；取值统一按「移除 CR/LF 及其它控制字符后成功输出」处理以防头注入（只移除控制字符、保留普通空白，不得复用会折叠连续空白的 `sanitize_header_value`）。`--add-header`/`--no-add-header` 由自本卡拆出的 `FPG-44` 承接，`format.to`/`format.cc` 与 `--to`/`--no-to` 顺序由 `FPG-37` 承接。 与 Git 的有意差异（GC-03/GC-07）：Git 原样输出含 CR/LF 的头值，本计划移除控制字符，须在 `COMPATIBILITY.md:224` 与命令文档注明。 本卡命令夹具均为两补丁系列（`-2 --stdout`），#883 要求每封邮件都带这些头，映射中的规范头区比较均按「验证执行协议」第 3 项对各封补丁邮件拼接后比较。 AC3、AC5、AC6 的夹具只含非 `To:`/`Cc:` 的附加头，AC1、AC2、AC4 的夹具只含 `To:`/`Cc:` 值且 `To:` 先于 `Cc:` 写入（`To:`/`Cc:` 与其它附加头的相对顺序由 `FPG-57` AC6 验收）。
 
@@ -761,15 +761,15 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：`format.headers` 依次 `--add` 两值 `To: R E Cipient <rcipient@example.com>`、`Cc: S E Cipient <scipient@example.com>` 时插入 `To:` 头（t4014#12/#13）。
-- [ ] AC2：同一夹具插入 `Cc:` 头（t4014#12/#13）。
-- [ ] AC3：`format.headers` 取值带尾随换行时不产生空行。
-- [ ] AC4：`format.headers` 含两个 `To:` 值时折叠为一个逗号结尾的头加Git 风格缩进续行（t4014#14）。
-- [ ] AC5：`format.headers` 值含 `\r\n` 注入（如 `X-A: 1\r\nBcc: evil@example.com`）时不产生独立头行。
-- [ ] AC6：含连续空格的合法 `format.headers` 值（如 `X-Note: a  b`）原样保留。
-- [ ] AC7：级联多值 helper 按 system → global → local、同层按写入顺序返回同一键全部值（隔离的 `LIBRA_CONFIG_SYSTEM_DB`/`LIBRA_CONFIG_GLOBAL_DB` 与仓库库：system 写 `s1`；global 依次写 `g2`、`g1`；local 依次写 `l2`、`l1`，同层写入顺序与字典序相反，GC-13）。
-- [ ] AC8：全局层配置库不可读时 helper 严格失败而非静默跳过（隔离的全局库路径指向目录；系统层沿用 `read_cascaded_config_value_strict` 对系统库读失败即跳过的既有契约）。
-- [ ] ER-06/ER-06a 同卡强制门：按「文档与网站验收命令」逐文件交付并验收 `Docs and compatibility impact` 所列 5 个文件——发布前段第 1–5 步是本卡 `locally-accepted` 的前置，发布后段第 6–8 步是 `remote-pending → complete` 的后置门（不计入卡特有 AC 分子）。
+- [x] AC1：`format.headers` 依次 `--add` 两值 `To: R E Cipient <rcipient@example.com>`、`Cc: S E Cipient <scipient@example.com>` 时插入 `To:` 头（t4014#12/#13）。
+- [x] AC2：同一夹具插入 `Cc:` 头（t4014#12/#13）。
+- [x] AC3：`format.headers` 取值带尾随换行时不产生空行。
+- [x] AC4：`format.headers` 含两个 `To:` 值时折叠为一个逗号结尾的头加Git 风格缩进续行（t4014#14）。
+- [x] AC5：`format.headers` 值含 `\r\n` 注入（如 `X-A: 1\r\nBcc: evil@example.com`）时不产生独立头行。
+- [x] AC6：含连续空格的合法 `format.headers` 值（如 `X-Note: a  b`）原样保留。
+- [x] AC7：级联多值 helper 按 system → global → local、同层按写入顺序返回同一键全部值（隔离的 `LIBRA_CONFIG_SYSTEM_DB`/`LIBRA_CONFIG_GLOBAL_DB` 与仓库库：system 写 `s1`；global 依次写 `g2`、`g1`；local 依次写 `l2`、`l1`，同层写入顺序与字典序相反，GC-13）。
+- [x] AC8：全局层配置库不可读时 helper 严格失败而非静默跳过（隔离的全局库路径指向目录；系统层沿用 `read_cascaded_config_value_strict` 对系统库读失败即跳过的既有契约）。
+- [ ] ER-06/ER-06a 同卡强制门：仓库侧 EN/zh-CN/开发文档已交付；`COMPATIBILITY.md` 与 `../libra-backend` 网站同步及发布后段第 6–8 步交由协调者统一验收（不计入卡特有 AC 分子）。
 
 **AC → 断言映射:**（口径见「验证执行协议」第 3–5 项；未另写的前后状态适用第 4 项默认前后状态契约）
 
@@ -787,9 +787,9 @@
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::format_headers_and_add_header)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::format_headers_and_add_header`；证明 AC1–AC6）
-- [ ] `source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(=internal::config::tests::cascaded_values_strict_preserves_layer_order)'`（`(new)`；具名验收门，期望集合 N=1：`internal::config::tests::cascaded_values_strict_preserves_layer_order`（lib）；证明 AC7）
-- [ ] `source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(=internal::config::tests::cascaded_values_strict_reports_read_failure)'`（`(new)`；具名验收门，期望集合 N=1：`internal::config::tests::cascaded_values_strict_reports_read_failure`（lib）；证明 AC8）
+- [x] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::format_headers_and_add_header)'`（2026-11-30：1/1 PASS；完整 `format_patch_test` 383/383 PASS，compat 14/14 + 1/1 PASS）
+- [x] `source .env.test && cargo nextest run -p libra-core --lib --no-tests=fail -E 'test(=internal::config::tests::cascaded_values_strict_preserves_layer_order)'`（2026-11-30：1/1 PASS；WSM-02B 后位于 `libra-core`）
+- [x] `source .env.test && cargo nextest run -p libra-core --lib --no-tests=fail -E 'test(=internal::config::tests::cascaded_values_strict_reports_read_failure)'`（2026-11-30：1/1 PASS；WSM-02B 后位于 `libra-core`）
 
 **共享回归组（ER-04 A 组 focused 门；按「验证执行协议」第 2 项执行，不计入 `VER`，不作卡特有 AC 证据）：**
 

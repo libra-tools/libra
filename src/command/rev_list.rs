@@ -887,6 +887,11 @@ async fn unattributed_promisor_missing(
         }
     }
 
+    let shallow = crate::internal::shallow::ShallowSet::load().map_err(|error| {
+        CliError::fatal(error.to_string())
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_hint(error.hint())
+    })?;
     let mut seen_commits: HashSet<ObjectHash> = HashSet::new();
     let mut seen_trees: HashSet<ObjectHash> = HashSet::new();
     let mut tree_queue: VecDeque<ObjectHash> = VecDeque::new();
@@ -933,7 +938,7 @@ async fn unattributed_promisor_missing(
                 }
             }
         }
-        for parent in commit.parent_commit_ids {
+        for &parent in shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids) {
             if !seen_commits.contains(&parent) {
                 commit_queue.push_back(parent);
             }

@@ -1,17 +1,24 @@
 //! Tests for `hash-object`, covering Git-compatible blob hashing, stdin input,
 //! object writes, and structured output.
 
-use std::{fs, path::Path};
+use std::fs;
+#[cfg(feature = "storage-sqlite")]
+use std::path::Path;
 
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ConnectionTrait, Database, Statement};
 
+#[cfg(feature = "storage-sqlite")]
+use super::run_libra_command_with_stdin_and_env;
 use super::{
     assert_cli_success, init_repo_via_cli, parse_cli_error_stderr, parse_json_stdout,
     run_libra_command, run_libra_command_with_stdin,
 };
 
+#[cfg(feature = "storage-sqlite")]
 const OBJECT_INDEX_REJECTION_TRIGGER: &str = "test_reject_object_index_write";
 
+#[cfg(feature = "storage-sqlite")]
 async fn set_object_index_write_rejection(repo: &Path, enabled: bool) {
     let db_path = repo.join(".libra/libra.db");
     let conn = Database::connect(format!("sqlite://{}", db_path.display()))
@@ -220,16 +227,18 @@ async fn hash_object_write_persists_blob_for_cat_file() {
     assert_eq!(String::from_utf8_lossy(&pretty_output.stdout), "persist me");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn hash_object_write_retains_terminal_index_failure_for_next_command_repair() {
     let repo = tempfile::tempdir().expect("create temp repo");
     init_repo_via_cli(repo.path());
     set_object_index_write_rejection(repo.path(), true).await;
 
-    let output = run_libra_command_with_stdin(
+    let output = run_libra_command_with_stdin_and_env(
         &["hash-object", "--stdin", "-w", "--json"],
         repo.path(),
         "persist despite index failure",
+        &[("LIBRA_D1_ACCOUNT_ID", "test-account")],
     );
     assert_cli_success(
         &output,
@@ -282,13 +291,14 @@ async fn hash_object_write_retains_terminal_index_failure_for_next_command_repai
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn hash_object_pending_index_honors_exit_code_on_warning_and_keeps_success_payload() {
     let repo = tempfile::tempdir().expect("create temp repo");
     init_repo_via_cli(repo.path());
     set_object_index_write_rejection(repo.path(), true).await;
 
-    let output = run_libra_command_with_stdin(
+    let output = run_libra_command_with_stdin_and_env(
         &[
             "--json",
             "--exit-code-on-warning",
@@ -298,6 +308,7 @@ async fn hash_object_pending_index_honors_exit_code_on_warning_and_keeps_success
         ],
         repo.path(),
         "warning exit payload",
+        &[("LIBRA_D1_ACCOUNT_ID", "test-account")],
     );
     assert_eq!(output.status.code(), Some(9));
     assert_eq!(parse_json_stdout(&output)["ok"], true);
@@ -338,6 +349,7 @@ async fn hash_object_batch_prints_successes_before_later_failure() {
     assert_eq!(report.error_code, "LBR-IO-001");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn hash_object_partial_write_failure_still_reports_pending_index_repair() {
     let repo = tempfile::tempdir().expect("create temp repo");
@@ -345,10 +357,11 @@ async fn hash_object_partial_write_failure_still_reports_pending_index_repair() 
     fs::write(repo.path().join("first.txt"), b"first").expect("write fixture");
     set_object_index_write_rejection(repo.path(), true).await;
 
-    let output = run_libra_command_with_stdin(
+    let output = run_libra_command_with_stdin_and_env(
         &["hash-object", "-w", "first.txt", "missing.txt"],
         repo.path(),
         "",
+        &[("LIBRA_D1_ACCOUNT_ID", "test-account")],
     );
 
     assert_eq!(output.status.code(), Some(128));

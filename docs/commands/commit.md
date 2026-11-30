@@ -240,9 +240,12 @@ vault key or an imported key), even when `commit.gpgSign=false` or
 `vault.signing=false`. Signing fails if that key cannot be unlocked. Attached
 `-S<keyid>` and `--gpg-sign=<keyid>` pass `<keyid>`, while bare `-S` and
 `--gpg-sign` do not consume a following separated argument (so `-S <path>`
-leaves `<path>` as a positional pathspec). The optional key id is currently
-accepted while signing still uses the repository's default signing key. If
-combined with `--no-gpg-sign`, the last flag wins.
+leaves `<path>` as a positional pathspec). When `<keyid>` is given, Libra
+selects among the repository's existing signing keys (vault-generated key and
+ADR-VG-12 imported key) by full fingerprint or 16-hex long key id
+(case-insensitive); an unknown `<keyid>` fails closed with `LBR-AUTH-001`
+instead of falling back to the default key. If combined with `--no-gpg-sign`,
+the last flag wins.
 
 ### `--short`
 
@@ -406,9 +409,21 @@ removes leading/trailing blank lines, collapses consecutive empty lines into a
 single blank line, and keeps all comment lines), `strip` (same as `whitespace`,
 plus removes comment lines starting with `core.commentChar`, which defaults to
 `#`), `verbatim` (no cleanup), and `scissors` (whitespace cleanup plus
-truncation at the scissors line — the truncation only applies when the message
-is edited; on a non-editor `-m`/`-F` commit it behaves like `whitespace`, with
-no truncation).
+truncation at the `<commentChar> ------------------------ >8 ------------------------`
+cut-line — when an editor opens, Libra inserts the cut-line using `core.commentChar`,
+drops the cut-line and everything below it, and keeps comment lines above it; when no
+editor opens such as `-m`, `-F`, or `--no-edit` on `MERGE_MSG`/`SQUASH_MSG`, `scissors`
+degrades to `whitespace` and preserves the cut-line and lines below it).
+
+### Notes Rewrite on `--amend`
+
+After a successful `libra commit --amend`, Libra copies notes from the amended commit
+to the new commit when `notes.rewriteRef` is configured (unset by default) and
+`notes.rewrite.amend` is not `false` (defaults to `true`). Only refs under
+`refs/notes/` are accepted; any value outside `refs/notes/` is refused with the warning
+`Refusing to rewrite notes in <ref> (outside of refs/notes/)`. When the new commit
+already has a note in that ref, the existing and copied notes are combined using Git's
+default `concatenate` mode.
 
 When `--cleanup` is not given, the `commit.cleanup` config value is used as the
 default (config cascade: local repo, then global), falling back to `default`

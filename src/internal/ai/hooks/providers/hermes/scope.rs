@@ -519,6 +519,7 @@ mod tests {
         assert!(!format!("{decision:?}").contains("secret-thinking-body"));
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     async fn hermes_scope_admission_refusal_does_not_write_a_capture_row() {
         let repo = tempfile::tempdir().expect("repo");
@@ -549,6 +550,7 @@ mod tests {
         assert_eq!(before, 0);
     }
 
+    #[cfg(feature = "storage-sqlite")]
     fn capture_rows(repo: &Path) -> i64 {
         let db = repo.join(".libra").join("libra.db");
         let output = std::process::Command::new("python3")

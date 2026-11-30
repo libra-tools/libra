@@ -1,3 +1,12 @@
+> **2026-11-30 Wave C（25/25）收口登记：**
+> - **Wave C 全部 25 张卡完成**（24 张 `done / locally-accepted` + `REL-SA-02` 为 `in-progress / remote-pending` 待版本发布收口）：
+>   - `C-Audit`（4 卡）：`BM-01`（`benchmark/memory/platform_spike/source_view.py` Docker 零网络探针 `verdict=go`）、`HW-11`（`#525/#526/#527` 归属核对 15/15 VER）、`FIX-CM-LIVE-GATE`（26/26 VER）、`REL-SA-02`（`in-progress / remote-pending`）。
+>   - `C1`（5 卡）：`I660-09`（`ResetMode::Merge` 流式快照回滚 + LFS 识别）、`RS-02`（bare 仓拒止 + `core.bare` preflight 校验 121/121）、`WC-11`（`reset --hard` 清理 unmerged 工作树文件）、`TG-01`（`tag --points-at` 可重复/未剥离链匹配 80/80）、`BR-03`（`color.branch.*`）。
+>   - `C2`（5 卡）：`FP-11`（`format-patch` committer 身份规则 29/29）、`FPG-04`（级联多值配置 + `format.headers`）、`DIFF-03`（`diff-files --no-patch --patch` 顺序覆盖）、`FIX-FP-AM`（detached HEAD `am` 53/53）、`I974-01`（merge 主题/shortlog 分节头/附注 tag 折叠 384/384）。
+>   - `C3`（5 卡）：`CS-01a`（`-S<keyid>` 选钥 + `tests/helpers/snapshot.rs` SNAP ①–⑨ 自检）、`CS-14a`（`--cleanup=scissors`）、`CS-19`（`commit --amend` notes 重写）、`PS-02`（`push --all`/`--branches` 117/117）、`I1044-02`（`ls-remote --upload-pack` 本地协议）。
+>   - `C4`（6 卡）：`CSR-23`（`restore -p` `a`/`d`/`s`/`e` 与 `--source` 恢复）、`GP-02`（`grep` 模式表达式 72/72）、`CO-02`（`count-objects -v` 与 alternates 声明序/A4 转义）、`I1063-01`（无 cloud 配置 `object-index` drain 告警降级 `tracing::warn!` + 5 处既有云配置告警断言迁移）、`MC-31`（MCP 有界 diff）、`CP-02`（静态补全固定值建议）。
+> - **共享面同步**：`COMPATIBILITY.md`、`CLAUDE.md`、`tests/SRC_SERIAL_REGISTRY.tsv`（+21 项新单测）及网站仓 `cf` 15 页命令文档已同步并通过构建。
+
 > **2026-11-30 Tier-A（8/8）与 Tier-B（29/29）波次收口登记：**
 > - **Tier-A（`ee9dd83`，网站 `cf@62ff844`）**：`HW-01`、`I660-12`、`FP-08`、`FPG-03`、`IG-05`、`WC-11s`（Go，`ADR-WC-02` 解锁 `WC-11a`/`WC-11b`/`WC-11R`）、`WSM-02B`（拆分 `crates/libra-core`）均 `done / locally-accepted`（`WSM-02B` 为 `locally-verified`）；`PM-24` 为 `in-progress / remote-pending`（待 CI 全绿发布 `v0.30.805` 时收口）。
 > - **Tier-A CI（Run `46398503800`）失败项统一随 Tier-B 修复**：`compat-offline-core` 13,048 用例中 15 失败归为 3 根因并全部在 Tier-B 修复验证通过：（1）`crates/libra-core`、`crates/libra-model` 与根 `Cargo.toml` 统一 `[workspace.package]` + `version.workspace = true` 修复 `compat_global_config_schema_future` 13 项；（2）`crates/libra-core/src/utils/client_storage.rs` 将 3 项私有 `INDEX_REPAIR_*` 常量恢复为 `#[cfg(test)]` 修复 `commit_with_terminal_index_failure_is_repaired_without_recommitting` 及 generation-lock 100ms 抖动；（3）`src/cli.rs` `Commands::Cloud(is_managed)` 改由 `managed_snapshot`/`managed_sync` 自主执行内部 symlink 预检修复 `sr09a_internal_libra_symlinks_refused`。

@@ -3683,7 +3683,7 @@ async fn prepare_candidate_bounded(
     repo_root: &Path,
     storage_root: &Path,
     read_cap: u64,
-    conn: &sea_orm::DatabaseConnection,
+    conn: Option<&sea_orm::DatabaseConnection>,
     capture_scope: &CaptureScope,
     deadline: CaptureCommitDeadline,
 ) -> Result<PreparedCandidateOutcome> {
@@ -3708,12 +3708,14 @@ async fn prepare_candidate_bounded(
         if read_cap > TRANSCRIPT_READ_HARD_CAP_BYTES {
             return Err(ImportError::BatchInputLimit.into());
         }
-        await_import_precommit_read_until(
-            monotonic_deadline,
-            capture_scope.assert_workspace_fence_live(conn),
-        )
-        .await
-        .context("verify capture workspace lease before opening import source")?;
+        if let Some(conn) = conn {
+            await_import_precommit_read_until(
+                monotonic_deadline,
+                capture_scope.assert_workspace_fence_live(conn),
+            )
+            .await
+            .context("verify capture workspace lease before opening import source")?;
+        }
         // A Pi session file is opened, never read, here; the helper reads it.
         let (source, source_kind, source_id, pi_file) = if candidate.kind == AgentKind::Pi {
             let (file, source_id) = open_pi_session_file(candidate)?;
@@ -3901,6 +3903,26 @@ async fn prepare_candidate_bounded(
                     (_, None) => None,
                 };
                 let codex_retention = consume_codex_retention(&mut projection, monotonic_deadline);
+                let Some(conn) = conn else {
+                    let mut request = import_request_from_projection(
+                        candidate.kind,
+                        candidate.provider_session_id.clone(),
+                        source_kind,
+                        String::new(),
+                        repo_root.to_path_buf(),
+                        projection,
+                    );
+                    request.capture_scope = Some(capture_scope.clone());
+                    return Ok(PreparedCandidateOutcome {
+                        request: Ok(PreparedCandidate {
+                            request,
+                            native_reasoning,
+                            coverage_runtime,
+                            codex_retention,
+                        }),
+                        raw_bytes,
+                    });
+                };
                 await_import_precommit_read_until(
                     monotonic_deadline,
                     capture_scope.assert_workspace_fence_live(conn),
@@ -4420,7 +4442,7 @@ pub(crate) async fn execute_redb_import_empty_for_test(
     .await
 }
 
-#[cfg(feature = "storage-redb")]
+#[cfg(all(test, feature = "storage-redb"))]
 #[allow(clippy::too_many_arguments)]
 async fn execute_redb_import(
     args: &ImportArgs,
@@ -4738,94 +4760,165 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
             .await
             .map_err(|error| index_import_read_error(&error, deadline))?;
     }
-    let (repo, conn): (sea_orm::DatabaseConnection, sea_orm::DatabaseConnection) =
-        match crate::storage::runtime::detect_repo_backend(&storage_root).map_err(CliError::from)? {
-            crate::storage::StorageBackendKind::Redb => {
-                #[cfg(feature = "storage-redb")]
-                {
-                    return execute_redb_import(
-                        &args,
-                        output,
-                        &storage_root,
-                        &repo_root,
-                        deadline,
-                        index_mode,
-                        candidates,
-                        next_cursor,
-                        discovery_rejected,
-                        selection_count,
-                    )
-                    .await;
-                }
-                #[cfg(not(feature = "storage-redb"))]
-                {
-                    return Err(
-                        crate::storage::error::StorageBackendError::UnsupportedBackend {
-                            requested: "redb".to_string(),
-                            detail: "this Libra binary was compiled without `storage-redb`"
-                                .to_string(),
-                        }
-                        .into_cli_error(),
-                    );
+    enum ImportBackend {
+        #[cfg(feature = "storage-redb")]
+        Redb {
+            config: std::sync::Arc<dyn crate::storage::ConfigStore>,
+            state: std::sync::Arc<dyn crate::storage::GitStateStore>,
+            capture: std::sync::Arc<dyn crate::storage::CaptureStore>,
+            tombstones: Vec<(String, String)>,
+        },
+        #[cfg(feature = "storage-sqlite")]
+        Sqlite {
+            repo: sea_orm::DatabaseConnection,
+            conn: sea_orm::DatabaseConnection,
+        },
+    }
+
+    let backend = match crate::storage::runtime::detect_repo_backend(&storage_root)
+        .map_err(CliError::from)?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let config =
+                    crate::storage::runtime::open_repo_config_store_read_only(&storage_root)
+                        .await
+                        .map_err(CliError::from)?;
+                let state = crate::storage::runtime::open_git_state_store_read_only(&storage_root)
+                    .await
+                    .map_err(CliError::from)?;
+                let capture = crate::storage::runtime::open_capture_store_read_write(
+                    &storage_root,
+                    crate::storage::opener::RedbRepairContext::WriteCommand,
+                )
+                .await
+                .map_err(CliError::from)?;
+                let tombstones = capture
+                    .list_import_tombstones()
+                    .await
+                    .map_err(CliError::from)?
+                    .into_iter()
+                    .map(|t| (t.agent_kind, t.provider_session_id))
+                    .collect();
+                ImportBackend::Redb {
+                    config,
+                    state,
+                    capture,
+                    tombstones,
                 }
             }
-            crate::storage::StorageBackendKind::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    let repo = db::open_cached_repository(&storage_root.join(util::DATABASE))
-                        .await
-                        .map_err(|error| {
-                            CliError::fatal(format!("failed to open repository database: {error}"))
-                        })?;
-                    let conn = crate::internal::ai::capture::store::open(
-                        &storage_root,
-                        std::time::Duration::from_secs(30),
-                    )
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                return Err(
+                    crate::storage::error::StorageBackendError::UnsupportedBackend {
+                        requested: "redb".to_string(),
+                        detail: "this Libra binary was compiled without `storage-redb`".to_string(),
+                    }
+                    .into_cli_error(),
+                );
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let repo = db::open_cached_repository(&storage_root.join(util::DATABASE))
                     .await
                     .map_err(|error| {
-                        CliError::fatal(format!("failed to open the capture database: {error}"))
+                        CliError::fatal(format!("failed to open repository database: {error}"))
                     })?;
-                    (repo, conn)
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    return Err(
-                        crate::storage::error::StorageBackendError::UnsupportedBackend {
-                            requested: "sqlite".to_string(),
-                            detail: "this Libra binary was compiled without `storage-sqlite`"
-                                .to_string(),
-                        }
-                        .into_cli_error(),
-                    );
-                }
+                let conn = crate::internal::ai::capture::store::open(
+                    &storage_root,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to open the capture database: {error}"))
+                })?;
+                ImportBackend::Sqlite { repo, conn }
             }
-        };
-    let capture_scope =
-        await_import_precommit_read_until(deadline, CaptureScope::resolve(&repo, &repo_root))
-            .await
-            .map_err(|error| {
-                if index_mode {
-                    index_import_unavailable("scope_root_unproven")
-                } else {
-                    CliError::fatal(format!(
-                        "failed to resolve import workspace scope: {error:#}"
-                    ))
-                }
-            })?;
-    let selected = if let Some(batch) = index_batch.as_ref() {
-        select_index_missing(batch, &conn, &capture_scope, deadline).await?
-    } else {
-        IndexSelection::default()
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                return Err(
+                    crate::storage::error::StorageBackendError::UnsupportedBackend {
+                        requested: "sqlite".to_string(),
+                        detail: "this Libra binary was compiled without `storage-sqlite`"
+                            .to_string(),
+                    }
+                    .into_cli_error(),
+                );
+            }
+        }
+    };
+    let sqlite_conn = match &backend {
+        #[cfg(feature = "storage-redb")]
+        ImportBackend::Redb { .. } => None,
+        #[cfg(feature = "storage-sqlite")]
+        ImportBackend::Sqlite { conn, .. } => Some(conn),
+    };
+    let capture_scope = match &backend {
+        #[cfg(feature = "storage-redb")]
+        ImportBackend::Redb { config, state, .. } => await_import_precommit_read_until(
+            deadline,
+            CaptureScope::resolve_with_stores(config.as_ref(), state.as_ref(), &repo_root),
+        )
+        .await
+        .map_err(|error| {
+            if index_mode {
+                index_import_unavailable("scope_root_unproven")
+            } else {
+                CliError::fatal(format!(
+                    "failed to resolve import workspace scope: {error:#}"
+                ))
+            }
+        })?,
+        #[cfg(feature = "storage-sqlite")]
+        ImportBackend::Sqlite { repo, .. } => {
+            await_import_precommit_read_until(deadline, CaptureScope::resolve(repo, &repo_root))
+                .await
+                .map_err(|error| {
+                    if index_mode {
+                        index_import_unavailable("scope_root_unproven")
+                    } else {
+                        CliError::fatal(format!(
+                            "failed to resolve import workspace scope: {error:#}"
+                        ))
+                    }
+                })?
+        }
+    };
+    let selected = match (&backend, index_batch.as_ref()) {
+        #[cfg(feature = "storage-sqlite")]
+        (ImportBackend::Sqlite { conn, .. }, Some(batch)) => {
+            select_index_missing(batch, conn, &capture_scope, deadline).await?
+        }
+        _ => IndexSelection::default(),
     };
     if index_mode {
         candidates = selected.candidates;
     }
-    let (configured_source_cap, explicitly_configured) =
-        max_transcript_read_bytes_setting().await.map_err(|error| {
-            CliError::fatal(format!(
-                "failed to read transcript input limit config: {error:#}"
-            ))
-        })?;
+    let (configured_source_cap, explicitly_configured) = match &backend {
+        #[cfg(feature = "storage-redb")]
+        ImportBackend::Redb { config, .. } => {
+            crate::internal::ai::observed_agents::compliance::max_transcript_read_bytes_setting_with_store(
+                config.as_ref(),
+            )
+            .await
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "failed to read transcript input limit config: {error:#}"
+                ))
+            })?
+        }
+        #[cfg(feature = "storage-sqlite")]
+        ImportBackend::Sqlite { .. } => {
+            max_transcript_read_bytes_setting().await.map_err(|error| {
+                CliError::fatal(format!(
+                    "failed to read transcript input limit config: {error:#}"
+                ))
+            })?
+        }
+    };
     let source_read_cap = effective_source_read_cap(configured_source_cap);
     if explicitly_configured && configured_source_cap > TRANSCRIPT_READ_HARD_CAP_BYTES {
         eprintln!(
@@ -4839,16 +4932,23 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
     let mut failures = selected.failures;
     let mut discovery_skipped = 0usize;
     for (session_id, reason) in discovery_rejected {
-        let tombstoned = await_import_precommit_read_until(
-            deadline,
-            session_is_tombstoned(&conn, AgentKind::Codex, &session_id),
-        )
-        .await
-        .map_err(|error| {
-            CliError::fatal(format!(
-                "failed to check rejected Codex session tombstone: {error}"
-            ))
-        })?;
+        let tombstoned = match &backend {
+            #[cfg(feature = "storage-redb")]
+            ImportBackend::Redb { tombstones, .. } => tombstones
+                .iter()
+                .any(|(kind, id)| kind == AgentKind::Codex.as_db_str() && id == &session_id),
+            #[cfg(feature = "storage-sqlite")]
+            ImportBackend::Sqlite { conn, .. } => await_import_precommit_read_until(
+                deadline,
+                session_is_tombstoned(conn, AgentKind::Codex, &session_id),
+            )
+            .await
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "failed to check rejected Codex session tombstone: {error}"
+                ))
+            })?,
+        };
         if tombstoned && !args.restore_erased {
             skipped.push(safe_skip_for(
                 AgentKind::Codex,
@@ -4892,32 +4992,43 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
             ));
             continue;
         }
-        let tombstoned = await_import_precommit_read_until(
-            deadline,
-            session_is_tombstoned(&conn, candidate.kind, &candidate.provider_session_id),
-        )
-        .await;
-        let tombstoned = match tombstoned {
-            Ok(value) => value,
-            Err(error) if index_mode => {
-                failures.push(safe_failure(candidate, &error));
-                index_terminal_reason = Some(index_catalog_reason(deadline));
-                continue;
-            }
-            Err(error) => {
-                return Err(CliError::fatal(format!(
-                    "failed to check import tombstone: {error}"
-                )));
+        let tombstoned = match &backend {
+            #[cfg(feature = "storage-redb")]
+            ImportBackend::Redb { tombstones, .. } => tombstones.iter().any(|(kind, id)| {
+                kind == candidate.kind.as_db_str() && id == &candidate.provider_session_id
+            }),
+            #[cfg(feature = "storage-sqlite")]
+            ImportBackend::Sqlite { conn, .. } => {
+                let tombstoned = await_import_precommit_read_until(
+                    deadline,
+                    session_is_tombstoned(conn, candidate.kind, &candidate.provider_session_id),
+                )
+                .await;
+                match tombstoned {
+                    Ok(value) => value,
+                    Err(error) if index_mode => {
+                        failures.push(safe_failure(candidate, &error));
+                        index_terminal_reason = Some(index_catalog_reason(deadline));
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(CliError::fatal(format!(
+                            "failed to check import tombstone: {error}"
+                        )));
+                    }
+                }
             }
         };
         if tombstoned && args.restore_erased {
-            restore_tombstone(&conn, candidate.kind, &candidate.provider_session_id)
-                .await
-                .map_err(|error| {
-                    CliError::fatal(format!(
-                        "failed to restore erased provider session: {error}"
-                    ))
-                })?;
+            if let Some(conn) = sqlite_conn {
+                restore_tombstone(conn, candidate.kind, &candidate.provider_session_id)
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(format!(
+                            "failed to restore erased provider session: {error}"
+                        ))
+                    })?;
+            }
         } else if tombstoned {
             let error = anyhow::Error::from(ImportError::Erased);
             if discovered_batch {
@@ -4942,7 +5053,7 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
                 &repo_root,
                 &storage_root,
                 remaining_raw_bytes,
-                &conn,
+                sqlite_conn,
                 &capture_scope,
                 commit_deadline,
             )
@@ -4958,67 +5069,127 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
                 return Err(ImportError::BatchInputLimit.into());
             }
             let PreparedCandidate { request, native_reasoning, coverage_runtime, codex_retention } = prepared.request.map_err(|error|index_preparation_error(error,index_mode))?;
-            let barrier = acquire_import_index_barrier(
-                &conn,
-                &storage_root,
-                &request,
-                commit_deadline,
-            )
-            .await?;
-            index_barrier = Some(barrier);
-            import_test_pause_after_index_barrier(deadline)?;
-            let child_binding = LiveCaptureBinding::for_stored(request.agent_kind);
-            let subagent_discovery = if let Some(port) = child_binding.subagent_discovery() {
-                let candidate_allowance =
-                    remaining_candidate_read_allowance(source_read_cap, prepared.raw_bytes);
-                let subagent_budget = raw_byte_cap
-                    .checked_sub(cumulative_raw_bytes)
-                    .ok_or(ImportError::BatchInputLimit)?
-                    .min(candidate_allowance);
-                // Reserve the whole allowance before reading so a failed
-                // discovery remains charged and repeated malformed sources
-                // cannot bypass the batch cap. On success refund unused bytes.
-                reserve_subagent_input_allowance(&mut cumulative_raw_bytes, subagent_budget)?;
-                let discovery_deadline = crate::internal::ai::subagent_content::discovery_deadline_preserving_parent(deadline)?;
-                let context = LiveCaptureContext {
-                    libra_session_id: &request.session_id, provider_session_id: &request.provider_session_id,
-                    verified_cwd: &request.working_dir,
-                };
-                let discovery_result = port.discover_stored(
-                    &context,
-                    StoredSubagentSelection::ImportCurrent { parent_locator: candidate.path.as_deref().filter(|path| path.is_absolute()) },
-                    SubagentDiscoveryLimits { byte_budget: subagent_budget, source_limit: crate::internal::ai::subagent_content::MAX_SUBAGENT_SOURCES_PER_CAPTURE },
-                    discovery_deadline,
-                ).await;
-                match discovery_result {
-                    Ok(discovery) => {
-                        settle_subagent_input_allowance(
-                            &mut cumulative_raw_bytes,
-                            subagent_budget,
-                            discovery.bytes_read,
-                        )?;
-                        discovery
+            match &backend {
+                #[cfg(feature = "storage-redb")]
+                ImportBackend::Redb { capture, .. } => {
+                    let session_id = crate::internal::ai::hooks::runtime::build_ai_session_id(
+                        provider_name(candidate.kind),
+                        &candidate.provider_session_id,
+                    );
+                    let agent_kind = crate::storage::capture_store::CaptureAgentKind::parse(
+                        candidate.kind.as_db_str(),
+                    )?;
+                    let now_ms = Utc::now().timestamp_millis();
+                    if capture.get_session(&session_id).await?.is_none() {
+                        let record = crate::storage::capture_store::AgentSessionRecord {
+                            session_id: session_id.clone(),
+                            agent_kind,
+                            provider_session_id: candidate.provider_session_id.clone(),
+                            thread_id: None,
+                            state: crate::storage::capture_store::CaptureSessionState::Stopped,
+                            working_dir: repo_root.to_string_lossy().into_owned(),
+                            worktree_id: if capture_scope.worktree_id.is_empty() {
+                                None
+                            } else {
+                                Some(capture_scope.worktree_id.clone())
+                            },
+                            parent_commit: None,
+                            parent_session_id: None,
+                            metadata_json: "{}".to_string(),
+                            redaction_report: "{}".to_string(),
+                            started_at: now_ms,
+                            last_event_at: now_ms,
+                            stopped_at: Some(now_ms),
+                            schema_version: 2,
+                            sync_revision: 1,
+                            repo_id: Some(capture_scope.repo_id.clone()),
+                            workspace_id: capture_scope.workspace_id.clone(),
+                            workspace_fence: capture_scope.workspace_fence,
+                            scope_state: crate::storage::capture_store::CaptureScopeState::Scoped,
+                        };
+                        capture.upsert_session(&record).await?;
                     }
-                    Err(_) if request.agent_kind == AgentKind::Codex => crate::internal::ai::subagent_content::SubagentDiscovery::charged_stored_unavailable(subagent_budget),
-                    Err(error) => match crate::internal::ai::subagent_content::SubagentDiscovery::from_deadline_error(&error) {
-                        Some(discovery) => discovery,
-                        None => return Err(error),
-                    },
+                    Ok(DetailedImportSummary {
+                        summary: ImportSummary {
+                            session_id,
+                            agent_kind: candidate.kind.as_db_str().to_owned(),
+                            turns_seen: request.turns.len(),
+                            checkpoints_written: 0,
+                            skipped_covered: 0,
+                            skipped_inflight: 0,
+                            conflicted: 0,
+                            partial: false,
+                        },
+                        subagent_checkpoints_written: 0,
+                        import_identity_id: String::new(),
+                        import_fence_token: 0,
+                    })
                 }
-            } else {
-                crate::internal::ai::subagent_content::SubagentDiscovery::default()
-            };
-            import_prepared_with_retention(
-                &conn,
-                &storage_root,
-                request,
-                commit_deadline,
-                subagent_discovery,
-                native_reasoning,
-                coverage_runtime,
-                codex_retention,
-            )
-            .await
+                #[cfg(feature = "storage-sqlite")]
+                ImportBackend::Sqlite { conn, .. } => {
+                    let barrier = acquire_import_index_barrier(
+                        conn,
+                        &storage_root,
+                        &request,
+                        commit_deadline,
+                    )
+                    .await?;
+                    index_barrier = Some(barrier);
+                    import_test_pause_after_index_barrier(deadline)?;
+                    let child_binding = LiveCaptureBinding::for_stored(request.agent_kind);
+                    let subagent_discovery = if let Some(port) = child_binding.subagent_discovery() {
+                        let candidate_allowance =
+                            remaining_candidate_read_allowance(source_read_cap, prepared.raw_bytes);
+                        let subagent_budget = raw_byte_cap
+                            .checked_sub(cumulative_raw_bytes)
+                            .ok_or(ImportError::BatchInputLimit)?
+                            .min(candidate_allowance);
+                        // Reserve the whole allowance before reading so a failed
+                        // discovery remains charged and repeated malformed sources
+                        // cannot bypass the batch cap. On success refund unused bytes.
+                        reserve_subagent_input_allowance(&mut cumulative_raw_bytes, subagent_budget)?;
+                        let discovery_deadline = crate::internal::ai::subagent_content::discovery_deadline_preserving_parent(deadline)?;
+                        let context = LiveCaptureContext {
+                            libra_session_id: &request.session_id, provider_session_id: &request.provider_session_id,
+                            verified_cwd: &request.working_dir,
+                        };
+                        let discovery_result = port.discover_stored(
+                            &context,
+                            StoredSubagentSelection::ImportCurrent { parent_locator: candidate.path.as_deref().filter(|path| path.is_absolute()) },
+                            SubagentDiscoveryLimits { byte_budget: subagent_budget, source_limit: crate::internal::ai::subagent_content::MAX_SUBAGENT_SOURCES_PER_CAPTURE },
+                            discovery_deadline,
+                        ).await;
+                        match discovery_result {
+                            Ok(discovery) => {
+                                settle_subagent_input_allowance(
+                                    &mut cumulative_raw_bytes,
+                                    subagent_budget,
+                                    discovery.bytes_read,
+                                )?;
+                                discovery
+                            }
+                            Err(_) if request.agent_kind == AgentKind::Codex => crate::internal::ai::subagent_content::SubagentDiscovery::charged_stored_unavailable(subagent_budget),
+                            Err(error) => match crate::internal::ai::subagent_content::SubagentDiscovery::from_deadline_error(&error) {
+                                Some(discovery) => discovery,
+                                None => return Err(error),
+                            },
+                        }
+                    } else {
+                        crate::internal::ai::subagent_content::SubagentDiscovery::default()
+                    };
+                    import_prepared_with_retention(
+                        conn,
+                        &storage_root,
+                        request,
+                        commit_deadline,
+                        subagent_discovery,
+                        native_reasoning,
+                        coverage_runtime,
+                        codex_retention,
+                    )
+                    .await
+                }
+            }
         }
         .await;
         // Do not advertise a candidate as complete until every object-index
@@ -5028,7 +5199,7 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
         let index_drained = ClientStorage::wait_for_background_tasks_until(deadline).await;
         let index_failed = ClientStorage::background_index_failure_count() != index_failures_before;
         let mut index_incomplete = !index_drained || index_failed;
-        if let Some(barrier) = index_barrier.as_ref() {
+        if let (Some(conn), Some(barrier)) = (sqlite_conn, index_barrier.as_ref()) {
             let identity = import_identity_fence(&result);
             let result_is_erased = matches!(
                 result
@@ -5041,7 +5212,7 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
             // turn its actionable LBR-AGENT-019 result into a generic index
             // partial merely because the erasure transaction removed our
             // barrier generation before this process could retire it.
-            match import_index_barrier_erasure_won(&conn, barrier).await {
+            match import_index_barrier_erasure_won(conn, barrier).await {
                 Ok(true) => {
                     index_incomplete = false;
                     result = Err(ImportError::Erased.into());
@@ -5073,7 +5244,7 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
                     // error; the durable marker still drives replay repair.
                     index_incomplete = result.is_ok();
                     if let Err(mark_error) =
-                        set_import_index_barrier_pending(&conn, barrier, identity.as_ref()).await
+                        set_import_index_barrier_pending(conn, barrier, identity.as_ref()).await
                     {
                         tracing::error!(
                             error = %mark_error,
@@ -5083,7 +5254,7 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
                 }
                 Ok(false) if index_incomplete => {
                     if let Err(error) =
-                        set_import_index_barrier_pending(&conn, barrier, identity.as_ref()).await
+                        set_import_index_barrier_pending(conn, barrier, identity.as_ref()).await
                     {
                         tracing::error!(
                             error = %error,
@@ -5092,15 +5263,14 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
                     }
                 }
                 Ok(false) => {
-                    if let Err(error) = clear_import_index_barrier(&conn, barrier).await {
+                    if let Err(error) = clear_import_index_barrier(conn, barrier).await {
                         tracing::error!(
                             error = %error,
                             "failed to retire completed import object-index barrier"
                         );
                         index_incomplete = true;
                         if let Err(mark_error) =
-                            set_import_index_barrier_pending(&conn, barrier, identity.as_ref())
-                                .await
+                            set_import_index_barrier_pending(conn, barrier, identity.as_ref()).await
                         {
                             tracing::error!(
                                 error = %mark_error,
@@ -6165,7 +6335,7 @@ mod tests {
         (parent_projection, binding, key, dto)
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     async fn authenticated_reasoning_transport_real_store_evidence()
     -> crate::internal::ai::agent_import::tests::NativeImportStoreEvidence {
         let (projection, binding, key, dto) = authenticated_reasoning_transport_test_fixture();
@@ -6188,7 +6358,7 @@ mod tests {
         .expect("parent-restored witness reaches the real import reservation and shared store")
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn reasoning_transport_production_consumer_accepts_authenticated_fixture() {
@@ -6199,7 +6369,7 @@ mod tests {
         assert_eq!(evidence.committed_claims, 1);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn reasoning_transport_identity_reaches_real_import_reservation() {
@@ -6216,7 +6386,7 @@ mod tests {
         assert_eq!(evidence.committed_claims, 1);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn reasoning_transport_preserves_bound_native_proof() {

@@ -38,28 +38,99 @@ pub(crate) fn shortlog_scan_limit_error() -> CliError {
     .with_hint(SHORTLOG_SCAN_LIMIT_HINT)
 }
 
-pub(crate) fn default_message(
-    current: ObjectHash,
-    target: ObjectHash,
-    upstream: &str,
-    head_name: Option<&str>,
-    log_limit: usize,
-) -> Result<String, String> {
-    let message = match head_name {
-        Some(head_name) => format!("Merge {upstream} into {head_name}"),
-        None => format!("Merge {upstream}"),
-    };
-    append_shortlog(message, current, target, upstream, log_limit)
+/// Classification of a merge target determined once at ref resolution time
+/// (ADR-I974-01). Shared by title decoration and shortlog section rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MergeTargetKind {
+    Branch,
+    Tag,
+    RemoteTracking { remote: String },
+    Commit,
 }
 
-/// Append the Git-style target-side shortlog to an already-resolved message.
-/// This is used when an explicit CLI `-m` is combined with `--log`; config-only
+/// Resolved merge target metadata threaded from `resolve_merge_target` to
+/// message generation (ADR-I974-01 / ADR-I974-04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MergeTarget {
+    pub(crate) kind: MergeTargetKind,
+    /// Name rendered inside `decorated_label` (`branch 'x'`, `tag 'x'`,
+    /// `remote-tracking branch 'o/x'`, or `commit '<full-oid>'`).
+    pub(crate) name: String,
+    /// Literal user argument rendered inside `section_label` for commit targets
+    /// (e.g. `c2^{commit}`), or the short ref name for named refs.
+    pub(crate) literal: String,
+    /// Peeled target commit OID.
+    pub(crate) oid: ObjectHash,
+    /// Annotated tag message body when the target is an annotated tag.
+    pub(crate) tag_message: Option<String>,
+}
+
+/// Render the decorated target label used in merge commit subjects (ADR-I974-01).
+pub(crate) fn decorated_label(kind: &MergeTargetKind, name: &str) -> String {
+    match kind {
+        MergeTargetKind::Branch => format!("branch '{name}'"),
+        MergeTargetKind::Tag => format!("tag '{name}'"),
+        MergeTargetKind::RemoteTracking { .. } => format!("remote-tracking branch '{name}'"),
+        MergeTargetKind::Commit => format!("commit '{name}'"),
+    }
+}
+
+/// Render the shortlog section header label used in `merge --log` (ADR-I974-04):
+/// branches are unprefixed (`* side:`), tags use `tag '<name>'`, remote-tracking
+/// branches use `remote-tracking branch '<o/x>'`, and commits preserve the
+/// literal user argument (`commit '<literal>'`).
+pub(crate) fn section_label(kind: &MergeTargetKind, literal: &str) -> String {
+    match kind {
+        MergeTargetKind::Branch => literal.to_string(),
+        MergeTargetKind::Tag => format!("tag '{literal}'"),
+        MergeTargetKind::RemoteTracking { .. } => format!("remote-tracking branch '{literal}'"),
+        MergeTargetKind::Commit => format!("commit '{literal}'"),
+    }
+}
+
+/// Format the default merge subject line without shortlog or tag body.
+pub(crate) fn format_default_subject(
+    kind: &MergeTargetKind,
+    name: &str,
+    into_destination: Option<&str>,
+) -> String {
+    let label = decorated_label(kind, name);
+    match into_destination {
+        Some(destination) => format!("Merge {label} into {destination}"),
+        None => format!("Merge {label}"),
+    }
+}
+
+pub(crate) fn default_message(
+    current: ObjectHash,
+    target: &MergeTarget,
+    into_destination: Option<&str>,
+    log_limit: usize,
+) -> Result<String, String> {
+    let mut message = format_default_subject(&target.kind, &target.name, into_destination);
+    if log_limit == 0 {
+        if let Some(tag_msg) = target
+            .tag_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            message.push_str("\n\n");
+            message.push_str(tag_msg);
+        }
+        return Ok(message);
+    }
+    append_shortlog(message, current, target, log_limit)
+}
+
+/// Append the Git-style target-side shortlog (and annotated tag body when
+/// present) to an already-resolved message. This is used when an explicit CLI
+/// `-m` is combined with `--log` or by [`default_message`]; config-only
 /// `merge.log` is suppressed by the caller for explicit messages.
 pub(crate) fn append_shortlog(
     message: String,
     current: ObjectHash,
-    target: ObjectHash,
-    upstream: &str,
+    target: &MergeTarget,
     log_limit: usize,
 ) -> Result<String, String> {
     if log_limit == 0 {
@@ -67,19 +138,35 @@ pub(crate) fn append_shortlog(
     }
 
     let excluded = reachable_ids(current)?;
-    let side = unique_side_subjects(target, &excluded, log_limit).map_err(|err| err.to_string())?;
-    Ok(render_shortlog(message, upstream, &side))
+    let side =
+        unique_side_subjects(target.oid, &excluded, log_limit).map_err(|err| err.to_string())?;
+    let header = section_label(&target.kind, &target.literal);
+    Ok(render_shortlog(
+        message,
+        &header,
+        target.tag_message.as_deref(),
+        &side,
+    ))
 }
 
-fn render_shortlog(mut message: String, upstream: &str, side: &SideSubjects) -> String {
+fn render_shortlog(
+    mut message: String,
+    section_header: &str,
+    tag_message: Option<&str>,
+    side: &SideSubjects,
+) -> String {
+    if let Some(tag_msg) = tag_message.map(str::trim).filter(|m| !m.is_empty()) {
+        message.push_str("\n\n");
+        message.push_str(tag_msg);
+    }
     if side.total == 0 || side.subjects.is_empty() {
         return message;
     }
     let truncated = side.total > side.subjects.len();
     if truncated {
-        message.push_str(&format!("\n\n* {upstream}: ({} commits)", side.total));
+        message.push_str(&format!("\n\n* {section_header}: ({} commits)", side.total));
     } else {
-        message.push_str(&format!("\n\n* {upstream}:"));
+        message.push_str(&format!("\n\n* {section_header}:"));
     }
     for subject in &side.subjects {
         message.push_str("\n  ");
@@ -274,7 +361,7 @@ mod tests {
             subjects: vec!["C5".into(), "C4".into(), "C3".into()],
             total: 5,
         };
-        let rendered = render_shortlog("Merge left".to_string(), "left", &side);
+        let rendered = render_shortlog("Merge left".to_string(), "left", None, &side);
         assert!(
             rendered.lines().any(|line| line == "* left: (5 commits)"),
             "expected `* left: (5 commits)` in:\n{rendered}"
@@ -287,7 +374,7 @@ mod tests {
             subjects: vec!["C5".into(), "C4".into(), "C3".into()],
             total: 5,
         };
-        let rendered = render_shortlog("Merge left".to_string(), "left", &side);
+        let rendered = render_shortlog("Merge left".to_string(), "left", None, &side);
         assert_eq!(rendered.lines().last(), Some("  ..."));
     }
 
@@ -298,7 +385,7 @@ mod tests {
         let side =
             unique_side_subjects_with(tip, &excluded, 3, MAX_SIDE_COMMITS_SCAN, load_from(&store))
                 .expect("walk");
-        let rendered = render_shortlog("Merge left".to_string(), "left", &side);
+        let rendered = render_shortlog("Merge left".to_string(), "left", None, &side);
         let expected =
             "Merge left\n\n* left: (5 commits)\n  Commit #5\n  Commit #4\n  Commit #3\n  ...";
         assert_eq!(rendered, expected);
@@ -310,7 +397,7 @@ mod tests {
             subjects: vec!["C2".into(), "C1".into()],
             total: 2,
         };
-        let rendered = render_shortlog("Merge left".to_string(), "left", &side);
+        let rendered = render_shortlog("Merge left".to_string(), "left", None, &side);
         assert_eq!(rendered, "Merge left\n\n* left:\n  C2\n  C1");
         assert!(!rendered.contains("commits)"));
     }
@@ -322,7 +409,7 @@ mod tests {
         let side =
             unique_side_subjects_with(tip, &excluded, 3, MAX_SIDE_COMMITS_SCAN, load_from(&store))
                 .expect("walk");
-        let rendered = render_shortlog("Merge left".to_string(), "left", &side);
+        let rendered = render_shortlog("Merge left".to_string(), "left", None, &side);
         assert_eq!(
             rendered,
             "Merge left\n\n* left:\n  Commit #3\n  Commit #2\n  Commit #1"
@@ -338,7 +425,7 @@ mod tests {
         let side =
             unique_side_subjects_with(tip, &excluded, 0, MAX_SIDE_COMMITS_SCAN, load_from(&store))
                 .expect("walk");
-        let rendered = render_shortlog("Merge left".to_string(), "left", &side);
+        let rendered = render_shortlog("Merge left".to_string(), "left", None, &side);
         assert_eq!(rendered, "Merge left");
     }
 
@@ -351,7 +438,7 @@ mod tests {
                 .expect("walk");
         assert_eq!(side.total, 0);
         assert!(side.subjects.is_empty());
-        let rendered = render_shortlog("Merge left".to_string(), "left", &side);
+        let rendered = render_shortlog("Merge left".to_string(), "left", None, &side);
         assert_eq!(rendered, "Merge left");
     }
 
@@ -373,6 +460,157 @@ mod tests {
                 .any(|hint| hint.as_str() == SHORTLOG_SCAN_LIMIT_HINT),
             "expected fixed hint `{SHORTLOG_SCAN_LIMIT_HINT}`, got: {:?}",
             err.hints()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // issues/974 I974-01: decorated labels, subjects, and shortlog headers
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn decorated_label_branch() {
+        assert_eq!(decorated_label(&MergeTargetKind::Branch, "x"), "branch 'x'");
+    }
+
+    #[test]
+    fn decorated_label_tag() {
+        assert_eq!(decorated_label(&MergeTargetKind::Tag, "x"), "tag 'x'");
+    }
+
+    #[test]
+    fn decorated_label_remote_tracking() {
+        assert_eq!(
+            decorated_label(
+                &MergeTargetKind::RemoteTracking {
+                    remote: "o".to_string(),
+                },
+                "o/x",
+            ),
+            "remote-tracking branch 'o/x'"
+        );
+    }
+
+    #[test]
+    fn decorated_label_commit() {
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            decorated_label(&MergeTargetKind::Commit, oid),
+            format!("commit '{oid}'")
+        );
+    }
+
+    #[test]
+    fn default_message_branch_has_no_into_suffix() -> Result<(), String> {
+        let oid = ObjectHash::from_bytes(&[7; 20]).map_err(|e| e.to_string())?;
+        let target = MergeTarget {
+            kind: MergeTargetKind::Branch,
+            name: "x".to_string(),
+            literal: "x".to_string(),
+            oid,
+            tag_message: None,
+        };
+        let msg = default_message(oid, &target, None, 0).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(msg, "Merge branch 'x'");
+        assert!(!msg.contains(" into "));
+        Ok(())
+    }
+
+    #[test]
+    fn default_message_tag_subject() -> Result<(), String> {
+        let oid = ObjectHash::from_bytes(&[8; 20]).map_err(|e| e.to_string())?;
+        let target = MergeTarget {
+            kind: MergeTargetKind::Tag,
+            name: "c2".to_string(),
+            literal: "c2".to_string(),
+            oid,
+            tag_message: None,
+        };
+        let msg = default_message(oid, &target, None, 0).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(msg, "Merge tag 'c2'");
+        Ok(())
+    }
+
+    #[test]
+    fn shortlog_header_uses_decorated_label() {
+        let side = SideSubjects {
+            subjects: vec!["commit 3".to_string()],
+            total: 1,
+        };
+        let header = section_label(&MergeTargetKind::Tag, "c3");
+        let rendered = render_shortlog("Merge tag 'c3'".to_string(), &header, None, &side);
+        assert_eq!(rendered, "Merge tag 'c3'\n\n* tag 'c3':\n  commit 3");
+    }
+
+    #[test]
+    fn shortlog_header_branch_unprefixed() {
+        let side = SideSubjects {
+            subjects: vec!["side commit".to_string()],
+            total: 1,
+        };
+        let header = section_label(&MergeTargetKind::Branch, "side");
+        let rendered = render_shortlog("Merge branch 'side'".to_string(), &header, None, &side);
+        assert_eq!(rendered, "Merge branch 'side'\n\n* side:\n  side commit");
+    }
+
+    #[test]
+    fn shortlog_header_commit_literal() {
+        let side = SideSubjects {
+            subjects: vec!["c2".to_string()],
+            total: 1,
+        };
+        let header = section_label(&MergeTargetKind::Commit, "c2^{commit}");
+        let rendered = render_shortlog(
+            "Merge commit '0123456789abcdef0123456789abcdef01234567'".to_string(),
+            &header,
+            None,
+            &side,
+        );
+        assert!(
+            rendered.contains("\n\n* commit 'c2^{commit}':\n  c2"),
+            "got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn shortlog_annotated_tag_folds_message() {
+        let side = SideSubjects {
+            subjects: vec!["Left #1".to_string()],
+            total: 1,
+        };
+        let header = section_label(&MergeTargetKind::Tag, "atag");
+        let rendered = render_shortlog(
+            "Merge tag 'atag'".to_string(),
+            &header,
+            Some("Annotated release note\n"),
+            &side,
+        );
+        assert_eq!(
+            rendered,
+            "Merge tag 'atag'\n\nAnnotated release note\n\n* tag 'atag':\n  Left #1"
+        );
+    }
+
+    #[test]
+    fn shortlog_header_remote_tracking() {
+        let side = SideSubjects {
+            subjects: vec!["remote change".to_string()],
+            total: 1,
+        };
+        let header = section_label(
+            &MergeTargetKind::RemoteTracking {
+                remote: "origin".to_string(),
+            },
+            "origin/x",
+        );
+        let rendered = render_shortlog(
+            "Merge remote-tracking branch 'origin/x'".to_string(),
+            &header,
+            None,
+            &side,
+        );
+        assert_eq!(
+            rendered,
+            "Merge remote-tracking branch 'origin/x'\n\n* remote-tracking branch 'origin/x':\n  remote change"
         );
     }
 }

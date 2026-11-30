@@ -26,7 +26,7 @@
 //!   agents racing the same fresh provider session id can never both
 //!   write checkpoints (owner-race closure).
 
-#![cfg(unix)]
+#![cfg(all(unix, feature = "storage-sqlite"))]
 
 use std::{
     io::Write,

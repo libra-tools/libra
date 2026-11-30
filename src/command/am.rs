@@ -125,6 +125,20 @@ struct MailPatch {
     targets: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AmHeadKind {
+    #[default]
+    Branch,
+    Detached,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AmHeadIdentity {
+    Branch(String),
+    Detached,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct AmPayload {
     patches: Vec<MailPatch>,
@@ -138,6 +152,10 @@ struct AmPayload {
     /// not staged", never "silently re-apply and re-clobber".
     #[serde(default)]
     paused_in_conflict: bool,
+    /// Explicit branch vs detached HEAD identity (`FIX-FP-AM` / `AM-04`).
+    /// Defaults to `Branch` when absent so legacy branch payloads remain valid.
+    #[serde(default)]
+    head_kind: AmHeadKind,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +167,13 @@ struct AmState {
 }
 
 impl AmState {
+    fn head_identity(&self) -> AmHeadIdentity {
+        match self.payload.head_kind {
+            AmHeadKind::Branch => AmHeadIdentity::Branch(self.head_name.clone()),
+            AmHeadKind::Detached => AmHeadIdentity::Detached,
+        }
+    }
+
     fn expected_head(&self) -> CliResult<ObjectHash> {
         self.expected_head
             .ok_or_else(|| am_state_error("saved am expected HEAD is missing".to_string()))
@@ -195,6 +220,27 @@ impl AmState {
             return Err(am_state_error(
                 "saved am state has an invalid patch position".to_string(),
             ));
+        }
+        match payload.head_kind {
+            AmHeadKind::Branch => {
+                if sequence.head_name.is_empty() {
+                    return Err(am_state_error(
+                        "saved am branch state is missing a branch name".to_string(),
+                    ));
+                }
+            }
+            AmHeadKind::Detached => {
+                if !sequence.head_name.is_empty() && sequence.head_name != "HEAD" {
+                    return Err(am_state_error(
+                        "saved detached am state has an unexpected branch name".to_string(),
+                    ));
+                }
+                if head_orig.is_none() || expected_head.is_none() {
+                    return Err(am_state_error(
+                        "saved detached am state is missing its HEAD commit".to_string(),
+                    ));
+                }
+            }
         }
         let mut total = 0usize;
         for mail in &payload.patches {
@@ -297,10 +343,21 @@ pub async fn execute_safe(args: AmArgs, output: &OutputConfig) -> CliResult<()> 
 async fn start_am(paths: &[String], three_way: bool, output: &OutputConfig) -> CliResult<AmOutput> {
     let patches = read_mail_patches(paths)?;
     ensure_clean_start(&patches).await?;
-    let head_name = current_branch_name().await?;
+    let head_identity = current_head_identity().await?;
     let head_orig = Head::current_commit_result()
         .await
         .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?;
+    let (head_name, head_kind) = match head_identity {
+        AmHeadIdentity::Branch(name) => (name, AmHeadKind::Branch),
+        AmHeadIdentity::Detached => {
+            if head_orig.is_none() {
+                return Err(am_state_error(
+                    "detached HEAD has no commit target".to_string(),
+                ));
+            }
+            (String::new(), AmHeadKind::Detached)
+        }
+    };
     let mut state = AmState {
         head_name,
         head_orig,
@@ -310,6 +367,7 @@ async fn start_am(paths: &[String], three_way: bool, output: &OutputConfig) -> C
             current: 0,
             three_way,
             paused_in_conflict: false,
+            head_kind,
         },
     };
     // The first write of a STARTING series is a claim, not a replace (§C.4.4).
@@ -331,7 +389,7 @@ async fn start_am(paths: &[String], three_way: bool, output: &OutputConfig) -> C
 
 async fn continue_am(output: &OutputConfig) -> CliResult<AmOutput> {
     let mut state = load_state_or_error().await?;
-    ensure_state_branch(&state).await?;
+    ensure_state_head(&state).await?;
     ensure_expected_head(&state).await?;
     let mail = state.payload.patches[state.payload.current].clone();
     if !state.payload.paused_in_conflict && recovery_state_is_pristine(&mail.targets).await? {
@@ -363,7 +421,7 @@ async fn continue_am(output: &OutputConfig) -> CliResult<AmOutput> {
 
 async fn skip_am(output: &OutputConfig) -> CliResult<AmOutput> {
     let mut state = load_state_or_error().await?;
-    ensure_state_branch(&state).await?;
+    ensure_state_head(&state).await?;
     ensure_expected_head(&state).await?;
     let current_targets = state.payload.patches[state.payload.current].targets.clone();
     reset_hard("HEAD", output).await?;
@@ -556,7 +614,7 @@ fn unborn_abort_refusal() -> CliError {
 
 async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
     let state = load_state_or_error().await?;
-    ensure_state_branch(&state).await?;
+    ensure_state_head(&state).await?;
     // #11: never hard-reset AWAY commits made on top of the paused
     // sequencer state (e.g. a manual `libra commit` of the resolution) —
     // like `git am --abort`, a descendant tip is protected. Any other
@@ -779,8 +837,9 @@ async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<Appli
     } else {
         None
     };
-    let branch = state.head_name.clone();
+    let head_identity = state.head_identity();
     let new_id = commit.id.to_string();
+    let new_commit_id = commit.id;
     let transaction_id = new_id.clone();
     let context = ReflogContext {
         old_oid: parent.map_or_else(
@@ -813,54 +872,75 @@ async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<Appli
                     ))
                 })?;
             let scope = crate::internal::worktree_scope::WorktreeScope::current();
-            if let Some(other) = Head::branch_checked_out_elsewhere_for_scope_result_with_store(
-                git_store.as_ref(),
-                &branch,
-                &scope,
-            )
-            .await
-            .map_err(|error| {
-                am_state_error(format!(
-                    "failed to check branch checkout state for '{}': {error}",
-                    mail.source
-                ))
-            })? {
-                return Err(am_state_error(format!(
-                    "branch '{branch}' is checked out at worktree '{other}'"
-                )));
-            }
             let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
                 config_store.as_ref(),
                 &context,
                 crate::internal::reflog::HEAD,
             )
             .await;
-            let branch_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
-                config_store.as_ref(),
-                &context,
-                &format!("refs/heads/{branch}"),
-            )
-            .await;
-            let key = crate::storage::git_store::RefKey::LocalBranch {
-                name: branch.clone(),
-            };
             let expected =
                 parent.map(|oid| crate::storage::git_store::RefTarget::Direct(oid.to_string()));
             let new_target = crate::storage::git_store::RefTarget::Direct(transaction_id.clone());
-            let outcome = git_store
-                .update_ref_cas(
-                    &key,
-                    expected.as_ref(),
-                    Some(&new_target),
-                    &[head_reflog, branch_reflog],
-                )
-                .await
-                .map_err(|error| {
-                    am_state_error(format!(
-                        "failed to update the branch and reflog for '{}': {error}",
-                        mail.source
-                    ))
-                })?;
+            let outcome = match &head_identity {
+                AmHeadIdentity::Branch(branch) => {
+                    if let Some(other) =
+                        Head::branch_checked_out_elsewhere_for_scope_result_with_store(
+                            git_store.as_ref(),
+                            branch,
+                            &scope,
+                        )
+                        .await
+                        .map_err(|error| {
+                            am_state_error(format!(
+                                "failed to check branch checkout state for '{}': {error}",
+                                mail.source
+                            ))
+                        })?
+                    {
+                        return Err(am_state_error(format!(
+                            "branch '{branch}' is checked out at worktree '{other}'"
+                        )));
+                    }
+                    let branch_reflog =
+                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                            config_store.as_ref(),
+                            &context,
+                            &format!("refs/heads/{branch}"),
+                        )
+                        .await;
+                    let key = crate::storage::git_store::RefKey::LocalBranch {
+                        name: branch.clone(),
+                    };
+                    git_store
+                        .update_ref_cas(
+                            &key,
+                            expected.as_ref(),
+                            Some(&new_target),
+                            &[head_reflog, branch_reflog],
+                        )
+                        .await
+                        .map_err(|error| {
+                            am_state_error(format!(
+                                "failed to update the branch and reflog for '{}': {error}",
+                                mail.source
+                            ))
+                        })?
+                }
+                AmHeadIdentity::Detached => {
+                    let key = crate::storage::git_store::RefKey::LocalHead {
+                        worktree_id: scope.worktree_id().map(str::to_string),
+                    };
+                    git_store
+                        .update_ref_cas(&key, expected.as_ref(), Some(&new_target), &[head_reflog])
+                        .await
+                        .map_err(|error| {
+                            am_state_error(format!(
+                                "failed to update detached HEAD and reflog for '{}': {error}",
+                                mail.source
+                            ))
+                        })?
+                }
+            };
             if !matches!(
                 outcome,
                 crate::storage::git_store::RefCasOutcome::Applied { .. }
@@ -890,8 +970,21 @@ async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<Appli
                 context,
                 move |txn| {
                     Box::pin(async move {
-                        Branch::update_branch_with_conn(txn, &branch, &transaction_id, None)
-                            .await?;
+                        match &head_identity {
+                            AmHeadIdentity::Branch(branch) => {
+                                Branch::update_branch_with_conn(txn, branch, &transaction_id, None)
+                                    .await?;
+                            }
+                            AmHeadIdentity::Detached => {
+                                Head::update_result_with_conn(
+                                    txn,
+                                    Head::Detached(new_commit_id),
+                                    None,
+                                )
+                                .await
+                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            }
+                        }
                         match next_sequence {
                             Some(sequence) => sequencer::save_am_with_conn(txn, &sequence).await?,
                             None => sequencer::clear_am_with_conn(txn).await?,
@@ -904,7 +997,7 @@ async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<Appli
             .await
             .map_err(|error| {
                 am_state_error(format!(
-                    "failed to update the branch, reflog, and am state for '{}': {error}",
+                    "failed to update HEAD, reflog, and am state for '{}': {error}",
                     mail.source
                 ))
             })?;
@@ -1479,30 +1572,46 @@ async fn load_state_or_error() -> CliResult<AmState> {
     })
 }
 
-async fn current_branch_name() -> CliResult<String> {
+async fn current_head_identity() -> CliResult<AmHeadIdentity> {
     match Head::current_result()
         .await
         .map_err(|error| am_state_error(format!("failed to resolve HEAD: {error}")))?
     {
-        Head::Branch(name) => Ok(name),
-        Head::Detached(_) => Err(CliError::conflict("am cannot run on a detached HEAD")
-            .with_hint("switch to a local branch before running 'libra am'")),
+        Head::Branch(name) => Ok(AmHeadIdentity::Branch(name)),
+        Head::Detached(_) => Ok(AmHeadIdentity::Detached),
     }
 }
 
-async fn ensure_state_branch(state: &AmState) -> CliResult<()> {
-    let current = current_branch_name().await?;
-    if current != state.head_name {
-        return Err(CliError::conflict(format!(
-            "am started on branch '{}' but HEAD is now on '{}'",
-            state.head_name, current
-        ))
+async fn ensure_state_head(state: &AmState) -> CliResult<()> {
+    let current = current_head_identity().await?;
+    match (state.head_identity(), current) {
+        (AmHeadIdentity::Branch(expected), AmHeadIdentity::Branch(actual))
+            if expected == actual =>
+        {
+            Ok(())
+        }
+        (AmHeadIdentity::Detached, AmHeadIdentity::Detached) => Ok(()),
+        (AmHeadIdentity::Branch(expected), AmHeadIdentity::Branch(actual)) => {
+            Err(CliError::conflict(format!(
+                "am started on branch '{expected}' but HEAD is now on '{actual}'"
+            ))
+            .with_hint(format!(
+                "switch back to '{expected}' before continuing or aborting"
+            )))
+        }
+        (AmHeadIdentity::Branch(expected), AmHeadIdentity::Detached) => Err(CliError::conflict(
+            format!("am started on branch '{expected}' but HEAD is now detached"),
+        )
         .with_hint(format!(
-            "switch back to '{}' before continuing or aborting",
-            state.head_name
-        )));
+            "switch back to '{expected}' before continuing or aborting"
+        ))),
+        (AmHeadIdentity::Detached, AmHeadIdentity::Branch(actual)) => Err(CliError::conflict(
+            format!("am started on a detached HEAD but HEAD is now on branch '{actual}'"),
+        )
+        .with_hint(
+            "detach HEAD back to the paused commit before continuing, skipping, or aborting",
+        )),
     }
-    Ok(())
 }
 
 async fn ensure_expected_head(state: &AmState) -> CliResult<()> {
@@ -1516,20 +1625,24 @@ async fn ensure_expected_head(state: &AmState) -> CliResult<()> {
 }
 
 fn am_head_moved(state: &AmState, current: Option<ObjectHash>) -> CliError {
+    let expected_str = short_display_hash(
+        &state
+            .expected_head
+            .map_or_else(|| "<missing>".to_string(), |oid| oid.to_string()),
+    )
+    .to_string();
+    let actual_str = current.map_or_else(
+        || "<missing>".to_string(),
+        |oid| short_display_hash(&oid.to_string()).to_string(),
+    );
+    let subject = match state.head_identity() {
+        AmHeadIdentity::Branch(branch) => format!("branch '{branch}'"),
+        AmHeadIdentity::Detached => "detached HEAD".to_string(),
+    };
     CliError::conflict(format!(
-        "branch '{}' moved during am (expected {}, found {})",
-        state.head_name,
-        short_display_hash(
-            &state
-                .expected_head
-                .map_or_else(|| "<missing>".to_string(), |oid| oid.to_string()),
-        ),
-        current.map_or_else(
-            || "<missing>".to_string(),
-            |oid| short_display_hash(&oid.to_string()).to_string()
-        )
+        "{subject} moved during am (expected {expected_str}, found {actual_str})"
     ))
-    .with_hint("restore the expected branch tip before continuing or skipping")
+    .with_hint("restore the expected HEAD commit before continuing or skipping")
     .with_hint("or run 'libra am --abort' to restore the pre-am tip")
 }
 
@@ -1758,6 +1871,7 @@ index abcdef01..0123456789abcdef0123456789abcdef01234567 100644
             current: 0,
             three_way: false,
             paused_in_conflict: false,
+            head_kind: AmHeadKind::Branch,
         };
         let unborn = AmState {
             head_name: "main".to_string(),
@@ -1771,6 +1885,10 @@ index abcdef01..0123456789abcdef0123456789abcdef01234567 100644
         let decoded = AmState::from_sequence(sequence).expect("decode unborn");
         assert_eq!(decoded.head_orig, None);
         assert_eq!(decoded.expected_head, None);
+        assert_eq!(
+            decoded.head_identity(),
+            AmHeadIdentity::Branch("main".to_string())
+        );
 
         let oid = crate::internal::object_format::digest(
             git_internal::hash::get_hash_kind(),
@@ -1780,11 +1898,43 @@ index abcdef01..0123456789abcdef0123456789abcdef01234567 100644
             head_name: "main".to_string(),
             head_orig: Some(oid),
             expected_head: Some(oid),
-            payload,
+            payload: payload.clone(),
         };
         let decoded =
             AmState::from_sequence(born.to_sequence().expect("encode born")).expect("decode born");
         assert_eq!(decoded.head_orig, Some(oid));
         assert_eq!(decoded.expected_head, Some(oid));
+
+        // Legacy branch payload without `head_kind` remains decodable as Branch.
+        let mut legacy_json: serde_json::Value =
+            serde_json::to_value(&payload).expect("serialize payload");
+        legacy_json
+            .as_object_mut()
+            .expect("object")
+            .remove("head_kind");
+        let mut legacy_seq = born.to_sequence().expect("encode legacy");
+        legacy_seq.payload = legacy_json.to_string();
+        let legacy_decoded = AmState::from_sequence(legacy_seq).expect("decode legacy payload");
+        assert_eq!(
+            legacy_decoded.head_identity(),
+            AmHeadIdentity::Branch("main".to_string())
+        );
+
+        // Detached state round-trips cleanly and rejects missing commit OIDs.
+        let detached = AmState {
+            head_name: String::new(),
+            head_orig: Some(oid),
+            expected_head: Some(oid),
+            payload: AmPayload {
+                head_kind: AmHeadKind::Detached,
+                ..payload
+            },
+        };
+        let decoded_detached =
+            AmState::from_sequence(detached.to_sequence().expect("encode detached"))
+                .expect("decode detached");
+        assert_eq!(decoded_detached.head_identity(), AmHeadIdentity::Detached);
+        assert_eq!(decoded_detached.head_orig, Some(oid));
+        assert_eq!(decoded_detached.expected_head, Some(oid));
     }
 }

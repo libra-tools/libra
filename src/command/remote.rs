@@ -1026,16 +1026,18 @@ async fn run_rename_remote(old: String, new: String) -> Result<RemoteOutput, Rem
                         };
                         let new_ref_name =
                             old_ref_name.replacen(&old_tracking_prefix, &new_tracking_prefix, 1);
-                        let mut existing_reflogs = git_store
+                        let existing_reflogs = git_store
                             .list_reflog(&old_ref_name, None, None)
                             .await
                             .map_err(|error| RemoteError::ConfigRead {
                                 detail: error.to_string(),
                             })?;
+                        let old_reflog_ids: Vec<i64> =
+                            existing_reflogs.iter().map(|entry| entry.id).collect();
                         // `list_reflog` is newest-first; reverse so oldest entries are appended first.
-                        existing_reflogs.reverse();
                         let migrated_reflogs: Vec<ReflogWrite> = existing_reflogs
                             .into_iter()
+                            .rev()
                             .map(|entry| ReflogWrite {
                                 ref_name: new_ref_name.clone(),
                                 old_oid: entry.old_oid,
@@ -1064,6 +1066,14 @@ async fn run_rename_remote(old: String, new: String) -> Result<RemoteOutput, Rem
                             .map_err(|error| RemoteError::ConfigWrite {
                                 detail: error.to_string(),
                             })?;
+                        if !old_reflog_ids.is_empty() {
+                            git_store
+                                .delete_reflog_entries(&old_ref_name, None, &old_reflog_ids)
+                                .await
+                                .map_err(|error| RemoteError::ConfigWrite {
+                                    detail: error.to_string(),
+                                })?;
+                        }
                     }
                     _ => {}
                 }

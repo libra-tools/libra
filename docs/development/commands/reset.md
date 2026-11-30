@@ -52,6 +52,8 @@ flowchart TD
 - 公开参数在既有 surface 上新增 `--merge` 与 `--keep`，均属于 Clap `mode` 互斥组且拒绝 pathspec。
 - `--hard` 工作树恢复保留 tree item mode：普通文件、可执行文件和 symlink 分别按 mode 写入；mode `120000` 的 symlink 不跟随目标、不解析目标路径，只把 blob 字节作为链接目标。Pathspec reset 只改 index，但同样保留目标 tree 的 mode，因此 symlink reset 回 index 后仍是 `120000`。
 - 目标分支守卫（`RS-01` / #536 / #838 / #1013）：`run_reset` 改为调用 `branch::is_ai_managed_revision`（剥离 `~`/`^`/`@` 后缀后仅检查 AI 托管分支 `intent`、`traces`、`agent-traces`）；`main` 与其它普通分支（含修订后缀与 pathspec 形式）照常作为 reset 目标，AI 托管分支仍以 `LBR-CLI-003` 拒绝。回归：`rs01_hard_main_on_branch`、`rs01_hard_main_detached`、`rs01_soft_main_suffix`、`rs01_hard_main_reflog`、`rs01_pathspec_from_main`、`rs01_keep_main_parent`、`internal::branch::tests::is_ai_managed_revision_strips_suffixes`。
+- 裸仓库模式拒绝（`RS-02` / #536 / ADR-RS-03）：`run_reset` 在两处插入 `reject_bare_repository_for_mode`——pathspec 分支位于模式冲突检查与 `resolve_commit` 之后、`reset_pathspecs` 之前；整树分支位于 `resolve_commit` 之后、停止状态快照与 `perform_reset` 之前（判定顺序与 Git 一致：目标解析与模式冲突先于裸仓库检查）。`--soft` 直接放行；其余模式经 `is_bare_repository` 读 `core.bare`（fail-closed：非法值 `InvalidCoreBare` → `LBR-CLI-002`/129，读失败 `CoreBareRead` → `LBR-IO-001`/128，含 debug 注入 `LIBRA_TEST_RESET_FAIL_CORE_BARE_READ=1`），裸仓库下 `--hard`/`--merge`/`--keep` 返回 `WorkTreeRequired`、`--mixed`/默认/pathspec 返回 `MixedInBare`（均 `LBR-REPO-003`/128）。回归：`rs02_*`（121 门 + `rs02_gate_set`）。
+- `reset --hard` 未合并工作区文件清理（`WC-11` / #1012）：`tracked_paths_from_index` 由仅读 stage 0 改为遍历 stage `0..=3`（保留 `entry.mode & 0o170000 != 0o160000` gitlink 排除逻辑 `ADR-MG-01`），使 modify/delete 等冲突产生的 unmerged 路径在目标树缺失时从工作区删除而非残留为 untracked。回归：`reset_hard_removes_unmerged_worktree_file`、`merge_gitlink_hard_reset_keeps_a_file_left_where_the_index_records_a_pointer`。
 
 
 ## P1-07c 保留模式

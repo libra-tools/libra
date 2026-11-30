@@ -4,11 +4,11 @@ use std::{fs, process::Command, sync::OnceLock, thread, time::Duration};
 
 use clap::Parser;
 use git_internal::{hash::ObjectHash, internal::object::types::ObjectType};
+#[cfg(feature = "storage-sqlite")]
+use libra::{internal::db::get_db_conn_instance_for_path, utils::util};
 use libra::{
     internal::{
-        config::ConfigKv,
-        db::{self, get_db_conn_instance_for_path},
-        model::reference,
+        db,
         operation::{
             DoctorEngine, JournalEntry, JournalPhase, MutationClass, OperationError, OperationKind,
             OperationMetaV2, OperationStatusV2, OperationStoreV2, OperationV2, RepoViewV2,
@@ -17,27 +17,96 @@ use libra::{
         },
         worktree_scope::{RequestScope, WorktreeScope},
     },
-    utils::{client_storage::ClientStorage, util},
+    storage::{RefKey, RefRecord, RefTarget, StorageBackendKind, runtime},
+    utils::client_storage::ClientStorage,
 };
-use sea_orm::EntityTrait;
 use tempfile::tempdir;
 
 fn oid(label: &[u8]) -> ObjectHash {
     ObjectHash::from_type_and_data(ObjectType::Blob, label)
 }
 
-async fn branch_tip(database: &sea_orm::DatabaseConnection, branch: &str) -> Option<String> {
-    use sea_orm::{ConnectionTrait, DbBackend, Statement};
-    let row = database
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "SELECT `commit` FROM reference WHERE kind = 'Branch' AND name = ? \
-             AND remote IS NULL",
-            [branch.to_string().into()],
-        ))
+async fn open_repo_operation_store(
+    pinned: &RequestScope,
+) -> (String, OperationStoreV2, ClientStorage) {
+    let config_store = runtime::open_repo_config_store_read_only(&pinned.storage)
         .await
-        .expect("branch tip query");
-    row.and_then(|row| row.try_get::<Option<String>>("", "commit").ok().flatten())
+        .expect("repo config store");
+    let repo_id = config_store
+        .get("libra.repoid")
+        .await
+        .expect("repo id")
+        .expect("repo id entry")
+        .value;
+    drop(config_store);
+    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
+    let store = match runtime::detect_repo_backend(&pinned.storage) {
+        Ok(StorageBackendKind::Redb) => {
+            let state_store = runtime::open_git_state_store_read_write(&pinned.storage)
+                .await
+                .expect("redb git state store");
+            OperationStoreV2::new_for_repo_with_store(&repo_id, state_store, storage.clone())
+        }
+        Ok(StorageBackendKind::Sqlite) | Err(_) => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
+                    .await
+                    .expect("database");
+                OperationStoreV2::new_for_repo(&repo_id, database, storage.clone())
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                panic!(
+                    "SQLite backend detected at {} without `storage-sqlite` feature",
+                    pinned.storage.display()
+                );
+            }
+        }
+    };
+    (repo_id, store, storage)
+}
+
+fn restore_engine_for_store(
+    pinned: RequestScope,
+    repo_id: &str,
+    store: &OperationStoreV2,
+    storage: ClientStorage,
+) -> RestoreEngine {
+    if let Some(state_store) = store.state_store() {
+        RestoreEngine::new_with_store(pinned, repo_id, state_store.clone(), storage)
+    } else {
+        RestoreEngine::new(pinned, repo_id, store.db().clone(), storage)
+    }
+}
+
+async fn branch_tip(storage_root: &std::path::Path, branch: &str) -> Option<String> {
+    let git_store = runtime::open_git_store_read_only(storage_root)
+        .await
+        .expect("git store");
+    match git_store
+        .get_ref(&RefKey::LocalBranch {
+            name: branch.to_string(),
+        })
+        .await
+        .expect("branch tip query")
+    {
+        Some(RefTarget::Direct(commit)) => Some(commit),
+        _ => None,
+    }
+}
+
+async fn head_is_symbolic_on(storage_root: &std::path::Path, branch: &str) -> bool {
+    let git_store = runtime::open_git_store_read_only(storage_root)
+        .await
+        .expect("git store");
+    matches!(
+        git_store
+            .get_ref(&RefKey::LocalHead { worktree_id: None })
+            .await
+            .expect("head query"),
+        Some(RefTarget::Symbolic(name)) if name == branch
+    )
 }
 
 fn scope(root: &std::path::Path) -> RequestScope {
@@ -289,16 +358,7 @@ async fn doctor_recovers_a_running_publish_journal_once() {
     }
 
     let pinned = RequestScope::resolve(repository.path().to_path_buf()).expect("scope");
-    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
-        .await
-        .expect("database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id")
-        .expect("repo id entry")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database, storage);
+    let (repo_id, store, _storage) = open_repo_operation_store(&pinned).await;
     let scope_key = pinned.scope.storage_key();
     let baseline_heads = store
         .read_heads(&repo_id, scope_key)
@@ -529,16 +589,7 @@ async fn doctor_recovery_uses_pinned_main_scope_from_linked_cwd() {
     // linked-cwd child.
     let pinned = RequestScope::resolve(main.clone()).expect("pinned main scope");
     assert_eq!(pinned.scope, WorktreeScope::Main);
-    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
-        .await
-        .expect("main database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id query")
-        .expect("repo id")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database, storage);
+    let (repo_id, store, _storage) = open_repo_operation_store(&pinned).await;
     let scope_key = pinned.scope.storage_key();
     let baseline_heads = store
         .read_heads(&repo_id, scope_key)
@@ -595,6 +646,7 @@ async fn doctor_recovery_uses_pinned_main_scope_from_linked_cwd() {
         )
         .await
         .expect("published interrupted head");
+    drop(store);
     fs::write(main.join("a.txt"), b"two\n").expect("interrupted physical state");
 
     let canonical_linked = fs::canonicalize(&linked).expect("canonical linked path");
@@ -656,71 +708,47 @@ async fn doctor_recovery_linked_cwd_child() {
     assert_eq!(pinned.scope, WorktreeScope::Main);
     println!("linked child cwd: {}", cwd.display());
 
-    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
-        .await
-        .expect("main database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id query")
-        .expect("repo id")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database, storage);
-    let scope_key = pinned.scope.storage_key();
-
-    type LinkedRefRow = (
-        i64,
-        Option<String>,
-        reference::ConfigKind,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let snapshot_linked_tuple = |rows: &[reference::Model], linked_bytes: Vec<u8>| {
-        let mut linked_rows: Vec<LinkedRefRow> = rows
+    let snapshot_linked_tuple = |rows: &[RefRecord], linked_bytes: Vec<u8>| {
+        let linked_rows: Vec<RefRecord> = rows
             .iter()
-            .filter(|row| row.worktree_id.as_deref() == Some(linked_id.as_str()))
-            .map(|row| {
-                (
-                    row.id,
-                    row.name.clone(),
-                    row.kind.clone(),
-                    row.commit.clone(),
-                    row.remote.clone(),
-                    row.worktree_id.clone(),
-                )
-            })
+            .filter(|row| row.key.worktree_id() == Some(linked_id.as_str()))
+            .cloned()
             .collect();
-        linked_rows.sort_by_key(|row| row.0);
         (linked_rows, linked_bytes)
     };
 
-    let all_refs_before = reference::Entity::find()
-        .all(store.db())
+    let git_store = runtime::open_git_store_read_only(&pinned.storage)
         .await
-        .expect("reference rows before recovery");
-    let head_rows: Vec<_> = all_refs_before
-        .iter()
-        .filter(|row| row.kind == reference::ConfigKind::Head && row.remote.is_none())
-        .collect();
+        .expect("git store before recovery");
+    let head_rows = git_store
+        .list_all_local_heads()
+        .await
+        .expect("local head rows before recovery");
     assert_eq!(
         head_rows.len(),
         2,
         "main and linked must each own a HEAD row"
     );
-    assert!(head_rows.iter().any(|row| row.worktree_id.is_none()));
+    assert!(head_rows.iter().any(|row| row.key.worktree_id().is_none()));
     assert!(
         head_rows
             .iter()
-            .any(|row| row.worktree_id.as_deref() == Some(linked_id.as_str())),
+            .any(|row| row.key.worktree_id() == Some(linked_id.as_str())),
         "the linked HEAD row must exist before recovery"
     );
+    let linked_refs_before = git_store
+        .list_refs(Some(linked_id.as_str()))
+        .await
+        .expect("linked refs before recovery");
+    drop(git_store);
     let linked_file_before = fs::read(cwd.join("a.txt")).expect("linked file before recovery");
     assert_eq!(linked_file_before, b"linked-only-state\n");
-    let linked_invariant_before = snapshot_linked_tuple(&all_refs_before, linked_file_before);
+    let linked_invariant_before = snapshot_linked_tuple(&linked_refs_before, linked_file_before);
 
     // Child only consumes the parent's existing Running Publish journal and
     // invokes doctor recovery.
+    let (repo_id, store, _storage) = open_repo_operation_store(&pinned).await;
+    let scope_key = pinned.scope.storage_key();
     let engine = DoctorEngine::new(pinned.clone(), repo_id.clone(), store.clone());
     engine.inspect(false, true).await.expect("doctor recovery");
 
@@ -750,13 +778,19 @@ async fn doctor_recovery_linked_cwd_child() {
         OperationStatusV2::Failed,
         "doctor must mark the interrupted publish as failed"
     );
+    drop(engine);
+    drop(store);
     // S11: single full-value joint-tuple equality assertion for Linked rows + bytes.
-    let all_refs_after = reference::Entity::find()
-        .all(store.db())
+    let git_store = runtime::open_git_store_read_only(&pinned.storage)
         .await
-        .expect("reference rows after recovery");
+        .expect("git store after recovery");
+    let linked_refs_after = git_store
+        .list_refs(Some(linked_id.as_str()))
+        .await
+        .expect("linked refs after recovery");
+    drop(git_store);
     let linked_file_after = fs::read(cwd.join("a.txt")).expect("linked file after recovery");
-    let linked_invariant_after = snapshot_linked_tuple(&all_refs_after, linked_file_after);
+    let linked_invariant_after = snapshot_linked_tuple(&linked_refs_after, linked_file_after);
     assert_eq!(
         linked_invariant_after, linked_invariant_before,
         "doctor must preserve the complete (Linked reference rows, Linked file bytes) joint tuple"
@@ -802,17 +836,7 @@ async fn real_cli_operation_can_undo_and_redo_without_rewriting_the_target() {
     );
 
     let pinned = RequestScope::resolve(repository.path().to_path_buf()).expect("scope");
-    let database_path = pinned.storage.join(util::DATABASE);
-    let database = get_db_conn_instance_for_path(&database_path)
-        .await
-        .expect("database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id")
-        .expect("repo id entry")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database.clone(), storage.clone());
+    let (_, store, _) = open_repo_operation_store(&pinned).await;
     let operations = store.list_operations().await.expect("operations");
     let target = operations
         .iter()
@@ -825,6 +849,7 @@ async fn real_cli_operation_can_undo_and_redo_without_rewriting_the_target() {
         .expect("a v2 commit operation")
         .clone();
     let parent_id = target.parent_op_ids.first().expect("target parent").clone();
+    drop(store);
     run(
         repository.path(),
         &[
@@ -836,6 +861,7 @@ async fn real_cli_operation_can_undo_and_redo_without_rewriting_the_target() {
             "--force",
         ],
     );
+    let (_, store, _) = open_repo_operation_store(&pinned).await;
     let revert = store
         .list_operations()
         .await
@@ -844,9 +870,11 @@ async fn real_cli_operation_can_undo_and_redo_without_rewriting_the_target() {
         .rev()
         .find(|operation| operation.kind == OperationKind::Revert)
         .expect("revert operation");
+    drop(store);
     assert_eq!(revert.reverts_op_id.as_deref(), Some(parent_id.as_str()));
 
     run(repository.path(), &["op", "undo", &revert.op_id, "--force"]);
+    let (_, store, _) = open_repo_operation_store(&pinned).await;
     let undo = store
         .list_operations()
         .await
@@ -876,12 +904,14 @@ async fn real_cli_operation_can_undo_and_redo_without_rewriting_the_target() {
         .load_snapshot(undo_post.workspaces.values().next().expect("undo snapshot"))
         .expect("undo snapshot")
         .head;
+    drop(store);
     assert_eq!(
         undo_head, target_head,
         "undo must restore the target commit HEAD"
     );
 
     run(repository.path(), &["op", "redo", &undo.op_id, "--force"]);
+    let (_, store, _) = open_repo_operation_store(&pinned).await;
     let redo = store
         .list_operations()
         .await
@@ -916,16 +946,7 @@ async fn undo_crash_matrix_recovers_each_journal_phase() {
     assert!(output.status.success());
 
     let pinned = RequestScope::resolve(repository.path().to_path_buf()).expect("scope");
-    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
-        .await
-        .expect("database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id")
-        .expect("repo id entry")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database.clone(), storage.clone());
+    let (repo_id, store, storage) = open_repo_operation_store(&pinned).await;
     let expected_heads = store
         .read_heads(&repo_id, pinned.scope.storage_key())
         .await
@@ -995,8 +1016,7 @@ async fn undo_crash_matrix_recovers_each_journal_phase() {
                 .await
                 .expect("publish crash head");
         }
-        let engine =
-            RestoreEngine::new(pinned.clone(), &repo_id, database.clone(), storage.clone());
+        let engine = restore_engine_for_store(pinned.clone(), &repo_id, &store, storage.clone());
         let recovery = engine
             .recover_interrupted_operations(pinned.scope.storage_key())
             .await;
@@ -1038,16 +1058,7 @@ async fn doctor_dry_run_does_not_repair_and_fix_rebuilds_a_missing_pointer() {
         );
     }
     let pinned = RequestScope::resolve(repository.path().to_path_buf()).expect("scope");
-    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
-        .await
-        .expect("database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id")
-        .expect("repo id entry")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database, storage);
+    let (repo_id, store, _storage) = open_repo_operation_store(&pinned).await;
     let baseline_id = store
         .read_heads(&repo_id, pinned.scope.storage_key())
         .await
@@ -1151,16 +1162,7 @@ async fn doctor_recovers_crash_between_head_cas_and_pointer_save() {
         );
     }
     let pinned = RequestScope::resolve(repository.path().to_path_buf()).expect("scope");
-    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
-        .await
-        .expect("database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id")
-        .expect("repo id entry")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database.clone(), storage.clone());
+    let (repo_id, store, _storage) = open_repo_operation_store(&pinned).await;
     let baseline_id = store
         .read_heads(&repo_id, pinned.scope.storage_key())
         .await
@@ -1221,6 +1223,7 @@ async fn doctor_recovers_crash_between_head_cas_and_pointer_save() {
         .read_heads_view(&repo_id, pinned.scope.storage_key())
         .await
         .expect("heads view");
+    drop(store);
     let pointer = WorkspaceStatePointer::load(&pinned).await.expect("pointer");
     assert_eq!(pointer.staleness(&heads_view), Staleness::Stale);
     let mutation = run_with_operation(
@@ -1239,6 +1242,7 @@ async fn doctor_recovers_crash_between_head_cas_and_pointer_save() {
     );
 
     // `op doctor --fix` recovers the interrupted head and rebuilds the pointer.
+    let (_, store, _) = open_repo_operation_store(&pinned).await;
     let engine = DoctorEngine::new(pinned.clone(), repo_id.clone(), store.clone());
     let fixed = engine.inspect(false, true).await.expect("fix report");
     assert!(
@@ -1259,6 +1263,8 @@ async fn doctor_recovers_crash_between_head_cas_and_pointer_save() {
         .read_heads_view(&repo_id, pinned.scope.storage_key())
         .await
         .expect("heads view");
+    drop(engine);
+    drop(store);
     let pointer = WorkspaceStatePointer::load(&pinned).await.expect("pointer");
     assert_eq!(
         pointer.staleness(&heads_view),
@@ -1303,16 +1309,7 @@ async fn doctor_fails_orphaned_running_command_but_not_foreign_scope_head() {
         assert!(output.status.success());
     }
     let pinned = RequestScope::resolve(repository.path().to_path_buf()).expect("scope");
-    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
-        .await
-        .expect("database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id")
-        .expect("repo id entry")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database.clone(), storage.clone());
+    let (repo_id, store, _storage) = open_repo_operation_store(&pinned).await;
     let baseline_id = store
         .read_heads(&repo_id, pinned.scope.storage_key())
         .await
@@ -1443,19 +1440,8 @@ async fn undo_restores_symbolic_head_branch_tip_to_exact_commit() {
         &["commit", "-m", "second", "--no-verify"],
     );
 
-    use sea_orm::{ConnectionTrait, DbBackend, Statement};
-
     let pinned = RequestScope::resolve(repository.path().to_path_buf()).expect("scope");
-    let database = get_db_conn_instance_for_path(&pinned.storage.join(util::DATABASE))
-        .await
-        .expect("database");
-    let repo_id = ConfigKv::get_with_conn(&database, "libra.repoid")
-        .await
-        .expect("repo id")
-        .expect("repo id entry")
-        .value;
-    let storage = ClientStorage::try_init_local(pinned.storage.join("objects")).expect("storage");
-    let store = OperationStoreV2::new_for_repo(&repo_id, database.clone(), storage.clone());
+    let (_, store, _) = open_repo_operation_store(&pinned).await;
 
     let operations = store.list_operations().await.expect("operations");
     let target = operations
@@ -1521,10 +1507,12 @@ async fn undo_restores_symbolic_head_branch_tip_to_exact_commit() {
         .map(str::to_string)
         .expect("post-view branch tip commit");
 
+    drop(store);
+
     // HEAD is symbolic on the branch; the current branch tip is the target
     // commit (post-view) before undo.
     assert_eq!(
-        branch_tip(&database, &branch).await.as_deref(),
+        branch_tip(&pinned.storage, &branch).await.as_deref(),
         Some(post_commit.as_str()),
         "branch tip must be the target commit before undo"
     );
@@ -1534,20 +1522,12 @@ async fn undo_restores_symbolic_head_branch_tip_to_exact_commit() {
     // The live branch row must now point at the commit from the target's
     // pre-view (the parent commit), while HEAD stays symbolic on the branch.
     assert_eq!(
-        branch_tip(&database, &branch).await.as_deref(),
+        branch_tip(&pinned.storage, &branch).await.as_deref(),
         Some(pre_commit.as_str()),
         "undo must restore the symbolic HEAD branch tip to the exact parent commit OID"
     );
-    let head_row = database
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "SELECT name FROM reference WHERE kind = 'Head' AND name = ?",
-            [branch.clone().into()],
-        ))
-        .await
-        .expect("head query");
     assert!(
-        head_row.is_some(),
+        head_is_symbolic_on(&pinned.storage, &branch).await,
         "HEAD must remain symbolic on branch '{branch}' after undo"
     );
 }

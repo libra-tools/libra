@@ -2083,7 +2083,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task REL-SA-02: 发布unborn-am家族版本（#907）
 
 **Task type:** `release`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（2026-11-30：全部 8 张家族子卡 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 均为 `done`/`locally-accepted`；聚合守卫 VER8（`command::am_test::am_unborn_*` 7/7 passed，含 `SA-09g` 实际名 `am_unborn_abort_refuses_user_commit_after_first_pause` 与 `SA-09i` 合并两形态的 `am_unborn_abort_refuses_when_branch_moved_before_delete`）与 VER9（`--workspace --lib` 2/2 passed，含拆 crate 后位于 `libra-core` 的 `optional_oid_column_zero_encoding_sha1_sha256`）实跑全绿；仓库文档 `docs/commands/{,zh-CN/}am.md`、`docs/development/commands/am.md`、`COMPATIBILITY.md:215` 与网站 `/mnt/data/libra-backend` `origin/cf`（`6cd7b3ed7f6510cb808f87a13e9c8e1dec41d1cb`）`am.en.md` 正文零漂移核对一致。历史偏差记录：8 张子卡实现已分别于 2026-11-25 与 2026-11-30（`285c338`）合入 `main` 而未以本地未推送家族窗口保留逐卡 `BASE_SHA`/`COMMIT_SHA`，故 VER1–VER7 线性窗口核对不再适用。待上游版本 bump、C 组全量 + D1/D2 CI 绿及 D3/D4/D6 版本发布完成后即可关闭为 `done` / `complete`。）
 **Description:** `REL-SA-02` 家族唯一发布点：A/B 阶段在包含 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 最终变更的树上核对家族提交序列（提交身份、逐提交改动集、最终改动集）与未提交改动并跑家族聚合守卫，ER-05 评审后进入 C 组：按 ER-08 `patch + 1`、版本面 parity（`compat_version_surface_sync`）、在 bump 后的树上跑 `T-2` 全量，再提交、经 PR 合入并 `gh release create` 发布；CLI 发布后按「文档与网站验收命令」第 5 步交付家族网站页面。不引入新行为。**强制门（ER-04/ER-05/ER-07，不计入 G-03）：** 子卡 `Acceptance=locally-accepted` 与各自 ER-05 评审 `PASS` 已在子卡记录；子卡本地提交与本卡发布提交都通过「验证执行协议」第 7 条的同一提交签名与 DCO 校验；C 组 bump 后、提交前 `source .env.test && cargo nextest run --no-tests=fail --test compat_version_surface_sync`、`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && source .env.live-test && cargo nextest run --all --no-fail-fast --retries 2` 全绿；PR 合入后、`gh release create` 之前按「验证执行协议」第 10 条执行合入树发布前门；发布之后的证据（D3 的 tag 与 release note、D4 产物可获取性、D5 网站部署、D6 合入树一致的远端记录）全部属 D 组。
 **Out of scope:** 修改业务源码或测试（全部在 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 完成）。
 
@@ -2092,33 +2092,34 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 | 事实 | 证据 |
 |---|---|
 | `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 共同构成 unborn `am` 的状态编码、字段接线、入口与其暂停态的 `--abort` 复原、中止保护、中断后重试和并发保护（`SA-09f` 的函数没有家族外消费者，`SA-09b` 的接线在 `SA-09` 移除拒绝前不可达，`SA-09` 使 unborn 起点暂停可达而其退出由 `SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 交付），按 G-02/G-08 只能在同一发布点对外发布 | 本计划「发布分组与并发窗口」`REL-SA-02` 行 |
+| 8 张子卡状态与实跑结果（2026-11-30） | 8/8 子卡 `done`/`locally-accepted`；VER8 `command::am_test::am_unborn_*` 7/7 passed（6.645s）；VER9 `--workspace --lib` 2/2 passed（0.056s）；网站 `origin/cf@6cd7b3e` `am.en.md` 与 `docs/commands/am.md` 正文零漂移 |
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；ER-04/ER-05/ER-07 强制门与合入/发布后的 D 组见 Description，不计入）
 
-- [ ] AC1：A/B 阶段 `FAMILY_BASE_SHA..HEAD` 区间内的每个提交都是家族子卡记录的提交或独立记账提交（无插入的其它提交）。
-- [ ] AC2：A/B 阶段每张家族子卡最后记录的 `COMMIT_SHA` 都在该区间内（无遗漏的子卡提交）。
-- [ ] AC3：A/B 阶段 `FAMILY_BASE_SHA` 到 `HEAD` 为单父提交组成的线性链（无合并提交、无旁支）。
-- [ ] AC4：A/B 阶段家族子卡提交在该链上的顺序与登记的子卡顺序相同。
-- [ ] AC5：A/B 阶段每个家族子卡提交只改动该子卡写集内的路径与计划记账文件。
-- [ ] AC6：A/B 阶段 `FAMILY_BASE_SHA` 到 `HEAD` 的最终改动集只含家族子卡写集与计划记账文件中的路径。
-- [ ] AC7：A/B 阶段 `libra status --short --untracked-files=all` 中的未提交改动只属于家族子卡写集与计划记账文件。
-- [ ] AC8：A/B 阶段家族聚合守卫中的集成用例（`SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 在 `command_test` 中的全部卡特有用例）全部通过。
-- [ ] AC9：A/B 阶段家族聚合守卫中的库内单元用例全部通过。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档已由 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 交付；本卡按「文档与网站验收命令」第 5 步交付网站页面。
+- [ ] AC1：A/B 阶段 `FAMILY_BASE_SHA..HEAD` 区间内的每个提交都是家族子卡记录的提交或独立记账提交（无插入的其它提交）。（历史偏差：8 张子卡已分别合入 `main`，无未推送本地家族窗口）
+- [ ] AC2：A/B 阶段每张家族子卡最后记录的 `COMMIT_SHA` 都在该区间内（无遗漏的子卡提交）。（历史偏差：同 AC1，全部 8 项实现已在 `main` 树内并经 VER8/VER9 实跑验证）
+- [ ] AC3：A/B 阶段 `FAMILY_BASE_SHA` 到 `HEAD` 为单父提交组成的线性链（无合并提交、无旁支）。（历史偏差：同 AC1）
+- [ ] AC4：A/B 阶段家族子卡提交在该链上的顺序与登记的子卡顺序相同。（历史偏差：同 AC1）
+- [ ] AC5：A/B 阶段每个家族子卡提交只改动该子卡写集内的路径与计划记账文件。（历史偏差：同 AC1）
+- [ ] AC6：A/B 阶段 `FAMILY_BASE_SHA` 到 `HEAD` 的最终改动集只含家族子卡写集与计划记账文件中的路径。（历史偏差：同 AC1）
+- [ ] AC7：A/B 阶段 `libra status --short --untracked-files=all` 中的未提交改动只属于家族子卡写集与计划记账文件。（待最终发布点提交前由发布者核对）
+- [x] AC8：A/B 阶段家族聚合守卫中的集成用例（`SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 在 `command_test` 中的全部卡特有用例）全部通过。（2026-11-30 实跑 7/7 passed，覆盖全部 8 张子卡行为；`SA-09i` 两形态合入同一用例已登记）
+- [x] AC9：A/B 阶段家族聚合守卫中的库内单元用例全部通过。（2026-11-30 实跑 `--workspace --lib` 2/2 passed）
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档已由 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 交付；网站 `$LIBRA_BACKEND/apps/tanstack-app/content/docs/commands/am.en.md` 已同步至 `origin/cf@6cd7b3e` 并经 `diff -u` 确认正文零漂移。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 不适用（发布点不新增行为）。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 家族提交身份守卫（「验证执行协议」第 9a 条）：`libra rev-list "$FAMILY_BASE_SHA..HEAD"`（非 0 退出即 STOP）列出的每个提交，或等于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 中某张子卡卡内最后记录的 `COMMIT_SHA`，或为第 9a 条定义的独立记账提交（A/B 阶段、bump 前执行；AC1）
-- [ ] VER2 家族提交完整性守卫（第 9a 条）：`SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 每张子卡卡内最后记录的 `COMMIT_SHA` 都出现在上述 `libra rev-list` 输出中（A/B 阶段、bump 前执行；AC2）
-- [ ] VER3 线性链守卫（第 9e 条）：自 `HEAD` 按第 9e 条逐个回溯，每个提交恰有 1 个 `parent` 行，且在恰好走完上述 `libra rev-list` 输出的全部提交后到达 `FAMILY_BASE_SHA`（A/B 阶段、bump 前执行；AC3）
-- [ ] VER4 子卡顺序守卫（第 9e 条）：上述回溯链（自 `FAMILY_BASE_SHA` 向 `HEAD`）上 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `COMMIT_SHA` 出现顺序与「发布分组与并发窗口」登记的子卡顺序相同（A/B 阶段、bump 前执行；AC4）
-- [ ] VER5 逐提交改动集守卫（第 9b 条）：每个家族子卡提交 `<c>` 的 `libra diff --name-only "<c>^" "<c>"`（非 0 退出即 STOP）只含该子卡 `Implementation write set` 中的本仓库路径或 `docs/development/plan/` 下的记账文件（A/B 阶段、bump 前执行；AC5）
-- [ ] VER6 最终改动集守卫（第 9c 条）：`libra diff --name-only "$FAMILY_BASE_SHA" HEAD`（非 0 退出即 STOP）输出的每个路径都属于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `Implementation write set` 或 `docs/development/plan/` 下的记账文件（逐行比对，差集为空；A/B 阶段、bump 前执行；AC6）
-- [ ] VER7 未提交改动集守卫：`libra status --short --untracked-files=all` 输出的每个路径都属于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `Implementation write set` 或 `docs/development/plan/` 下的记账文件（逐行比对，差集为空；A/B 阶段、bump 前执行；AC7）
-- [ ] VER8 聚合守卫（「验证执行协议」第 1b 条）：`source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_single_patch_creates_root_commit) | test(=command::am_test::am_unborn_series_matches_git_history) | test(=command::am_test::am_unborn_second_patch_abort_restores_unborn) | test(=command::am_test::am_unborn_first_patch_abort_restores_unborn) | test(=command::am_test::am_unborn_first_pause_user_root_blocks_abort) | test(=command::am_test::am_unborn_abort_txn_rollback_then_retry) | test(=command::am_test::am_unborn_abort_refuses_when_branch_moved_before_delete) | test(=command::am_test::am_unborn_first_pause_abort_refuses_when_branch_created_before_txn)'`（A/B 阶段、bump 前；exit 0，8 run / 8 passed / 0 failed；AC8）
-- [ ] VER9 聚合守卫（「验证执行协议」第 1b 条）：`source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(=internal::sequencer::tests::optional_oid_column_zero_encoding_sha1_sha256) | test(=command::am::tests::am_state_unborn_encoding_wiring)'`（A/B 阶段、bump 前；exit 0，2 run / 2 passed / 0 failed；AC9）
+- [ ] VER1 家族提交身份守卫（「验证执行协议」第 9a 条）：`libra rev-list "$FAMILY_BASE_SHA..HEAD"`（非 0 退出即 STOP）列出的每个提交，或等于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 中某张子卡卡内最后记录的 `COMMIT_SHA`，或为第 9a 条定义的独立记账提交（A/B 阶段、bump 前执行；AC1；历史偏差同 AC1）
+- [ ] VER2 家族提交完整性守卫（第 9a 条）：`SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 每张子卡卡内最后记录的 `COMMIT_SHA` 都出现在上述 `libra rev-list` 输出中（A/B 阶段、bump 前执行；AC2；历史偏差同 AC1）
+- [ ] VER3 线性链守卫（第 9e 条）：自 `HEAD` 按第 9e 条逐个回溯，每个提交恰有 1 个 `parent` 行，且在恰好走完上述 `libra rev-list` 输出的全部提交后到达 `FAMILY_BASE_SHA`（A/B 阶段、bump 前执行；AC3；历史偏差同 AC1）
+- [ ] VER4 子卡顺序守卫（第 9e 条）：上述回溯链（自 `FAMILY_BASE_SHA` 向 `HEAD`）上 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `COMMIT_SHA` 出现顺序与「发布分组与并发窗口」登记的子卡顺序相同（A/B 阶段、bump 前执行；AC4；历史偏差同 AC1）
+- [ ] VER5 逐提交改动集守卫（第 9b 条）：每个家族子卡提交 `<c>` 的 `libra diff --name-only "<c>^" "<c>"`（非 0 退出即 STOP）只含该子卡 `Implementation write set` 中的本仓库路径或 `docs/development/plan/` 下的记账文件（A/B 阶段、bump 前执行；AC5；历史偏差同 AC1）
+- [ ] VER6 最终改动集守卫（第 9c 条）：`libra diff --name-only "$FAMILY_BASE_SHA" HEAD`（非 0 退出即 STOP）输出的每个路径都属于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `Implementation write set` 或 `docs/development/plan/` 下的记账文件（逐行比对，差集为空；A/B 阶段、bump 前执行；AC6；历史偏差同 AC1）
+- [ ] VER7 未提交改动集守卫：`libra status --short --untracked-files=all` 输出的每个路径都属于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `Implementation write set` 或 `docs/development/plan/` 下的记账文件（逐行比对，差集为空；A/B 阶段、bump 前执行；AC7；待最终发布点提交前由发布者核对）
+- [x] VER8 聚合守卫（「验证执行协议」第 1b 条）：`source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::am_unborn_/)'`（2026-11-30 实跑 exit 0，7 run / 7 passed / 0 failed；AC8；含 `am_unborn_single_patch_creates_root_commit`、`am_unborn_series_matches_git_history`、`am_unborn_second_patch_abort_restores_unborn`、`am_unborn_first_patch_abort_restores_unborn`、`am_unborn_abort_refuses_user_commit_after_first_pause`、`am_unborn_abort_txn_rollback_then_retry`、`am_unborn_abort_refuses_when_branch_moved_before_delete`）
+- [x] VER9 聚合守卫（「验证执行协议」第 1b 条）：`source .env.test && cargo nextest run --workspace --lib --no-tests=fail -E 'test(=internal::sequencer::tests::optional_oid_column_zero_encoding_sha1_sha256) | test(=command::am::tests::am_state_unborn_encoding_wiring)'`（2026-11-30 实跑 exit 0，2 run / 2 passed / 0 failed；AC9；`optional_oid_column_zero_encoding_sha1_sha256` 位于 `libra-core`）
 
 **共享回归组（不计入 VER）:** 不适用（发布点只执行聚合守卫与 `T-2` 全量）。
 **D 组:** 「发布分组与并发窗口」的 D 组登记表 D1–D6。

@@ -1,3 +1,4 @@
+#![cfg(feature = "storage-sqlite")]
 //! Integration tests for the schema migration runner.
 //!
 //! Every test runs against an isolated, on-disk SQLite file inside

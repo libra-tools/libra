@@ -142,8 +142,7 @@ async fn test_remote_add_duplicate_name_returns_error() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_remote_add_cold_config_flags() {
-    use libra::internal::{db::get_db_conn_instance, model::reference};
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use libra::storage::{git_store::RefKey, runtime::open_git_store_read_only};
 
     let repo_dir = tempdir().unwrap();
     test::setup_with_new_libra_in(repo_dir.path()).await;
@@ -197,11 +196,13 @@ async fn test_remote_add_cold_config_flags() {
 
     // -m writes the remote HEAD (a Head row keyed by the remote name), even
     // though the tracking ref does not exist yet.
-    let db = get_db_conn_instance().await;
-    let head_row = reference::Entity::find()
-        .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
-        .filter(reference::Column::Remote.eq("origin".to_string()))
-        .one(&db)
+    let store = open_git_store_read_only(&p.join(".libra"))
+        .await
+        .expect("open git store");
+    let head_row = store
+        .get_ref(&RefKey::RemoteHead {
+            remote: "origin".to_string(),
+        })
         .await
         .expect("query remote HEAD");
     assert!(head_row.is_some(), "-m writes refs/remotes/origin/HEAD");
@@ -1532,7 +1533,7 @@ async fn test_remote_prune_does_not_report_success_when_delete_fails() {
             .success()
     );
 
-    let db_path = repo_dir.join(".libra").join("libra.db");
+    let db_path = repo_storage_db_path(&repo_dir.join(".libra"));
     let original_mode = fs::metadata(&db_path).unwrap().permissions().mode();
     fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
     let output = run_libra_command(&["remote", "prune", "origin"], &repo_dir);

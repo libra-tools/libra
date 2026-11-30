@@ -194,7 +194,7 @@ libra branch --json --show-current      # Structured JSON output for agents
 
 ## Human Output
 
-- List: prints the branch list in refname order with `*` marking the current branch; `-v`/`-vv` align the name column to the longest name
+- List: prints the branch list in refname order with `*` marking the current branch; `-v`/`-vv` align the name column to the longest name. When color output is active (`--color` / `--color=always`, or default `auto` on a terminal), standard and `-v`/`-vv` listings honor `color.branch.current` (default `green`), `color.branch.local` (default plain with reset `\x1b[m`), and `color.branch.remote` (default `red`), using Git ANSI color names and `\x1b[m` reset with `-v` padding inside the colored span. (`color.branch`/`color.ui` cascade, `color.branch.upstream`/`plain`, and unborn/detached/`--column` color slots are not yet implemented.)
 - Safe delete: `Deleted branch feature (was abc123...)`
 - Rename: `Renamed branch 'old' to 'new'`
 - Copy: `Copied branch 'old' to 'new'`
