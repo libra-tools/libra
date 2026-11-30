@@ -3142,7 +3142,7 @@
 ### Task CS-18b: 校验 `--reset-author` 仅能与 `-C`/`-c`/`--amend` 联用（#779）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`--reset-author` 仅允许 `-C`/`-c`/`--amend` 或活动 cherry-pick；与 `--author` 冲突。cherry-pick 冲突下 `commit --reset-author --no-edit` 预填拣选消息并收尾。`compat_commit_identity_date` 6/6、`cherry_pick_test` 93/93 通过。C/D 外部门暂停。）
 **Description:** 自 `CS-18` 拆出：按 Git `builtin/commit.c:1322-1323,1355-1357`，`--reset-author` 未伴随 `-C`/`-c`/`--amend` 且不在 cherry-pick 续提时拒绝（`--reset-author can be used only with -C, -c or --amend.`），与 `--author` 同用拒绝；合法组合与 cherry-pick 冲突后续提不受影响。
 **Out of scope:** `--amend` 后索引状态（由 `CS-20` 承接）；rebase 续提中的 `--reset-author`（Libra `rebase` 不经 `commit` 续提，永久非目标）。
 
@@ -3156,20 +3156,20 @@
 **夹具（FX-BASE 之外的差异化条件）:** 含两个提交的仓库，其 author 与当前 `GIT_AUTHOR_NAME/EMAIL/DATE` 均不同；`GIT_AUTHOR_*` 与 `GIT_COMMITTER_NAME/EMAIL/DATE` 设为两组不同的值；另一个停在 `libra cherry-pick` 冲突状态、已解决冲突并暂存的仓库。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit -a --reset-author -m done` 以 stderr 含 `--reset-author can be used only with -C, -c or --amend.` 的错误失败。
-- [ ] AC2：`libra commit --amend --reset-author --author="X <x@example.com>" -m y` 以 stderr 含 `options '--reset-author' and '--author' cannot be used together` 的错误失败。
-- [ ] AC3：`libra commit --amend --reset-author -m z` 生成的新提交 author 行等于由当前 `GIT_AUTHOR_NAME`、`GIT_AUTHOR_EMAIL`、`GIT_AUTHOR_DATE` 构成的期望 author 行（原提交 author 与之不同）。
-- [ ] AC4：`libra commit -C <c> --reset-author` 生成的新提交 author 行等于同一期望 author 行（不同于提交者）。
-- [ ] AC5：`libra commit -c <c> --reset-author`（编辑器不改内容）生成的新提交 author 行等于同一期望 author 行（`<c>` 的 author 与之不同）。
-- [ ] AC6：冲突后续提的 cherry-pick 状态下 `libra commit --reset-author --no-edit` 生成的提交 author 行等于同一期望 author 行。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit -a --reset-author -m done` 以 stderr 含 `--reset-author can be used only with -C, -c or --amend.` 的错误失败。
+- [x] AC2：`libra commit --amend --reset-author --author="X <x@example.com>" -m y` 以 stderr 含 `options '--reset-author' and '--author' cannot be used together` 的错误失败。
+- [x] AC3：`libra commit --amend --reset-author -m z` 生成的新提交 author 行等于由当前 `GIT_AUTHOR_NAME`、`GIT_AUTHOR_EMAIL`、`GIT_AUTHOR_DATE` 构成的期望 author 行（原提交 author 与之不同）。
+- [x] AC4：`libra commit -C <c> --reset-author` 生成的新提交 author 行等于同一期望 author 行（不同于提交者）。
+- [x] AC5：`libra commit -c <c> --reset-author`（编辑器不改内容）生成的新提交 author 行等于同一期望 author 行（`<c>` 的 author 与之不同）。
+- [x] AC6：冲突后续提的 cherry-pick 状态下 `libra commit --reset-author --no-edit` 生成的提交 author 行等于同一期望 author 行。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=reset_author_requires_amend_or_reuse)'`（V-2；new；覆盖 AC1–AC5）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::cherry_pick_test::cherry_pick_continue_commit_reset_author)'`（V-2；new；覆盖 AC6）
+- [x] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=reset_author_requires_amend_or_reuse)'`；2026-11-29 passed（覆盖 AC1–AC5）。
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::cherry_pick_test::cherry_pick_continue_commit_reset_author)'`；2026-11-29 passed（覆盖 AC6）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test compat_commit_identity_date`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test compat_commit_identity_date`；2026-11-29 passed（6/6）。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-18`, `DEP-CS-07`

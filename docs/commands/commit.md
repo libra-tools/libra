@@ -611,8 +611,10 @@ libra commit --no-agent-trailer -m "Keep association local"
 
 When amending, reset the author to the current author identity and date instead
 of preserving the amended commit's original author. Current author identity/date
-honors `GIT_AUTHOR_*` and `--date` as described above. For new non-amend commits
-this is already the default.
+honors `GIT_AUTHOR_*` and `--date` as described above. `--reset-author` is accepted
+only with `-C`, `-c`, or `--amend`, or while concluding a stopped cherry-pick; it
+cannot be combined with `--author`. During a stopped cherry-pick, a plain `commit`
+(including `--no-edit`) seeds the picked commit's message.
 
 ```bash
 libra commit --amend --reset-author --no-edit

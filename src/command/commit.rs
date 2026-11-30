@@ -1939,6 +1939,16 @@ async fn resolve_final_message(
                 }
             })?)
         }
+    } else if let Some(state) = crate::command::cherry_pick::CherryPickState::load()
+        .await
+        .map_err(|detail| CommitError::ParentCommitLoad {
+            commit_id: "CHERRY_PICK_HEAD".to_string(),
+            detail,
+        })?
+    {
+        // A commit that concludes a stopped cherry-pick seeds the picked
+        // commit's message, including `--reset-author --no-edit`.
+        Some(load_commit_message(&state.current_oid.to_string()).await?)
     } else {
         merge_message_seed
             .or(squash_message_seed)
@@ -3196,6 +3206,26 @@ fn classify_nothing_to_commit() -> Result<CommitError, CommitError> {
 /// nothing to commit, identity/signing setup fails, object writes fail, or HEAD
 /// cannot be updated.
 pub async fn execute_safe(args: CommitArgs, output: &OutputConfig) -> CliResult<()> {
+    if args.reset_author {
+        if args.author.is_some() {
+            return Err(CliError::failure(
+                "options '--reset-author' and '--author' cannot be used together",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        let reuse = args.reuse_message.is_some() || args.reedit_message.is_some() || args.amend;
+        if !reuse
+            && !matches!(
+                crate::command::cherry_pick::CherryPickState::is_in_progress().await,
+                Ok(true)
+            )
+        {
+            return Err(CliError::failure(
+                "--reset-author can be used only with -C, -c or --amend.",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+    }
     if let Some(spec) = args.fixup.as_deref()
         && let Some((prefix, _)) = spec.split_once(':')
     {

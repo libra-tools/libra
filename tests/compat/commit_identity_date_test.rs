@@ -535,3 +535,122 @@ fn commit_output_date_line() {
         "plain commit must not print Date"
     );
 }
+
+#[test]
+fn reset_author_requires_amend_or_reuse() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.success(&fixture.repo, &["config", "set", "user.name", "C O"]);
+    fixture.success(
+        &fixture.repo,
+        &["config", "set", "user.email", "co@example.com"],
+    );
+    fs::write(fixture.repo.join("a.txt"), "a\n").expect("write a");
+    fixture.success(&fixture.repo, &["add", "a.txt"]);
+    fixture.success(
+        &fixture.repo,
+        &["commit", "-m", "base", "--no-gpg-sign", "--no-verify"],
+    );
+    let source = fixture.rev_parse("HEAD");
+
+    let plain = fixture.run(
+        &fixture.repo,
+        &[
+            "commit",
+            "-a",
+            "--reset-author",
+            "-m",
+            "done",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(!plain.status.success());
+    assert!(
+        String::from_utf8_lossy(&plain.stderr)
+            .contains("--reset-author can be used only with -C, -c or --amend."),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+
+    let conflict = fixture.run(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--reset-author",
+            "--author=X <x@example.com>",
+            "-m",
+            "y",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("options '--reset-author' and '--author' cannot be used together"),
+        "{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+
+    let expected = "author Now Author <now@example.com> 1700000000 +0200";
+    let env = [
+        ("GIT_AUTHOR_NAME", "Now Author"),
+        ("GIT_AUTHOR_EMAIL", "now@example.com"),
+        ("GIT_AUTHOR_DATE", "1700000000 +0200"),
+    ];
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--reset-author",
+            "-m",
+            "z",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &env,
+    );
+    assert_eq!(
+        first_line_with(&fixture.cat_file("HEAD"), "author "),
+        expected
+    );
+
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-C",
+            &source,
+            "--reset-author",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &env,
+    );
+    assert_eq!(
+        first_line_with(&fixture.cat_file("HEAD"), "author "),
+        expected
+    );
+
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-c",
+            &source,
+            "--reset-author",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("GIT_EDITOR", "true"), env[0], env[1], env[2]],
+    );
+    assert_eq!(
+        first_line_with(&fixture.cat_file("HEAD"), "author "),
+        expected
+    );
+}
