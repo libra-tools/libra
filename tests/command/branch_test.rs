@@ -3989,3 +3989,111 @@ fn column_golden_16_branch_columns_81() {
         "AC1 t3200#52 golden"
     );
 }
+
+// issues/541 URM-08: branch inherit/startpoint DB errors fail closed.
+#[test]
+fn urm08_branch_startpoint_resolution_error_is_fail_closed() {
+    use std::fs;
+
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let repo = tempfile::tempdir().unwrap();
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], p, &env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "a@b.c"], p, &env),
+        "email",
+    );
+    fs::write(p.join("a.txt"), "a\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c"], p, &env),
+        "commit",
+    );
+    let oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "origin", "https://example.com/r.git"],
+            p,
+            &env,
+        ),
+        "remote add",
+    );
+    let sql = |query: &str| {
+        let url = format!(
+            "sqlite://{}?mode=rw",
+            p.join(".libra").join("libra.db").display()
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut opts = sea_orm::ConnectOptions::new(url);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                query.to_string(),
+            ))
+            .await
+            .expect("sql");
+            db.close().await.ok();
+        });
+    };
+    sql(
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('refs/remotes/origin/main', 'Branch', 'bad-oid', 'origin')",
+    );
+
+    let out = run_libra_command_with_env(
+        &[
+            "branch",
+            "--track=inherit",
+            "new",
+            "refs/remotes/origin/main",
+        ],
+        p,
+        &env,
+    );
+    assert!(!out.status.success(), "corrupt tracking row must fail");
+    let verify = run_libra_command_with_env(&["rev-parse", "--verify", "refs/heads/new"], p, &env);
+    assert!(!verify.status.success(), "no branch created");
+    let db = fs::read(p.join(".libra").join("libra.db")).unwrap();
+    assert!(
+        !db.windows(b"refs/heads/new".len())
+            .any(|window| window == b"refs/heads/new"),
+        "no reflog/branch residue"
+    );
+
+    // Reuse the valid oid by replacing the corrupt row.
+    sql(&format!(
+        "UPDATE reference SET `commit` = '{oid}' WHERE `name` = 'refs/remotes/origin/main' AND `kind` = 'Branch'"
+    ));
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "branch",
+                "--track=inherit",
+                "new",
+                "refs/remotes/origin/main",
+            ],
+            p,
+            &env,
+        ),
+        "valid inherit tracking succeeds",
+    );
+    let upstream = run_libra_command_with_env(&["config", "branch.new.remote"], p, &env);
+    assert_cli_success(&upstream, "read upstream");
+    assert_eq!(String::from_utf8_lossy(&upstream.stdout).trim(), "origin");
+}

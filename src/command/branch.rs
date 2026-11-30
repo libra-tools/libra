@@ -2404,11 +2404,19 @@ async fn plan_create_tracking(
                 merge: name,
                 local: true,
             }),
-            Err(_) => Err(BranchError::TrackStartNotBranch(start.to_string())),
+            Err(BranchError::UpstreamMissing(_)) => {
+                Err(BranchError::TrackStartNotBranch(start.to_string()))
+            }
+            Err(error) => Err(error),
         },
         BranchTrackMode::Inherit => {
             if local_branch_exists(start).await? {
-                match ConfigKv::branch_config(start).await.ok().flatten() {
+                match ConfigKv::branch_config(start).await.map_err(|error| {
+                    branch_config_read_error(
+                        format!("upstream configuration for branch '{start}'"),
+                        error,
+                    )
+                })? {
                     Some(config) => {
                         let local = config.remote == ".";
                         Ok(PlannedCreateTracking::Write {
@@ -2436,7 +2444,10 @@ async fn plan_create_tracking(
                         merge: name,
                         local: true,
                     }),
-                    Err(_) => Err(BranchError::TrackStartNotBranch(start.to_string())),
+                    Err(BranchError::UpstreamMissing(_)) => {
+                        Err(BranchError::TrackStartNotBranch(start.to_string()))
+                    }
+                    Err(error) => Err(error),
                 }
             }
         }
