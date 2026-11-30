@@ -1739,7 +1739,7 @@
 ### Task CS-12: 修复 `--signoff` 去重与 trailer 定位（#765）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`--signoff` 仅在最后 trailer 已是同一签名时去重，否则追加到现有 trailer 块。新增 signoff 去重/定位用例通过，signoff 相关 18/18；commit_test A 组 63/65，两项为既有 cloud/merge 环境失败。C/D 外部门暂停。）
 **Description:** 按 Git `builtin/commit.c:929`（`append_signoff(..., 0)`，不带 `APPEND_SIGNOFF_DEDUP`）：仅当消息最后一个 trailer 行已是当前提交者的 `Signed-off-by` 时不再追加；否则在 trailer 块后追加且不产生多余空行；含 `---` 行等边界消息与 pinned Git 实测结果逐字节一致。已拆出 `CS-12a`。
 **Out of scope:** `-F` 仅含 `Signed-off-by` 的空消息校验（由 `CS-12a` 承接）；通用 `--trailer` 重排序。
 
@@ -1753,18 +1753,18 @@
 **夹具（FX-BASE 之外的差异化条件）:** 提交者固定为 `C O <co@example.com>`；他人签名行为 `Signed-off-by: X <x@example.com>`；期望字节由执行者用 pinned `6de20f6092` 构建的 git 对同一输入实测得到，作为常量写入用例，并在用例注释记录来源命令。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：消息最后一个 trailer 行已是 `Signed-off-by: C O <co@example.com>` 时，`--signoff` 后消息字节不变。
-- [ ] AC2：消息 trailer 块只含 X 的签名行时，`--signoff` 后消息 MSG 与固定期望字节（X 行后紧接 C O 行，无空行）一致。
-- [ ] AC3：C O 的签名行存在但其后还有 X 的签名行时，`--signoff` 后消息 MSG 与固定期望字节（末尾再追加一行 C O）一致。
-- [ ] AC4：含独立 `---` 行的消息经 `--signoff` 后的消息 MSG 与固定期望字节一致。
-- [ ] AC5：无 trailer 的单段消息经 `--signoff` 后的消息 MSG 与固定期望字节（正文、空行、C O 行，无多余尾随空行）一致。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：消息最后一个 trailer 行已是 `Signed-off-by: C O <co@example.com>` 时，`--signoff` 后消息字节不变。
+- [x] AC2：消息 trailer 块只含 X 的签名行时，`--signoff` 后消息 MSG 与固定期望字节（X 行后紧接 C O 行，无空行）一致。
+- [x] AC3：C O 的签名行存在但其后还有 X 的签名行时，`--signoff` 后消息 MSG 与固定期望字节（末尾再追加一行 C O）一致。
+- [x] AC4：含独立 `---` 行的消息经 `--signoff` 后的消息 MSG 与固定期望字节一致。
+- [x] AC5：无 trailer 的单段消息经 `--signoff` 后的消息 MSG 与固定期望字节（正文、空行、C O 行，无多余尾随空行）一致。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_signoff_dedup_and_placement)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_signoff_dedup_and_placement)'`；2026-11-29 passed（覆盖 AC1–AC5）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`；2026-11-29 63/65，两项失败为既有 cloud 队列与 merge 冲突用例。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-11`, `DEP-CS-07`

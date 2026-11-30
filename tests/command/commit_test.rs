@@ -4058,3 +4058,64 @@ fn commit_trailer_only_message_is_empty() {
         "verbatim message kept byte-for-byte: {message:?}"
     );
 }
+
+#[test]
+fn commit_signoff_dedup_and_placement() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "C O"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "co@example.com"], p),
+        "email",
+    );
+    let signoff = "Signed-off-by: C O <co@example.com>";
+    let cases = [
+        (
+            format!("subject\n\n{signoff}\n"),
+            format!("subject\n\n{signoff}"),
+        ),
+        (
+            "subject\n\nSigned-off-by: X <x@example.com>\n".to_string(),
+            format!("subject\n\nSigned-off-by: X <x@example.com>\n{signoff}"),
+        ),
+        (
+            format!("subject\n\n{signoff}\nSigned-off-by: X <x@example.com>\n"),
+            format!("subject\n\n{signoff}\nSigned-off-by: X <x@example.com>\n{signoff}"),
+        ),
+        (
+            "subject\n\n---\nbody\n".to_string(),
+            format!("subject\n\n---\nbody\n\n{signoff}"),
+        ),
+        (
+            "single paragraph\n".to_string(),
+            format!("single paragraph\n\n{signoff}"),
+        ),
+    ];
+    for (index, (input, expected)) in cases.iter().enumerate() {
+        let file = format!("case{index}.txt");
+        let msg_path = p.join(format!("msg{index}.txt"));
+        fs::write(p.join(&file), format!("{index}\n")).unwrap();
+        fs::write(&msg_path, input).unwrap();
+        assert_cli_success(&run_libra_command(&["add", &file], p), "stage");
+        let out = run_libra_command(
+            &[
+                "commit",
+                "-s",
+                "-F",
+                msg_path.to_str().unwrap(),
+                "--no-gpg-sign",
+                "--no-verify",
+            ],
+            p,
+        );
+        assert_cli_success(&out, &format!("case {index}"));
+        let object = run_libra_command(&["cat-file", "commit", "HEAD"], p);
+        assert_cli_success(&object, "cat-file");
+        let object = String::from_utf8_lossy(&object.stdout).into_owned();
+        let actual = object.split_once("\n\n").map(|(_, m)| m).unwrap_or("");
+        assert_eq!(actual, expected, "case {index}");
+    }
+}

@@ -318,7 +318,9 @@ and commits it — matching Git's `t2203` behavior.
 ### `-s, --signoff`
 
 Add a `Signed-off-by` trailer at the end of the commit message, using the committer's
-identity.
+identity. If the message's final trailer line is already that exact signoff, nothing is
+appended; otherwise the signoff joins the existing trailer block without an extra blank
+line.
 
 ```bash
 libra commit -s -m "Add feature"

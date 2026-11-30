@@ -172,7 +172,7 @@ intent-to-add 条目（`libra add -N`）只是占位，不是已暂存内容：�
 
 ### `-s, --signoff`
 
-使用 committer 身份在提交消息末尾添加 `Signed-off-by` trailer。
+使用 committer 身份在提交消息末尾添加 `Signed-off-by` trailer。若消息最后一个 trailer 行已是同一签名，则不重复追加；否则追加到现有 trailer 块末尾且不产生多余空行。
 
 ```bash
 libra commit -s -m "Add feature"

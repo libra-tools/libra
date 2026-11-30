@@ -1476,7 +1476,7 @@ async fn run_commit_with_index(
             // Route through append_trailers so `-s` joins an existing trailer
             // block (e.g. from `--trailer`) instead of opening a second
             // paragraph a Git-strict trailer parser would not see.
-            Some(line) => append_trailers(&final_message, std::slice::from_ref(line)),
+            Some(line) => append_signoff(&final_message, line),
             None => final_message.clone(),
         };
         if !dry_run {
@@ -1678,7 +1678,7 @@ async fn run_commit_with_index(
     // Normal (non-amend) path
     let mut commit_message = match &signoff_line {
         // See the amend path: `-s` must join an existing trailer block.
-        Some(line) => append_trailers(&message, std::slice::from_ref(line)),
+        Some(line) => append_signoff(&message, line),
         None => message.clone(),
     };
     if !dry_run {
@@ -2402,6 +2402,19 @@ fn trim_empty_lines(lines: &[String]) -> Vec<String> {
 /// Git-parseable block); otherwise open a new final paragraph (blank line).
 /// The old single-newline branch for newline-terminated messages glued
 /// trailers onto the last body line, invisible to a Git-strict parser.
+/// Append a `Signed-off-by` trailer unless the last trailer line already is
+/// that exact signoff. Git calls `append_signoff(..., 0)`, so only the final
+/// line matters (a same-identity signoff earlier in the block is duplicated).
+fn append_signoff(message: &str, line: &str) -> String {
+    let trimmed = message.trim_end();
+    if crate::internal::log::trailer::ends_with_trailer_block(trimmed)
+        && trimmed.rsplit('\n').next() == Some(line)
+    {
+        return message.to_string();
+    }
+    append_trailers(message, &[line.to_string()])
+}
+
 pub(crate) fn append_trailers(message: &str, trailers: &[String]) -> String {
     let trailers_block = trailers.join("\n");
     let trimmed = message.trim_end();
