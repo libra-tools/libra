@@ -41,6 +41,8 @@ missing one is dropped.
   `LBR-REPO-002` if a blob/tree entry still points at a missing or wrong-type
   object.
 - `--add <path>...` (re)stages files from the working tree, allowing paths not
+  yet tracked. Re-staging a path that was staged with intent-to-add clears that
+  bit, so it becomes an ordinary staged addition.
   yet tracked. Working-tree symlinks are staged as mode `120000` blobs whose
   content is the link target bytes; the target is not followed. Without
   `--add`, a positional path must already be tracked.

@@ -1235,3 +1235,70 @@ fn update_index_verbose_reports_actions() {
         "remove 'v.txt'"
     );
 }
+
+// issues/540 UX-03: re-staging clears the intent-to-add bit.
+fn ux03_ita_repo() -> tempfile::TempDir {
+    let repo = init_repo();
+    let p = repo.path();
+    assert!(
+        run_libra_command(&["config", "user.name", "A U Thor"], p)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["config", "user.email", "a@b.c"], p)
+            .status
+            .success()
+    );
+    for name in ["a", "b", "c"] {
+        fs::write(p.join(name), format!("{name}\n")).unwrap();
+        assert!(
+            run_libra_command(&["add", "--intent-to-add", name], p)
+                .status
+                .success()
+        );
+    }
+    repo
+}
+
+fn ux03_status_line(repo: &tempfile::TempDir, path: &str) -> String {
+    let out = run_libra_command(&["status", "--porcelain"], repo.path());
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|line| line.ends_with(&format!(" {path}")))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing {path} in status:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+        .to_string()
+}
+
+#[test]
+fn ux03_positional_clears_ita() {
+    let repo = ux03_ita_repo();
+    assert!(
+        run_libra_command(&["update-index", "a"], repo.path())
+            .status
+            .success()
+    );
+    assert_eq!(ux03_status_line(&repo, "a"), "A  a");
+}
+
+#[test]
+fn ux03_stdin_clears_ita() {
+    let repo = ux03_ita_repo();
+    let out = run_libra_command_with_stdin(&["update-index", "--stdin"], repo.path(), "b\n");
+    assert!(out.status.success());
+    assert_eq!(ux03_status_line(&repo, "b"), "A  b");
+}
+
+#[test]
+fn ux03_info_only_clears_ita() {
+    let repo = ux03_ita_repo();
+    let out = run_libra_command(&["update-index", "--info-only", "c"], repo.path());
+    assert!(out.status.success());
+    assert_eq!(ux03_status_line(&repo, "c"), "A  c");
+}

@@ -597,7 +597,7 @@ fn process_one_path(
 
     let absolute = resolve_within_worktree(path_str, workdir).map_err(usage)?;
     let entry = stage_working_tree_path(path_str, &absolute, workdir, ctx.info_only)?;
-    crate::utils::index_ext::update_preserving_file_mode(index, entry, file_mode);
+    crate::utils::index_ext::update_preserving_file_mode_except_intent(index, entry, file_mode);
     updated += 1;
     verbose_line(output, ctx, &format!("add '{path_str}'"));
 
