@@ -71,11 +71,9 @@ libra gc --no-prune
 
 ### `--aggressive`
 
-Spend more time optimizing the pack (a larger delta-compression window). The
-enlarged window (`gc.aggressiveWindow`/`gc.aggressiveDepth`, Git's 250/50
-defaults) lands with `repack --window`/`--depth` (MX-09); until then the flag
-is accepted and reported in the `--json` envelope (`data.aggressive`) without
-changing pack parameters.
+Spend more time optimizing the pack with Git's aggressive delta window (250) and
+depth (50) defaults; the flag is also reported in the `--json` envelope
+(`data.aggressive`).
 
 ```bash
 libra gc --aggressive

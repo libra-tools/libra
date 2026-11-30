@@ -1388,3 +1388,156 @@ fn test_rm_cached_intent_to_add_entry() {
         "rm --cached keeps the worktree file untracked: {status}"
     );
 }
+
+#[test]
+#[serial(cwd)]
+fn remove_pathspec_from_file_stdin_and_validation() {
+    use std::fs;
+
+    let repo = create_committed_repo_via_cli();
+    for name in ["a", "b"] {
+        create_file(repo.path().join(name).to_str().unwrap(), name);
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "a", "b"], repo.path()),
+        "add a b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add a b"], repo.path()),
+        "commit a b",
+    );
+    let stdin =
+        run_libra_command_with_stdin(&["rm", "--pathspec-from-file=-"], repo.path(), "a\nb\n");
+    assert_cli_success(&stdin, "rm from stdin");
+    assert!(!repo.path().join("a").exists());
+    assert!(!repo.path().join("b").exists());
+
+    fs::write(repo.path().join("c"), "c").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "c"], repo.path()), "add c");
+    let nul = run_libra_command_with_stdin(
+        &["rm", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+        repo.path(),
+        "c\0",
+    );
+    assert_cli_success(&nul, "rm nul stdin");
+    assert!(!repo.path().join("c").exists());
+
+    let conflict = run_libra_command(&["rm", "--pathspec-from-file=-", "a"], repo.path());
+    assert!(!conflict.status.success());
+    let bare_nul = run_libra_command(&["rm", "--pathspec-file-nul", "a"], repo.path());
+    assert!(!bare_nul.status.success());
+}
+
+#[test]
+#[serial(cwd)]
+fn remove_dry_run_short_flag() {
+    let repo = create_committed_repo_via_cli();
+    let before = run_libra_command(&["status", "--porcelain"], repo.path());
+    let out = run_libra_command(&["rm", "-n", "tracked.txt"], repo.path());
+    assert_cli_success(&out, "rm -n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "rm 'tracked.txt'"
+    );
+    assert!(repo.path().join("tracked.txt").exists());
+    let after = run_libra_command(&["status", "--porcelain"], repo.path());
+    assert_eq!(before.stdout, after.stdout, "dry-run must not modify state");
+}
+
+#[cfg(unix)]
+#[test]
+#[serial(cwd)]
+fn remove_dry_run_sigpipe_keeps_index() {
+    let repo = create_committed_repo_via_cli();
+    let mut names = Vec::new();
+    for i in 0..2000 {
+        let name = format!("many-{i}.txt");
+        create_file(repo.path().join(&name).to_str().unwrap(), "x");
+        names.push(name);
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "--all"], repo.path()),
+        "add many",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "many"], repo.path()),
+        "commit many",
+    );
+    let home = repo.path().join(".pipe-home");
+    fs::create_dir_all(&home).unwrap();
+    let script = format!(
+        "trap '' PIPE; \"{}\" rm -n 'many-*' | head -n 1 >/dev/null; printf '%s' \"${{PIPESTATUS[0]}}\"",
+        env!("CARGO_BIN_EXE_libra")
+    );
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .current_dir(repo.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("LIBRA_TEST", "1")
+        .output()
+        .expect("run sigpipe probe");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "141",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!repo.path().join(".libra/index.lock").exists());
+    assert!(repo.path().join("many-0.txt").exists());
+}
+
+fn rm_commit_file(p: &std::path::Path, path: &str, content: &str, message: &str) {
+    std::fs::write(p.join(path), content).unwrap();
+    assert_cli_success(&run_libra_command(&["add", path], p), "add fixture");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", message, "--no-gpg-sign"], p),
+        "commit fixture",
+    );
+}
+
+fn rm_unmerged_fixture() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    rm_commit_file(p, "a", "a0\n", "a0");
+    rm_commit_file(p, "k", "k\n", "k");
+    assert_cli_success(&run_libra_command(&["branch", "D"], p), "branch D");
+    assert_cli_success(&run_libra_command(&["checkout", "D"], p), "co D");
+    std::fs::remove_file(p.join("a")).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "delete a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "delete", "--no-gpg-sign"], p),
+        "commit delete",
+    );
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    rm_commit_file(p, "a", "a1\n", "a1");
+    let out = run_libra_command(&["merge", "D"], p);
+    assert_ne!(out.status.code(), Some(0));
+    repo
+}
+
+#[test]
+fn rm_unmerged_path_removes_all_stages() {
+    let repo = rm_unmerged_fixture();
+    let p = repo.path();
+    let before = run_libra_command(&["ls-files", "-u"], p);
+    assert_eq!(String::from_utf8_lossy(&before.stdout).lines().count(), 2);
+    assert_cli_success(&run_libra_command(&["rm", "a"], p), "rm unmerged");
+    assert!(run_libra_command(&["ls-files", "-u"], p).stdout.is_empty());
+    assert!(!p.join("a").exists());
+
+    let repo = rm_unmerged_fixture();
+    let p = repo.path();
+    std::fs::remove_file(p.join("a")).unwrap();
+    assert_cli_success(&run_libra_command(&["rm", "a"], p), "rm missing");
+    assert!(run_libra_command(&["ls-files", "-u"], p).stdout.is_empty());
+
+    let repo = rm_unmerged_fixture();
+    let p = repo.path();
+    std::fs::write(p.join("a"), "locally edited\n").unwrap();
+    assert_cli_success(&run_libra_command(&["rm", "a"], p), "rm modified");
+    assert!(run_libra_command(&["ls-files", "-u"], p).stdout.is_empty());
+    assert!(!p.join("a").exists());
+}

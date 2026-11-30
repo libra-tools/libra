@@ -37,9 +37,9 @@ pub struct CleanArgs {
     /// Show what would be removed without actually removing
     #[clap(short = 'n', long)]
     pub dry_run: bool,
-    /// Force removal of untracked files
-    #[clap(short, long)]
-    pub force: bool,
+    /// Force removal of untracked files (`-f -f` also removes nested repos with `-d`)
+    #[clap(short, long, action = clap::ArgAction::Count)]
+    pub force: u8,
     /// Remove untracked directories in addition to untracked files
     #[clap(short = 'd', long = "dir")]
     pub directories: bool,
@@ -71,6 +71,8 @@ enum CleanError {
     MissingMode,
     #[error("invalid arguments: {0}")]
     InvalidArgs(String),
+    #[error("{0}")]
+    Config(String),
     #[error("failed to load index: {0}")]
     LoadIndex(String),
     #[error("{0}")]
@@ -164,16 +166,21 @@ pub async fn execute_safe(args: CleanArgs, output: &OutputConfig) -> CliResult<(
             )))
         })?;
 
-    let clean_output = run_clean(args, pathspecs).map_err(clean_cli_error)?;
+    let clean_output = run_clean(args, pathspecs).await.map_err(clean_cli_error)?;
 
     if output.is_json() {
         emit_json_data("clean", &clean_output, output)?;
     } else if !output.quiet {
+        let workdir = util::working_dir();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| workdir.clone());
         for path in &clean_output.removed {
+            let display = pathdiff::diff_paths(workdir.join(path), &cwd)
+                .map(|relative| relative.display().to_string())
+                .unwrap_or_else(|| path.clone());
             if clean_output.dry_run {
-                println!("Would remove {path}");
+                println!("Would remove {display}");
             } else {
-                println!("Removing {path}");
+                println!("Removing {display}");
             }
         }
     }
@@ -181,8 +188,27 @@ pub async fn execute_safe(args: CleanArgs, output: &OutputConfig) -> CliResult<(
     Ok(())
 }
 
-fn run_clean(args: CleanArgs, pathspecs: Option<PathspecSet>) -> Result<CleanOutput, CleanError> {
-    if !args.force && !args.dry_run {
+async fn run_clean(
+    args: CleanArgs,
+    pathspecs: Option<PathspecSet>,
+) -> Result<CleanOutput, CleanError> {
+    let require_force = match crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "clean.requireForce",
+    )
+    .await
+    {
+        Ok(Some(value)) => {
+            crate::internal::config::parse_git_config_bool(&value).ok_or_else(|| {
+                CleanError::Config(format!(
+                    "bad boolean config value '{value}' for 'clean.requireforce'"
+                ))
+            })?
+        }
+        Ok(None) => true,
+        Err(error) => return Err(CleanError::Config(error.to_string())),
+    };
+    if require_force && args.force == 0 && !args.dry_run {
         return Err(CleanError::MissingMode);
     }
 
@@ -285,12 +311,35 @@ fn run_clean(args: CleanArgs, pathspecs: Option<PathspecSet>) -> Result<CleanOut
     // contains it may be removed.
     let workdir_root = util::working_dir();
     let nested_roots = nested_repository_roots(&workdir_root);
-    if !nested_roots.is_empty() {
+    if args.force < 2 && !nested_roots.is_empty() {
         untracked.retain(|candidate| {
             !nested_roots.iter().any(|root| {
                 candidate == root || candidate.starts_with(root) || root.starts_with(candidate)
             })
         });
+    }
+
+    // Without `-d` and without an explicit pathspec, Git does not descend
+    // into untracked directories. An explicit pathspec lifts that restriction.
+    if !args.directories && pathspecs.is_none() {
+        let untracked_dirs = find_untracked_dirs(&index, policy, &layers)?;
+        untracked.retain(|path| {
+            !untracked_dirs
+                .iter()
+                .any(|dir| !dir.as_os_str().is_empty() && path.starts_with(dir))
+        });
+    }
+
+    // Without an explicit pathspec, Git confines `clean` to the current
+    // directory and its descendants. JSON keeps repository-root-relative paths.
+    if pathspecs.is_none() {
+        let workdir = util::working_dir();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| workdir.clone());
+        if let Some(cwd_rel) = pathdiff::diff_paths(&cwd, &workdir)
+            && !cwd_rel.as_os_str().is_empty()
+        {
+            untracked.retain(|path| path.starts_with(&cwd_rel));
+        }
     }
 
     // PD-07: apply <pathspec>... limiting through the shared engine. The
@@ -493,11 +542,17 @@ fn find_untracked_dirs(
 /// Check if a path matches an exclude pattern using glob-style matching.
 /// Supports * (match any characters) and ? (match single character).
 fn matches_exclude_pattern(path: &str, pattern: &str) -> bool {
-    // Escape special regex characters, then convert glob patterns
+    let pattern = pattern.trim_end_matches('/');
+    if pattern.is_empty() {
+        return false;
+    }
     let mut regex_pattern = String::new();
-    regex_pattern.push('^');
-    let chars = pattern.chars();
-    for c in chars {
+    if !pattern.contains('/') {
+        regex_pattern.push_str("(?:^|/)");
+    } else {
+        regex_pattern.push('^');
+    }
+    for c in pattern.chars() {
         match c {
             '*' => regex_pattern.push_str(".*"),
             '?' => regex_pattern.push('.'),
@@ -508,13 +563,12 @@ fn matches_exclude_pattern(path: &str, pattern: &str) -> bool {
             _ => regex_pattern.push(c),
         }
     }
-    regex_pattern.push('$');
+    regex_pattern.push_str("(?:$|/)");
 
     if let Ok(re) = regex::Regex::new(&regex_pattern) {
         re.is_match(path)
     } else {
-        // Fallback to simple string matching
-        path.contains(pattern)
+        path == pattern || path.starts_with(&format!("{pattern}/"))
     }
 }
 
@@ -528,6 +582,9 @@ fn clean_cli_error(error: CleanError) -> CliError {
             CliError::fatal(format!("invalid arguments: {message}"))
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
         }
+        CleanError::Config(message) => CliError::fatal(message)
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128),
         CleanError::LoadIndex(message) => {
             CliError::fatal(format!("failed to load index: {message}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)

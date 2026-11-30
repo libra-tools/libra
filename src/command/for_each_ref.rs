@@ -359,7 +359,16 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
             // A configured remote HEAD (`refs/remotes/<remote>/HEAD`, e.g. via
             // `remote set-head`) is a symbolic ref. Git lists it with the object
             // its target resolves to and exposes the target via `%(symref)`.
-            if let Some(Head::Branch(target_branch)) = Head::remote_current(&remote.name).await {
+            let remote_head = Head::remote_current_result(&remote.name)
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to resolve remote HEAD for '{}': {error}",
+                        remote.name
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+            if let Some(Head::Branch(target_branch)) = remote_head {
                 let target = if target_branch.starts_with("refs/") {
                     target_branch
                 } else {

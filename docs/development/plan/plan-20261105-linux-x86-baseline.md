@@ -120,7 +120,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：release workflow 的 x86-64 CFLAGS 与构建前 fail-closed 检查、actionlint 及 3 个 release guard target 8/8 通过；按用户指示暂停新 tag 官方产物与 N5105 实机外部门。）
 
 **Issue:** [#1060](https://github.com/libra-tools/libra/issues/1060)
 

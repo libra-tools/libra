@@ -31,6 +31,9 @@ attributes 修改不会影响对既有 `TREEISH` 的归档。`export-subst` 尚�
 | `--prefix <PREFIX>` | | 为每个归档路径添加相对目录前缀 | 无 |
 | `--verbose` | `-v` | 将每个归档路径（已应用 prefix）作为进度报告到 stderr | false |
 | `--add-file=<file>` | | 将未跟踪的工作树文件按其 basename 加入归档（位于 `--prefix` 下）。可重复；不受 `[PATH]...` 过滤。必须出现在 `[TREEISH]` 之前。 | 无 |
+| `--add-virtual-file=<path>:<content>` | | 添加内联文件（可重复）；拒绝绝对路径、`..` 与 `.libra`。 | 无 |
+| `--worktree-attributes` | | 使用工作树根属性文件而不是归档树计算 `export-ignore`。 | false |
+| `--remote=<repo>` / `--exec=<cmd>` | | 为 Git 兼容接受，但以 `LBR-UNSUPPORTED-001` 拒绝；请在本地获取提交后归档。 | N/A |
 | `--compression-level <0-9>` | | `tar.gz`/`tar.bz2`/`zip` 的压缩级别（普通 `tar` 忽略）。这是 Git 的 `-0`..`-9`，clap 无法建模为裸数字标志。bzip2 没有级别 0，因此 0 按 1 处理。 | 格式默认值 |
 | `--mtime <time>` | | 设置所有归档条目的修改时间（与 `--since`/`--until` 相同的日期格式：`YYYY-MM-DD`、RFC 3339、相对时间或 Unix 时间戳）。 | 被归档提交的 committer time |
 

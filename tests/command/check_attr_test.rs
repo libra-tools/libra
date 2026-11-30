@@ -228,6 +228,18 @@ fn check_attr_cached_and_source_matrix() {
         "--all --cached must report the staged value: {}",
         String::from_utf8_lossy(&all_cached.stdout)
     );
+
+    // AT3: the two explicit sources are mutually exclusive.
+    let conflict = run_libra_command(
+        &["check-attr", "--cached", "--source=HEAD", "diff", "a.txt"],
+        root,
+    );
+    assert_eq!(conflict.status.code(), Some(129));
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("cannot be used with"),
+        "{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
 }
 
 /// PM-18: global attribute sources follow Git — XDG default, HOME fallback,

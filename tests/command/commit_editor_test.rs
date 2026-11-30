@@ -1128,3 +1128,58 @@ fn test_allow_empty_message_accepts_unedited_template() {
         "E7 commits the template body"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn commit_verbatim_unedited_template_commits() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    stage_file(&repo, "a.txt", "x\n");
+    let template = "verbatim subject\n\nbody line\n# comment\n";
+    let tpl = temp.path().join("tpl.txt");
+    fs::write(&tpl, template).unwrap();
+
+    let out = run_libra_env(
+        &[
+            "commit",
+            "--cleanup=verbatim",
+            "--no-status",
+            "-t",
+            tpl.to_str().unwrap(),
+        ],
+        &repo,
+        &[("EDITOR", "true")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "verbatim unedited template must commit: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = run_libra(&["cat-file", "commit", "HEAD"], &repo);
+    assert!(raw.status.success(), "cat-file commit failed");
+    let object = String::from_utf8_lossy(&raw.stdout).into_owned();
+    let body = object
+        .split_once("\n\n")
+        .map(|(_, body)| body.to_string())
+        .expect("commit object has a message");
+    let without_one_newline = template.strip_suffix('\n').unwrap_or(template);
+    assert!(
+        body == template || body == without_one_newline,
+        "verbatim template must be committed byte-for-byte (at most one trailing newline differs): {body:?}"
+    );
+
+    stage_file(&repo, "a.txt", "y\n");
+    let default = run_libra_env(
+        &["commit", "--no-status", "-t", tpl.to_str().unwrap()],
+        &repo,
+        &[("EDITOR", "true")],
+    );
+    assert_eq!(default.status.code(), Some(128), "default cleanup aborts");
+    assert!(
+        String::from_utf8_lossy(&default.stderr).contains("LBR-REPO-003"),
+        "{}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+}

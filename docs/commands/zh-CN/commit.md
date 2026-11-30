@@ -113,11 +113,11 @@ libra commit -F message.txt
 
 ### `--allow-empty-message`
 
-允许清理后为空的提交消息，同时绕过未编辑模板中止。不隐含 `--allow-empty`。`commit-msg` hook 仍可拒绝空文件。
+允许清理后为空的提交消息，同时绕过未编辑模板中止。未给此 flag 时，仅含空行与 `Signed-off-by:` trailer 的消息视为空；`--cleanup=verbatim` 下任意非空字节序列都会保留。不隐含 `--allow-empty`。`commit-msg` hook 仍可拒绝空文件。
 
 ### `-t, --template <FILE>`
 
-以 `FILE` 内容作为初始提交消息：打开编辑器时（无其它消息源的默认情形）用作编辑器初始缓冲，`--no-edit` 时直接用作消息。`-t` 未给时回落到 `commit.template` 配置（文件路径，前导 `~/` 展开为 `$HOME`）。当提供消息源（`-m`/`-F`/`-C`/`-c`/`--fixup`/`--squash`）时模板被忽略——该源胜出，模板文件甚至不会被读取。与 Git 一致：若编辑器未改动模板，则中止提交（"you did not edit the message"）；清理后为空（`strip`/`default` 下的纯注释模板）则报 `aborting commit due to empty commit message`。`--no-edit` 不触发未编辑检查。
+以 `FILE` 内容作为初始提交消息：打开编辑器时（无其它消息源的默认情形）用作编辑器初始缓冲，`--no-edit` 时直接用作消息。`-t` 未给时回落到 `commit.template` 配置（文件路径，前导 `~/` 展开为 `$HOME`）。当提供消息源（`-m`/`-F`/`-C`/`-c`/`--fixup`/`--squash`）时模板被忽略——该源胜出，模板文件甚至不会被读取。与 Git 一致：若编辑器未改动模板，则中止提交（"you did not edit the message"），但 `--cleanup=verbatim` 下非空的未改动模板会逐字节提交；清理后为空（`strip`/`default` 下的纯注释模板）则报 `aborting commit due to empty commit message`。`--no-edit` 不触发未编辑检查。
 
 ```bash
 libra commit -t .libra/commit-template.txt
@@ -172,7 +172,7 @@ intent-to-add 条目（`libra add -N`）只是占位，不是已暂存内容：�
 
 ### `-s, --signoff`
 
-使用 committer 身份在提交消息末尾添加 `Signed-off-by` trailer。
+使用 committer 身份在提交消息末尾添加 `Signed-off-by` trailer。若消息最后一个 trailer 行已是同一签名，则不重复追加；否则追加到现有 trailer 块末尾且不产生多余空行。
 
 ```bash
 libra commit -s -m "Add feature"
@@ -270,7 +270,7 @@ libra commit -c HEAD~1
 
 ### `--reset-author`
 
-amend 时把 author 重置为当前 author 身份与日期，而不是保留被 amend 提交的原 author。当前 author 身份/日期按上面的 `GIT_AUTHOR_*` 与 `--date` 规则解析。新建非 amend 提交本来就是当前 author。
+`--amend --author=<ident>` 只替换 author 的姓名/邮箱；未给 `--date` 时保留被 amend 提交的原 author 日期与时区。`--reset-author` 则把 author 重置为当前 author 身份与日期。当前 author 身份/日期按上面的 `GIT_AUTHOR_*` 与 `--date` 规则解析。`--reset-author` 仅可与 `-C`、`-c`、`--amend` 或正在收尾的 cherry-pick 联用，且不能与 `--author` 同用。cherry-pick 冲突状态下普通 `commit`（含 `--no-edit`）会预填被拣选提交的消息。
 
 ```bash
 libra commit --amend --reset-author --no-edit
@@ -324,6 +324,11 @@ libra commit --json -m "Add feature"
 [main abc1234] Add new feature
  2 files changed (new: 1, modified: 1, deleted: 0)
 ```
+
+当 `--author`（或复用的作者元数据）的姓名或邮箱与提交者不同，摘要会在文件统计前增加
+` Author: Name <email>`。使用 `--date`，或 `-C`/`-c`/`--amend` 复用作者且未传
+`--reset-author` 时，还会增加按作者时区偏移渲染的
+` Date: <Git 默认 author date>`。`--json` 与 `--quiet` 不输出这些行。
 
 Root commit：
 
@@ -557,3 +562,7 @@ cleanup 在该 fence 下重新核验精确候选 OID，并一直持有到 prune 
 
 
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
+
+commit rejects -m with fixup amend or reword and unknown prefixes.
+
+operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。

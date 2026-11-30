@@ -2,7 +2,7 @@
 
 ## 命令实现目标
 
-`libra config` 的目标是读取和修改 Libra 配置，覆盖 local/global/system 作用域、多值项、section、类型化输出和机器可读格式。实现需要尊重 SQLite/Vault 存储边界，避免把配置安全性降级为可任意文本编辑，并把 Git 文本配置中的编辑、includeIf 等差异列为兼容缺口（`-z`/`--null` 输出已实现）。
+`libra config` 的目标是读取和修改 Libra 配置，覆盖 worktree/local/global/system 作用域、多值项、section、类型化输出和机器可读格式。实现需要尊重 SQLite/Vault 存储边界，避免把配置安全性降级为可任意文本编辑，并把 Git 文本配置中的编辑、includeIf 等差异列为兼容缺口（`-z`/`--null` 输出已实现）。
 
 
 ## `core.objectformat` 本地写禁门（B3-11）
@@ -59,7 +59,7 @@ flowchart TD
 - 公开状态：已公开；模块状态：已导出。
 - 用户文档：`docs/commands/config.md`。
 - Synopsis：`libra config [OPTIONS] [key] [value] [COMMAND]`。
-- 公开参数/子命令包括：`set`、`get`、`list`、`unset`、`import`、`path`、`edit`、`generate-ssh-key`、`generate-gpg-key`、`--local`、`--global`、`-d, --default <DEFAULT>` 等（另含隐藏 Git 兼容标志 `--get`、`--get-all`、`--unset`、`--unset-all`、`-l, --list`、`--add`、`--import`、`--get-regexp`、`--show-origin`、`--remove-section`、`--rename-section`、`-z`/`--null`、`--type`/`--bool`/`--int`/`--path`）。`--type`/`--bool`/`--int`/`--path`（互斥；`resolve_value_type`）对 get/get-all/get-regexp（读时规范化）与 set（写时校验+规范化，与 git `config --type` 一致：`yes`→`true`、`1k`→`1024`、`~/x`→展开路径；非法值报错且不写入）有效，其它模式报 129。`--remove-section <name>` / `--rename-section <old> <new>` 经 `ScopedConfig::get_connection` + sea-orm 事务执行：先 `begin()`，再在事务内 `get_by_prefix_with_conn` 取候选并用 `key_in_section` 过滤为精确 section 成员（Git section/subsection 身份，非裸前缀），rename 先 `add_with_conn` 到 `new.<name>` 再 `unset_all_with_conn` 旧 key，全部一个事务内提交；空 section 报 “No such section”（exit 128），rename 同名（exit 2）或目标 section 已存在（exit 128，避免合并与加密标志继承）均拒绝。`--system` 已支持：作用域 DB 为 `/etc/libra/config.db`（可经 `LIBRA_CONFIG_SYSTEM_DB` 覆盖），级联优先级最低（`CASCADE_ORDER = [Local, Global, System]`）；`get_config_path`/`ensure_config_exists`/`get_connection`（经 `SYSTEM_CONFIG_CONN` 缓存）镜像 Global 实现，写入通常需提升权限。级联读取在 `path.exists()` 处跳过不存在的系统 DB，且 `should_skip_config_scope_read_error` 对 System 一律跳过（避免不可读的 `/etc/libra/config.db` 破坏所有读取）。vault 加密密钥（`vault.*`/`--encrypt`）在 System 作用域被拒绝（root 拥有的 unseal key 的权限隔离问题）；SSH/GPG key 生成沿用 `reject_global_key_generation`（仅 local）。
+- 公开参数/子命令包括：`set`、`get`、`list`、`unset`、`import`、`path`、`edit`、`generate-ssh-key`、`generate-gpg-key`、`--local`、`--global`、`--worktree`、`-d, --default <DEFAULT>` 等（另含隐藏 Git 兼容标志 `--get`、`--get-all`、`--unset`、`--unset-all`、`-l, --list`、`--add`、`--import`、`--get-regexp`、`--show-origin`、`--remove-section`、`--rename-section`、`-z`/`--null`、`--type`/`--bool`/`--int`/`--path`）。`--type`/`--bool`/`--int`/`--path`（互斥；`resolve_value_type`）对 get/get-all/get-regexp（读时规范化）与 set（写时校验+规范化，与 git `config --type` 一致：`yes`→`true`、`1k`→`1024`、`~/x`→展开路径；非法值报错且不写入）有效，其它模式报 129。`--remove-section <name>` / `--rename-section <old> <new>` 经 `ScopedConfig::get_connection` + sea-orm 事务执行：先 `begin()`，再在事务内 `get_by_prefix_with_conn` 取候选并用 `key_in_section` 过滤为精确 section 成员（Git section/subsection 身份，非裸前缀），rename 先 `add_with_conn` 到 `new.<name>` 再 `unset_all_with_conn` 旧 key，全部一个事务内提交；空 section 报 “No such section”（exit 128），rename 同名（exit 2）或目标 section 已存在（exit 128，避免合并与加密标志继承）均拒绝。`--system` 已支持：作用域 DB 为 `/etc/libra/config.db`（可经 `LIBRA_CONFIG_SYSTEM_DB` 覆盖），级联优先级最低（`CASCADE_ORDER = [Worktree, Local, Global, System]`）；`get_config_path`/`ensure_config_exists`/`get_connection`（经 `SYSTEM_CONFIG_CONN` 缓存）镜像 Global 实现，写入通常需提升权限。级联读取在 `path.exists()` 处跳过不存在的系统 DB，且 `should_skip_config_scope_read_error` 对 System 一律跳过（避免不可读的 `/etc/libra/config.db` 破坏所有读取）。vault 加密密钥（`vault.*`/`--encrypt`）在 System 作用域被拒绝（root 拥有的 unseal key 的权限隔离问题）；SSH/GPG key 生成沿用 `reject_global_key_generation`（仅 local）。
 - plan-20260921 新增三张 Libra 专属子命令（仅 local）：**`vault.signing` 语义**——首度导入且该键**未设置**时置 `true`（ADR-VG-12 §1）；**显式值一律尊重**（`false` 时保留并给可操作提示）；`generate-gpg-key` 亦会置 `true`；**同指纹重复导入幂等**（`config_import_gpg_key_...` 系列门）；**移除活动 key 必须 `--force`**，否则拒绝并点名该旗标；`export-gpg-key` **拒绝** `--json`/`--machine`/`--quiet`（`LBR-CLI-002`，门 `config_export_gpg_key_rejects_json_machine_and_quiet`）；**签名在无公钥时 fail-closed**（`vault.gpg.pubkey` 与 `generated_pubkey` 双双缺失 → 报错并给恢复提示，不出未签名提交/标签）；**注意首用路径**——`init` 已生成活动签名 key，故文档示例一律带 `--replace`（实测：省略即 `LBR-CONFLICT-002`，沙箱取证）；移除路径会把被移除 key 的公钥归档为 `vault.gpg.history.<FPR>.pubkey`（既有历史行只增不删，门 `removal_preserves_existing_history_rows`）；`import-gpg-key [--list|--key <fpr>|--file <path>|--passphrase-file <path>|--replace]`（GnuPG home 发现或 armored 文件导入；`--list` 零写入；多候选必填 `--key`）、`export-gpg-key [--fingerprint|--out <path>]`（仅公钥；`--out` 临时文件+rename 原子替换）、`remove-gpg-key [--force]`（写历史行→删 allowlist 键→恢复/清空活动公钥→`source=generated`；**四步在单个 SQLite 事务内**，任何一步失败即整体回滚、导入密钥原样保留——四步各有一条故障注入门 `config_remove_gpg_key_inject_failure_{history,delete_imported,restore_pubkey,source}`）。导入私钥以 `vault.gpg.seckey_enc`（`encrypted=true`，unseal key 派生 AES-GCM）持久化，并在 get/bare-read/list/JSON/`--show-origin` 全路径 predicate-first 脱敏为 `<REDACTED>`，`--reveal` 拒绝；`is_vault_internal_key` 已显式包含该键。签名按 `vault.gpg.source` 分派（`imported` 走进程内 `pgp` 解保护证书 + `signing_key_id` 选 (sub)key；**生成路径在 `vault.gpg.pubkey` 与 `vault.gpg.generated_pubkey` 双双缺失时 fail-closed 并给恢复提示，绝不出产事后不可验证的签名**），验证与 source 无关，按固定允许列表（活动 → `generated_pubkey` → 历史，指纹字典序）进程内验签。`generate-gpg-key` 改用版本化键名 `libra-signing-<unix-ns>`（碰撞 probe 重试 ≤8）并先把当前活动公钥归档到 `vault.gpg.history.<FPR>.pubkey`，随后依序写 `generated_pubkey`/`generated_key_name`/`pubkey`/`source=generated`，各步 config 写错误一律传播（不再吞掉）；`source=imported` 时 generate 不再 fail-closed，而是执行该迁移。详见下方缺口表。
 
 
@@ -67,9 +67,8 @@ flowchart TD
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 功能缺口 | 不支持编辑器编辑：Libra 使用 SQLite 存储，不能安全地通过文本编辑器往返修改；详见设计方案。 | 后续实现时需要同步源码、测试和兼容矩阵。 |
-| ✅ 已实现 | `--system` 作用域 | 原始对照：git config --system；当前说明：已实现纯配置的系统级作用域 `/etc/libra/config.db`（可经 `LIBRA_CONFIG_SYSTEM_DB` 覆盖），级联优先级最低（`[Local, Global, System]`），镜像 Global 的 path/ensure/connection（`SYSTEM_CONFIG_CONN` 缓存）；纯配置 `get`/`set`/`list`/`unset`/`path` 支持。vault 加密密钥（`vault.*`/`--encrypt`）在该作用域被拒绝（`LBR-CLI-002`，root 拥有的 unseal key 权限隔离问题），且 `import --system` 整体被拒绝（import 会对敏感键自动加密）；`handle_set` 在任何 DB 访问前对 system vault 写入做预检，使被拒写入不会创建 `/etc/libra/config.db`。带集成测试 `test_cli_config_system_read_write`、`test_config_system_scope_roundtrip_and_vault_rejection`、`test_config_cascade_system_is_lowest_precedence`、`test_config_scope_system_errors`（vault + import 拒绝）、`test_config_system_rejected_vault_write_does_not_create_db`。 |
-| 兼容差异项 | 编辑器编辑 | 原始对照：git config -e；相关参数/替代：jj config edit；当前说明：不支持 (SQLite 存储)。 后续实现时需要补对应回归测试并同步兼容矩阵。 |
+| ✅ 已实现 | `--system` 作用域 | 原始对照：git config --system；当前说明：已实现纯配置的系统级作用域 `/etc/libra/config.db`（可经 `LIBRA_CONFIG_SYSTEM_DB` 覆盖），级联优先级为 `[Worktree, Local, Global, System]`，System 最低，镜像 Global 的 path/ensure/connection（`SYSTEM_CONFIG_CONN` 缓存）；纯配置 `get`/`set`/`list`/`unset`/`path` 支持。vault 加密密钥（`vault.*`/`--encrypt`）在该作用域被拒绝（`LBR-CLI-002`，root 拥有的 unseal key 权限隔离问题），且 `import --system` 整体被拒绝（import 会对敏感键自动加密）；`handle_set` 在任何 DB 访问前对 system vault 写入做预检，使被拒写入不会创建 `/etc/libra/config.db`。带集成测试 `test_cli_config_system_read_write`、`test_config_system_scope_roundtrip_and_vault_rejection`、`test_config_cascade_system_is_lowest_precedence`、`test_config_scope_system_errors`（vault + import 拒绝）、`test_config_system_rejected_vault_write_does_not_create_db`。 |
+| ✅ 已实现 | 编辑器编辑 | `config edit` / `-e` / `--edit` 导出 `0600` Git 格式临时文件，校验后按差异写回；加密条目为只读 `<REDACTED>`；语法错误零写入并保留临时文件路径。 |
 | ✅ 已实现 | 类型转换（读取与设置时） | `--type=<bool\|int\|path>` 与 `--bool`/`--int`/`--path` 快捷方式（`resolve_value_type` + `canonicalize_typed_value`）：bool（yes/true/on/1→`true`，no/false/off/0 与显式空值→`false`，否则报错；不裁剪空白，故 ` true ` 报错）、int（可选 k/m/g 1024 倍率，非整数/含空白报错）、path（`~`/`~/` 展开 home，`~user` 不支持原样返回）。作用于 get/get-all/get-regexp（含 `--default`，读时规范化）**与 set（写时）**：set 路径在 `handle_set` 中于加密前用同一 `canonicalize_typed_value` 校验+规范化 `resolved_value`（非法值报错且不存储），与 git `config --type` 在 set 上的行为一致。applicability 检查移至 `resolve_command` 包装器（resolve 后判定 cmd 是否 Get/Set）；非 get/set 模式仍报 129；未知 `--type` 报 129。与 `-z`/`--json` 组合正常。带集成测试 `test_config_typed_get`（读）与 `test_config_typed_set`（写：bool yes→true、int 1k→1024、path ~/ 展开、非法不存、`--type --unset`→129）。 |
 | ✅ 已实现 | NUL 分隔输出 `-z`/`--null` | `ConfigArgs.null`（`global=true`）线程到 `ResolvedCommand::{Get,List}` 与 `handle_get`/`handle_list`：get/get-all → `value\0`；`--get-regexp`/`--list` → `key\nvalue\0`；`--name-only` → `key\0`；`--show-origin` 前缀 `origin\0`。`--json` 优先于 `-z`。`-z` 与 Libra 专有的 `--ssh-keys`/`--gpg-keys`/`--vault` 汇总视图组合时报 `command_usage`（exit 129，无 `key\nvalue\0` 映射），仅作用于标准 key/value 输出。带集成测试 `test_config_null_terminated_output`（精确字节断言）。 |
 | ✅ 已实现 | 重命名/删除 section | 采用 Git section/subsection 身份（`key_in_section`：section=首个 `.` 前、name=末个 `.` 后、subsection=两者之间）。`--remove-section <name>` 删除该 section 的 key（`--remove-section branch` 只删 `branch.<key>`，不动 `branch.feature.*`）；`--rename-section <old> <new>` 把 old section 的 key 搬到 new（保留 value 与加密标志，多值顺序由 `get_by_prefix_with_conn` 的 `(Key,Id)` 排序稳定保留，目标 section 已存在则拒绝以避免合并/标志继承）。均在单个 sea-orm 事务内（含存在性检查），空 section→exit 128，rename 同名/目标已存在→exit 2/128。带集成测试 `test_config_remove_and_rename_section`/`test_config_section_ops_exact_git_semantics`/`test_config_rename_section_preserves_multivalue_order`。 |
@@ -257,3 +256,161 @@ expiry-date shortcut matches the type value.
 an existing config lock fails with no write.
 
 file writes reject vault options.
+
+edit temp files are mode 0600.
+
+a syntax error in an edit keeps the temp path.
+
+edit placeholders do not change encrypted entries.
+
+edit uses core.editor and fails closed without one.
+
+config unset subcommand matches legacy unset.
+
+config list subcommand matches the legacy flags.
+
+config get without a section exits 1.
+
+missing key get exits 1.
+
+fixed-value unset without a pattern exits 129.
+
+json envelope mirrors the no-section exit.
+
+name-only prints keys.
+
+fixed-value get matches the whole value.
+
+encrypted get stays redacted.
+
+explicit scope list prints one scope.
+
+missing system list exits 128.
+
+unreadable system get exits 1.
+
+fixed-value set replaces the literal value.
+
+upstream replace cases pass.
+
+upstream color get and set pass.
+
+invalid colors fail and do not store.
+
+absolute expiry dates match git timestamps.
+
+upstream expiry get and list pass.
+
+config file read exit-code exception.
+
+edit refuses stdin and blobs.
+
+edit does not export upgrade.mode.
+
+upstream file-write cases match git bytes.
+
+list json keeps order and adds scope.
+
+upstream list and regexp cases pass.
+
+invalid unset pattern exits 6.
+
+invalid key without a section writes nothing.
+
+encrypted unset matches plaintext.
+
+removed_count equals deleted values.
+
+config unrecognized type exit-code exception.
+
+bool-or-int canonicalizes ints and booleans.
+
+replace-all with the wrong arity exits 129.
+
+file reads keep file order.
+
+file and another source together exit 129.
+
+writing stdin or a blob fails.
+
+config blob read resolves a revision.
+
+file origin labels distinguish file blob and stdin.
+
+get prints the last value matching the pattern.
+
+edit imports a changed temp file in one transaction.
+
+config set subcommand matches the legacy write.
+
+fatal: unrecognized --type argument.
+
+bool-or-str and bool-or-int preserve and canonicalize.
+
+type=expiry-date prints a unix timestamp.
+
+config --file writes through a lock and rename.
+
+invalid key pattern exits 6.
+
+key without a section exits 1.
+
+missing key get-all exits 1.
+
+key without a section exits 1 or 2.
+
+regexp success lists matches.
+
+show-origin list honors the selected scope.
+
+show-origin quotes paths and marks command-line defaults.
+
+upstream show-origin cases pass.
+
+upstream show-scope cases pass.
+
+expiry special words match the recorded git result.
+
+cannot overwrite multiple values with a single value.
+
+multi-value overwrite is a conflict.
+
+extended upstream replace cases pass.
+
+get-regexp prints key space value in insertion order.
+
+validation JSON envelope keeps the overridden exit code.
+
+get --default prints the default when the pattern misses.
+
+show-origin prefixes file colon and a TAB.
+
+show-scope prints the scope name and a TAB.
+
+missing key unset exits 5.
+
+upgrade.mode origin is file colon and the settings path.
+
+config --file does not follow include or includeIf.
+
+git config syntax parses like git.
+
+file mutations match git bytes.
+
+unset-all deletes only matching values.
+
+config unset missing key exits 5.
+
+scoped regexp keeps upgrade.mode fail-closed only for global.
+
+already compatible config surface still passes.
+
+type=color prints an ANSI sequence.
+
+config get --value matches the legacy value pattern.
+
+legacy and subcommand config entries match.
+
+explicit system list on a missing store exits 128.
+
+- 2026-11-29（issues/475 CF-04）：新增 `--worktree` 作用域，存储在 `<local gitdir>/config-worktree/`（独立配置库，非共享 local DB）；级联顺序 `worktree → local → global → system`，无作用域 `--list` 按 `system → global → local → worktree` 输出并保留重复 key。`list without a scope prints every scope in insertion order`。回归 `config_test::output_format::test_cf_04_predicates`（SQLite 配置后端）。

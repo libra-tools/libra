@@ -9,14 +9,14 @@
 
 ```
 libra config <subcommand> [options]
-libra config set [--global | --system] [--add | --append] [--all] [--value <pattern>] [--fixed-value] [--encrypt] [--plaintext] [--stdin] <key> [<value>]
-libra config get [--global | --system] [--all] [--reveal] [--regexp] [--value <pattern>] [--fixed-value] [--show-origin] [--show-scope] [-d <default>] <key>
-libra config list [--global | --system] [--name-only] [--show-origin] [--show-scope] [--vault] [--ssh-keys] [--gpg-keys]
-libra config unset [--global | --system] [--all] [--value <pattern>] [--fixed-value] <key>
-libra config rename-section [--global | --system] <old> <new>
-libra config remove-section [--global | --system] <name>
+libra config set [--global | --system | --worktree] [--add | --append] [--all] [--value <pattern>] [--fixed-value] [--encrypt] [--plaintext] [--stdin] <key> [<value>]
+libra config get [--global | --system | --worktree] [--all] [--reveal] [--regexp] [--value <pattern>] [--fixed-value] [--show-origin] [--show-scope] [-d <default>] <key>
+libra config list [--global | --system | --worktree] [--name-only] [--show-origin] [--show-scope] [--vault] [--ssh-keys] [--gpg-keys]
+libra config unset [--global | --system | --worktree] [--all] [--value <pattern>] [--fixed-value] <key>
+libra config rename-section [--global | --system | --worktree] <old> <new>
+libra config remove-section [--global | --system | --worktree] <name>
 libra config import [--global]
-libra config path [--global | --system]
+libra config path [--global | --system | --worktree]
 libra config doctor --global-schema
 libra config generate-ssh-key --remote <name>
 libra config generate-gpg-key [--name <name>] [--email <email>] [--usage <usage>]
@@ -28,14 +28,14 @@ libra config remove-gpg-key [--force]
 Git-compatible flag style is also supported (hidden from help):
 
 ```
-libra config [--get | --get-all | --unset | --unset-all | -l | --add | --import | --get-regexp | --show-origin] [--local | --global | --system] [-z | --null] [--type <t> | --bool | --int | --path] [key] [value] [-d <default>]
+libra config [--get | --get-all | --unset | --unset-all | -l | --add | --import | --get-regexp | --show-origin] [--local | --global | --system | --worktree] [-z | --null] [--type <t> | --bool | --int | --path] [key] [value] [-d <default>]
 libra config --remove-section <name>
 libra config --rename-section <old-name> <new-name>
 ```
 
 ## Description
 
-`libra config` reads and writes configuration values across three scopes: **local** (repository-level, stored in `.libra/libra.db`), **global** (user-level, stored in `<XDG_CONFIG_HOME or ~/.config>/libra/config.db`; an existing legacy `~/.libra/config.db` is copied there automatically on first use and kept as a backup), and **system** (machine-wide, stored in `/etc/libra/config.db`; lowest cascade precedence, plain config only — no vault). Each database uses SQLite with a `config_kv` table.
+`libra config` reads and writes configuration values across four scopes: **worktree** (this worktree only, stored under the worktree gitdir in `config-worktree/`; highest precedence and independent per linked worktree), **local** (repository-level, stored in `.libra/libra.db`), **global** (user-level, stored in `<XDG_CONFIG_HOME or ~/.config>/libra/config.db`; an existing legacy `~/.libra/config.db` is copied there automatically on first use and kept as a backup), and **system** (machine-wide, stored in `/etc/libra/config.db`; lowest cascade precedence, plain config only — no vault). Each database uses SQLite with a `config_kv` table.
 
 Unlike Git's plaintext INI files or jj's TOML files, Libra stores configuration in a transactional database with integrated vault encryption. Sensitive values (API keys, tokens, SSH private keys) are automatically encrypted at rest using AES-256-GCM.
 
@@ -44,7 +44,7 @@ The command supports two invocation styles:
 1. **Subcommand style** (preferred): `libra config set key value`, `libra config get key`
 2. **Git-compatible flag style** (hidden): `libra config --get key`, `libra config key value`
 
-When reading a value with `get`, Libra cascades through scopes in precedence order: local, then global, then system. The first match wins; an unreadable system database is skipped.
+When reading a value with `get`, Libra cascades through scopes in precedence order: worktree, then local, then global, then system. The first match wins; an unreadable system database is skipped. `list without a scope prints every scope in insertion order`: system → global → local → worktree, preserving duplicate keys as separate rows.
 
 ### `core.objectformat` is fixed at init
 
@@ -64,7 +64,7 @@ consumed by repository commands and is unchanged by this guard.
 
 ### Bare `libra config <key>`
 
-A single positional argument with no value is a **read**, matching `git config <key>`. It prints the stored value and exits 0, returns the **last** value of a multi-valued key, cascades local → global → system exactly as `get` does, and renders an encrypted value as `<REDACTED>` (use `config get --reveal` for the plaintext). A key that is not set exits **1** with `LBR-CLI-002`. `-z`/`--null` applies here exactly as it does to `get`, terminating the value with NUL instead of a newline.
+A single positional argument with no value is a **read**, matching `git config <key>`. It prints the stored value and exits 0, returns the **last** value of a multi-valued key, cascades worktree → local → global → system exactly as `get` does, and renders an encrypted value as `<REDACTED>` (use `config get --reveal` for the plaintext). A key that is not set exits **1** with `LBR-CLI-002`. `-z`/`--null` applies here exactly as it does to `get`, terminating the value with NUL instead of a newline.
 
 **Intentional difference from Git:** for a *protected* key — one Libra classifies as a secret (`vault.env.*`, `auth.token.*`, `*.privkey`, or a last segment containing `secret`, `token`, `password`, `credential`, `apikey`, `accesskey`, `privatekey` or `secretkey`) — the bare form keeps Libra's interactive secure-assignment path: it prompts for a **new** value with echo off instead of printing the stored one. With no terminal available it reports `missing value for protected key '<key>' (non-interactive environment)` and exits 2. Read a protected key with `libra config get <key>`, which returns `<REDACTED>`. This divergence is registered in `COMPATIBILITY.md`.
 
@@ -380,7 +380,7 @@ libra config set vault.env.GEMINI_API_KEY
 
 #### `get <key>`
 
-Retrieve a configuration value. Cascades local → global → system scope, returning the first match (an unreadable system database is skipped).
+Retrieve a configuration value. Cascades worktree → local → global → system scope, returning the first match (an unreadable system database is skipped).
 
 | Flag | Description |
 |------|-------------|
@@ -391,7 +391,7 @@ Retrieve a configuration value. Cascades local → global → system scope, retu
 | `--value <pattern>` | Only return values matching this pattern (regexp unless `--fixed-value`) |
 | `--fixed-value` | Treat the value pattern as a literal byte string instead of a regexp |
 | `--show-origin` | Prefix each record with its origin (`file:<database path>`) |
-| `--show-scope` | Prefix each record with its scope (`local`, `global`, or `system`) |
+| `--show-scope` | Prefix each record with its scope (`worktree`, `local`, `global`, or `system`) |
 
 ```bash
 # Simple get
@@ -486,9 +486,9 @@ libra config path --global
 # Output: /home/user/.config/libra/config.db
 ```
 
-#### `edit`
+#### `edit` / `-e` / `--edit`
 
-Not supported. Libra uses SQLite storage, which cannot be safely round-tripped through a text editor. See [Design Rationale](#design-rationale-why-different-from-gitjj) for details.
+Open the selected scope in your editor. Libra exports the scope to a `0600` temporary file in Git config format, validates the edited text, and writes back only changed entries after a successful parse. Encrypted entries are exported as commented read-only placeholders (`# key = <REDACTED> (read-only)`); editing or deleting the placeholder does not change the encrypted value. A syntax error writes nothing and keeps the temporary file path in the error message.
 
 #### `generate-ssh-key --remote <name>`
 
@@ -578,6 +578,7 @@ These flags are global (apply to any subcommand):
 | `--local` | Use repository config (`.libra/libra.db`). This is the default for writes. |
 | `--global` | Use global user config (`<XDG_CONFIG_HOME or ~/.config>/libra/config.db`; a legacy `~/.libra/config.db` is the active fallback until the first access migrates it). |
 | `--system` | Use system-wide config (`/etc/libra/config.db`, overridable via `LIBRA_CONFIG_SYSTEM_DB`). Lowest cascade precedence; writing it usually requires elevated privileges. Vault-encrypted secrets are **not** supported in this scope (see Design Rationale). |
+| `--worktree` | Use this worktree's independent overlay (`<local gitdir>/config-worktree/`). Highest cascade precedence; values are independent for each linked worktree and use the repository vault for encryption/redaction. |
 
 ### Hidden Git-Compatible Flags
 
@@ -829,25 +830,31 @@ The auto-upgrade configuration is a reserved namespace stored in
 `{LIBRA_HOME}/upgrade/settings.json` (default `~/.libra/upgrade/settings.json`;
 override the base directory with the `LIBRA_HOME` environment variable — and
 when `LIBRA_CONFIG_GLOBAL_DB` isolates the global config database, the
-settings follow it to that database's directory), never in the SQLite stores.
-Only these single-value, `--global` operations are supported:
+settings follow it to that database's directory), never in `config_kv`.
+Only these single-value, `--global` operations are supported for
+`upgrade.mode` and `upgrade.channel`:
 
 | Operation | Behavior |
 | --- | --- |
-| `set --global upgrade.mode <v>` | Accepts `auto`/`manual`/`off` (case-insensitive); anything else is a usage error. Written atomically. |
+| `set --global upgrade.mode <v>` | Accepts `auto`/`manual`/`off` (case-insensitive); anything else is a usage error. Written atomically while preserving any stored `upgrade.channel`. |
 | `get --global upgrade.mode` | Reads the stored mode; a missing file reads as `off`; a corrupt file is a hard error (`LBR-UPGRADE-001`). |
-| `unset --global upgrade.mode` | Resets `mode` to `off` and **keeps** the file. |
-| `list --global [--show-origin]` | Renders the file-backed entry with origin `file:{path}`. |
+| `unset --global upgrade.mode` | Resets `mode` to `off` and **keeps** the file (preserving any stored `upgrade.channel`). |
+| `set --global upgrade.channel <v>` | Accepts `stable`/`beta` (case-insensitive); anything else is a usage error. Written atomically to `settings.json` while preserving `upgrade.mode` (never written to `config_kv`). |
+| `get --global upgrade.channel` | Reads the stored release channel; a missing or legacy file without `channel` reads as `stable`; a corrupt file is a hard error (`LBR-UPGRADE-001`). |
+| `unset --global upgrade.channel` | Clears the explicit `channel` override (effective channel falls back to `stable`) while preserving `upgrade.mode`. |
+| `list --global [--show-origin]` | Renders file-backed `upgrade.mode` (and `upgrade.channel` when explicitly set) with origin `file:{path}`. |
 
 Every other spelling that could reach the namespace fails closed as a usage
-error (`LBR-CLI-002`, exit 129): local/system scopes, `--add`, `--get-all`,
-`--unset-all`, `--type` conversion, `--encrypt`/`--plaintext`/`--stdin`,
+error (`LBR-CLI-002`, exit 129): local/system/worktree/omitted scopes, `--add`,
+`--get-all`, `--unset-all`, `--type` conversion, `--encrypt`/`--plaintext`/`--stdin`,
 `--remove-section`/`--rename-section`, `--default`, combinations of multiple
 action spellings, padded key/value spellings (no whitespace normalization),
-and `--get-regexp` patterns that can match `upgrade.mode`. `config import`
-skips `upgrade.*` entries with a warning, and `list` plus non-matching
-`--get-regexp` patterns suppress any stale `upgrade.*` rows found in SQLite so
-the settings file stays the single source of truth. A damaged settings file is
+unknown `upgrade.*` keys, and `--get-regexp` patterns that can match
+`upgrade.mode`. `config import` skips `upgrade.*` entries with a warning;
+`list` and `--get-regexp` patterns that do not match `upgrade.mode` suppress
+any stale `upgrade.*` rows found in the config database (projecting the
+file-backed `upgrade.channel` entry when matching and explicitly set) so the
+settings file stays the single source of truth. A damaged settings file is
 `LBR-UPGRADE-001`.
 
 Resolution order for runtime config-backed environment variables is:
@@ -881,9 +888,9 @@ Git stores configurations in plaintext INI files, which is inherently insecure f
 
 What it deliberately does **not** support is the vault: storing encrypted secrets (`vault.*` keys or `--encrypt` values) in the system scope is rejected with a usage error. In a multi-user OS environment, a system-level unseal key under root-owned `/etc/libra` would either be unreadable to regular users (breaking decryption) or world-readable (defeating the encryption). System-wide *secrets* should be handled at the OS/environment level; Libra keeps the vault to `--global` (user-level) and `--local` (repository) scopes.
 
-### Why no `config edit`?
+### How does `config edit` stay safe on SQLite?
 
-Libra uses a SQLite database (`config_kv` table) instead of plaintext files. Exporting database rows to a text editor and parsing the unified diff back into SQL `UPDATE`/`DELETE` statements is dangerous. Specifically, for multi-value keys (e.g., `remote.origin.fetch`), the plaintext representation lacks row-level primary keys. Reordered, partially modified, or deleted lines would prevent Libra from accurately mapping text changes to database rows, inevitably leading to data loss or corruption. To guarantee data consistency, you must use the robust `set`, `--add`, `unset`, and `list` commands.
+Libra exports the scope to a private `0600` Git-format temporary file and parses the edited text before touching the database. Only keys whose value list actually changed are rewritten; unchanged keys are left alone, and encrypted entries are shown as commented read-only `<REDACTED>` placeholders whose removal or edit is ignored. A parse failure writes nothing and reports the kept temporary path. For scripted changes, `set`, `--add`, `unset`, and `list` remain the precise interface.
 
 ### Why built-in SSH/GPG key management?
 
@@ -905,7 +912,7 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 | Subcommand style | No | Yes (`set/get/list/edit/path`) | Yes (`set/get/list/unset/import/path`) |
 | Get value | `git config key` | `jj config get key` | `libra config get key` |
 | List | `git config -l` | `jj config list` | `libra config list` |
-| Edit in editor | `git config -e` | `jj config edit` | Not supported (SQLite storage) |
+| Edit in editor | `git config -e` | `jj config edit` | `libra config edit` / `-e` / `--edit` |
 | Regex search | `git config --get-regexp` | No | `libra config get --regexp` |
 | Show origin | `git config --show-origin` | No | `libra config list --show-origin` |
 | Type coercion | `--type=bool\|int\|path` | No (TOML types) | `--type=bool\|int\|path` + `--bool`/`--int`/`--path` (canonicalize on both read and set) |
@@ -925,7 +932,7 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 | Worktree scope | `--worktree` | `--workspace` | Not supported |
 | Arbitrary file | `--file <path>` | No | Not supported |
 | Storage format | INI text files | TOML text files | **SQLite + vault** |
-| Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local** (system: plain config only, no vault; no worktree scope) |
+| Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local/worktree** (system: plain config only, no vault) |
 | Name-only listing | `--name-only` | No | **`--name-only`** |
 | Multi-value add | `--add` | No | **`set --add`** |
 | Stdin input | No | No | **`set --stdin`** |
@@ -939,7 +946,6 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 | `LBR-REPO-001` | Not inside a libra repository (for local scope) | Initialize with `libra init` or use `--global` |
 | `LBR-CLI-002` | Vault-encrypted secret (`vault.*`/`--encrypt`) in `--system` scope | Use `--global` or `--local` for vault secrets |
 | `LBR-CLI-003` | Key not found and no `--default` provided | Check key name with `libra config list` |
-| `LBR-CLI-002` | `edit` subcommand used (not supported) | Use `set`, `get`, `unset`, `list` subcommands |
 | `LBR-IO-001` | Failed to read config database | Check file permissions on `.libra/libra.db` |
 | `LBR-IO-001` | Explicit scope config store missing or unreadable (`--system --list`, `--global --list`) | Check file existence and permissions on configuration database |
 | `LBR-IO-002` | Failed to write config database | Check file permissions and disk space |
@@ -948,7 +954,7 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 
 - `libra vault` has been removed. Use `libra config generate-ssh-key`,
   `libra config generate-gpg-key`, and `libra config get vault.*` instead.
-- `libra config edit` is not supported (see Design Rationale above).
+- `libra config edit` / `-e` / `--edit` exports the scope to a Git-format temporary file, validates it, and writes back changed entries only.
 - Old repositories may still contain legacy `vault.gpg_pubkey` entries; new writes use
   `vault.gpg.pubkey`.
 
@@ -1122,3 +1128,161 @@ expiry-date shortcut matches the type value.
 an existing config lock fails with no write.
 
 file writes reject vault options.
+
+edit temp files are mode 0600.
+
+a syntax error in an edit keeps the temp path.
+
+edit placeholders do not change encrypted entries.
+
+edit uses core.editor and fails closed without one.
+
+config unset subcommand matches legacy unset.
+
+config list subcommand matches the legacy flags.
+
+config get without a section exits 1.
+
+missing key get exits 1.
+
+fixed-value unset without a pattern exits 129.
+
+json envelope mirrors the no-section exit.
+
+name-only prints keys.
+
+fixed-value get matches the whole value.
+
+encrypted get stays redacted.
+
+explicit scope list prints one scope.
+
+missing system list exits 128.
+
+unreadable system get exits 1.
+
+fixed-value set replaces the literal value.
+
+upstream replace cases pass.
+
+upstream color get and set pass.
+
+invalid colors fail and do not store.
+
+absolute expiry dates match git timestamps.
+
+upstream expiry get and list pass.
+
+config file read exit-code exception.
+
+edit refuses stdin and blobs.
+
+edit does not export upgrade.mode.
+
+upstream file-write cases match git bytes.
+
+list json keeps order and adds scope.
+
+upstream list and regexp cases pass.
+
+invalid unset pattern exits 6.
+
+invalid key without a section writes nothing.
+
+encrypted unset matches plaintext.
+
+removed_count equals deleted values.
+
+config unrecognized type exit-code exception.
+
+bool-or-int canonicalizes ints and booleans.
+
+replace-all with the wrong arity exits 129.
+
+file reads keep file order.
+
+file and another source together exit 129.
+
+writing stdin or a blob fails.
+
+config blob read resolves a revision.
+
+file origin labels distinguish file blob and stdin.
+
+get prints the last value matching the pattern.
+
+edit imports a changed temp file in one transaction.
+
+config set subcommand matches the legacy write.
+
+fatal: unrecognized --type argument.
+
+bool-or-str and bool-or-int preserve and canonicalize.
+
+type=expiry-date prints a unix timestamp.
+
+config --file writes through a lock and rename.
+
+invalid key pattern exits 6.
+
+key without a section exits 1.
+
+missing key get-all exits 1.
+
+key without a section exits 1 or 2.
+
+regexp success lists matches.
+
+show-origin list honors the selected scope.
+
+show-origin quotes paths and marks command-line defaults.
+
+upstream show-origin cases pass.
+
+upstream show-scope cases pass.
+
+expiry special words match the recorded git result.
+
+cannot overwrite multiple values with a single value.
+
+multi-value overwrite is a conflict.
+
+extended upstream replace cases pass.
+
+get-regexp prints key space value in insertion order.
+
+validation JSON envelope keeps the overridden exit code.
+
+get --default prints the default when the pattern misses.
+
+show-origin prefixes file colon and a TAB.
+
+show-scope prints the scope name and a TAB.
+
+missing key unset exits 5.
+
+upgrade.mode origin is file colon and the settings path.
+
+config --file does not follow include or includeIf.
+
+git config syntax parses like git.
+
+file mutations match git bytes.
+
+unset-all deletes only matching values.
+
+config unset missing key exits 5.
+
+scoped regexp keeps upgrade.mode fail-closed only for global.
+
+already compatible config surface still passes.
+
+type=color prints an ANSI sequence.
+
+config get --value matches the legacy value pattern.
+
+legacy and subcommand config entries match.
+
+explicit system list on a missing store exits 128.
+
+Repository format validation applies to commands that open the repository, but `config` itself is exempt so `core.repositoryformatversion` and `extensions.*` can be repaired.

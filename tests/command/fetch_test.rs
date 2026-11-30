@@ -2876,6 +2876,12 @@ async fn test_fetch_refmap_with_cli_refspec() {
         .is_none(),
         "U4: --refmap= creates no remote-tracking ref"
     );
+    let fetch_head = fs::read_to_string(repo_dir.join(".libra").join("FETCH_HEAD"))
+        .expect("U4: empty refmap still writes FETCH_HEAD");
+    assert!(
+        fetch_head.contains(&current_branch),
+        "U4: FETCH_HEAD records the requested branch: {fetch_head}"
+    );
 
     // A non-empty `--refmap=<spec>` drives the tracking destination instead of
     // the configured mapping.
@@ -2896,6 +2902,47 @@ async fn test_fetch_refmap_with_cli_refspec() {
             .expect("query origin/other")
             .is_some(),
         "U4: --refmap spec drives the tracking destination"
+    );
+
+    // U4: `--refmap=` composes with `--prune` without dropping the explicit
+    // destination and keeps the existing JSON key set; optional fields stay
+    // absent when empty.
+    let pruned = run_libra_command(
+        &[
+            "--json",
+            "fetch",
+            "--refmap=",
+            "--prune",
+            "origin",
+            current_branch.as_str(),
+        ],
+        &repo_dir,
+    );
+    assert_cli_success(&pruned, "U4: --refmap= with --prune");
+    let json = parse_json_stdout(&pruned);
+    let remote = &json["data"]["remotes"][0];
+    for key in [
+        "remote",
+        "url",
+        "refs_updated",
+        "objects_fetched",
+        "bytes_received",
+    ] {
+        assert!(
+            remote.get(key).is_some(),
+            "U5: existing JSON key {key}: {remote}"
+        );
+    }
+    assert!(
+        remote.get("pruned").is_none(),
+        "U5: optional empty fields stay absent: {remote}"
+    );
+    assert!(
+        Branch::find_branch_result("refs/remotes/origin/other", Some("origin"))
+            .await
+            .expect("query origin/other after prune")
+            .is_some(),
+        "U4: --refmap= --prune keeps the explicit destination"
     );
 }
 
@@ -2975,12 +3022,34 @@ async fn test_fetch_update_head_ok_allows_fetch_into_checked_out_branch() {
         "rejection should mention the checked-out branch"
     );
 
-    // With `--update-head-ok` the same fetch succeeds.
+    let remote_tip = Command::new("git")
+        .args([
+            "-C",
+            remote_dir.to_str().unwrap(),
+            "rev-parse",
+            &format!("refs/heads/{current}"),
+        ])
+        .output()
+        .expect("git rev-parse remote tip");
+    assert!(remote_tip.status.success());
+    let remote_tip = String::from_utf8_lossy(&remote_tip.stdout)
+        .trim()
+        .to_string();
+
+    // With `--update-head-ok` the same fetch succeeds and moves the
+    // checked-out branch ref.
     let ok = run_libra_command(
         &["fetch", "--update-head-ok", "origin", full.as_str()],
         &repo_dir,
     );
     assert_cli_success(&ok, "fetch --update-head-ok into checked-out branch");
+    let local_tip = run_libra_command(&["rev-parse", &format!("refs/heads/{current}")], &repo_dir);
+    assert_cli_success(&local_tip, "read checked-out branch after fetch");
+    assert_eq!(
+        String::from_utf8_lossy(&local_tip.stdout).trim(),
+        remote_tip,
+        "U3: --update-head-ok updates the checked-out branch ref"
+    );
 }
 
 #[tokio::test]
@@ -3063,6 +3132,96 @@ async fn test_fetch_prune_tags_matrix() {
         tag::find_tag_ref("v1").await.expect("query v1").is_none(),
         "T5: --prune --prune-tags deletes the stale tag"
     );
+
+    let recreate_tag = || {
+        git(
+            &["push", remote_dir.to_str().unwrap(), "--tags"],
+            Some(&work_dir),
+        );
+    };
+    let delete_tag = || {
+        git(
+            &["push", remote_dir.to_str().unwrap(), ":refs/tags/v1"],
+            Some(&work_dir),
+        );
+    };
+
+    // Short `-P` is the same as `--prune-tags`: alone it does not prune.
+    recreate_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &repo_dir),
+        "refetch v1 for -P",
+    );
+    delete_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune", "-P", "origin"], &repo_dir),
+        "fetch --prune -P origin",
+    );
+    assert!(
+        tag::find_tag_ref("v1").await.expect("query v1").is_none(),
+        "T5: -P is equivalent to --prune-tags"
+    );
+
+    // `fetch.pruneTags=true` is the default when `--prune` is given.
+    recreate_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &repo_dir),
+        "refetch v1 for fetch.pruneTags",
+    );
+    ConfigKv::set("fetch.pruneTags", "true", false)
+        .await
+        .expect("set fetch.pruneTags");
+    delete_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune", "origin"], &repo_dir),
+        "fetch --prune with fetch.pruneTags",
+    );
+    assert!(
+        tag::find_tag_ref("v1").await.expect("query v1").is_none(),
+        "T5: fetch.pruneTags default prunes with --prune"
+    );
+    ConfigKv::unset("fetch.pruneTags")
+        .await
+        .expect("unset fetch.pruneTags");
+
+    // `remote.<name>.pruneTags=true` applies after the global default.
+    recreate_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &repo_dir),
+        "refetch v1 for remote.origin.pruneTags",
+    );
+    ConfigKv::set("remote.origin.pruneTags", "true", false)
+        .await
+        .expect("set remote.origin.pruneTags");
+    delete_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--prune", "origin"], &repo_dir),
+        "fetch --prune with remote.origin.pruneTags",
+    );
+    assert!(
+        tag::find_tag_ref("v1").await.expect("query v1").is_none(),
+        "T5: remote.<name>.pruneTags default prunes with --prune"
+    );
+
+    // A non-empty explicit refspec disables the tag prune even when both the
+    // flag and the remote config ask for it.
+    recreate_tag();
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &repo_dir),
+        "refetch v1 for explicit refspec",
+    );
+    delete_tag();
+    assert_cli_success(
+        &run_libra_command(
+            &["fetch", "--prune", "--prune-tags", "origin", "main"],
+            &repo_dir,
+        ),
+        "fetch explicit refspec ignores --prune-tags",
+    );
+    assert!(
+        tag::find_tag_ref("v1").await.expect("query v1").is_some(),
+        "T6: explicit refspec ignores --prune-tags"
+    );
 }
 
 #[tokio::test]
@@ -3130,6 +3289,11 @@ async fn test_fetch_atomic_all_or_nothing_on_non_fast_forward() {
 
     // `--atomic` with a non-fast-forward (unforced) update rejects; the fetch
     // fails closed (no partial tracking-ref update).
+    let fetch_head = repo_dir.join(".libra").join("FETCH_HEAD");
+    let before_fetch_head = fs::read(&fetch_head).expect("read FETCH_HEAD");
+    let before_reflog =
+        run_libra_command(&["reflog", "show", "refs/remotes/origin/main"], &repo_dir);
+    let before_ref = run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &repo_dir);
     let out = run_libra_command(
         &["fetch", "--atomic", "origin", "refs/heads/main"],
         &repo_dir,
@@ -3139,6 +3303,154 @@ async fn test_fetch_atomic_all_or_nothing_on_non_fast_forward() {
         !out.status.success(),
         "non-fast-forward fetch without force must fail: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(&fetch_head).expect("read FETCH_HEAD after"),
+        before_fetch_head,
+        "T2: failed atomic fetch leaves FETCH_HEAD unchanged"
+    );
+    let after_reflog =
+        run_libra_command(&["reflog", "show", "refs/remotes/origin/main"], &repo_dir);
+    assert_eq!(
+        after_reflog.stdout, before_reflog.stdout,
+        "T2: failed atomic fetch appends no reflog entry"
+    );
+    let after_ref = run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &repo_dir);
+    assert_eq!(
+        after_ref.stdout, before_ref.stdout,
+        "T2: failed atomic fetch leaves the tracking ref unchanged"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_fetch_atomic_success_and_metadata() {
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    let repo_dir = temp_root.path().join("libra_repo");
+    let git = |args: &[&str], cwd: Option<&Path>| {
+        let mut cmd = Command::new("git");
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        assert!(
+            cmd.args(args).status().expect("git failed").success(),
+            "git {args:?}"
+        );
+    };
+    git(&["init", "--bare", remote_dir.to_str().unwrap()], None);
+    git(&["init", work_dir.to_str().unwrap()], None);
+    git(&["config", "user.name", "Libra Tester"], Some(&work_dir));
+    git(
+        &["config", "user.email", "tester@example.com"],
+        Some(&work_dir),
+    );
+    fs::write(work_dir.join("README.md"), "v1\n").unwrap();
+    git(&["add", "."], Some(&work_dir));
+    git(&["commit", "-m", "v1"], Some(&work_dir));
+    git(&["branch", "-M", "main"], Some(&work_dir));
+    git(&["branch", "feature"], Some(&work_dir));
+    git(&["tag", "-a", "v1", "-m", "v1"], Some(&work_dir));
+    git(
+        &[
+            "push",
+            remote_dir.to_str().unwrap(),
+            "main",
+            "feature",
+            "--tags",
+        ],
+        Some(&work_dir),
+    );
+
+    fs::create_dir_all(&repo_dir).expect("create repo dir");
+    setup_with_new_libra_in(&repo_dir).await;
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    ConfigKv::set("remote.origin.url", remote_dir.to_str().unwrap(), false)
+        .await
+        .expect("set remote url");
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &repo_dir),
+        "seed fetch",
+    );
+    let old_main = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &repo_dir).stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Advance both branches and add a tag; one `--atomic` fetch updates all.
+    fs::write(work_dir.join("README.md"), "v2\n").unwrap();
+    git(&["add", "."], Some(&work_dir));
+    git(&["commit", "-m", "v2"], Some(&work_dir));
+    git(&["checkout", "feature"], Some(&work_dir));
+    fs::write(work_dir.join("feature.txt"), "f2\n").unwrap();
+    git(&["add", "."], Some(&work_dir));
+    git(&["commit", "-m", "f2"], Some(&work_dir));
+    git(&["tag", "-a", "v2", "-m", "v2"], Some(&work_dir));
+    git(&["checkout", "main"], Some(&work_dir));
+    git(
+        &[
+            "push",
+            remote_dir.to_str().unwrap(),
+            "main",
+            "feature",
+            "--tags",
+        ],
+        Some(&work_dir),
+    );
+
+    let fetch_head = repo_dir.join(".libra").join("FETCH_HEAD");
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--atomic", "--append", "origin"], &repo_dir),
+        "T1/T4: atomic fetch with append",
+    );
+    let new_main = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/remotes/origin/main"], &repo_dir).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_ne!(new_main, old_main, "T1: main tracking ref advances");
+    assert!(
+        run_libra_command(&["rev-parse", "refs/remotes/origin/feature"], &repo_dir)
+            .status
+            .success(),
+        "T1: feature tracking ref exists after atomic fetch"
+    );
+    assert!(
+        run_libra_command(&["rev-parse", "refs/tags/v2"], &repo_dir)
+            .status
+            .success(),
+        "T1: tag v2 exists after atomic fetch"
+    );
+    let first_fetch_head = fs::read_to_string(&fetch_head).expect("read FETCH_HEAD");
+    assert!(
+        first_fetch_head.lines().any(|line| line.contains("main")),
+        "T4: FETCH_HEAD records main: {first_fetch_head}"
+    );
+    assert!(
+        run_libra_command(&["reflog", "show", "refs/remotes/origin/main"], &repo_dir)
+            .status
+            .success(),
+        "T3: atomic fetch writes the tracking-ref reflog"
+    );
+
+    // A second appended fetch must not truncate the first FETCH_HEAD record.
+    fs::write(work_dir.join("README.md"), "v3\n").unwrap();
+    git(&["add", "."], Some(&work_dir));
+    git(&["commit", "-m", "v3"], Some(&work_dir));
+    git(
+        &["push", remote_dir.to_str().unwrap(), "main"],
+        Some(&work_dir),
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--atomic", "--append", "origin"], &repo_dir),
+        "T4: second atomic append fetch",
+    );
+    let second_fetch_head = fs::read_to_string(&fetch_head).expect("read FETCH_HEAD");
+    assert!(
+        second_fetch_head.lines().count() > first_fetch_head.lines().count(),
+        "T4: --append keeps earlier FETCH_HEAD records: {second_fetch_head}"
     );
 }
 
@@ -3236,6 +3548,112 @@ async fn test_fetch_unshallow_non_shallow_errors() {
 
 #[tokio::test]
 #[serial(cwd)]
+async fn test_fetch_unshallow_local_libra_fail_closed() {
+    let temp_root = tempdir().unwrap();
+    let remote = temp_root.path().join("libra_remote");
+    fs::create_dir_all(&remote).expect("mkdir remote");
+    assert_cli_success(&run_libra_command(&["init"], &remote), "init libra remote");
+    configure_identity_via_cli(&remote);
+    fs::write(remote.join("f.txt"), "x").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &remote), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c", "--no-verify"], &remote),
+        "commit",
+    );
+
+    let local = temp_root.path().join("local");
+    fs::create_dir_all(&local).expect("mkdir local");
+    assert_cli_success(&run_libra_command(&["init"], &local), "init local");
+    {
+        let _guard = ChangeDirGuard::new(&local);
+        ConfigKv::set("remote.origin.url", remote.to_str().unwrap(), false)
+            .await
+            .unwrap();
+    }
+    let out = run_libra_command(&["fetch", "--unshallow", "origin"], &local);
+    assert!(
+        !out.status.success(),
+        "G4: local Libra --unshallow must fail"
+    );
+    let (human, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002");
+    assert!(
+        human.contains("local Libra remotes do not support --depth"),
+        "{human}"
+    );
+    assert!(human.contains("omit --depth"), "{human}");
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_fetch_unshallow_combined_with_depth() {
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    let repo_dir = temp_root.path().join("libra_repo");
+    let git = |args: &[&str], cwd: Option<&Path>| {
+        let mut cmd = Command::new("git");
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        assert!(
+            cmd.args(args).status().expect("git failed").success(),
+            "git {args:?}"
+        );
+    };
+    git(&["init", "--bare", remote_dir.to_str().unwrap()], None);
+    git(&["init", work_dir.to_str().unwrap()], None);
+    git(&["config", "user.name", "Libra Tester"], Some(&work_dir));
+    git(
+        &["config", "user.email", "tester@example.com"],
+        Some(&work_dir),
+    );
+    for (i, name) in ["c1", "c2", "c3"].iter().enumerate() {
+        fs::write(work_dir.join(format!("{name}.txt")), name).expect("write");
+        git(&["add", "."], Some(&work_dir));
+        git(&["commit", "-m", name], Some(&work_dir));
+        if i == 0 {
+            git(&["branch", "-M", "main"], Some(&work_dir));
+        }
+    }
+    git(
+        &["push", remote_dir.to_str().unwrap(), "main"],
+        Some(&work_dir),
+    );
+
+    fs::create_dir_all(&repo_dir).expect("create repo dir");
+    setup_with_new_libra_in(&repo_dir).await;
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    ConfigKv::set("remote.origin.url", remote_dir.to_str().unwrap(), false)
+        .await
+        .expect("set remote url");
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--depth", "1", "origin", "main"], &repo_dir),
+        "fetch --depth 1",
+    );
+    assert!(
+        !libra::internal::shallow::boundary_oids()
+            .expect("read shallow boundaries")
+            .is_empty()
+    );
+    // `--unshallow` wins over a simultaneously supplied `--depth`.
+    assert_cli_success(
+        &run_libra_command(
+            &["fetch", "--depth", "2", "--unshallow", "origin", "main"],
+            &repo_dir,
+        ),
+        "fetch --depth 2 --unshallow",
+    );
+    assert!(
+        libra::internal::shallow::boundary_oids()
+            .expect("read shallow boundaries")
+            .is_empty(),
+        "G5: --unshallow overrides --depth and clears boundaries"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
 async fn test_fetch_negotiation_tip_accepts_commit_and_rejects_missing() {
     let (_temp, repo_dir, current_branch, oid) = setup_local_fetch_cli_fixture().await;
     let _guard = ChangeDirGuard::new(&repo_dir);
@@ -3274,6 +3692,61 @@ async fn test_fetch_negotiation_tip_accepts_commit_and_rejects_missing() {
         "G1: an unresolvable --negotiation-tip must fail: {}",
         String::from_utf8_lossy(&missing.stderr)
     );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_fetch_negotiation_tip_have_glob_abbrev_and_missing_ref() {
+    let (_temp, repo_dir, current_branch, oid) = setup_local_fetch_cli_fixture().await;
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin", current_branch.as_str()], &repo_dir),
+        "seed fetch for local branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "topic", oid.as_str()], &repo_dir),
+        "create second local branch",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--negotiation-tip",
+                "refs/heads/*",
+                "origin",
+                current_branch.as_str(),
+            ],
+            &repo_dir,
+        ),
+        "G1: glob negotiation tip",
+    );
+    let abbrev = &oid[..7];
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "fetch",
+                "--negotiation-tip",
+                abbrev,
+                "origin",
+                current_branch.as_str(),
+            ],
+            &repo_dir,
+        ),
+        "G1: abbreviated negotiation tip",
+    );
+    let missing = run_libra_command(
+        &[
+            "fetch",
+            "--negotiation-tip",
+            "refs/heads/definitely-missing",
+            "origin",
+            current_branch.as_str(),
+        ],
+        &repo_dir,
+    );
+    assert!(!missing.status.success(), "G1: missing ref must fail");
+    let (human, _report) = parse_cli_error_stderr(&missing.stderr);
+    assert!(human.contains("definitely-missing"), "{human}");
 }
 
 #[tokio::test]
@@ -3336,18 +3809,114 @@ async fn test_fetch_repository_path_and_url_matrix() {
         "V1: anonymous fetch writes FETCH_HEAD"
     );
 
+    let tracking_refs = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+        &repo_dir,
+    );
+    assert_cli_success(&tracking_refs, "list tracking refs");
+    assert!(
+        String::from_utf8_lossy(&tracking_refs.stdout)
+            .trim()
+            .is_empty(),
+        "V1: anonymous path fetch writes no tracking refs"
+    );
+
     // V1: a `file://` URL form works the same way.
     let file_url = format!("file://{}", remote_dir.to_str().unwrap());
     let out2 = run_libra_command(&["fetch", file_url.as_str(), "main"], &repo_dir);
     assert_cli_success(&out2, "fetch file://<path> main");
+    let tracking_refs = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+        &repo_dir,
+    );
+    assert!(
+        String::from_utf8_lossy(&tracking_refs.stdout)
+            .trim()
+            .is_empty(),
+        "V1: file:// fetch writes no tracking refs"
+    );
 
-    // V3: a non-repository path fails cleanly.
+    // V1: a relative path works and stays FETCH_HEAD-only.
+    let relative = format!("../{}", remote_dir.file_name().unwrap().to_string_lossy());
+    let relative_fetch = run_libra_command(&["fetch", relative.as_str(), "main"], &repo_dir);
+    assert_cli_success(&relative_fetch, "fetch relative path");
+    let tracking_refs = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+        &repo_dir,
+    );
+    assert!(
+        String::from_utf8_lossy(&tracking_refs.stdout)
+            .trim()
+            .is_empty(),
+        "V1: relative fetch writes no tracking refs"
+    );
+
+    // V6: anonymous JSON reports the URL in `remote` and omits `name`.
+    let json = run_libra_command(
+        &["--json", "fetch", remote_dir.to_str().unwrap(), "main"],
+        &repo_dir,
+    );
+    assert_cli_success(&json, "V6: json fetch");
+    let json = parse_json_stdout(&json);
+    let remote = &json["data"]["remotes"][0];
+    assert_eq!(
+        remote["remote"].as_str().unwrap_or_default(),
+        remote_dir.to_str().unwrap(),
+        "V6: anonymous remote field is the URL"
+    );
+    assert!(
+        remote.get("name").is_none() || remote["name"].as_str() == Some(""),
+        "V6: anonymous name is omitted/empty: {remote}"
+    );
+
+    // V3: a non-repository path fails cleanly and writes nothing.
+    let fetch_head = repo_dir.join(".libra").join("FETCH_HEAD");
+    let before_fetch_head = fs::read(&fetch_head).expect("read FETCH_HEAD before V3");
     let missing = run_libra_command(&["fetch", "/tmp/definitely-not-a-repo", "main"], &repo_dir);
     assert!(
         !missing.status.success(),
         "V3: fetching from a missing path must fail: {}",
         String::from_utf8_lossy(&missing.stderr)
     );
+    assert_eq!(
+        fs::read(&fetch_head).expect("read FETCH_HEAD after V3"),
+        before_fetch_head,
+        "V3: a failed repository path leaves FETCH_HEAD unchanged"
+    );
+
+    // V4: a configured remote name wins over a same-named local directory.
+    fs::create_dir_all(repo_dir.join("origin")).expect("create same-named directory");
+    ConfigKv::set("remote.origin.url", remote_dir.to_str().unwrap(), false)
+        .await
+        .expect("set remote url");
+    let named = run_libra_command(&["fetch", "origin", "main"], &repo_dir);
+    assert_cli_success(&named, "V4: configured remote wins over directory");
+
+    // V5: a local Libra repository path is accepted as the anonymous source.
+    let libra_remote = temp_root.path().join("libra_remote");
+    fs::create_dir_all(&libra_remote).expect("mkdir libra remote");
+    assert_cli_success(
+        &run_libra_command(&["init"], &libra_remote),
+        "init libra remote",
+    );
+    configure_identity_via_cli(&libra_remote);
+    fs::write(libra_remote.join("libra.txt"), "libra").expect("write libra file");
+    assert_cli_success(
+        &run_libra_command(&["add", "libra.txt"], &libra_remote),
+        "add libra file",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "libra source", "--no-verify"],
+            &libra_remote,
+        ),
+        "commit libra source",
+    );
+    let from_libra = run_libra_command(
+        &["fetch", libra_remote.to_str().unwrap(), "main"],
+        &repo_dir,
+    );
+    assert_cli_success(&from_libra, "V5: Libra source path");
 }
 
 #[tokio::test]

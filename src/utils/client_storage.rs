@@ -18,7 +18,7 @@
 //! Search supports Git's revision navigation suffixes (`HEAD`, `~`, `^`).
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs,
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -1033,35 +1033,261 @@ fn flush_pending_object_index_batch(key: &Path) -> io::Result<()> {
 }
 
 async fn run_index_update_consumer(mut rx: Receiver<IndexUpdateMsg>) {
-    while let Some(msg) = rx.recv().await {
-        // Guard ensures decrement happens on drop (scope exit or panic).
-        let _guard = TaskGuard {
-            pending_counter: Arc::clone(&msg.pending_counter),
+    let mut pending_next: Option<IndexUpdateMsg> = None;
+    loop {
+        let first = match pending_next.take() {
+            Some(msg) => msg,
+            None => match rx.recv().await {
+                Some(msg) => msg,
+                None => break,
+            },
         };
 
-        // Catch one update's panic so the lane continues processing later
-        // durable markers instead of becoming permanently wedged.
-        let future = async {
-            #[cfg(test)]
-            if let Some(delay) = test_object_index_faults(&msg.db_path).consumer_delay {
-                tokio::time::sleep(delay).await;
-            }
-            match apply_queued_index_update(&msg).await {
-                Ok(()) => {}
-                Err(error) => {
-                    // ClientStorage::put registers the marker before queueing, so
-                    // terminal failure remains replayable after the foreground
-                    // command has already advanced refs or printed success.
-                    record_index_update_failure(&msg);
-                    tracing::warn!("Failed to update object index for {}: {}", msg.hash, error);
+        let mut batch = vec![first];
+        #[cfg(test)]
+        let defer_batching = test_object_index_faults(&batch[0].db_path)
+            .consumer_delay
+            .is_some();
+        #[cfg(not(test))]
+        let defer_batching = false;
+
+        if !defer_batching {
+            while batch.len() < INDEX_REPAIR_MARKER_BATCH {
+                match rx.try_recv() {
+                    Ok(next) if next.db_path == batch[0].db_path => batch.push(next),
+                    Ok(other) => {
+                        pending_next = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
                 }
+            }
+        }
+
+        // Guards ensure decrement happens on drop (scope exit or panic) for
+        // every message in the batch.
+        let _guards: Vec<TaskGuard> = batch
+            .iter()
+            .map(|msg| TaskGuard {
+                pending_counter: Arc::clone(&msg.pending_counter),
+            })
+            .collect();
+
+        // Catch panics so the lane continues processing later durable markers
+        // instead of becoming permanently wedged.
+        let future = async {
+            if batch.len() == 1 {
+                let msg = &batch[0];
+                #[cfg(test)]
+                if let Some(delay) = test_object_index_faults(&msg.db_path).consumer_delay {
+                    tokio::time::sleep(delay).await;
+                }
+                match apply_queued_index_update(msg).await {
+                    Ok(()) => {}
+                    Err(error) => {
+                        // ClientStorage::put registers the marker before queueing, so
+                        // terminal failure remains replayable after the foreground
+                        // command has already advanced refs or printed success.
+                        record_index_update_failure(msg);
+                        tracing::warn!("Failed to update object index for {}: {}", msg.hash, error);
+                    }
+                }
+            } else {
+                apply_queued_index_update_batch(&batch).await;
             }
         };
         let result = std::panic::AssertUnwindSafe(future).catch_unwind().await;
 
         if let Err(payload) = result {
-            record_index_update_failure(&msg);
+            for msg in &batch {
+                record_index_update_failure(msg);
+            }
             tracing::error!("Panic in background index update task: {:?}", payload);
+        }
+    }
+}
+
+async fn apply_queued_index_update_batch(batch: &[IndexUpdateMsg]) {
+    let db_path = batch[0].db_path.clone();
+
+    // Validate marker paths and collect deduplicated, deterministically sorted
+    // OID-shard lock paths so acquiring multiple shards in one batch can
+    // neither self-deadlock (same 4-hex shard) nor AB-BA deadlock across
+    // processes, while still avoiding the repository-wide generation lock.
+    let mut shard_paths = BTreeSet::new();
+    let mut lockable = Vec::with_capacity(batch.len());
+    for msg in batch {
+        let Some(marker_path) = msg.marker_path.as_deref() else {
+            record_index_update_failure(msg);
+            tracing::warn!(
+                "Failed to update object index for {}: queued object-index update has no durable repair marker",
+                msg.hash
+            );
+            continue;
+        };
+        match index_repair_lock_path(&msg.db_path, &msg.hash) {
+            Ok(lock_path) => {
+                shard_paths.insert(lock_path);
+                lockable.push((msg, marker_path));
+            }
+            Err(error) => {
+                record_index_update_failure(msg);
+                tracing::warn!(
+                    "Failed to resolve object-index repair shard lock for {}: {}",
+                    msg.hash,
+                    error
+                );
+            }
+        }
+    }
+
+    if lockable.is_empty() {
+        return;
+    }
+
+    let ordered_shards: Vec<PathBuf> = shard_paths.into_iter().collect();
+    let ownership_result = tokio::task::spawn_blocking(move || {
+        let mut guards = Vec::with_capacity(ordered_shards.len());
+        for lock_path in ordered_shards {
+            let identity = format!("shard {}", lock_path.display());
+            guards.push(acquire_index_repair_lock_file(
+                &lock_path,
+                &identity,
+                "queued_update_batch",
+            )?);
+        }
+        Ok::<Vec<ObjectIndexRepairLock>, io::Error>(guards)
+    })
+    .await;
+
+    let _ownership_guards = match ownership_result {
+        Ok(Ok(guards)) => guards,
+        Ok(Err(error)) => {
+            for (msg, _) in &lockable {
+                record_index_update_failure(msg);
+            }
+            tracing::warn!(
+                "Failed to acquire object-index repair shard locks for batch ({} objects): {}",
+                lockable.len(),
+                error
+            );
+            return;
+        }
+        Err(error) => {
+            for (msg, _) in &lockable {
+                record_index_update_failure(msg);
+            }
+            tracing::warn!(
+                "Object-index repair ownership task failed for batch ({} objects): {}",
+                lockable.len(),
+                error
+            );
+            return;
+        }
+    };
+
+    let mut live: Vec<(&IndexUpdateMsg, &Path)> = Vec::with_capacity(lockable.len());
+    for (msg, marker_path) in lockable {
+        match fs::symlink_metadata(marker_path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                live.push((msg, marker_path));
+            }
+            Ok(_) => {
+                record_index_update_failure(msg);
+                tracing::warn!(
+                    "Failed to update object index for {}: object-index repair marker is not a regular file: {}",
+                    msg.hash,
+                    marker_path.display()
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Already reconciled and retired by a replay owner while queued.
+            }
+            Err(error) => {
+                record_index_update_failure(msg);
+                tracing::warn!(
+                    "Failed to inspect object-index repair marker '{}' for {}: {}",
+                    marker_path.display(),
+                    msg.hash,
+                    error
+                );
+            }
+        }
+    }
+
+    if live.is_empty() {
+        return;
+    }
+
+    let live_msgs: Vec<&IndexUpdateMsg> = live.iter().map(|(msg, _)| *msg).collect();
+    if let Err(error) = update_object_index_msgs_batch(&db_path, &live_msgs).await {
+        for (msg, _) in &live {
+            record_index_update_failure(msg);
+        }
+        tracing::warn!(
+            "Failed to batch-update {} object_index row(s) in {}: {}",
+            live.len(),
+            db_path.display(),
+            error
+        );
+        return;
+    }
+
+    // Retire every marker whose row just committed, syncing each unique parent
+    // directory at most once when `--sync-data` is enabled.
+    let mut parents_to_sync: BTreeMap<PathBuf, Vec<&IndexUpdateMsg>> = BTreeMap::new();
+    let sync_data = crate::utils::atomic_write::sync_data_enabled();
+    for (msg, marker_path) in &live {
+        #[cfg(test)]
+        if test_object_index_faults(&db_path).marker_retirement_failure {
+            record_index_update_failure(msg);
+            tracing::warn!(
+                "Object index updated for {}, but its repair marker '{}' could not be retired: injected object-index repair marker retirement failure",
+                msg.hash,
+                marker_path.display()
+            );
+            continue;
+        }
+        match fs::remove_file(marker_path) {
+            Ok(()) => {
+                if sync_data {
+                    if let Some(parent) = marker_path.parent() {
+                        parents_to_sync
+                            .entry(parent.to_path_buf())
+                            .or_default()
+                            .push(*msg);
+                    } else {
+                        record_index_update_failure(msg);
+                        tracing::warn!(
+                            "Object index repair marker has no parent directory: {}",
+                            marker_path.display()
+                        );
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                record_index_update_failure(msg);
+                tracing::warn!(
+                    "Object index updated for {}, but its repair marker '{}' could not be retired: {}",
+                    msg.hash,
+                    marker_path.display(),
+                    error
+                );
+            }
+        }
+    }
+
+    for (parent, msgs) in parents_to_sync {
+        if let Err(error) = crate::utils::atomic_write::fsync_parent_dir(&parent) {
+            for msg in msgs {
+                record_index_update_failure(msg);
+            }
+            tracing::warn!(
+                "Object index updated, but fsyncing marker directory '{}' failed: {}",
+                parent.display(),
+                error
+            );
         }
     }
 }
@@ -2144,6 +2370,34 @@ impl ClientStorage {
         Ok(())
     }
 
+    /// Persist the pending batch's durable markers and replay them immediately
+    /// in bounded pages, without enqueueing one background message per object.
+    pub(crate) async fn flush_object_index_batch_replayed(&self) -> io::Result<usize> {
+        if let Some(variable) = self.configuration_variable() {
+            return Err(storage_config_io_error(variable));
+        }
+        let Some(key) = Self::index_db_path_from_base(&self.base_path) else {
+            return Ok(0);
+        };
+        let msgs = with_object_index_batch_state(&key, |state| std::mem::take(&mut state.pending));
+        if msgs.is_empty() {
+            return Ok(0);
+        }
+        let count = msgs.len();
+        persist_index_repair_marker_batch(&msgs).map_err(object_index_marker_registration_error)?;
+        // A transiently locked database is not an `add` failure: the durable
+        // markers remain and the next command's repair preflight retries them.
+        loop {
+            let Ok(outcome) = Self::repair_pending_object_index_updates(&key).await else {
+                break;
+            };
+            if !outcome.remaining {
+                break;
+            }
+        }
+        Ok(count)
+    }
+
     /// Number of markers currently accumulated for this storage's repository
     /// (ADR-OI-05 item 3: reported as `stored_objects` in the error envelope
     /// when a batch flush fails).
@@ -2224,49 +2478,162 @@ impl ClientStorage {
         skip_when_busy: bool,
     ) -> Result<Option<ObjectIndexRepairOutcome>, String> {
         let db_path = db_path.to_path_buf();
-        let db_path_str = db_path.to_str().ok_or_else(|| {
-            format!(
-                "database path is not valid UTF-8 for object index repair: {}",
-                db_path.display()
-            )
-        })?;
-        let db_conn =
-            establish_connection_with_lock_timeout(db_path_str, Duration::from_millis(200))
+        let storage_dir = db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let backend =
+            crate::storage::runtime::detect_repo_backend(&storage_dir).map_err(|err| {
+                format!(
+                    "failed to detect repository backend for object index repair at {}: {err}",
+                    storage_dir.display()
+                )
+            })?;
+        match backend {
+            crate::storage::StorageBackendKind::Redb => {
+                let config_store =
+                    crate::storage::runtime::open_repo_config_store_read_only(&storage_dir)
+                        .await
+                        .map_err(|err| {
+                            format!(
+                                "failed to open repository config store {} for repair: {err}",
+                                storage_dir.display()
+                            )
+                        })?;
+                let expected_oid_len = match crate::internal::config::ConfigKv::get_with_store(
+                    &*config_store,
+                    "core.objectformat",
+                )
                 .await
-                .map_err(|error| {
+                {
+                    Ok(Some(entry)) if entry.value.eq_ignore_ascii_case("sha256") => 64,
+                    _ => 40,
+                };
+                let load_path = db_path.clone();
+                let page = tokio::task::spawn_blocking(move || {
+                    let generation_lock = if skip_when_busy {
+                        let Some(lock) = try_acquire_index_repair_lock_file(
+                            &index_repair_generation_lock_path(&load_path)?,
+                            "replay",
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        lock
+                    } else {
+                        acquire_index_repair_generation_lock(&load_path, "replay")?
+                    };
+                    load_pending_object_index_updates(&load_path, expected_oid_len, generation_lock)
+                        .map(Some)
+                })
+                .await
+                .map_err(|error| format!("object-index repair marker reader failed: {error}"))?
+                .map_err(|error| format!("failed to read object-index repair markers: {error}"))?;
+                let Some(page) = page else {
+                    return Ok(None);
+                };
+                if page.updates.is_empty() {
+                    return Ok(Some(ObjectIndexRepairOutcome {
+                        repaired: 0,
+                        remaining: page.has_more,
+                    }));
+                }
+                let repo_id = crate::internal::config::ConfigKv::get_with_store(
+                    &*config_store,
+                    "libra.repoid",
+                )
+                .await
+                .map_err(|err| format!("failed to read libra.repoid for repair: {err}"))?
+                .map(|e| e.value)
+                .unwrap_or_else(|| "unknown-repo".to_string());
+                let git_store = crate::storage::runtime::open_git_store_read_write(&storage_dir)
+                    .await
+                    .map_err(|err| {
+                        format!(
+                            "failed to open repository git store {} for repair: {err}",
+                            storage_dir.display()
+                        )
+                    })?;
+                let created_at = chrono::Utc::now().timestamp();
+                let records: Vec<crate::storage::git_store::ObjectIndexRecord> = page
+                    .updates
+                    .iter()
+                    .map(|entry| crate::storage::git_store::ObjectIndexRecord {
+                        o_id: entry.hash.clone(),
+                        o_type: entry.obj_type.clone(),
+                        o_size: entry.size,
+                        repo_id: repo_id.clone(),
+                        created_at,
+                        is_synced: false,
+                    })
+                    .collect();
+                git_store
+                    .upsert_object_index_batch(&records)
+                    .await
+                    .map_err(|err| format!("failed to upsert redb object_index batch: {err}"))?;
+                let mut repaired = 0usize;
+                for entry in &page.updates {
+                    if let Some(marker_path) = entry.marker_path.as_deref() {
+                        retire_index_repair_marker(&db_path, marker_path).map_err(|err| {
+                            format!(
+                                "failed to retire object-index repair marker '{}': {err}",
+                                marker_path.display()
+                            )
+                        })?;
+                    }
+                    repaired += 1;
+                }
+                Ok(Some(ObjectIndexRepairOutcome {
+                    repaired,
+                    remaining: page.has_more,
+                }))
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_path_str = db_path.to_str().ok_or_else(|| {
                     format!(
-                        "failed to connect to object index database {} for repair: {error}",
+                        "database path is not valid UTF-8 for object index repair: {}",
                         db_path.display()
                     )
                 })?;
-        let expected_oid_len = expected_index_repair_oid_len(&db_conn).await?;
-        let load_path = db_path.clone();
-        let page = tokio::task::spawn_blocking(move || {
-            let generation_lock = if skip_when_busy {
-                let Some(lock) = try_acquire_index_repair_lock_file(
-                    &index_repair_generation_lock_path(&load_path)?,
-                    "replay",
-                )?
-                else {
+                let db_conn =
+                    establish_connection_with_lock_timeout(db_path_str, Duration::from_millis(200))
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "failed to connect to object index database {} for repair: {error}",
+                                db_path.display()
+                            )
+                        })?;
+                let expected_oid_len = expected_index_repair_oid_len(&db_conn).await?;
+                let load_path = db_path.clone();
+                let page = tokio::task::spawn_blocking(move || {
+                    let generation_lock = if skip_when_busy {
+                        let Some(lock) = try_acquire_index_repair_lock_file(
+                            &index_repair_generation_lock_path(&load_path)?,
+                            "replay",
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        lock
+                    } else {
+                        acquire_index_repair_generation_lock(&load_path, "replay")?
+                    };
+                    load_pending_object_index_updates(&load_path, expected_oid_len, generation_lock)
+                        .map(Some)
+                })
+                .await
+                .map_err(|error| format!("object-index repair marker reader failed: {error}"))?
+                .map_err(|error| format!("failed to read object-index repair markers: {error}"))?;
+                let Some(page) = page else {
+                    // Generation lock busy: this replay was deliberately skipped.
                     return Ok(None);
                 };
-                lock
-            } else {
-                acquire_index_repair_generation_lock(&load_path, "replay")?
-            };
-            load_pending_object_index_updates(&load_path, expected_oid_len, generation_lock)
-                .map(Some)
-        })
-        .await
-        .map_err(|error| format!("object-index repair marker reader failed: {error}"))?
-        .map_err(|error| format!("failed to read object-index repair markers: {error}"))?;
-        let Some(page) = page else {
-            // Generation lock busy: this replay was deliberately skipped.
-            return Ok(None);
-        };
-        apply_pending_object_index_page(&db_conn, &db_path, page)
-            .await
-            .map(Some)
+                apply_pending_object_index_page(&db_conn, &db_path, page)
+                    .await
+                    .map(Some)
+            }
+        }
     }
 
     /// Read a Git object's *raw payload* by its hash.
@@ -2624,7 +2991,10 @@ impl ClientStorage {
         // Update object index asynchronously (via sequential queue). This keeps
         // foreground writes nonblocking while the marker makes retry durable.
         if let Some(db_path) = Self::index_db_path_from_base(&self.base_path)
-            && db_path.exists()
+            && (db_path.exists()
+                || db_path
+                    .parent()
+                    .is_some_and(crate::storage::runtime::has_redb_storage_markers))
         {
             let msg = IndexUpdateMsg {
                 hash: hash_str.to_string(),
@@ -3057,7 +3427,7 @@ pub(crate) fn enqueue_agent_blob_object_index_update(
     o_size: i64,
 ) -> io::Result<()> {
     let db_path = libra_dir.join(DATABASE);
-    if !db_path.exists() {
+    if !db_path.exists() && !crate::storage::runtime::has_redb_storage_markers(libra_dir) {
         return Ok(());
     }
     let mut msg = IndexUpdateMsg {
@@ -3567,7 +3937,8 @@ async fn resolve_env_for_storage_init_typed(
     let vault_key = format!("vault.env.{name}");
 
     if let Some(global_db_path) = storage_global_config_path()
-        && global_db_path.exists()
+        && (global_db_path.exists()
+            || config_path_uses_redb_backend(&global_db_path, DatabaseRole::GlobalConfig))
     {
         if let Some(future) = inspect_global_config_schema_future_at_path(&global_db_path).await {
             return Err(StorageConfigResolutionError::GlobalSchemaFuture(future));
@@ -3608,7 +3979,8 @@ async fn resolve_env_for_storage_init_without_global(
 
     if let Ok(storage_path) = try_get_storage_path(None) {
         let local_db_path = storage_path.join(DATABASE);
-        if local_db_path.exists()
+        if (local_db_path.exists()
+            || crate::storage::runtime::has_redb_storage_markers(&storage_path))
             && let Some(value) =
                 read_config_env_value(name, &vault_key, &local_db_path, DatabaseRole::Repository)
                     .await
@@ -3638,24 +4010,81 @@ pub(crate) async fn inspect_global_config_schema_future_at_path(
     inspect_configuration_schema_issue_at_path(global_db_path, DatabaseRole::GlobalConfig).await
 }
 
+fn detect_config_backend_for_path(
+    db_path: &Path,
+    role: DatabaseRole,
+) -> crate::storage::StorageBackendKind {
+    use crate::storage::{
+        StorageBackendKind,
+        config_store::{
+            CONFIG_REDB_FILE_NAME, ConfigScopeAuthority, inspect_config_scope_authority,
+        },
+    };
+    if db_path
+        .file_name()
+        .is_some_and(|name| name == CONFIG_REDB_FILE_NAME)
+        || db_path.extension().is_some_and(|ext| ext == "redb")
+    {
+        return StorageBackendKind::Redb;
+    }
+    let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return StorageBackendKind::Sqlite;
+    };
+    match role {
+        DatabaseRole::Repository => {
+            if crate::storage::runtime::has_redb_storage_markers(parent)
+                && matches!(
+                    crate::storage::runtime::detect_repo_backend(parent),
+                    Ok(StorageBackendKind::Redb)
+                )
+            {
+                StorageBackendKind::Redb
+            } else {
+                StorageBackendKind::Sqlite
+            }
+        }
+        DatabaseRole::GlobalConfig | DatabaseRole::SystemConfig => {
+            match inspect_config_scope_authority(parent, role) {
+                Ok(ConfigScopeAuthority::Manifest { manifest, .. }) => manifest.backend,
+                Ok(ConfigScopeAuthority::UnmanifestedRedb { .. }) => StorageBackendKind::Redb,
+                _ => StorageBackendKind::Sqlite,
+            }
+        }
+        _ => StorageBackendKind::Sqlite,
+    }
+}
+
+fn config_path_uses_redb_backend(db_path: &Path, role: DatabaseRole) -> bool {
+    detect_config_backend_for_path(db_path, role) == crate::storage::StorageBackendKind::Redb
+}
+
 async fn inspect_configuration_schema_issue_at_path(
     db_path: &Path,
     role: DatabaseRole,
 ) -> Option<GlobalConfigSchemaFuture> {
-    // Physically read-only, literal path, no creation or migration. Malformed
-    // and unreadable databases retain the normal resolver's error policy.
-    let conn = schema::open_readonly_connection_for_role(db_path, Duration::from_millis(200), role)
-        .await
-        .ok()?;
-    let inspection = schema::inspect_configuration_schema(&conn, role).await;
-    let _ = conn.close().await;
-    let issue = inspection.ok()?.issue?;
-    Some(GlobalConfigSchemaFuture {
-        db_path: db_path.to_path_buf(),
-        current_version: issue.current_version,
-        latest_version: issue.latest_version,
-        issue,
-    })
+    match detect_config_backend_for_path(db_path, role) {
+        crate::storage::StorageBackendKind::Redb => None,
+        crate::storage::StorageBackendKind::Sqlite => {
+            // Physically read-only, literal path, no creation or migration. Malformed
+            // and unreadable databases retain the normal resolver's error policy.
+            let conn = schema::open_readonly_connection_for_role(
+                db_path,
+                Duration::from_millis(200),
+                role,
+            )
+            .await
+            .ok()?;
+            let inspection = schema::inspect_configuration_schema(&conn, role).await;
+            let _ = conn.close().await;
+            let issue = inspection.ok()?.issue?;
+            Some(GlobalConfigSchemaFuture {
+                db_path: db_path.to_path_buf(),
+                current_version: issue.current_version,
+                latest_version: issue.latest_version,
+                issue,
+            })
+        }
+    }
 }
 
 /// Inspect both scopes before dispatch makes any global-credential bypass
@@ -3775,53 +4204,9 @@ async fn read_config_env_value_once(
     db_path: &Path,
     role: DatabaseRole,
 ) -> Result<Option<String>, ConfigReadFailure> {
-    let (conn, scope) = match role {
-        DatabaseRole::GlobalConfig => {
-            let conn = schema::open_readonly_connection_for_role(
-                db_path,
-                Duration::from_millis(200),
-                role,
-            )
-            .await
-            .map_err(|error| {
-                format!(
-                    "failed to connect to global config '{}': {error}",
-                    db_path.display()
-                )
-            })?;
-            schema::check_configuration_schema(&conn, role)
-                .await
-                .map_err(|error| error.to_string())?;
-            if !schema::configuration_has_kv(&conn, role)
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                return Ok(None);
-            }
-            (conn, "global")
-        }
-        DatabaseRole::Repository => {
-            let path = db_path.to_str().ok_or_else(|| {
-                format!(
-                    "database path is not valid UTF-8 for local config: {}",
-                    db_path.display()
-                )
-            })?;
-            let conn = schema::establish_connection_with_lock_timeout_for_role(
-                path,
-                Duration::from_millis(200),
-                role,
-            )
-            .await
-            .map_err(|error| ConfigReadFailure {
-                busy: is_sqlite_busy_message(&error.to_string()),
-                message: format!(
-                    "failed to connect to local config '{}': {error}",
-                    db_path.display()
-                ),
-            })?;
-            (conn, "local")
-        }
+    let scope = match role {
+        DatabaseRole::GlobalConfig => "global",
+        DatabaseRole::Repository => "local",
         DatabaseRole::SystemConfig | DatabaseRole::Derived | DatabaseRole::Capture => {
             return Err(format!(
                 "{role} cannot supply storage credentials; use local or global configuration"
@@ -3830,12 +4215,116 @@ async fn read_config_env_value_once(
         }
     };
 
-    let entry = ConfigKv::get_with_conn(&conn, vault_key)
-        .await
-        .map_err(|err| ConfigReadFailure {
-            busy: role == DatabaseRole::Repository && is_sqlite_busy_error(&err),
-            message: format!("failed to read '{env_name}' from {scope} config: {err}"),
-        })?;
+    let entry = match detect_config_backend_for_path(db_path, role) {
+        crate::storage::StorageBackendKind::Redb => {
+            let parent = db_path.parent().ok_or_else(|| {
+                format!(
+                    "failed to resolve parent directory for {scope} config '{}'",
+                    db_path.display()
+                )
+            })?;
+            let store = match role {
+                DatabaseRole::Repository => {
+                    crate::storage::runtime::open_repo_config_store_read_only(parent)
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "failed to connect to local config '{}': {error}",
+                                db_path.display()
+                            )
+                        })?
+                }
+                DatabaseRole::GlobalConfig => {
+                    crate::storage::config_store::open_config_scope_for_read(
+                        parent,
+                        role,
+                        crate::storage::StorageBackendKind::Redb,
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "failed to connect to global config '{}': {error}",
+                            db_path.display()
+                        )
+                    })?
+                }
+                _ => {
+                    return Err(format!(
+                        "{role} cannot supply storage credentials; use local or global configuration"
+                    )
+                    .into());
+                }
+            };
+            ConfigKv::get_with_store(store.as_ref(), vault_key)
+                .await
+                .map_err(|err| {
+                    ConfigReadFailure::from(format!(
+                        "failed to read '{env_name}' from {scope} config: {err}"
+                    ))
+                })?
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let conn = match role {
+                DatabaseRole::GlobalConfig => {
+                    let conn = schema::open_readonly_connection_for_role(
+                        db_path,
+                        Duration::from_millis(200),
+                        role,
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "failed to connect to global config '{}': {error}",
+                            db_path.display()
+                        )
+                    })?;
+                    schema::check_configuration_schema(&conn, role)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if !schema::configuration_has_kv(&conn, role)
+                        .await
+                        .map_err(|error| error.to_string())?
+                    {
+                        return Ok(None);
+                    }
+                    conn
+                }
+                DatabaseRole::Repository => {
+                    let path = db_path.to_str().ok_or_else(|| {
+                        format!(
+                            "database path is not valid UTF-8 for local config: {}",
+                            db_path.display()
+                        )
+                    })?;
+                    schema::establish_connection_with_lock_timeout_for_role(
+                        path,
+                        Duration::from_millis(200),
+                        role,
+                    )
+                    .await
+                    .map_err(|error| ConfigReadFailure {
+                        busy: is_sqlite_busy_message(&error.to_string()),
+                        message: format!(
+                            "failed to connect to local config '{}': {error}",
+                            db_path.display()
+                        ),
+                    })?
+                }
+                _ => {
+                    return Err(format!(
+                        "{role} cannot supply storage credentials; use local or global configuration"
+                    )
+                    .into());
+                }
+            };
+            ConfigKv::get_with_conn(&conn, vault_key)
+                .await
+                .map_err(|err| ConfigReadFailure {
+                    busy: role == DatabaseRole::Repository && is_sqlite_busy_error(&err),
+                    message: format!("failed to read '{env_name}' from {scope} config: {err}"),
+                })?
+        }
+    };
 
     let value = match entry {
         Some(entry) if entry.encrypted => decrypt_value(&entry.value, scope)
@@ -3875,19 +4364,21 @@ fn repo_id_prefix_for_configured_remote() -> Result<Option<String>, StorageConfi
         variable: "libra.repoid",
     })?;
     let db_path = storage_path.join(DATABASE);
-    match fs::symlink_metadata(&db_path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(StorageConfigFailure {
-                variable: "libra.repoid",
-            });
+    if !crate::storage::runtime::has_redb_storage_markers(&storage_path) {
+        match fs::symlink_metadata(&db_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                return Err(StorageConfigFailure {
+                    variable: "libra.repoid",
+                });
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(StorageConfigFailure {
+                    variable: "libra.repoid",
+                });
+            }
+            Ok(_) => {}
         }
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(StorageConfigFailure {
-                variable: "libra.repoid",
-            });
-        }
-        Ok(_) => {}
     }
 
     let (tx, rx) = mpsc::channel();
@@ -3903,31 +4394,81 @@ fn repo_id_prefix_for_configured_remote() -> Result<Option<String>, StorageConfi
 async fn read_or_create_configured_repo_id(
     db_path: PathBuf,
 ) -> Result<Option<String>, StorageConfigFailure> {
-    let db = db::get_db_conn_instance_for_path(&db_path)
-        .await
-        .map_err(|_| StorageConfigFailure {
-            variable: "libra.repoid",
-        })?;
-    let current = ConfigKv::get_with_conn(&db, "libra.repoid")
-        .await
-        .map_err(|_| StorageConfigFailure {
-            variable: "libra.repoid",
-        })?
-        .map(|entry| entry.value);
-    let needs_init = current
-        .as_deref()
-        .map(|value| value.is_empty() || value == "unknown-repo")
-        .unwrap_or(true);
-    if !needs_init {
-        return Ok(current);
+    let backend = match db_path.parent() {
+        Some(storage_dir) if crate::storage::runtime::has_redb_storage_markers(storage_dir) => {
+            crate::storage::runtime::detect_repo_backend(storage_dir).map_err(|_| {
+                StorageConfigFailure {
+                    variable: "libra.repoid",
+                }
+            })?
+        }
+        _ => crate::storage::StorageBackendKind::Sqlite,
+    };
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let storage_dir = db_path.parent().ok_or(StorageConfigFailure {
+                variable: "libra.repoid",
+            })?;
+            let store = crate::storage::runtime::open_repo_config_store_read_only(storage_dir)
+                .await
+                .map_err(|_| StorageConfigFailure {
+                    variable: "libra.repoid",
+                })?;
+            let current = ConfigKv::get_with_store(store.as_ref(), "libra.repoid")
+                .await
+                .map_err(|_| StorageConfigFailure {
+                    variable: "libra.repoid",
+                })?
+                .map(|entry| entry.value);
+            let needs_init = current
+                .as_deref()
+                .map(|value| value.is_empty() || value == "unknown-repo")
+                .unwrap_or(true);
+            if !needs_init {
+                return Ok(current);
+            }
+            drop(store);
+            let rw_store = crate::storage::runtime::open_repo_config_store_read_write(storage_dir)
+                .await
+                .map_err(|_| StorageConfigFailure {
+                    variable: "libra.repoid",
+                })?;
+            let new_id = Uuid::new_v4().to_string();
+            ConfigKv::set_with_store(rw_store.as_ref(), "libra.repoid", &new_id, false)
+                .await
+                .map_err(|_| StorageConfigFailure {
+                    variable: "libra.repoid",
+                })?;
+            Ok(Some(new_id))
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = db::get_db_conn_instance_for_path(&db_path)
+                .await
+                .map_err(|_| StorageConfigFailure {
+                    variable: "libra.repoid",
+                })?;
+            let current = ConfigKv::get_with_conn(&db, "libra.repoid")
+                .await
+                .map_err(|_| StorageConfigFailure {
+                    variable: "libra.repoid",
+                })?
+                .map(|entry| entry.value);
+            let needs_init = current
+                .as_deref()
+                .map(|value| value.is_empty() || value == "unknown-repo")
+                .unwrap_or(true);
+            if !needs_init {
+                return Ok(current);
+            }
+            let new_id = Uuid::new_v4().to_string();
+            ConfigKv::set_with_conn(&db, "libra.repoid", &new_id, false)
+                .await
+                .map_err(|_| StorageConfigFailure {
+                    variable: "libra.repoid",
+                })?;
+            Ok(Some(new_id))
+        }
     }
-    let new_id = Uuid::new_v4().to_string();
-    ConfigKv::set_with_conn(&db, "libra.repoid", &new_id, false)
-        .await
-        .map_err(|_| StorageConfigFailure {
-            variable: "libra.repoid",
-        })?;
-    Ok(Some(new_id))
 }
 
 async fn expected_index_repair_oid_len(db_conn: &DatabaseConnection) -> Result<usize, String> {
@@ -4260,11 +4801,11 @@ fn valid_index_repair_type(value: &str) -> bool {
 /// capture creates it only after its direct local object write succeeds.
 /// Payloads may subsequently be local, packed, alternate-backed, or remote-only;
 /// cloud sync remains responsible for reading and validating them before upload.
-async fn update_object_index_batch(
+async fn update_object_index_batch<T: std::borrow::Borrow<IndexUpdateMsg>>(
     db_conn: &DatabaseConnection,
     db_path: &Path,
     repo_id: &str,
-    updates: &[IndexUpdateMsg],
+    updates: &[T],
 ) -> Result<(), String> {
     if updates.is_empty() {
         return Ok(());
@@ -4277,6 +4818,7 @@ async fn update_object_index_batch(
     );
     let mut values = Vec::with_capacity(updates.len() * 5);
     for (index, update) in updates.iter().enumerate() {
+        let update = update.borrow();
         if index > 0 {
             sql.push_str(", ");
         }
@@ -4360,6 +4902,134 @@ async fn resolve_repo_id_for_index(db_conn: &DatabaseConnection) -> Result<Strin
     }
 }
 
+async fn update_object_index_msgs_batch(
+    db_path: &Path,
+    updates: &[&IndexUpdateMsg],
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if test_object_index_faults(db_path).update_failure {
+        return Err("injected object index update failure".to_string());
+    }
+
+    let mut last_err = None;
+    for attempt in 1..=INDEX_UPDATE_MAX_ATTEMPTS {
+        match update_object_index_msgs_batch_once(db_path, updates).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if attempt == INDEX_UPDATE_MAX_ATTEMPTS {
+                    last_err = Some(err);
+                    break;
+                }
+                tracing::debug!(
+                    db_path = %db_path.display(),
+                    batch_len = updates.len(),
+                    attempt,
+                    max_attempts = INDEX_UPDATE_MAX_ATTEMPTS,
+                    error = %err,
+                    "Retrying batched object index update after transient failure"
+                );
+                let delay_ms = 100 * attempt as u64;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "batched object index update failed".to_string()))
+}
+
+async fn update_object_index_msgs_batch_once(
+    db_path: &Path,
+    updates: &[&IndexUpdateMsg],
+) -> Result<(), String> {
+    let backend = match db_path.parent() {
+        Some(storage_dir) if crate::storage::runtime::has_redb_storage_markers(storage_dir) => {
+            crate::storage::runtime::detect_repo_backend(storage_dir)
+                .map_err(|err| format!("failed to detect backend for object index update: {err}"))?
+        }
+        _ => crate::storage::StorageBackendKind::Sqlite,
+    };
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let storage_dir = db_path.parent().ok_or_else(|| {
+                format!(
+                    "cannot resolve repository storage directory for '{}'",
+                    db_path.display()
+                )
+            })?;
+            let config_store =
+                crate::storage::runtime::open_repo_config_store_read_only(storage_dir)
+                    .await
+                    .map_err(|err| {
+                        format!(
+                            "failed to open redb config store {}: {err}",
+                            storage_dir.display()
+                        )
+                    })?;
+            let repo_id =
+                crate::internal::config::ConfigKv::get_with_store(&*config_store, "libra.repoid")
+                    .await
+                    .map_err(|err| format!("failed to read libra.repoid: {err}"))?
+                    .filter(|entry| !entry.value.trim().is_empty())
+                    .map(|entry| entry.value)
+                    .unwrap_or_else(|| "unknown-repo".to_string());
+            let git_store = crate::storage::runtime::open_git_store_read_write(storage_dir)
+                .await
+                .map_err(|err| {
+                    format!(
+                        "failed to open redb git store {}: {err}",
+                        storage_dir.display()
+                    )
+                })?;
+            let created_at = chrono::Utc::now().timestamp();
+            let records: Vec<crate::storage::git_store::ObjectIndexRecord> = updates
+                .iter()
+                .map(|msg| crate::storage::git_store::ObjectIndexRecord {
+                    o_id: msg.hash.clone(),
+                    o_type: msg.obj_type.clone(),
+                    o_size: msg.size,
+                    repo_id: repo_id.clone(),
+                    created_at,
+                    is_synced: false,
+                })
+                .collect();
+            git_store
+                .upsert_object_index_batch(&records)
+                .await
+                .map_err(|err| format!("failed to batch-upsert redb object_index rows: {err}"))?;
+            return Ok(());
+        }
+        crate::storage::StorageBackendKind::Sqlite => {}
+    }
+
+    if !db_path.exists() {
+        return Err(format!(
+            "object-index database is missing while reconciling durable repair: {}",
+            db_path.display()
+        ));
+    }
+    let db_path_str = db_path.to_str().ok_or_else(|| {
+        format!(
+            "database path is not valid UTF-8 for object index update: {}",
+            db_path.display()
+        )
+    })?;
+    let db_conn =
+        db::establish_connection_with_lock_timeout(db_path_str, Duration::from_millis(200))
+            .await
+            .map_err(|err| {
+                format!(
+                    "Failed to connect to object index database {}: {}",
+                    db_path.display(),
+                    err
+                )
+            })?;
+    let repo_id = resolve_repo_id_for_index(&db_conn).await?;
+    update_object_index_batch(&db_conn, db_path, &repo_id, updates).await
+}
+
 /// Insert (or no-op) an entry in the `object_index` table with bounded retries on
 /// transient failures.
 ///
@@ -4432,6 +5102,60 @@ async fn update_object_index_once(
     o_type: &str,
     o_size: i64,
 ) -> Result<(), String> {
+    let backend = match db_path.parent() {
+        Some(storage_dir) if crate::storage::runtime::has_redb_storage_markers(storage_dir) => {
+            crate::storage::runtime::detect_repo_backend(storage_dir)
+                .map_err(|err| format!("failed to detect backend for object index update: {err}"))?
+        }
+        _ => crate::storage::StorageBackendKind::Sqlite,
+    };
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let storage_dir = db_path.parent().ok_or_else(|| {
+                format!(
+                    "cannot resolve repository storage directory for '{}'",
+                    db_path.display()
+                )
+            })?;
+            let config_store =
+                crate::storage::runtime::open_repo_config_store_read_only(storage_dir)
+                    .await
+                    .map_err(|err| {
+                        format!(
+                            "failed to open redb config store {}: {err}",
+                            storage_dir.display()
+                        )
+                    })?;
+            let repo_id =
+                crate::internal::config::ConfigKv::get_with_store(&*config_store, "libra.repoid")
+                    .await
+                    .map_err(|err| format!("failed to read libra.repoid: {err}"))?
+                    .map(|entry| entry.value)
+                    .unwrap_or_else(|| "unknown-repo".to_string());
+            let git_store = crate::storage::runtime::open_git_store_read_write(storage_dir)
+                .await
+                .map_err(|err| {
+                    format!(
+                        "failed to open redb git store {}: {err}",
+                        storage_dir.display()
+                    )
+                })?;
+            let record = crate::storage::git_store::ObjectIndexRecord {
+                o_id: o_id.to_string(),
+                o_type: o_type.to_string(),
+                o_size,
+                repo_id,
+                created_at: chrono::Utc::now().timestamp(),
+                is_synced: false,
+            };
+            git_store
+                .upsert_object_index_batch(&[record])
+                .await
+                .map_err(|err| format!("failed to upsert redb object_index row: {err}"))?;
+            return Ok(());
+        }
+        crate::storage::StorageBackendKind::Sqlite => {}
+    }
     if !db_path.exists() {
         return Err(format!(
             "object-index database is missing while reconciling durable repair: {}",
@@ -5599,7 +6323,7 @@ mod tests {
         let pack_bytes = build_pack_bytes(vec![Entry::from(blob.clone())])?;
         let (_tmp, objects_dir, _) = write_pack_to_objects(&pack_bytes, "sha1")?;
 
-        let storage = ClientStorage::try_init(objects_dir)?;
+        let storage = ClientStorage::try_init_local(objects_dir)?;
         let data = storage.get(&blob.id)?;
         assert_eq!(data, blob.data);
         Ok(())
@@ -5683,7 +6407,7 @@ mod tests {
         let pack_bytes = build_pack_bytes(vec![Entry::from(blob.clone())])?;
         let (_tmp, objects_dir, _) = write_pack_to_objects(&pack_bytes, "sha256")?;
 
-        let storage = ClientStorage::try_init(objects_dir)?;
+        let storage = ClientStorage::try_init_local(objects_dir)?;
         let data = storage.get(&blob.id)?;
         assert_eq!(data, blob.data);
         Ok(())
@@ -5701,7 +6425,7 @@ mod tests {
         let _tmp = tempdir().unwrap();
         let source = _tmp.path().join("objects");
 
-        let client_storage = ClientStorage::try_init(source.clone()).expect("storage");
+        let client_storage = ClientStorage::try_init_local(source.clone()).expect("storage");
         assert!(
             client_storage
                 .put(&blob.id, &blob.data, blob.get_type())
@@ -5724,7 +6448,7 @@ mod tests {
         let _tmp = tempdir().unwrap();
         let source = _tmp.path().join("objects");
 
-        let client_storage = ClientStorage::try_init(source.clone()).expect("storage");
+        let client_storage = ClientStorage::try_init_local(source.clone()).expect("storage");
         assert!(
             client_storage
                 .put(&blob.id, &blob.data, blob.get_type())

@@ -64,3 +64,9 @@ flowchart TD
 - 改进本命令前，必须先阅读并遵循 [docs/development/commands/_general.md](_general.md)；这是命令设计、实现、测试和文档同步的强制要求。
 - 任何行为变更都要先核对实现源码，再同步 `COMPATIBILITY.md`、`docs/commands/<cmd>.md` 和相关测试。
 - 新增 Git 兼容参数时必须明确 tier、错误码、JSON/机器输出契约和回归测试。
+
+rm reads pathspecs from stdin and validates source flags.
+
+rm -n uses the short flag and exits via SIGPIPE on a closed pipe.
+
+未合并路径：`rm` 移除全部 stage 0–3，跳过本地修改检查，工作树缺失时成功。

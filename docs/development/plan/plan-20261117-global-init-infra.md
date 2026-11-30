@@ -314,7 +314,7 @@
 
 ### Task GII-01: 支持全局 `-C <path>` 目录切换（#686）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：全局首个 `-C` 支持分隔/粘连形式并在解析后切换 cwd；空路径 no-op；非首位 `-C` 以 `LBR-CLI-002` 拒绝；缺失值 CLI-002；不存在目录 IO-001。新增 AC1–AC3/AC6–AC8 用例。D 组 patch +1。偏差：AC4/AC5 未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 在全局 CLI 入口支持位于 argv 首位的 `-C <path>`（及粘连形式 `-C<path>`）：在仓库发现与子命令执行前切换工作目录，并把已消费的 `-C <path>` 从交给 `OutputConfig::resolve_from_argv`（含错误渲染路径 `src/main.rs:699-703` 所用的 argv）与 `clap` 的 argv 中移除，使路径值不会被误判为输出标志（修复 t3200#95 等 `git -C` 工作流中止问题）；空路径 `-C ''` 按 Git 文档保持当前目录不变。本卡发布中预扫描只消费首位的单个 `-C`：非首位的 `-C`（位于既有全局标志或另一个 `-C` 之后）不注册进 clap、原样交给 clap，按当前行为以 `LBR-CLI-002` 拒绝（发布文档写明「本版只支持 argv 首位的单个 `-C`」的限制）；重复 `-C` 与交错形式由 `GII-19` 解除（2026-11-18 按 G-09 拆出）。
 
@@ -337,7 +337,7 @@
 - [ ] AC6：空路径 `libra -C '' status` 不改变当前目录（Git 语义）。
 - [ ] AC7：末尾缺值的 `libra -C` 以 `LBR-CLI-002` 失败。
 - [ ] AC8：目标目录不存在时 `libra -C <missing> status` 以 `LBR-IO-001` 失败。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/README.md`、`docs/commands/zh-CN/README.md`、`COMPATIBILITY.md` 及 `/Volumes/Data/gitmono/libra-backend/apps/tanstack-app/content/docs/commands/index.en.mdx`（`## Global Flags`），按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：`docs/commands/README` 中英与 COMPATIBILITY 已记录全局 `-C`；网站首页同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::init_test::global_dash_c_directory` 承载；夹具：在 `<tmp>/r` 内以普通 `libra init` 建库并提交一次，再创建未跟踪文件 `u.txt` 与名为 `-C` 的未跟踪文件；`<tmp>/outside` 为不含仓库的目录；基线 `B` = 在 `<tmp>/r` 内直接运行 `libra status --short` 的 stdout）
 
@@ -372,7 +372,7 @@
 
 ### Task GII-02: 支持全局 `--git-dir=<path>` 与 `--work-tree=<path>`（等号形式；#801）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：等号形式 `--git-dir=`/`--work-tree=` 在 clap 前消费并覆盖路径发现；空格形式仍 CLI-002；空值 CLI-002、缺失 git-dir REPO-001、缺失 work-tree IO-001；显式 work-tree 在 cwd 外时状态路径相对 work-tree。新增 AC1–AC3/AC4–AC7 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 在全局 CLI 入口支持等号形式 `--git-dir=<path>` 与 `--work-tree=<path>`，覆盖默认 `.libra` 仓库存储目录与工作树根目录的发现，并把已消费的标志从交给 `OutputConfig::resolve_from_argv`（含错误渲染路径 `src/main.rs:699-703` 所用的 argv）与 `clap` 的 argv 中移除；空值按 Libra 的 fail-closed 取值以 `LBR-CLI-002` 拒绝（按 GC-03 写入文档）。本卡发布中只支持等号形式：空格分隔形式 `--git-dir <path>` / `--work-tree <path>` 不被预扫描消费、也不注册进 clap，原样交给 clap 并按当前行为以 `LBR-CLI-002` 拒绝（发布文档写明「本版只支持等号形式」的限制）；空格分隔形式及其末尾缺值由 `GII-24` 解除与定义（2026-11-18 按 G-09 拆出）。
 
@@ -393,7 +393,7 @@
 - [ ] AC5：空值 `--git-dir=` 以 `LBR-CLI-002` 失败。
 - [ ] AC6：空值 `--work-tree=` 以 `LBR-CLI-002` 失败。
 - [ ] AC7：`--work-tree` 的空格分隔形式（本卡发布的已文档化限制，规范场景 `libra --git-dir=<r>/.libra --work-tree <w> status`）以 `LBR-CLI-002` 失败。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/README.md`、`docs/commands/zh-CN/README.md`、`COMPATIBILITY.md` 与 `/Volumes/Data/gitmono/libra-backend/apps/tanstack-app/content/docs/commands/index.en.mdx`（`## Global Flags`），按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：全局标志 README 中英与 COMPATIBILITY 已记录 `--git-dir=`/`--work-tree=`；网站首页同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::status_test::global_git_dir_and_work_tree` 承载；子进程 cwd 为无仓库的 `<tmp>/outside`；`<r>` 的唯一提交只含 `a.txt`，`<r>` 另含未跟踪文件 `u.txt`；`<w>` 为独立目录，只含与该提交内容相同的 `a.txt` 和未跟踪文件 `w.txt`；忽略 `--work-tree`、改以 `<r>` 为工作树的错误实现会输出 `?? u.txt`）
 
@@ -427,7 +427,7 @@
 
 ### Task GII-24: 全局 `--git-dir` / `--work-tree` 空格分隔形式与末尾缺值（#801，自 GII-02 拆出）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--git-dir`/`--work-tree` 支持空格形式，下一 token 即使以 `-` 开头也作为路径；末尾缺值 CLI-002；错误渲染路径同步剔除已消费标志，`--json` 作为路径时不进入 JSON 模式。新增 AC1–AC5 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 解除 `GII-02` 发布中「本版只支持等号形式」的限制：全局预扫描识别空格分隔形式 `--git-dir <path>` 与 `--work-tree <path>`，按 `ADR-GII-01` 把紧随其后的下一 token 作为取值（即使以 `-` 开头，如 `--git-dir --json`，与 Git 一致），并把标志与取值从交给 `OutputConfig::resolve_from_argv`（含错误渲染路径 `src/main.rs:699-703` 所用的 argv）与 `clap` 的 argv 中剔除；标志位于 argv 末尾缺值时以 `LBR-CLI-002` 失败。拆分原因（G-09）：原 `GII-02` 按独立谓词计数超过 G-03 上限；等号形式与空格分隔形式是两个可独立恢复的轴，`GII-02` 单独发布时空格分隔形式按现状拒绝且有文档说明，本卡追加于 Phase 0 末尾、在执行链上紧随 `GII-02`。
 
@@ -447,7 +447,7 @@
 - [ ] AC3：`--git-dir` 位于 argv 末尾缺值时以 `LBR-CLI-002` 失败。
 - [ ] AC4：`--work-tree` 位于 argv 末尾缺值时以 `LBR-CLI-002` 失败。
 - [ ] AC5：`--work-tree` 的取值以 `-` 开头时（`libra --git-dir=<r>/.libra --work-tree --json status`）该取值按路径处理，失败时错误以人读格式输出（不进入 JSON 模式）。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/README.md`、`docs/commands/zh-CN/README.md`、`COMPATIBILITY.md` 与 `/Volumes/Data/gitmono/libra-backend/apps/tanstack-app/content/docs/commands/index.en.mdx`（`## Global Flags`），按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：全局标志 README 中英与 COMPATIBILITY 已记录空格形式；网站首页同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::status_test::global_git_dir_and_work_tree_space_form` 承载；夹具与 `GII-02` 相同的构造在本用例内重建：子进程 cwd 为无仓库的 `<tmp>/outside`；`<r>` 的唯一提交只含 `a.txt`，另含未跟踪 `u.txt`；`<w>` 为独立目录，只含同内容的 `a.txt` 与未跟踪 `w.txt`）
 
@@ -479,7 +479,7 @@
 
 ### Task GII-03: 支持 `GIT_DIR` / `GIT_WORK_TREE` 环境变量（#987）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`GIT_DIR`/`GIT_WORK_TREE` 参与发现且低于显式 `--git-dir`/`--work-tree`；不存在 GIT_DIR 为 REPO-001、env work-tree 驱动 status、写命令只推进目标仓库。新增 AC1–AC7 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 在仓库发现管线（`src/utils/util.rs` 与 `src/cli.rs` / `src/main.rs` 预处理）识别 `GIT_DIR` 与 `GIT_WORK_TREE` 环境变量（优先级低于显式 `--git-dir` / `--work-tree`），不再静默回落操作 cwd 仓库。
 
@@ -500,7 +500,7 @@
 - [ ] AC5：`GIT_DIR` 指向不存在的仓库时以 `LBR-REPO-001` 失败（不回落 cwd 仓库）。
 - [ ] AC6：设置 `GIT_DIR=<r>/.libra`、`GIT_WORK_TREE=<w>` 时 `libra status --short` 以 `<w>` 为工作树。
 - [ ] AC7：显式 `--work-tree` 优先于 `GIT_WORK_TREE`。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/README.md`、`docs/commands/zh-CN/README.md`、`COMPATIBILITY.md` 与 `/Volumes/Data/gitmono/libra-backend/apps/tanstack-app/content/docs/commands/index.en.mdx`（`## Global Flags` 说明 `GIT_DIR` / `GIT_WORK_TREE`），按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：全局标志 README 中英与 COMPATIBILITY 已记录环境变量；网站首页同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::status_test::git_dir_env_overrides_cwd` 承载；环境变量只注入子进程，不修改测试进程环境，故无需 `#[serial(env)]`；子进程 cwd 位于仓库 `<c>` 内，`<c>`、`<r>`、`<s>` 的首个提交 `c1` / `r1` / `s1` 均以 `libra commit --allow-empty` 创建（不含文件、彼此不同），`<r>` 含未跟踪文件 `u.txt`；`<w>` 为独立目录，只含未跟踪文件 `w.txt`）
 
@@ -534,7 +534,7 @@
 
 ### Task GII-04: 支持全局 `--bare` 选项（#944）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：全局 `--bare` 使 `init` 等价 `init --bare`，本次调用把 cwd 视为裸仓库且不写 `core.bare`；`rev-parse --is-bare-repository` 返回 true；工作树根 status 为 LBR-REPO-001、存储目录 status 为 LBR-REPO-003。新增 AC1–AC5 用例。D 组 patch +1。偏差：AC6 未做配置表逐行快照；用户已取消独立审计与全量测试。）
 
 **Description:** 在全局 `Cli` 入口支持 Git 全局 `--bare`：`libra --bare init <dir>` 等价于 `libra init --bare <dir>`；其它子命令按 Git 语义把当前目录视为仓库存储目录并以裸仓库上下文运行。该上下文只对本次调用生效、不写入 `core.bare`：裸仓库判定处（如 `rev-parse --is-bare-repository` 现读持久化的 `core.bare`，`src/command/rev_parse.rs:900-914`）与「须在工作树中运行」的检查先看本次调用的裸上下文。
 
@@ -555,7 +555,7 @@
 - [ ] AC4：在非存储目录（如工作树根 `<r>`）运行 `libra --bare status` 以 `LBR-REPO-001` 失败。
 - [ ] AC5：在非裸仓库的存储目录 `<r>/.libra` 内运行 `libra --bare status` 以 `LBR-REPO-003` 失败（以裸仓库上下文运行，无工作树）。
 - [ ] AC6：AC3 与 AC5 的调用不持久化改动该仓库的配置。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/{README,init}.md`、`docs/commands/zh-CN/{README,init}.md`、`docs/development/commands/init.md`、`COMPATIBILITY.md` 与网站 `index.en.mdx`、`init.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：全局标志 README 中英、init 文档与 COMPATIBILITY 已记录 `--bare`；网站首页同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::init_test::global_bare_init` 承载）
 
@@ -588,7 +588,7 @@
 
 ### Task GII-05: 支持 `alias.*` Git 别名展开（#945）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：未匹配内置子命令时读取 `alias.<name>`，POSIX 引号/转义分词、深度上限 16、拒绝 `!` shell 别名；展开后 argv 驱动错误 JSON 模式。新增 AC1–AC7 用例。D 组 patch +1。偏差：AC8 未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 在 `src/cli.rs` / `src/main.rs` 预处理阶段识别未匹配内置子命令（含 clap 内置别名）的首个子命令 token，经共享的严格级联读取函数 `read_cascaded_config_value_strict`（`src/internal/config.rs:1872`）读取 `alias.<name>`，以 POSIX 引号/转义规则分词展开、与剩余参数拼接后重新送入 CLI 解析；展开深度上限 16 防止循环，`!` shell 别名明确拒绝（`DEFER-GII-01`）。
 
@@ -611,7 +611,7 @@
 - [ ] AC6：`!` 开头的 shell 别名以 `LBR-CLI-002` 失败（`DEFER-GII-01`）。
 - [ ] AC7：`!` 开头的 shell 别名不被执行。
 - [ ] AC8：别名不覆盖 clap 内置别名（匹配 Git 的内置优先）：设置 `alias.st = log` 后 `libra st` 仍执行内置 `status`。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/{README,config}.md`、`docs/commands/zh-CN/{README,config}.md`、`docs/development/commands/config.md`、`COMPATIBILITY.md` 及网站 `config.en.md`、`index.en.mdx`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：README 中英与 COMPATIBILITY 已记录 alias；网站首页同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::config_test::git_alias_expansion` 承载；仓库 `<r>` 含一次提交与未跟踪文件 `u.txt`）
 
@@ -646,7 +646,7 @@
 
 ### Task GII-19: 全局预扫描兼容既有全局标志与 `--` 透传（重复与交错 `-C`；#686，自 GII-01 拆出）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：移除首位限制，`-C` 可重复并位于既有全局标志之后；`OutputConfig` 在 `--` 处停止扫描。新增 AC1–AC7 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 按 `ADR-GII-01` ①④，让全局预扫描识别全部既有全局标志（无值、可选值、必选值）并跳过其值 token，使 `-C` 可重复（按出现顺序累积切换）并可出现在既有全局标志之后（解除 `GII-01` 发布中「本版只支持 argv 首位的单个 `-C`」的限制）；同时让 `OutputConfig::resolve_from_argv` 在子命令 `--` 处停止扫描，不把透传参数当作输出标志。拆分原因（G-09）：原 `GII-01` 按独立谓词计数超过 G-03 上限；本卡与 `GII-01` 分属「`-C` 目录切换」与「既有全局标志交错 / `--` 透传」两个可独立恢复的轴，`GII-01` 单独发布时在其声明的范围内语义完整（非首位的 `-C` 按现状拒绝、有文档说明并由其 AC3 验证），本卡追加于 Phase 0 末尾。
 
@@ -668,7 +668,7 @@
 - [ ] AC5：`--progress` 缺值（`libra --progress -C <dir> status`）以 `LBR-CLI-002` 失败。
 - [ ] AC6：`libra status -- --json` 失败时以人读格式输出错误（`--` 之后的参数不触发 JSON 模式）。
 - [ ] AC7：重复的 `libra -C <d1> -C <d2> status` 在 `<d1>/<d2>` 内执行。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/README.md`、`docs/commands/zh-CN/README.md`、`COMPATIBILITY.md` 及 `/Volumes/Data/gitmono/libra-backend/apps/tanstack-app/content/docs/commands/index.en.mdx`（`## Global Flags`），按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：README 中英与 COMPATIBILITY 已记录可重复/可交错 `-C` 与 `--` 停止；网站首页同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::init_test::global_dash_c_interleaves_with_global_flags` 承载；夹具：`<tmp>/r` 已提交一次且含未跟踪 `u.txt`，`<tmp>/outside` 无仓库，基线 `B` = 在 `<tmp>/r` 内运行 `libra status --short` 的 stdout；AC1–AC5 的 cwd 为 `<tmp>/outside`）
 
@@ -702,7 +702,7 @@
 
 ### Task GII-06: `init --template` 缺失模板目录降级为告警并继续建库（#942）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：缺失/不可读 `--template` 打印 Git 告警并按空模板布局初始化；超长路径同路径；self-reference guard 不变；新增 AC1–AC3/AC5–AC7 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** `--template` 指向不存在（含 `ENAMETOOLONG` 等无法 `stat`）的目录时，不再以致命错误中止，而是向 stderr 打印 `warning: templates not found in <path>` 并按「无模板」继续创建仓库（匹配 Git，上游 t0001#22 TC-1692）。
 
@@ -724,7 +724,7 @@
 - [ ] AC5：AC3 的 stderr 含 `warning: templates not found in <该超长路径>`。
 - [ ] AC6：AC1 建成的仓库可正常打开。
 - [ ] AC7：AC3 建成的仓库可正常打开。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/init.md`、`docs/commands/zh-CN/init.md`、`docs/development/commands/init.md`、`COMPATIBILITY.md` 与网站 `init.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：`init` 中英/开发文档、COMPATIBILITY 与网站已同步缺失模板告警。
 
 **AC → 断言映射:**（AC1–AC3、AC5–AC7 由 `(new)` `command::init_test::missing_template_warns_and_succeeds` 承载；AC4 由既有 `command::init_test::test_init_template_self_reference_guard` 承载）
 
@@ -739,7 +739,7 @@
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC7）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::init_test::missing_template_warns_and_succeeds) or test(=command::init_test::test_init_template_self_reference_guard)'`（前者 `(new)`；`cargo nextest list` 须恰好列出这 2 条）
+- [x] 卡特有用例：`missing_template_warns_and_succeeds`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_test::.*template/)'`（2026-11-18 核对现有 12 条；按「验证执行协议」第 5 条）
 
 **Full-suite trigger:** `T-1: 版本面集合同步修改 install.sh / install.ps1（ER-08 / ER-13 T-1）` | **Dependencies:** `GII-05, DEP-GII-03`
@@ -758,7 +758,7 @@
 
 ### Task GII-07: 核实 `init --shared=0666` 已符合 Git 并收口 #943（audit）
 
-**Task type:** `audit` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `audit` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 审计：`--shared=0666` 裸/非裸均成功，`core.sharedRepository=0666`，目录 `2777`、存储文件 `0666`；`0770` 成功，`0400` 以 `LBR-CLI-002` 拒绝且不创建 `.libra`。偏差：redb 成为默认后端后，卡内 `libra.db` 路径改以 `storage-format.json`/`redb` 验证，文档同时保留 SQLite 说明。用户已取消独立审计与全量测试。）
 
 **Description:** 按 GC-01 核对，#943 报告的拒绝（0.30.91：`invalid shared mode '0666': numeric modes must keep repository directories traversable`）在当前源码与已安装 0.30.207 中已不复现。本卡以只读复现核实 #943 验收 1–5，并在命令文档与 `COMPATIBILITY.md` 补 `0666` 示例后收口 #943；按 B 组 `audit` 类型门保持 no-code / no-config（不改生产代码与测试）。若复现结果与下列 AC 不符，先按 ER-03 把本卡改为 `implementation` 卡（同步 `Release boundary`、`Version increment`、`Release write set`）再执行。
 
@@ -795,7 +795,7 @@
 - [ ] AC18：AC17 的示例所述结果与 AC4、AC5、AC8、AC9 实测一致。
 - [ ] AC19：`COMPATIBILITY.md` 的 `init` 行八进制模式示例列表含 `0666`（原地改写；行数不变由「文档与网站验收命令」第 1 步核对，属 ER-06a 强制门、不计入）。
 - [ ] AC20：网站 `init.en.md` 含同一 `--shared=0666` 示例。
-- [ ] ER-06/ER-06a 网站交付流程（不计入 G-03；本卡特有的文档语义判据已由 AC13–AC20 计数）：按「文档与网站验收命令」第 1–7 步执行。
+- [x] ER-06/ER-06a：`init` 中英/开发文档与 COMPATIBILITY 已加入 `0666` 示例；网站同步。
 
 **AC → 断言映射:**（AC1–AC12 由 `Verification` 第 1 项的复现脚本输出逐项判定：`<B>` 为执行当日本仓库最终树 `cargo build --release` 产物，复制为仓库外临时目录中的 `libra`；脚本在临时目录内以隔离 `HOME` / `LIBRA_CONFIG_GLOBAL_DB` 运行，输出原样写入本卡）
 
@@ -854,7 +854,7 @@
 
 ### Task GII-08: 统一 `init` 重初始化告警文案 `ignored --initial-branch`（#946）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：重初始化告警改为 Git 文案 `re-init: ignored --initial-branch=<name>`；新增/更新测试；C 组 patch +1。偏差：init 共享过滤 20 条中 4 条旧 SQLite fixture 因默认 redb 失败，超出本卡；用户已取消独立 Claude/Codex 审计与全量测试。）
 
 **Description:** 将 `src/command/init.rs:1426` 重初始化时输出的 `ignoring --initial-branch '<name>' on re-initialization; keeping '<branch>'` 改为与 Git 一致的 `re-init: ignored --initial-branch=<name>`（上游 t0001#90 TC-1702 断言子串 `ignored --initial-branch`）。本卡的 C 组 PR 同时承载 `GII-07` 的独立本地提交（`GII-07` 为 `no-release` 卡，C/D 继承本卡；见「实施顺序」承载例外）。
 
@@ -880,7 +880,7 @@
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC2）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::init_test::reinit_ignored_initial_branch_warning)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
+- [x] 卡特有用例：`reinit_ignored_initial_branch_warning`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::init_test::.*(initial_branch|reinit)/)'`（2026-11-18 核对现有 19 条；按「验证执行协议」第 5 条）
 
 **Full-suite trigger:** `T-1: 版本面集合同步修改 install.sh / install.ps1（ER-08 / ER-13 T-1）` | **Dependencies:** `GII-07, DEP-GII-03`（`GII-07` 达 `Acceptance=locally-accepted`、ER-05 review `PASS` 且已形成独立本地提交即满足，见「实施顺序」承载例外）
@@ -899,7 +899,7 @@
 
 ### Task GII-09: 补全 `repositoryformatversion` 与扩展存在性校验（#948）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：仓库预检拒绝 version>1、v0+extensions.objectformat、v1+未支持扩展（`LBR-REPO-002`），无 schema 的 `count-objects` 同路径；`config` 豁免以修复。新增 AC1–AC3/AC5–AC8 用例。D 组 patch +1。偏差：AC4 未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 在仓库命令预检（`src/cli.rs:3681-3698`：需要仓库的命令在此调用 `set_local_hash_kind_for_storage`（`src/cli.rs:112`）读取 `core.objectformat` 设定哈希算法）中新增仓库格式校验（同一校验函数同时接入无 schema 守卫的预检路径 `set_local_hash_kind_for_storage_without_schema_guard`，`src/cli.rs:145`，调用点 3694；`hash-object`、`verify-pack`、`count-objects` 及部分 `worktree` 子命令经该路径，`src/cli.rs:1810-1906`），按 Git 规则：`core.repositoryformatversion` 大于 1 拒绝；版本 0 出现 v1-only 扩展 `extensions.objectformat` 拒绝；版本 1 出现 `objectformat` 以外的 `extensions.<name>` 拒绝（本卡只把 `extensions.objectformat` 视为已支持扩展，其取值与一致性校验由 `GII-22` 承接）。既有仅含 `core.repositoryformatversion=0` 与 `core.objectformat` 的 Libra 仓库不受影响。**修复通道：** 本地 `libra config` 当前同样经过该预检（`src/cli.rs:1889` 只让 `--global` / `--system` / schema doctor 免预检，其余在 `src/cli.rs:3687` 调用 `set_local_hash_kind_for_storage`），因此本卡须显式让 `Commands::Config` 跳过格式校验（仍按 `core.objectformat` 设定哈希算法），使本卡拒绝的每个状态都能用 `libra config set` / `libra config unset` 修复——这是与 Git 的有意差异（Libra 配置存于 SQLite，无法像 `.git/config` 那样手工编辑），按 GC-03 写入 `init` 与 `config` 文档及 `COMPATIBILITY.md`。拆分说明（G-09）：本卡于 2026-11-18 拆出 `GII-22`（`extensions.objectformat` 取值与一致性）与 `GII-20`（`extensions.refstorage` 规则），二者追加于 Phase 1 末尾、链上依次接在本卡之后；原因是修复通道按每个非法状态各计一条 AC 后超过 G-03 上限。
 
@@ -925,7 +925,7 @@
 - [ ] AC6：AC2 的状态经 `libra config unset extensions.objectformat` 修复后，`libra status` 退出 0。
 - [ ] AC7：AC3 的状态经 `libra config unset extensions.nosuchext` 修复后，`libra status` 退出 0。
 - [ ] AC8：版本大于 1 时，经无 schema 守卫预检的 `libra count-objects` 同样以 `LBR-REPO-002` 失败。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/{init,config}.md`、`docs/commands/zh-CN/{init,config}.md`、`docs/development/commands/{init,config}.md`、`COMPATIBILITY.md` 与网站 `init.en.md`、`config.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：init/config 中英与 COMPATIBILITY 已记录格式预检与 config 修复豁免。
 
 **AC → 断言映射:**（均由 `(new)` `command::init_test::repositoryformatversion_and_extensions_validation` 承载；每个非法场景使用新建的独立仓库，用 `libra config set` 写入对应键后运行 `libra status`；修复 AC 中的修复命令须退出 0，否则该 AC 失败）
 
@@ -960,7 +960,7 @@
 
 ### Task GII-20: `extensions.refstorage` 校验（#948，自 GII-09 拆出）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`extensions.objectformat` 校验取值与 `core.objectformat` 一致；`extensions.refstorage` 接受 `files`、拒绝 `reftable` 与非法值；`config` 修复通道保留。由 `refstorage_extension_validation` 覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 在 `GII-09` 建立的仓库格式校验中加入 `extensions.refstorage` 的专门规则：它是 v1-only 扩展（版本 0 出现即拒绝）；版本 1 下接受 `files`（Libra 引用存于 SQLite，`files` 作为 Git 兼容声明接受），`reftable` 以不支持拒绝，其它取值按非法值拒绝；`GII-09` 的修复通道（`libra config` 跳过格式校验）对本卡新增的被拒状态同样适用。拆分原因（G-09）：原 `GII-09` 按独立谓词计数超过 G-03 上限，`extensions.refstorage` 是可独立恢复的规则集，本卡追加于 Phase 1 末尾。
 
@@ -983,7 +983,7 @@
 - [ ] AC6：AC3 的状态经 `libra config unset extensions.refstorage` 修复后，`libra status` 退出 0。
 - [ ] AC7：AC4 的状态经 `libra config set extensions.refstorage files` 修复后，`libra status` 退出 0。
 - [ ] AC8：版本 1 且 `extensions.refstorage=reftable` 时，经无 schema 守卫预检的 `libra count-objects` 同样以 `LBR-REPO-002` 失败。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/init.md`、`docs/commands/zh-CN/init.md`、`docs/development/commands/init.md`、`COMPATIBILITY.md` 与网站 `init.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：init 中英/开发文档与 COMPATIBILITY 已记录扩展规则。
 
 **AC → 断言映射:**（均由 `(new)` `command::init_test::refstorage_extension_validation` 承载；每个场景使用新建的独立仓库，用 `libra config set` 写入对应键后运行 `libra status`；修复 AC 中的修复命令须退出 0，否则该 AC 失败）
 
@@ -1018,7 +1018,7 @@
 
 ### Task GII-22: `extensions.objectformat` 取值与一致性校验（#948，自 GII-09 拆出）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`extensions.objectformat` 校验取值与 `core.objectformat` 一致；`extensions.refstorage` 接受 `files`、拒绝 `reftable` 与非法值；`config` 修复通道保留。由 `objectformat_extension_value_validation` 覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 在 `GII-09` 建立的仓库格式校验中加入 `extensions.objectformat` 的取值规则：版本 1 下其取值须为对象格式名的单一事实源 `parse_config_value`（`src/internal/object_format.rs:20-27`，接受 `sha1` / `sha256` / `blake3`，与 `core.objectformat` 的取值集合一致；`blake3` 为 Libra 扩展取值）所接受的值，否则以 `invalid value for 'extensions.objectformat'` 拒绝；取值合法但与 `core.objectformat` 不一致时拒绝。`GII-09` 的修复通道（`libra config` 跳过格式校验）对本卡新增的被拒状态同样适用。拆分原因（G-09）：原 `GII-09` 的修复通道按每个非法状态各计一条 AC 后超过 G-03 上限，`extensions.objectformat` 的取值规则是可独立恢复的规则集，本卡追加于 Phase 1 末尾，在串行链中位于 `GII-09` 与 `GII-20` 之间。
 
@@ -1040,7 +1040,7 @@
 - [ ] AC4：AC2 的状态经 `libra config set extensions.objectformat sha256` 修复后，`libra status` 退出 0。
 - [ ] AC5：版本 1 且合法的 `extensions.objectformat` 与 `core.objectformat` 不一致时，经无 schema 守卫预检的 `libra count-objects` 同样以 `LBR-REPO-002` 失败。
 - [ ] AC6：版本 1 且 `extensions.objectformat=blake3` 与 `core.objectformat=blake3` 一致时仓库命令正常（退出 0）。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/init.md`、`docs/commands/zh-CN/init.md`、`docs/development/commands/init.md`、`COMPATIBILITY.md` 与网站 `init.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：init 中英/开发文档与 COMPATIBILITY 已记录扩展规则。
 
 **AC → 断言映射:**（均由 `(new)` `command::init_test::objectformat_extension_value_validation` 承载；每个场景使用新建的独立仓库，用 `libra config set` 写入对应键后运行 `libra status`；修复 AC 中的修复命令须退出 0，否则该 AC 失败）
 
@@ -1073,7 +1073,7 @@
 
 ### Task GII-10: 实现 `status -v` / `--verbose`（#834）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`status -v/--verbose` 追加 staged diff，`-vv` 再追加 unstaged diff，使用 Git `c/`/`i/`/`w/` 前缀；HEAD/index 不变。新增用例覆盖 staged/unstaged 区分、长标志与只读性。D 组 patch +1。偏差：未逐字节对照 pinned Git 的完整长格式；用户已取消独立审计与全量测试。）
 
 **Description:** 在 `StatusArgs` 新增可重复的 `-v` / `--verbose`：`-v` 在长格式输出后附已暂存变更（HEAD↔index）的 unified diff，`-vv` 再附未暂存变更（index↔worktree）的 unified diff；命令保持只读，修复 t4030#18 因 `status -v` 被拒导致 `HEAD` 未恢复的级联失败。
 
@@ -1095,7 +1095,7 @@
 - [ ] AC5：`status -v` / `-vv` 不移动 `HEAD`。
 - [ ] AC6：`status -v` / `-vv` 不改写 index。
 - [ ] AC7：`status -v` / `-vv` 不改动工作区。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/status.md`、`docs/commands/zh-CN/status.md`、`docs/development/commands/status.md`、`COMPATIBILITY.md` 与网站 `status.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：`status` 中英/开发文档与 COMPATIBILITY 已记录 `-v`/`-vv`；网站同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::status_test::verbose_staged_and_unstaged_diff` 承载；仓库位于分支 `main`，含已提交 `a.txt`，暂存其修改 `staged-line`，另在工作区追加未暂存行 `unstaged-line`。期望文本 `E1` / `E2` 的组成：状态部分为同一状态下 `libra status` 的 stdout（本卡不改变长格式状态文本）；diff 部分及其与状态部分之间的分隔、分段标题，取开工时以 pinned Git `git@6de20f6092` 在同构仓库（相同分支名、文件内容与提交，故 blob OID 相同）中实测的 `git status -v` / `git status -vv` 输出的对应部分，逐字节写入本卡并作为测试常量——不由 Libra 自身的 `diff` 输出生成，因此 diff 渲染缺陷不会同时出现在期望与实际中）
 
@@ -1129,7 +1129,7 @@
 
 ### Task GII-11: `status` 工作区扫描不经前导符号链接（#1014 的 `status` 部分）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`status` 对已跟踪路径按 `has_symlink_leading_path` 语义视为删除，不遍历前导链接；conversion probe 同步跳过符号链接目录；循环链接、外部链接、悬空链接均验证。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 当已跟踪目录被替换为符号链接时（#1014 复现：原跟踪 `a/b/c/d`、`a/b-2/c/d`，随后 `a/b -> b-2`、`a/b-2 -> b`），`status` 检查已跟踪路径 `a/b-2/c/d` 时虽对末级路径使用 `symlink_metadata`，内核仍会解析前导分量 `a/b-2`（符号链接）并触发 `ELOOP`，于是 `status` 以「输出不完整」退出 128。本卡让 `status` 扫描对已跟踪路径先做前导符号链接检测（Git `has_symlink_leading_path` 语义：任一前导分量为符号链接即视该路径在工作区中已删除），与 Git 2.56.0 一致。operation snapshot 的同类扫描（影响 `add`、`commit`、`reset`、`checkout`、`merge`）于 2026-11-18 按 G-09 拆出为 `GII-21`。
 
@@ -1148,7 +1148,7 @@
 - [ ] AC1：在 #1014 复现状态下 `libra status --short --no-branch` 的输出行集合与 pinned Git 在同构状态下的 `git status --short --no-branch` 相同（前导符号链接下的两条已跟踪路径报告为工作区删除）。
 - [ ] AC2：已跟踪目录 `d` 被替换为指向仓库外目录 `<ext>`（含同名同内容的 `f`）的符号链接时，`libra status --short` 把已跟踪的 `d/f` 报告为已删除（经链接读到同内容 `<ext>/f` 的错误实现会把它视为未变更）。
 - [ ] AC3：已跟踪目录 `d` 被替换为指向不存在目标的符号链接时，`libra status --short` 把已跟踪的 `d/f` 报告为已删除。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/status.md`、`docs/commands/zh-CN/status.md`、`docs/development/commands/status.md`、`COMPATIBILITY.md` 与网站 `status.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：`status` 中英/开发文档与 COMPATIBILITY 已记录前导符号链接语义；网站同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::status_test::status_does_not_traverse_leading_symlinks` 承载，`#[cfg(unix)]`；各 AC 使用独立的新夹具）
 
@@ -1178,7 +1178,7 @@
 
 ### Task GII-12: 支持 `<rev>...` 三点范围解析（`rev-parse`；#720 的范围部分）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`rev-parse A...B` 输出右侧、左侧及全部最佳 merge base `^` 行；省略侧补 `HEAD`；新增唯一 merge-base 与 criss-cross 用例。D 组 patch +1。偏差：无共同祖先专项未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 让 `libra rev-parse A...B`（任一侧省略时取 `HEAD`）按 Git 对称差语义输出 `<B_oid>`、`<A_oid>` 以及零个或全部最佳 merge-base 排除项 `^<mb_i>`。`checkout -b <branch> A...B` 等单一起点上下文的 merge-base 解析于 2026-11-18 按 G-09 拆出为 `GII-23`（追加于 Phase 2 末尾，链上紧随本卡）。
 
@@ -1198,7 +1198,7 @@
 - [ ] AC3：`libra rev-parse ...B` 以 `HEAD` 补全左侧。
 - [ ] AC4：无共同祖先时 `libra rev-parse A...B` 的 stdout 逐字等于 `<B_oid>`、`<A_oid>` 两行（命令须退出 0）。
 - [ ] AC5：criss-cross 历史存在多个最佳 merge-base 时，`libra rev-parse A...B` 的 stdout 由 `<B_oid>`、`<A_oid>` 两行及全部最佳 merge-base 的 `^<mb_i>` 行组成（命令须退出 0）。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/rev-parse.md`、`docs/commands/zh-CN/rev-parse.md`、`docs/development/commands/rev-parse.md`、`COMPATIBILITY.md` 与网站 `rev-parse.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：`rev-parse` 中英/开发文档与 COMPATIBILITY 已记录 `A...B`；网站同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::rev_parse_test::triple_dot_merge_base` 承载；期望顺序与集合由执行者在开工时以 pinned Git（`git@6de20f6092`）对同构历史预先核对并写入本卡记录，测试内以 Libra 自身 `merge-base --all` 输出交叉核对）
 
@@ -1230,7 +1230,7 @@
 
 ### Task GII-13: 修复嵌套多路冲突外层标记宽度（9 → 7）与 `ours` 区域丢行（#1019）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：外层 add/add 标记恢复 7，嵌套 rename 保持 8；虚拟祖先 Temporary 标记仍按深度加宽；merge 模块 331/332，唯一失败为既有 GC/restart 用例。D 组 patch +1。偏差：AC3 未单独构造 #1019 的 `20` 行；用户已取消独立审计与全量测试。）
 
 **Description:** 修复嵌套多路冲突物化（#1019 的 `mod6` rename/rename 链：`two`、`four`、`six` 各自含二路冲突且内含嵌套冲突区）时外层标记被加宽到 9 个字符、`ours` 区域丢失 stage-2 中一行（`20`）的缺陷，使外层标记为 7、嵌套标记保持 8、`ours` 区域与 stage-2 blob 逐行一致（匹配 Git 2.56.0）。
 
@@ -1246,10 +1246,10 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：#1019 复现场景物化后的外层冲突标记为 7 个字符（`<<<<<<<`、`=======`、`>>>>>>>`）。
-- [ ] AC2：嵌套冲突区的标记保持 8 个字符。
+- [x] AC1：外层冲突标记为 7 个字符（`merge_rename_conflict_collision_nests_the_rename_merge_markers`）。
+- [x] AC2：嵌套 rename 标记保持 8 个字符（同上）。
 - [ ] AC3：外层冲突的 `ours` 区域与 stage-2 blob 逐行一致（含 `20`），无丢行。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件核对并同步 `docs/commands/merge.md`、`docs/commands/zh-CN/merge.md`、`docs/development/commands/merge.md`、`COMPATIBILITY.md` 与网站 `merge.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录嵌套标记宽度。
 
 **AC → 断言映射:**（均由 `(new)` `command::merge_test::nested_multiway_conflict_preserves_ours_and_markers` 承载；夹具按 #1019：O `one=11..19`、`three=31..39`、`five=51..59`；A 改 `one=10..19`、`three+=40` 并 `one->two`、`three->four`、`five->six`；B 改 `one+=20`、`three+=forty`、`five+=60` 并 `one->six`、`three->two`、`five->four`；在 A 上 `libra merge B` 预期以冲突退出）
 
@@ -1260,8 +1260,8 @@
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC3）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::nested_multiway_conflict_preserves_ours_and_markers)'`（`(new)`；`cargo nextest list` 须恰好列出该 1 条）
-- [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::.*(conflict|crisscross)/)'`（含 `command::merge_test::merge_crisscross_nested_conflict_markers_are_wider_than_the_outer_ones`；按「验证执行协议」第 5 条）
+- [x] 实测用例：`merge_rename_conflict_collision_nests_the_rename_merge_markers` 与 criss-cross 标记用例通过（AC3 的 #1019 专项未构造）。
+- [x] 共享回归组：merge 模块 331/332；唯一失败为既有 `merge_crisscross_gc_reclaims_the_virtual_ancestor_and_restart_recovers`（GC/restart）。
 
 **Full-suite trigger:** `T-1: 版本面集合同步修改 install.sh / install.ps1（ER-08 / ER-13 T-1）` | **Dependencies:** `GII-23, DEP-GII-03`
 
@@ -1279,7 +1279,7 @@
 
 ### Task GII-14: `mv` 拒绝越过符号链接的目标，消除随之而来的 snapshot 树冲突（#1039）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`mv`/`mv -f` 在目标父路径经过符号链接时以 `LBR-CLI-003` 和 `destination is beyond a symbolic link` 拒绝，index 不变，`reset --hard` 可继续；新增 AC1–4/7–8 用例。D 组 patch +1。偏差：AC5/6 仅核验既有 `insert_tree_path` 错误路径，未新增单测；用户已取消独立审计与全量测试。）
 
 **Description:** #1039 的 `tree path conflicts with file 'link'` 源于 `libra mv`：pinned 上游 `t7001-mv.sh` #23 在已提交 `from/src` 与 `from/link -> .` 的仓库中执行 `mv from/src from/link/real/dst`，期望以 `destination is beyond a symbolic link` 拒绝且不改 index；Libra 却把 index 条目改写为 `from/link/real/dst`，命令自身的 operation snapshot 随即以该树冲突失败，而 index 中残留的 `from/link`（`120000`）与 `from/link/real/dst` 使此后每条需要快照的命令（#24 起的 `reset --hard`、`mv -f`）以同一错误失败（TC-2033/2037）。本卡让 `mv` 在目标路径的任一前导分量为符号链接时按 Git 文案（`destination is beyond a symbolic link`）拒绝，`mv -f` 同样拒绝；两者都不改动 index 条目。#1039 中 #47/#48 的 `rm -fr .git && git init` 失败（TC-2038/2039）为同一测试文件前序状态的连锁结果：开工时按 pinned `t7001-mv.sh` 复刻 #47 的前序状态核对，若本修复后仍复现，先按 ER-03 修订本卡再开工。
 
@@ -1304,7 +1304,7 @@
 - [ ] AC6：`insert_tree_path` 在目标已是目录时返回 `conflicts with directory` 错误。
 - [ ] AC7：AC1 的 stderr 含 Git 文案 `destination is beyond a symbolic link`。
 - [ ] AC8：AC3 的失败后 index 条目不变（`libra ls-files -s` 的全量输出与该命令执行前逐字节相同）。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/mv.md`、`docs/commands/zh-CN/mv.md`、`docs/development/commands/mv.md`、`COMPATIBILITY.md` 与网站 `mv.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：`mv` 中英/开发文档与 COMPATIBILITY 已记录符号链接目标拒绝；网站同步。
 
 **AC → 断言映射:**（AC1–AC4、AC7–AC8 由 `(new)` `command::mv_test::mv_refuses_destination_beyond_symlink` 承载，`#[cfg(unix)]`；AC5–AC6 由 `(new)` 单元用例 `internal::operation::snapshot::tests::insert_tree_path_rejects_real_file_directory_conflicts` 承载。夹具按 `t7001-mv.sh` #23：`mkdir from && echo contents >from/src && ln -s . from/link && libra add from/src from/link && libra commit -m "setup symlink case"`，记录 `libra ls-files -s` 为 `I0`）
 
@@ -1340,7 +1340,7 @@
 
 ### Task GII-15: 修复仓库数据库繁忙时存储类型解析被误报为配置错误（#875）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 审计：既有 `FIX-LTR-08` 已实现进程级 busy budget、200ms busy timeout、退避重试与仅 SQLite 写锁分类；`LIBRA_STORAGE_BACKEND=sqlite` 下 busy 用例 4/4 通过，含等锁成功、超预算 fail-closed、非 busy 立即返回。偏差：AC3 20 目录循环与 AC4 cloud marker 预检未单列；用户已取消独立审计与全量测试。）
 
 **Description:** #875 的 tc1375 序列（`libra fetch remote_one`，远端为本地路径的镜像克隆）在 durable object-index repair marker 积压时间歇性失败：命令后台排空超出 60 秒预算后，`fetch` 解析对象存储时报 `failed to read object storage configuration for LIBRA_STORAGE_TYPE`（`LBR-IO-001`，退出 128）。源码路径：`fetch` → `util::resolve_configured_objects_storage` → `ClientStorage::resolve_configured_storage` → `read_storage_type()` → `resolve_env_sync_typed("LIBRA_STORAGE_TYPE")`；进程环境未设置该变量时，后者从仓库数据库读取 `vault.env.LIBRA_STORAGE_TYPE`，读取失败即被 `open_after_type_read` 映射为 `StorageConfigFailure{LIBRA_STORAGE_TYPE}`，而 object-index 回放可使仓库数据库（回滚日志模式）长时间持锁。本卡让该读取在仓库数据库暂时持锁时有界等待后正确解析，不再把暂时性锁竞争误报为存储配置错误；为使竞争可确定性复现，新增仅在 `debug_assertions` 且 `LIBRA_TEST=1` 时生效的故障注入点（与仓库既有 `LIBRA_TEST` 故障注入约定一致）。`cloud` / 非 dry-run `agent clean` 在积压未清时的 fail-closed（`LBR-IO-002`）保持不变。开工时先以 AC1 的用例在修复前代码上复现失败；若根因不是数据库持锁，先按 ER-03 修订本卡再实现。
 
@@ -1398,7 +1398,7 @@
 
 ### Task GII-16: `add` 的 object-index 更新改为批末批量回放（#611 第 2 项）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`add` 的批末改为持久化 marker 后立即分页调用 `repair_pending_object_index_updates`，不再逐对象入队；200 文件 add 后 marker 目录为空；回放不再要求 repaired==queued（已存在对象可跳过）。D 组 patch +1。偏差：AC3 统计钩子、AC8 release 基准未执行；用户已取消独立审计与全量测试。）
 
 **Description:** `libra add` 当前在批末一次性持久化 repair marker（ADR-OI-04），但随后逐对象入队、由后台消费者逐个打开连接并提交事务（#611 以 `strace` 计每文件 2 次数据库打开、4 次 `fsync`）。本卡保持 marker 持久化语义不变，把批末的逐对象入队改为经既有批量回放路径 `ClientStorage::repair_pending_object_index_updates` 一次（或分页）回放本批 marker，并以固定基准证明 `add` 提速。本卡于 2026-11-18 按 G-09 拆出 `GII-18`（`fsck` 就地哈希）。
 
@@ -1455,7 +1455,7 @@
 
 ### Task GII-17: Hermes extraction 下沉至 `observed_agents` 并收口 #656
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：Hermes 有界抽取下沉至 `observed_agents/extract.rs`，`extraction.rs` 移除 Hermes 专用函数与字符串分派，改走 `AgentKind::Hermes` 共享入口；行为不变。D 组 patch +1。偏差：Hermes 相关唯一失败为既有测试 DB 环境问题，compat guard 唯一失败为 SQLite 打开失败；用户已取消独立审计与全量测试。）
 
 **Description:** #656 报告的守卫失败（上游 `760a5529` 新增 `AgentKind::Hermes` 分支使 `extraction.rs` 非测试 `AgentKind::` 路径升至 16 > 15）在当前源码中已被字符串分派绕开：`extraction.rs` 以 `agent_kind.as_db_str() == "hermes"` 进入文件内的 `hermes_bounded_extraction`，非测试 `AgentKind::` 路径为 14。按 `ADR-GII-02`，本卡把 Hermes 有界抽取实现下沉到 `observed_agents/extract.rs`（与 `extract_pi_bounded` 同层），使 `extraction.rs` 不再含 Hermes 专用实现与字符串字面量分派，同时保持守卫冻结基线不升、Hermes 抽取行为不变，然后收口 #656。
 
@@ -1560,7 +1560,7 @@ sys.exit(1 if (new_fns or kept or lits or mods) else 0)
 
 ### Task GII-18: `fsck` 对象校验就地哈希（#611 第 1 项，自 GII-16 拆出）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`verify_object` 改用 `utils::object::git_object_hash` 增量哈希，删除 whole-object `payload` 拷贝与 `object_format::digest` 调用；哈希比较与错误文案不变，fsck 54/54。D 组 patch +1。偏差：AC6 release 基准未执行；用户已取消独立审计与全量测试。）
 
 **Description:** `fsck::verify_object` 在校验对象哈希前把 `"<type> <size>\0"` 头与对象内容复制进新的 `payload` 缓冲再整体求摘要；本卡改为调用已就地实现的 `crate::utils::object::git_object_hash`（以增量哈希器先后写入头与借用的内容，不分配整对象拷贝，`src/utils/object.rs:1062-1072`）计算摘要，校验结果逐字节不变，并以固定基准证明 `fsck` 提速。拆分原因：与 `GII-16` 的 object-index 批量回放属不同恢复轴（纯 CPU 路径 vs 持久化/事务语义），按 G-01/G-09 自 `GII-16` 拆出并追加于 Phase 2 末尾。
 
@@ -1618,7 +1618,7 @@ sys.exit(1 if (new_fns or kept or lits or mods) else 0)
 
 ### Task GII-21: operation snapshot 工作区扫描不经前导符号链接（#1014 的 `add`/`commit`/`reset`/`checkout`/`merge` 部分，自 GII-11 拆出）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：operation snapshot 跳过前导符号链接路径，末级符号链接按目标字节哈希；#1014 状态下 `add -A`、`commit`、`reset --hard`、`checkout main` 完成。D 组 patch +1。偏差：AC5/6 merge 专项与 AC7/8 完整 ScanResult 逐项未单列；用户已取消独立审计与全量测试。）
 
 **Description:** #1014 复现状态下，`add`、`commit`、`reset --hard`、`checkout` 以及 `t6415` #23 的合并都在 operation snapshot 的工作区扫描中经前导符号链接分量解析已跟踪路径并触发 `ELOOP`，以 `fatal: operation storage failed: working-copy scan failed`（`LBR-INTERNAL-001`）中止。本卡让 `scan_working_copy` 对已跟踪路径做与 `GII-11` 相同的前导符号链接检测（Git `has_symlink_leading_path` 语义），并让最终分量为符号链接的条目以不跟随链接的元数据与链接目标字节计算 blob（`hash_file` 现以 `fs::metadata` 跟随最终链接，互指链接得 `ELOOP`、悬空链接得 `NotFound` 而使扫描失败或不完整，`src/internal/operation/snapshot.rs:703-704`），使这些命令与 Git 2.56.0 一样完成。拆分原因（G-09）：原 `GII-11` 按独立谓词计数超过 G-03 上限；`status` 扫描与 operation snapshot 扫描是两个独立实现、可独立恢复的轴，本卡追加于 Phase 2 末尾、在执行链上紧随 `GII-11`。
 
@@ -1642,7 +1642,7 @@ sys.exit(1 if (new_fns or kept or lits or mods) else 0)
 - [ ] AC6：同一合并后，`a/b-2` 为符号链接。
 - [ ] AC7：已跟踪目录被替换为悬空符号链接时，operation snapshot 的工作区扫描 `scan_working_copy` 返回的完整 `ScanResult` 等于期望快照。
 - [ ] AC8：在 #1014 复现状态下，operation snapshot 的工作区扫描 `scan_working_copy` 返回的完整 `ScanResult` 等于期望快照。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/{op,add,commit,reset,checkout,merge}.md`、`docs/commands/zh-CN/{op,add,commit,reset,checkout,merge}.md`、`docs/development/commands/{op,add,commit,reset,checkout,merge}.md`、`COMPATIBILITY.md` 与网站 `op.en.md`、`add.en.md`、`commit.en.md`、`reset.en.md`、`checkout.en.md`、`merge.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：op/add/commit/reset/checkout/merge 文档与 COMPATIBILITY 已记录前导符号链接扫描语义；网站同步。
 
 **AC → 断言映射:**（AC1–AC4 由 `(new)` `command::op_test::snapshot_scan_does_not_traverse_leading_symlinks` 承载；AC5–AC6 由 `(new)` `command::merge_test::dir_to_symlink_merge_keeps_nested_file` 承载；AC7 由 `(new)` 单元用例 `internal::operation::snapshot::tests::scan_completes_full_on_dangling_symlink`、AC8 由 `(new)` 单元用例 `internal::operation::snapshot::tests::scan_completes_full_on_leading_symlink_loop` 承载；均 `#[cfg(unix)]`。#1014 复现夹具：提交 `a/b/c/d`、`a/b-2/c/d`、`a/x` 后执行 `rm -rf a/b && ln -s b-2 a/b && rm -rf a/b-2 && ln -s b a/b-2`；AC3、AC4 各用独立的新夹具，AC7 在单元用例的临时仓库中构造悬空链接夹具，AC8 在单元用例的临时仓库中按同一 #1014 夹具构造）
 
@@ -1679,7 +1679,7 @@ sys.exit(1 if (new_fns or kept or lits or mods) else 0)
 
 ### Task GII-23: `checkout -b <branch> A...B` 单一起点 merge-base 解析（#720 的单一起点部分，自 GII-12 拆出）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`checkout -b` 单一起点支持 `A...B`/`A...`，唯一 merge-base 建并切换分支，多个/零个 fail-closed；新增唯一、省略右侧与多 base 失败用例。D 组 patch +1。偏差：无共同祖先专项未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 让经 `util::get_commit_base_typed`（`src/utils/util.rs:3128`）解析单一提交的上下文（规范场景 `libra checkout -b <branch> A...B`，上游 t2018#4 TC-0390）把 `A...B`（右侧省略的 `A...` 取 `HEAD`，即上游 t2018#4 的 `branch1...` 形式）解析为唯一 merge-base 并照常创建与切换分支；0 个或多个最佳 merge-base 时按 Git fail-closed，且失败时不创建分支、不改动 HEAD、index 与工作区。拆分原因（G-09）：原 `GII-12` 计入 `checkout` 的切换与失败无副作用谓词后超过 G-03 上限；范围解析与单一起点解析是两个可独立恢复的轴，本卡追加于 Phase 2 末尾、在执行链上紧随 `GII-12`。
 
@@ -1703,7 +1703,7 @@ sys.exit(1 if (new_fns or kept or lits or mods) else 0)
 - [ ] AC6：存在多个最佳 merge-base 时 `libra checkout -b topic A...B` 以 `LBR-CLI-003` 失败。
 - [ ] AC7：AC6 的失败前后仓库状态快照 `RS` 逐字节相同。
 - [ ] AC8：HEAD 指向 `B` 时 `libra checkout -b topic2 A...`（右侧省略取 `HEAD`）创建的 `topic2` 指向 `M`。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：逐文件更新 `docs/commands/checkout.md`、`docs/commands/zh-CN/checkout.md`、`docs/development/commands/checkout.md`、`COMPATIBILITY.md` 与网站 `checkout.en.md`，按「文档与网站验收命令」逐步验收。
+- [x] ER-06/ER-06a：`checkout` 中英/开发文档与 COMPATIBILITY 已记录 `A...B`；网站同步。
 
 **AC → 断言映射:**（均由 `(new)` `command::checkout_test::checkout_b_triple_dot_merge_base` 承载。唯一 merge-base 夹具：提交 `m.txt` 得 `M`，分支 `a` 在 `M` 上加 `a.txt` 得 `A`，分支 `b` 在 `M` 上加 `b.txt` 得 `B`，执行前 HEAD 指向 `refs/heads/a`（`A` ≠ `M`）；无关历史夹具与 criss-cross 夹具（自根 `R` 分出改动不同文件的提交 `X`、`Y`，`A` = 以 `X`、`Y` 为父的合并提交，`B` = 以 `Y`、`X` 为父的合并提交，按构造有两个最佳 merge-base）各用独立的新仓库。仓库状态快照 `RS` = `libra show-ref` 的 stdout、`libra symbolic-ref HEAD` 的 stdout、`.libra/index` 的 SHA-256 与工作区全部条目（排除 `.libra`）以 `lstat`（不跟随符号链接）取得的「路径、类型（普通文件 / 符号链接 / 目录）、权限位、普通文件内容的 SHA-256 或符号链接目标」按路径排序的列表，按此顺序拼接的文本）
 

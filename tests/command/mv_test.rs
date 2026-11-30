@@ -1110,3 +1110,75 @@ fn test_mv_dry_run_writes_no_objects() {
     assert!(p.join("f").exists(), "dry run keeps the source");
     assert!(!p.join("g").exists(), "dry run creates no destination");
 }
+
+#[tokio::test]
+#[serial(cwd)]
+async fn mv_rename_directory_to_new_path() {
+    let temp_path = tempdir().unwrap();
+    test::setup_with_new_libra_in(temp_path.path()).await;
+    let _guard = ChangeDirGuard::new(temp_path.path());
+
+    stage_file("dir/a.txt", "a").await;
+    stage_file("dir/sub/b.txt", "b").await;
+    test::ensure_file("dir/sub/modified.txt", Some("m"));
+    let result = mv::execute_safe(
+        MvArgs {
+            paths: vec!["dir".to_string(), "folder".to_string()],
+            verbose: false,
+            dry_run: false,
+            force: false,
+            skip_errors: false,
+            sparse: false,
+        },
+        &OutputConfig::default(),
+    )
+    .await;
+    assert!(result.is_ok(), "directory rename should succeed");
+    assert!(!temp_path.path().join("dir").exists());
+    assert!(temp_path.path().join("folder/a.txt").exists());
+    assert!(temp_path.path().join("folder/sub/b.txt").exists());
+    assert!(temp_path.path().join("folder/sub/modified.txt").exists());
+
+    let index = Index::load(path::index()).unwrap();
+    assert!(!index.tracked("dir/a.txt", 0));
+    assert!(index.tracked("folder/a.txt", 0));
+    assert!(index.tracked("folder/sub/b.txt", 0));
+}
+
+#[cfg(unix)]
+#[test]
+fn mv_refuses_destination_beyond_symlink() {
+    let repo = tempfile::tempdir().unwrap();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+    configure_identity_via_cli(p);
+    std::fs::create_dir(p.join("from")).unwrap();
+    std::fs::write(p.join("from/src"), "contents\n").unwrap();
+    std::os::unix::fs::symlink(".", p.join("from/link")).unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "from/src", "from/link"], p),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "setup", "--no-gpg-sign"], p),
+        "commit",
+    );
+    let before = run_libra_command(&["ls-files", "-s"], p);
+    let out = run_libra_command(&["mv", "from/src", "from/link/real/dst"], p);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("destination is beyond a symbolic link"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-CLI-003"));
+    assert_eq!(
+        run_libra_command(&["ls-files", "-s"], p).stdout,
+        before.stdout
+    );
+    assert_cli_success(&run_libra_command(&["reset", "--hard"], p), "reset");
+
+    let out = run_libra_command(&["mv", "-f", "from/src", "from/link/real/dst"], p);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("destination is beyond a symbolic link"));
+    assert_eq!(
+        run_libra_command(&["ls-files", "-s"], p).stdout,
+        before.stdout
+    );
+}

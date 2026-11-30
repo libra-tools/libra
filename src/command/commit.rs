@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use git_internal::{
     hash::ObjectHash,
@@ -166,7 +166,7 @@ pub struct CommitArgs {
         not(doc),
         doc = " Create a fixup commit targeting the specified commit. The message becomes \"fixup! <subject>\"."
     )]
-    #[arg(long, value_name = "COMMIT", conflicts_with_all = ["message", "file", "squash", "reuse_message", "reedit_message"])]
+    #[arg(long, value_name = "COMMIT", conflicts_with_all = ["squash", "reuse_message", "reedit_message"])]
     pub fixup: Option<String>,
 
     #[cfg_attr(
@@ -623,6 +623,14 @@ pub struct CommitOutput {
     pub conventional: Option<bool>,
     /// Whether the commit was vault-GPG-signed
     pub signed: bool,
+    /// ` Author: Name <email>` when the commit author differs from the
+    /// committer. Human output only; never serialized.
+    #[serde(skip)]
+    pub author_line: Option<String>,
+    /// ` Date: ...` when `--date` or reused/amended author metadata makes the
+    /// authored date interesting. Human output only; never serialized.
+    #[serde(skip)]
+    pub author_date_line: Option<String>,
     /// Pre-rendered porcelain v1 status of the committed state for
     /// `--porcelain` (printed in place of the human summary). Not part of the
     /// JSON envelope.
@@ -747,6 +755,17 @@ pub(crate) async fn resolve_committer_identity() -> Result<UserIdentity, CommitE
         let name_missing = identity_sources.config_name.is_none();
         let email_missing = identity_sources.config_email.is_none();
         return Err(missing_identity_error(name_missing, email_missing));
+    }
+
+    // An explicitly empty Git committer identity is a failure, not a signal to
+    // fall back to config (Git's environment overrides configuration).
+    if std::env::var_os("GIT_COMMITTER_NAME").is_some_and(|value| value.is_empty())
+        || std::env::var_os("GIT_COMMITTER_EMAIL").is_some_and(|value| value.is_empty())
+    {
+        return Err(missing_identity_error(
+            std::env::var_os("GIT_COMMITTER_NAME").is_some_and(|value| value.is_empty()),
+            std::env::var_os("GIT_COMMITTER_EMAIL").is_some_and(|value| value.is_empty()),
+        ));
     }
 
     // Step 3: Git env vars override config; Libra-specific env vars remain a
@@ -1382,6 +1401,8 @@ async fn run_commit_with_index(
     } else {
         false
     };
+    let show_author_date =
+        args.date.is_some() || reused_author_applied || (args.amend && !args.reset_author);
 
     // Build the signoff trailer
     let signoff_line = if is_signoff {
@@ -1414,8 +1435,18 @@ async fn run_commit_with_index(
         // with `--reset-author` or supplies a new one with `--author`. Without this
         // the amended commit would silently adopt the current committer identity,
         // which makes `--reset-author` a no-op and diverges from Git.
-        let author = if args.reset_author || args.author.is_some() || reused_author_applied {
+        let author = if args.reset_author || reused_author_applied {
             author
+        } else if args.author.is_some() {
+            // `--amend --author` replaces only the identity; without an
+            // explicit `--date`, Git keeps the amended commit's author date
+            // and timezone.
+            let mut new_author = author;
+            if args.date.is_none() {
+                new_author.timestamp = parent_commit.author.timestamp;
+                new_author.timezone = parent_commit.author.timezone.clone();
+            }
+            new_author
         } else {
             let mut parent_author = parent_commit.author.clone();
             if let Some(date) = args.date.as_deref() {
@@ -1445,7 +1476,7 @@ async fn run_commit_with_index(
             // Route through append_trailers so `-s` joins an existing trailer
             // block (e.g. from `--trailer`) instead of opening a second
             // paragraph a Git-strict trailer parser would not see.
-            Some(line) => append_trailers(&final_message, std::slice::from_ref(line)),
+            Some(line) => append_signoff(&final_message, line),
             None => final_message.clone(),
         };
         if !dry_run {
@@ -1514,6 +1545,7 @@ async fn run_commit_with_index(
                         None
                     },
                     false,
+                    show_author_date,
                     porcelain_text.take(),
                 )
                 .await,
@@ -1571,29 +1603,34 @@ async fn run_commit_with_index(
         .await?;
         drop(bridge_publish_lock);
         sequence_warnings.extend(agent_config_warning);
-        if let Some(snapshot) = &agent_snapshot
-            && let Err(error) =
-                crate::internal::ai::history::link_authorized_agent_sessions_to_commit(
-                    &snapshot.conn,
-                    &snapshot.session_ids,
-                    commit.id,
-                    &snapshot.scope,
-                )
-                .await
-        {
-            tracing::warn!(
-                reason = agent_link_failure_reason(&error),
-                "commit completed without local agent association"
-            );
-            sequence_warnings.push("commit completed, but local agent session association failed; inspect it with 'libra agent doctor'".to_string());
-        } else if let Some(snapshot) = journal_snapshot
-            && let Err(error) = mark_agent_journal_linked(snapshot, commit.id).await
-        {
-            tracing::warn!(
-                reason = agent_link_failure_reason(&error),
-                "commit completed but agent journal stage update failed"
-            );
-            sequence_warnings.push("commit completed and local agent sessions were linked, but journal stage update failed; inspect it with 'libra agent doctor'".to_string());
+        if let Some(snapshot) = &agent_snapshot {
+            let link_result = match &snapshot.backend {
+                AgentCommitSnapshotBackend::Redb => Ok(()),
+                AgentCommitSnapshotBackend::Sqlite(conn) => {
+                    crate::internal::ai::history::link_authorized_agent_sessions_to_commit(
+                        conn,
+                        &snapshot.session_ids,
+                        commit.id,
+                        &snapshot.scope,
+                    )
+                    .await
+                }
+            };
+            if let Err(error) = link_result {
+                tracing::warn!(
+                    reason = agent_link_failure_reason(&error),
+                    "commit completed without local agent association"
+                );
+                sequence_warnings.push("commit completed, but local agent session association failed; inspect it with 'libra agent doctor'".to_string());
+            } else if let Some(snapshot) = journal_snapshot
+                && let Err(error) = mark_agent_journal_linked(snapshot, commit.id).await
+            {
+                tracing::warn!(
+                    reason = agent_link_failure_reason(&error),
+                    "commit completed but agent journal stage update failed"
+                );
+                sequence_warnings.push("commit completed and local agent sessions were linked, but journal stage update failed; inspect it with 'libra agent doctor'".to_string());
+            }
         }
         // Record the change revision only after HEAD has advanced; a failed ref
         // update must not leave a projection for an unreachable commit (the
@@ -1630,6 +1667,7 @@ async fn run_commit_with_index(
                 is_signoff,
                 conventional_result,
                 gpg_sig.is_some(),
+                show_author_date,
                 porcelain_text.take(),
             )
             .await,
@@ -1640,7 +1678,7 @@ async fn run_commit_with_index(
     // Normal (non-amend) path
     let mut commit_message = match &signoff_line {
         // See the amend path: `-s` must join an existing trailer block.
-        Some(line) => append_trailers(&message, std::slice::from_ref(line)),
+        Some(line) => append_signoff(&message, line),
         None => message.clone(),
     };
     if !dry_run {
@@ -1700,6 +1738,7 @@ async fn run_commit_with_index(
                 None
             },
             false,
+            show_author_date,
             porcelain_text.take(),
         )
         .await;
@@ -1764,28 +1803,34 @@ async fn run_commit_with_index(
     .await?;
     drop(bridge_publish_lock);
     sequence_warnings.extend(agent_config_warning);
-    if let Some(snapshot) = &agent_snapshot
-        && let Err(error) = crate::internal::ai::history::link_authorized_agent_sessions_to_commit(
-            &snapshot.conn,
-            &snapshot.session_ids,
-            commit.id,
-            &snapshot.scope,
-        )
-        .await
-    {
-        tracing::warn!(
-            reason = agent_link_failure_reason(&error),
-            "commit completed without local agent association"
-        );
-        sequence_warnings.push("commit completed, but local agent session association failed; inspect it with 'libra agent doctor'".to_string());
-    } else if let Some(snapshot) = journal_snapshot
-        && let Err(error) = mark_agent_journal_linked(snapshot, commit.id).await
-    {
-        tracing::warn!(
-            reason = agent_link_failure_reason(&error),
-            "commit completed but agent journal stage update failed"
-        );
-        sequence_warnings.push("commit completed and local agent sessions were linked, but journal stage update failed; inspect it with 'libra agent doctor'".to_string());
+    if let Some(snapshot) = &agent_snapshot {
+        let link_result = match &snapshot.backend {
+            AgentCommitSnapshotBackend::Redb => Ok(()),
+            AgentCommitSnapshotBackend::Sqlite(conn) => {
+                crate::internal::ai::history::link_authorized_agent_sessions_to_commit(
+                    conn,
+                    &snapshot.session_ids,
+                    commit.id,
+                    &snapshot.scope,
+                )
+                .await
+            }
+        };
+        if let Err(error) = link_result {
+            tracing::warn!(
+                reason = agent_link_failure_reason(&error),
+                "commit completed without local agent association"
+            );
+            sequence_warnings.push("commit completed, but local agent session association failed; inspect it with 'libra agent doctor'".to_string());
+        } else if let Some(snapshot) = journal_snapshot
+            && let Err(error) = mark_agent_journal_linked(snapshot, commit.id).await
+        {
+            tracing::warn!(
+                reason = agent_link_failure_reason(&error),
+                "commit completed but agent journal stage update failed"
+            );
+            sequence_warnings.push("commit completed and local agent sessions were linked, but journal stage update failed; inspect it with 'libra agent doctor'".to_string());
+        }
     }
     // Record the change revision only after HEAD has advanced; a failed ref
     // update must not leave a projection for an unreachable commit (the
@@ -1811,6 +1856,7 @@ async fn run_commit_with_index(
             is_signoff,
             conventional_result,
             gpg_sig.is_some(),
+            show_author_date,
             porcelain_text.take(),
         )
         .await,
@@ -1903,6 +1949,16 @@ async fn resolve_final_message(
                 }
             })?)
         }
+    } else if let Some(state) = crate::command::cherry_pick::CherryPickState::load()
+        .await
+        .map_err(|detail| CommitError::ParentCommitLoad {
+            commit_id: "CHERRY_PICK_HEAD".to_string(),
+            detail,
+        })?
+    {
+        // A commit that concludes a stopped cherry-pick seeds the picked
+        // commit's message, including `--reset-author --no-edit`.
+        Some(load_commit_message(&state.current_oid.to_string()).await?)
     } else {
         merge_message_seed
             .or(squash_message_seed)
@@ -2012,7 +2068,7 @@ async fn resolve_final_message(
     // Empty first (including a comment-only `-t` template after cleanup), then
     // the unedited-template abort, so K5/K6 stay distinct (ADR-HF-06).
     // `--allow-empty-message` bypasses both checks (ADR-HF-07 / M-EMPTY).
-    if !dry_run && resolved.trim().is_empty() && !args.allow_empty_message {
+    if !dry_run && message_is_effectively_empty(&resolved, mode) && !args.allow_empty_message {
         return Err(CommitError::EmptyMessage);
     }
 
@@ -2031,7 +2087,10 @@ async fn resolve_final_message(
         } else {
             needs_editor && !prepare_modified
         };
-        if unedited {
+        // Git's `template_untouched`: `--cleanup=verbatim` commits a non-empty
+        // template byte-for-byte even when the editor left it unchanged. The
+        // empty-message check above already rejected an empty result.
+        if unedited && mode != CleanupMode::Verbatim {
             return Err(CommitError::TemplateUnedited);
         }
     }
@@ -2041,6 +2100,20 @@ async fn resolve_final_message(
     } else {
         Ok(append_trailers(&resolved, &args.trailers))
     }
+}
+
+/// Git's `message_is_empty`: blank lines and `Signed-off-by:` trailers do not
+/// make a message non-empty. `--cleanup=verbatim` keeps any non-empty byte
+/// sequence, including whitespace and trailers, so only a truly empty buffer
+/// is rejected there.
+fn message_is_effectively_empty(message: &str, mode: CleanupMode) -> bool {
+    if mode == CleanupMode::Verbatim {
+        return message.is_empty();
+    }
+    message.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with("Signed-off-by:")
+    })
 }
 
 /// Resolve the commit message template: the `-t`/`--template` file when given,
@@ -2329,6 +2402,19 @@ fn trim_empty_lines(lines: &[String]) -> Vec<String> {
 /// Git-parseable block); otherwise open a new final paragraph (blank line).
 /// The old single-newline branch for newline-terminated messages glued
 /// trailers onto the last body line, invisible to a Git-strict parser.
+/// Append a `Signed-off-by` trailer unless the last trailer line already is
+/// that exact signoff. Git calls `append_signoff(..., 0)`, so only the final
+/// line matters (a same-identity signoff earlier in the block is duplicated).
+fn append_signoff(message: &str, line: &str) -> String {
+    let trimmed = message.trim_end();
+    if crate::internal::log::trailer::ends_with_trailer_block(trimmed)
+        && trimmed.rsplit('\n').next() == Some(line)
+    {
+        return message.to_string();
+    }
+    append_trailers(message, &[line.to_string()])
+}
+
 pub(crate) fn append_trailers(message: &str, trailers: &[String]) -> String {
     let trailers_block = trailers.join("\n");
     let trimmed = message.trim_end();
@@ -2341,8 +2427,13 @@ pub(crate) fn append_trailers(message: &str, trailers: &[String]) -> String {
     }
 }
 
+enum AgentCommitSnapshotBackend {
+    Redb,
+    Sqlite(DbConn),
+}
+
 struct AgentCommitSnapshot {
-    conn: DbConn,
+    backend: AgentCommitSnapshotBackend,
     storage_root: PathBuf,
     scope: crate::internal::ai::capture_scope::CaptureScope,
     session_ids: Vec<String>,
@@ -2408,92 +2499,134 @@ async fn snapshot_agent_sessions_for_commit(
             .map_err(|error| CommitError::AgentAssociation(format!("resolve worktree: {error}")))?;
         (storage, root)
     };
-    let conn =
-        crate::internal::db::get_db_conn_instance_for_path(&storage_root.join(util::DATABASE))
+    let backend = crate::storage::runtime::detect_repo_backend(&storage_root).map_err(|error| {
+        CommitError::AgentAssociation(format!("detect repository backend: {error}"))
+    })?;
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            // Under Redb, capture sessions live in CaptureStore (wired in RB-21/RB-22);
+            // until an active capture session is linked, return an empty snapshot without
+            // touching `libra.db`.
+            let config_store =
+                crate::storage::runtime::open_repo_config_store_read_only(&storage_root)
+                    .await
+                    .map_err(|error| {
+                        CommitError::AgentAssociation(format!(
+                            "open repository config store: {error}"
+                        ))
+                    })?;
+            let repo_id =
+                crate::internal::config::ConfigKv::get_with_store(&*config_store, "libra.repoid")
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|e| e.value)
+                    .unwrap_or_default();
+            let wt_id = crate::utils::util::current_worktree_id().unwrap_or_default();
+            let scope = crate::internal::ai::capture_scope::CaptureScope {
+                repo_id,
+                worktree_id: wt_id.clone(),
+                workspace_id: Some(wt_id),
+                workspace_fence: Some(0),
+            };
+            Ok(AgentCommitSnapshot {
+                backend: AgentCommitSnapshotBackend::Redb,
+                storage_root,
+                scope,
+                session_ids: Vec::new(),
+            })
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let conn = crate::internal::db::get_db_conn_instance_for_path(
+                &storage_root.join(util::DATABASE),
+            )
             .await
             .map_err(|error| {
                 CommitError::AgentAssociation(format!("open repository database: {error}"))
             })?;
-    let scope = crate::internal::ai::capture_scope::CaptureScope::resolve(&conn, &worktree_root)
-        .await
-        .map_err(|error| {
-            CommitError::AgentAssociation(format!("resolve capture scope: {error:#}"))
-        })?;
-    scope
-        .assert_workspace_fence_live(&conn)
-        .await
-        .map_err(|error| {
-            CommitError::AgentAssociation(format!("verify workspace lease: {error:#}"))
-        })?;
-    let parent_oid = parent.map(ToString::to_string);
-    let parent_kind = parent.map(|oid| match oid.kind() {
-        git_internal::hash::HashKind::Sha1 => "sha1",
-        git_internal::hash::HashKind::Sha256 => "sha256",
-        git_internal::hash::HashKind::Blake3 => "blake3",
-    });
-    let rows = conn
-        .query_all_raw(Statement::from_sql_and_values(
-            conn.get_database_backend(),
-            format!(
-                "SELECT s.session_id FROM agent_session s
-                 WHERE {} AND s.state IN ('active', 'condensed', 'stopped')
-                   AND (s.parent_commit IS ? OR
-                        EXISTS (
-                            SELECT 1 FROM agent_session_commit l
-                             WHERE l.session_id = s.session_id
-                               AND l.hash_kind = ? AND l.commit_oid = ?
-                               AND (s.state = 'active' OR ?)))
-                   AND EXISTS (SELECT 1 FROM agent_checkpoint c
-                               WHERE c.session_id = s.session_id AND c.scope = 'committed')
-                 ORDER BY s.session_id LIMIT 65",
-                crate::internal::ai::capture_scope::CaptureScope::matches_existing_sql("s")
-            ),
-            [
-                scope.repo_id.clone().into(),
-                scope.worktree_id.clone().into(),
-                scope.workspace_id.clone().into(),
-                scope.workspace_fence.into(),
-                parent_oid.clone().into(),
-                parent_kind.into(),
-                parent_oid.into(),
-                is_amend.into(),
-            ],
-        ))
-        .await
-        .map_err(|error| {
-            CommitError::AgentAssociation(format!("read scoped agent sessions: {error}"))
-        })?;
-    if rows.len() > 64 {
-        return Err(CommitError::AgentAssociation(
-            "more than 64 eligible sessions; close or inspect old sessions before committing"
-                .to_string(),
-        ));
-    }
-    let session_ids = rows
-        .into_iter()
-        .map(|row| {
-            let session_id: String = row.try_get_by_index(0).map_err(|error| {
-                CommitError::AgentAssociation(format!("decode session ID: {error}"))
-            })?;
-            if session_id.len() > 256
-                || session_id.is_empty()
-                || !session_id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
-            {
+            let scope =
+                crate::internal::ai::capture_scope::CaptureScope::resolve(&conn, &worktree_root)
+                    .await
+                    .map_err(|error| {
+                        CommitError::AgentAssociation(format!("resolve capture scope: {error:#}"))
+                    })?;
+            scope
+                .assert_workspace_fence_live(&conn)
+                .await
+                .map_err(|error| {
+                    CommitError::AgentAssociation(format!("verify workspace lease: {error:#}"))
+                })?;
+            let parent_oid = parent.map(ToString::to_string);
+            let parent_kind = parent.map(|oid| match oid.kind() {
+                git_internal::hash::HashKind::Sha1 => "sha1",
+                git_internal::hash::HashKind::Sha256 => "sha256",
+                git_internal::hash::HashKind::Blake3 => "blake3",
+            });
+            let rows = conn
+                .query_all_raw(Statement::from_sql_and_values(
+                    conn.get_database_backend(),
+                    format!(
+                        "SELECT s.session_id FROM agent_session s
+                         WHERE {} AND s.state IN ('active', 'condensed', 'stopped')
+                           AND (s.parent_commit IS ? OR
+                                EXISTS (
+                                    SELECT 1 FROM agent_session_commit l
+                                     WHERE l.session_id = s.session_id
+                                       AND l.hash_kind = ? AND l.commit_oid = ?
+                                       AND (s.state = 'active' OR ?)))
+                           AND EXISTS (SELECT 1 FROM agent_checkpoint c
+                                       WHERE c.session_id = s.session_id AND c.scope = 'committed')
+                         ORDER BY s.session_id LIMIT 65",
+                        crate::internal::ai::capture_scope::CaptureScope::matches_existing_sql("s")
+                    ),
+                    [
+                        scope.repo_id.clone().into(),
+                        scope.worktree_id.clone().into(),
+                        scope.workspace_id.clone().into(),
+                        scope.workspace_fence.into(),
+                        parent_oid.clone().into(),
+                        parent_kind.into(),
+                        parent_oid.into(),
+                        is_amend.into(),
+                    ],
+                ))
+                .await
+                .map_err(|error| {
+                    CommitError::AgentAssociation(format!("read scoped agent sessions: {error}"))
+                })?;
+            if rows.len() > 64 {
                 return Err(CommitError::AgentAssociation(
-                    "a scoped session ID is not safe for a commit trailer".to_string(),
+                    "more than 64 eligible sessions; close or inspect old sessions before committing"
+                        .to_string(),
                 ));
             }
-            Ok(session_id)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(AgentCommitSnapshot {
-        conn,
-        storage_root,
-        scope,
-        session_ids,
-    })
+            let session_ids = rows
+                .into_iter()
+                .map(|row| {
+                    let session_id: String = row.try_get_by_index(0).map_err(|error| {
+                        CommitError::AgentAssociation(format!("decode session ID: {error}"))
+                    })?;
+                    if session_id.len() > 256
+                        || session_id.is_empty()
+                        || !session_id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
+                    {
+                        return Err(CommitError::AgentAssociation(
+                            "a scoped session ID is not safe for a commit trailer".to_string(),
+                        ));
+                    }
+                    Ok(session_id)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(AgentCommitSnapshot {
+                backend: AgentCommitSnapshotBackend::Sqlite(conn),
+                storage_root,
+                scope,
+                session_ids,
+            })
+        }
+    }
 }
 
 fn append_agent_session_trailers(message: &str, session_ids: &[String]) -> String {
@@ -2773,6 +2906,35 @@ fn save_commit_object(storage: &ClientStorage, commit: &Commit) -> Result<(), Co
     Ok(())
 }
 
+/// Render Git's default `%ad` (`Sat Jan 2 03:04:05 2010 +0530`) in the
+/// author's own timezone offset.
+fn format_author_date(author: &Signature) -> String {
+    let Some(utc) = DateTime::<Utc>::from_timestamp(author.timestamp as i64, 0) else {
+        return author.timestamp.to_string();
+    };
+    let Some(offset) = parse_signature_offset(&author.timezone) else {
+        return utc.format("%a %b %-d %H:%M:%S %Y %z").to_string();
+    };
+    utc.with_timezone(&offset)
+        .format("%a %b %-d %H:%M:%S %Y %z")
+        .to_string()
+}
+
+fn parse_signature_offset(timezone: &str) -> Option<chrono::FixedOffset> {
+    let bytes = timezone.as_bytes();
+    if bytes.len() != 5 {
+        return None;
+    }
+    let sign = match bytes[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hours: i32 = timezone.get(1..3)?.parse().ok()?;
+    let minutes: i32 = timezone.get(3..5)?.parse().ok()?;
+    chrono::FixedOffset::east_opt(sign * (hours * 3600 + minutes * 60))
+}
+
 /// Build a [`CommitOutput`] from the created commit and flags.
 ///
 /// `user_message` is the commit message as provided by the user (before GPG
@@ -2788,6 +2950,7 @@ async fn build_commit_output(
     signoff: bool,
     conventional: Option<bool>,
     signed: bool,
+    show_author_date: bool,
     porcelain: Option<String>,
 ) -> CommitOutput {
     let (head_label, branch) = match Head::current().await {
@@ -2818,6 +2981,10 @@ async fn build_commit_output(
         signoff,
         conventional,
         signed,
+        author_line: (commit.author.name != commit.committer.name
+            || commit.author.email != commit.committer.email)
+            .then(|| format!("{} <{}>", commit.author.name, commit.author.email)),
+        author_date_line: show_author_date.then(|| format_author_date(&commit.author)),
         porcelain,
         warnings: Vec::new(),
         dry_run_preview: false,
@@ -2998,6 +3165,15 @@ fn render_commit_output(result: &CommitOutput, output: &OutputConfig) -> CliResu
         .map_err(|e| CliError::io(format!("failed to write commit summary: {e}")))?;
     }
 
+    if let Some(author) = &result.author_line {
+        writeln!(writer, " Author: {author}")
+            .map_err(|e| CliError::io(format!("failed to write commit author: {e}")))?;
+    }
+    if let Some(date) = &result.author_date_line {
+        writeln!(writer, " Date: {date}")
+            .map_err(|e| CliError::io(format!("failed to write commit date: {e}")))?;
+    }
+
     let file_count = result.files_changed.total;
     if file_count > 0 {
         let files_word = if file_count == 1 { "file" } else { "files" };
@@ -3053,6 +3229,41 @@ fn classify_nothing_to_commit() -> Result<CommitError, CommitError> {
 /// nothing to commit, identity/signing setup fails, object writes fail, or HEAD
 /// cannot be updated.
 pub async fn execute_safe(args: CommitArgs, output: &OutputConfig) -> CliResult<()> {
+    if args.reset_author {
+        if args.author.is_some() {
+            return Err(CliError::failure(
+                "options '--reset-author' and '--author' cannot be used together",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        let reuse = args.reuse_message.is_some() || args.reedit_message.is_some() || args.amend;
+        if !reuse
+            && !matches!(
+                crate::command::cherry_pick::CherryPickState::is_in_progress().await,
+                Ok(true)
+            )
+        {
+            return Err(CliError::failure(
+                "--reset-author can be used only with -C, -c or --amend.",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+    }
+    if let Some(spec) = args.fixup.as_deref()
+        && let Some((prefix, _)) = spec.split_once(':')
+    {
+        if matches!(prefix, "amend" | "reword") {
+            if args.message.is_some() || args.file.is_some() {
+                return Err(CliError::failure(format!(
+                    "options '-m' and '--fixup:{prefix}' cannot be used together"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            }
+        } else {
+            return Err(CliError::failure(format!("unknown option: --fixup={spec}"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+    }
     // Partial commit (`commit <path>…`, `--only`, `--pathspec-from-file`) needs
     // a temporary tree built from HEAD + the selected paths; Libra commits the
     // whole index. Classify the request instead of failing as an unknown
@@ -4056,23 +4267,28 @@ async fn mark_agent_journal_linked(
     if snapshot.session_ids.is_empty() {
         return Ok(());
     }
-    let txn = crate::internal::db::begin_write_transaction(&snapshot.conn).await?;
-    crate::internal::ai::history::authorize_agent_commit_links_in_txn(
-        &txn,
-        &snapshot.session_ids,
-        &snapshot.scope,
-    )
-    .await?;
-    let mut record = crate::internal::ai::commit_journal::CommitJournalRecord::prepared(
-        snapshot.scope.clone(),
-        commit_hash_kind(oid),
-        &oid.to_string(),
-        &snapshot.session_ids,
-    );
-    record.stage = crate::internal::ai::commit_journal::CommitJournalStage::Linked;
-    crate::internal::ai::commit_journal::append(&snapshot.storage_root, &record)?;
-    txn.commit().await?;
-    Ok(())
+    match &snapshot.backend {
+        AgentCommitSnapshotBackend::Redb => Ok(()),
+        AgentCommitSnapshotBackend::Sqlite(conn) => {
+            let txn = crate::internal::db::begin_write_transaction(conn).await?;
+            crate::internal::ai::history::authorize_agent_commit_links_in_txn(
+                &txn,
+                &snapshot.session_ids,
+                &snapshot.scope,
+            )
+            .await?;
+            let mut record = crate::internal::ai::commit_journal::CommitJournalRecord::prepared(
+                snapshot.scope.clone(),
+                commit_hash_kind(oid),
+                &oid.to_string(),
+                &snapshot.session_ids,
+            );
+            record.stage = crate::internal::ai::commit_journal::CommitJournalStage::Linked;
+            crate::internal::ai::commit_journal::append(&snapshot.storage_root, &record)?;
+            txn.commit().await?;
+            Ok(())
+        }
+    }
 }
 
 /// Refuse prepared-commit recovery when completing the ref update could also
@@ -4156,86 +4372,185 @@ async fn update_head_and_reflog(
 ) -> Result<(), CommitError> {
     let reflog_context = new_reflog_context(commit_id, commit_message).await;
     let commit_id = commit_id.to_string();
-    with_reflog(
-        reflog_context,
-        |txn| {
-            Box::pin(async move {
-                if let Some((record, storage_root)) = &journal
-                    && !record.session_ids.is_empty()
-                {
-                    crate::internal::ai::history::authorize_agent_commit_links_in_txn(
-                        txn, &record.session_ids, &record.scope,
-                    ).await.map_err(|error| sea_orm::DbErr::Custom(format!(
-                        "agent commit journal authorization failed before ref update: {error:#}"
-                    )))?;
-                    crate::internal::ai::commit_journal::append(storage_root, record)
-                        .map_err(|error| sea_orm::DbErr::Custom(format!(
-                            "agent commit journal could not be durably written before ref update: {error:#}"
-                        )))?;
-                }
-                crate::internal::ai::agent_bridge::publication::check_expected_head_in_txn(txn).await?;
-                if let Some(prepared) =
-                    crate::internal::ai::agent_bridge::publication::prepared_oid_in_txn(txn).await?
-                    && prepared != commit_id
-                {
-                    return Err(sea_orm::DbErr::Custom(format!(
-                        "bridge operation prepared commit {prepared}, not {commit_id}; the ref was not moved"
-                    )));
-                }
-                if let Some(prepared) =
-                    crate::internal::ai::agent_bridge::publication::prepared_oid_in_txn(txn).await?
-                {
-                    use crate::utils::object_ext::CommitExt;
-                    let loaded = git_internal::internal::object::commit::Commit::load(
-                        &crate::internal::object_format::parse_repo_oid(&prepared).map_err(|error| {
-                            sea_orm::DbErr::Custom(format!(
-                                "prepared commit id is invalid: {error}"
-                            ))
-                        })?,
-                    )
-                    .map_err(|error| {
-                        sea_orm::DbErr::Custom(format!("prepared commit could not be read: {error}"))
-                    })?;
-                    let parent = loaded
-                        .parent_commit_ids
-                        .first()
-                        .map(|oid| oid.to_string())
-                        .unwrap_or_default();
-                    let head = crate::internal::head::Head::current_commit_result_with_conn(txn)
+    let backend = crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
+            let config_store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                .await
+                .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
+            let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
+            let head = Head::current_for_scope_result_with_store(&*git_store, &scope)
+                .await
+                .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
+            let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                &*config_store,
+                &reflog_context,
+                crate::internal::reflog::HEAD,
+            )
+            .await;
+            match head {
+                Head::Branch(branch_name) => {
+                    let branch_reflog =
+                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                            &*config_store,
+                            &reflog_context,
+                            &format!("refs/heads/{branch_name}"),
+                        )
+                        .await;
+                    let key = crate::storage::git_store::RefKey::LocalBranch {
+                        name: branch_name.clone(),
+                    };
+                    let existing = git_store
+                        .get_ref(&key)
                         .await
-                        .map_err(|error| {
-                            sea_orm::DbErr::Custom(format!(
-                                "prepared commit could not read HEAD: {error}"
-                            ))
-                        })?
-                        .map(|oid| oid.to_string())
-                        .unwrap_or_default();
-                    if parent != head {
-                        return Err(sea_orm::DbErr::Custom(
-                            "prepared commit parent is not current HEAD; the ref was not moved"
-                                .to_string(),
+                        .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
+                    let new_target =
+                        crate::storage::git_store::RefTarget::Direct(commit_id.clone());
+                    let outcome = git_store
+                        .update_ref_cas(
+                            &key,
+                            existing.as_ref(),
+                            Some(&new_target),
+                            &[head_reflog, branch_reflog],
+                        )
+                        .await
+                        .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
+                    if !matches!(
+                        outcome,
+                        crate::storage::git_store::RefCasOutcome::Applied { .. }
+                    ) {
+                        return Err(CommitError::HeadUpdate(format!(
+                            "concurrent ref update while committing to branch '{branch_name}'"
+                        )));
+                    }
+                }
+                Head::Detached(_) => {
+                    let key = crate::storage::git_store::RefKey::LocalHead {
+                        worktree_id: scope.worktree_id().map(str::to_string),
+                    };
+                    let existing = git_store
+                        .get_ref(&key)
+                        .await
+                        .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
+                    let new_target =
+                        crate::storage::git_store::RefTarget::Direct(commit_id.clone());
+                    let outcome = git_store
+                        .update_ref_cas(&key, existing.as_ref(), Some(&new_target), &[head_reflog])
+                        .await
+                        .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
+                    if !matches!(
+                        outcome,
+                        crate::storage::git_store::RefCasOutcome::Applied { .. }
+                    ) {
+                        return Err(CommitError::HeadUpdate(
+                            "concurrent ref update while committing to detached HEAD".to_string(),
                         ));
                     }
                 }
-                update_head(txn, &commit_id)
-                    .await
-                    .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
-                // Bridge publications bind the operation id in this same
-                // transaction. Ordinary commits have no scope and do nothing.
-                crate::internal::ai::agent_bridge::publication::bind_in_txn(txn, &commit_id).await
-            })
-        },
-        true,
-    )
-    .await
-    .map_err(|error| match error {
-        crate::internal::reflog::ReflogError::DatabaseError(sea_orm::DbErr::Custom(ref message))
-            if message == crate::internal::ai::agent_bridge::publication::STALE_HEAD_MARKER =>
-        {
-            CommitError::BridgeFenceChanged
+            }
+            Ok(())
         }
-        other => CommitError::HeadUpdate(format!("failed to update reflog: {other}")),
-    })
+        crate::storage::StorageBackendKind::Sqlite => with_reflog(
+            reflog_context,
+            |txn| {
+                Box::pin(async move {
+                    if let Some((record, storage_root)) = &journal
+                        && !record.session_ids.is_empty()
+                    {
+                        crate::internal::ai::history::authorize_agent_commit_links_in_txn(
+                            txn,
+                            &record.session_ids,
+                            &record.scope,
+                        )
+                        .await
+                        .map_err(|error| {
+                            sea_orm::DbErr::Custom(format!(
+                                "agent commit journal authorization failed before ref update: {error:#}"
+                            ))
+                        })?;
+                        crate::internal::ai::commit_journal::append(storage_root, record)
+                            .map_err(|error| {
+                                sea_orm::DbErr::Custom(format!(
+                                    "agent commit journal could not be durably written before ref update: {error:#}"
+                                ))
+                            })?;
+                    }
+                    crate::internal::ai::agent_bridge::publication::check_expected_head_in_txn(txn)
+                        .await?;
+                    if let Some(prepared) =
+                        crate::internal::ai::agent_bridge::publication::prepared_oid_in_txn(txn)
+                            .await?
+                        && prepared != commit_id
+                    {
+                        return Err(sea_orm::DbErr::Custom(format!(
+                            "bridge operation prepared commit {prepared}, not {commit_id}; the ref was not moved"
+                        )));
+                    }
+                    if let Some(prepared) =
+                        crate::internal::ai::agent_bridge::publication::prepared_oid_in_txn(txn)
+                            .await?
+                    {
+                        use crate::utils::object_ext::CommitExt;
+                        let loaded = git_internal::internal::object::commit::Commit::load(
+                            &crate::internal::object_format::parse_repo_oid(&prepared).map_err(
+                                |error| {
+                                    sea_orm::DbErr::Custom(format!(
+                                        "prepared commit id is invalid: {error}"
+                                    ))
+                                },
+                            )?,
+                        )
+                        .map_err(|error| {
+                            sea_orm::DbErr::Custom(format!(
+                                "prepared commit could not be read: {error}"
+                            ))
+                        })?;
+                        let parent = loaded
+                            .parent_commit_ids
+                            .first()
+                            .map(|oid| oid.to_string())
+                            .unwrap_or_default();
+                        let head = crate::internal::head::Head::current_commit_result_with_conn(txn)
+                            .await
+                            .map_err(|error| {
+                                sea_orm::DbErr::Custom(format!(
+                                    "prepared commit could not read HEAD: {error}"
+                                ))
+                            })?
+                            .map(|oid| oid.to_string())
+                            .unwrap_or_default();
+                        if parent != head {
+                            return Err(sea_orm::DbErr::Custom(
+                                "prepared commit parent is not current HEAD; the ref was not moved"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    update_head(txn, &commit_id)
+                        .await
+                        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+                    // Bridge publications bind the operation id in this same
+                    // transaction. Ordinary commits have no scope and do nothing.
+                    crate::internal::ai::agent_bridge::publication::bind_in_txn(txn, &commit_id)
+                        .await
+                })
+            },
+            true,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::internal::reflog::ReflogError::DatabaseError(sea_orm::DbErr::Custom(
+                ref message,
+            )) if message == crate::internal::ai::agent_bridge::publication::STALE_HEAD_MARKER => {
+                CommitError::BridgeFenceChanged
+            }
+            other => CommitError::HeadUpdate(format!("failed to update reflog: {other}")),
+        }),
+    }
 }
 
 async fn new_reflog_context(commit_id: &str, message: &str) -> ReflogContext {
@@ -4998,6 +5313,145 @@ mod test {
             err.hints().iter().any(|h| h.as_str().contains("issues")),
             "TreeCreation must include the GitHub Issues URL hint, got hints: {:?}",
             err.hints()
+        );
+    }
+}
+
+#[cfg(all(test, feature = "storage-redb", not(feature = "storage-sqlite")))]
+mod tests {
+    use super::*;
+    use crate::{
+        command::{branch, init, reset, switch, tag, update_ref},
+        internal::{config::ConfigKv, head::Head},
+        utils::{output::OutputConfig, test::ChangeDirGuard},
+    };
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn redb_porcelain_commit_branch_tag_switch_reset_roundtrip() {
+        use clap::Parser;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("porcelain-redb");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let output = OutputConfig::default();
+        init::execute_safe(
+            init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "-b",
+                "main",
+                repo_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse InitArgs"),
+            &output,
+        )
+        .await
+        .expect("init redb repo");
+
+        let _cwd = ChangeDirGuard::new(&repo_dir);
+        let dot_libra = repo_dir.join(".libra");
+        assert!(!dot_libra.join("libra.db").exists());
+
+        ConfigKv::set("user.name", "Redb Tester", false)
+            .await
+            .expect("set user.name");
+        ConfigKv::set("user.email", "redb@example.com", false)
+            .await
+            .expect("set user.email");
+
+        // 1. Commit #1 (c1) on main
+        std::fs::write(repo_dir.join("a.txt"), b"v1\n").expect("write a.txt");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::try_parse_from(["add", "a.txt"]).expect("parse AddArgs"),
+            &output,
+        )
+        .await
+        .expect("add a.txt");
+        execute_safe(
+            CommitArgs {
+                message: Some("first redb commit".to_string()),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("commit #1");
+        let c1 = Head::current_commit().await.expect("c1 HEAD");
+
+        // 2. Branch create + tag + switch
+        branch::execute_safe(
+            branch::BranchArgs::try_parse_from(["branch", "topic"]).expect("parse BranchArgs"),
+            &output,
+        )
+        .await
+        .expect("create topic branch");
+        tag::execute_safe(
+            tag::TagArgs::try_parse_from(["tag", "v0.1.0"]).expect("parse TagArgs"),
+            &output,
+        )
+        .await
+        .expect("create tag v0.1.0");
+
+        // 3. Switch to topic, make Commit #2 (c2)
+        switch::execute_safe(
+            switch::SwitchArgs::try_parse_from(["switch", "topic"]).expect("parse SwitchArgs"),
+            &output,
+        )
+        .await
+        .expect("switch to topic");
+        assert!(matches!(Head::current().await, Head::Branch(ref b) if b == "topic"));
+        std::fs::write(repo_dir.join("a.txt"), b"v2\n").expect("write v2");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::try_parse_from(["add", "a.txt"])
+                .expect("parse AddArgs v2"),
+            &output,
+        )
+        .await
+        .expect("add v2");
+        execute_safe(
+            CommitArgs {
+                message: Some("second redb commit".to_string()),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("commit #2");
+        let c2 = Head::current_commit().await.expect("c2 HEAD");
+        assert_ne!(c1, c2);
+
+        // 4. update-ref moves a ref with CAS on Redb
+        update_ref::execute_safe(
+            update_ref::UpdateRefArgs::try_parse_from([
+                "update-ref",
+                "-m",
+                "rb17b cas",
+                "refs/heads/cas-ref",
+                &c2.to_string(),
+            ])
+            .expect("parse UpdateRefArgs"),
+            &output,
+        )
+        .await
+        .expect("update-ref create");
+
+        // 5. Reset --hard back to c1
+        reset::execute_safe(
+            reset::ResetArgs::try_parse_from(["reset", "--hard", &c1.to_string()])
+                .expect("parse ResetArgs"),
+            &output,
+        )
+        .await
+        .expect("reset --hard c1");
+        assert_eq!(Head::current_commit().await, Some(c1));
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("a.txt")).expect("read a.txt"),
+            "v1\n"
+        );
+        assert!(
+            !dot_libra.join("libra.db").exists(),
+            "porcelain roundtrip on Redb must never create libra.db"
         );
     }
 }

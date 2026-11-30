@@ -306,4 +306,4 @@ and which commit it resolves to.
 | `--exists` target is missing | `LBR-CLI-003` | 2 |
 | `--exclude-existing` combined with `--verify` / `--exists` | `LBR-CLI-002` | 129 |
 | Failed to read refs | `LBR-IO-001` | 128 |
-| Corrupt stored branch/tag data | `LBR-REPO-002` | 128 |
+| Corrupt stored branch/tag data, including a cached remote HEAD | `LBR-REPO-002` | 128 |

@@ -58,10 +58,16 @@ async function envelope(payload, opts = {}) {
 
 function payloadFor(binaryByPlatform, mutate = {}) {
   const version = mutate.version ?? VERSION;
+  const channel = mutate.channel ?? "stable";
+  const urlPrefix =
+    mutate.urlPrefix ??
+    (channel === "beta"
+      ? `https://download.libra.tools/libra/releases/beta/v${version}/libra-`
+      : `https://download.libra.tools/libra/releases/v${version}/libra-`);
   return {
-    channel: "stable",
+    channel,
     version,
-    control_revision: 3,
+    control_revision: mutate.control_revision ?? 3,
     published_at: mutate.published_at ?? "2026-01-01T00:00:00.000Z",
     expires_at: mutate.expires_at ?? "2027-12-31T00:00:00.000Z",
     min_key_generation: mutate.min_key_generation ?? 1,
@@ -69,7 +75,7 @@ function payloadFor(binaryByPlatform, mutate = {}) {
     revoked_versions: mutate.revoked_versions ?? [],
     artifacts: PLATFORMS.map((platform) => ({
       platform,
-      url: `https://download.libra.tools/libra/releases/v${version}/libra-${platform}`,
+      url: `${urlPrefix}${platform}`,
       sha256: mutate.sha256 ?? sha256Hex(binaryByPlatform[platform]),
       size:
         mutate.size ??
@@ -276,4 +282,45 @@ tampered.payload = Buffer.from(JSON.stringify(tamperedPayload)).toString("base64
 writeFixture(
   "fixtures/manifest-tampered-payload.json",
   `${JSON.stringify(tampered)}\n`,
+);
+
+// Dual-channel (beta) fixtures (plan-20261129 CH-07 / CH-07d / CH-07b / CH-07e / CH-07c).
+const betaBinaries = Object.fromEntries(
+  PLATFORMS.map((platform) => [
+    platform,
+    Buffer.from(`libra install-smoke BETA fixture binary ${VERSION} ${platform}\n`),
+  ]),
+);
+for (const platform of PLATFORMS) {
+  writeFixture(
+    `fixtures/tree/libra/releases/beta/v${VERSION}/libra-${platform}`,
+    betaBinaries[platform],
+  );
+}
+writeFixture(
+  "fixtures/manifest-beta-valid.json",
+  await envelope(payloadFor(betaBinaries, { channel: "beta" })),
+);
+const betaBadSig = JSON.parse(
+  await envelope(payloadFor(betaBinaries, { channel: "beta" })),
+);
+const betaSigBytes = Buffer.from(betaBadSig.signatures[0].signature, "base64");
+betaSigBytes[0] ^= 0xff;
+betaBadSig.signatures[0].signature = betaSigBytes.toString("base64");
+writeFixture(
+  "fixtures/manifest-beta-bad-signature.json",
+  `${JSON.stringify(betaBadSig)}\n`,
+);
+writeFixture(
+  "fixtures/manifest-beta-wrong-url.json",
+  await envelope(
+    payloadFor(betaBinaries, {
+      channel: "beta",
+      urlPrefix: `https://download.libra.tools/libra/releases/v${VERSION}/libra-`,
+    }),
+  ),
+);
+writeFixture(
+  "fixtures/manifest-beta-malformed.json",
+  `{"schema_version":1,"payload":"!!!not-valid-envelope\n`,
 );

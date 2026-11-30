@@ -711,6 +711,17 @@ async fn query_bridge_publication_in_conn<C: ConnectionTrait>(
     }))
 }
 
+fn is_unborn_reserved_branch_model(model: &reference::Model) -> bool {
+    model.kind == ConfigKind::Branch
+        && model.commit.is_none()
+        && model.remote.is_none()
+        && model.worktree_id.is_none()
+        && matches!(
+            model.name.as_deref(),
+            Some("intent" | "traces" | "agent-traces")
+        )
+}
+
 #[async_trait]
 impl GitStore for SqliteGitStore {
     fn backend(&self) -> StorageBackendKind {
@@ -722,6 +733,9 @@ impl GitStore for SqliteGitStore {
         let Some(model) = find_ref_model_in_conn(&self.conn, key).await? else {
             return Ok(None);
         };
+        if is_unborn_reserved_branch_model(&model) {
+            return Ok(None);
+        }
         decode_target_from_model(key, &model).map(Some)
     }
 
@@ -736,6 +750,9 @@ impl GitStore for SqliteGitStore {
             })?;
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
+            if is_unborn_reserved_branch_model(&row) {
+                continue;
+            }
             let rec = decode_record_from_model(row)?;
             if rec.key.visible_to_worktree(worktree_id) {
                 records.push(rec);
@@ -822,6 +839,64 @@ impl GitStore for SqliteGitStore {
             .await
             .map_err(|err| map_sqlite_db_err(DatabaseRole::Repository, "list reflog rows", err))?;
 
+        Ok(rows
+            .into_iter()
+            .map(|row| ReflogEntry {
+                id: row.id,
+                ref_name: row.ref_name,
+                old_oid: row.old_oid,
+                new_oid: row.new_oid,
+                timestamp: row.timestamp,
+                committer_name: row.committer_name,
+                committer_email: row.committer_email,
+                action: row.action,
+                message: row.message,
+                worktree_id: row.worktree_id,
+            })
+            .collect())
+    }
+
+    async fn delete_reflog_entries(
+        &self,
+        ref_name: &str,
+        worktree_id: Option<&str>,
+        ids: &[i64],
+    ) -> StorageResult<usize> {
+        if ref_name.is_empty() || ref_name.contains('\0') {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "reflog ref_name must be non-empty".to_string(),
+            });
+        }
+        validate_worktree_filter(worktree_id)?;
+        if ref_name != REFLOG_HEAD_REF_NAME && worktree_id.is_some() {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "non-HEAD reflog mutations must not specify a worktree_id".to_string(),
+            });
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut del = reflog::Entity::delete_many()
+            .filter(reflog::Column::RefName.eq(ref_name))
+            .filter(reflog::Column::Id.is_in(ids.iter().copied()));
+        del = match worktree_id {
+            Some(wt) => del.filter(reflog::Column::WorktreeId.eq(wt)),
+            None => del.filter(reflog::Column::WorktreeId.is_null()),
+        };
+        let res = del.exec(&self.conn).await.map_err(|err| {
+            map_sqlite_db_err(DatabaseRole::Repository, "delete reflog rows", err)
+        })?;
+        Ok(usize::try_from(res.rows_affected).unwrap_or(usize::MAX))
+    }
+
+    async fn list_all_reflogs(&self) -> StorageResult<Vec<ReflogEntry>> {
+        let rows = reflog::Entity::find()
+            .order_by_desc(reflog::Column::Id)
+            .all(&self.conn)
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "list all reflog rows", err)
+            })?;
         Ok(rows
             .into_iter()
             .map(|row| ReflogEntry {
@@ -1259,6 +1334,39 @@ impl GitStore for SqliteGitStore {
             )
         })?;
         Ok(updated)
+    }
+
+    async fn delete_object_index_rows(
+        &self,
+        repo_id: &str,
+        o_ids: &[String],
+    ) -> StorageResult<usize> {
+        self.ensure_writable()?;
+        validate_non_empty_identifier(repo_id, "object_index repo_id")?;
+        if o_ids.is_empty() {
+            return Ok(0);
+        }
+        let backend = self.conn.get_database_backend();
+        let mut deleted = 0usize;
+        for chunk in o_ids.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql =
+                format!("DELETE FROM object_index WHERE repo_id = ? AND o_id IN ({placeholders})");
+            let mut values = Vec::with_capacity(chunk.len() + 1);
+            values.push(Value::from(repo_id.to_string()));
+            for oid in chunk {
+                values.push(Value::from(oid.clone()));
+            }
+            let res = self
+                .conn
+                .execute_raw(Statement::from_sql_and_values(backend, sql, values))
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "delete object_index rows", err)
+                })?;
+            deleted += usize::try_from(res.rows_affected()).unwrap_or(usize::MAX);
+        }
+        Ok(deleted)
     }
 
     async fn begin_object_obliteration(
@@ -1701,6 +1809,36 @@ impl GitStore for SqliteGitStore {
             ))
             .await
             .map_err(|err| map_sqlite_db_err(DatabaseRole::Repository, "list notes rows", err))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(NoteRecord {
+                notes_ref: row.try_get_by_index(0).map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "decode note notes_ref", err)
+                })?,
+                object: row.try_get_by_index(1).map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "decode note object", err)
+                })?,
+                blob: row.try_get_by_index(2).map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "decode note blob", err)
+                })?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn list_all_notes(&self) -> StorageResult<Vec<NoteRecord>> {
+        let backend = self.conn.get_database_backend();
+        let rows = self
+            .conn
+            .query_all_raw(Statement::from_string(
+                backend,
+                "SELECT notes_ref, object, blob FROM notes ORDER BY notes_ref ASC, object ASC"
+                    .to_string(),
+            ))
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "list all notes rows", err)
+            })?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(NoteRecord {

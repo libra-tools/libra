@@ -24,11 +24,14 @@ use super::{
     flow::{DecisionContext, UpgradeDecision, decide_from_envelope},
     http::{download_artifact_to, fetch_manifest, upgrade_http_client},
     lock::InstallDir,
-    manifest::{MANIFEST_URL, ReleaseVersion},
+    manifest::{ReleaseVersion, manifest_url_for},
     marker::{TARGET_BINARY_NAME, official_marker_for_target},
     platform::{Platform, PlatformSupport},
     probe,
-    settings::{UpgradeMode, effective_mode_for_upgrade},
+    settings::{
+        UpgradeChannel, UpgradeMode, effective_channel_for_upgrade, effective_mode_for_upgrade,
+        write_channel,
+    },
     state::{
         UpgradeState, backoff_defers, cooldown_permits_skip, merge_acceptance_floors, read_state,
         record_acceptance_floors, register_failure_backoff, write_state,
@@ -295,6 +298,7 @@ pub async fn run_auto_upgrade_check(local_now: i64) -> AutoUpgradeReport {
     let Some((ctx, state)) = preflight_auto_check(trust, local_now) else {
         return AutoUpgradeReport::Skipped;
     };
+    let channel = effective_channel_for_upgrade();
 
     // Phase A: fetch + decide + download, under the budget. Candidate staging
     // and probing happen under the lock in Phase B so concurrent checks
@@ -305,7 +309,7 @@ pub async fn run_auto_upgrade_check(local_now: i64) -> AutoUpgradeReport {
     let acceptance_witness = std::sync::Arc::new(std::sync::Mutex::new(None::<UpgradeState>));
     match tokio::time::timeout(
         UPGRADE_BUDGET,
-        phase_a(&ctx, &state, trust, local_now, &acceptance_witness),
+        phase_a(&ctx, &state, trust, channel, local_now, &acceptance_witness),
     )
     .await
     {
@@ -337,19 +341,50 @@ struct StagedInstall {
     local_now: i64,
 }
 
-/// Phase A: fetch the manifest, decide, and download+verify the candidate.
-/// `Ok(Some(_))` means "ready to lock, stage and probe". The moment a
-/// manifest is ACCEPTED, its new state is recorded in `acceptance_witness`
-/// so every later failure path can still persist the advanced floors.
+/// Build the pure decision context for background auto-upgrade (ADR-CH-04):
+/// strictly tracks the single configured `channel` with `allow_downgrade = false`
+/// and `installed_channel = channel` so background checks require
+/// `manifest.version > installed_version` and never silently switch or downgrade.
+#[allow(clippy::too_many_arguments)]
+fn auto_decision_context<'a>(
+    state: &'a UpgradeState,
+    https_date: Option<i64>,
+    local_now: i64,
+    trust: &'a [super::trusted_keys::TrustedKey],
+    platform: Platform,
+    installed_version: ReleaseVersion,
+    installed_at_rfc3339: &'a str,
+    channel: UpgradeChannel,
+) -> DecisionContext<'a> {
+    DecisionContext {
+        state,
+        https_date,
+        local_now,
+        trust,
+        platform: Some(platform),
+        installed_version,
+        installed_at_rfc3339,
+        expected_channel: channel,
+        installed_channel: channel,
+        allow_downgrade: false,
+    }
+}
+
+/// Phase A: fetch the configured channel's manifest, decide, and
+/// download+verify the candidate. `Ok(Some(_))` means "ready to lock, stage
+/// and probe". The moment a manifest is ACCEPTED, its new state is recorded in
+/// `acceptance_witness` so every later failure path can still persist the
+/// advanced floors.
 async fn phase_a(
     ctx: &InstallContext,
     state: &UpgradeState,
     trust: &[super::trusted_keys::TrustedKey],
+    channel: UpgradeChannel,
     local_now: i64,
     acceptance_witness: &std::sync::Arc<std::sync::Mutex<Option<UpgradeState>>>,
 ) -> Result<Option<StagedInstall>, ()> {
     let client = upgrade_http_client().map_err(|_| ())?;
-    let fetched = fetch_manifest(&client, MANIFEST_URL)
+    let fetched = fetch_manifest(&client, manifest_url_for(channel))
         .await
         .map_err(|_| ())?;
     let https_date = fetched
@@ -358,15 +393,17 @@ async fn phase_a(
         .and_then(parse_http_date_to_unix);
 
     let installed = ReleaseVersion::parse(env!("CARGO_PKG_VERSION")).ok_or(())?;
-    let ctx_dec = DecisionContext {
+    let installed_at = now_rfc3339(local_now);
+    let ctx_dec = auto_decision_context(
         state,
         https_date,
         local_now,
         trust,
-        platform: Some(ctx.platform),
-        installed_version: installed,
-        installed_at_rfc3339: &now_rfc3339(local_now),
-    };
+        ctx.platform,
+        installed,
+        &installed_at,
+        channel,
+    );
     let decision = decide_from_envelope(&ctx_dec, &fetched.bytes).map_err(|_| ())?;
     let plan = match decision {
         UpgradeDecision::Install(plan) => plan,
@@ -547,6 +584,20 @@ async fn phase_b(ctx: &InstallContext, staged: StagedInstall) -> AutoUpgradeRepo
     }
 }
 
+/// Whether `current` supersedes an in-flight install plan for `target_channel`
+/// (ADR-CH-03 / CH-05b): a higher global `generation_floor` always vetoes,
+/// while `max_control_revision` is scoped strictly to `target_channel` so
+/// concurrent advances on the other channel never falsely veto this install.
+fn is_superseded_by_floors(
+    current: &UpgradeState,
+    target_channel: UpgradeChannel,
+    fence_generation_floor: u32,
+    fence_control_revision: u64,
+) -> bool {
+    current.generation_floor > fence_generation_floor
+        || current.channel_state(target_channel).max_control_revision > fence_control_revision
+}
+
 /// The locked stage→probe→transact core shared by the auto and manual paths:
 /// re-opens a dedicated InstallDir on a blocking task, takes the §A.5 lock
 /// (`Ok(None)` = busy), CASes the state baseline, durably advances the
@@ -614,10 +665,19 @@ async fn run_locked_install(
         // ONLY; the commit tail then runs under that journaled state's
         // recovery contract. The fence window is one read + one journal
         // fsync, which the floors writers' bounded waits cover easily.
+        let target_channel = staged.marker.effective_channel();
+        let fence_generation_floor = staged.new_state.generation_floor;
+        let fence_control_revision = staged
+            .new_state
+            .channel_state(target_channel)
+            .max_control_revision;
         let latest = read_state(&dir).map_err(|e| TxnError::State(e.to_string()))?;
-        if latest.generation_floor > staged.new_state.generation_floor
-            || latest.max_control_revision > staged.new_state.max_control_revision
-        {
+        if is_superseded_by_floors(
+            &latest,
+            target_channel,
+            fence_generation_floor,
+            fence_control_revision,
+        ) {
             dir.remove_file(CANDIDATE_NAME)?;
             dir.fsync_dir()?;
             return Ok(Some(TxnOutcome::NoOp));
@@ -627,8 +687,6 @@ async fn run_locked_install(
         let expected = version.to_string();
         let probe =
             move |d: &InstallDir| sync_post_install_probe(d, &expected, RECOVERY_PROBE_TIMEOUT);
-        let fence_generation_floor = staged.new_state.generation_floor;
-        let fence_control_revision = staged.new_state.max_control_revision;
         let fence = move |d: &InstallDir| -> Result<Option<super::lock::UpgradeLock>, TxnError> {
             // BOUNDED acquisition: 50 × 100 ms. A floors-lock holder stuck in
             // I/O must not hang the user's terminal — after the budget the
@@ -649,9 +707,12 @@ async fn run_locked_install(
                 return Ok(None);
             };
             let current = read_state(d).map_err(|e| TxnError::State(e.to_string()))?;
-            if current.generation_floor > fence_generation_floor
-                || current.max_control_revision > fence_control_revision
-            {
+            if is_superseded_by_floors(
+                &current,
+                target_channel,
+                fence_generation_floor,
+                fence_control_revision,
+            ) {
                 // Superseded at the last moment: veto (drops the guard) and
                 // the transaction rolls back like a failed probe.
                 return Ok(None);
@@ -741,6 +802,19 @@ pub enum ManualUpgradeError {
     /// anti-rollback/time state.
     #[error("{0}")]
     Verify(#[from] super::flow::FlowError),
+    /// A cross-channel switch offered a version older than what is currently
+    /// installed, and `--allow-downgrade` was not enabled (ADR-CH-04).
+    #[error(
+        "refusing cross-channel downgrade from {installed_channel} v{installed} to \
+         {target_channel} v{manifest}; pass --allow-downgrade to allow installing an \
+         older version when switching channels"
+    )]
+    CrossChannelDowngradeBlocked {
+        installed: ReleaseVersion,
+        manifest: ReleaseVersion,
+        installed_channel: UpgradeChannel,
+        target_channel: UpgradeChannel,
+    },
     /// The upgrade state next to the installed binary could not be read.
     #[error("cannot read the upgrade state next to the installed binary: {0}")]
     State(String),
@@ -748,6 +822,16 @@ pub enum ManualUpgradeError {
     /// command fails closed rather than proceed on volatile control state.
     #[error("cannot persist the accepted anti-rollback floors: {0}")]
     FloorPersist(String),
+    /// The binary swap succeeded, but persisting the target release channel in
+    /// `{LIBRA_HOME}/upgrade/settings.json` failed.
+    #[error(
+        "installed target binary for channel '{channel}', but failed to persist \
+         upgrade.channel in settings.json: {detail}"
+    )]
+    SettingsPersist {
+        channel: UpgradeChannel,
+        detail: String,
+    },
     /// A network operation exceeded its total wall-clock budget.
     #[error("{0} timed out")]
     Timeout(&'static str),
@@ -777,8 +861,9 @@ pub enum ManualCheckOutcome {
         installed: ReleaseVersion,
         revoked: ReleaseVersion,
     },
-    /// A newer signed version is ready to install. Its monotone floors are
-    /// ALREADY persisted by the time this is returned.
+    /// A newer signed version (or an eligible cross-channel switch) is ready
+    /// to install. Its monotone floors are ALREADY persisted by the time this
+    /// is returned.
     Available(Box<ManualUpgrade>),
 }
 
@@ -804,6 +889,10 @@ pub enum ManualInstallReport {
 pub struct ManualUpgrade {
     ctx: InstallContext,
     installed: ReleaseVersion,
+    installed_channel: UpgradeChannel,
+    target_channel: UpgradeChannel,
+    persist_channel: bool,
+    allow_downgrade: bool,
     latest: ReleaseVersion,
     artifact_size: u64,
 }
@@ -814,7 +903,28 @@ impl ManualUpgrade {
         self.installed
     }
 
-    /// The verified newer version the manifest offered at check time.
+    /// The running binary's installed release channel.
+    pub fn installed_channel(&self) -> UpgradeChannel {
+        self.installed_channel
+    }
+
+    /// The target release channel being installed.
+    pub fn target_channel(&self) -> UpgradeChannel {
+        self.target_channel
+    }
+
+    /// Whether this upgrade switches between release channels.
+    pub fn is_channel_switch(&self) -> bool {
+        self.installed_channel != self.target_channel
+    }
+
+    /// Whether this cross-channel upgrade installs an older version than
+    /// currently installed.
+    pub fn is_downgrade(&self) -> bool {
+        self.latest < self.installed
+    }
+
+    /// The verified version the target channel's manifest offered at check time.
     pub fn latest(&self) -> ReleaseVersion {
         self.latest
     }
@@ -829,8 +939,9 @@ impl ManualUpgrade {
     /// transaction with pre/post probes and auto-rollback.
     pub async fn install(self) -> Result<ManualInstallReport, ManualUpgradeError> {
         let client = upgrade_http_client()?;
+        let manifest_url = manifest_url_for(self.target_channel);
         let fetched =
-            tokio::time::timeout(MANUAL_CHECK_BUDGET, fetch_manifest(&client, MANIFEST_URL))
+            tokio::time::timeout(MANUAL_CHECK_BUDGET, fetch_manifest(&client, manifest_url))
                 .await
                 .map_err(|_| ManualUpgradeError::Timeout("manifest re-fetch"))??;
         let local_now = unix_now();
@@ -851,9 +962,10 @@ impl ManualUpgrade {
     /// The re-verify + candidate + transact core, parameterized on where the
     /// candidate bytes come from so the production path and the test hooks
     /// run the IDENTICAL revalidation/floors/staging code. Production always
-    /// passes [`CandidateSource::Download`]; only `test-upgrade` hooks may
-    /// inject bytes (the sha256/size gate of the download itself is
-    /// enforced by `download_artifact_to` and covered by its own tests).
+    /// passes [`CandidateSource::Download`]; only `test-upgrade` hooks (or
+    /// unit tests) may inject bytes (the sha256/size gate of the download
+    /// itself is enforced by `download_artifact_to` and covered by its own
+    /// tests).
     async fn install_from_envelope(
         self,
         envelope_bytes: &[u8],
@@ -873,17 +985,42 @@ impl ManualUpgrade {
             https_date_unix,
             local_now,
             self.installed,
+            self.target_channel,
+            self.installed_channel,
+            self.allow_downgrade,
             trust,
         )?;
         let plan = match decision {
-            UpgradeDecision::Install(plan) if plan.version == self.latest => plan,
+            UpgradeDecision::Install(plan)
+                if plan.version == self.latest && plan.channel == self.target_channel =>
+            {
+                plan
+            }
             UpgradeDecision::Install(plan) => {
                 persist_floors_strict(self.ctx.dir_path.clone(), plan.new_state.clone()).await?;
                 return Ok(ManualInstallReport::ControlChanged {
                     detail: format!(
-                        "the signed channel now offers v{} instead of the confirmed v{}",
-                        plan.version, self.latest
+                        "the signed {} channel now offers v{} instead of the confirmed v{}",
+                        plan.channel, plan.version, self.latest
                     ),
+                });
+            }
+            UpgradeDecision::Skip {
+                reason:
+                    super::flow::SkipReason::CrossChannelDowngradeBlocked {
+                        manifest,
+                        installed,
+                        target_channel,
+                        installed_channel,
+                    },
+                new_state,
+            } => {
+                persist_floors_strict(self.ctx.dir_path.clone(), new_state).await?;
+                return Err(ManualUpgradeError::CrossChannelDowngradeBlocked {
+                    installed,
+                    manifest,
+                    installed_channel,
+                    target_channel,
                 });
             }
             UpgradeDecision::Skip { reason, new_state } => {
@@ -919,10 +1056,18 @@ impl ManualUpgrade {
                 .map_err(|_| ManualUpgradeError::Timeout("artifact download"))??;
                 buf
             }
-            #[cfg(feature = "test-upgrade")]
+            #[cfg(any(test, feature = "test-upgrade"))]
             CandidateSource::Injected(bytes) => bytes,
         };
-        finish_manual_install(&self.ctx, plan, expected_state, candidate, local_now).await
+        finish_manual_install(
+            &self.ctx,
+            plan,
+            expected_state,
+            candidate,
+            local_now,
+            self.persist_channel,
+        )
+        .await
     }
 }
 
@@ -930,22 +1075,25 @@ impl ManualUpgrade {
 enum CandidateSource<'a> {
     /// The signed artifact URL, streamed through the sha256/size gate.
     Download(&'a reqwest::Client),
-    /// Test-injected bytes (`test-upgrade` hooks only).
-    #[cfg(feature = "test-upgrade")]
+    /// Test-injected bytes (`test-upgrade` hooks or unit tests only).
+    #[cfg(any(test, feature = "test-upgrade"))]
     Injected(Vec<u8>),
 }
 
 /// The shared post-download tail of a manual install: stage the candidate
-/// against the post-floor baseline and run the locked transaction. Used by
-/// the production path and (with an injected candidate) the test hooks, so
-/// both exercise the same mapping.
+/// against the post-floor baseline, run the locked transaction (including
+/// pre/post probes and atomic commit), and — ONLY after commit succeeds —
+/// atomically persist the target channel in `settings.json` when requested
+/// (ADR-CH-04 / CH-06).
 async fn finish_manual_install(
     ctx: &InstallContext,
     plan: Box<super::flow::InstallPlan>,
     expected_state: UpgradeState,
     candidate: Vec<u8>,
     local_now: i64,
+    persist_channel: bool,
 ) -> Result<ManualInstallReport, ManualUpgradeError> {
+    let target_channel = plan.channel;
     let staged = StagedInstall {
         version: plan.version,
         marker: plan.marker,
@@ -955,7 +1103,18 @@ async fn finish_manual_install(
         local_now,
     };
     match run_locked_install(ctx, staged).await {
-        Ok(Ok(Some(TxnOutcome::Installed))) => Ok(ManualInstallReport::Installed(plan.version)),
+        Ok(Ok(Some(TxnOutcome::Installed))) => {
+            // Only after atomic binary swap AND post-install probe succeed,
+            // update `{LIBRA_HOME}/upgrade/settings.json` channel (preserving
+            // `mode`). Any earlier failure/rollback leaves settings untouched.
+            if persist_channel {
+                write_channel(target_channel).map_err(|e| ManualUpgradeError::SettingsPersist {
+                    channel: target_channel,
+                    detail: e.to_string(),
+                })?;
+            }
+            Ok(ManualInstallReport::Installed(plan.version))
+        }
         Ok(Ok(Some(TxnOutcome::RolledBack))) => Ok(ManualInstallReport::RolledBack),
         Ok(Ok(Some(_))) | Ok(Ok(None)) => Ok(ManualInstallReport::NotApplied),
         Ok(Err(error)) => Err(ManualUpgradeError::Txn(error.to_string())),
@@ -978,6 +1137,15 @@ fn skip_reason_human(reason: &super::flow::SkipReason) -> String {
         SkipReason::NotNewer { installed, .. } => {
             format!("the installed v{installed} is already the latest signed release")
         }
+        SkipReason::CrossChannelDowngradeBlocked {
+            manifest,
+            installed,
+            target_channel,
+            installed_channel,
+        } => format!(
+            "the {target_channel} channel offers v{manifest}, which is older than the installed \
+             {installed_channel} v{installed} (pass --allow-downgrade to allow switching)"
+        ),
         SkipReason::Paused => "the publisher has PAUSED releases (emergency stop)".to_string(),
         SkipReason::RevokedTarget(v) => {
             format!("the offered v{v} has been REVOKED by the publisher")
@@ -1006,6 +1174,7 @@ async fn persist_floors_strict(
 }
 
 /// Pure decision step shared by the check and the pre-install re-check.
+#[allow(clippy::too_many_arguments)]
 fn decide_for_state(
     ctx: &InstallContext,
     state: &UpgradeState,
@@ -1013,8 +1182,12 @@ fn decide_for_state(
     https_date: Option<i64>,
     local_now: i64,
     installed: ReleaseVersion,
+    expected_channel: UpgradeChannel,
+    installed_channel: UpgradeChannel,
+    allow_downgrade: bool,
     trust: &[super::trusted_keys::TrustedKey],
 ) -> Result<UpgradeDecision, ManualUpgradeError> {
+    let installed_at = now_rfc3339(local_now);
     let ctx_dec = DecisionContext {
         state,
         https_date,
@@ -1022,18 +1195,45 @@ fn decide_for_state(
         trust,
         platform: Some(ctx.platform),
         installed_version: installed,
-        installed_at_rfc3339: &now_rfc3339(local_now),
+        installed_at_rfc3339: &installed_at,
+        expected_channel,
+        installed_channel,
+        allow_downgrade,
     };
     Ok(decide_from_envelope(&ctx_dec, envelope_bytes)?)
 }
 
-/// Manual availability check: verify the live signed manifest and decide.
-/// Unlike the auto check this reports every failure to the caller and does
-/// not consult the auto cadence/backoff gates; like the auto check, every
-/// verified control decision (install offer or skip) durably advances the
-/// floors — and here a floor-persist failure is an ERROR, not a shrug.
+/// Best-effort read of the running official binary's installed release channel
+/// from its validated install marker. Returns `None` for dev builds,
+/// unsupported platforms, or non-official installs.
+pub fn installed_channel_for_current_binary() -> Option<UpgradeChannel> {
+    let ctx = resolve_install_context()?;
+    official_marker_for_target(&ctx.dir, ctx.platform.as_str())
+        .ok()
+        .flatten()
+        .map(|marker| marker.effective_channel())
+}
+
+/// Manual availability check for the configured release channel (without
+/// cross-channel downgrade enabled). Delegates to
+/// [`manual_upgrade_check_with_options`].
 pub async fn manual_upgrade_check(
     local_now: i64,
+) -> Result<ManualCheckOutcome, ManualUpgradeError> {
+    manual_upgrade_check_with_options(local_now, None, false).await
+}
+
+/// Manual availability check with explicit target channel and cross-channel
+/// downgrade control (ADR-CH-04 / CH-06): verify the live signed manifest for
+/// `target_channel` (defaulting to [`effective_channel_for_upgrade`]) and
+/// decide. Unlike the auto check this reports every failure to the caller and
+/// does not consult the auto cadence/backoff gates; like the auto check, every
+/// verified control decision (install offer or skip) durably advances the
+/// floors — and here a floor-persist failure is an ERROR, not a shrug.
+pub async fn manual_upgrade_check_with_options(
+    local_now: i64,
+    target_channel: Option<UpgradeChannel>,
+    allow_downgrade: bool,
 ) -> Result<ManualCheckOutcome, ManualUpgradeError> {
     let trust = active_trust_table();
     if trust.is_empty() {
@@ -1067,38 +1267,56 @@ pub async fn manual_upgrade_check(
     {
         return Ok(ManualCheckOutcome::NotOfficialInstall);
     }
+    let explicit_channel = target_channel.is_some();
+    let resolved_channel = target_channel.unwrap_or_else(effective_channel_for_upgrade);
     let client = upgrade_http_client()?;
-    let fetched = tokio::time::timeout(MANUAL_CHECK_BUDGET, fetch_manifest(&client, MANIFEST_URL))
+    let manifest_url = manifest_url_for(resolved_channel);
+    let fetched = tokio::time::timeout(MANUAL_CHECK_BUDGET, fetch_manifest(&client, manifest_url))
         .await
         .map_err(|_| ManualUpgradeError::Timeout("manifest fetch"))??;
     let https_date_unix = fetched
         .https_date
         .as_deref()
         .and_then(parse_http_date_to_unix);
-    manual_check_with_envelope(ctx, &fetched.bytes, https_date_unix, local_now, trust).await
+    manual_check_with_envelope(
+        ctx,
+        &fetched.bytes,
+        https_date_unix,
+        local_now,
+        trust,
+        resolved_channel,
+        explicit_channel,
+        allow_downgrade,
+    )
+    .await
 }
 
 /// The decision half of the manual check, parameterized on the envelope so
-/// the test build can drive it without a network.
+/// the test build and unit tests can drive it without a network.
+#[allow(clippy::too_many_arguments)]
 async fn manual_check_with_envelope(
     ctx: InstallContext,
     envelope_bytes: &[u8],
     https_date_unix: Option<i64>,
     local_now: i64,
     trust: &[super::trusted_keys::TrustedKey],
+    target_channel: UpgradeChannel,
+    explicit_channel: bool,
+    allow_downgrade: bool,
 ) -> Result<ManualCheckOutcome, ManualUpgradeError> {
     // §A.2 gates, shared with the test hooks: only a supported platform
     // with a validating official-install marker is upgrade-manageable.
     if ctx.platform.support() != PlatformSupport::Supported {
         return Ok(ManualCheckOutcome::UnsupportedPlatform);
     }
-    if official_marker_for_target(&ctx.dir, ctx.platform.as_str())
+    let Some(marker) = official_marker_for_target(&ctx.dir, ctx.platform.as_str())
         .ok()
         .flatten()
-        .is_none()
-    {
+    else {
         return Ok(ManualCheckOutcome::NotOfficialInstall);
-    }
+    };
+    let installed_channel = marker.effective_channel();
+    let persist_channel = explicit_channel || target_channel != installed_channel;
     let state = read_state(&ctx.dir).map_err(|e| ManualUpgradeError::State(e.to_string()))?;
     let installed = ReleaseVersion::parse(env!("CARGO_PKG_VERSION")).ok_or_else(|| {
         ManualUpgradeError::State("the running binary's version is not canonical X.Y.Z".to_string())
@@ -1110,20 +1328,27 @@ async fn manual_check_with_envelope(
         https_date_unix,
         local_now,
         installed,
+        target_channel,
+        installed_channel,
+        allow_downgrade,
         trust,
     )?;
-    Ok(match decision {
+    match decision {
         UpgradeDecision::Install(plan) => {
             // Floors become durable the moment the manifest is accepted —
             // BEFORE the unbounded confirmation window opens (a concurrent
             // process must see the new generation/control floor at once).
             persist_floors_strict(ctx.dir_path.clone(), plan.new_state.clone()).await?;
-            ManualCheckOutcome::Available(Box::new(ManualUpgrade {
+            Ok(ManualCheckOutcome::Available(Box::new(ManualUpgrade {
                 ctx,
                 installed,
+                installed_channel,
+                target_channel,
+                persist_channel,
+                allow_downgrade,
                 latest: plan.version,
                 artifact_size: plan.artifact.size,
-            }))
+            })))
         }
         UpgradeDecision::Skip { reason, new_state } => {
             // Same acceptance semantics for a skip: floors first (fallibly),
@@ -1140,20 +1365,31 @@ async fn manual_check_with_envelope(
                 SkipReason::NotNewer {
                     manifest,
                     installed,
-                } => ManualCheckOutcome::UpToDate {
+                } => Ok(ManualCheckOutcome::UpToDate {
                     installed,
                     latest: manifest,
-                },
-                SkipReason::Paused => ManualCheckOutcome::Paused { installed },
+                }),
+                SkipReason::CrossChannelDowngradeBlocked {
+                    manifest,
+                    installed,
+                    target_channel,
+                    installed_channel,
+                } => Err(ManualUpgradeError::CrossChannelDowngradeBlocked {
+                    installed,
+                    manifest,
+                    installed_channel,
+                    target_channel,
+                }),
+                SkipReason::Paused => Ok(ManualCheckOutcome::Paused { installed }),
                 SkipReason::RevokedTarget(revoked) => {
-                    ManualCheckOutcome::RevokedLatest { installed, revoked }
+                    Ok(ManualCheckOutcome::RevokedLatest { installed, revoked })
                 }
                 SkipReason::UnsupportedPlatform(_) | SkipReason::PlatformNotInMatrix => {
-                    ManualCheckOutcome::UnsupportedPlatform
+                    Ok(ManualCheckOutcome::UnsupportedPlatform)
                 }
             }
         }
-    })
+    }
 }
 
 /// Test-only manual-flow harness (§A.11): drive the check and install cores
@@ -1164,7 +1400,8 @@ async fn manual_check_with_envelope(
 pub mod manual_test_hooks {
     use super::*;
 
-    /// Run the manual check decision core against `dir_path` + envelope.
+    /// Run the manual check decision core against `dir_path` + envelope on the
+    /// default `stable` channel.
     pub async fn manual_check_from_parts(
         dir_path: &std::path::Path,
         platform: Platform,
@@ -1173,6 +1410,34 @@ pub mod manual_test_hooks {
         local_now: i64,
         trust: &[super::super::trusted_keys::TrustedKey],
     ) -> Result<ManualCheckOutcome, ManualUpgradeError> {
+        manual_check_from_parts_for_channel(
+            dir_path,
+            platform,
+            envelope_bytes,
+            https_date_unix,
+            local_now,
+            trust,
+            UpgradeChannel::Stable,
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// Run the manual check decision core against `dir_path` + envelope for an
+    /// explicit `target_channel` and `allow_downgrade` setting.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn manual_check_from_parts_for_channel(
+        dir_path: &std::path::Path,
+        platform: Platform,
+        envelope_bytes: &[u8],
+        https_date_unix: Option<i64>,
+        local_now: i64,
+        trust: &[super::super::trusted_keys::TrustedKey],
+        target_channel: UpgradeChannel,
+        explicit_channel: bool,
+        allow_downgrade: bool,
+    ) -> Result<ManualCheckOutcome, ManualUpgradeError> {
         let dir = InstallDir::open_validated(dir_path)
             .map_err(|e| ManualUpgradeError::State(e.to_string()))?;
         let ctx = InstallContext {
@@ -1180,10 +1445,19 @@ pub mod manual_test_hooks {
             dir_path: dir_path.to_path_buf(),
             platform,
         };
-        manual_check_with_envelope(ctx, envelope_bytes, https_date_unix, local_now, trust).await
+        manual_check_with_envelope(
+            ctx,
+            envelope_bytes,
+            https_date_unix,
+            local_now,
+            trust,
+            target_channel,
+            explicit_channel,
+            allow_downgrade,
+        )
+        .await
     }
 
-    /// Run the install core with an injected envelope + candidate download.
     /// Run the REAL install core with injected candidate bytes (only the
     /// network download is swapped out; revalidation, floors, staging and
     /// the transaction are the production code path).
@@ -1233,10 +1507,10 @@ mod tests {
             dir_path: root.clone(),
             platform: Platform::DarwinArm64,
         };
-        let accepted = UpgradeState {
-            max_control_revision: 11,
-            ..UpgradeState::default()
-        };
+        let mut accepted = UpgradeState::default();
+        accepted
+            .channel_state_mut(UpgradeChannel::Stable)
+            .max_control_revision = 11;
         let staged = StagedInstall {
             version: ReleaseVersion::parse("9.9.9").expect("version"),
             marker: InstallMarker {
@@ -1248,6 +1522,7 @@ mod tests {
                 sha256: "a".repeat(64),
                 size: 3,
                 manifest_key_id: "test-key-1".into(),
+                channel: Some(UpgradeChannel::Stable),
             },
             new_state: accepted.clone(),
             expected_state: UpgradeState::default(),
@@ -1259,7 +1534,10 @@ mod tests {
         let dir = InstallDir::open_validated(&root).expect("re-open");
         let state = read_state(&dir).expect("read state");
         assert_eq!(
-            state.max_control_revision, 11,
+            state
+                .channel_state(UpgradeChannel::Stable)
+                .max_control_revision,
+            11,
             "floors must survive a transaction error"
         );
     }
@@ -1500,17 +1778,19 @@ mod tests {
             generation_floor: 1,
             ..UpgradeState::default()
         };
-        let accepted = UpgradeState {
+        let mut accepted = UpgradeState {
             generation_floor: 2,
-            max_control_revision: 8,
-            control_envelope_digest: Some("digest-8".into()),
             ..UpgradeState::default()
         };
+        let stable_acc = accepted.channel_state_mut(UpgradeChannel::Stable);
+        stable_acc.max_control_revision = 8;
+        stable_acc.control_envelope_digest = Some("digest-8".into());
         let with_acceptance = failure_backoff_state(&expected, Some(&accepted), 1_000);
         assert_eq!(with_acceptance.generation_floor, 2);
-        assert_eq!(with_acceptance.max_control_revision, 8);
+        let stable_res = with_acceptance.channel_state(UpgradeChannel::Stable);
+        assert_eq!(stable_res.max_control_revision, 8);
         assert_eq!(
-            with_acceptance.control_envelope_digest.as_deref(),
+            stable_res.control_envelope_digest.as_deref(),
             Some("digest-8")
         );
         assert!(with_acceptance.backoff_not_before.is_some());
@@ -1519,5 +1799,581 @@ mod tests {
         let without = failure_backoff_state(&expected, None, 1_000);
         assert_eq!(without.generation_floor, 1);
         assert!(without.backoff_not_before.is_some());
+    }
+
+    // ── CH-05b / CH-06 unit tests ────────────────────────────────────────────
+
+    #[test]
+    fn orchestrator_commit_fence_isolates_channels_and_enforces_global_generation() {
+        let mut current = UpgradeState {
+            generation_floor: 2,
+            ..UpgradeState::default()
+        };
+        current
+            .channel_state_mut(UpgradeChannel::Stable)
+            .max_control_revision = 20;
+        current
+            .channel_state_mut(UpgradeChannel::Beta)
+            .max_control_revision = 5;
+
+        // Higher control_revision on the SAME channel vetoes.
+        assert!(is_superseded_by_floors(
+            &current,
+            UpgradeChannel::Stable,
+            2,
+            19
+        ));
+        assert!(is_superseded_by_floors(
+            &current,
+            UpgradeChannel::Beta,
+            2,
+            4
+        ));
+        // Equal control_revision & generation on the SAME channel does NOT veto.
+        assert!(!is_superseded_by_floors(
+            &current,
+            UpgradeChannel::Beta,
+            2,
+            5
+        ));
+        // Higher control_revision on Stable (20) does NOT veto Beta (5).
+        assert!(!is_superseded_by_floors(
+            &current,
+            UpgradeChannel::Beta,
+            2,
+            5
+        ));
+        // Higher global generation_floor STILL vetoes even when channel rev matches.
+        assert!(is_superseded_by_floors(
+            &current,
+            UpgradeChannel::Beta,
+            1,
+            5
+        ));
+    }
+
+    #[test]
+    fn auto_upgrade_tracks_configured_channel_only_and_never_allows_downgrade() {
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+
+        const GOOD_DATE: i64 = 1_782_864_100;
+        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).expect("kp");
+        let pk: [u8; 32] = kp.public_key().as_ref().try_into().expect("pk");
+        let trust = vec![super::super::trusted_keys::TrustedKey {
+            key_id: "test-key-1",
+            ed25519_pubkey: pk,
+            not_before: 0,
+            not_after: 4_102_444_800,
+            generation: 1,
+        }];
+
+        let sign_env = |channel: UpgradeChannel, version: &str| -> Vec<u8> {
+            let artifacts: Vec<_> = Platform::RELEASE_MATRIX
+                .iter()
+                .map(|p| {
+                    let url = match channel {
+                        UpgradeChannel::Stable => format!(
+                            "https://download.libra.tools/libra/releases/v{version}/libra-{p}"
+                        ),
+                        UpgradeChannel::Beta => format!(
+                            "https://download.libra.tools/libra/releases/beta/v{version}/libra-{p}"
+                        ),
+                    };
+                    serde_json::json!({
+                        "platform": p.as_str(),
+                        "url": url,
+                        "sha256": "a".repeat(64),
+                        "size": 1024,
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!({
+                "channel": channel.as_str(),
+                "version": version,
+                "control_revision": 5,
+                "published_at": "2026-07-01T00:00:00Z",
+                "expires_at": "2026-09-29T00:00:00Z",
+                "min_key_generation": 1,
+                "paused": false,
+                "revoked_versions": [],
+                "artifacts": artifacts,
+            });
+            let bytes = serde_json::to_vec(&payload).expect("payload");
+            let mut msg = super::super::manifest::SIGNATURE_DOMAIN_PREFIX.to_vec();
+            msg.extend_from_slice(&bytes);
+            let sig = kp.sign(&msg);
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "payload": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                "signatures": [{
+                    "key_id": "test-key-1",
+                    "signature": base64::engine::general_purpose::STANDARD.encode(sig.as_ref()),
+                }],
+            }))
+            .expect("envelope")
+        };
+
+        assert_eq!(
+            manifest_url_for(UpgradeChannel::Stable),
+            "https://download.libra.tools/libra/releases/stable/manifest-v1.json"
+        );
+        assert_eq!(
+            manifest_url_for(UpgradeChannel::Beta),
+            "https://download.libra.tools/libra/releases/beta/manifest-v1.json"
+        );
+
+        let state = UpgradeState::default();
+        for ch in [UpgradeChannel::Stable, UpgradeChannel::Beta] {
+            let dec_ctx = auto_decision_context(
+                &state,
+                Some(GOOD_DATE),
+                GOOD_DATE,
+                &trust,
+                Platform::LinuxAmd64,
+                ReleaseVersion(2, 0, 0),
+                "2026-07-17T00:00:00Z",
+                ch,
+            );
+            assert_eq!(dec_ctx.expected_channel, ch);
+            assert_eq!(dec_ctx.installed_channel, ch);
+            assert!(!dec_ctx.allow_downgrade);
+
+            // Equal and older versions on the tracked channel must skip (never downgrade).
+            for ver in ["2.0.0", "1.9.0"] {
+                let env = sign_env(ch, ver);
+                assert!(matches!(
+                    decide_from_envelope(&dec_ctx, &env).expect("valid"),
+                    UpgradeDecision::Skip {
+                        reason: super::super::flow::SkipReason::NotNewer { .. },
+                        ..
+                    }
+                ));
+            }
+            // Cross-channel envelope fails closed.
+            let other = match ch {
+                UpgradeChannel::Stable => UpgradeChannel::Beta,
+                UpgradeChannel::Beta => UpgradeChannel::Stable,
+            };
+            let wrong_env = sign_env(other, "2.1.0");
+            assert!(decide_from_envelope(&dec_ctx, &wrong_env).is_err());
+
+            // Strictly newer on the tracked channel installs with matching marker channel.
+            let newer_env = sign_env(ch, "2.1.0");
+            let UpgradeDecision::Install(plan) =
+                decide_from_envelope(&dec_ctx, &newer_env).expect("newer installs")
+            else {
+                panic!("expected Install for newer {ch}");
+            };
+            assert_eq!(plan.channel, ch);
+            assert_eq!(plan.marker.channel, Some(ch));
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_signed_envelope(
+        channel: UpgradeChannel,
+        version: &str,
+        control_revision: u64,
+        candidate_bytes: &[u8],
+    ) -> (Vec<u8>, Vec<super::super::trusted_keys::TrustedKey>) {
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+        use sha2::Digest as _;
+
+        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).expect("kp");
+        let pk: [u8; 32] = kp.public_key().as_ref().try_into().expect("pk");
+        let trust = vec![super::super::trusted_keys::TrustedKey {
+            key_id: "test-key-1",
+            ed25519_pubkey: pk,
+            not_before: 0,
+            not_after: 4_102_444_800,
+            generation: 1,
+        }];
+        let sha = hex::encode(sha2::Sha256::digest(candidate_bytes));
+        let size = candidate_bytes.len() as u64;
+        let artifacts: Vec<_> = Platform::RELEASE_MATRIX
+            .iter()
+            .map(|p| {
+                let url = match channel {
+                    UpgradeChannel::Stable => {
+                        format!("https://download.libra.tools/libra/releases/v{version}/libra-{p}")
+                    }
+                    UpgradeChannel::Beta => format!(
+                        "https://download.libra.tools/libra/releases/beta/v{version}/libra-{p}"
+                    ),
+                };
+                serde_json::json!({
+                    "platform": p.as_str(),
+                    "url": url,
+                    "sha256": sha,
+                    "size": size,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "channel": channel.as_str(),
+            "version": version,
+            "control_revision": control_revision,
+            "published_at": "2026-07-01T00:00:00Z",
+            "expires_at": "2026-09-29T00:00:00Z",
+            "min_key_generation": 1,
+            "paused": false,
+            "revoked_versions": [],
+            "artifacts": artifacts,
+        });
+        let payload_bytes = serde_json::to_vec(&payload).expect("payload");
+        let mut msg = super::super::manifest::SIGNATURE_DOMAIN_PREFIX.to_vec();
+        msg.extend_from_slice(&payload_bytes);
+        let sig = kp.sign(&msg);
+        let env = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "payload": base64::engine::general_purpose::STANDARD.encode(&payload_bytes),
+            "signatures": [{
+                "key_id": "test-key-1",
+                "signature": base64::engine::general_purpose::STANDARD.encode(sig.as_ref()),
+            }],
+        }))
+        .expect("envelope");
+        (env, trust)
+    }
+
+    #[cfg(unix)]
+    fn seed_official_dir(
+        platform: Platform,
+        channel: Option<UpgradeChannel>,
+        target_bytes: &[u8],
+    ) -> (tempfile::TempDir, InstallContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        use sha2::Digest as _;
+
+        let guard = tempfile::tempdir().expect("tempdir");
+        let root = guard.path().canonicalize().expect("canonicalize");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let dir = InstallDir::open_validated(&root).expect("validated");
+        dir.write_file_atomic(TARGET_BINARY_NAME, target_bytes, 0o755)
+            .expect("write target");
+        let marker = super::super::marker::InstallMarker {
+            schema_version: 1,
+            installed_at: "2026-07-17T00:00:00Z".into(),
+            install_source: super::super::marker::OFFICIAL_INSTALL_SOURCE.into(),
+            platform: platform.as_str().into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            sha256: hex::encode(sha2::Sha256::digest(target_bytes)),
+            size: target_bytes.len() as u64,
+            manifest_key_id: "test-key-1".into(),
+            channel,
+        };
+        super::super::marker::write_marker(&dir, &marker).expect("write marker");
+        (
+            guard,
+            InstallContext {
+                dir,
+                dir_path: root,
+                platform,
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn manual_channel_switch_persists_settings_only_after_probe_and_commit_succeed() {
+        const GOOD_DATE: i64 = 1_782_864_100;
+        let home = tempfile::tempdir().expect("home tempdir");
+        let _env =
+            crate::utils::test::ScopedEnvVar::set(super::super::home::LIBRA_HOME_ENV, home.path());
+        // Start with upgrade.mode=manual and upgrade.channel=stable.
+        super::super::settings::write_mode(UpgradeMode::Manual).expect("write mode");
+        super::super::settings::write_channel(UpgradeChannel::Stable).expect("write channel");
+
+        let old_bin = b"#!/bin/sh\nexit 0\n";
+        let new_bin = b"#!/bin/sh\n# beta binary\nexit 0\n";
+        let (_guard, ctx) =
+            seed_official_dir(Platform::LinuxAmd64, Some(UpgradeChannel::Stable), old_bin);
+        let root = ctx.dir_path.clone();
+        // Same-tag cross-channel switch: target version == running version.
+        let same_ver = env!("CARGO_PKG_VERSION");
+        let (beta_env, trust) = make_signed_envelope(UpgradeChannel::Beta, same_ver, 3, new_bin);
+
+        let outcome = manual_check_with_envelope(
+            ctx,
+            &beta_env,
+            Some(GOOD_DATE),
+            GOOD_DATE,
+            &trust,
+            UpgradeChannel::Beta,
+            true,
+            false,
+        )
+        .await
+        .expect("cross-channel same-version switch must be offered");
+        let ManualCheckOutcome::Available(upgrade) = outcome else {
+            panic!("expected Available");
+        };
+        assert_eq!(upgrade.installed_channel(), UpgradeChannel::Stable);
+        assert_eq!(upgrade.target_channel(), UpgradeChannel::Beta);
+        assert!(upgrade.is_channel_switch());
+        assert!(!upgrade.is_downgrade());
+
+        // BEFORE install completes, settings.json must STILL be stable!
+        assert_eq!(
+            super::super::settings::read_channel().expect("read channel"),
+            Some(UpgradeChannel::Stable)
+        );
+
+        let report = upgrade
+            .install_from_envelope(
+                &beta_env,
+                Some(GOOD_DATE),
+                GOOD_DATE,
+                &trust,
+                CandidateSource::Injected(new_bin.to_vec()),
+            )
+            .await
+            .expect("install succeeds");
+        assert_eq!(
+            report,
+            ManualInstallReport::Installed(ReleaseVersion::parse(same_ver).unwrap())
+        );
+
+        // AFTER atomic swap + post-probe commit succeed, settings.json is beta
+        // (preserving mode=manual) and InstallMarker.channel is Some(Beta).
+        assert_eq!(
+            super::super::settings::read_mode().expect("read mode"),
+            Some(UpgradeMode::Manual)
+        );
+        assert_eq!(
+            super::super::settings::read_channel().expect("read channel"),
+            Some(UpgradeChannel::Beta)
+        );
+        let dir = InstallDir::open_validated(&root).expect("reopen dir");
+        let marker = official_marker_for_target(&dir, Platform::LinuxAmd64.as_str())
+            .expect("marker valid")
+            .expect("official");
+        assert_eq!(marker.channel, Some(UpgradeChannel::Beta));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn manual_channel_switch_preserves_settings_on_verify_pre_probe_and_post_probe_failure() {
+        const GOOD_DATE: i64 = 1_782_864_100;
+        let home = tempfile::tempdir().expect("home tempdir");
+        let _env =
+            crate::utils::test::ScopedEnvVar::set(super::super::home::LIBRA_HOME_ENV, home.path());
+        super::super::settings::write_mode(UpgradeMode::Auto).expect("write mode");
+        super::super::settings::write_channel(UpgradeChannel::Stable).expect("write channel");
+
+        let old_bin = b"#!/bin/sh\nexit 0\n";
+        let same_ver = env!("CARGO_PKG_VERSION");
+
+        // (a) Verification failure during install_from_envelope (cross-channel replay):
+        //     settings.json stays stable.
+        {
+            let (_guard, ctx) =
+                seed_official_dir(Platform::LinuxAmd64, Some(UpgradeChannel::Stable), old_bin);
+            let (beta_env, trust) =
+                make_signed_envelope(UpgradeChannel::Beta, same_ver, 3, old_bin);
+            let (stable_env, _) =
+                make_signed_envelope(UpgradeChannel::Stable, same_ver, 4, old_bin);
+            let ManualCheckOutcome::Available(upgrade) = manual_check_with_envelope(
+                ctx,
+                &beta_env,
+                Some(GOOD_DATE),
+                GOOD_DATE,
+                &trust,
+                UpgradeChannel::Beta,
+                true,
+                false,
+            )
+            .await
+            .expect("check ok") else {
+                panic!("expected Available");
+            };
+            // Re-fetch returns a stable envelope when beta was expected -> verify error.
+            assert!(
+                upgrade
+                    .install_from_envelope(
+                        &stable_env,
+                        Some(GOOD_DATE),
+                        GOOD_DATE,
+                        &trust,
+                        CandidateSource::Injected(old_bin.to_vec()),
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                super::super::settings::read_channel().expect("read"),
+                Some(UpgradeChannel::Stable)
+            );
+        }
+
+        // (b) Pre-install probe failure -> NotApplied, settings.json stays stable.
+        {
+            let failing_pre = b"#!/bin/sh\nexit 1\n";
+            let (_guard, ctx) =
+                seed_official_dir(Platform::LinuxAmd64, Some(UpgradeChannel::Stable), old_bin);
+            let (beta_env, trust) =
+                make_signed_envelope(UpgradeChannel::Beta, same_ver, 3, failing_pre);
+            let ManualCheckOutcome::Available(upgrade) = manual_check_with_envelope(
+                ctx,
+                &beta_env,
+                Some(GOOD_DATE),
+                GOOD_DATE,
+                &trust,
+                UpgradeChannel::Beta,
+                true,
+                false,
+            )
+            .await
+            .expect("check ok") else {
+                panic!("expected Available");
+            };
+            let report = upgrade
+                .install_from_envelope(
+                    &beta_env,
+                    Some(GOOD_DATE),
+                    GOOD_DATE,
+                    &trust,
+                    CandidateSource::Injected(failing_pre.to_vec()),
+                )
+                .await
+                .expect("pre-probe failure maps to NotApplied");
+            assert_eq!(report, ManualInstallReport::NotApplied);
+            assert_eq!(
+                super::super::settings::read_channel().expect("read"),
+                Some(UpgradeChannel::Stable)
+            );
+        }
+
+        // (c) Post-install probe failure -> RolledBack (binary & marker restored),
+        //     settings.json stays stable!
+        {
+            // Passes pre-install probe ($3 = "pre-install"), fails post-install ($3 = "post-install").
+            let failing_post =
+                b"#!/bin/sh\nif [ \"$3\" = \"post-install\" ]; then exit 1; fi\nexit 0\n";
+            let (_guard, ctx) =
+                seed_official_dir(Platform::LinuxAmd64, Some(UpgradeChannel::Stable), old_bin);
+            let root = ctx.dir_path.clone();
+            let (beta_env, trust) =
+                make_signed_envelope(UpgradeChannel::Beta, same_ver, 3, failing_post);
+            let ManualCheckOutcome::Available(upgrade) = manual_check_with_envelope(
+                ctx,
+                &beta_env,
+                Some(GOOD_DATE),
+                GOOD_DATE,
+                &trust,
+                UpgradeChannel::Beta,
+                true,
+                false,
+            )
+            .await
+            .expect("check ok") else {
+                panic!("expected Available");
+            };
+            let report = upgrade
+                .install_from_envelope(
+                    &beta_env,
+                    Some(GOOD_DATE),
+                    GOOD_DATE,
+                    &trust,
+                    CandidateSource::Injected(failing_post.to_vec()),
+                )
+                .await
+                .expect("post-probe failure maps to RolledBack");
+            assert_eq!(report, ManualInstallReport::RolledBack);
+            assert_eq!(
+                super::super::settings::read_channel().expect("read"),
+                Some(UpgradeChannel::Stable),
+                "settings.json channel must remain unchanged on rollback"
+            );
+            assert_eq!(
+                super::super::settings::read_mode().expect("read mode"),
+                Some(UpgradeMode::Auto)
+            );
+            let dir = InstallDir::open_validated(&root).expect("reopen");
+            assert_eq!(
+                dir.read_file(TARGET_BINARY_NAME).expect("read").as_deref(),
+                Some(&old_bin[..])
+            );
+            let restored_marker = official_marker_for_target(&dir, Platform::LinuxAmd64.as_str())
+                .expect("marker valid")
+                .expect("official");
+            assert_eq!(restored_marker.channel, Some(UpgradeChannel::Stable));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_check_rejects_cross_channel_downgrade_unless_allowed_and_persists_floors() {
+        const GOOD_DATE: i64 = 1_782_864_100;
+        let old_bin = b"#!/bin/sh\nexit 0\n";
+        let (_guard, ctx) =
+            seed_official_dir(Platform::LinuxAmd64, Some(UpgradeChannel::Stable), old_bin);
+        let root = ctx.dir_path.clone();
+        // Version 0.0.1 is strictly older than CARGO_PKG_VERSION.
+        let (beta_older_env, trust) =
+            make_signed_envelope(UpgradeChannel::Beta, "0.0.1", 6, old_bin);
+
+        // allow_downgrade = false -> fail-closed error, AND verified beta control floor persisted.
+        let err = manual_check_with_envelope(
+            ctx,
+            &beta_older_env,
+            Some(GOOD_DATE),
+            GOOD_DATE,
+            &trust,
+            UpgradeChannel::Beta,
+            true,
+            false,
+        )
+        .await
+        .err()
+        .expect("cross-channel downgrade without allow_downgrade must error");
+        assert!(matches!(
+            err,
+            ManualUpgradeError::CrossChannelDowngradeBlocked {
+                installed_channel: UpgradeChannel::Stable,
+                target_channel: UpgradeChannel::Beta,
+                manifest: ReleaseVersion(0, 0, 1),
+                ..
+            }
+        ));
+        let dir = InstallDir::open_validated(&root).expect("reopen");
+        let state = read_state(&dir).expect("read state");
+        assert_eq!(
+            state
+                .channel_state(UpgradeChannel::Beta)
+                .max_control_revision,
+            6,
+            "verified control-plane floors must still be persisted on downgrade rejection"
+        );
+
+        // allow_downgrade = true -> succeeds and flags `is_downgrade() == true`.
+        let ctx2 = InstallContext {
+            dir,
+            dir_path: root,
+            platform: Platform::LinuxAmd64,
+        };
+        let ManualCheckOutcome::Available(upgrade) = manual_check_with_envelope(
+            ctx2,
+            &beta_older_env,
+            Some(GOOD_DATE),
+            GOOD_DATE,
+            &trust,
+            UpgradeChannel::Beta,
+            true,
+            true,
+        )
+        .await
+        .expect("allow_downgrade=true must permit cross-channel downgrade") else {
+            panic!("expected Available");
+        };
+        assert!(upgrade.is_channel_switch());
+        assert!(upgrade.is_downgrade());
+        assert_eq!(upgrade.latest(), ReleaseVersion(0, 0, 1));
+        assert_eq!(upgrade.target_channel(), UpgradeChannel::Beta);
     }
 }

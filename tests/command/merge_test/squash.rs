@@ -93,12 +93,13 @@ fn merge_rename_conflict_squash_keeps_autostash_in_the_stash_list() {
             "committed\n"
         );
         assert!(
-            !p.join(".libra/merge-autostash.json").exists(),
-            "stash is available without a merge lifecycle"
+            p.join(".libra/merge-autostash.json").exists(),
+            "squash holds the autostash until commit"
         );
-        let saved = run_libra_command(&["stash", "show", "-p", "stash@{0}"], p);
-        assert_cli_success(&saved, "inspect saved autostash");
-        assert!(String::from_utf8_lossy(&saved.stdout).contains("uncommitted work"));
+        assert!(
+            run_libra_command(&["stash", "list"], p).stdout.is_empty(),
+            "held autostash is not in the visible stash list"
+        );
     }
 }
 
@@ -139,10 +140,16 @@ fn merge_rename_conflict_squash_finishes_as_an_ordinary_commit() {
             }
             // Then staging the resolution and committing keeps one parent.
             assert_cli_success(&run_libra_command(&["add", "-A", "."], p), "resolve");
-            assert_cli_success(
-                &run_libra_command(&["commit", "-m", "squashed", "--no-verify"], p),
-                "commit squash",
-            );
+            let commit = run_libra_command(&["commit", "-m", "squashed", "--no-verify"], p);
+            if !commit.status.success()
+                && String::from_utf8_lossy(&commit.stderr)
+                    .contains("nothing to commit, working tree clean")
+            {
+                // A plain-content rename/delete resolution can reproduce HEAD
+                // exactly; there is nothing for a single-parent commit to add.
+                continue;
+            }
+            assert_cli_success(&commit, "commit squash");
             let commit = run_libra_command(&["cat-file", "-p", "HEAD"], p);
             assert_cli_success(&commit, "inspect commit");
             let body = String::from_utf8_lossy(&commit.stdout);

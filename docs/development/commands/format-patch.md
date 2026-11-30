@@ -14,7 +14,7 @@
 - Diff：`log::generate_diff_with_options` 为 format-patch 提供 `--histogram`、真实 `--full-index`、`-U<n>`/`--unified=<n>` 上下文行数及 `--src-prefix`/`--dst-prefix`；`--minimal` 明确复用本就无 deadline、保证 shortest edit script 的 Myers backend。Histogram 通过 `diff::rewrite_unified_diff_histogram` 复用共享 hunk renderer。
 - Config：`format.subjectPrefix`、`format.signOff`、`format.outputDirectory`、`format.suffix` 使用严格 local→global→system cascade，显式 CLI 值短路无关坏默认；`--no-signoff` 覆盖 config，`--stdout` 不读取 output-directory 默认。Signoff identity 同样严格读取 cascaded `user.name`/`user.email`，不吞 config 错误。
 - Mail/thread：外部 `--in-reply-to` 与本系列生成的 Message-ID 分离；cover letter 先回复外部 parent，各 patch 再回复 cover，避免重复 Message-ID 与双尖括号。MIME attachment boundary/closing delimiter 已由真实 `git am` 消费测试固定。
-- 输出：整套邮件先完整渲染，再创建任何文件；单文件通过 temp+rename atomic write，stdout 复用统一 BrokenPipe policy。
+- 输出：整套邮件先完整渲染，再创建任何文件；单文件通过 temp+rename atomic write，stdout 复用统一 BrokenPipe policy。`--stdout` 与 `-o`/`--output-directory` 任意顺序同用以 `LBR-CLI-002` 拒绝且不写文件；`--stdout` 的 stderr 保持为空（不打印 `<stdout>`）。
 - 互操作：`compat_format_patch_mail_roundtrip` 的 8 个 L1 场景覆盖 Libra format-patch→Git am（含 `-N` 文件名 glob）、Git format-patch→Libra am、config/CLI precedence、cover/thread、MIME、root/algorithm/full-index/prefix、upstream patch-id suppression。
 
 ## 设计方案
@@ -60,6 +60,7 @@ flowchart TD
 - 用户文档：`docs/commands/format-patch.md`。
 - Synopsis：`libra format-patch [OPTIONS] [revision-range]`。
 - 文件名与主题计数：`-n`/`-N` 不改变文件名；`-N` 抑制 commit patch 与 cover-letter Subject 的 `[PATCH n/m]` 计数，`--cover-letter` 默认保留 `[PATCH 0/N]`。计数宽度按显示的最终编号确定，并包含 `--start-number`，例如从 9 开始的两项为 `09/10`，十项系列的 cover letter 为 `00/10`。普通文件名始终带补零序号前缀；`--numbered-files` 仍使用裸序号。依赖旧版 `-N` 无前缀文件名的脚本需自行重命名。
+- 主题前缀由 `composed_subject_prefix` 统一组合：`--rfc` 默认前置 `RFC`，`--rfc=<text>` 用文本替代；文本以 `-` 开头时去掉该 `-` 并后置为 `PATCH <text>`；空 `--rfc=` 与空 `--subject-prefix=` 分别取消标记/方括号；重复 `--rfc` 以最后一个为准；cover letter 与补丁共用同一标签。
 - 公开参数包括：`[revision-range]`、`-1`、`--root`、`-o, --output-directory <DIR>`、`--stdout`、`-n, --numbered`、`-N, --no-numbered`、`--start-number <N>`、`--subject-prefix <PREFIX>`、`--cover-letter`、`--thread` / `--no-thread`、`--in-reply-to <MESSAGE_ID>`、`--to <ADDRESS>`、`--cc <ADDRESS>`、`--no-to`、`--no-cc`、`--from [<IDENT>]`、`-v, --reroll-count <N>`、`-s, --signoff`、`--no-signoff`、`--full-index`、`-U<n>`/`--unified=<n>`、`--diff-filter=<FILTER>`、`--full-diff`（无 pathspec 时 no-op）、`--minimal`、`--histogram`、`--ignore-if-in-upstream`、`--src-prefix`、`--dst-prefix`、`--no-stat`、`--keep-subject`、`--suffix <SFX>`、`--zero-commit`、`--signature <SIGNATURE>`、`--no-signature`、`--signature-file <FILE>`、`--encode-email-headers` / `--no-encode-email-headers`、`--numbered-files`、`--notes [<REF>]`、`--attach`、`--inline`。`--signature-file` 在 `execute_safe` 早期读文件并填入 `signature` 槽（与 `--signature` 互斥，trim 尾换行）；`--encode-email-headers` 经 `encode_email_header` 对含非 ASCII 的 `From` 名称与 `Subject` 做整值 RFC 2047 Q 编码（`=?UTF-8?q?...?=`），纯 ASCII 或未开启时原样输出。
 
 ## 还未实现的功能
@@ -185,3 +186,5 @@ flowchart TD
 - 2026-11-25（FPG-21 / #908）：文件名 slug 改为 Git `format_sanitized_subject`：保留大小写，仅保留 ASCII 字母数字与 `.`/`_`，连续点压缩、其它连续字符转单个 `-`，去掉首尾分隔与尾部 `.`/`-`，非 ASCII 丢弃；长度上限仍为既有实现（`FPG-40` 承接）。回归：`format_patch_test::filename_git_sanitized_slug`（AC1–AC5：Side changes #1、Mixed CASE、ALL CAPS、README..md/v1.2_x、café，均与同源 Git 文件名逐字）；`format_patch_test` 175/175、`compat_format_patch_mail_roundtrip` 15/15、`compat_format_patch_flag_surface` 通过。
 
 - 2026-11-25（FPG-40 / #910）：移除 slug 的 52 字符硬截断，改为整文件名默认 64 字节预算（含编号、slug、后缀与 `vN-` 前缀）；`--filename-max-length` 与 `format.filenameMaxLength` 按 Git 规则截断整个文件名，显式 flag 优先。回归：`format_patch_test::filename_max_length_git_parity`（AC1–AC8：100/default/64/15/25/35 与 Git 文件名逐字、配置 40 等于 CLI、`-v4` 前缀计入预算）；`format_patch_test` 176/176、`compat_format_patch_mail_roundtrip` 15/15、`compat_format_patch_flag_surface` 通过。
+
+format-patch signoff identity failures exit LBR-CLI-003.

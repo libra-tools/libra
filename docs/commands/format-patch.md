@@ -42,10 +42,10 @@ body, and series metadata.
 | `-1` | `-1` | Generate only the named commit, or `HEAD` when no revision is given | false |
 | `--root` | | Include the root commit and all reachable non-merge ancestors | false |
 | `--output-directory <DIR>` | `-o` | Write patch files into `DIR` | current directory |
-| `--stdout` | | Print all patches to stdout | false |
+| `--stdout` | | Print all patches to stdout. Cannot be combined with `-o`/`--output-directory` (either order is `LBR-CLI-002`); emits no `<stdout>` or other progress on stderr | false |
 | `--numbered` | `-n` | Add the `[PATCH n/m]` counter to commit patch Subject lines | auto (multi-patch or cover letter) |
 | `--no-numbered` | `-N` | Do not add `[PATCH n/m]` counters to commit patch or cover-letter Subject lines | off |
-| `--rfc[=<text>]` | | Prefix the subject with `RFC` (`[RFC PATCH]`); with a value, that text is used instead (`--rfc=WIP` → `[WIP PATCH]`). The value must be attached with `=` so a revision argument is never swallowed | off |
+| `--rfc[=<text>]` | | Prefix the subject with `RFC` (`[RFC PATCH]`); with a value, that text is used instead (`--rfc=WIP` → `[WIP PATCH]`). A value starting with `-` is moved after the subject prefix (`--rfc=-(WIP)` → `[PATCH (WIP)]`), and an empty value adds no marker. Repeated `--rfc` options use the last value. The value must be attached with `=` so a revision argument is never swallowed | off |
 | `--no-rfc` | | Cancel a preceding `--rfc` (last flag wins) | off |
 | `--filename-max-length <N>` | | Truncate output filenames to at most `N` bytes, counting the `0001-` prefix and the suffix; the stem may collapse to just the sequence number, matching Git's cut points | unlimited |
 | `--commit-list-format <FMT>` | | Cover-letter commit list and an implicit cover letter (unless `--no-cover-letter`). Default (or `short`/`shortlog`) is Git's author-grouped shortlog (`Name (N):` + subjects wrapped at 72 columns); `modern` renders `[i/N] subject`; any other value is a pretty-format string (optionally prefixed with `log:`) supporting `%h`, `%H`, `%s`, `%an`, `%ae`, `%n`, `%%`, and `%(count)`/`%(total)` (`%(count)` is zero-padded to the width of `%(total)` and counts from 1 regardless of `--start-number`); a literal without `%` (and without `log:`) is rejected with `'<fmt>' is not a valid format string` | `short` |
@@ -53,7 +53,7 @@ body, and series metadata.
 | `--all` (unsupported) | | Accepted only to name the gap: Libra's revision grammar has no all-refs selector; name branches explicitly (`main..topic`) | — |
 | `--no-base` | | Do not emit the `base-commit:` trailer, overriding `--base` (Libra has no `format.useAutoBase` config to reset) | off |
 | `--start-number <N>` | | Start numbering at `N` | 1 |
-| `--subject-prefix <PREFIX>` | | Use `PREFIX` instead of `PATCH` in the Subject: line | `PATCH` |
+| `--subject-prefix <PREFIX>` | | Use `PREFIX` instead of `PATCH` in the Subject: line. An empty prefix removes the empty brackets when numbering is off; cover letters and patches share the same composed label | `PATCH` |
 | `--interdiff <REV>` | | Show `Interdiff against v<n-1>:` (or `Interdiff:` without `-v`) in the cover letter, comparing `<REV>`'s tree directly with the last patch's tree. The option implies a cover letter for multi-patch series; for a single patch without a cover letter the block is placed after the patch diff and before the signature, indented by two spaces, and it is not repeated in the patch when a cover letter exists | off |
 | `--cover-from-description <MODE>` | | How `branch.<name>.description` feeds the cover letter: `default`/`message` put the whole description in the body, `subject` puts the first paragraph (joined with spaces) in `Subject:` and the rest in the body, `none` keeps the placeholders, and `auto` uses subject mode only when the formatted first paragraph is at most 100 bytes. An invalid mode is rejected even without `--cover-letter` | `default` |
 | `--cover-letter` | | Generate a cover-letter template (`0000-cover-letter<suffix>`, or `0` under `--numbered-files`). Overrides `format.coverLetter=false` | false |
@@ -248,3 +248,5 @@ stdout follows Libra's normal quiet BrokenPipe behavior.
 ## Blake3 repositories
 
 When `core.objectformat` is `blake3`, `--base` prerequisite patch-ids are BLAKE3 digests (64 hex), not the SHA-1 Git-stable combiner used for SHA-1 repositories.
+
+format-patch signoff identity failures exit LBR-CLI-003.

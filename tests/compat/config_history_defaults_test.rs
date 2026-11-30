@@ -293,6 +293,7 @@ fn no_commit_continue_replays_resolved_message() {
     let fixture = Fixture::new();
     let repo = fixture.repo("no-commit-continue");
     fixture.feature_with_commits(&repo, &["feature tip"]);
+    write_and_commit(&fixture, &repo, "main-div.txt", "div", "diverge main");
 
     fixture.success(
         &repo,
@@ -342,7 +343,7 @@ fn merge_ff_only_config_allows_fast_forwardable_squash() {
     let rejected = fixture.run(&diverged, &["merge", "--squash", "feature"]);
     assert!(!rejected.status.success());
     assert!(
-        String::from_utf8_lossy(&rejected.stderr).contains("non-fast-forward"),
+        String::from_utf8_lossy(&rejected.stderr).contains("Not possible to fast-forward"),
         "diverged squash must still be refused under merge.ff=only"
     );
 }
@@ -368,13 +369,11 @@ fn merge_cli_ff_only_combines_with_squash_and_no_commit() {
         &no_commit,
         &["merge", "--ff-only", "--no-commit", "feature"],
     );
-    fixture.success(&no_commit, &["merge", "--continue"]);
-    let parents = fixture.success(&no_commit, &["log", "-1", "--format=%P"]);
+    let head = fixture.success(&no_commit, &["rev-parse", "HEAD"]);
+    let feature = fixture.success(&no_commit, &["rev-parse", "feature"]);
     assert_eq!(
-        String::from_utf8_lossy(&parents.stdout)
-            .split_whitespace()
-            .count(),
-        2
+        head.stdout, feature.stdout,
+        "--no-commit still fast-forwards"
     );
 
     // A diverged history is refused by the merge itself, not by clap.
@@ -388,7 +387,7 @@ fn merge_cli_ff_only_combines_with_squash_and_no_commit() {
         Some(129),
         "divergence must be a merge failure, not an argument-parsing conflict"
     );
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("non-fast-forward"));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("Not possible to fast-forward"));
 }
 
 #[test]
@@ -463,7 +462,7 @@ fn history_defaults_accept_git_numeric_booleans_and_keep_only() {
     let rejected = fixture.run(&repo, &["merge", "feature"]);
     assert!(!rejected.status.success());
     assert!(
-        String::from_utf8_lossy(&rejected.stderr).contains("non-fast-forward"),
+        String::from_utf8_lossy(&rejected.stderr).contains("Not possible to fast-forward"),
         "merge.ff=only must still reject a diverged merge"
     );
 

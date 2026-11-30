@@ -104,6 +104,7 @@ impl Display for ReflogContext {
             ),
             ReflogAction::Fetch => write!(f, "fast-forward"),
             ReflogAction::Pull => write!(f, "fast-forward"),
+            ReflogAction::InitialPull => write!(f, "initial pull"),
             ReflogAction::Push => write!(f, "push"),
             ReflogAction::Rebase { state, details } => write!(f, "({state}) {details}"),
             ReflogAction::Clone { from } => write!(f, "from {from}"),
@@ -142,6 +143,8 @@ pub enum ReflogAction {
     },
     Fetch,
     Pull,
+    /// First pull into an unborn branch (`initial pull`).
+    InitialPull,
     Push,
     Clone {
         from: String,
@@ -202,7 +205,7 @@ impl ReflogAction {
             Self::Reset { .. } => ReflogActionKind::Reset,
             Self::Switch { .. } => ReflogActionKind::Switch,
             Self::Merge { .. } => ReflogActionKind::Merge,
-            Self::Pull => ReflogActionKind::Pull,
+            Self::Pull | Self::InitialPull => ReflogActionKind::Pull,
             Self::Clone { .. } => ReflogActionKind::Clone,
             Self::Branch { .. } => ReflogActionKind::Branch,
             Self::CherryPick { .. } => ReflogActionKind::CherryPick,
@@ -340,6 +343,114 @@ impl Reflog {
         .await?)
     }
 
+    /// Read all reflog entries for `ref_name` directly from a [`crate::storage::GitStore`].
+    pub async fn find_all_with_store(
+        store: &dyn crate::storage::GitStore,
+        ref_name: &str,
+    ) -> Result<Vec<Model>, ReflogError> {
+        let worktree_id = if ref_name == HEAD {
+            crate::utils::util::current_worktree_id()
+        } else {
+            None
+        };
+        let entries = store
+            .list_reflog(ref_name, worktree_id.as_deref(), None)
+            .await
+            .map_err(|err| ReflogError::Storage(err.to_string()))?;
+        Ok(entries
+            .into_iter()
+            .map(|e| Model {
+                id: e.id,
+                ref_name: e.ref_name,
+                old_oid: e.old_oid,
+                new_oid: e.new_oid,
+                committer_name: e.committer_name,
+                committer_email: e.committer_email,
+                timestamp: e.timestamp,
+                action: e.action,
+                message: e.message,
+                worktree_id: e.worktree_id,
+            })
+            .collect())
+    }
+
+    /// Read the newest reflog entry for `ref_name` from a [`crate::storage::GitStore`].
+    pub async fn find_one_with_store(
+        store: &dyn crate::storage::GitStore,
+        ref_name: &str,
+    ) -> Result<Option<Model>, ReflogError> {
+        let worktree_id = if ref_name == HEAD {
+            crate::utils::util::current_worktree_id()
+        } else {
+            None
+        };
+        let entries = store
+            .list_reflog(ref_name, worktree_id.as_deref(), Some(1))
+            .await
+            .map_err(|err| ReflogError::Storage(err.to_string()))?;
+        Ok(entries.into_iter().next().map(|e| Model {
+            id: e.id,
+            ref_name: e.ref_name,
+            old_oid: e.old_oid,
+            new_oid: e.new_oid,
+            committer_name: e.committer_name,
+            committer_email: e.committer_email,
+            timestamp: e.timestamp,
+            action: e.action,
+            message: e.message,
+            worktree_id: e.worktree_id,
+        }))
+    }
+
+    /// Read the newest switch/checkout HEAD reflog entry from a [`crate::storage::GitStore`].
+    pub async fn find_latest_navigation_with_store(
+        store: &dyn crate::storage::GitStore,
+    ) -> Result<Option<Model>, ReflogError> {
+        let entries = Self::find_all_with_store(store, HEAD).await?;
+        Ok(entries
+            .into_iter()
+            .find(|e| e.action == "switch" || e.action == "checkout"))
+    }
+
+    /// Build a [`crate::storage::ReflogWrite`] from `context` for atomic commit
+    /// alongside [`crate::storage::GitStore::update_ref_cas`].
+    pub async fn build_reflog_write_with_store(
+        cfg_store: &dyn crate::storage::ConfigStore,
+        context: &ReflogContext,
+        ref_to_log: &str,
+    ) -> crate::storage::ReflogWrite {
+        let name = cfg_store
+            .get("user.name")
+            .await
+            .ok()
+            .flatten()
+            .map(|e| e.value)
+            .unwrap_or_else(|| "mega".to_string());
+        let email = cfg_store
+            .get("user.email")
+            .await
+            .ok()
+            .flatten()
+            .map(|e| e.value)
+            .unwrap_or_else(|| "admin@mega.org".to_string());
+        let worktree_id = if ref_to_log == HEAD {
+            crate::utils::util::current_worktree_id()
+        } else {
+            None
+        };
+        crate::storage::ReflogWrite {
+            ref_name: ref_to_log.to_string(),
+            old_oid: context.old_oid.clone(),
+            new_oid: context.new_oid.clone(),
+            timestamp: timestamp_seconds(),
+            committer_name: name,
+            committer_email: email,
+            action: context.action.kind().to_string(),
+            message: context.to_string(),
+            worktree_id,
+        }
+    }
+
     /// lore.md 2.1: scope a HEAD-reflog query to the current worktree (branch
     /// reflogs are shared, unscoped).
     fn scope_head(
@@ -421,37 +532,46 @@ where
     ) -> Pin<Box<dyn Future<Output = Result<(), DbErr>> + Send + 'b>>,
     F: Send + 'static,
 {
-    // §C.4.2: the reflog entry and the ref move it describes must land in the
-    // database of the worktree this INVOCATION is acting on — the ambient
-    // connection follows the cwd, so a moved cwd would record the move in
-    // another repository's log (or fail to find the row it just wrote).
-    let db = crate::internal::worktree_scope::request_db()
-        .await
-        .map_err(|error| {
-            ReflogError::Storage(format!(
-                "cannot open the repository database for this reflog write: {error}"
-            ))
-        })?;
-    // The caller's `operation` almost always READS before it writes (resolve
-    // the branch, read HEAD, then move them), and a deferred transaction that
-    // upgrades read→write gets `SQLITE_BUSY` immediately, without the busy
-    // timeout — so a second worktree writing its own refs at the same moment
-    // failed this one outright instead of queueing. Take the write lock up
-    // front; see `db::begin_write_transaction`.
-    let txn = crate::internal::db::begin_write_transaction(&db)
-        .await
-        .map_err(ReflogError::from)?;
-    let result = async {
-        operation(&txn).await.map_err(ReflogError::from)?;
-        Reflog::insert(&txn, context, insert_ref).await?;
-        Ok::<_, ReflogError>(())
-    }
-    .await;
-    match result {
-        Ok(()) => txn.commit().await.map_err(ReflogError::from),
-        Err(err) => {
-            let _ = txn.rollback().await;
-            Err(err)
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| ReflogError::Storage(error.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Redb => Err(ReflogError::Storage(
+            "with_reflog requires a SQLite backend; use GitStore::update_ref_cas with ReflogWrite on redb repositories".to_string(),
+        )),
+        crate::storage::StorageBackendKind::Sqlite => {
+            // §C.4.2: the reflog entry and the ref move it describes must land in the
+            // database of the worktree this INVOCATION is acting on — the ambient
+            // connection follows the cwd, so a moved cwd would record the move in
+            // another repository's log (or fail to find the row it just wrote).
+            let db = crate::internal::worktree_scope::request_db()
+                .await
+                .map_err(|error| {
+                    ReflogError::Storage(format!(
+                        "cannot open the repository database for this reflog write: {error}"
+                    ))
+                })?;
+            // The caller's `operation` almost always READS before it writes (resolve
+            // the branch, read HEAD, then move them), and a deferred transaction that
+            // upgrades read→write gets `SQLITE_BUSY` immediately, without the busy
+            // timeout — so a second worktree writing its own refs at the same moment
+            // failed this one outright instead of queueing. Take the write lock up
+            // front; see `db::begin_write_transaction`.
+            let txn = crate::internal::db::begin_write_transaction(&db)
+                .await
+                .map_err(ReflogError::from)?;
+            let result = async {
+                operation(&txn).await.map_err(ReflogError::from)?;
+                Reflog::insert(&txn, context, insert_ref).await?;
+                Ok::<_, ReflogError>(())
+            }
+            .await;
+            match result {
+                Ok(()) => txn.commit().await.map_err(ReflogError::from),
+                Err(err) => {
+                    let _ = txn.rollback().await;
+                    Err(err)
+                }
+            }
         }
     }
 }
@@ -881,7 +1001,7 @@ pub async fn expire_reflog<C, LP, LC>(
     is_commit: LC,
 ) -> Result<ExpireResult, ReflogError>
 where
-    C: TransactionTrait<Transaction = sea_orm::DatabaseTransaction>,
+    C: ConnectionTrait + TransactionTrait<Transaction = sea_orm::DatabaseTransaction>,
     LP: FnMut(&str) -> Option<Vec<String>> + Send + 'static,
     LC: Fn(&str) -> bool + Send + 'static,
 {

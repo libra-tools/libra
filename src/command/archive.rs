@@ -73,7 +73,7 @@ impl ArchiveFormat {
     }
 
     fn list_supported() -> &'static str {
-        "tar\ntar.gz\ntar.bz2\nzip\n"
+        "tar\ntar.gz\ntgz\ntar.bz2\ntbz2\ntbz\nzip\n"
     }
 }
 
@@ -117,6 +117,24 @@ pub struct ArchiveArgs {
     /// Repeatable; added files are not subject to the `<path>` pathspec filter.
     #[arg(long = "add-file", value_name = "FILE", action = clap::ArgAction::Append)]
     pub add_file: Vec<String>,
+
+    /// Add an inline `<path>:<content>` file without touching the working tree
+    /// (repeatable; same path-safety rules as `--add-file`).
+    #[arg(long = "add-virtual-file", value_name = "PATH:CONTENT", action = clap::ArgAction::Append)]
+    pub add_virtual_file: Vec<String>,
+
+    /// Use the working tree's root attribute files instead of the archived
+    /// tree when evaluating `export-ignore`.
+    #[arg(long = "worktree-attributes")]
+    pub worktree_attributes: bool,
+
+    /// Unsupported Git remote-archive transport (stable diagnostic).
+    #[arg(long = "remote", value_name = "REPO")]
+    pub remote: Option<String>,
+
+    /// Unsupported Git remote-archive command (stable diagnostic).
+    #[arg(long = "exec", value_name = "CMD")]
+    pub exec: Option<String>,
 
     /// Compression level 0-9 for the compressed formats (`tar.gz`, `tar.bz2`,
     /// `zip`); ignored for plain `tar`. Git exposes this as `-0`..`-9`, which
@@ -178,6 +196,13 @@ fn collect_tree_entries(
         let path = base.join(validate_tree_entry_name(&item.name)?);
         match item.mode {
             TreeItemMode::Tree => {
+                if !path.as_os_str().is_empty() {
+                    entries.push(ArchiveEntry {
+                        path: path.clone(),
+                        source: ArchiveSource::Inline(Vec::new()),
+                        mode: TreeItemMode::Tree,
+                    });
+                }
                 let sub_tree: Tree = load_object(&item.id).map_err(|error| {
                     CliError::fatal(format!(
                         "failed to load subtree '{}' at '{}': {error}",
@@ -203,9 +228,66 @@ fn collect_tree_entries(
     Ok(())
 }
 
+fn collect_worktree_attribute_sources() -> Result<Vec<TreeAttributeSource>, CliError> {
+    let root = util::try_working_dir()
+        .map_err(|error| CliError::fatal(format!("cannot locate the working tree: {error}")))?;
+    let mut sources = Vec::new();
+    for name in [
+        tree_attributes::GIT_ATTRIBUTES_FILE,
+        tree_attributes::LIBRA_ATTRIBUTES_FILE,
+    ] {
+        let path = root.join(name);
+        if !path.exists() {
+            continue;
+        }
+        let contents = std::fs::read(&path).map_err(|error| {
+            CliError::fatal(format!(
+                "failed to read worktree attributes '{}': {error}",
+                path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        sources.push(TreeAttributeSource {
+            path: PathBuf::from(name),
+            contents,
+        });
+    }
+    Ok(sources)
+}
+
+/// Parse `--add-virtual-file=<path>:<content>` into an inline archive entry.
+fn build_add_virtual_entry(spec: &str) -> Result<ArchiveEntry, CliError> {
+    let (path, content) = spec.split_once(':').ok_or_else(|| {
+        CliError::command_usage(format!(
+            "invalid --add-virtual-file '{spec}': expected <path>:<content>"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+    let path = PathBuf::from(path);
+    let unsafe_path = path.as_os_str().is_empty()
+        || path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            ) || component.as_os_str() == ".libra"
+        });
+    if unsafe_path {
+        return Err(CliError::command_usage(format!(
+            "unsafe --add-virtual-file path '{}'",
+            path.display()
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    Ok(ArchiveEntry {
+        path,
+        source: ArchiveSource::Inline(content.as_bytes().to_vec()),
+        mode: TreeItemMode::Blob,
+    })
+}
+
 fn entry_has_archive_metadata(entry: &ArchiveEntry) -> bool {
-    !entry.path.as_os_str().is_empty()
-        && !matches!(entry.mode, TreeItemMode::Tree | TreeItemMode::Commit)
+    !entry.path.as_os_str().is_empty() && !matches!(entry.mode, TreeItemMode::Commit)
 }
 
 /// Read an entry's bytes — from its blob (tracked) or its inline buffer (an
@@ -456,6 +538,7 @@ fn tar_entry_mode(mode: &TreeItemMode) -> u32 {
 fn tar_entry_type(mode: &TreeItemMode) -> tar::EntryType {
     match mode {
         TreeItemMode::Link => tar::EntryType::Symlink,
+        TreeItemMode::Tree => tar::EntryType::Directory,
         _ => tar::EntryType::Regular,
     }
 }
@@ -511,11 +594,16 @@ fn write_tar_archive<W: Write>(
         let entry_type = tar_entry_type(&entry.mode);
 
         let mut header = tar::Header::new_gnu();
-        header.set_size(if entry_type == tar::EntryType::Symlink {
-            0
-        } else {
-            data.len() as u64
-        });
+        header.set_size(
+            if matches!(
+                entry_type,
+                tar::EntryType::Symlink | tar::EntryType::Directory
+            ) {
+                0
+            } else {
+                data.len() as u64
+            },
+        );
         header.set_mode(mode);
         header.set_mtime(mtime.max(0) as u64);
         header.set_entry_type(entry_type);
@@ -663,6 +751,18 @@ fn write_zip_archive<W: Write + Seek>(
             .to_string();
         let data = load_entry_content(entry)?;
 
+        if entry.mode == TreeItemMode::Tree {
+            archive
+                .add_directory(path.trim_end_matches('/'), options)
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to add directory '{}': {error}",
+                        archive_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
+            continue;
+        }
         if entry.mode == TreeItemMode::Link {
             let symlink_options = zip::write::FileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored)
@@ -827,13 +927,24 @@ pub async fn execute_safe(args: ArchiveArgs, _output: &OutputConfig) -> CliResul
         return Ok(());
     }
 
+    if args.remote.is_some() || args.exec.is_some() {
+        return Err(
+            CliError::fatal("--remote/--exec archive transports are not supported")
+                .with_stable_code(StableErrorCode::Unsupported)
+                .with_hint("fetch the commit locally and run 'libra archive <tree-ish>'"),
+        );
+    }
     let format = ArchiveFormat::parse_strict(&resolve_format(&args)).map_err(|message| {
         CliError::command_usage(message).with_stable_code(StableErrorCode::CliInvalidArguments)
     })?;
     let prefix = validate_prefix(args.prefix.as_deref())?;
     let treeish = args.treeish.as_deref().unwrap_or("HEAD");
     let (resolved_entries, committer_time) = resolve_entries(treeish).await?;
-    let attribute_sources = collect_tree_attribute_sources(&resolved_entries)?;
+    let attribute_sources = if args.worktree_attributes {
+        collect_worktree_attribute_sources()?
+    } else {
+        collect_tree_attribute_sources(&resolved_entries)?
+    };
     let export_ignore = ExportIgnoreMatcher::from_sources(&attribute_sources);
     let entries = filter_entries_by_pathspecs(resolved_entries, &args.paths)?;
     let mut entries = filter_export_ignored_entries(entries, &export_ignore);
@@ -854,6 +965,9 @@ pub async fn execute_safe(args: ArchiveArgs, _output: &OutputConfig) -> CliResul
     // instead of — tracked tree content.
     for spec in &args.add_file {
         entries.push(build_add_file_entry(spec)?);
+    }
+    for spec in &args.add_virtual_file {
+        entries.push(build_add_virtual_entry(spec)?);
     }
 
     if entries.is_empty() {

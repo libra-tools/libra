@@ -239,4 +239,4 @@ Git 将引用存储为单独文件（`refs/heads/main`），并最终将它们�
 | `--exists` 目标不存在 | `LBR-CLI-003` | 2 |
 | `--exclude-existing` 与 `--verify` / `--exists` 组合 | `LBR-CLI-002` | 129 |
 | 无法读取引用 | `LBR-IO-001` | 128 |
-| 存储的分支/标签数据损坏 | `LBR-REPO-002` | 128 |
+| 存储的分支/标签数据损坏（含缓存的 remote HEAD） | `LBR-REPO-002` | 128 |

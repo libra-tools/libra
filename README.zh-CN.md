@@ -54,13 +54,26 @@ reasoning typed turn，普通 v1 字节保持不变。中断的旧动作先结�
 ### 安装
 
 ```bash
-# macOS（Apple Silicon）/ Linux（amd64、arm64，推荐）
+# macOS（Apple Silicon）/ Linux（amd64、arm64，推荐；默认 stable / SQLite）
 # Intel macOS 无预编译二进制，请按下方步骤从源码构建。
 # 安装器先验证 Ed25519 签名的 release manifest 及二进制 sha256/size 再安装；
 # 信任模型见 docs/installation.zh-CN.md。
 curl -fsSL https://download.libra.tools/install.sh | sh
 
-# Homebrew（macOS）
+# Beta 通道（默认 Redb 存储引擎；无条件强制 Ed25519 验签，不回退未验签路径，并自动持久化 upgrade.channel=beta）
+curl -fsSL https://download.libra.tools/install.sh | sh -s -- --channel beta
+# 或通过环境变量：curl -fsSL https://download.libra.tools/install.sh | LIBRA_CHANNEL=beta sh
+
+# Windows（PowerShell）— 默认 stable 或指定 beta
+# irm https://download.libra.tools/install.ps1 | iex
+# & ([scriptblock]::Create((irm https://download.libra.tools/install.ps1))) -Channel beta
+# 或通过环境变量：$env:LIBRA_CHANNEL="beta"; irm https://download.libra.tools/install.ps1 | iex
+
+# 跨通道切换（降级目标须显式加 --allow-downgrade；从 beta 切回 stable 后已有 Redb 仓库请运行 libra-migrate --to sqlite）
+# libra upgrade --channel beta
+# libra upgrade --channel stable
+
+# Homebrew（macOS / Linux，追踪 stable / SQLite）
 brew install libra-tools/libra/libra
 
 # 从源码编译（需要 Rust）

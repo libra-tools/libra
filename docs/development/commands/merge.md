@@ -287,3 +287,53 @@ single conflict-label helper
 
 
 **`clone --separate-git-dir` 指针布局（2026-11-20，CL-28）：** `.libra` 为 `gitdir:` 指针文件时，`src/cli.rs::command_preflight` 在分发前以 `LBR-UNSUPPORTED-001` 默认拒绝本命令，因此不会写错目录；放行名单与逐变体判定见 `docs/development/commands/_compatibility.md` 的「指针布局：命令放行清单」。
+
+initial pull into an unborn branch records initial pull.
+
+merge and pull ff-only print git's diverging advice.
+
+merge --no-commit still fast-forwards.
+
+merge combines --strategy with --strategy-option.
+
+merge rejects squash with no-ff and allows squash ff-only.
+
+merge --continue applies and clears a held MERGE_AUTOSTASH.
+
+Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+
+嵌套 rename 冲突被外层 add/add 包裹时，外层标记保持 7、嵌套保持 8；虚拟祖先的 Temporary 标记仍按深度加宽。
+
+`--no-commit` 仍拒绝已暂存修改（列出路径）。
+
+二进制 1to2 回退：输出 `Cannot merge binary files`，两个目标记录各自一侧 blob。
+
+modify/delete / rename/delete 冲突工作树保留存活一侧内容（无冲突标记），阶段仍为 1+2/3。
+
+`--commit` 与 `branch.<name>.mergeOptions` 的 commit/no-commit/squash 已接入；squash+commit 在配置合并后按 Git 文案拒绝。
+
+`--into-name` 与 `merge.suppressDest`（多值 glob、空值清空、默认 main/master）已接入默认消息。
+
+octopus 默认消息使用 Git 列举格式，并接入 `--into-name`/`merge.suppressDest`。
+
+clean/conflict squash 保留 held autostash sidecar，由后续 commit 应用；FF squash 立即应用。
+
+外部策略名先白名单与 PATH 查找：非法名/未找到/找到但本版不支持分别诊断。
+
+多个 -s 含外部策略时在目标解析前拒绝；未找到仍先报 Could not find。
+
+1to2 源路径保留 stage 1（不再以删除代替），目标记录合并结果；dry-run 预览不新增源冲突项。
+
+多策略链在 dirty/untracked 未处理时继续下一个策略；全部未处理输出 No merge strategy handled 并退出 2。
+
+普通 rename 内容冲突按侧附加 `branch:path` 标签；同路径冲突不变。
+
+SQUASH_MSG 使用 Git medium 提交块（作者日期）与冲突注释段。
+
+单个外部策略执行契约：Git argv、worktree cwd、释放 operation lease、索引写树建双父提交；失败回滚。
+
+外部策略退出码：1 保留索引并记录 external_strategy；2 回滚并退出 2。
+
+rename/rename D/F：目标移入 unique_path，报告 file/directory，原目录空文件保留。
+
+SQUASH_MSG 冲突段使用 core.commentChar（单字符，默认 #）。

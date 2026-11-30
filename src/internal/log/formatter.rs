@@ -707,6 +707,28 @@ fn format_fixed_signature_date(timestamp: i64, timezone: &str, mode: &str) -> St
 
 /// Timezone-aware rendering for `%ad`/`%cd`: Git renders the commit's own
 /// signature timezone, including `--date=human`.
+pub(crate) fn medium_commit_block(commit: &Commit) -> String {
+    let mut out = format!("commit {}\n", commit.id);
+    out.push_str(&format!(
+        "Author: {} <{}>\n",
+        commit.author.name.trim(),
+        commit.author.email.trim()
+    ));
+    out.push_str(&format!(
+        "Date:   {}\n\n",
+        format_timestamp_with_timezone(
+            commit.author.timestamp as i64,
+            &commit.author.timezone,
+            "format:%a %b %e %H:%M:%S %Y %z",
+        )
+    ));
+    let (message, _) = parse_commit_msg(&commit.message);
+    for line in message.lines() {
+        out.push_str(&format!("    {line}\n"));
+    }
+    out
+}
+
 fn format_timestamp_with_timezone(timestamp: i64, timezone: &str, mode: &str) -> String {
     let Some(utc) = DateTime::<Utc>::from_timestamp(timestamp, 0) else {
         return timestamp.to_string();

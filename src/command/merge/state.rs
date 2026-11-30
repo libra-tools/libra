@@ -79,6 +79,10 @@ pub(crate) struct MergeState {
     /// `None` is the default three-way strategy and keeps old state compatible.
     #[serde(default)]
     pub strategy: Option<MergeStrategy>,
+    /// External strategy name for a strategy-owned pending merge. `strategy`
+    /// remains `None` so the built-in enum never gains an external value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_strategy: Option<String>,
     /// Replayed by `--restart` so a conflicted merge with a virtual empty base
     /// does not turn into an unrelated-history rejection after restoration.
     #[serde(default)]

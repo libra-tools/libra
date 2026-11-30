@@ -319,7 +319,7 @@ fn merge_message_options_continue_replays_file_message_and_allows_edit() {
     );
     assert_eq!(
         conflict.status.code(),
-        Some(128),
+        Some(1),
         "merge must stop on conflict"
     );
     fs::write(path.join("shared.txt"), "resolved\n").expect("write conflict resolution");
@@ -354,7 +354,7 @@ fn merge_message_options_continue_accepts_a_file_override() {
     let path = repo.path();
     assert_eq!(
         run_libra_command(&["merge", "feature"], path).status.code(),
-        Some(128),
+        Some(1),
         "merge must stop on conflict"
     );
     fs::write(path.join("shared.txt"), "resolved\n").expect("write conflict resolution");

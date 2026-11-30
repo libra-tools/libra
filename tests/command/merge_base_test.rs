@@ -303,7 +303,7 @@ fn merge_base_multiple_query_modes() {
     );
 
     // `--fork-point <commit> <ref>` resolves through `ref`'s reflog.
-    let fork = run_libra_command(&["merge-base", "--fork-point", "HEAD", "main"], root);
+    let fork = run_libra_command(&["merge-base", "--fork-point", "main", "HEAD"], root);
     assert!(
         fork.status.success(),
         "--fork-point failed: {}",
@@ -315,14 +315,34 @@ fn merge_base_multiple_query_modes() {
     );
     assert!(!parent.is_empty());
 
-    // The modes are mutually exclusive.
-    let conflict = run_libra_command(
+    // `--all` composes with `--octopus` (Git's M1), while other modes stay
+    // mutually exclusive.
+    let octopus_all = run_libra_command(
         &["merge-base", "--octopus", "--all", "HEAD", "HEAD~1"],
+        root,
+    );
+    assert!(
+        octopus_all.status.success(),
+        "--all --octopus failed: {}",
+        String::from_utf8_lossy(&octopus_all.stderr)
+    );
+    let conflict = run_libra_command(
+        &["merge-base", "--octopus", "--is-ancestor", "HEAD", "HEAD~1"],
         root,
     );
     assert_eq!(
         conflict.status.code(),
         Some(129),
         "mutually exclusive modes"
+    );
+
+    // A missing reflog is not an error: Git prints nothing and exits 1.
+    let empty_fork =
+        run_libra_command(&["merge-base", "--fork-point", "missing-ref", "HEAD"], root);
+    assert_eq!(empty_fork.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&empty_fork.stdout)
+            .trim()
+            .is_empty()
     );
 }

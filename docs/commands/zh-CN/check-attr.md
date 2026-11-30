@@ -88,4 +88,4 @@ libra check-attr --json filter a.bin
 | 全部属性 | `libra check-attr --all a.bin` | `git check-attr --all a.bin` |
 | 从 stdin | `libra check-attr filter --stdin` | `git check-attr filter --stdin` |
 
-Libra 读取 `filter`、`diff`、`export-ignore` 等属性，但不运行 smudge/clean filter。Git 的 `--cached`、`--source` 与 attributes 宏展开尚未公开。
+Libra 读取 `filter`、`diff`、`export-ignore` 等属性，但不运行 smudge/clean filter。`--cached` 从索引读取属性文件，`--source=<tree>` 从树读取（两者互斥）；attributes 宏展开已支持。

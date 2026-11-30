@@ -23,10 +23,12 @@
 
 use super::{
     manifest::{
-        ManifestError, ReleaseVersion, VerifiedArtifact, VerifiedManifest, verify_envelope_bytes,
+        ManifestError, ReleaseVersion, VerifiedArtifact, VerifiedManifest,
+        verify_envelope_bytes_for_channel,
     },
     marker::{InstallMarker, OFFICIAL_INSTALL_SOURCE},
     platform::{Platform, PlatformSupport},
+    settings::UpgradeChannel,
     state::{StateRejection, UpgradeState, evaluate_manifest},
 };
 
@@ -43,11 +45,19 @@ pub enum SkipReason {
     /// The manifest revokes its own version; it must never be installed
     /// (§A.6), even from cache/retry.
     RevokedTarget(ReleaseVersion),
-    /// The manifest version is not newer than what is installed (§A.6:
-    /// `manifest.version > installed_target_version`).
+    /// The manifest version is not newer than what is installed on the same
+    /// channel (§A.6: `manifest.version > installed_target_version`).
     NotNewer {
         manifest: ReleaseVersion,
         installed: ReleaseVersion,
+    },
+    /// A cross-channel switch offered a version older than what is installed
+    /// and explicit downgrade (`allow_downgrade`) was not enabled (ADR-CH-04).
+    CrossChannelDowngradeBlocked {
+        manifest: ReleaseVersion,
+        installed: ReleaseVersion,
+        target_channel: UpgradeChannel,
+        installed_channel: UpgradeChannel,
     },
 }
 
@@ -67,6 +77,7 @@ pub enum UpgradeDecision {
 /// A fully-decided install: everything needed to download, verify and commit.
 #[derive(Debug, Clone)]
 pub struct InstallPlan {
+    pub channel: UpgradeChannel,
     pub version: ReleaseVersion,
     pub artifact: VerifiedArtifact,
     /// Marker to write on commit (installed_at is filled by the caller at
@@ -106,6 +117,14 @@ pub struct DecisionContext<'a> {
     pub installed_version: ReleaseVersion,
     /// Timestamp to stamp into the marker.
     pub installed_at_rfc3339: &'a str,
+    /// Expected release channel to bind during manifest verification.
+    pub expected_channel: UpgradeChannel,
+    /// Release channel of the currently installed binary.
+    pub installed_channel: UpgradeChannel,
+    /// Whether an explicit cross-channel switch is allowed to install a
+    /// version older than `installed_version` (ADR-CH-04; always `false` in
+    /// background auto-upgrade).
+    pub allow_downgrade: bool,
 }
 
 /// Pure decision: verify → anti-rollback → policy → artifact selection.
@@ -121,6 +140,8 @@ pub fn decide_from_envelope(
         accepted.effective_now,
         ctx.platform,
         ctx.installed_version,
+        ctx.installed_channel,
+        ctx.allow_downgrade,
         ctx.installed_at_rfc3339,
     ))
 }
@@ -141,10 +162,11 @@ fn verify_envelope_for_persisted_floor(
         .copied()
         .filter(|key| key.generation >= ctx.state.generation_floor)
         .collect();
-    match verify_envelope_bytes(envelope_bytes, &eligible_trust) {
+    match verify_envelope_bytes_for_channel(envelope_bytes, &eligible_trust, ctx.expected_channel) {
         Ok(manifest) => Ok(manifest),
         Err(ManifestError::NoTrustedSignature) => {
-            match verify_envelope_bytes(envelope_bytes, ctx.trust) {
+            match verify_envelope_bytes_for_channel(envelope_bytes, ctx.trust, ctx.expected_channel)
+            {
                 Ok(manifest) => {
                     let signer = ctx
                         .trust
@@ -183,12 +205,15 @@ fn verify_envelope_for_persisted_floor(
 
 /// The policy + selection step, split out so it is testable against a
 /// hand-built [`VerifiedManifest`] without re-deriving signatures.
+#[allow(clippy::too_many_arguments)]
 pub fn decide_after_verification(
     manifest: &VerifiedManifest,
     new_state: UpgradeState,
     effective_now: i64,
     platform: Option<Platform>,
     installed_version: ReleaseVersion,
+    installed_channel: UpgradeChannel,
+    allow_downgrade: bool,
     installed_at_rfc3339: &str,
 ) -> UpgradeDecision {
     // Platform gate first: unsupported/absent platforms never download.
@@ -217,12 +242,28 @@ pub fn decide_after_verification(
             new_state,
         };
     }
-    // Only install something strictly newer than what is running.
-    if manifest.version <= installed_version {
+    // Version & channel gate (ADR-CH-04):
+    // - Same channel: strictly newer only (`manifest.version > installed_version`).
+    // - Cross channel: `manifest.version >= installed_version` is allowed;
+    //   a lower version requires explicit `allow_downgrade == true` (otherwise
+    //   fail-closed).
+    if manifest.channel == installed_channel {
+        if manifest.version <= installed_version {
+            return UpgradeDecision::Skip {
+                reason: SkipReason::NotNewer {
+                    manifest: manifest.version,
+                    installed: installed_version,
+                },
+                new_state,
+            };
+        }
+    } else if manifest.version < installed_version && !allow_downgrade {
         return UpgradeDecision::Skip {
-            reason: SkipReason::NotNewer {
+            reason: SkipReason::CrossChannelDowngradeBlocked {
                 manifest: manifest.version,
                 installed: installed_version,
+                target_channel: manifest.channel,
+                installed_channel,
             },
             new_state,
         };
@@ -245,8 +286,10 @@ pub fn decide_after_verification(
         sha256: artifact.sha256.clone(),
         size: artifact.size,
         manifest_key_id: manifest.signer_key_id.clone(),
+        channel: Some(manifest.channel),
     };
     UpgradeDecision::Install(Box::new(InstallPlan {
+        channel: manifest.channel,
         version: manifest.version,
         artifact,
         marker,
@@ -257,14 +300,25 @@ pub fn decide_after_verification(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::internal::upgrade::manifest::VerifiedManifest;
+    use base64::Engine as _;
 
-    fn manifest(version: &str, paused: bool, revoked: &[&str]) -> VerifiedManifest {
+    use super::*;
+    use crate::internal::upgrade::{
+        manifest::{SIGNATURE_DOMAIN_PREFIX, VerifiedManifest},
+        trusted_keys::TrustedKey,
+    };
+
+    fn manifest_for(
+        channel: UpgradeChannel,
+        version: &str,
+        paused: bool,
+        revoked: &[&str],
+    ) -> VerifiedManifest {
         let published_at = 1_000_000;
         VerifiedManifest {
             payload_digest: [3u8; 32],
             signer_key_id: "test-key-1".into(),
+            channel,
             version: ReleaseVersion::parse(version).expect("test fixture operation should succeed"),
             version_raw: version.into(),
             control_revision: 5,
@@ -280,9 +334,14 @@ mod tests {
                 .iter()
                 .map(|p| VerifiedArtifact {
                     platform: *p,
-                    url: format!(
-                        "https://download.libra.tools/libra/releases/v{version}/libra-{p}"
-                    ),
+                    url: match channel {
+                        UpgradeChannel::Stable => format!(
+                            "https://download.libra.tools/libra/releases/v{version}/libra-{p}"
+                        ),
+                        UpgradeChannel::Beta => format!(
+                            "https://download.libra.tools/libra/releases/beta/v{version}/libra-{p}"
+                        ),
+                    },
                     sha256: "a".repeat(64),
                     size: 4096,
                 })
@@ -290,10 +349,16 @@ mod tests {
         }
     }
 
-    fn decide(
+    fn manifest(version: &str, paused: bool, revoked: &[&str]) -> VerifiedManifest {
+        manifest_for(UpgradeChannel::Stable, version, paused, revoked)
+    }
+
+    fn decide_with(
         m: &VerifiedManifest,
         platform: Option<Platform>,
         installed: &str,
+        installed_channel: UpgradeChannel,
+        allow_downgrade: bool,
     ) -> UpgradeDecision {
         decide_after_verification(
             m,
@@ -304,8 +369,82 @@ mod tests {
             m.published_at,
             platform,
             ReleaseVersion::parse(installed).expect("test fixture operation should succeed"),
+            installed_channel,
+            allow_downgrade,
             "2026-07-17T00:00:00Z",
         )
+    }
+
+    fn decide(
+        m: &VerifiedManifest,
+        platform: Option<Platform>,
+        installed: &str,
+    ) -> UpgradeDecision {
+        decide_with(m, platform, installed, m.channel, false)
+    }
+
+    fn signed_envelope_for_channel(
+        channel: UpgradeChannel,
+        version: &str,
+        control_revision: u64,
+        min_key_generation: u32,
+        sha_char: &str,
+    ) -> (Vec<u8>, Vec<TrustedKey>) {
+        use ring::signature::KeyPair as _;
+        let kp =
+            ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).expect("test keypair");
+        let pk: [u8; 32] = kp.public_key().as_ref().try_into().expect("32-byte pubkey");
+        let trust = vec![TrustedKey {
+            key_id: "test-key-1",
+            ed25519_pubkey: pk,
+            not_before: 0,
+            not_after: 4_102_444_800,
+            generation: min_key_generation.max(1),
+        }];
+        let artifacts: Vec<_> = Platform::RELEASE_MATRIX
+            .iter()
+            .map(|p| {
+                let url = match channel {
+                    UpgradeChannel::Stable => {
+                        format!("https://download.libra.tools/libra/releases/v{version}/libra-{p}")
+                    }
+                    UpgradeChannel::Beta => format!(
+                        "https://download.libra.tools/libra/releases/beta/v{version}/libra-{p}"
+                    ),
+                };
+                serde_json::json!({
+                    "platform": p.as_str(),
+                    "url": url,
+                    "sha256": sha_char.repeat(64),
+                    "size": 4096,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "channel": channel.as_str(),
+            "version": version,
+            "control_revision": control_revision,
+            "published_at": "2026-07-01T00:00:00Z",
+            "expires_at": "2026-09-29T00:00:00Z",
+            "min_key_generation": min_key_generation,
+            "paused": false,
+            "revoked_versions": [],
+            "artifacts": artifacts,
+        });
+        let payload_bytes = serde_json::to_vec(&payload).expect("serialize payload");
+        let mut msg = SIGNATURE_DOMAIN_PREFIX.to_vec();
+        msg.extend_from_slice(&payload_bytes);
+        let sig = kp.sign(&msg);
+        let env = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "payload": base64::engine::general_purpose::STANDARD.encode(&payload_bytes),
+            "signatures": [{
+                "key_id": "test-key-1",
+                "signature": base64::engine::general_purpose::STANDARD.encode(sig.as_ref()),
+            }],
+        }))
+        .expect("serialize envelope");
+        (env, trust)
     }
 
     #[test]
@@ -315,12 +454,14 @@ mod tests {
         let UpgradeDecision::Install(plan) = decision else {
             panic!("expected install, got {decision:?}");
         };
+        assert_eq!(plan.channel, UpgradeChannel::Stable);
         assert_eq!(plan.version, ReleaseVersion(2, 0, 0));
         assert_eq!(plan.artifact.platform, Platform::DarwinArm64);
         assert_eq!(plan.marker.install_source, OFFICIAL_INSTALL_SOURCE);
         assert_eq!(plan.marker.version, "2.0.0");
         assert_eq!(plan.marker.platform, "darwin-arm64");
         assert_eq!(plan.marker.manifest_key_id, "test-key-1");
+        assert_eq!(plan.marker.channel, Some(UpgradeChannel::Stable));
     }
 
     #[test]
@@ -376,13 +517,183 @@ mod tests {
     fn same_or_older_version_is_not_newer() {
         let m = manifest("2.0.0", false, &[]);
         for installed in ["2.0.0", "2.1.0"] {
-            let UpgradeDecision::Skip { reason, new_state } =
-                decide(&m, Some(Platform::LinuxAmd64), installed)
-            else {
-                panic!("a non-newer manifest must not produce an install plan");
-            };
-            assert!(matches!(reason, SkipReason::NotNewer { .. }));
-            assert_eq!(new_state.generation_floor, 1);
+            for allow_downgrade in [false, true] {
+                let UpgradeDecision::Skip { reason, new_state } = decide_with(
+                    &m,
+                    Some(Platform::LinuxAmd64),
+                    installed,
+                    UpgradeChannel::Stable,
+                    allow_downgrade,
+                ) else {
+                    panic!(
+                        "same-channel non-newer manifest must not install (allow_downgrade={allow_downgrade})"
+                    );
+                };
+                assert!(matches!(reason, SkipReason::NotNewer { .. }));
+                assert_eq!(new_state.generation_floor, 1);
+            }
         }
+    }
+
+    #[test]
+    fn cross_channel_allows_same_and_newer_versions_and_stamps_target_channel() {
+        for (installed_ch, target_ch) in [
+            (UpgradeChannel::Stable, UpgradeChannel::Beta),
+            (UpgradeChannel::Beta, UpgradeChannel::Stable),
+        ] {
+            for (installed_ver, target_ver) in [("2.0.0", "2.0.0"), ("2.0.0", "2.1.0")] {
+                let m = manifest_for(target_ch, target_ver, false, &[]);
+                let decision = decide_with(
+                    &m,
+                    Some(Platform::LinuxAmd64),
+                    installed_ver,
+                    installed_ch,
+                    false,
+                );
+                let UpgradeDecision::Install(plan) = decision else {
+                    panic!(
+                        "cross-channel {installed_ch} v{installed_ver} -> {target_ch} v{target_ver} must install, got {decision:?}"
+                    );
+                };
+                assert_eq!(plan.channel, target_ch);
+                assert_eq!(plan.marker.channel, Some(target_ch));
+                assert_eq!(plan.version, ReleaseVersion::parse(target_ver).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn cross_channel_downgrade_is_blocked_unless_explicitly_allowed() {
+        let beta_older = manifest_for(UpgradeChannel::Beta, "1.9.0", false, &[]);
+        // Default (allow_downgrade == false): fail-closed reject while preserving verified state.
+        let blocked = decide_with(
+            &beta_older,
+            Some(Platform::LinuxAmd64),
+            "2.0.0",
+            UpgradeChannel::Stable,
+            false,
+        );
+        match blocked {
+            UpgradeDecision::Skip {
+                reason:
+                    SkipReason::CrossChannelDowngradeBlocked {
+                        manifest,
+                        installed,
+                        target_channel,
+                        installed_channel,
+                    },
+                new_state,
+            } => {
+                assert_eq!(manifest, ReleaseVersion(1, 9, 0));
+                assert_eq!(installed, ReleaseVersion(2, 0, 0));
+                assert_eq!(target_channel, UpgradeChannel::Beta);
+                assert_eq!(installed_channel, UpgradeChannel::Stable);
+                assert_eq!(new_state.generation_floor, 1);
+            }
+            other => panic!("expected CrossChannelDowngradeBlocked, got {other:?}"),
+        }
+
+        // Explicit allow_downgrade == true: allowed to install target channel.
+        let allowed = decide_with(
+            &beta_older,
+            Some(Platform::LinuxAmd64),
+            "2.0.0",
+            UpgradeChannel::Stable,
+            true,
+        );
+        let UpgradeDecision::Install(plan) = allowed else {
+            panic!("cross-channel downgrade with allow_downgrade=true must install");
+        };
+        assert_eq!(plan.channel, UpgradeChannel::Beta);
+        assert_eq!(plan.version, ReleaseVersion(1, 9, 0));
+        assert_eq!(plan.marker.channel, Some(UpgradeChannel::Beta));
+    }
+
+    #[test]
+    fn decide_from_envelope_enforces_channel_binding_and_target_floors_on_downgrade() {
+        const GOOD_DATE: i64 = 1_782_864_100;
+        let (beta_env, trust) =
+            signed_envelope_for_channel(UpgradeChannel::Beta, "1.9.0", 2, 1, "b");
+        let (stable_env, _) =
+            signed_envelope_for_channel(UpgradeChannel::Stable, "2.0.0", 10, 1, "a");
+
+        // Cross-channel replay: beta envelope verified with expected_channel=Stable fails closed.
+        let wrong_ctx = DecisionContext {
+            state: &UpgradeState::default(),
+            https_date: Some(GOOD_DATE),
+            local_now: GOOD_DATE,
+            trust: &trust,
+            platform: Some(Platform::LinuxAmd64),
+            installed_version: ReleaseVersion(1, 0, 0),
+            installed_at_rfc3339: "2026-07-17T00:00:00Z",
+            expected_channel: UpgradeChannel::Stable,
+            installed_channel: UpgradeChannel::Stable,
+            allow_downgrade: false,
+        };
+        assert!(matches!(
+            decide_from_envelope(&wrong_ctx, &beta_env),
+            Err(FlowError::Manifest(ManifestError::PayloadInvalid(_)))
+        ));
+        // Reverse: stable envelope with expected_channel=Beta fails closed.
+        let wrong_ctx_rev = DecisionContext {
+            expected_channel: UpgradeChannel::Beta,
+            ..wrong_ctx
+        };
+        assert!(matches!(
+            decide_from_envelope(&wrong_ctx_rev, &stable_env),
+            Err(FlowError::Manifest(ManifestError::PayloadInvalid(_)))
+        ));
+
+        // Cross-channel downgrade with allow_downgrade=true succeeds when beta slot permits it...
+        let mut state = UpgradeState::default();
+        state.channel_state_mut(UpgradeChannel::Stable).max_seen = Some("2.0.0".into());
+        state
+            .channel_state_mut(UpgradeChannel::Stable)
+            .max_control_revision = 10;
+        let downgrade_ctx = DecisionContext {
+            state: &state,
+            https_date: Some(GOOD_DATE),
+            local_now: GOOD_DATE,
+            trust: &trust,
+            platform: Some(Platform::LinuxAmd64),
+            installed_version: ReleaseVersion(2, 0, 0),
+            installed_at_rfc3339: "2026-07-17T00:00:00Z",
+            expected_channel: UpgradeChannel::Beta,
+            installed_channel: UpgradeChannel::Stable,
+            allow_downgrade: true,
+        };
+        let UpgradeDecision::Install(plan) =
+            decide_from_envelope(&downgrade_ctx, &beta_env).expect("beta downgrade should pass")
+        else {
+            panic!("expected Install");
+        };
+        assert_eq!(plan.channel, UpgradeChannel::Beta);
+        assert_eq!(plan.version, ReleaseVersion(1, 9, 0));
+
+        // ...but is STILL rejected if the target channel's own max_seen is higher!
+        let mut beta_higher = state.clone();
+        beta_higher.channel_state_mut(UpgradeChannel::Beta).max_seen = Some("1.9.5".into());
+        let blocked_by_target_slot = DecisionContext {
+            state: &beta_higher,
+            ..downgrade_ctx
+        };
+        assert!(matches!(
+            decide_from_envelope(&blocked_by_target_slot, &beta_env),
+            Err(FlowError::State(StateRejection::VersionRollback { .. }))
+        ));
+
+        // ...and is STILL rejected if the global generation_floor is higher!
+        let mut gen_higher = state.clone();
+        gen_higher.generation_floor = 2;
+        let blocked_by_gen = DecisionContext {
+            state: &gen_higher,
+            ..downgrade_ctx
+        };
+        assert!(matches!(
+            decide_from_envelope(&blocked_by_gen, &beta_env),
+            Err(FlowError::State(
+                StateRejection::SignerGenerationBelowFloor { .. }
+            ))
+        ));
     }
 }

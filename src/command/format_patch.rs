@@ -140,7 +140,7 @@ pub struct FormatPatchArgs {
     /// Prefix the subject with `RFC` (Git's `--rfc[=<text>]`, e.g.
     /// `[RFC PATCH]`). With a value, that text replaces `RFC`
     /// (`--rfc=WIP` → `[WIP PATCH]`).
-    #[arg(long = "rfc", value_name = "TEXT", num_args = 0..=1, require_equals = true, default_missing_value = "RFC", overrides_with = "no_rfc")]
+    #[arg(long = "rfc", value_name = "TEXT", num_args = 0..=1, require_equals = true, default_missing_value = "RFC", action = clap::ArgAction::Set, overrides_with_all = ["rfc", "no_rfc"])]
     pub rfc: Option<String>,
 
     /// Do not add the `RFC` marker (Git's `--no-rfc`).
@@ -554,6 +554,13 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
             CliError::failure(format!("invalid cover from description mode '{mode}'"))
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         );
+    }
+
+    if args.stdout && args.output_directory.is_some() {
+        return Err(CliError::fatal(
+            "options '--stdout' and '--output-directory' cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
     // Check CLI-only conflicts before config fills subject_prefix. A configured
@@ -1137,18 +1144,7 @@ async fn format_patch_body(
         .as_deref()
         .map(|v| format!(" v{v}"))
         .unwrap_or_default();
-    // `--rfc[=<text>]` prepends the RFC marker to the subject prefix
-    // (`[PATCH]` → `[RFC PATCH]`, or `[WIP PATCH]` for `--rfc=WIP`).
-    let rfc = args
-        .rfc
-        .as_deref()
-        .filter(|_| !args.no_rfc)
-        .map(|text| format!("{text} "))
-        .unwrap_or_default();
-    let prefix = format!(
-        "{rfc}{prefix}{version}",
-        prefix = sanitize_header_value(subject_prefix(args))
-    );
+    let prefix = format!("{}{version}", composed_subject_prefix(args));
 
     let numbering_enabled = !args.no_numbered;
     // Git's `format.numbered=auto`: number multi-patch series and any series
@@ -1166,7 +1162,13 @@ async fn format_patch_body(
         // `[PATCH]` prefix or `n/m` counter (Git's contract).
         out.push_str(&format!("Subject: {subject}\n"));
     } else {
-        out.push_str(&format!("Subject: [{prefix}{num_str}] {subject}\n"));
+        let label = format!("{prefix}{num_str}");
+        let label = label.trim_start();
+        if label.is_empty() {
+            out.push_str(&format!("Subject: {subject}\n"));
+        } else {
+            out.push_str(&format!("Subject: [{label}] {subject}\n"));
+        }
     }
 
     // `--attach`/`--inline` wrap the patch in a MIME multipart: the log message
@@ -2047,7 +2049,7 @@ fn format_cover_letter(
         .as_deref()
         .map(|v| format!(" v{v}"))
         .unwrap_or_default();
-    let prefix = format!("{}{}", sanitize_header_value(subject_prefix(args)), version);
+    let prefix = format!("{}{version}", composed_subject_prefix(args));
 
     // `From:` shows the `--from` identity when given (the cover letter has no
     // author of its own, so the template's `From:` is otherwise left blank).
@@ -2071,7 +2073,9 @@ fn format_cover_letter(
         format!(" {:0width$}/{displayed_total}", 0)
     };
     let (subject_text, body_text) = cover_text(description_mode, description);
-    out.push_str(&format!("Subject: [{prefix}{counter}] {subject_text}\n"));
+    let label = format!("{prefix}{counter}");
+    let label = label.trim_start();
+    out.push_str(&format!("Subject: [{label}] {subject_text}\n"));
     // Git's `make_cover_letter` emits MIME headers only when any commit's raw
     // object buffer (headers + message) contains non-ASCII bytes.
     if commits.iter().any(|commit| {
@@ -2673,6 +2677,36 @@ fn subject_prefix(args: &FormatPatchArgs) -> &str {
         .unwrap_or(DEFAULT_SUBJECT_PREFIX)
 }
 
+/// Compose the effective `[<rfc> <prefix> <version>]` label without brackets.
+///
+/// Git treats `--rfc` as a prefix marker (`RFC PATCH`), except when its value
+/// starts with `-`: the leading dash moves the marker after the subject prefix
+/// (`--rfc=-(WIP)` -> `PATCH (WIP)`). Empty prefixes suppress the brackets
+/// entirely when numbering is also off.
+fn composed_subject_prefix(args: &FormatPatchArgs) -> String {
+    let prefix = sanitize_header_value(subject_prefix(args));
+    let Some(rfc) = args.rfc.as_deref().filter(|_| !args.no_rfc) else {
+        return prefix;
+    };
+    if rfc.is_empty() {
+        return prefix;
+    }
+    if let Some(suffix) = rfc.strip_prefix('-') {
+        let suffix = suffix.trim_start();
+        if prefix.is_empty() {
+            return suffix.to_string();
+        }
+        if suffix.is_empty() {
+            return prefix;
+        }
+        return format!("{prefix} {suffix}");
+    }
+    if prefix.is_empty() {
+        return rfc.to_string();
+    }
+    format!("{rfc} {prefix}")
+}
+
 fn suffix(args: &FormatPatchArgs) -> &str {
     args.suffix.as_deref().unwrap_or(DEFAULT_SUFFIX)
 }
@@ -3178,20 +3212,15 @@ async fn resolve_from_identity(
 /// Returns an error when either key is missing so that `--signoff` never
 /// silently writes a false DCO trailer with a fallback identity.
 async fn resolve_signoff_identity() -> Result<(String, String), FormatPatchError> {
-    let name = read_format_config("user.name")
-        .await?
-        .filter(|value| !value.trim().is_empty());
-    let email = read_format_config("user.email")
-        .await?
-        .filter(|value| !value.trim().is_empty());
-
-    let detail = match (name, email) {
-        (Some(name), Some(email)) => return Ok((name, email)),
-        (None, Some(_)) => "user.name is not configured".to_string(),
-        (Some(_), None) => "user.email is not configured".to_string(),
-        (None, None) => "user.name and user.email are not configured".to_string(),
-    };
-    Err(FormatPatchError::IdentityMissing(detail))
+    let (_, identity) = crate::command::commit::create_committer_signature()
+        .await
+        .map_err(|error| FormatPatchError::IdentityMissing(error.to_string()))?;
+    if identity.name.trim().is_empty() || identity.email.trim().is_empty() {
+        return Err(FormatPatchError::IdentityMissing(
+            "user.name and user.email are not configured".to_string(),
+        ));
+    }
+    Ok((identity.name, identity.email))
 }
 
 #[cfg(test)]

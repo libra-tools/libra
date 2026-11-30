@@ -109,6 +109,7 @@ fn write_json_command_envelope<W: Write, T: Serialize>(
     let envelope = normalize_json_value(serde_json::json!({
         "ok": true,
         "command": command,
+        "exit_code": 0,
         "data": data,
     }));
     match format {
@@ -260,6 +261,9 @@ impl OutputConfig {
 
         let mut args = argv.iter().peekable();
         while let Some(arg) = args.next() {
+            if arg == "--" {
+                break;
+            }
             if let Some(value) = arg.strip_prefix("-J=") {
                 json = Some(value.to_string());
                 continue;

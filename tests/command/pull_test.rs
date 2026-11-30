@@ -218,14 +218,9 @@ fn test_pull_ff_only_conflicts_with_rebase_at_parse_time() {
     let output = run_libra_command(&["pull", "--ff-only", "--rebase"], repo.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
 
-    assert_eq!(output.status.code(), Some(129));
-    assert_eq!(report.error_code, "LBR-CLI-002");
-    assert!(
-        stderr.contains("cannot be used with")
-            && stderr.contains("--ff-only")
-            && stderr.contains("--rebase"),
-        "pull should reject conflicting integration modes before repo preflight: {stderr}"
-    );
+    // The pair is accepted at parse time; precedence is resolved after parse.
+    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(report.error_code, "LBR-REPO-001", "{stderr}");
 }
 
 #[test]
@@ -522,7 +517,7 @@ fn test_pull_df_conflict_json_keeps_stdout_clean() {
     let output = run_libra_command(&["--json", "pull"], local_repo.path());
     assert_eq!(
         output.status.code(),
-        Some(128),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -759,7 +754,7 @@ async fn test_pull_ff_only_diverged_remote_rejects_without_changing_head_or_work
     assert!(
         report["message"]
             .as_str()
-            .is_some_and(|text| text.contains("non-fast-forward")),
+            .is_some_and(|text| text.contains("Not possible to fast-forward")),
         "pull --ff-only should explain the rejected merge: {report}"
     );
     assert!(
@@ -987,7 +982,7 @@ fn test_pull_conflict_error_includes_merge_phase_and_hints() {
     let output = run_libra_command(&["--json", "pull"], local_repo.path());
     let report = parse_json_stderr(&output.stderr);
 
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(report["ok"], false);
     assert_eq!(report["error_code"], "LBR-CONFLICT-002");
     assert_eq!(report["details"]["phase"], "merge");
@@ -1793,8 +1788,17 @@ async fn test_pull_unrelated_histories_matrix() {
         stderr.contains("--allow-unrelated-histories"),
         "N1: refusal carries the --allow-unrelated-histories hint: {stderr}"
     );
+    let (_human, report) = parse_cli_error_stderr(&refused.stderr);
+    assert!(
+        report
+            .hints
+            .iter()
+            .any(|hint| hint.contains("--allow-unrelated-histories")),
+        "N5: JSON hints carry the flag: {:?}",
+        report.hints
+    );
 
-    // N2: with the flag, pull creates a merge commit.
+    // N2/N3: with the flag, pull creates a merge commit.
     let ok = run_libra_command(
         &[
             "pull",
@@ -1815,6 +1819,163 @@ async fn test_pull_unrelated_histories_matrix() {
         commit.parent_commit_ids.len(),
         2,
         "N2: the unrelated-histories pull produces a merge commit with two parents"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_pull_allow_unrelated_with_rebase_and_ff_only() {
+    let repo = create_committed_repo_via_cli();
+    let repo_dir = repo.path().to_path_buf();
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    git(&["init", "--bare", remote_dir.to_str().unwrap()], &repo_dir);
+    git(
+        &["init", "-b", "main", work_dir.to_str().unwrap()],
+        &remote_dir,
+    );
+    git(&["config", "user.name", "Libra Tester"], &work_dir);
+    git(&["config", "user.email", "tester@example.com"], &work_dir);
+    fs::write(work_dir.join("remote.txt"), "remote").unwrap();
+    git(&["add", "remote.txt"], &work_dir);
+    git(&["commit", "-m", "remote root"], &work_dir);
+    git(&["push", remote_dir.to_str().unwrap(), "main"], &work_dir);
+    libra::internal::config::ConfigKv::set(
+        "remote.origin.url",
+        remote_dir.to_str().unwrap(),
+        false,
+    )
+    .await
+    .expect("set remote url");
+
+    // `--ff-only` cannot integrate an unrelated root: it refuses without a merge.
+    let ff_only = run_libra_command(
+        &[
+            "pull",
+            "--ff-only",
+            "--allow-unrelated-histories",
+            "origin",
+            "main",
+        ],
+        &repo_dir,
+    );
+    assert!(
+        !ff_only.status.success(),
+        "N4: --ff-only must refuse unrelated histories"
+    );
+
+    // `--rebase` replays the local root onto the unrelated remote root.
+    let rebased = run_libra_command(
+        &[
+            "pull",
+            "--rebase",
+            "--allow-unrelated-histories",
+            "origin",
+            "main",
+        ],
+        &repo_dir,
+    );
+    assert_cli_success(&rebased, "N4: pull --rebase --allow-unrelated-histories");
+    let head = Head::current_commit_result()
+        .await
+        .expect("read HEAD")
+        .expect("HEAD commit");
+    let commit: Commit = load_object(&head).expect("load HEAD commit");
+    assert_eq!(
+        commit.parent_commit_ids.len(),
+        1,
+        "N4: rebase produces a linear commit"
+    );
+    assert!(
+        repo_dir.join("remote.txt").exists(),
+        "remote content applied"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_pull_rebase_unrelated_histories_conflict_abort_and_continue() {
+    let repo = create_committed_repo_via_cli();
+    let repo_dir = repo.path().to_path_buf();
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    let before = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&before, "before head");
+    let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
+
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    git(&["init", "--bare", remote_dir.to_str().unwrap()], &repo_dir);
+    git(
+        &["init", "-b", "main", work_dir.to_str().unwrap()],
+        &remote_dir,
+    );
+    git(&["config", "user.name", "Libra Tester"], &work_dir);
+    git(&["config", "user.email", "tester@example.com"], &work_dir);
+    fs::write(work_dir.join("tracked.txt"), "remote\n").unwrap();
+    git(&["add", "tracked.txt"], &work_dir);
+    git(&["commit", "-m", "remote root"], &work_dir);
+    git(&["push", remote_dir.to_str().unwrap(), "main"], &work_dir);
+    libra::internal::config::ConfigKv::set(
+        "remote.origin.url",
+        remote_dir.to_str().unwrap(),
+        false,
+    )
+    .await
+    .expect("set remote url");
+
+    let conflicted = run_libra_command(
+        &[
+            "pull",
+            "--rebase",
+            "--allow-unrelated-histories",
+            "origin",
+            "main",
+        ],
+        &repo_dir,
+    );
+    assert!(
+        !conflicted.status.success(),
+        "B3: rebase must stop on conflict"
+    );
+    let stderr = String::from_utf8_lossy(&conflicted.stderr);
+    assert!(
+        stderr.to_lowercase().contains("conflict"),
+        "B3: conflict diagnostic: {stderr}"
+    );
+    let aborted = run_libra_command(&["rebase", "--abort"], &repo_dir);
+    assert_cli_success(&aborted, "B3: rebase --abort");
+    let after_abort = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&after_abort, "head after abort");
+    assert_eq!(
+        String::from_utf8_lossy(&after_abort.stdout).trim(),
+        before,
+        "B3: abort restores the pre-pull HEAD"
+    );
+
+    let again = run_libra_command(
+        &[
+            "pull",
+            "--rebase",
+            "--allow-unrelated-histories",
+            "origin",
+            "main",
+        ],
+        &repo_dir,
+    );
+    assert!(!again.status.success(), "B3: second conflict stop");
+    fs::write(repo_dir.join("tracked.txt"), "resolved\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], &repo_dir),
+        "stage",
+    );
+    let continued = run_libra_command(&["rebase", "--continue"], &repo_dir);
+    assert_cli_success(&continued, "B3: rebase --continue");
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("tracked.txt")).unwrap(),
+        "resolved\n"
     );
 }
 
@@ -1862,6 +2023,15 @@ async fn test_pull_repository_path_merges() {
         2,
         "V2: the anonymous-path pull produces a merge commit"
     );
+    let refs = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+        &repo_dir,
+    );
+    assert_cli_success(&refs, "V2: list tracking refs");
+    assert!(
+        String::from_utf8_lossy(&refs.stdout).trim().is_empty(),
+        "V2: an anonymous path pull keeps FETCH_HEAD-only semantics and creates no refs/remotes"
+    );
 }
 
 #[tokio::test]
@@ -1908,6 +2078,104 @@ async fn test_pull_missing_remote_ref_diagnostic() {
 
 #[tokio::test]
 #[serial(cwd)]
+async fn test_pull_existing_branch_still_merges() {
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    git(
+        &["init", "--bare", remote_dir.to_str().unwrap()],
+        temp_root.path(),
+    );
+    git(
+        &["init", "-b", "main", work_dir.to_str().unwrap()],
+        temp_root.path(),
+    );
+    git(&["config", "user.name", "Libra Tester"], &work_dir);
+    git(&["config", "user.email", "tester@example.com"], &work_dir);
+    fs::write(work_dir.join("README.md"), "one\n").unwrap();
+    git(&["add", "."], &work_dir);
+    git(&["commit", "-m", "one"], &work_dir);
+    git(&["push", remote_dir.to_str().unwrap(), "main"], &work_dir);
+
+    let clone_dir = temp_root.path().join("cloned");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                remote_dir.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
+            ],
+            temp_root.path(),
+        ),
+        "clone remote",
+    );
+
+    fs::write(work_dir.join("README.md"), "two\n").unwrap();
+    git(&["add", "."], &work_dir);
+    git(&["commit", "-m", "two"], &work_dir);
+    git(&["push", remote_dir.to_str().unwrap(), "main"], &work_dir);
+
+    let pulled = run_libra_command(&["pull", "origin", "main"], &clone_dir);
+    assert_cli_success(&pulled, "pull existing branch");
+    let subject = run_libra_command(&["log", "-1", "--format=%s"], &clone_dir);
+    assert_cli_success(&subject, "log after pull");
+    assert!(
+        String::from_utf8_lossy(&subject.stdout).contains("two"),
+        "M3: existing branch pull advances the clone: {}",
+        String::from_utf8_lossy(&subject.stdout)
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_pull_deleted_upstream_branch_diagnostic() {
+    let temp_root = tempdir().unwrap();
+    let remote_dir = temp_root.path().join("remote.git");
+    let work_dir = temp_root.path().join("workdir");
+    git(
+        &["init", "--bare", remote_dir.to_str().unwrap()],
+        temp_root.path(),
+    );
+    git(
+        &["init", "-b", "main", work_dir.to_str().unwrap()],
+        temp_root.path(),
+    );
+    git(&["config", "user.name", "Libra Tester"], &work_dir);
+    git(&["config", "user.email", "tester@example.com"], &work_dir);
+    fs::write(work_dir.join("README.md"), "one\n").unwrap();
+    git(&["add", "."], &work_dir);
+    git(&["commit", "-m", "one"], &work_dir);
+    git(&["push", remote_dir.to_str().unwrap(), "main"], &work_dir);
+
+    let clone_dir = temp_root.path().join("cloned");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                remote_dir.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
+            ],
+            temp_root.path(),
+        ),
+        "clone remote",
+    );
+    git(
+        &["push", remote_dir.to_str().unwrap(), ":refs/heads/main"],
+        &work_dir,
+    );
+
+    let out = run_libra_command(&["pull"], &clone_dir);
+    assert!(!out.status.success(), "M4: bare pull must fail");
+    let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003");
+    assert!(
+        stderr.contains("couldn't find remote ref main"),
+        "M4: deleted upstream diagnostic, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
 async fn test_pull_with_local_upstream_remote_dot() {
     let repo = create_committed_repo_via_cli();
     let p = repo.path();
@@ -1927,6 +2195,42 @@ async fn test_pull_with_local_upstream_remote_dot() {
     // failing with the local-upstream refusal.
     let out = run_libra_command(&["pull"], p);
     assert_cli_success(&out, "pull with local upstream");
+
+    // D4: `pull --rebase` on a local `.` upstream replays t1 onto the advanced
+    // local branch instead of merging it.
+    fs::write(p.join("t1.txt"), "t1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "t1.txt"], p), "add t1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "t1 local", "--no-verify"], p),
+        "commit t1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", cur.as_str()], p),
+        "switch cur",
+    );
+    fs::write(p.join("cur2.txt"), "cur2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "cur2.txt"], p), "add cur2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "cur2", "--no-verify"], p),
+        "commit cur2",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "t1"], p), "switch t1");
+    let rebased = run_libra_command(&["pull", "--rebase"], p);
+    assert_cli_success(&rebased, "D4: pull --rebase local upstream");
+    let parents = run_libra_command(&["log", "-1", "--format=%P"], p);
+    assert_cli_success(&parents, "D4 parents");
+    assert_eq!(
+        String::from_utf8_lossy(&parents.stdout)
+            .split_whitespace()
+            .count(),
+        1,
+        "D4: rebase produces a linear single-parent tip"
+    );
+    let subjects = run_libra_command(&["log", "-2", "--format=%s"], p);
+    assert_cli_success(&subjects, "D4 subjects");
+    let subjects = String::from_utf8_lossy(&subjects.stdout);
+    assert!(subjects.contains("t1 local"), "{subjects}");
+    assert!(subjects.contains("cur2"), "{subjects}");
 }
 
 #[tokio::test]
@@ -2223,4 +2527,88 @@ fn tag_refspec_conflict_keeps_existing_error_code() {
         report.error_code
     );
     assert!(!peeled.is_empty());
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn unborn_pull_reflog_initial_pull() {
+    let (_temp_root, remote_dir, _work_dir, branch) = create_remote_fixture();
+    let local_repo = tempdir().expect("failed to create local repo");
+    init_repo_via_cli(local_repo.path());
+    configure_identity_via_cli(local_repo.path());
+    configure_pull_tracking(local_repo.path(), &remote_dir, &branch);
+    let pull = run_libra_command(&["pull"], local_repo.path());
+    assert_cli_success(&pull, "unborn pull");
+    let head = run_libra_command(&["reflog", "-1"], local_repo.path());
+    assert_cli_success(&head, "head reflog");
+    assert!(
+        String::from_utf8_lossy(&head.stdout).contains(": initial pull"),
+        "{}",
+        String::from_utf8_lossy(&head.stdout)
+    );
+    let branch_log = run_libra_command(&["reflog", "-1", "main"], local_repo.path());
+    assert_cli_success(&branch_log, "branch reflog");
+    assert!(
+        String::from_utf8_lossy(&branch_log.stdout).contains(": initial pull"),
+        "{}",
+        String::from_utf8_lossy(&branch_log.stdout)
+    );
+}
+
+fn local_commit(p: &std::path::Path, file: &str, content: &str, message: &str) {
+    std::fs::write(p.join(file), content).unwrap();
+    assert_cli_success(&run_libra_command(&["add", file], p), "add local");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", message, "--no-gpg-sign"], p),
+        "commit local",
+    );
+}
+
+fn local_rebase_fixture() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    local_commit(p, "c0", "c0\n", "c0");
+    assert_cli_success(&run_libra_command(&["branch", "side"], p), "side");
+    assert_cli_success(&run_libra_command(&["checkout", "side"], p), "co side");
+    local_commit(p, "s", "s\n", "c1");
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    local_commit(p, "m", "m\n", "c2");
+    repo
+}
+
+#[test]
+fn pull_rebase_explicit_repo_refspec() {
+    for args in [
+        vec!["pull", "--rebase", ".", "side"],
+        vec!["pull", "--rebase", "--no-ff", ".", "side"],
+        vec!["pull", "--rebase", "--ff", ".", "side"],
+    ] {
+        let repo = local_rebase_fixture();
+        let p = repo.path();
+        let before = run_libra_command(&["rev-parse", "HEAD"], p);
+        let out = run_libra_command(&args, p);
+        assert_cli_success(&out, "local rebase pull");
+        let log = run_libra_command(&["log", "--oneline", "-3"], p);
+        assert!(String::from_utf8_lossy(&log.stdout).contains("c2"));
+        let parents = run_libra_command(&["cat-file", "-p", "main"], p);
+        assert!(!String::from_utf8_lossy(&parents.stdout).contains(&format!(
+            "parent {}",
+            String::from_utf8_lossy(&before.stdout).trim()
+        )));
+    }
+
+    for args in [
+        vec!["pull", "--ff-only", "--rebase", ".", "side"],
+        vec!["pull", "--rebase", "--ff-only", ".", "side"],
+    ] {
+        let repo = local_rebase_fixture();
+        let p = repo.path();
+        let before = run_libra_command(&["rev-parse", "HEAD"], p);
+        let out = run_libra_command(&args, p);
+        assert_ne!(out.status.code(), Some(0));
+        assert_eq!(
+            run_libra_command(&["rev-parse", "HEAD"], p).stdout,
+            before.stdout
+        );
+    }
 }

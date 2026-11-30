@@ -1682,3 +1682,274 @@ fn eol_consumer_checkout_accepts_clean_representation_and_preserves_real_edits(a
         }
     }
 }
+
+#[test]
+fn checkout_b_triple_dot_merge_base() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["branch", "a"], p), "branch a");
+    assert_cli_success(&run_libra_command(&["checkout", "a"], p), "checkout a");
+    std::fs::write(p.join("a.txt"), "a\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "A", "--no-gpg-sign"], p),
+        "commit A",
+    );
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    assert_cli_success(&run_libra_command(&["branch", "b"], p), "branch b");
+    assert_cli_success(&run_libra_command(&["checkout", "b"], p), "checkout b");
+    std::fs::write(p.join("b.txt"), "b\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add b");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "B", "--no-gpg-sign"], p),
+        "commit B",
+    );
+    assert_cli_success(&run_libra_command(&["checkout", "a"], p), "back a");
+    let out = run_libra_command(&["checkout", "-b", "topic", "a...b"], p);
+    assert_cli_success(&out, "checkout -b topic a...b");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "topic"], p).stdout).trim(),
+        base
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], p).stdout).trim(),
+        "refs/heads/topic"
+    );
+    assert!(
+        run_libra_command(&["status", "--porcelain"], p)
+            .stdout
+            .is_empty()
+    );
+
+    assert_cli_success(&run_libra_command(&["checkout", "b"], p), "b for omitted");
+    let out = run_libra_command(&["checkout", "-b", "topic2", "a..."], p);
+    assert_cli_success(&out, "checkout -b topic2 a...");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "topic2"], p).stdout).trim(),
+        base
+    );
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["branch", "x"], p), "branch x");
+    assert_cli_success(&run_libra_command(&["branch", "y"], p), "branch y");
+    assert_cli_success(&run_libra_command(&["checkout", "x"], p), "checkout x");
+    std::fs::write(
+        p.join("x.txt"),
+        "x
+",
+    )
+    .unwrap();
+    assert_cli_success(&run_libra_command(&["add", "x.txt"], p), "add x");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "X", "--no-gpg-sign"], p),
+        "commit X",
+    );
+    let x = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["checkout", "y"], p), "checkout y");
+    std::fs::write(
+        p.join("y.txt"),
+        "y
+",
+    )
+    .unwrap();
+    assert_cli_success(&run_libra_command(&["add", "y.txt"], p), "add y");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "Y", "--no-gpg-sign"], p),
+        "commit Y",
+    );
+    assert_cli_success(&run_libra_command(&["checkout", "x"], p), "back x");
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-ff", "-m", "A", "y"], p),
+        "merge A",
+    );
+    let a = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["checkout", "y"], p), "back y");
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-ff", "-m", "B", &x], p),
+        "merge B",
+    );
+    let b = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let head = run_libra_command(&["symbolic-ref", "HEAD"], p);
+    let failed = run_libra_command(&["checkout", "-b", "bad", &format!("{a}...{b}")], p);
+    assert_ne!(failed.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("LBR-CLI-003"));
+    assert_eq!(
+        run_libra_command(&["symbolic-ref", "HEAD"], p).stdout,
+        head.stdout
+    );
+    assert!(
+        !run_libra_command(&["show-ref", "--verify", "refs/heads/bad"], p)
+            .status
+            .success()
+    );
+}
+
+// issues/541 URM-07: remote-HEAD/startpoint query errors must leave no residue.
+fn urm07_sqlite_repo() -> (tempfile::TempDir, String) {
+    use std::fs;
+    let repo = tempfile::tempdir().unwrap();
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], p, &env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "a@b.c"], p, &env),
+        "email",
+    );
+    fs::write(p.join("a.txt"), "a\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c"], p, &env),
+        "commit",
+    );
+    let oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "origin", "https://example.com/r.git"],
+            p,
+            &env,
+        ),
+        "remote add",
+    );
+    (repo, oid)
+}
+
+fn urm07_sql(p: &std::path::Path, sql: &str) {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+    let url = format!(
+        "sqlite://{}?mode=rw",
+        p.join(".libra").join("libra.db").display()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect");
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            sql.to_string(),
+        ))
+        .await
+        .expect("sql");
+        db.close().await.ok();
+    });
+}
+
+fn urm07_assert_no_residue(p: &std::path::Path, branch: &str) {
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let new_ref = format!("refs/heads/{branch}");
+    let out = run_libra_command_with_env(&["rev-parse", "--verify", &new_ref], p, &env);
+    assert!(!out.status.success(), "branch {branch} must not exist");
+    let db = std::fs::read(p.join(".libra").join("libra.db")).unwrap();
+    assert!(
+        !db.windows(new_ref.len())
+            .any(|window| window == new_ref.as_bytes()),
+        "reflog {new_ref} must not exist"
+    );
+}
+#[test]
+fn urm07_remote_head_query_error_stops_checkout() {
+    let (repo, _oid) = urm07_sqlite_repo();
+    let p = repo.path();
+    urm07_sql(
+        p,
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES (NULL, 'Head', 'bad-oid', 'origin')",
+    );
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let out = run_libra_command_with_env(&["checkout", "-b", "new", "origin"], p, &env);
+    assert!(
+        !out.status.success(),
+        "corrupt remote HEAD must stop checkout"
+    );
+    urm07_assert_no_residue(p, "new");
+}
+
+#[test]
+fn urm07_remote_head_query_error_creates_no_branch() {
+    let (repo, _oid) = urm07_sqlite_repo();
+    let p = repo.path();
+    urm07_sql(
+        p,
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES (NULL, 'Head', 'bad-oid', 'origin')",
+    );
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert!(
+        !run_libra_command_with_env(&["checkout", "-b", "new", "origin"], p, &env)
+            .status
+            .success()
+    );
+    let refs = run_libra_command_with_env(
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        p,
+        &env,
+    );
+    assert!(
+        !String::from_utf8_lossy(&refs.stdout).contains("refs/heads/new"),
+        "no new branch"
+    );
+}
+
+#[test]
+fn urm07_remote_head_query_error_no_reflog() {
+    let (repo, _oid) = urm07_sqlite_repo();
+    let p = repo.path();
+    urm07_sql(
+        p,
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES (NULL, 'Head', 'bad-oid', 'origin')",
+    );
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert!(
+        !run_libra_command_with_env(&["checkout", "-b", "new", "origin"], p, &env)
+            .status
+            .success()
+    );
+    urm07_assert_no_residue(p, "new");
+}
+
+#[test]
+fn urm07_remote_branch_ref_query_error_no_residue() {
+    let (repo, _oid) = urm07_sqlite_repo();
+    let p = repo.path();
+    urm07_sql(p, "DROP TABLE reference");
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let out = run_libra_command_with_env(
+        &["checkout", "-b", "new", "refs/remotes/origin/main"],
+        p,
+        &env,
+    );
+    assert!(!out.status.success());
+    urm07_assert_no_residue(p, "new");
+}
+
+#[test]
+fn urm07_remote_branch_short_query_error_no_residue() {
+    let (repo, _oid) = urm07_sqlite_repo();
+    let p = repo.path();
+    urm07_sql(p, "DROP TABLE reference");
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let out = run_libra_command_with_env(&["checkout", "-b", "new", "origin/main"], p, &env);
+    assert!(!out.status.success());
+    urm07_assert_no_residue(p, "new");
+}

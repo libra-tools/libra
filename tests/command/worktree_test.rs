@@ -3285,3 +3285,95 @@ fn worktree_add_and_remove_force() {
         "the forced removal must delete the directory"
     );
 }
+
+#[test]
+#[serial(cwd)]
+fn worktree_remove_locked_requires_double_force() {
+    let repo = super::create_committed_repo_via_cli();
+    let root = repo.path();
+    let parent = tempfile::tempdir().expect("worktree parent");
+    let path = parent.path().join("locked");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "locked",
+                "--path",
+                &path.to_string_lossy(),
+                "--detach",
+            ],
+            root,
+        ),
+        "add locked worktree",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "lock", "locked", "--reason", "test"], root),
+        "lock",
+    );
+    let single = run_libra_command(
+        &["worktree", "remove", "locked", "--delete-dir", "-f"],
+        root,
+    );
+    assert!(
+        !single.status.success(),
+        "one -f must not remove a locked worktree"
+    );
+    assert!(path.exists(), "locked worktree survives a single -f");
+    let double = run_libra_command(
+        &["worktree", "remove", "locked", "--delete-dir", "-f", "-f"],
+        root,
+    );
+    assert_cli_success(&double, "remove locked worktree with -f -f");
+    assert!(!path.exists(), "double force deletes the locked directory");
+}
+
+#[test]
+#[serial(cwd)]
+fn worktree_remove_interrupt_after_dir_recovers_via_prune() {
+    let repo = super::create_committed_repo_via_cli();
+    let root = repo.path();
+    let parent = tempfile::tempdir().expect("worktree parent");
+    let path = parent.path().join("interrupt");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "interrupt",
+                "--path",
+                &path.to_string_lossy(),
+                "--detach",
+            ],
+            root,
+        ),
+        "add interrupt worktree",
+    );
+    let output = run_libra_command_with_env(
+        &["worktree", "remove", "interrupt", "--delete-dir"],
+        root,
+        &[("LIBRA_TEST_WORKTREE_REMOVE_AFTER_DIR", "1")],
+    );
+    assert!(!output.status.success(), "injected removal must fail");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("test-injected worktree removal interruption"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !path.exists(),
+        "directory is gone at the interruption point"
+    );
+    assert_cli_success(&run_libra_command(&["status"], root), "main repo intact");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "prune"], root),
+        "prune recovers the stale entry",
+    );
+    let listed = run_libra_command(&["worktree", "list", "--porcelain"], root);
+    assert_cli_success(&listed, "list after prune");
+    assert!(
+        !String::from_utf8_lossy(&listed.stdout).contains("interrupt"),
+        "prune removes the deleted worktree entry"
+    );
+}

@@ -160,10 +160,29 @@ pub(crate) fn render_merge_output(result: &MergeOutput, output: &OutputConfig) -
     } else if result.continued {
         info_println!(output, "Merge completed.");
     } else if !result.conflicted_paths.is_empty() {
+        for report in &result.conflict_kinds {
+            if report.kind != "content" {
+                continue;
+            }
+            info_println!(output, "Auto-merging {}", report.path);
+            info_println!(
+                output,
+                "CONFLICT (content): Merge conflict in {}",
+                report.path
+            );
+        }
         info_println!(
             output,
             "Automatic merge failed; fix conflicts and then commit the result."
         );
+        if result.autostash.is_some() {
+            info_println!(
+                output,
+                "When finished, apply stashed changes with `libra stash pop`"
+            );
+        }
+    } else if selected_strategy == "in-index" {
+        info_println!(output, "In-index merge");
     } else {
         match result.strategy.as_str() {
             "three-way" => info_println!(
@@ -230,6 +249,55 @@ pub(crate) fn clear_squash_message() -> Result<(), String> {
         .map_err(|error| format!("failed to remove {}: {error}", path.display()))
 }
 
+pub(crate) fn record_squash_message_for_targets(
+    current: ObjectHash,
+    targets: &[ObjectHash],
+    conflict_paths: &[PathBuf],
+    comment_char: char,
+) -> Result<(), PullMergeError> {
+    use std::collections::HashSet;
+
+    let mut reachable = HashSet::new();
+    let mut stack = vec![current];
+    while let Some(id) = stack.pop() {
+        if !reachable.insert(id) {
+            continue;
+        }
+        let commit: Commit = load_object(&id).map_err(|error| PullMergeError::ObjectLoad {
+            object_id: id.to_string(),
+            detail: error.to_string(),
+        })?;
+        stack.extend(commit.parent_commit_ids.iter().copied());
+    }
+    let mut commits = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<ObjectHash> = targets.iter().rev().copied().collect();
+    while let Some(id) = stack.pop() {
+        if reachable.contains(&id) || !seen.insert(id) {
+            continue;
+        }
+        let commit: Commit = load_object(&id).map_err(|error| PullMergeError::ObjectLoad {
+            object_id: id.to_string(),
+            detail: error.to_string(),
+        })?;
+        commits.push(commit.clone());
+        for parent in &commit.parent_commit_ids {
+            stack.push(*parent);
+        }
+    }
+    let mut body = String::from("Squashed commit of the following:\n\n");
+    for commit in &commits {
+        body.push_str(&crate::internal::log::formatter::medium_commit_block(
+            commit,
+        ));
+        body.push('\n');
+    }
+    if !conflict_paths.is_empty() {
+        body = append_conflict_comments_with_char(&body, conflict_paths, comment_char);
+    }
+    write_merge_message(&squash_message_path(), &body)
+}
+
 pub(crate) fn record_squash_message(message: &str) -> Result<(), PullMergeError> {
     let path = squash_message_path();
     let body = if message.starts_with("Squashed commit of the following:") {
@@ -240,14 +308,24 @@ pub(crate) fn record_squash_message(message: &str) -> Result<(), PullMergeError>
     write_merge_message(&path, &body)
 }
 
+#[allow(dead_code)]
 pub(crate) fn append_conflict_comments(message: &str, paths: &[PathBuf]) -> String {
+    append_conflict_comments_with_char(message, paths, '#')
+}
+
+pub(crate) fn append_conflict_comments_with_char(
+    message: &str,
+    paths: &[PathBuf],
+    comment_char: char,
+) -> String {
     if paths.is_empty() {
         return message.to_string();
     }
     let mut out = message.trim_end().to_string();
-    out.push_str("\n\n# Conflicts:\n");
+    out.push_str(&format!("\n\n{comment_char} Conflicts:\n"));
     for path in paths {
-        out.push_str("#\t");
+        out.push(comment_char);
+        out.push('\t');
         out.push_str(&path.display().to_string());
         out.push('\n');
     }

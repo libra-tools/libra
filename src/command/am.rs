@@ -21,7 +21,10 @@ use clap::Parser;
 use git_internal::{
     errors::GitError,
     hash::ObjectHash,
-    internal::{index::Index, object::commit::Commit},
+    internal::{
+        index::Index,
+        object::{ObjectTrait, commit::Commit, tree::Tree, types::ObjectType},
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +37,7 @@ use crate::{
         },
         commit::create_commit_signatures,
         mailinfo::{invalid_mail, parse_mail, validate_author},
+        restore::RestoreArgs,
         save_object, status,
     },
     common_utils::format_commit_msg,
@@ -139,19 +143,30 @@ struct AmPayload {
 #[derive(Clone, Debug)]
 struct AmState {
     head_name: String,
-    head_orig: ObjectHash,
-    expected_head: ObjectHash,
+    head_orig: Option<ObjectHash>,
+    expected_head: Option<ObjectHash>,
     payload: AmPayload,
 }
 
 impl AmState {
+    fn expected_head(&self) -> CliResult<ObjectHash> {
+        self.expected_head
+            .ok_or_else(|| am_state_error("saved am expected HEAD is missing".to_string()))
+    }
+
     fn to_sequence(&self) -> CliResult<AmSequenceState> {
         let payload = serde_json::to_string(&self.payload)
             .map_err(|error| am_state_error(format!("failed to serialize am state: {error}")))?;
         Ok(AmSequenceState {
             head_name: self.head_name.clone(),
-            head_orig: self.head_orig.to_string(),
-            current_oid: self.expected_head.to_string(),
+            head_orig: crate::internal::sequencer::encode_optional_oid(
+                git_internal::hash::get_hash_kind(),
+                self.head_orig,
+            ),
+            current_oid: crate::internal::sequencer::encode_optional_oid(
+                git_internal::hash::get_hash_kind(),
+                self.expected_head,
+            ),
             todo: self.payload.patches[self.payload.current.saturating_add(1)..]
                 .iter()
                 .map(|mail| mail.source.clone())
@@ -161,11 +176,13 @@ impl AmState {
     }
 
     fn from_sequence(sequence: AmSequenceState) -> CliResult<Self> {
-        let head_orig = crate::internal::object_format::parse_repo_oid(sequence.head_orig.trim())
-            .map_err(|error| {
-            am_state_error(format!("saved am original HEAD is invalid: {error}"))
-        })?;
-        let expected_head = crate::internal::object_format::parse_repo_oid(
+        let head_orig = crate::internal::sequencer::decode_optional_oid(
+            git_internal::hash::get_hash_kind(),
+            sequence.head_orig.trim(),
+        )
+        .map_err(|error| am_state_error(format!("saved am original HEAD is invalid: {error}")))?;
+        let expected_head = crate::internal::sequencer::decode_optional_oid(
+            git_internal::hash::get_hash_kind(),
             sequence.current_oid.trim(),
         )
         .map_err(|error| am_state_error(format!("saved am expected HEAD is invalid: {error}")))?;
@@ -283,12 +300,7 @@ async fn start_am(paths: &[String], three_way: bool, output: &OutputConfig) -> C
     let head_name = current_branch_name().await?;
     let head_orig = Head::current_commit_result()
         .await
-        .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?
-        .ok_or_else(|| {
-            CliError::fatal("am requires an existing HEAD commit")
-                .with_stable_code(StableErrorCode::RepoStateInvalid)
-                .with_hint("create an initial commit before applying a mail series")
-        })?;
+        .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?;
     let mut state = AmState {
         head_name,
         head_orig,
@@ -378,6 +390,170 @@ async fn skip_am(output: &OutputConfig) -> CliResult<AmOutput> {
     })
 }
 
+async fn restore_empty_worktree(output: &OutputConfig) -> CliResult<()> {
+    let empty_tree_id = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
+    let empty_tree = Tree::from_bytes(&[], empty_tree_id)
+        .map_err(|error| am_state_error(format!("failed to build the empty tree: {error}")))?;
+    save_object(&empty_tree, &empty_tree.id)
+        .map_err(|error| am_state_error(format!("failed to save the empty tree: {error}")))?;
+    let (author, committer, _) = create_commit_signatures(None, None).await?;
+    let empty_commit = Commit::new(
+        author,
+        committer,
+        empty_tree.id,
+        Vec::new(),
+        &format_commit_msg("am --abort: restore unborn state", None),
+    );
+    save_object(&empty_commit, &empty_commit.id).map_err(|error| {
+        am_state_error(format!("failed to save the unborn abort commit: {error}"))
+    })?;
+    let mut child = output.child_output_config();
+    child.quiet = true;
+    crate::command::restore::execute_safe(
+        RestoreArgs {
+            pathspec: vec![".".to_string()],
+            source: Some(empty_commit.id.to_string()),
+            worktree: true,
+            staged: true,
+            ours: false,
+            theirs: false,
+            ignore_unmerged: false,
+            merge: false,
+            conflict: None,
+            pathspec_from_file: None,
+            pathspec_file_nul: false,
+            no_progress: false,
+            overlay: false,
+            no_overlay: false,
+        },
+        &child,
+    )
+    .await
+    .map_err(|error| {
+        am_state_error(format!(
+            "failed to restore the unborn am index/worktree: {}",
+            error.message()
+        ))
+    })
+}
+
+async fn release_unborn_abort_state(state: &AmState) -> CliResult<()> {
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| am_state_error(format!("failed to detect repository backend: {error}")))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::worktree_scope::request_db()
+                .await
+                .map_err(|error| {
+                    am_state_error(format!(
+                        "cannot open the repository database for am --abort: {error}"
+                    ))
+                })?;
+            let txn = crate::internal::db::begin_write_transaction(&db)
+                .await
+                .map_err(|error| {
+                    am_state_error(format!("failed to begin am --abort transaction: {error}"))
+                })?;
+            let branch = Branch::find_branch_result_with_conn(&txn, &state.head_name, None)
+                .await
+                .map_err(|error| {
+                    am_state_error(format!(
+                        "failed to read branch '{}' during am --abort: {error}",
+                        state.head_name
+                    ))
+                })?;
+            let actual = branch.as_ref().map(|branch| branch.commit);
+            if actual != state.expected_head {
+                let _ = txn.rollback().await;
+                return Err(unborn_abort_refusal());
+            }
+            if state.expected_head.is_some() {
+                Branch::delete_branch_result_with_conn(&txn, &state.head_name, None)
+                    .await
+                    .map_err(|error| {
+                        am_state_error(format!(
+                            "failed to delete the branch created by am '{}': {error}",
+                            state.head_name
+                        ))
+                    })?;
+            }
+            if test_failpoint_enabled("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN") {
+                let branch =
+                    Branch::find_branch_result_with_conn(&txn, &state.head_name, None).await
+                        .map_err(|error| {
+                            am_state_error(format!(
+                                "failed to verify the deleted branch in the am --abort transaction: {error}"
+                            ))
+                        })?;
+                if branch.is_some() {
+                    let _ = txn.rollback().await;
+                    return Err(am_state_error(
+                        "test-injected am abort failure: the branch ref still exists in the transaction"
+                            .to_string(),
+                    ));
+                }
+                let _ = txn.rollback().await;
+                return Err(am_state_error(
+                    "test-injected am abort failure after deleting the branch ref in the transaction"
+                        .to_string(),
+                ));
+            }
+            sequencer::clear_am_with_conn(&txn).await.map_err(|error| {
+                am_state_error(format!("failed to clear am sequence_state: {error}"))
+            })?;
+            txn.commit().await.map_err(|error| {
+                am_state_error(format!("failed to commit am --abort transaction: {error}"))
+            })?;
+            Ok(())
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let branch = Branch::find_branch_result(&state.head_name, None)
+                .await
+                .map_err(|error| {
+                    am_state_error(format!(
+                        "failed to read branch '{}' during am --abort: {error}",
+                        state.head_name
+                    ))
+                })?;
+            let actual = branch.as_ref().map(|branch| branch.commit);
+            if actual != state.expected_head {
+                return Err(unborn_abort_refusal());
+            }
+            if test_failpoint_enabled("LIBRA_TEST_AM_FAIL_IN_ABORT_TXN") {
+                return Err(am_state_error(
+                    "test-injected am abort failure after deleting the branch ref in the transaction"
+                        .to_string(),
+                ));
+            }
+            if state.expected_head.is_some() {
+                Branch::delete_branch_result(&state.head_name, None)
+                    .await
+                    .map_err(|error| {
+                        am_state_error(format!(
+                            "failed to delete the branch created by am '{}': {error}",
+                            state.head_name
+                        ))
+                    })?;
+            }
+            sequencer::clear_am()
+                .await
+                .map_err(|error| am_state_error(format!("failed to clear am state: {error}")))?;
+            Ok(())
+        }
+    }
+}
+
+fn unborn_abort_refusal() -> CliError {
+    CliError::fatal(
+        "the branch gained commits since am paused; refusing to discard them with a hard reset",
+    )
+    .with_stable_code(StableErrorCode::RepoStateInvalid)
+    .with_hint(
+        "the branch was unborn when am paused, so there is no earlier tip to reset to; save the new commits on another branch first ('libra branch <name>')",
+    )
+    .with_hint("the new commits stay reachable via the reflog either way")
+}
+
 async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
     let state = load_state_or_error().await?;
     ensure_state_branch(&state).await?;
@@ -388,26 +564,58 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
     // restore-to-pre-am behavior.
     let current_head = Head::current_commit_result()
         .await
-        .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?
-        .ok_or_else(|| am_state_error("HEAD disappeared during am".to_string()))?;
-    if current_head != state.expected_head
-        && crate::internal::merge_base::is_ancestor(&state.expected_head, &current_head)
-            .unwrap_or(false)
-    {
-        return Err(CliError::fatal(
-            "the branch gained commits since am paused; refusing to discard them with a \
-             hard reset",
-        )
-        .with_stable_code(StableErrorCode::RepoStateInvalid)
-        .with_hint(format!(
-            "keep them: move the branch back to the paused tip first ('libra reset --hard {}'), then re-run 'libra am --abort' or '--skip'",
-            short_display_hash(&state.expected_head.to_string())
-        ))
-        .with_hint("the new commits stay reachable via the reflog either way"));
+        .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?;
+    if state.head_orig.is_none() {
+        // #907 SA-09g: an unborn-start session has no earlier tip to reset to.
+        // Any HEAD that is present but is not the paused tip (the first
+        // applied root, or a later expected commit) is user work this abort
+        // would otherwise discard, so refuse before any write.
+        if current_head.is_some() && current_head != state.expected_head {
+            return Err(unborn_abort_refusal());
+        }
+    } else {
+        let current_head =
+            current_head.ok_or_else(|| am_state_error("HEAD disappeared during am".to_string()))?;
+        let expected_head = state.expected_head()?;
+        if current_head != expected_head
+            && crate::internal::merge_base::is_ancestor(&expected_head, &current_head)
+                .unwrap_or(false)
+        {
+            return Err(CliError::fatal(
+                "the branch gained commits since am paused; refusing to discard them with a \
+                 hard reset",
+            )
+            .with_stable_code(StableErrorCode::RepoStateInvalid)
+            .with_hint(format!(
+                "keep them: move the branch back to the paused tip first ('libra reset --hard {}'), then re-run 'libra am --abort' or '--skip'",
+                short_display_hash(&expected_head.to_string())
+            ))
+            .with_hint("the new commits stay reachable via the reflog either way"));
+        }
     }
     let current_targets = state.payload.patches[state.payload.current].targets.clone();
-    let restored = state.head_orig.to_string();
-    reset_hard(&restored, output).await?;
+    let restored_head = state.head_orig.map(|oid| oid.to_string());
+    if let Some(restored) = state.head_orig {
+        reset_hard(&restored.to_string(), output).await?;
+    } else {
+        // #907: an unborn-start series has no pre-am commit to restore. Git's
+        // `am_abort` cleans the index/worktree to the empty tree and deletes
+        // the branch ref, leaving the symbolic HEAD pointing at the now-unborn
+        // branch. Restore from a synthetic empty-root commit so the branch ref
+        // itself does not move before the guarded delete/clear transaction.
+        restore_empty_worktree(output).await?;
+        if let Some(moved_to) = std::env::var_os("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO")
+            .filter(|_| test_failpoint_enabled("LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO"))
+        {
+            let moved_to = moved_to.to_string_lossy().into_owned();
+            Branch::update_branch(&state.head_name, &moved_to, None)
+                .await
+                .map_err(|error| {
+                    am_state_error(format!("test-injected branch move failed: {error}"))
+                })?;
+        }
+        release_unborn_abort_state(&state).await?;
+    }
     cleanup_untracked_patch_targets(&current_targets)?;
     sequencer::clear_am()
         .await
@@ -415,7 +623,7 @@ async fn abort_am(output: &OutputConfig) -> CliResult<AmOutput> {
     Ok(AmOutput {
         action: "abort".to_string(),
         applied: Vec::new(),
-        restored_head: Some(restored),
+        restored_head,
     })
 }
 
@@ -541,8 +749,7 @@ async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<Appli
         .map_err(|error| am_state_error(format!("failed to create am commit tree: {error}")))?;
     let parent = Head::current_commit_result()
         .await
-        .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?
-        .ok_or_else(|| am_state_error("HEAD disappeared during am".to_string()))?;
+        .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?;
     if parent != state.expected_head {
         return Err(am_head_moved(state, parent));
     }
@@ -554,7 +761,7 @@ async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<Appli
         author,
         committer,
         tree_id,
-        vec![parent],
+        parent.into_iter().collect(),
         &format_commit_msg(&mail.message, None),
     );
     save_object(&commit, &commit.id).map_err(|error| {
@@ -566,7 +773,7 @@ async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<Appli
 
     let mut next = state.clone();
     next.payload.current += 1;
-    next.expected_head = commit.id;
+    next.expected_head = Some(commit.id);
     let next_sequence = if next.payload.current < next.payload.patches.len() {
         Some(next.to_sequence()?)
     } else {
@@ -576,33 +783,133 @@ async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<Appli
     let new_id = commit.id.to_string();
     let transaction_id = new_id.clone();
     let context = ReflogContext {
-        old_oid: parent.to_string(),
+        old_oid: parent.map_or_else(
+            || git_internal::hash::ObjectHash::zero_str(git_internal::hash::get_hash_kind()),
+            |oid| oid.to_string(),
+        ),
         new_oid: new_id.clone(),
         action: ReflogAction::Commit {
             message: mail.message.clone(),
         },
     };
-    with_reflog(
-        context,
-        move |txn| {
-            Box::pin(async move {
-                Branch::update_branch_with_conn(txn, &branch, &transaction_id, None).await?;
-                match next_sequence {
-                    Some(sequence) => sequencer::save_am_with_conn(txn, &sequence).await?,
-                    None => sequencer::clear_am_with_conn(txn).await?,
-                }
-                Ok(())
-            })
-        },
-        true,
-    )
-    .await
-    .map_err(|error| {
-        am_state_error(format!(
-            "failed to update the branch, reflog, and am state for '{}': {error}",
-            mail.source
-        ))
-    })?;
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| am_state_error(format!("failed to detect storage backend: {error}")))?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| {
+                    am_state_error(format!(
+                        "failed to open git store for '{}': {error}",
+                        mail.source
+                    ))
+                })?;
+            let config_store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                .await
+                .map_err(|error| {
+                    am_state_error(format!(
+                        "failed to open config store for '{}': {error}",
+                        mail.source
+                    ))
+                })?;
+            let scope = crate::internal::worktree_scope::WorktreeScope::current();
+            if let Some(other) = Head::branch_checked_out_elsewhere_for_scope_result_with_store(
+                git_store.as_ref(),
+                &branch,
+                &scope,
+            )
+            .await
+            .map_err(|error| {
+                am_state_error(format!(
+                    "failed to check branch checkout state for '{}': {error}",
+                    mail.source
+                ))
+            })? {
+                return Err(am_state_error(format!(
+                    "branch '{branch}' is checked out at worktree '{other}'"
+                )));
+            }
+            let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                config_store.as_ref(),
+                &context,
+                crate::internal::reflog::HEAD,
+            )
+            .await;
+            let branch_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                config_store.as_ref(),
+                &context,
+                &format!("refs/heads/{branch}"),
+            )
+            .await;
+            let key = crate::storage::git_store::RefKey::LocalBranch {
+                name: branch.clone(),
+            };
+            let expected =
+                parent.map(|oid| crate::storage::git_store::RefTarget::Direct(oid.to_string()));
+            let new_target = crate::storage::git_store::RefTarget::Direct(transaction_id.clone());
+            let outcome = git_store
+                .update_ref_cas(
+                    &key,
+                    expected.as_ref(),
+                    Some(&new_target),
+                    &[head_reflog, branch_reflog],
+                )
+                .await
+                .map_err(|error| {
+                    am_state_error(format!(
+                        "failed to update the branch and reflog for '{}': {error}",
+                        mail.source
+                    ))
+                })?;
+            if !matches!(
+                outcome,
+                crate::storage::git_store::RefCasOutcome::Applied { .. }
+            ) {
+                return Err(am_state_error(format!(
+                    "concurrent ref update while applying '{}'",
+                    mail.source
+                )));
+            }
+            match next_sequence {
+                Some(sequence) => sequencer::save_am(&sequence).await.map_err(|error| {
+                    am_state_error(format!(
+                        "failed to save am state for '{}': {error}",
+                        mail.source
+                    ))
+                })?,
+                None => sequencer::clear_am().await.map_err(|error| {
+                    am_state_error(format!(
+                        "failed to clear am state for '{}': {error}",
+                        mail.source
+                    ))
+                })?,
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            with_reflog(
+                context,
+                move |txn| {
+                    Box::pin(async move {
+                        Branch::update_branch_with_conn(txn, &branch, &transaction_id, None)
+                            .await?;
+                        match next_sequence {
+                            Some(sequence) => sequencer::save_am_with_conn(txn, &sequence).await?,
+                            None => sequencer::clear_am_with_conn(txn).await?,
+                        }
+                        Ok(())
+                    })
+                },
+                true,
+            )
+            .await
+            .map_err(|error| {
+                am_state_error(format!(
+                    "failed to update the branch, reflog, and am state for '{}': {error}",
+                    mail.source
+                ))
+            })?;
+        }
+    }
     *state = next;
 
     Ok(AppliedMail {
@@ -1201,20 +1508,26 @@ async fn ensure_state_branch(state: &AmState) -> CliResult<()> {
 async fn ensure_expected_head(state: &AmState) -> CliResult<()> {
     let current = Head::current_commit_result()
         .await
-        .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?
-        .ok_or_else(|| am_state_error("HEAD disappeared during am".to_string()))?;
+        .map_err(|error| am_state_error(format!("failed to resolve HEAD commit: {error}")))?;
     if current != state.expected_head {
         return Err(am_head_moved(state, current));
     }
     Ok(())
 }
 
-fn am_head_moved(state: &AmState, current: ObjectHash) -> CliError {
+fn am_head_moved(state: &AmState, current: Option<ObjectHash>) -> CliError {
     CliError::conflict(format!(
         "branch '{}' moved during am (expected {}, found {})",
         state.head_name,
-        short_display_hash(&state.expected_head.to_string()),
-        short_display_hash(&current.to_string())
+        short_display_hash(
+            &state
+                .expected_head
+                .map_or_else(|| "<missing>".to_string(), |oid| oid.to_string()),
+        ),
+        current.map_or_else(
+            || "<missing>".to_string(),
+            |oid| short_display_hash(&oid.to_string()).to_string()
+        )
     ))
     .with_hint("restore the expected branch tip before continuing or skipping")
     .with_hint("or run 'libra am --abort' to restore the pre-am tip")
@@ -1360,7 +1673,7 @@ mod tests {
 
     use serial_test::serial;
 
-    use super::resolve_three_way_bases;
+    use super::*;
     use crate::utils::{
         error::StableErrorCode,
         test::{ChangeDirGuard, setup_with_new_libra_in},
@@ -1430,5 +1743,48 @@ index abcdef01..0123456789abcdef0123456789abcdef01234567 100644
                 && !rendered.contains("not found"),
             "{rendered}"
         );
+    }
+    #[test]
+    fn am_state_unborn_encoding_wiring() {
+        let payload = AmPayload {
+            patches: vec![MailPatch {
+                source: "0001.patch".to_string(),
+                author: "A <a@b>".to_string(),
+                author_date: "0 +0000".to_string(),
+                message: "m".to_string(),
+                patch: "diff --git a/f b/f\nnew file mode 100644\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+x\n".to_string(),
+                targets: vec!["f".to_string()],
+            }],
+            current: 0,
+            three_way: false,
+            paused_in_conflict: false,
+        };
+        let unborn = AmState {
+            head_name: "main".to_string(),
+            head_orig: None,
+            expected_head: None,
+            payload: payload.clone(),
+        };
+        let sequence = unborn.to_sequence().expect("encode unborn");
+        assert!(sequence.head_orig.bytes().all(|b| b == b'0'));
+        assert!(sequence.current_oid.bytes().all(|b| b == b'0'));
+        let decoded = AmState::from_sequence(sequence).expect("decode unborn");
+        assert_eq!(decoded.head_orig, None);
+        assert_eq!(decoded.expected_head, None);
+
+        let oid = crate::internal::object_format::digest(
+            git_internal::hash::get_hash_kind(),
+            b"am-state-test",
+        );
+        let born = AmState {
+            head_name: "main".to_string(),
+            head_orig: Some(oid),
+            expected_head: Some(oid),
+            payload,
+        };
+        let decoded =
+            AmState::from_sequence(born.to_sequence().expect("encode born")).expect("decode born");
+        assert_eq!(decoded.head_orig, Some(oid));
+        assert_eq!(decoded.expected_head, Some(oid));
     }
 }

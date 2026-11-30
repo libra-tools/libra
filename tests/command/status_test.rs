@@ -4993,3 +4993,329 @@ fn eol_fast_forward_scripts(auto: bool) -> (tempfile::TempDir, Vec<u8>) {
     }
     (temp, tip)
 }
+
+#[cfg(unix)]
+#[test]
+fn status_does_not_traverse_leading_symlinks() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    for (path, content) in [("a/b/c/d", "d\n"), ("a/b-2/c/d", "d\n"), ("a/x", "x\n")] {
+        std::fs::create_dir_all(p.join(path).parent().unwrap()).unwrap();
+        std::fs::write(p.join(path), content).unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add tree");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "tree", "--no-gpg-sign"], p),
+        "commit tree",
+    );
+    std::fs::remove_dir_all(p.join("a/b")).unwrap();
+    std::os::unix::fs::symlink("b-2", p.join("a/b")).unwrap();
+    std::fs::remove_dir_all(p.join("a/b-2")).unwrap();
+    std::os::unix::fs::symlink("b", p.join("a/b-2")).unwrap();
+    let out = run_libra_command(&["status", "--short", "--no-branch"], p);
+    assert_cli_success(&out, "status loop");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(" D a/b/c/d"), "{stdout}");
+    assert!(stdout.contains(" D a/b-2/c/d"), "{stdout}");
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::create_dir_all(p.join("d")).unwrap();
+    std::fs::write(p.join("d/f"), "same\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "d/f"], p), "add d/f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "d/f", "--no-gpg-sign"], p),
+        "commit d/f",
+    );
+    let ext = tempfile::tempdir().unwrap();
+    std::fs::write(ext.path().join("f"), "same\n").unwrap();
+    std::fs::remove_dir_all(p.join("d")).unwrap();
+    std::os::unix::fs::symlink(ext.path(), p.join("d")).unwrap();
+    let out = run_libra_command(&["status", "--short"], p);
+    assert_cli_success(&out, "status external symlink");
+    assert!(String::from_utf8_lossy(&out.stdout).contains(" D d/f"));
+
+    std::fs::remove_file(p.join("d")).unwrap();
+    std::os::unix::fs::symlink("missing", p.join("d")).unwrap();
+    let out = run_libra_command(&["status", "--short"], p);
+    assert_cli_success(&out, "status dangling symlink");
+    assert!(String::from_utf8_lossy(&out.stdout).contains(" D d/f"));
+}
+
+#[test]
+fn verbose_staged_and_unstaged_diff() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("a.txt"), "a\nstaged-line\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "stage");
+    std::fs::write(p.join("a.txt"), "a\nstaged-line\nunstaged-line\n").unwrap();
+    let head = run_libra_command(&["rev-parse", "HEAD"], p);
+    let index = run_libra_command(&["ls-files", "-s"], p);
+
+    let verbose = run_libra_command(&["status", "-v"], p);
+    assert_cli_success(&verbose, "status -v");
+    let stdout = String::from_utf8_lossy(&verbose.stdout);
+    assert!(stdout.contains("diff --git c/a.txt i/a.txt"), "{stdout}");
+    assert!(stdout.contains("+staged-line"), "{stdout}");
+    assert!(!stdout.contains("+unstaged-line"), "{stdout}");
+    let long = run_libra_command(&["status", "--verbose"], p);
+    assert_eq!(long.stdout, verbose.stdout);
+
+    let vv = run_libra_command(&["status", "-vv"], p);
+    assert_cli_success(&vv, "status -vv");
+    let stdout = String::from_utf8_lossy(&vv.stdout);
+    assert!(stdout.contains("Changes to be committed:"), "{stdout}");
+    assert!(
+        stdout.contains("Changes not staged for commit:"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("+staged-line"), "{stdout}");
+    assert!(stdout.contains("+unstaged-line"), "{stdout}");
+    assert!(stdout.contains("diff --git i/a.txt w/a.txt"), "{stdout}");
+
+    assert_eq!(
+        run_libra_command(&["rev-parse", "HEAD"], p).stdout,
+        head.stdout
+    );
+    assert_eq!(
+        run_libra_command(&["ls-files", "-s"], p).stdout,
+        index.stdout
+    );
+}
+
+#[test]
+fn global_git_dir_and_work_tree() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("r");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    configure_identity_via_cli(&repo);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-gpg-sign"], &repo),
+        "commit",
+    );
+    std::fs::write(repo.join("u.txt"), "u\n").unwrap();
+    let work = root.path().join("w");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "a\n").unwrap();
+    std::fs::write(work.join("w.txt"), "w\n").unwrap();
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let git_dir = repo.join(".libra");
+    let out = run_libra_command(
+        &[
+            &format!("--git-dir={}", git_dir.display()),
+            &format!("--work-tree={}", work.display()),
+            "status",
+            "--short",
+            "--no-branch",
+        ],
+        &outside,
+    );
+    assert_cli_success(&out, "git-dir/work-tree");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "?? w.txt\n");
+
+    let spaced = run_libra_command(
+        &["--git-dir", git_dir.to_str().unwrap(), "status"],
+        &outside,
+    );
+    assert_ne!(spaced.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&spaced.stderr).contains("LBR-CLI-002"));
+
+    let missing_git = run_libra_command(
+        &[
+            &format!("--git-dir={}/none", root.path().display()),
+            "status",
+        ],
+        &outside,
+    );
+    assert_ne!(missing_git.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&missing_git.stderr).contains("LBR-REPO-001"));
+
+    let missing_work = run_libra_command(
+        &[
+            &format!("--git-dir={}", git_dir.display()),
+            &format!("--work-tree={}/none", root.path().display()),
+            "status",
+        ],
+        &outside,
+    );
+    assert_ne!(missing_work.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&missing_work.stderr).contains("LBR-IO-001"));
+
+    for flag in ["--git-dir=", "--work-tree="] {
+        let empty = run_libra_command(&[flag, "status"], &outside);
+        assert_ne!(empty.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&empty.stderr).contains("LBR-CLI-002"));
+    }
+
+    let spaced_work = run_libra_command(
+        &[
+            &format!("--git-dir={}", git_dir.display()),
+            "--work-tree",
+            work.to_str().unwrap(),
+            "status",
+        ],
+        &outside,
+    );
+    assert_ne!(spaced_work.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&spaced_work.stderr).contains("LBR-CLI-002"));
+}
+
+#[test]
+fn global_git_dir_and_work_tree_space_form() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("r");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    configure_identity_via_cli(&repo);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-gpg-sign"], &repo),
+        "commit",
+    );
+    std::fs::write(repo.join("u.txt"), "u\n").unwrap();
+    let work = root.path().join("w");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "a\n").unwrap();
+    std::fs::write(work.join("w.txt"), "w\n").unwrap();
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let git_dir = repo.join(".libra");
+
+    let out = run_libra_command(
+        &[
+            "--git-dir",
+            git_dir.to_str().unwrap(),
+            "--work-tree",
+            work.to_str().unwrap(),
+            "status",
+            "--short",
+            "--no-branch",
+        ],
+        &outside,
+    );
+    assert_cli_success(&out, "space form");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "?? w.txt\n");
+
+    let dash_value = run_libra_command(&["--git-dir", "--json", "status"], &outside);
+    assert_ne!(dash_value.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&dash_value.stderr).contains("Error-Code: LBR-REPO-001"));
+
+    let missing_git = run_libra_command(&["--git-dir"], &outside);
+    assert_ne!(missing_git.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&missing_git.stderr).contains("LBR-CLI-002"));
+
+    let missing_work = run_libra_command(
+        &[&format!("--git-dir={}", git_dir.display()), "--work-tree"],
+        &outside,
+    );
+    assert_ne!(missing_work.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&missing_work.stderr).contains("LBR-CLI-002"));
+
+    let work_dash = run_libra_command(
+        &[
+            &format!("--git-dir={}", git_dir.display()),
+            "--work-tree",
+            "--json",
+            "status",
+        ],
+        &outside,
+    );
+    assert_ne!(work_dash.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&work_dash.stderr).contains("Error-Code: LBR-IO-001"));
+}
+
+#[test]
+fn git_dir_env_overrides_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    let c = root.path().join("c");
+    let r = root.path().join("r");
+    let s = root.path().join("s");
+    for repo in [&c, &r, &s] {
+        assert_cli_success(&run_libra_command(&["init"], repo), "init");
+        configure_identity_via_cli(repo);
+        assert_cli_success(
+            &run_libra_command(
+                &["commit", "--allow-empty", "-m", "c1", "--no-gpg-sign"],
+                repo,
+            ),
+            "first commit",
+        );
+    }
+    std::fs::write(r.join("u.txt"), "u\n").unwrap();
+    let work = root.path().join("w");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("w.txt"), "w\n").unwrap();
+    let git_dir = r.join(".libra").to_string_lossy().into_owned();
+    let work_tree = r.to_string_lossy().into_owned();
+
+    let head = run_libra_command_with_env(
+        &["rev-parse", "HEAD"],
+        &c,
+        &[("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &work_tree)],
+    );
+    assert_cli_success(&head, "env rev-parse");
+    let r_head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+
+    let c_before = run_libra_command(&["rev-parse", "HEAD"], &c);
+    let r_after = run_libra_command_with_env(
+        &["commit", "--allow-empty", "-m", "r2", "--no-gpg-sign"],
+        &c,
+        &[("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &work_tree)],
+    );
+    assert_cli_success(&r_after, "env commit");
+    let c_after = run_libra_command(&["rev-parse", "HEAD"], &c);
+    assert_eq!(c_before.stdout, c_after.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^"], &r).stdout).trim(),
+        r_head
+    );
+
+    let explicit = run_libra_command_with_env(
+        &[
+            &format!("--git-dir={}", s.join(".libra").display()),
+            "rev-parse",
+            "HEAD",
+        ],
+        &c,
+        &[("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &work_tree)],
+    );
+    assert_cli_success(&explicit, "explicit wins");
+    assert_eq!(
+        explicit.stdout,
+        run_libra_command(&["rev-parse", "HEAD"], &s).stdout
+    );
+
+    let missing = run_libra_command_with_env(
+        &["rev-parse", "HEAD"],
+        &c,
+        &[("GIT_DIR", root.path().join("none").to_str().unwrap())],
+    );
+    assert_ne!(missing.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("LBR-REPO-001"));
+
+    let w_env = work.to_string_lossy().into_owned();
+    let status = run_libra_command_with_env(
+        &["status", "--short", "--no-branch"],
+        &c,
+        &[("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &w_env)],
+    );
+    assert_cli_success(&status, "env work tree");
+    assert!(String::from_utf8_lossy(&status.stdout).contains("?? w.txt"));
+
+    let explicit_work = run_libra_command_with_env(
+        &[
+            &format!("--git-dir={}", r.join(".libra").display()),
+            &format!("--work-tree={}", r.display()),
+            "status",
+            "--short",
+            "--no-branch",
+        ],
+        &c,
+        &[("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &w_env)],
+    );
+    assert_cli_success(&explicit_work, "explicit work tree wins");
+    assert!(String::from_utf8_lossy(&explicit_work.stdout).contains("?? u.txt"));
+}

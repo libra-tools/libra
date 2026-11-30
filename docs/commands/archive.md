@@ -38,6 +38,9 @@ an existing `TREEISH`. `export-subst` is not implemented.
 | `--prefix <PREFIX>` | | Prepend a relative directory prefix to each archived path | none |
 | `--verbose` | `-v` | Report each archived path (prefix applied) to stderr as progress | false |
 | `--add-file=<file>` | | Add an untracked working-tree file to the archive at its basename (under `--prefix`). Repeatable; not subject to the `[PATH]...` filter. Must appear before `[TREEISH]`. | none |
+| `--add-virtual-file=<path>:<content>` | | Add an inline file (repeatable); path traversal/absolute/`.libra` paths are rejected. | none |
+| `--worktree-attributes` | | Evaluate `export-ignore` from the working tree root attribute files instead of the archived tree. | false |
+| `--remote=<repo>` / `--exec=<cmd>` | | Accepted for Git parity but refused with `LBR-UNSUPPORTED-001`; fetch the commit locally and archive it. | N/A |
 | `--compression-level <0-9>` | | Compression level for `tar.gz`/`tar.bz2`/`zip` (ignored for plain `tar`). This is Git's `-0`..`-9`, which clap can't model as bare numeric flags. bzip2 has no level 0, so 0 is treated as 1. | format default |
 | `--mtime <time>` | | Set the modification time of all archive entries (same date formats as `--since`/`--until`: `YYYY-MM-DD`, RFC 3339, relative, or a Unix timestamp). | the archived commit's committer time |
 

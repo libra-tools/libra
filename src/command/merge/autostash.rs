@@ -444,7 +444,9 @@ pub(super) async fn resolve_pending_autostash_with(
     // A conflicted squash has no merge sidecar, but its unmerged stages must
     // survive. Git leaves its autostash for a later stash pop in this case.
     if preserve_conflicts {
-        return store_pending_autostash(output, &snapshot, &oid).await;
+        // A conflicted squash has no merge state; keep the sidecar so the
+        // ordinary `commit` that finishes the squash applies it.
+        return Some("kept".to_string());
     }
     match crate::command::stash::apply_held_stash_commit(&oid).await {
         Ok(()) => {
@@ -468,7 +470,9 @@ pub(super) async fn resolve_pending_autostash_with(
             // All-or-nothing apply: the merge result is intact. Promote the
             // stash into the visible list so nothing is lost.
             if !output.quiet {
-                eprintln!("Applying autostash resulted in conflicts.");
+                eprintln!(
+                    "Your local changes are stashed, however applying them resulted in conflicts."
+                );
             }
             store_pending_autostash(output, &snapshot, &oid).await
         }
@@ -576,8 +580,8 @@ pub(super) async fn prepare_merge_autostash(
                          (merge-autostash.json references stash commit {stash_commit})"
                     )));
                 }
-                if !output.quiet {
-                    eprintln!("Created autostash: {stash_commit}");
+                if !output.quiet && !output.is_json() {
+                    println!("Created autostash: {stash_commit}");
                 }
             }
             Ok(None) => {}

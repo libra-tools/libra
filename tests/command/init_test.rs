@@ -11,6 +11,7 @@ use std::{
 use libra::internal::{config::ConfigKv, db::get_db_conn_instance_for_path, model::config};
 use pgp::composed::{Deserializable, SignedPublicKey};
 use sea_orm::EntityTrait;
+use serial_test::serial;
 use tempfile::tempdir;
 
 use super::{assert_cli_success, run_libra_command};
@@ -559,7 +560,7 @@ fn init_reinit_ignored_flag_warning_triggers_exit_code_on_warning() {
     );
     let stderr = String::from_utf8_lossy(&warned.stderr);
     assert!(
-        stderr.contains("ignoring --initial-branch"),
+        stderr.contains("re-init: ignored --initial-branch"),
         "expected an ignored-flag warning, got: {stderr}"
     );
     assert_ne!(
@@ -2263,7 +2264,10 @@ fn test_t0001_initial_branch_ports() {
     );
     assert_cli_success(&reinit, "reinit with different initial-branch");
     let stderr = String::from_utf8_lossy(&reinit.stderr);
-    assert!(stderr.contains("ignoring --initial-branch"));
+    assert!(
+        stderr.contains("re-init: ignored --initial-branch=ignore"),
+        "{stderr}"
+    );
     let branch_after = run_libra_command(&["branch", "--show-current"], &repo_hello);
     assert_eq!(
         String::from_utf8_lossy(&branch_after.stdout).trim(),
@@ -2335,4 +2339,482 @@ fn test_init_issue473_verified_ok_guards() {
         "custom content\n",
         "customized file must be preserved by top-up"
     );
+}
+
+#[test]
+#[serial(cwd)]
+fn reinit_ignored_initial_branch_warning() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false", "-b", "main"], &repo),
+        "init",
+    );
+    let reinit = run_libra_command(&["init", "--vault=false", "-b", "foo"], &repo);
+    assert_cli_success(&reinit, "reinit");
+    let stderr = String::from_utf8_lossy(&reinit.stderr);
+    assert!(
+        stderr.contains("warning: re-init: ignored --initial-branch=foo"),
+        "{stderr}"
+    );
+    let branch = run_libra_command(&["branch", "--show-current"], &repo);
+    assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), "main");
+}
+
+fn relative_entries(root: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            out.push(
+                path.strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            if path.is_dir() {
+                walk(base, &path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn missing_template_warns_and_succeeds() {
+    let root = tempdir().unwrap();
+    let missing = root.path().join("missing");
+    let repo = root.path().join("repo");
+    let out = run_libra_command(
+        &[
+            "init",
+            &format!("--template={}", missing.display()),
+            repo.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert_cli_success(&out, "missing template init");
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&format!(
+        "warning: templates not found in {}",
+        missing.display()
+    )));
+
+    let plain = root.path().join("plain");
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--template=", plain.to_str().unwrap()],
+            root.path(),
+        ),
+        "plain init",
+    );
+    assert_eq!(
+        relative_entries(&repo.join(".libra")),
+        relative_entries(&plain.join(".libra"))
+    );
+    assert_cli_success(
+        &run_libra_command(&["status"], &repo),
+        "open missing-template repo",
+    );
+
+    let long_name = "x".repeat(10_001);
+    let long_template = root.path().join(&long_name);
+    let long_repo = root.path().join("long-repo");
+    let out = run_libra_command(
+        &[
+            "init",
+            &format!("--template={}", long_template.display()),
+            long_repo.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert_cli_success(&out, "long template init");
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&format!(
+        "warning: templates not found in {}",
+        long_template.display()
+    )));
+    assert_eq!(
+        relative_entries(&long_repo.join(".libra")),
+        relative_entries(&plain.join(".libra"))
+    );
+    assert_cli_success(
+        &run_libra_command(&["status"], &long_repo),
+        "open long-template repo",
+    );
+}
+
+#[test]
+fn global_dash_c_directory() {
+    let root = tempdir().unwrap();
+    let repo = root.path().join("r");
+    super::init_repo_via_cli(&repo);
+    fs::write(repo.join("u.txt"), "u\n").unwrap();
+    fs::write(repo.join("-C"), "-C\n").unwrap();
+    let baseline = run_libra_command(&["status", "--short"], &repo);
+    assert_cli_success(&baseline, "baseline status");
+    let outside = root.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+
+    let split = run_libra_command(
+        &["-C", repo.to_str().unwrap(), "status", "--short"],
+        &outside,
+    );
+    assert_cli_success(&split, "-C split");
+    assert_eq!(split.stdout, baseline.stdout);
+
+    let joined = format!("-C{}", repo.display());
+    let attached = run_libra_command(&[&joined, "status", "--short"], &outside);
+    assert_cli_success(&attached, "-C attached");
+    assert_eq!(attached.stdout, baseline.stdout);
+
+    let late = run_libra_command(
+        &[
+            "--no-pager",
+            "--color=never",
+            "--max-connections",
+            "8",
+            "-C",
+            repo.to_str().unwrap(),
+            "status",
+            "--short",
+        ],
+        &outside,
+    );
+    assert_cli_success(&late, "late -C after global flags");
+    assert_eq!(late.stdout, baseline.stdout);
+
+    let empty = run_libra_command(&["-C", "", "status", "--short"], &repo);
+    assert_cli_success(&empty, "-C empty stays put");
+    assert_eq!(empty.stdout, baseline.stdout);
+
+    let missing_value = run_libra_command(&["-C"], &outside);
+    assert_ne!(missing_value.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&missing_value.stderr).contains("LBR-CLI-002"));
+
+    let missing_dir = run_libra_command(&["-C", "does-not-exist", "status"], &outside);
+    assert_ne!(missing_dir.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&missing_dir.stderr).contains("LBR-IO-001"));
+}
+
+#[test]
+fn global_bare_init() {
+    let root = tempdir().unwrap();
+    let b1 = root.path().join("b1");
+    let b2 = root.path().join("b2");
+    assert_cli_success(
+        &run_libra_command(&["--bare", "init", b1.to_str().unwrap()], root.path()),
+        "global bare init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", b2.to_str().unwrap()], root.path()),
+        "subcommand bare init",
+    );
+    let names = |path: &Path| {
+        let mut names: Vec<String> = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&b1), names(&b2));
+    let bare = run_libra_command(
+        &["-C", b1.to_str().unwrap(), "config", "get", "core.bare"],
+        root.path(),
+    );
+    assert_cli_success(&bare, "core.bare");
+    assert_eq!(String::from_utf8_lossy(&bare.stdout).trim(), "true");
+
+    let nonbare = root.path().join("r");
+    super::init_repo_via_cli(&nonbare);
+    let storage = nonbare.join(".libra");
+    let inside = run_libra_command(&["--bare", "rev-parse", "--is-bare-repository"], &storage);
+    assert_cli_success(&inside, "bare rev-parse");
+    assert_eq!(String::from_utf8_lossy(&inside.stdout).trim(), "true");
+
+    let root_status = run_libra_command(&["--bare", "status"], &nonbare);
+    assert_ne!(root_status.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&root_status.stderr).contains("LBR-REPO-001"));
+
+    let storage_status = run_libra_command(&["--bare", "status"], &storage);
+    assert_ne!(storage_status.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&storage_status.stderr).contains("LBR-REPO-003"));
+}
+
+#[test]
+fn global_dash_c_interleaves_with_global_flags() {
+    let root = tempdir().unwrap();
+    let repo = root.path().join("r");
+    super::init_repo_via_cli(&repo);
+    fs::write(repo.join("u.txt"), "u\n").unwrap();
+    fs::create_dir(repo.join("sub")).unwrap();
+    let outside = root.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let baseline = run_libra_command(&["status", "--short"], &repo);
+
+    let json_args = ["--json", "-C", repo.to_str().unwrap(), "status", "--short"];
+    let json = run_libra_command(&json_args, &outside);
+    assert_cli_success(&json, "json with late -C");
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).expect("JSON status");
+    assert!(
+        String::from_utf8_lossy(&json.stdout).contains("u.txt"),
+        "{value}"
+    );
+
+    for args in [
+        vec![
+            "--progress",
+            "text",
+            "-C",
+            repo.to_str().unwrap(),
+            "status",
+            "--short",
+        ],
+        vec![
+            "--progress=text",
+            "-C",
+            repo.to_str().unwrap(),
+            "status",
+            "--short",
+        ],
+    ] {
+        let out = run_libra_command(&args, &outside);
+        assert_cli_success(&out, "progress with -C");
+        assert_eq!(out.stdout, baseline.stdout);
+    }
+
+    let missing_progress = run_libra_command(
+        &["--progress", "-C", repo.to_str().unwrap(), "status"],
+        &outside,
+    );
+    assert_ne!(missing_progress.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&missing_progress.stderr).contains("LBR-CLI-002"));
+
+    let repeated = run_libra_command(
+        &[
+            "-C",
+            repo.to_str().unwrap(),
+            "-C",
+            "sub",
+            "status",
+            "--short",
+        ],
+        &outside,
+    );
+    assert_cli_success(&repeated, "repeated -C");
+
+    let after_dash = run_libra_command(&["status", "--", "--json"], &outside);
+    assert_ne!(after_dash.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&after_dash.stderr);
+    assert!(stderr.contains("Error-Code:"), "{stderr}");
+}
+
+#[test]
+fn repositoryformatversion_and_extensions_validation() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.repositoryformatversion", "2"], p),
+        "set version 2",
+    );
+    let status = run_libra_command(&["status"], p);
+    assert_ne!(status.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&status.stderr).contains("LBR-REPO-002"));
+    let count = run_libra_command(&["count-objects"], p);
+    assert_ne!(count.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&count.stderr).contains("LBR-REPO-002"));
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.repositoryformatversion", "0"], p),
+        "repair version",
+    );
+    assert_cli_success(&run_libra_command(&["status"], p), "status after repair");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "extensions.objectformat", "sha1"], p),
+        "set v0 extension",
+    );
+    let status = run_libra_command(&["status"], p);
+    assert_ne!(status.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&status.stderr)
+            .contains("repo version is 0, but v1-only extension found")
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "extensions.objectformat"], p),
+        "unset v0 extension",
+    );
+    assert_cli_success(&run_libra_command(&["status"], p), "status after unset");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.repositoryformatversion", "1"], p),
+        "set version 1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "extensions.nosuchext", "x"], p),
+        "set unsupported extension",
+    );
+    let status = run_libra_command(&["status"], p);
+    assert_ne!(status.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&status.stderr).contains("LBR-REPO-002"));
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "extensions.nosuchext"], p),
+        "unset unsupported extension",
+    );
+    assert_cli_success(&run_libra_command(&["status"], p), "status after ext unset");
+}
+
+#[test]
+fn refstorage_extension_validation() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "extensions.refstorage", "files"], p),
+        "v0 refstorage",
+    );
+    let out = run_libra_command(&["status"], p);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("repo version is 0, but v1-only extension found")
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "extensions.refstorage"], p),
+        "unset v0",
+    );
+    assert_cli_success(&run_libra_command(&["status"], p), "after unset");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.repositoryformatversion", "1"], p),
+        "v1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "extensions.refstorage", "files"], p),
+        "files",
+    );
+    assert_cli_success(&run_libra_command(&["status"], p), "v1 files");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "extensions.refstorage", "reftable"], p),
+        "reftable",
+    );
+    let out = run_libra_command(&["status"], p);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-002"));
+    let count = run_libra_command(&["count-objects"], p);
+    assert_ne!(count.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&count.stderr).contains("LBR-REPO-002"));
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "extensions.refstorage"], p),
+        "unset reftable",
+    );
+    assert_cli_success(&run_libra_command(&["status"], p), "after reftable unset");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "extensions.refstorage", "bogus"], p),
+        "bogus",
+    );
+    let out = run_libra_command(&["status"], p);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid value for 'extensions.refstorage'")
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "extensions.refstorage", "files"], p),
+        "repair files",
+    );
+    assert_cli_success(&run_libra_command(&["status"], p), "after repair");
+}
+
+#[test]
+fn objectformat_extension_value_validation() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.repositoryformatversion", "1"], p),
+        "v1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "extensions.objectformat", "garbage"], p),
+        "garbage",
+    );
+    let out = run_libra_command(&["status"], p);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("invalid value for 'extensions.objectformat'")
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "extensions.objectformat", "sha1"], p),
+        "repair sha1",
+    );
+    assert_cli_success(&run_libra_command(&["status"], p), "after sha1 repair");
+
+    let root = tempdir().unwrap();
+    let sha256 = root.path().join("s256");
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--object-format=sha256", sha256.to_str().unwrap()],
+            root.path(),
+        ),
+        "sha256 init",
+    );
+    super::configure_identity_via_cli(&sha256);
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "core.repositoryformatversion", "1"],
+            &sha256,
+        ),
+        "sha256 v1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "extensions.objectformat", "sha1"],
+            &sha256,
+        ),
+        "mismatch",
+    );
+    let out = run_libra_command(&["status"], &sha256);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-002"));
+    let count = run_libra_command(&["count-objects"], &sha256);
+    assert_ne!(count.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&count.stderr).contains("LBR-REPO-002"));
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "extensions.objectformat", "sha256"],
+            &sha256,
+        ),
+        "repair sha256",
+    );
+    assert_cli_success(
+        &run_libra_command(&["status"], &sha256),
+        "after sha256 repair",
+    );
+
+    let blake = root.path().join("b3");
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--object-format=blake3", blake.to_str().unwrap()],
+            root.path(),
+        ),
+        "blake init",
+    );
+    super::configure_identity_via_cli(&blake);
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "core.repositoryformatversion", "1"],
+            &blake,
+        ),
+        "blake v1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "extensions.objectformat", "blake3"],
+            &blake,
+        ),
+        "blake ext",
+    );
+    assert_cli_success(&run_libra_command(&["status"], &blake), "blake consistent");
 }

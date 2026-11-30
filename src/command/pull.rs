@@ -68,15 +68,15 @@ pub struct PullArgs {
     no_rebase: bool,
 
     /// Refuse to merge unless the upstream can be fast-forwarded
-    #[clap(long = "ff-only", conflicts_with_all = ["rebase", "ff", "no_ff"])]
+    #[clap(long = "ff-only", conflicts_with_all = ["ff", "no_ff"])]
     ff_only: bool,
 
     /// Allow a fast-forward merge, overriding `pull.ff` for the invocation
-    #[clap(long, conflicts_with_all = ["no_ff", "ff_only", "rebase"])]
+    #[clap(long, conflicts_with_all = ["no_ff", "ff_only"])]
     ff: bool,
 
     /// Always create a merge commit even when fast-forward is possible
-    #[clap(long = "no-ff", conflicts_with_all = ["ff", "ff_only", "rebase"])]
+    #[clap(long = "no-ff", conflicts_with_all = ["ff", "ff_only"])]
     no_ff: bool,
 
     /// Limit the fetch to the given number of commits from each tip (shallow fetch)
@@ -488,8 +488,13 @@ pub(crate) async fn run_pull(
     // even when the merge/rebase fails.
     let integrate_result: Result<PullOutput, PullError> = if effective.rebase {
         // Rebase resolves `<remote>/<branch>` through the same public ref
-        // path used by `libra rebase`, so keep the human-readable upstream form.
-        match rebase::run_rebase_for_pull(&target.upstream, &child_output).await {
+        // path used by `libra rebase`; a local `.` upstream is a branch name,
+        // not a `./side` revision.
+        let rebase_upstream = target
+            .upstream
+            .strip_prefix("./")
+            .unwrap_or(&target.upstream);
+        match rebase::run_rebase_for_pull(rebase_upstream, &child_output).await {
             Ok(rebase_summary) => {
                 let up_to_date = matches!(
                     rebase_summary.status.as_str(),
@@ -617,24 +622,26 @@ async fn resolve_effective_pull_options(
     args: &PullArgs,
     branch: &str,
 ) -> Result<EffectivePullOptions, PullError> {
-    let explicit_merge_mode = args.no_rebase
-        || args.ff_only
-        || args.ff
-        || args.no_ff
-        || args.squash
-        || args.no_commit
-        || args.commit;
-    let rebase = if args.rebase {
+    let explicit_merge_mode = args.no_rebase || args.squash || args.no_commit || args.commit;
+    let configured_ff = configured_pull_ff().await?;
+    let rebase = if args.ff_only {
+        // `--ff-only` wins over `--rebase` in either order and over config.
+        false
+    } else if args.rebase {
         true
     } else if explicit_merge_mode {
         false
+    } else if configured_ff.0 {
+        // `pull.ff=only` wins over `pull.rebase`.
+        false
+    } else if configured_pull_rebase(branch).await? {
+        // Configured rebase wins over CLI `--ff`/`--no-ff`.
+        true
     } else {
-        configured_pull_rebase(branch).await?
+        false
     };
 
     let (ff_only, no_ff) = if rebase {
-        // `pull.ff` is merge-only. Once the effective mode is rebase, do not
-        // read or validate an unrelated merge policy from the config cascade.
         (false, false)
     } else if args.ff_only {
         (true, false)
@@ -643,7 +650,7 @@ async fn resolve_effective_pull_options(
     } else if args.ff {
         (false, false)
     } else {
-        configured_pull_ff().await?
+        configured_ff
     };
 
     Ok(EffectivePullOptions {
@@ -712,6 +719,16 @@ async fn resolve_pull_target(
     match (&args.repository, &args.refspec) {
         (Some(remote), Some(refspec)) => {
             let (remote_config, _is_anonymous) = resolve_remote_config(remote).await?;
+            if remote == "." {
+                let remote_branch = normalize_remote_branch_name(refspec);
+                return Ok(ResolvedPullTarget {
+                    branch,
+                    upstream: format!("./{remote_branch}"),
+                    merge_target: format!("refs/heads/{remote_branch}"),
+                    remote_branch,
+                    remote_config,
+                });
+            }
             // `pull <remote> <tag>:<dest>` (`ADR-I997-02`): the fetch handles the
             // tag refspec and writes the peeled commit to `<dest>`; merge that
             // destination directly instead of deriving a branch tracking ref.
@@ -790,14 +807,19 @@ async fn resolve_pull_target(
                 .ok()
                 .flatten()
                 .ok_or_else(|| PullError::RemoteNotFound(branch_config.remote.clone()))?;
+            // `branch.<name>.merge` is a full ref (`refs/heads/main`). The
+            // fetch phase takes a short branch name, and the tracking ref must
+            // be `refs/remotes/<remote>/main`, not a doubled full ref.
+            let remote_branch = branch_config
+                .merge
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&branch_config.merge)
+                .to_string();
             Ok(ResolvedPullTarget {
+                upstream: format!("{}/{}", branch_config.remote, remote_branch),
+                merge_target: format!("refs/remotes/{}/{}", branch_config.remote, remote_branch),
+                remote_branch,
                 branch,
-                upstream: format!("{}/{}", branch_config.remote, branch_config.merge),
-                merge_target: format!(
-                    "refs/remotes/{}/{}",
-                    branch_config.remote, branch_config.merge
-                ),
-                remote_branch: branch_config.merge,
                 remote_config,
             })
         }
@@ -1234,6 +1256,8 @@ fn map_merge_error_to_cli(error: &merge::PullMergeError) -> CliError {
         }
         merge::PullMergeError::InvalidTarget(..) => CliError::command_usage(error.to_string())
             .with_stable_code(StableErrorCode::CliInvalidTarget),
+        merge::PullMergeError::InvalidOptions(_) => CliError::command_usage(error.to_string())
+            .with_stable_code(StableErrorCode::CliInvalidArguments),
         merge::PullMergeError::TargetLoad { .. }
         | merge::PullMergeError::CurrentLoad { .. }
         | merge::PullMergeError::History(..)
@@ -1258,6 +1282,19 @@ fn map_merge_error_to_cli(error: &merge::PullMergeError) -> CliError {
         merge::PullMergeError::OctopusStrategyUnsupported { .. } => {
             CliError::failure(error.to_string()).with_stable_code(StableErrorCode::Unsupported)
         }
+        merge::PullMergeError::ExternalStrategyFailed { .. } => {
+            CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1)
+        }
+        merge::PullMergeError::ExternalStrategyUnhandled { .. } => {
+            CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(2)
+        }
+        merge::PullMergeError::NoStrategyHandled => CliError::failure(error.to_string())
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(2),
         merge::PullMergeError::GitlinkUnsupported(..) => CliError::failure(error.to_string())
             .with_stable_code(StableErrorCode::Unsupported)
             .with_hint(
@@ -1266,21 +1303,35 @@ fn map_merge_error_to_cli(error: &merge::PullMergeError) -> CliError {
             .with_hint(
                 "or drop the gitlink entry from the branches being merged so no submodule decision is needed",
             ),
-        merge::PullMergeError::NonFastForward { .. } => CliError::failure(error.to_string())
-            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-            .with_hint("run 'libra pull' without --ff-only to allow a merge commit")
-            .with_hint("or run 'libra pull --rebase' to replay local commits"),
+        merge::PullMergeError::NonFastForward { .. } => CliError::fatal(
+            "Not possible to fast-forward, aborting.\n\nDiverging branches can't be fast-forwarded, you need to either:\n\n  git merge --no-ff\n  git rebase\n",
+        )
+        .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+        .with_hint("run 'libra pull' without --ff-only to allow a merge commit")
+        .with_hint("or run 'libra pull --rebase' to replay local commits"),
         merge::PullMergeError::Conflicts { squash: true, .. } => CliError::failure(error.to_string())
             .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(1)
             .with_hint("resolve conflicts, stage the resolved paths with 'libra add', then run 'libra commit'"),
-        merge::PullMergeError::Conflicts { squash: false, .. }
-        | merge::PullMergeError::DirtyWorktree
+        merge::PullMergeError::Conflicts { squash: false, .. } => CliError::failure(error.to_string())
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(1)
+            .with_hint("resolve conflicts, then run 'libra merge --continue'")
+            .with_hint("or run 'libra merge --abort' to restore the pre-merge state"),
+        merge::PullMergeError::FastForwardRefusal(..) => CliError::failure(error.to_string())
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(1),
+        merge::PullMergeError::ContinueDirty => CliError::failure(error.to_string())
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+        merge::PullMergeError::DirtyWorktree
+        | merge::PullMergeError::DirtyOverlap(..)
+        | merge::PullMergeError::DirtyStaged(..)
+        | merge::PullMergeError::OctopusMergeFailed
         | merge::PullMergeError::UntrackedOverwrite { .. }
         | merge::PullMergeError::MergeInProgress
         | merge::PullMergeError::UnresolvedConflicts => CliError::failure(error.to_string())
             .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-            .with_hint("resolve conflicts, then run 'libra merge --continue'")
-            .with_hint("or run 'libra merge --abort' to restore the pre-merge state"),
+            .with_exit_code(2),
         merge::PullMergeError::NoMergeInProgress => {
             CliError::failure(error.to_string()).with_stable_code(StableErrorCode::RepoStateInvalid)
         }
@@ -1549,5 +1600,55 @@ mod tests {
             "cannot pull: branch 'alpha' tracks a local upstream; \
              network commands do not operate on local upstreams (issues/480 HP-16)",
         );
+    }
+
+    #[tokio::test]
+    async fn pull_rebase_and_ff_precedence_matrix() {
+        let repo = tempfile::tempdir().expect("temp");
+        crate::utils::test::setup_with_new_libra_in(repo.path()).await;
+        let _cwd = crate::utils::test::ChangeDirGuard::new(repo.path());
+
+        let mut args = PullArgs::make(None, None);
+        args.rebase = true;
+        args.no_ff = true;
+        let effective = resolve_effective_pull_options(&args, "main")
+            .await
+            .expect("rebase wins over --no-ff");
+        assert!(effective.rebase);
+
+        args.ff_only = true;
+        let effective = resolve_effective_pull_options(&args, "main")
+            .await
+            .expect("ff-only wins over rebase");
+        assert!(!effective.rebase && effective.ff_only);
+
+        ConfigKv::set("pull.rebase", "true", false)
+            .await
+            .expect("set pull.rebase");
+        let mut args = PullArgs::make(None, None);
+        args.no_ff = true;
+        let effective = resolve_effective_pull_options(&args, "main")
+            .await
+            .expect("configured rebase wins over --no-ff");
+        assert!(effective.rebase, "{effective:?}");
+
+        ConfigKv::set("pull.ff", "only", false)
+            .await
+            .expect("set pull.ff");
+        let effective = resolve_effective_pull_options(&PullArgs::make(None, None), "main")
+            .await
+            .expect("ff-only config wins over pull.rebase");
+        assert!(!effective.rebase && effective.ff_only, "{effective:?}");
+
+        ConfigKv::set("pull.rebase", "false", false)
+            .await
+            .expect("disable rebase");
+        ConfigKv::unset("pull.ff").await.expect("unset pull.ff");
+        let mut args = PullArgs::make(None, None);
+        args.no_ff = true;
+        let effective = resolve_effective_pull_options(&args, "main")
+            .await
+            .expect("ff flags decide");
+        assert!(!effective.rebase && effective.no_ff, "{effective:?}");
     }
 }

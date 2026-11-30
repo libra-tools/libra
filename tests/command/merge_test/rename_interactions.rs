@@ -64,6 +64,7 @@ fn merge_rename_conflict_rerere_replays_after_abort_with_configured_staging() {
                 std::fs::write(p.join(path), "resolved rename content\n")
                     .expect("resolve both paths");
             }
+            assert_cli_success(&run_libra_command(&["rm", "old"], p), "remove source stage");
             assert_cli_success(
                 &run_libra_command(&["rerere"], p),
                 "record resolution before abort",
@@ -112,6 +113,10 @@ fn merge_rename_conflict_rerere_replays_after_abort_with_configured_staging() {
                     "stage reused resolution",
                 );
             }
+            assert_cli_success(
+                &run_libra_command(&["rm", "old"], p),
+                "remove replayed source",
+            );
             assert_cli_success(
                 &run_libra_command(&["merge", "--continue", "--no-verify"], p),
                 "finish reused rename resolution",
@@ -200,6 +205,10 @@ fn merge_rename_conflict_keeps_an_agreed_gitlink_through_staging_and_continue() 
         assert_cli_success(
             &run_libra_command(&["add", "a", "b"], p),
             "stage renamed destinations",
+        );
+        assert_cli_success(
+            &run_libra_command(&["rm", "tracked.txt"], p),
+            "remove rename source stage",
         );
         assert_eq!(index_stage_lines(p, "vendor"), vendor_before);
         assert_cli_success(

@@ -11,8 +11,10 @@ use tempfile::tempdir;
 
 use super::*;
 
+mod edit;
 mod file_backend;
 mod git_import;
+mod origin_scope;
 mod output_format;
 mod subcommands;
 mod types;
@@ -3388,6 +3390,680 @@ async fn test_config_upgrade_mode_isolated_by_global_db_override() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Reserved `upgrade.channel` namespace (plan-20261129 CH-03b / CH-03c / CH-03d)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[serial(cwd, env, hash_kind)]
+async fn test_config_upgrade_channel_config_crud() {
+    let temp = tempdir().unwrap();
+    let p = temp.path();
+
+    // Missing settings file reads as `stable` (including -z/--null).
+    let get = run_libra_command(&["config", "get", "--global", "upgrade.channel"], p);
+    assert_cli_success(&get, "get upgrade.channel before set");
+    assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "stable");
+
+    let get_nul = run_libra_command(&["config", "get", "-z", "--global", "upgrade.channel"], p);
+    assert_cli_success(&get_nul, "get -z upgrade.channel before set");
+    assert_eq!(get_nul.stdout, b"stable\0");
+
+    // Seed `upgrade.mode=auto` first so we can verify channel mutations keep it.
+    let set_mode = run_libra_command(&["config", "set", "--global", "upgrade.mode", "auto"], p);
+    assert_cli_success(&set_mode, "set upgrade.mode auto");
+
+    // Case-insensitive key and value spellings write canonical lowercase `beta`
+    // into `{LIBRA_HOME}/upgrade/settings.json` without creating any config_kv DB.
+    let set = run_libra_command(&["config", "set", "--global", "UPGRADE.CHANNEL", "BETA"], p);
+    assert_cli_success(&set, "set --global UPGRADE.CHANNEL BETA");
+    assert!(
+        String::from_utf8_lossy(&set.stdout).contains("Set global: upgrade.channel"),
+        "ack: {}",
+        String::from_utf8_lossy(&set.stdout)
+    );
+
+    let file = upgrade_settings_file(p);
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("settings.json written"))
+            .unwrap();
+    assert_eq!(doc["schema_version"], 1);
+    assert_eq!(doc["mode"], "auto");
+    assert_eq!(doc["channel"], "beta");
+
+    // Verify no global config database was created by upgrade.channel operations.
+    let home = p.join(".libra-test-home");
+    assert!(
+        !home.join(".libra").join("config.db").exists(),
+        "upgrade.channel must never create legacy global config.db"
+    );
+    assert!(
+        !home
+            .join(".config")
+            .join("libra")
+            .join("config.db")
+            .exists(),
+        "upgrade.channel must never create XDG global config.db"
+    );
+    assert!(
+        !home
+            .join(".config")
+            .join("libra")
+            .join("config.redb")
+            .exists(),
+        "upgrade.channel must never create XDG global config.redb"
+    );
+
+    // Both subcommand and flag-style get read back `beta`.
+    let get = run_libra_command(&["config", "get", "--global", "upgrade.channel"], p);
+    assert_cli_success(&get, "get after set beta");
+    assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "beta");
+
+    let get_flag = run_libra_command(&["config", "--global", "--get", "Upgrade.Channel"], p);
+    assert_cli_success(&get_flag, "--get after set beta");
+    assert_eq!(String::from_utf8_lossy(&get_flag.stdout).trim(), "beta");
+
+    // Also verify zero rows written to an existing SQLite global config_kv table.
+    let global_db = home.join(".libra").join("config.db");
+    std::fs::create_dir_all(global_db.parent().unwrap()).unwrap();
+    let conn = libra::internal::db::create_database(global_db.to_str().unwrap())
+        .await
+        .unwrap();
+    libra::internal::config::ConfigKv::set_with_conn(&conn, "user.name", "Alice", false)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let set_stable = run_libra_command(
+        &["config", "set", "--global", "upgrade.channel", "Stable"],
+        p,
+    );
+    assert_cli_success(&set_stable, "set --global upgrade.channel Stable");
+
+    let conn = libra::internal::db::establish_connection(global_db.to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        libra::internal::config::ConfigKv::get_with_conn(&conn, "upgrade.channel")
+            .await
+            .unwrap()
+            .is_none(),
+        "upgrade.channel must never write a row into config_kv"
+    );
+    let all_rows = libra::internal::config::ConfigKv::list_all_with_conn(&conn)
+        .await
+        .unwrap();
+    assert!(
+        all_rows
+            .iter()
+            .all(|row| !row.key.to_ascii_lowercase().starts_with("upgrade.")),
+        "config_kv must contain zero upgrade.* rows: {all_rows:?}"
+    );
+    drop(conn);
+
+    // Reject invalid values, padded keys/values, unknown keys, and unsupported flags.
+    for args in [
+        vec!["config", "set", "--global", "upgrade.channel", "nightly"],
+        vec!["config", "set", "--global", "upgrade.channel", "canary"],
+        vec!["config", "set", "--global", "upgrade.channel", " beta "],
+        vec!["config", "set", "--global", "upgrade.channel", ""],
+        vec!["config", "set", "--global", " upgrade.channel", "beta"],
+        vec!["config", "set", "--global", "upgrade.channel ", "beta"],
+        vec!["config", "set", "--global", "upgrade.unknown", "beta"],
+        vec!["config", "get", "--global", " upgrade.channel"],
+        vec!["config", "get", "--global", "upgrade.unknown"],
+        vec!["config", "unset", "--global", " upgrade.channel"],
+        vec!["config", "unset", "--global", "upgrade.unknown"],
+        vec!["config", "--global", "--add", "upgrade.channel", "beta"],
+        vec!["config", "--global", "--get-all", "upgrade.channel"],
+        vec!["config", "--global", "--unset-all", "upgrade.channel"],
+        vec!["config", "--global", "--bool", "--get", "upgrade.channel"],
+        vec!["config", "get", "--global", "-d", "beta", "upgrade.channel"],
+        vec![
+            "config",
+            "get",
+            "--global",
+            "--value",
+            "beta",
+            "upgrade.channel",
+        ],
+        vec![
+            "config",
+            "unset",
+            "--global",
+            "--value",
+            "beta",
+            "upgrade.channel",
+        ],
+        vec![
+            "config",
+            "--global",
+            "--replace-all",
+            "upgrade.channel",
+            "beta",
+        ],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "{args:?} must fail closed with exit 129: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // `unset --global upgrade.channel` clears `channel` while keeping `upgrade.mode=auto`.
+    let set_beta = run_libra_command(&["config", "set", "--global", "upgrade.channel", "beta"], p);
+    assert_cli_success(&set_beta, "set beta before unset");
+    let unset = run_libra_command(&["config", "unset", "--global", "upgrade.channel"], p);
+    assert_cli_success(&unset, "unset upgrade.channel");
+    assert!(
+        String::from_utf8_lossy(&unset.stdout).contains("upgrade.channel"),
+        "unset ack: {}",
+        String::from_utf8_lossy(&unset.stdout)
+    );
+
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(doc["mode"], "auto", "unset channel must preserve mode");
+    assert!(
+        doc.get("channel").is_none(),
+        "unset channel must remove channel field: {doc}"
+    );
+
+    let get_after_unset = run_libra_command(&["config", "get", "--global", "upgrade.channel"], p);
+    assert_cli_success(&get_after_unset, "get channel after unset");
+    assert_eq!(
+        String::from_utf8_lossy(&get_after_unset.stdout).trim(),
+        "stable"
+    );
+    let get_mode = run_libra_command(&["config", "get", "--global", "upgrade.mode"], p);
+    assert_cli_success(&get_mode, "get mode after channel unset");
+    assert_eq!(String::from_utf8_lossy(&get_mode.stdout).trim(), "auto");
+
+    // JSON spellings for set / get / unset.
+    let json_set = run_libra_command(
+        &[
+            "config",
+            "--json",
+            "set",
+            "--global",
+            "upgrade.channel",
+            "beta",
+        ],
+        p,
+    );
+    assert_cli_success(&json_set, "json set upgrade.channel");
+    let ack: serde_json::Value = serde_json::from_slice(&json_set.stdout).unwrap();
+    assert_eq!(ack["ok"], true, "{ack}");
+    assert_eq!(ack["data"]["key"], "upgrade.channel", "{ack}");
+
+    let json_get = run_libra_command(
+        &["config", "--json", "get", "--global", "upgrade.channel"],
+        p,
+    );
+    assert_cli_success(&json_get, "json get upgrade.channel");
+    let doc: serde_json::Value = serde_json::from_slice(&json_get.stdout).unwrap();
+    assert_eq!(doc["data"]["key"], "upgrade.channel", "{doc}");
+    assert_eq!(doc["data"]["value"], "beta", "{doc}");
+    let origin = doc["data"]["origin"].as_str().unwrap_or_default();
+    assert!(
+        origin.starts_with("file:") && origin.ends_with("settings.json"),
+        "json get origin must point to settings.json: {doc}"
+    );
+
+    let json_unset = run_libra_command(
+        &["config", "--json", "unset", "--global", "upgrade.channel"],
+        p,
+    );
+    assert_cli_success(&json_unset, "json unset upgrade.channel");
+    let doc: serde_json::Value = serde_json::from_slice(&json_unset.stdout).unwrap();
+    assert_eq!(doc["data"]["key"], "upgrade.channel", "{doc}");
+    assert_eq!(doc["data"]["reset_to"], "stable", "{doc}");
+
+    // Corrupt settings.json fails get strictly with LBR-UPGRADE-001.
+    std::fs::write(&file, b"{ corrupt").unwrap();
+    let corrupt_get = run_libra_command(
+        &["config", "--json", "get", "--global", "upgrade.channel"],
+        p,
+    );
+    assert!(!corrupt_get.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&corrupt_get.stderr).unwrap();
+    assert_eq!(envelope["error_code"], "LBR-UPGRADE-001", "{envelope}");
+}
+
+#[test]
+fn test_config_upgrade_channel_config_scope() {
+    let temp = tempdir().unwrap();
+    let p = temp.path();
+    let init = run_libra_command(&["init"], p);
+    assert_cli_success(&init, "init");
+
+    let system_db = p.join("system-config.db");
+    let system_db_str = system_db.to_string_lossy().to_string();
+    let ini_file = p.join("custom-config.ini");
+    let ini_file_str = ini_file.to_string_lossy().to_string();
+    let env = [("LIBRA_CONFIG_SYSTEM_DB", system_db_str.as_str())];
+
+    // All 6 explicit --local / --system combinations plus omitted / --worktree /
+    // --file scopes must fail closed with exit 129 (LBR-CLI-002).
+    for args in [
+        vec!["config", "set", "--local", "upgrade.channel", "beta"],
+        vec!["config", "get", "--local", "upgrade.channel"],
+        vec!["config", "unset", "--local", "upgrade.channel"],
+        vec!["config", "set", "--system", "upgrade.channel", "beta"],
+        vec!["config", "get", "--system", "upgrade.channel"],
+        vec!["config", "unset", "--system", "upgrade.channel"],
+        vec!["config", "set", "upgrade.channel", "beta"],
+        vec!["config", "get", "upgrade.channel"],
+        vec!["config", "unset", "upgrade.channel"],
+        vec!["config", "upgrade.channel"],
+        vec!["config", "set", "--worktree", "upgrade.channel", "beta"],
+        vec!["config", "get", "--worktree", "upgrade.channel"],
+        vec!["config", "unset", "--worktree", "upgrade.channel"],
+        vec![
+            "config",
+            "--file",
+            ini_file_str.as_str(),
+            "set",
+            "upgrade.channel",
+            "beta",
+        ],
+        vec![
+            "config",
+            "--file",
+            ini_file_str.as_str(),
+            "get",
+            "upgrade.channel",
+        ],
+        vec![
+            "config",
+            "--file",
+            ini_file_str.as_str(),
+            "unset",
+            "upgrade.channel",
+        ],
+    ] {
+        let out = run_libra_command_with_env(&args, p, &env);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "{args:?} must fail closed with exit 129: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("reserved"),
+            "{args:?} must name the reserved namespace: {stderr}"
+        );
+    }
+
+    assert!(
+        !upgrade_settings_file(p).exists(),
+        "rejected scope operations must not create settings.json"
+    );
+    assert!(
+        !system_db.exists(),
+        "rejected --system operations must not create system config DB"
+    );
+    assert!(
+        !ini_file.exists(),
+        "rejected --file operations must not create INI file"
+    );
+    let local_list = run_libra_command(&["config", "list", "--local"], p);
+    assert_cli_success(&local_list, "list --local after rejected writes");
+    assert!(
+        !String::from_utf8_lossy(&local_list.stdout).contains("upgrade.channel"),
+        "rejected --local writes must not touch repo config DB"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd, env, hash_kind)]
+async fn test_config_upgrade_channel_config_list_regexp() {
+    let temp = tempdir().unwrap();
+    let p = temp.path();
+    let init = run_libra_command(&["init"], p);
+    assert_cli_success(&init, "init");
+
+    // Seed stale `upgrade.channel` and `upgrade.mode` rows (plus an ordinary
+    // `user.name` row to prove the store itself is read) directly into the
+    // active global config store (Redb or SQLite depending on compiled features).
+    let global_dir = p.join(".libra-test-home").join(".libra");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    match libra::storage::StorageBackendKind::compiled_default() {
+        libra::storage::StorageBackendKind::Redb => {
+            let locked =
+                libra::storage::config_store::open_or_create_locked_config_scope_for_write(
+                    &global_dir,
+                    libra::internal::db::DatabaseRole::GlobalConfig,
+                    libra::storage::StorageBackendKind::Redb,
+                    libra::storage::config_store::DEFAULT_CONFIG_SCOPE_LOCK_TIMEOUT,
+                )
+                .await
+                .unwrap();
+            let store = locked.store_arc();
+            store.set("user.name", "Alice", false).await.unwrap();
+            store
+                .set("upgrade.channel", "stale-db-channel", false)
+                .await
+                .unwrap();
+            store.set("upgrade.mode", "manual", false).await.unwrap();
+        }
+        libra::storage::StorageBackendKind::Sqlite => {
+            let db = global_dir.join("config.db");
+            let conn = libra::internal::db::create_database(db.to_str().unwrap())
+                .await
+                .unwrap();
+            libra::internal::config::ConfigKv::set_with_conn(&conn, "user.name", "Alice", false)
+                .await
+                .unwrap();
+            libra::internal::config::ConfigKv::set_with_conn(
+                &conn,
+                "upgrade.channel",
+                "stale-db-channel",
+                false,
+            )
+            .await
+            .unwrap();
+            libra::internal::config::ConfigKv::set_with_conn(
+                &conn,
+                "upgrade.mode",
+                "manual",
+                false,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    // 1. Without settings.json, both `--list` and `--get-regexp 'upgrade\.channel'`
+    //    must suppress the stale DB `upgrade.channel` row (while still reading `user.name`).
+    let list_global = run_libra_command(&["config", "list", "--global"], p);
+    assert_cli_success(&list_global, "list --global without settings.json");
+    let list_stdout = String::from_utf8_lossy(&list_global.stdout);
+    assert!(
+        list_stdout.contains("user.name=Alice"),
+        "ordinary global key must still be listed: {list_stdout}"
+    );
+    assert!(
+        !list_stdout.contains("upgrade.channel"),
+        "stale DB upgrade.channel must be suppressed in list: {list_stdout}"
+    );
+
+    let regexp_missing = run_libra_command(
+        &["config", "--global", "--get-regexp", r"upgrade\.channel"],
+        p,
+    );
+    assert_eq!(
+        regexp_missing.status.code(),
+        Some(1),
+        "stale DB upgrade.channel must be masked when settings.json is absent"
+    );
+    assert!(
+        String::from_utf8_lossy(&regexp_missing.stdout)
+            .trim()
+            .is_empty(),
+        "stdout must be empty when masked: {}",
+        String::from_utf8_lossy(&regexp_missing.stdout)
+    );
+
+    // 2. With settings.json containing only `mode` (no `channel` override),
+    //    `--list` projects only `upgrade.mode`, and `--get-regexp` still masks
+    //    the stale DB `upgrade.channel` row.
+    let set_mode = run_libra_command(&["config", "set", "--global", "upgrade.mode", "auto"], p);
+    assert_cli_success(&set_mode, "set upgrade.mode auto");
+
+    let list_mode_only = run_libra_command(&["config", "list", "--global"], p);
+    assert_cli_success(&list_mode_only, "list --global with mode only");
+    let stdout = String::from_utf8_lossy(&list_mode_only.stdout);
+    assert!(stdout.contains("upgrade.mode=auto"), "{stdout}");
+    assert!(
+        !stdout.contains("upgrade.channel"),
+        "list must not project unset channel or leak stale DB row: {stdout}"
+    );
+
+    let regexp_no_channel = run_libra_command(
+        &["config", "--global", "--get-regexp", r"upgrade\.channel"],
+        p,
+    );
+    assert_eq!(regexp_no_channel.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&regexp_no_channel.stdout)
+            .trim()
+            .is_empty()
+    );
+
+    // 3. After `set --global upgrade.channel beta`, `--list` and `--get-regexp`
+    //    project the file-backed `upgrade.channel=beta` entry and mask the stale DB row.
+    let set_channel =
+        run_libra_command(&["config", "set", "--global", "upgrade.channel", "beta"], p);
+    assert_cli_success(&set_channel, "set upgrade.channel beta");
+
+    let list_both = run_libra_command(&["config", "list", "--global"], p);
+    assert_cli_success(&list_both, "list --global with mode and channel");
+    let stdout = String::from_utf8_lossy(&list_both.stdout);
+    assert_eq!(stdout.matches("upgrade.channel").count(), 1, "{stdout}");
+    assert!(stdout.contains("upgrade.channel=beta"), "{stdout}");
+    assert!(!stdout.contains("stale-db-channel"), "{stdout}");
+    assert!(stdout.contains("upgrade.mode=auto"), "{stdout}");
+
+    let list_origin = run_libra_command(&["config", "list", "--show-origin", "--global"], p);
+    assert_cli_success(&list_origin, "list --show-origin --global");
+    let origin_stdout = String::from_utf8_lossy(&list_origin.stdout);
+    let channel_line = origin_stdout
+        .lines()
+        .find(|line| line.contains("upgrade.channel"))
+        .unwrap_or_else(|| panic!("upgrade.channel line missing: {origin_stdout}"));
+    assert!(
+        channel_line.contains("file:") && channel_line.contains("settings.json"),
+        "list origin must point to settings.json: {channel_line}"
+    );
+
+    // `--get-regexp 'upgrade\.channel'` (explicit --global and cascaded).
+    let regexp_global = run_libra_command(
+        &["config", "--global", "--get-regexp", r"upgrade\.channel"],
+        p,
+    );
+    assert_cli_success(&regexp_global, "--global --get-regexp upgrade\\.channel");
+    assert_eq!(
+        String::from_utf8_lossy(&regexp_global.stdout).trim(),
+        "upgrade.channel beta"
+    );
+
+    let regexp_cascade = run_libra_command(&["config", "--get-regexp", r"upgrade\.channel"], p);
+    assert_cli_success(&regexp_cascade, "cascaded --get-regexp upgrade\\.channel");
+    assert_eq!(
+        String::from_utf8_lossy(&regexp_cascade.stdout).trim(),
+        "upgrade.channel beta"
+    );
+
+    // `--show-origin`, `--show-scope`, `--name-only`, `-z/--null`, `--json`, and value-pattern.
+    let regexp_origin = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "--show-origin",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_origin, "--show-origin --get-regexp");
+    let out = String::from_utf8_lossy(&regexp_origin.stdout);
+    assert!(
+        out.contains("file:")
+            && out.contains("settings.json")
+            && out.contains("upgrade.channel beta"),
+        "expected settings.json origin: {out}"
+    );
+
+    let regexp_scope = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "--show-scope",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_scope, "--show-scope --get-regexp");
+    assert_eq!(
+        String::from_utf8_lossy(&regexp_scope.stdout).trim(),
+        "global\tupgrade.channel beta"
+    );
+
+    let regexp_name_only = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "--name-only",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_name_only, "--name-only --get-regexp");
+    assert_eq!(
+        String::from_utf8_lossy(&regexp_name_only.stdout).trim(),
+        "upgrade.channel"
+    );
+
+    let regexp_nul = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "-z",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_nul, "-z --get-regexp");
+    assert_eq!(regexp_nul.stdout, b"upgrade.channel\nbeta\0");
+
+    let regexp_json = run_libra_command(
+        &[
+            "config",
+            "--json",
+            "--global",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_json, "--json --get-regexp");
+    let doc: serde_json::Value = serde_json::from_slice(&regexp_json.stdout).unwrap();
+    let entries = doc["data"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{doc}");
+    assert_eq!(entries[0]["key"], "upgrade.channel", "{doc}");
+    assert_eq!(entries[0]["value"], "beta", "{doc}");
+    assert_eq!(entries[0]["scope"], "global", "{doc}");
+    let origin = entries[0]["origin"].as_str().unwrap_or_default();
+    assert!(
+        origin.starts_with("file:") && origin.ends_with("settings.json"),
+        "json regexp origin must point to settings.json: {doc}"
+    );
+
+    let regexp_val_match = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "--get-regexp",
+            r"upgrade\.channel",
+            "^beta$",
+        ],
+        p,
+    );
+    assert_cli_success(&regexp_val_match, "--get-regexp with matching value");
+    assert_eq!(
+        String::from_utf8_lossy(&regexp_val_match.stdout).trim(),
+        "upgrade.channel beta"
+    );
+
+    let regexp_val_miss = run_libra_command(
+        &[
+            "config",
+            "--global",
+            "--get-regexp",
+            r"upgrade\.channel",
+            "^stable$",
+        ],
+        p,
+    );
+    assert_eq!(regexp_val_miss.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&regexp_val_miss.stdout)
+            .trim()
+            .is_empty()
+    );
+
+    // Explicit `--local` does not project global `upgrade.channel`.
+    let regexp_local = run_libra_command(
+        &["config", "--local", "--get-regexp", r"upgrade\.channel"],
+        p,
+    );
+    assert_eq!(regexp_local.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&regexp_local.stdout)
+            .trim()
+            .is_empty()
+    );
+
+    // Pattern matching `upgrade.mode` continues to fail closed with exit 129.
+    let regexp_mode = run_libra_command(&["config", "--global", "--get-regexp", "upgrade."], p);
+    assert_eq!(
+        regexp_mode.status.code(),
+        Some(129),
+        "pattern matching upgrade.mode must stay fail-closed"
+    );
+
+    // 4. Fresh home with NO global config.db: `--list --global` and
+    //    `--global --get-regexp 'upgrade\.channel'` still project from settings.json,
+    //    and corrupt settings.json surfaces `LBR-UPGRADE-001`.
+    let fresh = tempdir().unwrap();
+    let fp = fresh.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "--global", "upgrade.channel", "beta"],
+            fp,
+        ),
+        "set upgrade.channel in fresh home",
+    );
+    let fresh_list = run_libra_command(&["config", "list", "--global"], fp);
+    assert_cli_success(&fresh_list, "list --global without config.db");
+    assert!(
+        String::from_utf8_lossy(&fresh_list.stdout).contains("upgrade.channel=beta"),
+        "{}",
+        String::from_utf8_lossy(&fresh_list.stdout)
+    );
+    let fresh_regexp = run_libra_command(
+        &["config", "--global", "--get-regexp", r"upgrade\.channel"],
+        fp,
+    );
+    assert_cli_success(&fresh_regexp, "--get-regexp without config.db");
+    assert_eq!(
+        String::from_utf8_lossy(&fresh_regexp.stdout).trim(),
+        "upgrade.channel beta"
+    );
+
+    std::fs::write(upgrade_settings_file(fp), b"{ corrupt").unwrap();
+    let corrupt_regexp = run_libra_command(
+        &[
+            "config",
+            "--json",
+            "--global",
+            "--get-regexp",
+            r"upgrade\.channel",
+        ],
+        fp,
+    );
+    assert!(!corrupt_regexp.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&corrupt_regexp.stderr).unwrap();
+    assert_eq!(envelope["error_code"], "LBR-UPGRADE-001", "{envelope}");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // CT1-01 (plan-20260729): bare `libra config <key>` reads for ordinary keys.
 //
 // Git's `git config <key>` is a read. Libra previously routed a single-positional
@@ -3465,8 +4141,8 @@ fn config_bare_read_missing_key_error_code() {
     let bare = run_libra_command(&["config", "nosuch.key"], p);
     let stderr = String::from_utf8_lossy(&bare.stderr);
     assert!(
-        stderr.contains("LBR-CLI-002"),
-        "missing key must be a CLI error, not LBR-INTERNAL-001: {stderr}"
+        stderr.contains("LBR-CLI-003"),
+        "missing key uses the key-not-found code, not LBR-INTERNAL-001: {stderr}"
     );
     assert!(
         !stderr.contains("LBR-INTERNAL-001"),
@@ -3589,7 +4265,7 @@ fn config_bare_read_output_shape_json() {
     assert_eq!(err.status.code(), Some(1), "json failure exit code");
     let ebody = String::from_utf8_lossy(&err.stderr);
     assert!(
-        ebody.contains("\"ok\": false") && ebody.contains("LBR-CLI-002"),
+        ebody.contains("\"ok\": false") && ebody.contains("LBR-CLI-003"),
         "json failure payload: {ebody}"
     );
     assert!(
@@ -7732,4 +8408,733 @@ mod value_pattern {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    #[test]
+    fn test_cf_41_predicates() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["one", "o.e", "oXe"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "multi.k", value], repo.path()),
+                "add",
+            );
+        }
+        let fixed = run_libra_command(
+            &["config", "--fixed-value", "--unset", "multi.k", "o.e"],
+            repo.path(),
+        );
+        assert_cli_success(&fixed, "fixed unset");
+        let left = run_libra_command(&["config", "--get-all", "multi.k"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "one\noXe");
+
+        let before = run_libra_command(&["config", "--get-all", "multi.k"], repo.path());
+        let missing = run_libra_command(
+            &["config", "--fixed-value", "--unset", "multi.k"],
+            repo.path(),
+        );
+        assert_eq!(
+            missing.status.code(),
+            Some(129),
+            "missing pattern exits 129"
+        );
+        let after = run_libra_command(&["config", "--get-all", "multi.k"], repo.path());
+        assert_eq!(
+            before.stdout, after.stdout,
+            "missing pattern writes nothing"
+        );
+    }
+
+    #[test]
+    #[serial(env)]
+    fn test_replace_encrypted_and_reserved() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "set", "--local", "--encrypt", "secret.k", "one"],
+                repo.path(),
+            ),
+            "seed encrypted one",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "set",
+                    "--local",
+                    "--add",
+                    "--encrypt",
+                    "secret.k",
+                    "two",
+                ],
+                repo.path(),
+            ),
+            "seed encrypted two",
+        );
+        let replaced = run_libra_command(
+            &["config", "--replace-all", "secret.k", "three", "^one$"],
+            repo.path(),
+        );
+        assert_cli_success(&replaced, "replace encrypted by plaintext");
+        let reveal = run_libra_command(
+            &["config", "get", "--local", "--all", "--reveal", "secret.k"],
+            repo.path(),
+        );
+        assert_cli_success(&reveal, "reveal replaced");
+        assert_eq!(String::from_utf8_lossy(&reveal.stdout).trim(), "three\ntwo");
+        let redacted = run_libra_command(&["config", "--get-all", "secret.k"], repo.path());
+        assert!(String::from_utf8_lossy(&redacted.stdout).contains("REDACTED"));
+
+        let reserved = run_libra_command(
+            &[
+                "config",
+                "--global",
+                "--replace-all",
+                "upgrade.mode",
+                "auto",
+            ],
+            repo.path(),
+        );
+        assert!(!reserved.status.success(), "reserved namespace rejected");
+    }
+
+    #[test]
+    fn test_t1300_replace_and_value_pattern() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        assert_cli_success(
+            &run_libra_command(&["config", "--local", "replace.k", "one"], repo.path()),
+            "seed",
+        );
+        let replace = run_libra_command(
+            &["config", "--replace-all", "replace.k", "two"],
+            repo.path(),
+        );
+        assert_cli_success(&replace, "replace-all");
+        let value = run_libra_command(&["config", "--local", "--get", "replace.k"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&value.stdout).trim(), "two");
+
+        for value in ["red", "blue"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "replace.multi", value], repo.path()),
+                "add multi",
+            );
+        }
+        let patterned = run_libra_command(
+            &["config", "--replace-all", "replace.multi", "green", "^red$"],
+            repo.path(),
+        );
+        assert_cli_success(&patterned, "replace value pattern");
+        let all = run_libra_command(&["config", "--get-all", "replace.multi"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&all.stdout).trim(), "green\nblue");
+    }
+
+    #[test]
+    fn test_cf_45_predicates() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["one", "o.e", "oXe"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "fixed.k", value], repo.path()),
+                "add",
+            );
+        }
+        let get = run_libra_command(
+            &["config", "--fixed-value", "--get", "fixed.k", "o.e"],
+            repo.path(),
+        );
+        assert_cli_success(&get, "fixed get");
+        assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "o.e");
+        let all = run_libra_command(
+            &["config", "--fixed-value", "--get-all", "fixed.k", "o.e"],
+            repo.path(),
+        );
+        assert_cli_success(&all, "fixed get-all");
+        assert_eq!(String::from_utf8_lossy(&all.stdout).trim(), "o.e");
+        let miss = run_libra_command(
+            &["config", "--fixed-value", "--get", "fixed.k", "o.e."],
+            repo.path(),
+        );
+        assert_eq!(miss.status.code(), Some(1), "fixed get miss");
+    }
+
+    #[test]
+    #[serial(env)]
+    fn test_cf_46_predicates() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "set",
+                    "--local",
+                    "--encrypt",
+                    "secret.k",
+                    "plain-one",
+                ],
+                repo.path(),
+            ),
+            "seed encrypted",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "set",
+                    "--local",
+                    "--add",
+                    "--encrypt",
+                    "secret.k",
+                    "plain-two",
+                ],
+                repo.path(),
+            ),
+            "seed second",
+        );
+        let matched =
+            run_libra_command(&["config", "--get", "secret.k", "^plain-one$"], repo.path());
+        assert_cli_success(&matched, "plaintext match");
+        assert_eq!(
+            String::from_utf8_lossy(&matched.stdout).trim(),
+            "<REDACTED>"
+        );
+        let miss = run_libra_command(&["config", "--get", "secret.k", "^absent$"], repo.path());
+        assert_eq!(miss.status.code(), Some(1), "no plaintext match exits 1");
+    }
+
+    #[test]
+    fn test_cf_66_predicates() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["six", "six.extra"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "multi.k", value], repo.path()),
+                "add",
+            );
+        }
+        let fixed = run_libra_command(
+            &[
+                "config",
+                "--fixed-value",
+                "--replace-all",
+                "multi.k",
+                "seven",
+                "six",
+            ],
+            repo.path(),
+        );
+        assert_cli_success(&fixed, "fixed replace");
+        let left = run_libra_command(&["config", "--get-all", "multi.k"], repo.path());
+        assert_eq!(
+            String::from_utf8_lossy(&left.stdout).trim(),
+            "seven\nsix.extra"
+        );
+
+        let before = run_libra_command(&["config", "--get-all", "multi.k"], repo.path());
+        let invalid = run_libra_command(
+            &["config", "--fixed-value", "--add", "multi.k", "eight"],
+            repo.path(),
+        );
+        assert_eq!(invalid.status.code(), Some(129), "--add with fixed-value");
+        let after = run_libra_command(&["config", "--get-all", "multi.k"], repo.path());
+        assert_eq!(before.stdout, after.stdout, "usage error writes nothing");
+    }
+
+    #[test]
+    fn test_cf_64_predicates() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        assert_cli_success(
+            &run_libra_command(&["config", "--local", "replace.single", "old"], repo.path()),
+            "seed single",
+        );
+        let single = run_libra_command(
+            &["config", "--replace-all", "replace.single", "new"],
+            repo.path(),
+        );
+        assert_cli_success(&single, "t1300 replace single");
+        let value = run_libra_command(
+            &["config", "--local", "--get", "replace.single"],
+            repo.path(),
+        );
+        assert_eq!(String::from_utf8_lossy(&value.stdout).trim(), "new");
+
+        for value in ["one", "two"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "replace.multi", value], repo.path()),
+                "seed multi",
+            );
+        }
+        let multi = run_libra_command(
+            &["config", "--replace-all", "replace.multi", "three", "one"],
+            repo.path(),
+        );
+        assert_cli_success(&multi, "t1300 replace multivar");
+        let all = run_libra_command(&["config", "--get-all", "replace.multi"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&all.stdout).trim(), "three\ntwo");
+    }
+
+    #[test]
+    fn test_cf_40_predicates() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        assert_cli_success(
+            &run_libra_command(&["config", "--add", "aa.key", "v"], repo.path()),
+            "seed",
+        );
+        for flag in ["--unset", "--unset-all"] {
+            let out = run_libra_command(&["config", flag, "aa.key", "("], repo.path());
+            assert_eq!(out.status.code(), Some(6), "{flag} invalid pattern");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("invalid pattern"),
+                "{flag}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let value = run_libra_command(&["config", "--get", "aa.key"], repo.path());
+            assert_eq!(String::from_utf8_lossy(&value.stdout).trim(), "v");
+        }
+    }
+
+    #[test]
+    #[serial(env)]
+    fn test_cf_42_predicates() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let xdg = home.join("xdg");
+        let envs = [
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+        ];
+        assert_cli_success(&run_libra_command_with_env(&["init"], &repo, &envs), "init");
+        for value in ["abc123", "keep"] {
+            assert_cli_success(
+                &run_libra_command_with_env(
+                    &[
+                        "config",
+                        "set",
+                        "--local",
+                        "--add",
+                        "--encrypt",
+                        "secret.k",
+                        value,
+                    ],
+                    &repo,
+                    &envs,
+                ),
+                "seed",
+            );
+        }
+        let miss = run_libra_command_with_env(
+            &["config", "--unset", "secret.k", "^absent$"],
+            &repo,
+            &envs,
+        );
+        assert_eq!(miss.status.code(), Some(5), "plaintext miss exits 5");
+
+        let removed = run_libra_command_with_env(
+            &["config", "--unset", "secret.k", "^abc123$"],
+            &repo,
+            &envs,
+        );
+        assert_cli_success(&removed, "plaintext match removes");
+        let reveal = run_libra_command_with_env(
+            &["config", "get", "--local", "--all", "--reveal", "secret.k"],
+            &repo,
+            &envs,
+        );
+        assert_cli_success(&reveal, "reveal remaining");
+        assert_eq!(String::from_utf8_lossy(&reveal.stdout).trim(), "keep");
+
+        let vault_dir = home.join(".libra").join("vault-keys");
+        for entry in fs::read_dir(&vault_dir).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let before = run_libra_command_with_env(&["config", "--local", "--list"], &repo, &envs);
+        let failed =
+            run_libra_command_with_env(&["config", "--unset", "secret.k", "^keep$"], &repo, &envs);
+        assert!(!failed.status.success(), "vault unavailable fails");
+        let after = run_libra_command_with_env(&["config", "--local", "--list"], &repo, &envs);
+        assert_eq!(before.stdout, after.stdout, "vault failure writes nothing");
+    }
+
+    #[test]
+    fn test_unset_json_removed_count() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["one", "two", "three"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "rm.k", value], repo.path()),
+                "add",
+            );
+        }
+        let patterned = run_libra_command(
+            &["--json", "config", "--unset", "rm.k", "^one$"],
+            repo.path(),
+        );
+        assert_cli_success(&patterned, "json unset pattern");
+        let parsed: serde_json::Value = serde_json::from_slice(&patterned.stdout).expect("json");
+        assert_eq!(parsed["data"]["removed_count"], 1);
+        let all = run_libra_command(&["--json", "config", "--unset-all", "rm.k"], repo.path());
+        assert_cli_success(&all, "json unset-all");
+        let parsed: serde_json::Value = serde_json::from_slice(&all.stdout).expect("json");
+        assert_eq!(parsed["data"]["removed_count"], 2);
+    }
+
+    #[test]
+    fn test_t1300_multiple_unset() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["one", "two", "three"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "up.k", value], repo.path()),
+                "add",
+            );
+        }
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", "up.k", "^one$"], repo.path()),
+            "unset one",
+        );
+        let left = run_libra_command(&["config", "--get-all", "up.k"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "two\nthree");
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset-all", "up.k"], repo.path()),
+            "unset all",
+        );
+        let missing = run_libra_command(&["config", "--get-all", "up.k"], repo.path());
+        assert_eq!(missing.status.code(), Some(1));
+    }
+
+    #[test]
+    fn test_cf_65_predicates() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for args in [
+            vec!["config", "--replace-all"],
+            vec!["config", "--replace-all", "multi.k"],
+        ] {
+            let out = run_libra_command(&args, repo.path());
+            assert_eq!(out.status.code(), Some(129), "{args:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("wrong number of arguments"),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn test_get_with_value_pattern_matrix() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["one", "two"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "multi.k", value], repo.path()),
+                "add",
+            );
+        }
+        assert_cli_success(
+            &run_libra_command(&["config", "--local", "user.name", "Test"], repo.path()),
+            "user name",
+        );
+        let exact = run_libra_command(&["config", "--get", "multi.k", "two"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&exact.stdout).trim(), "two");
+        let last = run_libra_command(&["config", "--get", "multi.k", "o"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&last.stdout).trim(), "two");
+        let all = run_libra_command(&["config", "--get-all", "multi.k", "o$"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&all.stdout).trim(), "two");
+        let regexp = run_libra_command(&["config", "--get-regexp", "^user", "Test"], repo.path());
+        assert_eq!(
+            String::from_utf8_lossy(&regexp.stdout).trim(),
+            "user.name Test"
+        );
+        let negated = run_libra_command(&["config", "--get", "multi.k", "!two"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&negated.stdout).trim(), "one");
+    }
+
+    #[test]
+    fn test_t1300_non_match_and_multivar_get() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["one", "two"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "multi.k", value], repo.path()),
+                "add",
+            );
+        }
+        let miss = run_libra_command(&["config", "--get", "multi.k", "absent"], repo.path());
+        assert_eq!(miss.status.code(), Some(1));
+        let all = run_libra_command(&["config", "--get-all", "multi.k", "two"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&all.stdout).trim(), "two");
+    }
+
+    #[test]
+    fn test_set_with_value_pattern_and_replace_all_matrix() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["one", "two"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "multi.k", value], repo.path()),
+                "add",
+            );
+        }
+        let conflict = run_libra_command(&["config", "--local", "multi.k", "three"], repo.path());
+        assert_eq!(conflict.status.code(), Some(5));
+        let stderr = String::from_utf8_lossy(&conflict.stderr);
+        assert!(
+            stderr.contains("warning: multi.k has multiple values"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("cannot overwrite multiple values with a single value"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("Use a regexp, --add or --replace-all"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("LBR-CONFLICT-002"), "{stderr}");
+
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "--replace-all", "multi.k", "three"],
+                repo.path(),
+            ),
+            "replace all",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "--replace-all", "multi.k", "four", "^three$"],
+                repo.path(),
+            ),
+            "replace matching",
+        );
+        let value = run_libra_command(&["config", "--get", "multi.k"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&value.stdout).trim(), "four");
+    }
+
+    #[test]
+    fn test_cf_68_predicates() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["one", "two", "three"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "multi.k", value], repo.path()),
+                "add",
+            );
+        }
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "--replace-all", "multi.k", "new", "^one$"],
+                repo.path(),
+            ),
+            "replace single",
+        );
+        let values = run_libra_command(&["config", "--get-all", "multi.k"], repo.path());
+        assert_eq!(
+            String::from_utf8_lossy(&values.stdout).trim(),
+            "new\ntwo\nthree"
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "--replace-all", "multi.k", "done", "^new$"],
+                repo.path(),
+            ),
+            "replace first",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "--replace-all", "multi.k", "last", "^three$"],
+                repo.path(),
+            ),
+            "replace last",
+        );
+        let values = run_libra_command(&["config", "--get-all", "multi.k"], repo.path());
+        assert_eq!(
+            String::from_utf8_lossy(&values.stdout).trim(),
+            "done\ntwo\nlast"
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "--replace-all", "multi.k", "only"], repo.path()),
+            "replace all",
+        );
+        let values = run_libra_command(&["config", "--get-all", "multi.k"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&values.stdout).trim(), "only");
+    }
+
+    #[test]
+    fn test_get_default_on_pattern_miss() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["one", "two"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "def.k", value], repo.path()),
+                "add",
+            );
+        }
+        let get = run_libra_command(
+            &["config", "--get", "def.k", "^absent$", "--default", "d"],
+            repo.path(),
+        );
+        assert_cli_success(&get, "default get");
+        assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "d");
+        let all = run_libra_command(
+            &["config", "--get-all", "def.k", "^absent$", "--default", "d"],
+            repo.path(),
+        );
+        assert_cli_success(&all, "default get-all");
+        assert_eq!(String::from_utf8_lossy(&all.stdout).trim(), "d");
+    }
+
+    #[test]
+    fn test_t1300_get_value_pattern() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["one", "two"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "up.k", value], repo.path()),
+                "add",
+            );
+        }
+        let get = run_libra_command(&["config", "--get", "up.k", "^two$"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "two");
+        let all = run_libra_command(&["config", "--get-all", "up.k", "o"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&all.stdout).trim(), "one\ntwo");
+        let miss = run_libra_command(&["config", "--get", "up.k", "^absent$"], repo.path());
+        assert_eq!(miss.status.code(), Some(1));
+    }
+
+    #[test]
+    fn test_unset_with_value_pattern_matrix() {
+        let repo = tempdir().unwrap();
+        assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+        for value in ["one", "two", "three"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "multi.k", value], repo.path()),
+                "add",
+            );
+        }
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "--unset-all", "multi.k", "^(two|three)$"],
+                repo.path(),
+            ),
+            "unset matching",
+        );
+        let left = run_libra_command(&["config", "--get-all", "multi.k"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "one");
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", "multi.k", "^one$"], repo.path()),
+            "unset one",
+        );
+        let gone = run_libra_command(&["config", "--get-all", "multi.k"], repo.path());
+        assert_eq!(gone.status.code(), Some(1));
+
+        for value in ["one", "two", "three"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", "neg.k", value], repo.path()),
+                "add neg",
+            );
+        }
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset-all", "neg.k", "!one"], repo.path()),
+            "negated unset",
+        );
+        let left = run_libra_command(&["config", "--get-all", "neg.k"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "one");
+    }
+}
+
+#[test]
+fn git_alias_expansion() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("u.txt"), "u\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "--global", "alias.ss", "status --short"],
+            p,
+        ),
+        "alias ss",
+    );
+    let alias = run_libra_command(&["ss"], p);
+    let direct = run_libra_command(&["status", "--short"], p);
+    assert_cli_success(&alias, "libra ss");
+    assert_eq!(alias.stdout, direct.stdout);
+
+    assert_cli_success(&run_libra_command(&["add", "u.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-gpg-sign"], p),
+        "second commit",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "--global",
+                "alias.lg",
+                "log --format='%h'\\ %s",
+            ],
+            p,
+        ),
+        "alias lg",
+    );
+    let log = run_libra_command(&["lg", "-1"], p);
+    assert_cli_success(&log, "libra lg -1");
+    let text = String::from_utf8_lossy(&log.stdout);
+    assert!(text.contains("second"), "{text}");
+    assert!(text.starts_with(|c: char| c.is_ascii_hexdigit()), "{text}");
+
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "--global", "alias.sj", "status --json"],
+            p,
+        ),
+        "alias sj",
+    );
+    let missing_repo = p.join("missing-repo");
+    let json =
+        run_libra_command_with_env(&["sj"], p, &[("GIT_DIR", missing_repo.to_str().unwrap())]);
+    assert_ne!(json.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&json.stderr).contains("Error-Code: LBR-REPO-001"));
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "--global", "alias.a", "b"], p),
+        "alias a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "--global", "alias.b", "a"], p),
+        "alias b",
+    );
+    let cycle = run_libra_command(&["a"], p);
+    assert_ne!(cycle.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&cycle.stderr).contains("LBR-CLI-002"),
+        "{}",
+        String::from_utf8_lossy(&cycle.stderr)
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "--global", "alias.bad", "status '--short"],
+            p,
+        ),
+        "alias bad",
+    );
+    let unclosed = run_libra_command(&["bad"], p);
+    assert_ne!(unclosed.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&unclosed.stderr).contains("LBR-CLI-002"));
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "--global", "alias.shell", "!echo hi"], p),
+        "alias shell",
+    );
+    let shell = run_libra_command(&["shell"], p);
+    assert_ne!(shell.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&shell.stderr).contains("LBR-CLI-002"));
+    assert!(!String::from_utf8_lossy(&shell.stdout).contains("hi"));
 }

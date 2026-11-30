@@ -187,6 +187,15 @@ fn test_clone_ssh_uses_global_host_key_policy() {
 
     let ssh = create_clone_fake_ssh_script(root.path(), &log_path);
 
+    // D1: a matching known_hosts entry is present for the fake host.
+    let ssh_dir = root.path().join(".home").join(".ssh");
+    fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    fs::write(
+        ssh_dir.join("known_hosts"),
+        "fakehost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8pcsF4tFk4q1mQtC0Zz0Yv\n",
+    )
+    .expect("seed known_hosts");
+
     // Seed a global policy through the real CLI, then clone from a cwd that is
     // NOT a repository so only the global scope can supply the policy.
     let seed = clone_command(root.path(), &config)

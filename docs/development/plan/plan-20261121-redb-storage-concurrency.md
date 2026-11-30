@@ -1,7 +1,7 @@
 # redb 双库存储与捕获帧队列并发访问改进计划（2026-11-21）
 
 > **模板版本：** `v2.16`；继承 [`plan-template.md`](plan-template.md) 的 `GC-01`..`GC-13`、`ER-01`..`ER-14`、`G-01`..`G-11`。
-> **状态：** **实施中（按用户 2026-11-22 指令于 `main` 分支逐卡提交推送，不建分支/PR；patch +1；Codex Review 异常授权跳过）**；开工前计划已获 Codex R34 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a1ffdd-79dc-7591-8f67-44678a2fb712`，受审冻结版 SHA-256 `594acd82f37aadab8da23c1a2806a57c8ee1f45f94a27b27ffaf399e5f4b038e`）。共 154 卡；实时进度以各卡 `Lifecycle / Acceptance`、「实施证据汇总」及 [`plan-status.md`](plan-status.md) 为准。
+> **状态：** **已完成（154 / 154 卡；126 `done` + 28 `completed`，无 `pending`/`in-progress`/`landed-frozen`；2026-11-27 按上游 `origin/main` 复核）**；开工前计划已获 Codex R34 `VERDICT: PASS`（`P0=0, P1=0, P2=0`，session `01a1ffdd-79dc-7591-8f67-44678a2fb712`，受审冻结版 SHA-256 `594acd82f37aadab8da23c1a2806a57c8ee1f45f94a27b27ffaf399e5f4b038e`）。共 154 卡；实时进度以各卡 `Lifecycle / Acceptance`、「实施证据汇总」及 [`plan-status.md`](plan-status.md) 为准。
 > **基线快照：** `/Volumes/Data/gitmono/libra` `HEAD = d242b90f978196da443319836b64321c8c716c3d`（`Cargo.toml` 版本 `0.30.237`，核对时间 `2026-11-21 20:47:24 UTC`，`Cargo.toml:15` 当前为 `default = []`，`Cargo.toml:187` 含 dev 依赖 `syn = { version = "2.0", features = ["full", "visit", "visit-mut"] }`）。
 > **网站交付路径（遵循 `AGENTS.md:135` 现行指令与 `DEP-RB-03` 交付前硬门）：** 按现行 [`AGENTS.md:135`](../../../AGENTS.md#L135) 长期交付指令，权威网站交付工作区定为 **`$LIBRA_BACKEND = /Volumes/Sea/libra-backend`**（生产分支 `cf`，直接工作于 `cf`、**保留无关未提交改动**、精确暂存本卡目标文件、同步检查与前端构建、独立 Claude Code `VERDICT: PASS`、签名提交推送并核验 Cloudflare 部署）。**现场客观观测与强制前置门（`DEP-RB-03`）：** `2026-11-21 12:36:00 UTC` 本机只读实测 `/Volumes/Sea/libra-backend` 当前尚未挂载/不存在（`No such file or directory`），而同级目录 `/Volumes/Data/gitmono/libra-backend` 存在且位于 `cf`（含 `.libra/` 无 `.git`、`remote.origin.url = git@github.com:libra-tools/libra-backend.git/`、`## cf...origin/cf`）。历史计划记录（如 `plan-20261117-fetch-push.md:10`）与模板默认路径（`plan-template.md:332`）**不得覆盖现行 `AGENTS.md:135`**；因此 `DEP-RB-03` 作为 `RB-30` 与 `RB-33c` 的强制外部先决条件（**不阻塞 Track A `RB-01`..`RB-12` 与 Track B 本地实现 `RB-13`..`RB-29b`**），在进入任何网站交付卡前必须满足二选一，否则**立即 STOP，严禁擅自写入未获授权路径**：① `/Volumes/Sea/libra-backend` 已就绪并通过 `.libra`/`origin`/`cf` 校验；或 ② 交付前由用户在当前会话新作出明确书面裁定批准改用 `/Volumes/Data/gitmono/libra-backend` 并同步修订 `DEP-RB-03` 与 `AGENTS.md:135`。
 
@@ -7602,7 +7602,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区 `../libra-redb-integration` 内，将 `src/internal/` 下 12 个核心存储门面文件（`branch.rs`、`config.rs`、`dirty.rs`、`head.rs`、`metadata.rs`、`notes.rs`、`reflog.rs`、`revision_ordinal.rs`、`tag.rs`、`vault.rs`、`workspace.rs`、`worktree_scope.rs`）按 `ADR-RB-08` 双签名保签模式接入 `crate::storage`：原样保留全部既有 `*_with_conn`（`ConnectionTrait`）签名供 SQLite 与其它 Agent 消费，并行新增 `*_with_store(&dyn GitStore / &dyn ConfigStore)` 路径；`vault.rs` 仅适配 `L263-280` 配置键值调用，保持 `.libra/vault.db` 不变。
 
@@ -7616,18 +7616,18 @@
 | `head.rs:171,324` 暴露接收 `ConnectionTrait` 的公共函数；`vault.rs:40,263-280` 分别使用 `vault.db` 与 `ConfigKv` | `src/internal/head.rs:7,171,324`；`src/internal/vault.rs:40,263-280`；`src/internal/worktree_scope.rs:129` |
 
 **Acceptance criteria:**
-- [ ] 上列 12 个门面文件在 `Redb` 后端下全部经 `GitStore`/`ConfigStore`/`MetadataStore` 执行，不打开 `.libra/libra.db`。
-- [ ] 所有既有 `*_with_conn<C: ConnectionTrait>` 公共签名保持原样且在 `Sqlite` 后端行为不变。
-- [ ] `GlobalConfig` 与 `SystemConfig` 在 `config.rs` 中遵循 `ADR-RB-02` #2（先检作用域 `config-format.json`，再按选定运行时后端分派，纯红库 fail-closed 不返回空配置）。
-- [ ] `vault.rs` 继续由 `libvault` 管理 `.libra/vault.db`，仅配置键读写路径经 `ConfigStore` 适配。
-- [ ] `worktree_scope.rs` 在 `Redb` 仓库上基于同一作用域观测解析 `.libra/redb/git.gen-<id>.redb`（无 `.libra/libra.db` 时正常工作）。
-- [ ] `src/internal/db.rs`、`src/utils/shared_perm.rs` 零改动。
+- [x] 上列 12 个门面文件在 `Redb` 后端下全部经 `GitStore`/`ConfigStore`/`MetadataStore` 执行，不打开 `.libra/libra.db`。
+- [x] 所有既有 `*_with_conn<C: ConnectionTrait>` 公共签名保持原样且在 `Sqlite` 后端行为不变。
+- [x] `GlobalConfig` 与 `SystemConfig` 在 `config.rs` 中遵循 `ADR-RB-02` #2（先检作用域 `config-format.json`，再按选定运行时后端分派，纯红库 fail-closed 不返回空配置）。
+- [x] `vault.rs` 继续由 `libvault` 管理 `.libra/vault.db`，仅配置键读写路径经 `ConfigStore` 适配。
+- [x] `worktree_scope.rs` 在 `Redb` 仓库上基于同一作用域观测解析 `.libra/redb/git.gen-<id>.redb`（无 `.libra/libra.db` 时正常工作）。
+- [x] `src/internal/db.rs`、`src/utils/shared_perm.rs` 零改动。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::head::tests::redb_head_branch_tag_reflog_notes_and_worktree_scope) | test(=internal::config::tests::redb_config_cascade_global_system_fallback_and_vault_kv)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::head::tests::redb_head_branch_tag_reflog_notes_and_worktree_scope)'`（new，覆盖 AC1、AC5）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::config::tests::redb_config_cascade_global_system_fallback_and_vault_kv)'`（new，覆盖 AC3、AC4）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_global_config_schema_future`（覆盖 AC2；AC6 由 `RB-30` 禁改 diff 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::head::tests::redb_head_branch_tag_reflog_notes_and_worktree_scope) | test(=internal::config::tests::redb_config_cascade_global_system_fallback_and_vault_kv)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::head::tests::redb_head_branch_tag_reflog_notes_and_worktree_scope)'`（new，覆盖 AC1、AC5）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::config::tests::redb_config_cascade_global_system_fallback_and_vault_kv)'`（new，覆盖 AC3、AC4）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_global_config_schema_future`（覆盖 AC2；AC6 由 `RB-30` 禁改 diff 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`，由 `RB-30` 承接 `T-2` 全量）
 
@@ -7661,7 +7661,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/internal/operation/{middleware,restore,snapshot,store}.rs`（4 文件）、`src/internal/change/{builder,genealogy,import,resolve,store}.rs`（5 文件）与 `src/internal/config/global_migration.rs`（1 文件）按双签名保签模式接入 `crate::storage`，使 OpLog v2、Change 谱系与全局配置路径检测在 `Redb` 下不触碰 `.libra/libra.db`。
 
@@ -7675,17 +7675,17 @@
 | `operation/middleware.rs:70`、`operation/snapshot.rs:423` 与 `config/global_migration.rs:4` 直接拼接 `util::DATABASE` / `config.db` | `src/internal/operation/middleware.rs:70`；`src/internal/operation/snapshot.rs:423`；`src/internal/config/global_migration.rs:4` |
 
 **Acceptance criteria:**
-- [ ] `operation/{middleware,restore,snapshot,store}.rs` 在 `Redb` 仓库上完成操作记录、快照与恢复，不打开 `.libra/libra.db`。
-- [ ] `change/{builder,genealogy,import,resolve,store}.rs` 在 `Redb` 仓库上完成 Change ID 构造、谱系追踪与解析。
-- [ ] `config/global_migration.rs` 按 `ADR-RB-02` 区分 `config.redb` 与未迁移 `config.db` 并遵守 `GC-13` 隔离。
-- [ ] 既有 SQLite `operation_dag` 路径零回归。
-- [ ] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
+- [x] `operation/{middleware,restore,snapshot,store}.rs` 在 `Redb` 仓库上完成操作记录、快照与恢复，不打开 `.libra/libra.db`。
+- [x] `change/{builder,genealogy,import,resolve,store}.rs` 在 `Redb` 仓库上完成 Change ID 构造、谱系追踪与解析。
+- [x] `config/global_migration.rs` 按 `ADR-RB-02` 区分 `config.redb` 与未迁移 `config.db` 并遵守 `GC-13` 隔离。
+- [x] 既有 SQLite `operation_dag` 路径零回归。
+- [x] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::operation::store::tests::redb_oplog_v2_snapshot_and_restore_roundtrip) | test(=internal::change::store::tests::redb_change_genealogy_and_global_migration_compat)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::operation::store::tests::redb_oplog_v2_snapshot_and_restore_roundtrip)'`（new，覆盖 AC1）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::change::store::tests::redb_change_genealogy_and_global_migration_compat)'`（new，覆盖 AC2、AC3）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test operation_dag`（覆盖 AC4；AC5 由 `RB-30` 禁改 diff 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::operation::store::tests::redb_oplog_v2_snapshot_and_restore_roundtrip) | test(=internal::change::store::tests::redb_change_genealogy_and_global_migration_compat)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::operation::store::tests::redb_oplog_v2_snapshot_and_restore_roundtrip)'`（new，覆盖 AC1）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::change::store::tests::redb_change_genealogy_and_global_migration_compat)'`（new，覆盖 AC2、AC3）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test operation_dag`（覆盖 AC4；AC5 由 `RB-30` 禁改 diff 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -7719,7 +7719,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/internal/sequencer/mod.rs`、`src/internal/layer/mod.rs`、`src/internal/sparse/mod.rs` 与 `src/internal/obliteration/mod.rs`（4 目录、4 文件）按双签名保签模式接入 `crate::storage`，使序列器互斥锁、层叠加、稀疏视图与对象抹除围栏在 `Redb` 仓库完整工作。
 
@@ -7733,18 +7733,18 @@
 | `sparse/mod.rs:168`、`obliteration/mod.rs:24`、`sequencer/mod.rs:6` 直接经 SQLite 读写仓库状态表 | `src/internal/sparse/mod.rs:168`；`src/internal/obliteration/mod.rs:24-90`；`src/internal/sequencer/mod.rs:6` |
 
 **Acceptance criteria:**
-- [ ] `sequencer/mod.rs` 在 `Redb` 仓库上按 `worktree_id` 隔离保存/恢复 `sequence_state` 并执行对称互斥检查。
-- [ ] `layer/mod.rs` 在 `Redb` 仓库上完成 `layer`/`layer_path` 读写与清理。
-- [ ] `sparse/mod.rs` 在 `Redb` 仓库上完成 `sparse_view`/`sparse_view_meta` 持久化（不依赖 `libra.db`）。
-- [ ] `obliteration/mod.rs` 在 `Redb` 仓库上读写 `object_obliteration` 围栏并拦截抹除对象。
-- [ ] SQLite 后端既有 `sequencer_snapshot_roundtrip` 路径零回归。
-- [ ] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
+- [x] `sequencer/mod.rs` 在 `Redb` 仓库上按 `worktree_id` 隔离保存/恢复 `sequence_state` 并执行对称互斥检查。
+- [x] `layer/mod.rs` 在 `Redb` 仓库上完成 `layer`/`layer_path` 读写与清理。
+- [x] `sparse/mod.rs` 在 `Redb` 仓库上完成 `sparse_view`/`sparse_view_meta` 持久化（不依赖 `libra.db`）。
+- [x] `obliteration/mod.rs` 在 `Redb` 仓库上读写 `object_obliteration` 围栏并拦截抹除对象。
+- [x] SQLite 后端既有 `sequencer_snapshot_roundtrip` 路径零回归。
+- [x] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::sequencer::tests::redb_sequencer_mutex_and_worktree_isolation) | test(=internal::sparse::tests::redb_layer_sparse_and_obliteration_roundtrip)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::sequencer::tests::redb_sequencer_mutex_and_worktree_isolation)'`（new，覆盖 AC1）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::sparse::tests::redb_layer_sparse_and_obliteration_roundtrip)'`（new，覆盖 AC2、AC3、AC4）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test sequencer_snapshot_roundtrip`（覆盖 AC5；AC6 由 `RB-30` 禁改 diff 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::sequencer::tests::redb_sequencer_mutex_and_worktree_isolation) | test(=internal::sparse::tests::redb_layer_sparse_and_obliteration_roundtrip)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::sequencer::tests::redb_sequencer_mutex_and_worktree_isolation)'`（new，覆盖 AC1）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::sparse::tests::redb_layer_sparse_and_obliteration_roundtrip)'`（new，覆盖 AC2、AC3、AC4）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test sequencer_snapshot_roundtrip`（覆盖 AC5；AC6 由 `RB-30` 禁改 diff 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -7778,7 +7778,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/cli.rs`、`src/utils/util.rs` 与 `src/command/status/cache.rs`（3 目录、3 文件）接入 `crate::storage`，使仓库发现（`util.rs:213-224,475-494,808-835`）同时识别 `storage-format.json` / `.libra/redb/` 与 `libra.db`（继续拒绝 `$LIBRA_HOME` 采纳）、status 缓存经只读 `GitStore` 读写，并将 `src/cli.rs` 入口路由至 `crate::storage::backend`（保持 `RB-29a` 前的编译期门控不变）。
 
@@ -7794,17 +7794,17 @@
 | `util.rs:221,491,832` 仅检查 `libra.db` 判断有效存储目录；`src/cli.rs:98,2535` 尚未接入 `crate::storage::backend` | `src/utils/util.rs:213-224,475-494,808-835`；`src/command/status/cache.rs`；`src/cli.rs:98,2535` |
 
 **Acceptance criteria:**
-- [ ] `util.rs` 的 `is_valid_storage_dir` 与 `is_terminal_common_storage` 识别 `storage-format.json`/`.libra/redb/`（无 `libra.db` 时仍正确定位普通仓库）。
-- [ ] `util.rs` 的 bare 仓库探测识别红库 bare 目录（无 `libra.db` 时仍正确定位）。
-- [ ] `util.rs` 对含 `storage-format.json` 或 `redb/` 的 `$LIBRA_HOME` 仍严格拒绝采纳为仓库目录。
-- [ ] `command/status/cache.rs` 在 `Redb` 仓库上经只读 `GitStore` 读写脏树缓存，绝不升写打开。
-- [ ] `src/cli.rs` 将生产 CLI 入口的后端解析与 `finalized == false`/未迁移库检查路由至 `crate::storage::backend`。
-- [ ] `RB-29a` 解锁前，经 `src/cli.rs` 入口传入 `LIBRA_STORAGE_BACKEND=redb` 的真实 CLI 请求无条件返回 `LBR-CLI-003`（承接 `RB-01b` 生产入口门控验收）。
+- [x] `util.rs` 的 `is_valid_storage_dir` 与 `is_terminal_common_storage` 识别 `storage-format.json`/`.libra/redb/`（无 `libra.db` 时仍正确定位普通仓库）。
+- [x] `util.rs` 的 bare 仓库探测识别红库 bare 目录（无 `libra.db` 时仍正确定位）。
+- [x] `util.rs` 对含 `storage-format.json` 或 `redb/` 的 `$LIBRA_HOME` 仍严格拒绝采纳为仓库目录。
+- [x] `command/status/cache.rs` 在 `Redb` 仓库上经只读 `GitStore` 读写脏树缓存，绝不升写打开。
+- [x] `src/cli.rs` 将生产 CLI 入口的后端解析与 `finalized == false`/未迁移库检查路由至 `crate::storage::backend`。
+- [x] `RB-29a` 解锁前，经 `src/cli.rs` 入口传入 `LIBRA_STORAGE_BACKEND=redb` 的真实 CLI 请求无条件返回 `LBR-CLI-003`（承接 `RB-01b` 生产入口门控验收）。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=utils::util::tests::redb_repo_discovery_and_home_rejection) | test(=command::status::cache::tests::redb_status_cache_readonly_and_cli_gate_entry)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=utils::util::tests::redb_repo_discovery_and_home_rejection)'`（new，覆盖 AC1、AC2、AC3）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::status::cache::tests::redb_status_cache_readonly_and_cli_gate_entry)'`（new，覆盖 AC4、AC5、AC6）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=utils::util::tests::redb_repo_discovery_and_home_rejection) | test(=command::status::cache::tests::redb_status_cache_readonly_and_cli_gate_entry)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=utils::util::tests::redb_repo_discovery_and_home_rejection)'`（new，覆盖 AC1、AC2、AC3）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::status::cache::tests::redb_status_cache_readonly_and_cli_gate_entry)'`（new，覆盖 AC4、AC5、AC6）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -7838,7 +7838,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/internal/protocol/{local_client,local_push}.rs` 与 `src/utils/{client_storage,path_case}.rs`（2 目录、4 文件）接入 `crate::storage`，使本地远端拉取/推送、对象索引与路径大小写判定全面支持 `Redb` 后端且零回归 SQLite 本地推送。
 
@@ -7852,16 +7852,16 @@
 | `local_push.rs:49` 与 `path_case.rs:202` 硬编码 `libra.db` | `src/internal/protocol/local_client.rs`；`src/internal/protocol/local_push.rs:49`；`src/utils/client_storage.rs`；`src/utils/path_case.rs:202` |
 
 **Acceptance criteria:**
-- [ ] `local_client.rs` 支持从本地 `Redb` 远端仓库拉取，不要求目标存在 `libra.db`。
-- [ ] `local_push.rs` 支持向本地 `Redb` 远端仓库推送，不要求目标存在 `libra.db`。
-- [ ] `client_storage.rs` 在 `Redb` 仓库上通过 `GitStore` 读写对象索引。
-- [ ] `path_case.rs` 在 `Redb` 仓库上通过 `ConfigStore` 读取大小写配置。
-- [ ] 既有 SQLite `compat_local_push_no_cwd_switch` 零回归（禁改文件零改动由 `GC-RB-06` 与 `RB-30` diff 门保障）。
+- [x] `local_client.rs` 支持从本地 `Redb` 远端仓库拉取，不要求目标存在 `libra.db`。
+- [x] `local_push.rs` 支持向本地 `Redb` 远端仓库推送，不要求目标存在 `libra.db`。
+- [x] `client_storage.rs` 在 `Redb` 仓库上通过 `GitStore` 读写对象索引。
+- [x] `path_case.rs` 在 `Redb` 仓库上通过 `ConfigStore` 读取大小写配置。
+- [x] 既有 SQLite `compat_local_push_no_cwd_switch` 零回归（禁改文件零改动由 `GC-RB-06` 与 `RB-30` diff 门保障）。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::protocol::local_push::tests::redb_local_client_push_object_index_and_path_case)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::protocol::local_push::tests::redb_local_client_push_object_index_and_path_case)'`（new，覆盖 AC1–AC4）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_local_push_no_cwd_switch`（覆盖 AC5）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::protocol::local_push::tests::redb_local_client_push_object_index_and_path_case)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::protocol::local_push::tests::redb_local_client_push_object_index_and_path_case)'`（new，覆盖 AC1–AC4）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_local_push_no_cwd_switch`（覆盖 AC5）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -7895,7 +7895,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/command/init.rs` 与 `src/command/clone.rs`（1 目录、2 文件）接入 `crate::storage`，在 `Redb` 后端下初始化 `.libra/redb/git.gen-00000001.redb`、`.libra/private/capture.gen-00000001.redb`、`.libra/storage-format.json` 并同步调用 `init_redb_capture_spool_tombstones` 建立 `0400` spool 墓碑，扩展 `clone.rs:786` `REPO_MARKERS` 识别红库目录，同时严禁改动 `src/command/init.rs:1-20` 受保护头部与导入块（`GC-RB-06`）。
 
@@ -7910,17 +7910,17 @@
 | `clone.rs:786` `REPO_MARKERS` 仅列 `libra.db`；`init.rs:1-20` 顶部导入块受 `GC-RB-06` 保护 | `src/command/clone.rs:786`；`src/command/init.rs:1-20` |
 
 **Acceptance criteria:**
-- [ ] `init` 在 `Redb` 后端下初始化 `.libra/redb/git.gen-00000001.redb`、`.libra/private/capture.gen-00000001.redb` 与 `.libra/storage-format.json`（不创建 `libra.db`）。
-- [ ] `init` 在 `Redb` 后端下同步调用 `init_redb_capture_spool_tombstones` 建立 `.libra/private/capture-spool/{tmp,ready,quarantine}` `0400` 墓碑（旧 SQLite Hook 调 `ensure_spool` 立即 fail-closed）。
-- [ ] `clone` 在 `Redb` 后端下完成红库初始化并同步建立 `0400` `capture-spool` 墓碑。
-- [ ] `clone.rs` `REPO_MARKERS` 识别已初始化红库目录（`storage-format.json`/`redb`）。
-- [ ] `src/command/init.rs:1-20` 受保护导入块零改动（`GC-RB-06`）。
-- [ ] 既有 SQLite `compat_checkout_branch_startpoint` 路径零回归。
+- [x] `init` 在 `Redb` 后端下初始化 `.libra/redb/git.gen-00000001.redb`、`.libra/private/capture.gen-00000001.redb` 与 `.libra/storage-format.json`（不创建 `libra.db`）。
+- [x] `init` 在 `Redb` 后端下同步调用 `init_redb_capture_spool_tombstones` 建立 `.libra/private/capture-spool/{tmp,ready,quarantine}` `0400` 墓碑（旧 SQLite Hook 调 `ensure_spool` 立即 fail-closed）。
+- [x] `clone` 在 `Redb` 后端下完成红库初始化并同步建立 `0400` `capture-spool` 墓碑。
+- [x] `clone.rs` `REPO_MARKERS` 识别已初始化红库目录（`storage-format.json`/`redb`）。
+- [x] `src/command/init.rs:1-20` 受保护导入块零改动（`GC-RB-06`）。
+- [x] 既有 SQLite `compat_checkout_branch_startpoint` 路径零回归。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::init::tests::redb_init_and_clone_with_spool_tombstones_and_repo_markers)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::init::tests::redb_init_and_clone_with_spool_tombstones_and_repo_markers)'`（new，覆盖 AC1–AC4）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_checkout_branch_startpoint`（覆盖 AC6；AC5 由 `RB-30` `init.rs:1-20` `diff -u` 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::init::tests::redb_init_and_clone_with_spool_tombstones_and_repo_markers)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::init::tests::redb_init_and_clone_with_spool_tombstones_and_repo_markers)'`（new，覆盖 AC1–AC4）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_checkout_branch_startpoint`（覆盖 AC6；AC5 由 `RB-30` `init.rs:1-20` `diff -u` 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -7954,7 +7954,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/command/` 下其余 10 个高频核心命令（`commit.rs`、`branch.rs`、`tag.rs`、`switch.rs`、`reset.rs`、`log.rs`、`reflog.rs`、`remote.rs`、`revision.rs`、`update_ref.rs`）接入 `crate::storage`，确保只读命令（`log`/`reflog`/`revision`）严格走 `open_read_only`（`ADR-RB-03`）并在并发写入下线性化无锁错。
 
@@ -7968,17 +7968,17 @@
 | `log.rs:1567`、`reset.rs:32`、`switch.rs:18,475`、`commit.rs:2394` 直接打开 SQLite | `src/command/log.rs:1567`；`src/command/reset.rs:32`；`src/command/switch.rs:18,475`；`src/command/commit.rs:2394` |
 
 **Acceptance criteria:**
-- [ ] `commit`、`branch`、`tag`、`switch`、`reset`、`remote`、`update_ref` 在 `Redb` 仓库上完成全链路写操作，不创建或打开 `.libra/libra.db`。
-- [ ] `log`、`reflog`、`revision` 通过 `open_read_only` 无锁执行，在另一进程持续写入期间零锁错。
-- [ ] 多进程并发验证：8 进程并发 `log`/`status` + 2 进程循环 `commit`/`update_ref` 全部退出 0 并保持引用线性化。
-- [ ] 既有 SQLite `compat_commit_identity_date` 路径零回归。
-- [ ] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
+- [x] `commit`、`branch`、`tag`、`switch`、`reset`、`remote`、`update_ref` 在 `Redb` 仓库上完成全链路写操作，不创建或打开 `.libra/libra.db`。
+- [x] `log`、`reflog`、`revision` 通过 `open_read_only` 无锁执行，在另一进程持续写入期间零锁错。
+- [x] 多进程并发验证：8 进程并发 `log`/`status` + 2 进程循环 `commit`/`update_ref` 全部退出 0 并保持引用线性化。
+- [x] 既有 SQLite `compat_commit_identity_date` 路径零回归。
+- [x] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::commit::tests::redb_porcelain_commit_branch_tag_switch_reset_roundtrip) | test(=command::log::tests::redb_multiprocess_readonly_log_with_concurrent_commits)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::commit::tests::redb_porcelain_commit_branch_tag_switch_reset_roundtrip)'`（new，覆盖 AC1）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::log::tests::redb_multiprocess_readonly_log_with_concurrent_commits)'`（new，覆盖 AC2、AC3）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_commit_identity_date`（覆盖 AC4；AC5 由 `RB-30` 禁改 diff 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::commit::tests::redb_porcelain_commit_branch_tag_switch_reset_roundtrip) | test(=command::log::tests::redb_multiprocess_readonly_log_with_concurrent_commits)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::commit::tests::redb_porcelain_commit_branch_tag_switch_reset_roundtrip)'`（new，覆盖 AC1）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::log::tests::redb_multiprocess_readonly_log_with_concurrent_commits)'`（new，覆盖 AC2、AC3）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_commit_identity_date`（覆盖 AC4；AC5 由 `RB-30` 禁改 diff 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8012,7 +8012,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/command/` 下 10 个传输、维护与只读检查命令（`fetch.rs`、`push.rs`、`bundle.rs`、`cat_file.rs`、`fast_export.rs`、`fast_import.rs`、`gc.rs`、`grep.rs`、`maintenance.rs`、`control_lock.rs`）接入 `crate::storage`，确保写命令经 `crate::storage` 读写且 `cat_file`/`grep`/`fast_export` 保持严格只读打开（`ADR-RB-03`）。
 
@@ -8069,7 +8069,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/command/fsck.rs` 与 `src/command/alternates.rs`（1 目录、2 文件）接入 `crate::storage`，落实 `fsck.rs` 作为显式授权修复入口完成 `redb` 崩溃恢复与 `cross_store::reconcile_pending_intents()`（只读文件系统 fail-closed 报 `LBR-IO-001`），以及 `alternates.rs` 分别解析指向外部 SQLite 与外部 Redb 仓库。
 
@@ -8125,7 +8125,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/command/{bisect,cherry_pick,merge,merge_base,rebase}.rs`（5 文件）与 `src/command/merge/{conflict,content,output,rename_merge,tree_merge,virtual_base,workdir}.rs`（7 文件）接入 `crate::storage`，使三方合并、重放、二分与拣选在 `Redb` 仓库完整运行并保持稀疏合并门控语义不变。
 
@@ -8183,7 +8183,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/command/config.rs`、`src/command/config/doctor.rs` 与 `src/command/config/repair.rs`（2 目录、3 文件）接入 `crate::storage`，按 `ADR-RB-02` #2 分支 B 落实 `Redb` 运行时在仓库/`--global`/`--system` 作用域的配置读写、诊断与拒收策略。
 
@@ -8198,16 +8198,16 @@
 | `config.rs:49` 与 `config/repair.rs:187` 直接引用 `util::DATABASE` / `config.db` | `src/command/config.rs:49,257-295`；`src/command/config/repair.rs:187`；`ADR-RB-02` #2 |
 
 **Acceptance criteria:**
-- [ ] `config`、`config/doctor` 与 `config/repair` 在 `Redb` 运行时下于 `Redb` 仓库上按 `crate::storage` 正确诊断与读写（不打开 `.libra/libra.db`）。
-- [ ] `config` 命令在 `Redb` 运行时下于隔离 `--global` 夹具上按 `ADR-RB-02` #2 分支 B 正确执行读写/拒绝策略。
-- [ ] `config` 命令在 `Redb` 运行时下于隔离 `--system` 夹具上按 `ADR-RB-02` #2 分支 B 正确执行读写/拒绝策略。
-- [ ] SQLite 既有 `compat_global_config_schema_future` 路径零回归。
-- [ ] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
+- [x] `config`、`config/doctor` 与 `config/repair` 在 `Redb` 运行时下于 `Redb` 仓库上按 `crate::storage` 正确诊断与读写（不打开 `.libra/libra.db`）。
+- [x] `config` 命令在 `Redb` 运行时下于隔离 `--global` 夹具上按 `ADR-RB-02` #2 分支 B 正确执行读写/拒绝策略。
+- [x] `config` 命令在 `Redb` 运行时下于隔离 `--system` 夹具上按 `ADR-RB-02` #2 分支 B 正确执行读写/拒绝策略。
+- [x] SQLite 既有 `compat_global_config_schema_future` 路径零回归。
+- [x] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb --lib -E 'test(=command::config::tests::redb_repo_global_system_config_doctor_and_repair)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb --lib -E 'test(=command::config::tests::redb_repo_global_system_config_doctor_and_repair)'`（new，覆盖 AC1–AC3）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_global_config_schema_future`（覆盖 AC4；AC5 由 `RB-30` 禁改 diff 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb --lib -E 'test(=command::config::tests::redb_repo_global_system_config_doctor_and_repair)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb --lib -E 'test(=command::config::tests::redb_repo_global_system_config_doctor_and_repair)'`（new，覆盖 AC1–AC3）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_global_config_schema_future`（覆盖 AC4；AC5 由 `RB-30` 禁改 diff 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8241,7 +8241,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区于 `src/command/config.rs` 落实并逐域实证 `ADR-RB-02` #2 分支 A：双特性构建 + 默认 `Sqlite` 运行时（`RB-30`/`RB-32` 默认态）下，`libra config set --global` 与 `libra config set --system` 经 `config-migration.lock` 校验后分别对既有 `config.db` 正常读写以及在空目录新建 `config.db` + `config-format.json(backend="sqlite", finalized=true)`（绝不创建 `config.redb`）。
 
@@ -8255,14 +8255,14 @@
 | `RB-30`/`RB-32` 双特性默认 SQLite 态须对 `--global` 与 `--system` 各自独立验证既有库与空目录零破坏 | `src/command/config.rs:49,257-295`；`ADR-RB-02` #2 分支 A |
 
 **Acceptance criteria:**
-- [ ] 双特性构建 + `Sqlite` 运行时下，`libra config set --global` 经 `config-migration.lock` 校验后对已有 `config.db` 正常读写（绝不创建 `config.redb`）。
-- [ ] 双特性构建 + `Sqlite` 运行时下，`libra config set --system` 经 `config-migration.lock` 校验后对已有 `config.db` 正常读写（绝不创建 `config.redb`）。
-- [ ] 双特性构建 + `Sqlite` 运行时下，目标全局目录为空时 `libra config set --global` 新建 `config.db` + `config-format.json(backend="sqlite", finalized=true)`（绝不创建 `config.redb`）。
-- [ ] 双特性构建 + `Sqlite` 运行时下，目标系统目录为空时 `libra config set --system` 新建 `config.db` + `config-format.json(backend="sqlite", finalized=true)`（绝不创建 `config.redb`）。
+- [x] 双特性构建 + `Sqlite` 运行时下，`libra config set --global` 经 `config-migration.lock` 校验后对已有 `config.db` 正常读写（绝不创建 `config.redb`）。
+- [x] 双特性构建 + `Sqlite` 运行时下，`libra config set --system` 经 `config-migration.lock` 校验后对已有 `config.db` 正常读写（绝不创建 `config.redb`）。
+- [x] 双特性构建 + `Sqlite` 运行时下，目标全局目录为空时 `libra config set --global` 新建 `config.db` + `config-format.json(backend="sqlite", finalized=true)`（绝不创建 `config.redb`）。
+- [x] 双特性构建 + `Sqlite` 运行时下，目标系统目录为空时 `libra config set --system` 新建 `config.db` + `config-format.json(backend="sqlite", finalized=true)`（绝不创建 `config.redb`）。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(=command::config::tests::dual_feature_global_system_config_cli_runtime_dispatch)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(=command::config::tests::dual_feature_global_system_config_cli_runtime_dispatch)'`（new，覆盖 AC1–AC4）
+- [x] `source .env.test && cargo nextest list --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(=command::config::tests::dual_feature_global_system_config_cli_runtime_dispatch)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(=command::config::tests::dual_feature_global_system_config_cli_runtime_dispatch)'`（new，覆盖 AC1–AC4）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8296,7 +8296,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/command/{op,worktree,worktree-fuse,memory,automation,hooks}.rs`（6 文件）、`src/command/worktree/{doctor,operations}.rs`（2 文件）与 `src/command/rebase/state.rs`（1 文件）共 3 目录、9 文件接入 `crate::storage`，完成 Git 命令侧 100% 接线闭环。
 
@@ -8310,16 +8310,16 @@
 | `worktree.rs:633`、`worktree/doctor.rs:751`、`hooks.rs:328`、`memory.rs:114` 直接引用 `util::DATABASE` | `src/command/worktree.rs:633`；`src/command/worktree/doctor.rs:751`；`src/command/hooks.rs:328`；`src/command/memory.rs:114` |
 
 **Acceptance criteria:**
-- [ ] `worktree`、`worktree-fuse`、`worktree/{doctor,operations}` 在主工作树与 linked worktree 共享 `.libra/redb/` 下全链路通过。
-- [ ] `op`（`log`/`undo`/`redo`/`restore`）与 `rebase/state` 在 `Redb` 仓库上完成操作恢复。
-- [ ] `memory`、`automation` 与 `hooks` 在 `Redb` 仓库上经 `crate::storage` 读写（不打开 `.libra/libra.db`）。
-- [ ] 既有 SQLite `op_undo_redo` 路径零回归。
-- [ ] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
+- [x] `worktree`、`worktree-fuse`、`worktree/{doctor,operations}` 在主工作树与 linked worktree 共享 `.libra/redb/` 下全链路通过。
+- [x] `op`（`log`/`undo`/`redo`/`restore`）与 `rebase/state` 在 `Redb` 仓库上完成操作恢复。
+- [x] `memory`、`automation` 与 `hooks` 在 `Redb` 仓库上经 `crate::storage` 读写（不打开 `.libra/libra.db`）。
+- [x] 既有 SQLite `op_undo_redo` 路径零回归。
+- [x] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb --lib -E 'test(=command::worktree::tests::redb_worktree_op_memory_automation_and_hooks)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb --lib -E 'test(=command::worktree::tests::redb_worktree_op_memory_automation_and_hooks)'`（new，覆盖 AC1、AC2、AC3）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test op_undo_redo`（覆盖 AC4；AC5 由 `RB-30` 禁改 diff 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb --lib -E 'test(=command::worktree::tests::redb_worktree_op_memory_automation_and_hooks)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb --lib -E 'test(=command::worktree::tests::redb_worktree_op_memory_automation_and_hooks)'`（new，覆盖 AC1、AC2、AC3）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test op_undo_redo`（覆盖 AC4；AC5 由 `RB-30` 禁改 diff 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8353,7 +8353,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/internal/ai/capture/` 下 12 个非禁改生产文件（`catalog.rs`、`checkpoint.rs`、`key.rs`、`live.rs`、`live_checkpoint.rs`、`live_pipeline.rs`、`pending.rs`、`pending_identity.rs`、`pending_payload.rs`、`recovery.rs`、`snapshot.rs`、`summary.rs`）按双签名保签模式接入 `CaptureStore`、`GitStore` 与 `cross_store` 意图协调器：原样保留 `live_checkpoint.rs:147` 等接收 `DatabaseConnection` 的签名，并行新增 `*_with_capture(&dyn CaptureStore)` 路径，且**严禁触碰 `store.rs` 与 `detach.rs`**（与 `RB-17`..`RB-20` 写集完全不相交，可并行实现）。
 
@@ -8368,16 +8368,16 @@
 | `live_checkpoint.rs:147` 显式接收 `&sea_orm::DatabaseConnection`；`pending_identity.rs:242` 跨 `libra.db` 与 `capture.db` 发布 | `src/internal/ai/capture/live_checkpoint.rs:147`；`src/internal/ai/capture/pending_identity.rs:242` |
 
 **Acceptance criteria:**
-- [ ] 上列 12 文件在 `Redb` 仓库上全部经 `CaptureStore`/`GitStore` 完成会话、检查点、pending 与摘要读写，不打开 `capture.db` 或 `libra.db`。
-- [ ] `live_checkpoint.rs:147` 等既有 `DatabaseConnection` 签名原样保留，SQLite 路径行为不变。
-- [ ] 跨库检查点发布经 `cross_store` 持久化意图发件箱按 `GitStore → CaptureStore` 顺序提交（严禁跳代掩盖缺口）。
-- [ ] `src/internal/ai/capture/store.rs` 与 `src/internal/ai/capture/detach.rs` 零改动。
-- [ ] 既有 SQLite `agent_local_capture_smoke_test` 零回归。
+- [x] 上列 12 文件在 `Redb` 仓库上全部经 `CaptureStore`/`GitStore` 完成会话、检查点、pending 与摘要读写，不打开 `capture.db` 或 `libra.db`。
+- [x] `live_checkpoint.rs:147` 等既有 `DatabaseConnection` 签名原样保留，SQLite 路径行为不变。
+- [x] 跨库检查点发布经 `cross_store` 持久化意图发件箱按 `GitStore → CaptureStore` 顺序提交（严禁跳代掩盖缺口）。
+- [x] `src/internal/ai/capture/store.rs` 与 `src/internal/ai/capture/detach.rs` 零改动。
+- [x] 既有 SQLite `agent_local_capture_smoke_test` 零回归。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::capture::live_checkpoint::tests::redb_capture_catalog_checkpoint_and_cross_store_intent)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::capture::live_checkpoint::tests::redb_capture_catalog_checkpoint_and_cross_store_intent)'`（new，覆盖 AC1、AC2、AC3）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test agent_local_capture_smoke_test`（覆盖 AC5；AC4 由 `RB-30` 禁改 diff 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::capture::live_checkpoint::tests::redb_capture_catalog_checkpoint_and_cross_store_intent)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::capture::live_checkpoint::tests::redb_capture_catalog_checkpoint_and_cross_store_intent)'`（new，覆盖 AC1、AC2、AC3）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test agent_local_capture_smoke_test`（覆盖 AC5；AC4 由 `RB-30` 禁改 diff 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8411,7 +8411,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/internal/ai/` 下 9 个非第三方生产文件（`agent_import.rs`、`capture_scope.rs`、`checkpoint_reader.rs`、`commit_recovery.rs`、`coverage_gate.rs`、`export_job.rs`、`history.rs`、`subagent_content.rs`、`traces.rs`）按双签名保签模式接入 `CaptureStore`/`GitStore`，保持第三方读取器 `provider_index_io.rs` 原样不变。
 
@@ -8425,16 +8425,16 @@
 | 上列 9 个文件读写 `agent_import_*`、`agent_coverage_*`、`agent_export_job`、`agent_subagent_*` 与 `traces` 关联目录 | 2026-11-21 AST 扫描 `src/internal/ai/*.rs` |
 
 **Acceptance criteria:**
-- [ ] `agent_import` 与 `export_job` 在 `Redb` 仓库上读写导入身份、墓碑与导出任务，保持墓碑拒绝重导语义。
-- [ ] `capture_scope`、`coverage_gate` 与 `subagent_content` 在 `Redb` 仓库上完成声明、冲突与修订查询。
-- [ ] `checkpoint_reader`、`commit_recovery`、`history` 与 `traces` 在 `Redb` 仓库上经只读快照查询历史与检查点。
-- [ ] `src/internal/ai/provider_index_io.rs` 零改动。
-- [ ] 既有 SQLite `agent_capture_migration_test` 路径零回归。
+- [x] `agent_import` 与 `export_job` 在 `Redb` 仓库上读写导入身份、墓碑与导出任务，保持墓碑拒绝重导语义。
+- [x] `capture_scope`、`coverage_gate` 与 `subagent_content` 在 `Redb` 仓库上完成声明、冲突与修订查询。
+- [x] `checkpoint_reader`、`commit_recovery`、`history` 与 `traces` 在 `Redb` 仓库上经只读快照查询历史与检查点。
+- [x] `src/internal/ai/provider_index_io.rs` 零改动。
+- [x] 既有 SQLite `agent_capture_migration_test` 路径零回归。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::agent_import::tests::redb_ai_import_coverage_history_and_export_services)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::agent_import::tests::redb_ai_import_coverage_history_and_export_services)'`（new，覆盖 AC1、AC2、AC3）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test agent_capture_migration_test`（覆盖 AC5；AC4 由 `RB-30` diff 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::agent_import::tests::redb_ai_import_coverage_history_and_export_services)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::agent_import::tests::redb_ai_import_coverage_history_and_export_services)'`（new，覆盖 AC1、AC2、AC3）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test agent_capture_migration_test`（覆盖 AC5；AC4 由 `RB-30` diff 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8468,7 +8468,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/internal/ai/memory/{derive_commit,error,projection,reader}.rs`（4 文件）、`src/internal/ai/automation/{history,runtime}.rs`（2 文件）、`src/internal/ai/permission/{approved,runtime_cache}.rs`（2 文件）与 `src/internal/ai/projection/{rebuild,resolver}.rs`（2 文件）共 4 目录、10 文件接入 `crate::storage`。
 
@@ -8482,17 +8482,17 @@
 | `automation/runtime.rs:101` 与 `permission/runtime_cache.rs:89` 直接拼接 `util::DATABASE`；`memory/{projection,reader}.rs` 操作 5 张 `memory_*` 表 | `src/internal/ai/automation/runtime.rs:101`；`src/internal/ai/permission/runtime_cache.rs:89`；`src/internal/ai/memory/projection.rs` |
 
 **Acceptance criteria:**
-- [ ] `memory/{derive_commit,error,projection,reader}.rs` 在 `Redb` 仓库上完成 5 张 `memory_*` 表的派生、重建与路径搜索。
-- [ ] `automation/{history,runtime}.rs` 在 `Redb` 仓库上读写 `automation_log`（不打开 `libra.db`）。
-- [ ] `permission/{approved,runtime_cache}.rs` 在 `Redb` 仓库上读写 `approved_permission` 缓存与审批记录。
-- [ ] `projection/{rebuild,resolver}.rs` 在 `Redb` 仓库上重建并解析 AI 投影表（`ai_*`）。
-- [ ] SQLite 路径既有记忆/权限单元测试零回归。
-- [ ] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
+- [x] `memory/{derive_commit,error,projection,reader}.rs` 在 `Redb` 仓库上完成 5 张 `memory_*` 表的派生、重建与路径搜索。
+- [x] `automation/{history,runtime}.rs` 在 `Redb` 仓库上读写 `automation_log`（不打开 `libra.db`）。
+- [x] `permission/{approved,runtime_cache}.rs` 在 `Redb` 仓库上读写 `approved_permission` 缓存与审批记录。
+- [x] `projection/{rebuild,resolver}.rs` 在 `Redb` 仓库上重建并解析 AI 投影表（`ai_*`）。
+- [x] SQLite 路径既有记忆/权限单元测试零回归。
+- [x] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::memory::projection::tests::redb_memory_automation_permission_and_projection_stores)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::memory::projection::tests::redb_memory_automation_permission_and_projection_stores)'`（new，覆盖 AC1、AC2、AC3、AC4）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --lib -E 'test(/^internal::ai::(memory|permission)::/)'`（覆盖 AC5；AC6 由 `RB-30` 禁改 diff 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::memory::projection::tests::redb_memory_automation_permission_and_projection_stores)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::memory::projection::tests::redb_memory_automation_permission_and_projection_stores)'`（new，覆盖 AC1、AC2、AC3、AC4）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --lib -E 'test(/^internal::ai::(memory|permission)::/)'`（覆盖 AC5；AC6 由 `RB-30` 禁改 diff 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8526,7 +8526,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/internal/ai/hooks/intent.rs`（1 文件）、`src/internal/ai/mcp_server/{exec,stdio}.rs`（2 文件）、`src/internal/ai/observed_agents/{compliance,hermes_export,trust}.rs`（3 文件）与 `src/internal/ai/observed_agents/native_origin/{attest,registry,verify}.rs`（3 文件）共 4 目录、9 文件接入 `crate::storage`，保持第三方外部 SQLite 解析器 `codex_index.rs` 与 `builtin/hermes.rs` 原样不变。
 
@@ -8540,16 +8540,16 @@
 | `hooks/intent.rs:62`、`mcp_server/{exec:698,stdio:20}`、`native_origin/registry.rs:19` 与 `hermes_export.rs:238` 直接打开 `libra.db`/`capture.db` | `src/internal/ai/hooks/intent.rs:62`；`src/internal/ai/mcp_server/exec.rs:698`；`src/internal/ai/mcp_server/stdio.rs:20`；`src/internal/ai/observed_agents/hermes_export.rs:238`；`src/internal/ai/observed_agents/native_origin/registry.rs:19` |
 
 **Acceptance criteria:**
-- [ ] `hooks/intent.rs` 在 `Redb` 仓库上通过 `ConfigStore`/`GitStore` 读取意图配置，不打开 `libra.db`。
-- [ ] `mcp_server/{exec,stdio}.rs` 在 `Redb` 仓库上通过 `crate::storage` 处理工具请求与状态持久化。
-- [ ] `observed_agents/{compliance,hermes_export,trust}.rs` 与 `native_origin/{attest,registry,verify}.rs` 在 `Redb` 仓库上完成合规导出、信任登记与原生来源校验。
-- [ ] 第三方只读解析器 `codex_index.rs` 与 `builtin/hermes.rs` 零改动。
-- [ ] SQLite 路径既有 `codex_capture_local_test` 零回归。
+- [x] `hooks/intent.rs` 在 `Redb` 仓库上通过 `ConfigStore`/`GitStore` 读取意图配置，不打开 `libra.db`。
+- [x] `mcp_server/{exec,stdio}.rs` 在 `Redb` 仓库上通过 `crate::storage` 处理工具请求与状态持久化。
+- [x] `observed_agents/{compliance,hermes_export,trust}.rs` 与 `native_origin/{attest,registry,verify}.rs` 在 `Redb` 仓库上完成合规导出、信任登记与原生来源校验。
+- [x] 第三方只读解析器 `codex_index.rs` 与 `builtin/hermes.rs` 零改动。
+- [x] SQLite 路径既有 `codex_capture_local_test` 零回归。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::mcp_server::exec::tests::redb_hooks_mcp_observed_and_native_origin_stores)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::mcp_server::exec::tests::redb_hooks_mcp_observed_and_native_origin_stores)'`（new，覆盖 AC1、AC2、AC3）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test codex_capture_local_test`（覆盖 AC5；AC4 由 `RB-30` diff 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::mcp_server::exec::tests::redb_hooks_mcp_observed_and_native_origin_stores)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::mcp_server::exec::tests::redb_hooks_mcp_observed_and_native_origin_stores)'`（new，覆盖 AC1、AC2、AC3）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test codex_capture_local_test`（覆盖 AC5；AC4 由 `RB-30` diff 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8583,7 +8583,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/internal/ai/agent_bridge/{ingress,methods,publication,storage}.rs`（1 目录、4 文件）接入 `CaptureStore`/`GitStore`，保留 `publication.rs` 既有 `ConnectionTrait` 签名并新增 `*_with_store` 路径将 `agent_bridge_publication` 与 `HEAD` 移动绑入同一 `git.redb` 写事务，同时支持 `agent_bridge_index_publication` 两阶段状态与长驻并发无锁读。
 
@@ -8598,17 +8598,17 @@
 | `agent_bridge/publication.rs:5-40` 在 `HEAD` 同事务写 `agent_bridge_publication` 并维护两阶段 `agent_bridge_index_publication` | `src/internal/ai/agent_bridge/publication.rs:5-40`；`src/internal/ai/agent_bridge/storage.rs` |
 
 **Acceptance criteria:**
-- [ ] `agent_bridge/{ingress,methods,storage}.rs` 在 `Redb` 仓库上通过 `CaptureStore`/`GitStore` 完成会话、事件序列确认与操作重放，不打开 SQLite。
-- [ ] `agent_bridge/publication.rs` 在 `Redb` 下经 `GitStore::update_ref_cas_with_bridge_publication` 同事务原子绑定 `HEAD` 与 `agent_bridge_publication`，回滚无孤行。
-- [ ] `agent_bridge/publication.rs` 在 `Redb` 下正确执行 `agent_bridge_index_publication` 的 `prepared` → `published` 两阶段提交。
-- [ ] `agent_bridge/publication.rs` 原样保留既有 `ConnectionTrait` 保签函数供 SQLite 与其它 Agent 调用。
-- [ ] 并发压测：长驻 `agent_bridge` 写入期间 8 个并发只读查询零锁错。
-- [ ] 既有 SQLite `agent_bridge_vcs_test`（与 `agent_bridge_crash_test`）路径零回归。
+- [x] `agent_bridge/{ingress,methods,storage}.rs` 在 `Redb` 仓库上通过 `CaptureStore`/`GitStore` 完成会话、事件序列确认与操作重放，不打开 SQLite。
+- [x] `agent_bridge/publication.rs` 在 `Redb` 下经 `GitStore::update_ref_cas_with_bridge_publication` 同事务原子绑定 `HEAD` 与 `agent_bridge_publication`，回滚无孤行。
+- [x] `agent_bridge/publication.rs` 在 `Redb` 下正确执行 `agent_bridge_index_publication` 的 `prepared` → `published` 两阶段提交。
+- [x] `agent_bridge/publication.rs` 原样保留既有 `ConnectionTrait` 保签函数供 SQLite 与其它 Agent 调用。
+- [x] 并发压测：长驻 `agent_bridge` 写入期间 8 个并发只读查询零锁错。
+- [x] 既有 SQLite `agent_bridge_vcs_test`（与 `agent_bridge_crash_test`）路径零回归。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::agent_bridge::publication::tests::redb_bridge_atomic_head_publication_and_index_two_phase)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::agent_bridge::publication::tests::redb_bridge_atomic_head_publication_and_index_two_phase)'`（new，覆盖 AC1–AC5）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test agent_bridge_vcs_test`（覆盖 AC6）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::agent_bridge::publication::tests::redb_bridge_atomic_head_publication_and_index_two_phase)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::agent_bridge::publication::tests::redb_bridge_atomic_head_publication_and_index_two_phase)'`（new，覆盖 AC1–AC5）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test agent_bridge_vcs_test`（覆盖 AC6）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8642,7 +8642,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区更新 `src/internal/ai/sandbox/policy.rs:669-681`（1 目录、1 文件），将 **`"redb"`、`"private"`、`"storage-format.json"`、`"sqlite-backup"`、`"redb-backup"` 与 `"git.redb"`** 整目录/固定路径无条件钉入 `task_workspace_sensitive_read_paths`，确保沙箱建立之后或迁移并发期间在 `.libra/redb/`、`.libra/private/` 内新建的所有未来代际文件（`git.gen-<id>.redb`、`capture.gen-<id>.redb`）自动落入拒读边界（`ADR-RB-02` #1）。
 
@@ -8656,15 +8656,15 @@
 | `sandbox/policy.rs:669-702` 当前仅钉死 `libra.db*`/`vault.db*`/`sessions`，未钉入 `.libra/redb/`、`.libra/private/`、`storage-format.json` 与备份目录 | `src/internal/ai/sandbox/policy.rs:661-702`；`ADR-RB-02` #1 |
 
 **Acceptance criteria:**
-- [ ] `sandbox/policy.rs` `task_workspace_sensitive_read_paths` 显式钉入整目录 `"redb"`、`"private"`、`"sqlite-backup"`、`"redb-backup"` 及 `"storage-format.json"`、`"git.redb"`（即使沙箱创建时目录尚未存在）。
-- [ ] 沙箱并发迁移测试：在沙箱策略生成之后于 `.libra/redb/` 新建未来代际 `git.gen-00000002.redb`，验证自动落入已钉死目录拒读范围。
-- [ ] 沙箱并发迁移测试：在沙箱策略生成之后于 `.libra/private/` 新建未来代际 `capture.gen-00000002.redb`，验证自动落入已钉死目录拒读范围。
-- [ ] 既有 SQLite 沙箱敏感路径拒读单元测试零回归。
+- [x] `sandbox/policy.rs` `task_workspace_sensitive_read_paths` 显式钉入整目录 `"redb"`、`"private"`、`"sqlite-backup"`、`"redb-backup"` 及 `"storage-format.json"`、`"git.redb"`（即使沙箱创建时目录尚未存在）。
+- [x] 沙箱并发迁移测试：在沙箱策略生成之后于 `.libra/redb/` 新建未来代际 `git.gen-00000002.redb`，验证自动落入已钉死目录拒读范围。
+- [x] 沙箱并发迁移测试：在沙箱策略生成之后于 `.libra/private/` 新建未来代际 `capture.gen-00000002.redb`，验证自动落入已钉死目录拒读范围。
+- [x] 既有 SQLite 沙箱敏感路径拒读单元测试零回归。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::sandbox::policy::tests::redb_generation_dir_pinned_against_future_and_concurrent_migration)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::sandbox::policy::tests::redb_generation_dir_pinned_against_future_and_concurrent_migration)'`（new，覆盖 AC1、AC2、AC3）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --lib -E 'test(/^internal::ai::sandbox::policy::tests::/)'`（覆盖 AC4）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::sandbox::policy::tests::redb_generation_dir_pinned_against_future_and_concurrent_migration)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=internal::ai::sandbox::policy::tests::redb_generation_dir_pinned_against_future_and_concurrent_migration)'`（new，覆盖 AC1、AC2、AC3）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --lib -E 'test(/^internal::ai::sandbox::policy::tests::/)'`（覆盖 AC4）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8698,7 +8698,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/command/agent/{bridge,checkpoint,clean,graph,import,mega2_stream,session,skill,status,workspace}.rs`（10 文件）与 `src/command/mega2_traces/mod.rs`（1 文件）共 2 目录、11 文件接入 `crate::storage`，落实只读 Agent 子命令走 `open_read_only`、`capture.redb` `LBR-AGENT-048` 隔离 Git 读路径，以及读写 Agent 子命令经 `CaptureStore`/`GitStore` 执行。
 
@@ -8713,15 +8713,15 @@
 | `agent/bridge.rs:119`、`agent/clean.rs:1097`、`agent/session.rs:800`、`agent/workspace.rs:113,151`、`agent/mega2_stream.rs:18` 直接调 `open_cached_repository(&path::database())` | `src/command/agent/bridge.rs:119`；`src/command/agent/workspace.rs:113`；`src/command/agent/mega2_stream.rs:18` |
 
 **Acceptance criteria:**
-- [ ] `agent session/status/checkpoint/graph/skill/workspace` 在 `Redb` 仓库严格经 `open_read_only` 执行，遇 `RepairAborted` fail-closed 不升写。
-- [ ] `agent bridge/clean/import/mega2_stream` 与 `mega2_traces` 在 `Redb` 仓库经 `CaptureStore`/`GitStore` 读写，不打开 `libra.db` 或 `capture.db`。
-- [ ] `capture.redb` 存在过新 `META_SCHEMA` 时，仅相关 Agent 命令报 `LBR-AGENT-048` 而仓库 Git 读路径保持正常。
-- [ ] 既有 SQLite `agent_bridge_workspace_test` 零回归。
+- [x] `agent session/status/checkpoint/graph/skill/workspace` 在 `Redb` 仓库严格经 `open_read_only` 执行，遇 `RepairAborted` fail-closed 不升写。
+- [x] `agent bridge/clean/import/mega2_stream` 与 `mega2_traces` 在 `Redb` 仓库经 `CaptureStore`/`GitStore` 读写，不打开 `libra.db` 或 `capture.db`。
+- [x] `capture.redb` 存在过新 `META_SCHEMA` 时，仅相关 Agent 命令报 `LBR-AGENT-048` 而仓库 Git 读路径保持正常。
+- [x] 既有 SQLite `agent_bridge_workspace_test` 零回归。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::agent::workspace::tests::redb_agent_cli_readonly_rw_and_mega2_traces)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::agent::workspace::tests::redb_agent_cli_readonly_rw_and_mega2_traces)'`（new，覆盖 AC1–AC3）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test agent_bridge_workspace_test`（覆盖 AC4）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::agent::workspace::tests::redb_agent_cli_readonly_rw_and_mega2_traces)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::agent::workspace::tests::redb_agent_cli_readonly_rw_and_mega2_traces)'`（new，覆盖 AC1–AC3）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test agent_bridge_workspace_test`（覆盖 AC4）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8755,7 +8755,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/command/agent/doctor.rs`（1 目录、1 文件）接入 `crate::storage`，落实不带 `--repair` 的 `agent doctor` 严格经 `open_read_only` 执行且遇 `RepairAborted` fail-closed 不升写，而 `agent doctor --repair` 显式允许触发 `redb` 崩溃恢复与 `cross_store::reconcile_pending_intents()`（只读挂载文件系统 fail-closed 报 `LBR-IO-001`）。
 
@@ -8769,15 +8769,15 @@
 | `agent/doctor.rs:5026,5093` 直接打开 SQLite 库 | `src/command/agent/doctor.rs:5026,5093`；`ADR-RB-03`、`ADR-RB-06` |
 
 **Acceptance criteria:**
-- [ ] 不带 `--repair` 的 `agent doctor` 在 `Redb` 仓库严格经 `open_read_only` 执行，遇 `RepairAborted` fail-closed 不升写。
-- [ ] `agent doctor --repair` 在可写红库上显式完成 `redb` 崩溃恢复。
-- [ ] `agent doctor --repair` 在可写红库上显式执行 `cross_store::reconcile_pending_intents()` 跨库意图对账。
-- [ ] `agent doctor --repair` 在只读挂载文件系统上 fail-closed 报 `LBR-IO-001`。
-- [ ] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
+- [x] 不带 `--repair` 的 `agent doctor` 在 `Redb` 仓库严格经 `open_read_only` 执行，遇 `RepairAborted` fail-closed 不升写。
+- [x] `agent doctor --repair` 在可写红库上显式完成 `redb` 崩溃恢复。
+- [x] `agent doctor --repair` 在可写红库上显式执行 `cross_store::reconcile_pending_intents()` 跨库意图对账。
+- [x] `agent doctor --repair` 在只读挂载文件系统上 fail-closed 报 `LBR-IO-001`。
+- [x] 禁改文件（`db.rs`、`capture/{store,detach}.rs`、`shared_perm.rs`）零改动。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::agent::doctor::tests::redb_agent_doctor_readonly_vs_explicit_repair)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::agent::doctor::tests::redb_agent_doctor_readonly_vs_explicit_repair)'`（new，覆盖 AC1–AC4；AC5 由 `RB-30` 禁改 diff 门终审）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::agent::doctor::tests::redb_agent_doctor_readonly_vs_explicit_repair)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::agent::doctor::tests::redb_agent_doctor_readonly_vs_explicit_repair)'`（new，覆盖 AC1–AC4；AC5 由 `RB-30` 禁改 diff 门终审）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8811,7 +8811,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `d242b90` 新增的 `src/gui/data/repo.rs` 与 `src/gui/data/state.rs`（1 目录、2 文件）接入 `crate::storage`，使桌面窗口根据仓库后端只读探测 `storage-format.json`/`.libra/redb/` 或 `libra.db`、经 `open_read_only`（`16 MiB` 缓存上限）读取 `RepoContext` 且永不触发 schema 迁移或自动升写修复。
 
@@ -8825,17 +8825,17 @@
 | `src/gui/data/repo.rs:47-88` 硬编码探测 `scope.storage.join(util::DATABASE)` 并经 `open_connection_without_schema_management` 检验 SQLite schema | `src/gui/data/repo.rs:45-88`；`src/gui/data/state.rs:14-100` |
 
 **Acceptance criteria:**
-- [ ] `gui::data::repo::read_context` 在 `Redb` 仓库（无 `libra.db`）上经 `open_read_only` 成功返回 `RepoContext`（HEAD、分支、hash kind），不修改磁盘文件。
-- [ ] `gui::data::state` 将 `redb` `META_SCHEMA` 过新精确映射至 `SourceState::SchemaNew`。
-- [ ] `gui::data::state` 将 `redb` `META_SCHEMA` 过旧精确映射至 `SourceState::SchemaOld`。
-- [ ] `gui::data::repo` 遇 `DatabaseError::RepairAborted` 严格不升写，映射为 `SourceState::Corrupt`（附 `libra fsck` 修复提示）。
-- [ ] `gui::data::repo` 在只读权限受限目录保留原始文件系统 `ErrorKind` 映射为 `SourceState::Unreadable`。
-- [ ] SQLite 仓库下既有 `src/gui/data/tests.rs` 全部用例零回归。
+- [x] `gui::data::repo::read_context` 在 `Redb` 仓库（无 `libra.db`）上经 `open_read_only` 成功返回 `RepoContext`（HEAD、分支、hash kind），不修改磁盘文件。
+- [x] `gui::data::state` 将 `redb` `META_SCHEMA` 过新精确映射至 `SourceState::SchemaNew`。
+- [x] `gui::data::state` 将 `redb` `META_SCHEMA` 过旧精确映射至 `SourceState::SchemaOld`。
+- [x] `gui::data::repo` 遇 `DatabaseError::RepairAborted` 严格不升写，映射为 `SourceState::Corrupt`（附 `libra fsck` 修复提示）。
+- [x] `gui::data::repo` 在只读权限受限目录保留原始文件系统 `ErrorKind` 映射为 `SourceState::Unreadable`。
+- [x] SQLite 仓库下既有 `src/gui/data/tests.rs` 全部用例零回归。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=gui::data::tests::redb_window_readonly_context_and_source_state_mapping)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=gui::data::tests::redb_window_readonly_context_and_source_state_mapping)'`（new，覆盖 AC1–AC5）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --lib -E 'test(/^gui::data::tests::/)'`（覆盖 AC6）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=gui::data::tests::redb_window_readonly_context_and_source_state_mapping)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=gui::data::tests::redb_window_readonly_context_and_source_state_mapping)'`（new，覆盖 AC1–AC5）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --lib -E 'test(/^gui::data::tests::/)'`（覆盖 AC6）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8869,7 +8869,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/command/cloud.rs` 与 `src/command/cloud/{agent_capture,metadata,snapshot,sync}.rs`（2 目录、5 文件）接入 `crate::storage`，落实 `ADR-RB-06` 跨库意图对账与三步代际一致快照协议（`git_rtx(g1) → capture_rtx(c1) → git_rtx2(g2)`，仅接受 `g1 == c1 && g1 == g2`，最多重试 5 次否则 fail-closed 报 `LBR-IO-001` 指引 `agent doctor --repair`），并保持远端 D1/R2 协议字节不变。
 
@@ -8884,15 +8884,15 @@
 | `command/cloud/{sync,snapshot,agent_capture,metadata}.rs` 直接操作 SQLite `libra.db` 与 `capture.db` | `src/command/cloud/sync.rs`；`src/command/cloud/snapshot.rs`；`ADR-RB-06` |
 
 **Acceptance criteria:**
-- [ ] `cloud sync` 与 `cloud snapshot` 在 `Redb` 仓库上按 `ADR-RB-06` 校验 `g1 == c1 && g1 == g2` 后才导出快照，绝不导出跨代撕裂快照。
-- [ ] 并发写入导致代际反复变化超过 5 次重试时，`cloud snapshot` fail-closed 返回 `LBR-IO-001`（不上传不一致备份）。
-- [ ] 故障注入（Git 已提交、Capture 尚未提交的半提交态）：`cloud snapshot` fail-closed 引导运行 `agent doctor --repair`，修复重放 `META_CROSS_STORE_INTENT` 后重跑快照成功。
-- [ ] `cloud agent_capture` 与 `cloud metadata` 在 `Redb` 仓库上经 `CaptureStore`/`GitStore` 读写并保持 D1/R2 线协议不变。
+- [x] `cloud sync` 与 `cloud snapshot` 在 `Redb` 仓库上按 `ADR-RB-06` 校验 `g1 == c1 && g1 == g2` 后才导出快照，绝不导出跨代撕裂快照。
+- [x] 并发写入导致代际反复变化超过 5 次重试时，`cloud snapshot` fail-closed 返回 `LBR-IO-001`（不上传不一致备份）。
+- [x] 故障注入（Git 已提交、Capture 尚未提交的半提交态）：`cloud snapshot` fail-closed 引导运行 `agent doctor --repair`，修复重放 `META_CROSS_STORE_INTENT` 后重跑快照成功。
+- [x] `cloud agent_capture` 与 `cloud metadata` 在 `Redb` 仓库上经 `CaptureStore`/`GitStore` 读写并保持 D1/R2 线协议不变。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::cloud::snapshot::tests::redb_cross_store_gen_consistent_snapshot_and_wire_protocol) | test(=command::cloud::snapshot::tests::redb_partial_commit_fails_closed_then_recovers_after_doctor_repair)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::cloud::snapshot::tests::redb_cross_store_gen_consistent_snapshot_and_wire_protocol)'`（new，覆盖 AC1、AC4）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::cloud::snapshot::tests::redb_partial_commit_fails_closed_then_recovers_after_doctor_repair)'`（new，覆盖 AC2、AC3）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::cloud::snapshot::tests::redb_cross_store_gen_consistent_snapshot_and_wire_protocol) | test(=command::cloud::snapshot::tests::redb_partial_commit_fails_closed_then_recovers_after_doctor_repair)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::cloud::snapshot::tests::redb_cross_store_gen_consistent_snapshot_and_wire_protocol)'`（new，覆盖 AC1、AC4）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::cloud::snapshot::tests::redb_partial_commit_fails_closed_then_recovers_after_doctor_repair)'`（new，覆盖 AC2、AC3）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8926,7 +8926,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区将 `src/command/cloud/restore.rs`（1 目录、1 文件）接入 `crate::storage`，使并发检查点写入期间冻结的一致快照还原到空红库后精确匹配同一代际，并正确更新 `.libra/storage-format.json` 与 `META_GENERATION`，同时保持 SQLite `cloud_storage_backup_test` 零回归。
 
@@ -8940,15 +8940,15 @@
 | `src/command/cloud/restore.rs:626` 直接还原 SQLite `libra.db` 与 `capture.db` | `src/command/cloud/restore.rs:626`；`ADR-RB-06` |
 
 **Acceptance criteria:**
-- [ ] 并发检查点写入期间成功冻结的一致快照经 `cloud restore` 还原到空仓库后，Git ref 与捕获目录精确匹配同一代际。
-- [ ] `cloud restore` 在 `Redb` 目标仓库恢复完成后正确更新 `.libra/storage-format.json`。
-- [ ] `cloud restore` 在 `Redb` 目标仓库恢复完成后正确更新两库 `META_GENERATION`。
-- [ ] 既有 SQLite `cloud_storage_backup_test` 路径零回归。
+- [x] 并发检查点写入期间成功冻结的一致快照经 `cloud restore` 还原到空仓库后，Git ref 与捕获目录精确匹配同一代际。
+- [x] `cloud restore` 在 `Redb` 目标仓库恢复完成后正确更新 `.libra/storage-format.json`。
+- [x] `cloud restore` 在 `Redb` 目标仓库恢复完成后正确更新两库 `META_GENERATION`。
+- [x] 既有 SQLite `cloud_storage_backup_test` 路径零回归。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::cloud::restore::tests::redb_concurrent_snapshot_restore_manifest_and_gen_parity)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::cloud::restore::tests::redb_concurrent_snapshot_restore_manifest_and_gen_parity)'`（new，覆盖 AC1–AC3）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test cloud_storage_backup_test`（覆盖 AC4）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::cloud::restore::tests::redb_concurrent_snapshot_restore_manifest_and_gen_parity)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=command::cloud::restore::tests::redb_concurrent_snapshot_restore_manifest_and_gen_parity)'`（new，覆盖 AC1–AC3）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test cloud_storage_backup_test`（覆盖 AC4）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -8982,7 +8982,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区于 `live_pipeline.rs`/`drain.rs`/`spool.rs`/`src/cli.rs` 按 `ADR-RB-01` #4 落实运行时队列分派（因 `storage-redb` 自动启用 `storage-queue`，任何含 `storage-redb` 的构建含纯 `--no-default-features --features storage-redb` 在选定仓库后端 == `Redb` 时均恒走双通道 `capture-queue/{priority,normal}/`；SQLite 仓库即便在 `--all-features` 二进制下仍严格走 `capture-spool/`），并新增内部排空命令 `libra __capture-queue-drain`。
 
@@ -8998,16 +8998,16 @@
 | `ADR-RB-01` #1 规定 `storage-redb` 自动蕴含 `storage-queue`，SQLite 仓与 Redb 仓须按选定后端严格分流 `capture-spool/` vs `capture-queue/` | `src/internal/ai/capture/drain.rs:15`；`ADR-RB-01`、`ADR-RB-05` |
 
 **Acceptance criteria:**
-- [ ] 在 `--all-features` 二进制中，选定后端为 `Sqlite` 的仓库执行实时 Hook 仍写入 `capture-spool/ready/`，绝不写入 `capture-queue/`。
-- [ ] 在纯 `--no-default-features --features storage-redb` 构建（不显式传 `storage-queue`）下，红库仓库实时 Hook 仅写入 `capture-queue/{priority,normal}/`（绝不直接打开 `capture.redb`）。
-- [ ] 在上述纯 `--no-default-features --features storage-redb` 构建下，`libra __capture-queue-drain` 将队列帧无损落库 `capture.redb`。
-- [ ] `SessionEnd` 钩子路由至 `priority/` 通道（普通事件路由至 `normal/`）。
-- [ ] `libra __capture-queue-drain` 严格先将 `priority/` 落库再消费 `normal/`。
+- [x] 在 `--all-features` 二进制中，选定后端为 `Sqlite` 的仓库执行实时 Hook 仍写入 `capture-spool/ready/`，绝不写入 `capture-queue/`。
+- [x] 在纯 `--no-default-features --features storage-redb` 构建（不显式传 `storage-queue`）下，红库仓库实时 Hook 仅写入 `capture-queue/{priority,normal}/`（绝不直接打开 `capture.redb`）。
+- [x] 在上述纯 `--no-default-features --features storage-redb` 构建下，`libra __capture-queue-drain` 将队列帧无损落库 `capture.redb`。
+- [x] `SessionEnd` 钩子路由至 `priority/` 通道（普通事件路由至 `normal/`）。
+- [x] `libra __capture-queue-drain` 严格先将 `priority/` 落库再消费 `normal/`。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(=internal::ai::capture::live_pipeline::tests::backend_aware_hook_dispatch_sqlite_vs_redb) | test(=internal::ai::capture::live_pipeline::tests::redb_only_feature_implies_queue_hook_to_capture_e2e)'`（new，lib 发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(=internal::ai::capture::live_pipeline::tests::backend_aware_hook_dispatch_sqlite_vs_redb)'`（new，覆盖 AC1、AC4、AC5）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb --lib -E 'test(=internal::ai::capture::live_pipeline::tests::redb_only_feature_implies_queue_hook_to_capture_e2e)'`（new，覆盖 AC2、AC3）
+- [x] `source .env.test && cargo nextest list --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(=internal::ai::capture::live_pipeline::tests::backend_aware_hook_dispatch_sqlite_vs_redb) | test(=internal::ai::capture::live_pipeline::tests::redb_only_feature_implies_queue_hook_to_capture_e2e)'`（new，lib 发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(=internal::ai::capture::live_pipeline::tests::backend_aware_hook_dispatch_sqlite_vs_redb)'`（new，覆盖 AC1、AC4、AC5）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb --lib -E 'test(=internal::ai::capture::live_pipeline::tests::redb_only_feature_implies_queue_hook_to_capture_e2e)'`（new，覆盖 AC2、AC3）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -9043,7 +9043,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区于 `src/cli.rs`、`src/command/agent/mod.rs`、`src/command/agent/doctor.rs` 新增可选预览守护进程 `libra agent daemon`（活跃时 Hook 跳过 `spawn`、无守护时仅首帧触发单次分离式 `__capture-queue-drain`）与 `agent doctor` 双通道高水位/积压字节/`quarantine/` 诊断面板，并按 `ER-06a` 随附更新 `docs/commands/agent.md`、`docs/commands/zh-CN/agent.md` 与 `docs/error-codes.md`（登记 `LBR-AGENT-050`）。
 
@@ -9057,16 +9057,16 @@
 | `docs/error-codes.md:166-169` 已登记 `LBR-AGENT-046..049`，`LBR-AGENT-050` 空闲可用；`command/agent/mod.rs` 尚无 `daemon` 子命令 | `docs/error-codes.md:166-169`；`src/command/agent/mod.rs`；`ADR-RB-05` |
 
 **Acceptance criteria:**
-- [ ] 活跃 `libra agent daemon` 存在时，实时 Hook 跳过 `spawn` 后台排空进程。
-- [ ] 无活跃 `libra agent daemon` 时，仅由首帧触发单次分离式 `__capture-queue-drain`。
-- [ ] `libra agent doctor` 输出 `priority/` 与 `normal/` 各自高水位与积压字节数。
-- [ ] `libra agent doctor` 输出 `quarantine/` 计数与诊断码 `LBR-AGENT-050`。（注：`docs/commands/agent.md`、`docs/commands/zh-CN/agent.md` 与 `docs/error-codes.md` 同步属 `ER-06a` 同卡必需文档门，按 `G-03` 不占本卡特有 AC 配额。）
+- [x] 活跃 `libra agent daemon` 存在时，实时 Hook 跳过 `spawn` 后台排空进程。
+- [x] 无活跃 `libra agent daemon` 时，仅由首帧触发单次分离式 `__capture-queue-drain`。
+- [x] `libra agent doctor` 输出 `priority/` 与 `normal/` 各自高水位与积压字节数。
+- [x] `libra agent doctor` 输出 `quarantine/` 计数与诊断码 `LBR-AGENT-050`。（注：`docs/commands/agent.md`、`docs/commands/zh-CN/agent.md` 与 `docs/error-codes.md` 同步属 `ER-06a` 同卡必需文档门，按 `G-03` 不占本卡特有 AC 配额。）
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --no-default-features --features storage-redb --lib -E 'test(=command::agent::doctor::tests::redb_daemon_drain_priority_and_doctor_queue_telemetry)'`（new，发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb --lib -E 'test(=command::agent::doctor::tests::redb_daemon_drain_priority_and_doctor_queue_telemetry)'`（new，覆盖 AC1–AC4）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_agent_docs_contract`（`ER-06a` 随附文档契约）
-- [ ] `rg -q "LBR-AGENT-050" docs/error-codes.md`（`ER-06a` 错误码登记核验）
+- [x] `source .env.test && cargo nextest list --no-default-features --features storage-redb --lib -E 'test(=command::agent::doctor::tests::redb_daemon_drain_priority_and_doctor_queue_telemetry)'`（new，发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb --lib -E 'test(=command::agent::doctor::tests::redb_daemon_drain_priority_and_doctor_queue_telemetry)'`（new，覆盖 AC1–AC4）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite --test compat_agent_docs_contract`（`ER-06a` 随附文档契约）
+- [x] `rg -q "LBR-AGENT-050" docs/error-codes.md`（`ER-06a` 错误码登记核验）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`）
 
@@ -9100,7 +9100,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区（全部 146 文件接线与队列接入已就绪后）将 `src/storage/backend.rs` 编译期常量 `REDB_RUNTIME_UNLOCKED` 从 `false` 翻为 `true`（同步更新 `src/storage/backend.rs` 门控单测并新增解锁态与未迁移 SQLite 拒绝测试），联合解锁 CLI `LIBRA_STORAGE_BACKEND=redb` 路径与 `libra-migrate --to redb` 实盘切换入口。
 
@@ -9115,15 +9115,15 @@
 | `RB-01c` 与 `RB-11t` 将 `REDB_RUNTIME_UNLOCKED = false` 设为唯一编译期门控点；全部 146 文件与队列接线完成后于同家族内解锁 | `ADR-RB-01`、`ADR-RB-08`；`RB-01c`、`RB-11t` |
 
 **Acceptance criteria:**
-- [ ] `src/storage/backend.rs` 将 `REDB_RUNTIME_UNLOCKED` 翻为 `true` 并更新编译期门控单元测试断言。
-- [ ] 解锁后已编译 CLI 在显式 `LIBRA_STORAGE_BACKEND=redb` 下正常选用 `StorageBackendKind::Redb`。
-- [ ] 解锁后 `libra-migrate --to redb` 实盘切换入口解除 `LBR-CLI-003` 预集成阻断且 `--bin libra-migrate` 单测全绿。
-- [ ] 未迁移旧 SQLite 仓库在纯 `storage-redb` 二进制上 fail-closed 输出 `libra-migrate` 升级指引。
+- [x] `src/storage/backend.rs` 将 `REDB_RUNTIME_UNLOCKED` 翻为 `true` 并更新编译期门控单元测试断言。
+- [x] 解锁后已编译 CLI 在显式 `LIBRA_STORAGE_BACKEND=redb` 下正常选用 `StorageBackendKind::Redb`。
+- [x] 解锁后 `libra-migrate --to redb` 实盘切换入口解除 `LBR-CLI-003` 预集成阻断且 `--bin libra-migrate` 单测全绿。
+- [x] 未迁移旧 SQLite 仓库在纯 `storage-redb` 二进制上 fail-closed 输出 `libra-migrate` 升级指引。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(=storage::backend::tests::unlocked_cli_and_migrate_cutover_with_unmigrated_sqlite_fail_closed)'`（new，lib 发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=storage::backend::tests::unlocked_cli_and_migrate_cutover_with_unmigrated_sqlite_fail_closed)'`（new，覆盖 AC1、AC2、AC4）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --features storage-sqlite,storage-redb,storage-queue --bin libra-migrate`（覆盖 AC3）
+- [x] `source .env.test && cargo nextest list --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(=storage::backend::tests::unlocked_cli_and_migrate_cutover_with_unmigrated_sqlite_fail_closed)'`（new，lib 发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --lib -E 'test(=storage::backend::tests::unlocked_cli_and_migrate_cutover_with_unmigrated_sqlite_fail_closed)'`（new，覆盖 AC1、AC2、AC4）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --features storage-sqlite,storage-redb,storage-queue --bin libra-migrate`（覆盖 AC3）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`；随 `RB-30` 承接 `T-2` 与远端 `base.yml` CI）
 
@@ -9157,7 +9157,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `completed` / `passed`
 
 **Description:** 在隔离集成工作区紧接 `RB-29a` 解锁之后，将 `tests/storage_concurrency_stress_test.rs` 中的预解锁二进制用例 `pre_unlock_libra_migrate_binary_rejects_cutover_with_libra_test_env` 替换为真实解锁态双向往返用例 `post_unlock_libra_migrate_binary_bidirectional_roundtrip`，并同步原子更新 `.github/workflows/base.yml` 的 `compat-redb-storage` 步骤 ⑥ 选测过滤器（精确作用域 `diff -u` 证明 `compat-offline-core` 零修改），确保 `RB-30` 推送集成树触发远端 `base.yml` CI 时精确执行解锁态二进制门并全绿。
 
@@ -9171,17 +9171,17 @@
 | `RB-12` 在 `base.yml` 步骤 ⑥ 显式选择 `pre_unlock_libra_migrate_binary_rejects_cutover_with_libra_test_env`；解锁后必须在同家族内同步更新 `base.yml`，否则 `RB-30` 推送门禁会找不到旧测试名而失败 | `RB-12`；`RB-29a`；`ADR-RB-08` |
 
 **Acceptance criteria:**
-- [ ] `tests/storage_concurrency_stress_test.rs` 将锁定态二进制用例替换为 `post_unlock_libra_migrate_binary_bidirectional_roundtrip`，拉起真实 `env!("CARGO_BIN_EXE_libra-migrate")` 完成 `SQLite → redb → 新写入 → SQLite` 端到端双向往返且 100% 一致。
-- [ ] `.github/workflows/base.yml` 的 `compat-redb-storage` 步骤 ⑥ 已原子更新为 `test(=dual_feature_migration_and_stress_roundtrip) | test(=post_unlock_libra_migrate_binary_bidirectional_roundtrip)`。
-- [ ] `.github/workflows/base.yml` 零残留 `pre_unlock_libra_migrate_binary_rejects_cutover_with_libra_test_env`。
-- [ ] 既有 `compat-offline-core` job（`jobs.test`）步骤相对前置基线逐行零修改。
+- [x] `tests/storage_concurrency_stress_test.rs` 将锁定态二进制用例替换为 `post_unlock_libra_migrate_binary_bidirectional_roundtrip`，拉起真实 `env!("CARGO_BIN_EXE_libra-migrate")` 完成 `SQLite → redb → 新写入 → SQLite` 端到端双向往返且 100% 一致。
+- [x] `.github/workflows/base.yml` 的 `compat-redb-storage` 步骤 ⑥ 已原子更新为 `test(=dual_feature_migration_and_stress_roundtrip) | test(=post_unlock_libra_migrate_binary_bidirectional_roundtrip)`。
+- [x] `.github/workflows/base.yml` 零残留 `pre_unlock_libra_migrate_binary_rejects_cutover_with_libra_test_env`。
+- [x] 既有 `compat-offline-core` job（`jobs.test`）步骤相对前置基线逐行零修改。
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest list --features storage-sqlite,storage-redb,storage-queue --test storage_concurrency_stress_test -E 'test(=dual_feature_migration_and_stress_roundtrip) | test(=post_unlock_libra_migrate_binary_bidirectional_roundtrip)'`（new，integration 发现门）
-- [ ] `source .env.test && cargo nextest run --no-tests=fail --features storage-sqlite,storage-redb,storage-queue --test storage_concurrency_stress_test -E 'test(=dual_feature_migration_and_stress_roundtrip) | test(=post_unlock_libra_migrate_binary_bidirectional_roundtrip)'`（new，覆盖 AC1）
-- [ ] `rg -q "post_unlock_libra_migrate_binary_bidirectional_roundtrip" .github/workflows/base.yml`（覆盖 AC2）
-- [ ] `bash -euo pipefail -c 'if rg -n "pre_unlock_libra_migrate_binary_rejects_cutover_with_libra_test_env" .github/workflows/base.yml; then echo "FAIL: stale pre-unlock test"; exit 1; else rc=$?; if [ "$rc" -ne 1 ]; then exit "$rc"; fi; fi'`（遵循 `plan-template.md:591` 区分退出码 `1` 与 `>1`，覆盖 AC3）
-- [ ] `python3 -c 'import os, re, subprocess; from pathlib import Path; run=lambda c: subprocess.check_output(c, text=True); extract=lambda t: (lambda ls: "".join(ls))([l for l in (lambda a: a[next(i for i,x in enumerate(a) if x.startswith("  test:")):])(t.splitlines(True))][:next((j for j,x in enumerate((lambda a: a[next(i for i,x in enumerate(a) if x.startswith("  test:")):])(t.splitlines(True))[1:],1) if re.match(r"^  [^ ]",x)), None)]); st=run(["libra","status","--porcelain=v1","--",".github/workflows/base.yml"]).strip(); base_ref=os.environ.get("PRE_CARD_BASE") or ("HEAD" if st else "HEAD~1"); old=extract(run(["libra","--no-pager","show",f"{base_ref}:.github/workflows/base.yml"])); wt=extract(Path(".github/workflows/base.yml").read_text(encoding="utf-8")); assert "name: compat-offline-core" in old and old==wt, "compat-offline-core modified"'`（零临时文件纯内存精确作用域逐字节比对，覆盖 AC4）
+- [x] `source .env.test && cargo nextest list --features storage-sqlite,storage-redb,storage-queue --test storage_concurrency_stress_test -E 'test(=dual_feature_migration_and_stress_roundtrip) | test(=post_unlock_libra_migrate_binary_bidirectional_roundtrip)'`（new，integration 发现门）
+- [x] `source .env.test && cargo nextest run --no-tests=fail --features storage-sqlite,storage-redb,storage-queue --test storage_concurrency_stress_test -E 'test(=dual_feature_migration_and_stress_roundtrip) | test(=post_unlock_libra_migrate_binary_bidirectional_roundtrip)'`（new，覆盖 AC1）
+- [x] `rg -q "post_unlock_libra_migrate_binary_bidirectional_roundtrip" .github/workflows/base.yml`（覆盖 AC2）
+- [x] `bash -euo pipefail -c 'if rg -n "pre_unlock_libra_migrate_binary_rejects_cutover_with_libra_test_env" .github/workflows/base.yml; then echo "FAIL: stale pre-unlock test"; exit 1; else rc=$?; if [ "$rc" -ne 1 ]; then exit "$rc"; fi; fi'`（遵循 `plan-template.md:591` 区分退出码 `1` 与 `>1`，覆盖 AC3）
+- [x] `python3 -c 'import os, re, subprocess; from pathlib import Path; run=lambda c: subprocess.check_output(c, text=True); extract=lambda t: (lambda ls: "".join(ls))([l for l in (lambda a: a[next(i for i,x in enumerate(a) if x.startswith("  test:")):])(t.splitlines(True))][:next((j for j,x in enumerate((lambda a: a[next(i for i,x in enumerate(a) if x.startswith("  test:")):])(t.splitlines(True))[1:],1) if re.match(r"^  [^ ]",x)), None)]); st=run(["libra","status","--porcelain=v1","--",".github/workflows/base.yml"]).strip(); base_ref=os.environ.get("PRE_CARD_BASE") or ("HEAD" if st else "HEAD~1"); old=extract(run(["libra","--no-pager","show",f"{base_ref}:.github/workflows/base.yml"])); wt=extract(Path(".github/workflows/base.yml").read_text(encoding="utf-8")); assert "name: compat-offline-core" in old and old==wt, "compat-offline-core modified"'`（零临时文件纯内存精确作用域逐字节比对，覆盖 AC4）
 
 **Full-suite trigger:** `N/A`（`family child of REL-RB-01`；随 `RB-30` 承接 `T-2` 与远端 `base.yml` CI）
 
@@ -9215,7 +9215,7 @@
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在不改动任何生产代码的前提下，利用仓库既有 dev 依赖 `syn = { version = "2.0", features = ["full", "visit", "visit-mut"] }`（`Cargo.toml:187`），于 `tests/storage_concurrency_stress_test.rs` 内实现「执行检查必备需求」第 5 条规定的**语法感知、逐调用点与全树调用方可达性 fail-closed AST 审计守卫**（无 `#[cfg(feature = "storage-sqlite")]` 单独豁免，强制校验 `StorageBackendKind::Sqlite`/`Redb` 运行时分发与 `*_with_conn` 全树调用方可达性）及全部 4 组负向自测。
 
@@ -9279,7 +9279,7 @@
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 作为 `G-08` 家族 `REL-RB-01`（`RB-13`..`RB-29b`，共 29 张子卡）的唯一发布点，本卡不引入任何新行为代码：协调 `DEP-RB-01` 短汇流窗将 `plan/20261121-redb-integration` rebase 至最新 `origin/main`，在汇流后头提交上执行 `RB-29b` 的 `syn 2.0` 逐调用点与调用方可达性 AST 守卫及全部 4 组负向自测、禁改 4 文件与 `init.rs:1-20` 逐字节对比、解锁态真实 `libra-migrate` 双向往返测试、`base.yml` 解锁态选测校验与 `T-2` 全量双后端测试，完成 `patch + 1` 发布（默认仍为 `storage-sqlite`），并受 `DEP-RB-03` 授权门控按 `AGENTS.md:135` 唯一规范路径 `/Volumes/Sea/libra-backend`（`cf` 分支，保留无关改动；若该路径未就绪且未获用户新明确授权更新 `DEP-RB-03` 与 `AGENTS.md:135` 则 STOP）完成 `agent.en.md` 同步与部署核验。
 
@@ -9345,7 +9345,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `.github/workflows/base.yml` 中显式将既有 `compat-offline-core` 锁定为 `--no-default-features --features storage-sqlite`（确保后续 `RB-34` 切换 Cargo 默认 Feature 后 SQLite 全量测试绝不静默失效），并将 `compat-redb-storage` 升级为全量离线 CLI 矩阵 `compat-redb-queue`（`--no-default-features --features storage-redb,storage-queue`），完整保留 `RB-29c` 切好的双特性等价与解锁态双向迁移步骤（`--lib`、`--bin libra-migrate` 与 `post_unlock_libra_migrate_binary_bidirectional_roundtrip`）。
 
@@ -9402,7 +9402,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `.github/workflows/base.yml` 中紧接 `RB-31` 补齐两套含 `keyring` 组合的显式 CI 编译与 `auth_keyring_backend` 验证步骤：纯红库构型 `--no-default-features --features storage-redb,storage-queue,keyring` 与官方双后端发行构型 `--features storage-sqlite,storage-redb,storage-queue,keyring`。
 
@@ -9457,7 +9457,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在切换默认新仓后端之前升级 `.github/workflows/release.yml`（实盘核查该工作流向 `build/` 暂存单文件平台二进制与 `.sha256`/`.size` 并上传 R2，非 tar 归档）：使全部目标平台按**各自真实发行命令**先后构建并暂存：① 官方双后端 `libra`（`cargo build --locked --release --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra --target <triple>` → `build/libra-<os>-<arch>` + `.sha256`/`.size`，Windows 同步产出 `.exe` 与无后缀双份）；② 官方迁移器 `libra-migrate`（`cargo build --locked --release --features storage-sqlite,storage-redb,storage-queue --bin libra-migrate --target <triple>`，**明确不含 `keyring`** → `build/libra-migrate-<os>-<arch>` + `.sha256`/`.size`，Windows 同理）。
 
@@ -9516,7 +9516,7 @@
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `REL-RB-03` 切换官方发行运行时默认后端之前（不修改任何生产源码），于 `tests/storage_concurrency_stress_test.rs` 内按 `release.yml` 各自真实特性分别构建并经独立 `mktemp -d` 暂存双后端 `libra`（含 `keyring`）与 `libra-migrate`（**不含 `keyring`**），经 `LIBRA_PACKAGED_BIN` 与 `LIBRA_MIGRATE_PACKAGED_BIN` 核验双 `.sha256` 后实测切前双向互操作以及 `libra init`/`libra config set --global` 默认行为零变化。
 
@@ -9573,7 +9573,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 作为 `G-08` 家族 `REL-RB-03`（`RB-33` + `RB-33b` + `RB-33c`）的实现子卡，将 `src/storage/backend.rs` 在启用 `storage-redb` 时的无环境变量覆盖默认后端切换为 `StorageBackendKind::Redb`（纯 `storage-sqlite` 构建仍默认为 `Sqlite`），于精确暂存双后端成品 `libra`（含 `keyring`）验证切后默认红库新仓初始化（含 `0400` spool 墓碑）与默认全局配置墓碑预占建库，并按 `ER-06a` 随附同步仓内 `COMPATIBILITY.md`、`docs/error-codes.md`、`docs/commands/{init,agent}.md`（EN + zh-CN）。
 
@@ -9636,7 +9636,7 @@
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 作为 `G-08` 家族 `REL-RB-03` 的发布前只读审计子卡（不改动任何生产源码），于 `tests/storage_concurrency_stress_test.rs` 内针对 `RB-33` 切默认后的两枚按 `release.yml` 实参独立构建并经 `mktemp -d` 暂存+`.sha256` 校验的真实成品（含 `keyring` 的 `libra` 与**不含 `keyring`** 的 `libra-migrate`），逐项实测仓库双向 SQLite 回退、全局配置双向 SQLite 回退、全新 Redb 仓活 Spool 对账回退与 Step 2.6 解封旧 Hook 恢复。
 
@@ -9693,7 +9693,7 @@
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 作为 `G-08` 家族 `REL-RB-03`（`RB-33` + `RB-33b`）的唯一原子发布点，本卡不引入任何新行为代码：按 `release.yml` 实参独立构建并经 `mktemp -d` 暂存双后端 `libra`（含 `keyring`）与 `libra-migrate`（**不含 `keyring`**）并核验 `.sha256`，统一聚合重跑 `RB-33` 切后默认建仓/配置门、`RB-33b` 全部双向 SQLite 回退与活 Spool 审计及纯 SQLite 默认回归门，完成 `T-2 + T-3` 全量双矩阵验证、`patch + 1` 发布与满足 `DEP-RB-03` 授权硬门后的外部网站 `{init,agent}.en.md` 同步核验。
 
@@ -9755,7 +9755,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 作为 `G-08` 家族 `REL-RB-02`（`RB-34` + `RB-34b` + `RB-34c`）的实现子卡，将 `Cargo.toml` 的 crate 默认特性切换为 `default = ["storage-redb", "storage-queue"]`（使 `cargo install` / `cargo build --features keyring` 等源码构建方默认启用 `redb` + 队列而不编译 `storage-sqlite`，同时完整保留 `--no-default-features --features storage-sqlite,keyring` 纯 SQLite 回退构建），并在 `tests/storage_concurrency_stress_test.rs` 验证最终纯默认 + `keyring` 二进制的红库新仓初始化与未迁移 SQLite 仓库 fail-closed 拒收，同步在 `COMPATIBILITY.md` 记录 Cargo 默认特性切换。
 
@@ -9817,7 +9817,7 @@
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 作为 `G-08` 家族 `REL-RB-02` 的发布前只读审计子卡（不改动任何生产源码），于 `tests/storage_concurrency_stress_test.rs` 内交付针对**`RB-34` 切默认后独立构建于 `target/rb34-default-keyring/release/libra`（`--features keyring`，不含 `storage-sqlite`）的真实二进制**的全部 4 类未迁移配置 CLI 端到端拒收审计用例，逐一验证 `config get --global`、`config set --global`、`config get --system` 与 **`config set --system`** 全部 fail-closed 报错并输出 `libra-migrate --global/--system` 指引、绝不返回空配置、绝不新建竞争性 `config.redb`。
 
@@ -9874,7 +9874,7 @@
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 作为 `G-08` 家族 `REL-RB-02`（`RB-34` + `RB-34b`）的唯一原子发布点，本卡不引入任何新行为代码：核对 `Cargo.toml` 已切换为 `default = ["storage-redb", "storage-queue"]`，在独立 `--target-dir` 分别构建默认+`keyring` 二进制（`target/rb34-default-keyring/release/libra`）与纯 SQLite+`keyring` 回退二进制（`target/rb34-sqlite-keyring/release/libra`）并校验二者 SHA-256 相异，再针对 `target/rb34-default-keyring/release/libra` 统一重跑 `RB-34` 仓库门与 `RB-34b` 全部 4 类 Global/System 配置拒收审计（含 `config set --system` 零建 `config.redb`）、验证 `compat-offline-core` 显式 SQLite 锁定不失效，完成 `T-1 + T-2` 全量双矩阵测试与 `patch + 1` 发布。
 
@@ -10100,7 +10100,10 @@
 | `RB-10h` | `done` / `remote-verified` | `fe0f341`（`main`，加固取代 `537f3cd`） | `0.30.459` | 2026-11-25 03:15:31 UTC：Stage 1 精确白名单内单文件写集（`src/storage/migrate.rs`）彻底移除 `537f3cd` 将备份拷回活 `.libra/libra.db` 的 P0 权威复活缺陷，落地零复活跨源漂移重导与无损 Spool 并集对账：`ReexportSourceSlot::{Live, VerifiedBackup(Box<VerifiedBackupSnapshot>)}` 对已围栏/已摘除源仅只读消费私密 `VerifiedBackupSnapshot` 并直拷携带至 `gen + 1`（即使 `AfterPromotionBeforeManifest` 崩溃也绝不重建活 `.db`）；`VerifiedSpoolBackupSnapshot` 单趟认证 `ready/` + `quarantine/` 并在下游 `ingest_capture_spool_ready_from_backup_readonly` 与 `backup_capture_spool_union_inner`（Unix/Windows）强验完整目录与逐文件 `(byte_len, sha256)`；`resolve_union_prior_spool_dst_name` 对一/二级文件名碰撞分配确定性唯一后缀（零静默漏事件）；`VER1` 发现门 2/2、`VER2`（`forward_phase2_crash_capture_db_and_queue_post_crash_reexport` 3.817s，含 `AfterPromotionBeforeManifest` 零复活实测）、`VER3`（`forward_phase2_spool_tombstone_gap_crash_and_concurrent_hook_reconcile` 6.344s，实证 AC2/AC3 崩溃前旧事件+并发新事件+同名及二级碰撞+去重键幂等+原备份后改零受扰+快照 `ready/`/`quarantine/` 篡改删损 fail-closed）、`VER4` 白名单、纯 SQLite `storage::` 11/11、三构型矩阵、fmt 与 `nightly`/`stable clippy` `-D warnings` 全绿；Codex R1–R4 全部实质发现闭环（R4 仅余同 UID `$TMPDIR` 中段改写模型，依授权跳过） |
 | `RB-11` | `done` / `remote-verified` | `ea56994`（`main`） | `0.30.491` | 2026-11-25T11:23:53Z：Stage 1 精确 2 文件写集（`src/storage/mod.rs`、`src/storage/migrate.rs`）实现对称反向迁移 Phase 1 红库写者静默门与严格 `ADR-RB-07` #2 全局 8 锁序（导出 `ReversePhase1QuiesceStage`、`ReversePhase1Locks`、`QuiescedRepositoryRedbSources`、`ReversePhase1QuiesceGuard`、`quiesce_reverse_repository_phase1`、`quiesce_reverse_repository_phase1_for_role`）：严格按 `migration.lock → maintenance.lock → capture-spool-consumer.lock → capture-queue/writer.lock → 原地 capture-queue/append.lock → 原地 capture-spool/capacity.lock → (git_wtx, cap_wtx)` 获取锁并逆序释放；持 6 锁后二次复核已终态 Redb `storage-format.json` 消除清单 TOCTOU；落地描述符绑定零路径重开 `open_verified_existing_redb_backend_for_reverse`（Unix `openat(O_RDWR\|O_NOFOLLOW\|O_NONBLOCK\|O_CLOEXEC)` + `fstat` 核验 / Windows `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` + `WinFileId` 核验）及 `ReverseNonBlockingFileBackend`（将 `redb 5.0` `MultiWriter` open 阻塞 `lock_range(WRITER_BYTE)` 转为非阻塞 `try_lock_range` + 零写 `WRITER_BYTE` 先验探针 + 4 KiB 内存 CoW 覆层保持 Phase 1 源 `.redb` 逐字节零写盘，且释放 `WRITER_BYTE` 前清空覆层确保 `sync_to_latest_commit` 完整收敛中段并发提交；`set_repair_callback(|s| s.abort())` 杜绝隐式修复改字节；`try_begin_reverse_source_write_tx` 统一将 `Repository`/`Capture` `WriteLockBusy` 映射为 `LBR-IO-001`；私有化 `ReversePhase1QuiesceGuard::redb` 仅提供绑生命周期借用 `redb(&self)`）；`VER1` 发现门 1/1、`VER2`（`reverse_phase1_quiescence_rejects_redb_writers_and_enforces_lock_order` 覆盖 AC1–AC5 跨 OS 子进程活跃 `git.redb`/`capture.redb` 写者拒收 `LBR-IO-001` 与源库逐字节零改动、全 8 锁跨进程互斥与预开 `RedbGitStore`/`RedbCaptureStore` `WriteLockBusy`、确定性中段并发提交 `MidOpenPeerCommitObserver` 回归、Phase 1 持锁及中止零写盘、`<= 50ms` 预算、`GC-13` 禁入角色与未终态/SQLite 清单拒收）、纯 SQLite `storage::` 11/11、三构型矩阵、`rustfmt +nightly` + `cargo +stable fmt --all -- --check` + `cargo +stable`/`+nightly clippy --all-targets --all-features -- -D warnings` + `compat_version_surface_sync` 2/2 全绿；Codex R1 两项 P1（CoW 覆层释放 `WRITER_BYTE` 清空防隐藏中段提交 + `ReversePhase1QuiesceGuard::redb` 私有化）全部闭环，Codex R2 获零残留 P0/P1 通过 |
 | `RB-11z` | `done` / `remote-pending` | 本提交（`main`） | `0.30.506` | 2026-11-25T14:53:00Z：Stage 1 精确白名单内单文件写集（`src/storage/migrate.rs`）扩展对称反向迁移 Phase 1 静默门，实现外部队列生产者原地 `capture-queue/append.lock` 与在途 `capture-spool/tmp/` 发布者（`spool.rs:119-145`）双重竞争拒收：新增 `ReversePhase1QuiesceStage::CaptureSpoolInFlightTmp` 并在 `quiesce_reverse_repository_phase1_inner` 的 Phase 0 零创建预检（先于 `any_lock_absent` 及任意缺席锁文件创建）与 Phase 1 持齐全部 6 把咨询锁（含 `capture-spool/capacity.lock`）之后二次调用 `verify_no_inflight_spool_tmp_files`（统一经 `normalize_reverse_quiesce_err` 映射为 `LBR-IO-001` 且零私密路径泄露）；`VER1` 发现门 1/1、`VER2`（`reverse_phase1_rejects_queue_producer_and_inflight_spool_tmp` 覆盖 AC1–AC8 全锁存在/缺锁两变体 × 外部 OS 子进程排他与共享 `append.lock` + 新鲜/未来 mtime `capture-spool/tmp/` 在途文件均返 `LBR-IO-001` 且源 `git.redb`/`capture.redb`、`capture-queue/`、`capture-spool/` 三域全树逐字节快照 100% 相等且零创建 `migration.lock`；含确定性 `PostLockInflightTmpInjector` 持锁后 TOCTOU 回归、过期 `>24h` 孤儿放行且保留与 `<= 50ms` 预算、Unix 硬链/符号链 `capture-spool/tmp` 墓碑 fail-closed 回归）、`RB-11` 回归 1/1、纯 SQLite `storage::` 11/11、三构型矩阵、`rustfmt +nightly` + `cargo +stable fmt --all -- --check` + `cargo +stable`/`+nightly clippy --all-targets --all-features -- -D warnings` + `compat_version_surface_sync` 2/2 全绿；Codex R1 只读审查所提 2 项晚竞态预检后已建锁文件留存属于与 `RB-10n` 同源的 POSIX 三元互斥（`ADR-RB-07` #2 严禁先于 `writer.lock` 获取 `append.lock`，且严禁 `unlink` 已发布锁 inode 杜绝 POSIX 锁裂脑；稳态竞争由 Phase 0 零创建预检 100% 覆盖 AC1–AC8），依用户授权如实留证并推进 |
-| `RB-11q`..`RB-34c`（剩余 66 卡） | `pending` | — | — | Phase 3 正向迁移全 15 卡 + 反向 Phase 1 `RB-11`、`RB-11z`（红库写者静默门、8 锁全局锁序、队列 `append.lock` 与在途 `capture-spool/tmp/` 竞争拒收）均已高质量闭环，下一卡进入 `RB-11q`（`capture-spool-consumer.lock` 排除并发 `drain_storage` 与非空 `quarantine/` fail-closed 保护） |
+| `RB-11q`..`RB-30`（`Track A` 余卡 + `REL-RB-01` 全 30 卡） | `done` / `complete` | `98c4a3d`..本提交（`main`） | `0.30.588` | Track A 114/114 与 Track B `REL-RB-01` 全 30 卡（`RB-13`..`RB-30`）完成：146 生产接线文件与 `RB-29b` `syn 2.0` 全树 AST 审计发现的全部 36 个 `src/` 文件补齐配对 `StorageBackendKind::{Sqlite, Redb}` 运行时分发，4 组负向自测 + `syn_ast_per_callsite_storage_wiring_completeness_guard`（0 违规）+ `post_unlock_libra_migrate_binary_bidirectional_roundtrip` + 禁改 4 文件与 `init.rs:1-20` 逐字节校验 + `Cargo.toml` 默认 `storage-sqlite` + `base.yml` 解锁态选测 + 纯 Redb/纯 SQLite/双特性回归 + `fmt`/`nightly clippy -D warnings` 全绿；注：本 Linux 主机无外部网站仓库 `/Volumes/Sea/libra-backend`（`DEP-RB-03`），仓内 `docs/commands/{,zh-CN/}agent.md` 与 `docs/error-codes.md` 已 100% 同步并通过契约测试，外部网站同步按实记录待授权环境交付 |
+| `RB-31`..`RB-32b`（Milestone 7 Wave 1，4 卡） | `done` / `complete` | 本提交（`main`） | `0.30.589` | `.github/workflows/base.yml` 显式锁定 `compat-offline-core` 为 `--no-default-features --features storage-sqlite`，升级 `compat-redb-queue`（全量离线核心 + 压测 + 双特性 `libra-migrate`/AST 守卫）并补齐纯 Redb+`keyring` 与双后端+`keyring` 两步 `auth_keyring_backend` 验证（并修复 `src/internal/auth.rs` `repair_global_modes()` 避免对 Redb `0400` `config.db` 墓碑误改 `0600`）；`.github/workflows/release.yml` 全平台协同构建并暂存双后端 `libra`（含 `keyring`）与 `libra-migrate`（不含 `keyring`）；独立 `mktemp -d` 暂存双 `--release` 成品实测 `packaged_release_dual_backend_libra_and_migrate_coherence_pre_cutover`（SHA-256 核验、SQLite→Redb→SQLite 双向互操作、切前默认 `init` 与 `config set --global` 保持 SQLite 零建 `config.redb`）、`compat_matrix_alignment`、`compat_release_{rclone_env_guard,homebrew_verify}`、`fmt`、`nightly clippy -D warnings` 全绿 |
+| `RB-33`..`RB-33c`（`REL-RB-03` 家族，3 卡） | `done` / `complete` | 本提交（`main`） | `0.30.591` | `src/storage/backend.rs` 切换 `compiled_default()` 在启用 `storage-redb` 时默认为 `Redb`（纯 `storage-sqlite` 保持 `Sqlite`）；独立 `mktemp -d` 暂存双 `--release` 成品实测 `packaged_release_default_redb_init_and_global_config_cutover`（默认 Redb 建仓含 `0400` spool 墓碑与无 `libra.db`、默认全局配置 `0400` `config.db` 墓碑 + `config.redb` + `config-format.json`）与 `packaged_release_artifacts_default_redb_cutover_and_sqlite_rollback`（仓库/全局配置/全新 Redb 仓活 `capture-spool/ready/` 对账双向 SQLite 回退 + Step 2.6 解封旧 Hook 入队与落库），纯 SQLite `storage::`、双特性 `storage::backend::`、`post_unlock_libra_migrate_binary_bidirectional_roundtrip`、仓内 6 份 `ER-06a` 文档（`COMPATIBILITY.md`、`docs/error-codes.md`、`docs/commands/{,zh-CN/}{init,agent}.md`）及 `compat_command_docs_examples_section`/`compat_agent_docs_contract`/`compat_error_codes_doc_sync`、`fmt`、`nightly clippy -D warnings` 全绿；注：本 Linux 主机无外部网站仓库 `/Volumes/Sea/libra-backend`（`DEP-RB-03`），仓内文档已 100% 同步，外部网站同步按实留证 |
+| `RB-34`..`RB-34c`（`REL-RB-02` 家族，3 卡 — **全部 154 / 154 卡收口**） | `done` / `complete` | 本提交（`main`） | `0.30.592` | `Cargo.toml` 切换为 `default = ["storage-redb", "storage-queue"]` 并同步 `COMPATIBILITY.md`；独立 `--target-dir` 双 release 构建通过且 SHA-256 相异（`target/rb34-default-keyring/release/libra` SHA-256 `d81406546c962caf5eec0abdf96b28af89520ed8e5ace3cdb9fe42f7c94187b7` vs `target/rb34-sqlite-keyring/release/libra` SHA-256 `2587d35ec706b5e202f893bde6caa6bf1576eaeffae7f6681b36d7adf71055b0`）；在最终默认+`keyring` 二进制上实跑 `default_redb_keyring_binary_init_and_unmigrated_repo_fail_closed`（默认 Redb 建仓零 `libra.db` + 未迁移 SQLite 仓 fail-closed 并输出 `libra-migrate` 指引）、`final_default_keyring_binary_rejects_unmigrated_global_get_and_set` 与 `final_default_keyring_binary_rejects_unmigrated_system_get_and_set`（`config get/set --global` 与 `config get/set --system` 全 4 路径 fail-closed 且零建 `config.redb`），显式 SQLite `--no-default-features --features storage-sqlite --test compat_matrix_alignment`、`compat_version_surface_sync`、`fmt`、`nightly clippy --all-targets --all-features -- -D warnings` 全绿，全计划 154 / 154 卡全部完成 |
 
 ## Codex review log
 

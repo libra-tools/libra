@@ -32,7 +32,7 @@ flowchart TD
 
 - 底层操作对象：`RemoteConfig`（remote URL、refspec 和凭据配置）；`GitClient` / protocol client（Git wire 协议协商）；SSH transport（SSH remote 连接和认证）；HTTPS transport（HTTP(S) remote 连接和认证）；pack / idx 对象（传输包、索引、delta 和完整性校验）；`Branch` / branch store（SQLite refs 上的分支读写、过滤和上游关系）；`Head`（SQLite 中的 HEAD 指向、当前分支和 detached 状态）；`ReflogContext` / `with_reflog`（SQLite reflog 写入和动作记录）；`ObjectHash`（SHA-1/SHA-256 对象 ID 和 revision 解析结果）；`Commit`（提交对象、父提交关系和提交消息载荷）；SeaORM / `.libra/libra.db`（配置、refs、reflog、AI/发布元数据等 SQLite 表）；Vault/libvault（身份、密钥或 vault-backed 签名边界）
 - 输出与错误契约：人类输出、`--json` / `--machine` 输出和 quiet/verbose 分支必须继续走现有 `OutputConfig` / `emit_json_data` / `CliError` 路径；新增失败模式要补稳定错误码、用户提示和回归测试。
-- 本地 upstream（`branch.<name>.remote=.`）：无参数 `fetch` 在 `get_current_remote` 返回 `.` 时于建立连接 / 写 `FETCH_HEAD` 前零写入拒绝，`LBR-CLI-003` / exit 129，文案指向 issues/480 HP-16（HF-30 / ADR-HF-08 第 4 条）。显式 `libra fetch .` 仍报 `remote '.' not found`。Git 2.54 的 `fetch` 可用，属有意差异（DEFER-08）。
+- 本地 upstream：显式 `libra fetch . <branch>` 读取当前仓库并写 `FETCH_HEAD`（issues/480 HP-16 D2）；无参数且配置 `branch.<name>.remote=.` 的零写入保护仍按 HF-30 处理。
 - 已确认的 `s3`/`r2` 对象存储配置若无法完成，`fetch_repository_with_result` 在非 dry-run 的引用更新和 `write_pack_and_index` 之前通过 `resolve_configured_objects_storage` 返回 `FetchError::StorageConfig`，稳定码 `LBR-IO-001`。错误只含变量名。`init` 对同样的确认失败也不构造可写本地后端。可读的未设置类型，包括全局库文件不存在，保持本地结果。仓库库打不开或解析没有返回时，`resolve_configured_storage` 返回错误，fetch、pull、clone 以 `LBR-IO-001` 失败并且不安装 pack。仓库库只是被其他写者占用（SQLite busy/locked）时，`read_config_env_value` 先在进程级约 5 秒的预算内退避重试，预算用尽后每次只尝试一次（FIX-LTR-08）。`ClientStorage::init` 对这种读取也不构造可写本地后端。全局库文件存在但打不开时，对象存储仍用历史本地后端。future global schema 仍保持本地结果。`GlobalSchemaFuture` 的本地降级只发生在读取 TYPE 时。`gcs` 与大小写不同的 `S3` 视为不支持的类型并失败。`pull`/`clone` 映射同一错误；`convert` 仍是 `RepoStateInvalid`。
 - 配置 schema 保护（MIG-04，更新 P0-12 的 CLI preflight 描述）：dispatch 前通过 `utils::client_storage::inspect_configuration_schema_issues` 只读检查 GlobalConfig 与 SystemConfig 的角色化元数据。当前 manifest 已知的 Repository-only receipt 不造成配置 future；真正配置 future 或未注册／名称不匹配的 receipt 在命令需要该作用域时以 `LBR-CONFIG-001`（category `config`，exit 128）fail-closed。完整 process/repo-local storage 配置可使 GlobalConfig 不再必需（`cloud` 还需满足 D1 配置），但不能豁免 SystemConfig 问题。`--offline` 或 `LIBRA_READ_POLICY=offline|local` 仅用于明确的本地对象访问，warning 一次，不授权远端同步。诊断保留二进制路径／版本、配置 DB 路径、当前／支持版本和升级命令，并标明 scope/ledger/reason，不输出配置值、未信任 receipt 名称或 `vault.env.*` secret。回归测试：`compat_global_config_schema_future`。完整契约见 [config 设计](config.md)、[role map](../internal/database-migration-scope.md) 与[用户 fetch 文档](../../commands/fetch.md)；旧 Global helper 仍用于既有 cascade 路径，不代表 CLI preflight 仍是 Global-only。
 - 副作用边界：凡是写入索引、对象库、refs/HEAD、reflog、SQLite/D1、工作树或远端的路径，都必须先完成参数校验和 dry-run/预检分支，再执行持久化，避免部分写入后静默成功。
@@ -70,7 +70,7 @@ flowchart TD
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
 | 兼容差异项 | `--atomic` / `--prune-tags` | 原始对照：`git fetch --atomic`（`-P`）；当前说明：`--atomic` 已公开——Libra fetch 的本地多 ref 更新本就单事务，该参数为接受并断言全有或全无；`--prune-tags` 已公开——仅在 `--prune` 生效且无显式 refspec 时删除远端不再通告的本地标签（`fetch.pruneTags`/`remote.<name>.pruneTags` 配置默认参与）。 |
-| 兼容差异项 | Git shallow 扩展参数 | 原始对照：`--deepen` / `--shallow-since` / `--shallow-exclude` / `--update-shallow` / `--unshallow` 等；当前说明：不支持——依赖回退过的 `ShallowOptions` 浅边界基础设施。 后续实现时需要补对应回归测试并同步兼容矩阵。 |
+| 兼容差异项 | Git shallow 扩展参数 | 原始对照：`--deepen` / `--shallow-since` / `--shallow-exclude` / `--update-shallow` 等；当前说明：这些未公开。`--unshallow` 已公开：要求仓库确有浅边界，拉取完整历史后清除浅边界；本地 Libra 源拒绝（D20），同时给出 `--depth` 时 unshallow 优先。 |
 
 ## 维护要求
 
@@ -440,3 +440,11 @@ See the user-facing `fetch` page for the local-path Git `objectformat=sha256` re
 **无参 `fetch` 的默认远程（2026-11-20，FP-07）：** `ConfigKv::get_current_remote()` 之后新增 `default_fetch_remote()` 回退——唯一 remote 或 `origin`；双非 origin remote 保持 `LBR-REPO-003`。用例 `command::fetch_test::fetch_without_repository_uses_git_default_remote` 覆盖 AC1–AC8。
 
 - 2026-11-25（I997-01 / #997）：显式 tag source 支持——`refs/tags/<name>`（或短名 DWIM：同名分支优先，其次 tag，最后广告的完整 OID）可映射到 tag 目的地（写 tag object）或 branch/其它 refs 目的地（写 peeled commit，且 tag object 与目标对象一并下载）；短目的地按 tag source 补全到 `refs/tags/*`；peel 最终非 commit 的 tag 在 branch 目的地 fail-closed 且不写 ref；`pull <tag>:<branch>` 以 peeled commit 进入既有 ff/merge。回归：`fetch_test::tag_refspec_*`（5 条）与 `pull_test::tag_refspec_*`（2 条），`fetch_test`+`pull_test` 135/135。
+
+- 2026-11-25（issues/480 HP-11）：精确单分支请求遇到空 advertisement 时返回 `couldn't find remote ref <name>`；通配 refspec 保持跳过。回归 `fetch_test::test_fetch_missing_remote_ref_diagnostic` 与 `pull_test::test_pull_deleted_upstream_branch_diagnostic`。
+
+- 2026-11-25（issues/480 HP-28）：路径不是仓库时 fetch 失败且 `FETCH_HEAD` 不变；已配置远端名优先于同名目录；本地 Libra 源可作为匿名路径参数。回归 `fetch_test::test_fetch_repository_path_and_url_matrix`。
+
+- 2026-11-25（issues/480 HP-05）：`--negotiation-tip` 接受完整/缩写 OID、ref/tag 与 `refs/heads/*` 等 glob；解析到 commit 后按祖先闭包过滤 have，缺失 ref 失败。回归 `fetch_test::test_fetch_negotiation_tip_have_glob_abbrev_and_missing_ref`。
+
+- 2026-11-29（issues/480 HP-06）：匿名路径/`file://`/相对路径 fetch 的 `FETCH_HEAD`-only 行为由同一测试覆盖；匿名 `--json` 的 `remotes[].remote` 为 URL、`name` 省略。pull 的匿名 tracking-ref 谓词仍未完成。

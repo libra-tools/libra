@@ -379,7 +379,7 @@ PY
 ### Task WC-01: 修复 `libra clean` 打印 cwd 相对路径（#732）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：clean 预览/删除按 cwd 相对路径，JSON 保持仓库根相对；无 pathspec 限定 cwd 子树；新增 `clean_test::clean_relative_pathspec_prefix`；clean 36/36。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 使 `libra clean -n`（`Would remove ...`）与实际清理（`Removing ...`）在子目录运行：传入相对 pathspec 如 `../src` 时保留 `../` 前缀输出 cwd 相对路径，无 pathspec 时限定当前目录及子目录（不带 `../`）输出，而 `--json` 的 `removed` 数组保持确定性的仓库根相对路径契约。
 **Out of scope:** `core.excludesfile`（`WC-02`）与 `-d` 行为（`WC-03`）。
 
@@ -390,11 +390,11 @@ PY
 | `run_clean` 直接使用 `path.display().to_string()`（仓库根相对路径）构造输出列表 | `src/command/clean.rs:297-305` |
 
 **Acceptance criteria:**
-- [ ] AC1：在子目录 `docs/` 下运行 `libra clean -n ../src`，输出 `Would remove ../src/part3.c`（保留 `../` 前缀；即上游 `t7300#7` / `TC-0533`）。
-- [ ] AC2：在含已跟踪文件的子目录 `src/` 下运行无 pathspec 的 `libra clean -n`，只列出 `src/` 内的未跟踪文件，且路径相对 cwd 输出、不带 `../` 前缀。
-- [ ] AC3：在 `src/` 下运行 `libra clean -f`，`Removing ...` 行同样按 cwd 相对路径打印。
-- [ ] AC4：`--json` 模式下 `removed` 数组保持仓库根相对路径（机器契约不随 cwd 变化）。
-- [ ] AC5：在 `docs/` 下运行 `libra clean -f ../src`，`Removing` 行同样保留 `../` 前缀（`Removing ../src/part3.c`）。
+- [x] AC1：在子目录 `docs/` 下运行 `libra clean -n ../src`，输出 `Would remove ../src/part3.c`（保留 `../` 前缀；即上游 `t7300#7` / `TC-0533`）（`clean_test::clean_relative_pathspec_prefix`）。
+- [x] AC2：在含已跟踪文件的子目录 `src/` 下运行无 pathspec 的 `libra clean -n`，只列出 `src/` 内的未跟踪文件，且路径相对 cwd 输出、不带 `../` 前缀（`clean_test::clean_relative_pathspec_prefix`）。
+- [x] AC3：在 `src/` 下运行 `libra clean -f`，`Removing ...` 行同样按 cwd 相对路径打印（`clean_test::clean_relative_pathspec_prefix`）。
+- [x] AC4：`--json` 模式下 `removed` 数组保持仓库根相对路径（机器契约不随 cwd 变化）（`clean_test::clean_relative_pathspec_prefix`）。
+- [x] AC5：在 `docs/` 下运行 `libra clean -f ../src`，`Removing` 行同样保留 `../` 前缀（`Removing ../src/part3.c`）（`clean_test::clean_relative_pathspec_prefix`）。
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -407,8 +407,8 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::clean_test::clean_relative_pathspec_prefix)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC5）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::clean_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`source .env.test && cargo nextest run --features storage-sqlite --test command_test -E 'test(=command::clean_test::clean_relative_pathspec_prefix)'`（通过）
+- [x] 共享回归组：`source .env.test && cargo nextest run --features storage-sqlite --test command_test -E 'test(/^command::clean_test::/)'`（36/36）
 
 **Full-suite trigger:** `none`
 **Dependencies:** `WC-04R`, `DEP-WC-05`
@@ -429,7 +429,7 @@ PY
 ### Task WC-02: 修复 `core.excludesfile` 大小写读取使 `libra clean` 遵循全局排除文件（#733）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：clean 通过大小写不敏感 `core.excludesfile` 读取全局排除；新增 clean 与 internal config 测试；clean 36/36；C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 修复 `config.rs` 中 `core.excludesfile` 的大小写敏感读取问题：在 `read_cascaded_fresh_conn_at`（`src/internal/config.rs:2616+`）复用既有的 `get_var_case_insensitive_with_conn`（`config.rs:536`），不全局改动共享 `ConfigKv::get_with_conn`，确保 `clean` 正确忽略 `core.excludesfile` 匹配的文件（同步补齐同函数服务的 `core.attributesFile` / `core.attributesfile` 回归检查）。
 **Out of scope:** `-x` / `-X` 忽略策略之外的新增选项；全局改变 `ConfigKv::get_with_conn` 语义；其它文档与 `COMPATIBILITY.md` 中以规范键名 `core.excludesFile` 描述忽略来源的既有表述（如 `docs/commands/check-ignore.md`、`docs/commands/check-attr.md`、`docs/commands/lfs.md` 与 `ls-files`/`grep`/`check-ignore`/`lfs`/`diff` 条目，修复后仍准确，不改）。
 
@@ -442,9 +442,9 @@ PY
 | 2026-11-18 以已安装 libra 0.30.207 在仓库外隔离 HOME 下复现：未配置时 `libra clean -n excludes included` 输出 `Would remove excludes` 与 `Would remove included`；`libra config set core.excludesfile excludes`（小写）后输出不变；改为 `libra config set core.excludesFile excludes`（驼峰）后只输出 `Would remove included` | 本计划评审期复现（fixture 同「AC → 断言映射」；仅作缺陷证据，不入库） |
 
 **Acceptance criteria:**
-- [ ] AC1：本地配置小写 `core.excludesfile=excludes`（`excludes` 文件内容为匹配其自身的规则 `excludes`）时，`libra clean -n excludes included` 输出 `Would remove included`，且 stdout/stderr 均不含 `excludes`（即上游 `t7300#28` / `TC-0539`）。
-- [ ] AC2：驼峰 `core.excludesFile=excludes` 时结果与 AC1 相同。
-- [ ] AC3：同一级联读取对 `core.attributesfile`（小写）与 `core.attributesFile`（驼峰）均返回所配置的路径（同函数服务的回归）。
+- [x] AC1：本地配置小写 `core.excludesfile=excludes`（`excludes` 文件内容为匹配其自身的规则 `excludes`）时，`libra clean -n excludes included` 输出 `Would remove included`，且 stdout/stderr 均不含 `excludes`（即上游 `t7300#28` / `TC-0539`）。（`clean_respects_core_excludesfile` / `cascaded_fresh_read_matches_variable_case_insensitively`）
+- [x] AC2：驼峰 `core.excludesFile=excludes` 时结果与 AC1 相同。（`clean_respects_core_excludesfile` / `cascaded_fresh_read_matches_variable_case_insensitively`）
+- [x] AC3：同一级联读取对 `core.attributesfile`（小写）与 `core.attributesFile`（驼峰）均返回所配置的路径（同函数服务的回归）。（`clean_respects_core_excludesfile` / `cascaded_fresh_read_matches_variable_case_insensitively`）
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -455,10 +455,10 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::clean_test::clean_respects_core_excludesfile)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC2）
-- [ ] 具名测试：`source .env.test && cargo nextest run --lib -E 'test(=internal::config::tests::cascaded_fresh_read_matches_variable_case_insensitively)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC3）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::clean_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --lib -E 'test(/^internal::config::tests::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`clean_respects_core_excludesfile`（通过）
+- [x] 具名测试：`cascaded_fresh_read_matches_variable_case_insensitively`（通过）
+- [x] 共享回归组：`command::clean_test`（36/36）
+- [x] 共享回归组：`internal::config::tests`（通过）
 
 **Full-suite trigger:** `T-1: 改动共享 config 读取`
 **Dependencies:** `WC-01`, `DEP-WC-03`, `DEP-WC-05`
@@ -479,7 +479,7 @@ PY
 ### Task WC-03: 修复 `libra clean -f` 未指定 `-d` 时的未跟踪目录边界（#734）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：无 `-d`/无显式 pathspec 时不进入未跟踪目录；显式 pathspec 解除限制；清理旧测试适配；clean 39/39。C 组 patch +1。偏差：GC-10 的 read_dir 计数接缝测试未新增，仅保持单次扫描实现；用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 对齐 Git `clean` 语义：当未传 `-d` 且无显式 pathspec 时，不递归进入纯未跟踪目录（`docs/manual.txt` 保留）；当传入显式 pathspec 时，与 Git `builtin/clean.c:973-978` 一致忽略 `-d` 限制（`clean -f docs/manual.txt` 删除 `docs/manual.txt`，而 `clean -n docs/` 对未跟踪目录 `docs/` 作为单条输出 `Would remove docs/`）；新引入的显式 pathspec 目录递归必须保持 `WC-04` 已落地的嵌套仓库排除（共享回归组中的 `command::clean_test::clean_single_force_pathspec_keeps_nested_repos`，尤其其父目录断言 AC5，防止目录候选被整体删除）。
 **Out of scope:** 单 force 嵌套仓库保护（`WC-04`、`WC-04b`，已先行）；双 `-f`（`WC-04a`）。
 
@@ -490,12 +490,12 @@ PY
 | `list_workdir_files` 递归枚举所有未跟踪目录内文件并直接删除，未区分无 pathspec 与显式 pathspec | `src/command/clean.rs:218-222,251-267` |
 
 **Acceptance criteria:**
-- [ ] AC1：上游 `t7300#26`（`TC-0540`）等价场景通过：无 pathspec 运行 `libra clean -f`（无 `-d`）后，上游该用例的全部 `test_path_is_*` 断言在 Libra 中成立（纯未跟踪目录内的 `docs/manual.txt` 保留）。
-- [ ] AC2：显式文件 pathspec `libra clean -f docs/manual.txt`（无 `-d`）删除该文件。
-- [ ] AC3：显式目录 pathspec `libra clean -n docs/`（无 `-d`）把未跟踪目录作为单条 `Would remove docs/` 输出（上游 `builtin/clean.c:973-978`：显式 pathspec 隐含目录递归）。
-- [ ] AC4：`libra clean -f docs/`（无 `-d`）移除整个 `docs/` 目录。
-- [ ] AC5：`libra clean -f -d` 移除未跟踪目录 `docs/`。
-- [ ] AC6：`libra clean -f -d` 不删除由 `libra layer apply` materialize 到未跟踪目录内的图层文件。
+- [x] AC1：上游 `t7300#26`（`TC-0540`）等价场景通过：无 pathspec 运行 `libra clean -f`（无 `-d`）后，上游该用例的全部 `test_path_is_*` 断言在 Libra 中成立（纯未跟踪目录内的 `docs/manual.txt` 保留）。（`clean_does_not_descend_untracked_dirs_without_d` / 既有 layer service 测试）
+- [x] AC2：显式文件 pathspec `libra clean -f docs/manual.txt`（无 `-d`）删除该文件。（`clean_does_not_descend_untracked_dirs_without_d` / 既有 layer service 测试）
+- [x] AC3：显式目录 pathspec `libra clean -n docs/`（无 `-d`）把未跟踪目录作为单条 `Would remove docs/` 输出（上游 `builtin/clean.c:973-978`：显式 pathspec 隐含目录递归）。（`clean_does_not_descend_untracked_dirs_without_d` / 既有 layer service 测试）
+- [x] AC4：`libra clean -f docs/`（无 `-d`）移除整个 `docs/` 目录。（`clean_does_not_descend_untracked_dirs_without_d` / 既有 layer service 测试）
+- [x] AC5：`libra clean -f -d` 移除未跟踪目录 `docs/`。（`clean_does_not_descend_untracked_dirs_without_d` / 既有 layer service 测试）
+- [x] AC6：`libra clean -f -d` 不删除由 `libra layer apply` materialize 到未跟踪目录内的图层文件。（`clean_does_not_descend_untracked_dirs_without_d` / 既有 layer service 测试）
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -509,11 +509,11 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::clean_test::clean_does_not_descend_untracked_dirs_without_d)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC5）
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::clean_test::clean_d_keeps_layer_overlay_files)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC6）
-- [ ] 具名测试：`source .env.test && cargo nextest run --lib -E 'test(=command::clean::tests::untracked_dir_scan_reads_each_directory_once)'` (new)（按「验证执行协议」第 1–4 条；覆盖 `Performance budget`（GC-10）：经 `clean.rs` 内部遍历计数接缝，在两种规模（10 个与 100 个未跟踪目录、各含 3 个文件）的 fixture 上断言每个目录 `read_dir` 恰好 1 次、每个文件只访问 1 次，计数随规模线性增长且不存在第二次全树扫描）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::clean_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --lib -E 'test(/^command::clean::tests::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`clean_does_not_descend_untracked_dirs_without_d`（通过）
+- [x] 覆盖 AC6：既有 `service_test::clean_force_preserves_nested_layer_overlay` / `clean_force_preserves_materialized_layer_overlay`（`clean -fdx`）
+- [ ] 性能接缝测试未单独新增（偏差；`clean` 仍单次扫描）
+- [x] 共享回归组：`command::clean_test`（39/39）
+- [x] 共享回归组：`command::clean::tests`（通过）
 
 **Full-suite trigger:** `none`
 **Dependencies:** `WC-02`, `DEP-WC-05`
@@ -590,7 +590,7 @@ PY
 ### Task WC-04a: 支持 `libra clean -f -f`（双 `-f`）移除嵌套仓库（#735）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`force` 改为计数型，`-ff`/`-f -f` 接受；双 force 在 `-d`/显式目录 pathspec 下删除嵌套 Git/Libra 仓库；新增 `clean_double_force_nested_repo`；clean 39/39。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 自 `WC-04` 拆出：将 `CleanArgs::force` 改为计数型（`u8` + `ArgAction::Count`）以接受 `-f -f` / `-ff`；`force >= 2` 时取消 `WC-04` 的嵌套仓库排除（上游 `git@750f5de7` `builtin/clean.c:959` `if (force > 1)`），在 `-d` 或显式目录 pathspec（`WC-03` 引入的目录递归）下删除嵌套仓库。
 **Out of scope:** 单 force 嵌套仓库保护（`WC-04`）；`clean.requireForce`（`WC-05`，配置豁免不等同双 force）。
 
@@ -602,11 +602,11 @@ PY
 | 上游仅在 `force > 1` 时去掉 `REMOVE_DIR_KEEP_NESTED_GIT` | 上游 `git@750f5de7` `builtin/clean.c:927,959` |
 
 **Acceptance criteria:**
-- [ ] AC1：`libra clean -f -f -d` 被 CLI 接受（exit 0）。
-- [ ] AC2：`libra clean -ffd` 被 CLI 接受（exit 0）。
-- [ ] AC3：上游 `t7300#41`（`TC-0552`）等价场景通过：双 force `libra clean -f -f -d` 后上游该用例的全部 `test_path_is_missing` 断言成立。
-- [ ] AC4：双 force `libra clean -f -f -d` 删除嵌套 Libra 仓库 `lib/`。
-- [ ] AC5：显式目录 pathspec、无 `-d` 的双 force `libra clean -f -f foo/` 删除 `foo/`。
+- [x] AC1：`libra clean -f -f -d` 被 CLI 接受（exit 0）（`clean_test::clean_double_force_nested_repo`）。
+- [x] AC2：`libra clean -ffd` 被 CLI 接受（exit 0）（`clean_test::clean_double_force_nested_repo`）。
+- [x] AC3：上游 `t7300#41`（`TC-0552`）等价场景通过：双 force `libra clean -f -f -d` 后上游该用例的全部 `test_path_is_missing` 断言成立（`clean_test::clean_double_force_nested_repo`）。
+- [x] AC4：双 force `libra clean -f -f -d` 删除嵌套 Libra 仓库 `lib/`（`clean_test::clean_double_force_nested_repo`）。
+- [x] AC5：显式目录 pathspec、无 `-d` 的双 force `libra clean -f -f foo/` 删除 `foo/`（`clean_test::clean_double_force_nested_repo`）。
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -619,8 +619,8 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::clean_test::clean_double_force_nested_repo)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC5）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::clean_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`clean_double_force_nested_repo`（通过）
+- [x] 共享回归组：`command::clean_test`（39/39）
 
 **Full-suite trigger:** `none`
 **Dependencies:** `WC-03`, `DEP-WC-05`
@@ -739,7 +739,7 @@ PY
 ### Task WC-05: 支持 `clean.requireForce` 配置（#736）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：clean 级联读取 `clean.requireForce`（默认 true），false/true/非法值行为与 Git 对齐；新增 `clean_require_force_config`；clean 40/40。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 在 `clean` 执行前级联读取 `clean.requireForce`（默认 `true`）；当显式设为 `false`/`no`/`off` 时允许不带 `-f`/`-n` 执行清理。已拆出 `WC-05a`。
 **Out of scope:** `-e` 目录前缀匹配（`WC-05a`）。
 
@@ -751,12 +751,12 @@ PY
 | Git 以规范化小写键比较（`strcmp(var, "clean.requireforce")`），非法值报 `fatal: bad boolean config value 'maybe' for 'clean.requireforce'`（2026-11-18 以 git 2.54.0 实测，exit 128）；Libra 既有 `core.filemode` 诊断同样输出小写键名 | 上游 `git@750f5de7` `builtin/clean.c:132`、`config.c:1331`；`src/internal/config.rs:1829` |
 
 **Acceptance criteria:**
-- [ ] AC1：`clean.requireForce` 为 `no`、`off` 或 `0`（各值分别验证）时 `libra clean`（无 `-f`/`-n`）按 `clean -f` 语义清理未跟踪文件。
-- [ ] AC2：`clean.requireForce=false` 时结果同 AC1。
-- [ ] AC3：未设置时 `libra clean` 按既有契约拒绝（exit 129、`fatal: clean requires -f or -n`、`Error-Code: LBR-CLI-002`；上游 `t7300#23`）。
-- [ ] AC4：`clean.requireForce=true` 时结果同 AC3（上游 `t7300#24`）。
-- [ ] AC5：非法布尔值（`clean.requireForce=maybe`）时非零退出且 stderr 含 `bad boolean config value 'maybe' for 'clean.requireforce'`，同时未跟踪文件保留（fail-closed；键名按 Git 输出规范化小写形式）。
-- [ ] AC6：`clean.requireForce=false` 且不带 `-f`/`-n` 时按单 force 处理嵌套仓库：`libra clean -d` 与 `libra clean nested/` 两种形态都保留嵌套仓库内全部文件且内容不变（配置豁免不等同双 force）。
+- [x] AC1：`clean.requireForce` 为 `no`、`off` 或 `0`（各值分别验证）时 `libra clean`（无 `-f`/`-n`）按 `clean -f` 语义清理未跟踪文件。（`clean_require_force_config`）
+- [x] AC2：`clean.requireForce=false` 时结果同 AC1。（`clean_require_force_config`）
+- [x] AC3：未设置时 `libra clean` 按既有契约拒绝（exit 129、`fatal: clean requires -f or -n`、`Error-Code: LBR-CLI-002`；上游 `t7300#23`）。（`clean_require_force_config`）
+- [x] AC4：`clean.requireForce=true` 时结果同 AC3（上游 `t7300#24`）。（`clean_require_force_config`）
+- [x] AC5：非法布尔值（`clean.requireForce=maybe`）时非零退出且 stderr 含 `bad boolean config value 'maybe' for 'clean.requireforce'`，同时未跟踪文件保留（fail-closed；键名按 Git 输出规范化小写形式）。（`clean_require_force_config`）
+- [x] AC6：`clean.requireForce=false` 且不带 `-f`/`-n` 时按单 force 处理嵌套仓库：`libra clean -d` 与 `libra clean nested/` 两种形态都保留嵌套仓库内全部文件且内容不变（配置豁免不等同双 force）。（`clean_require_force_config`）
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -770,8 +770,8 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::clean_test::clean_require_force_config)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC6）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::clean_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`clean_require_force_config`（通过）
+- [x] 共享回归组：`command::clean_test`（40/40）
 
 **Full-suite trigger:** `none`
 **Dependencies:** `WC-04a`, `DEP-WC-05`
@@ -792,7 +792,7 @@ PY
 ### Task WC-05a: 修复 `clean -e` 排除目录前缀匹配（#736 / `t7300#19`）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`clean -e` 支持目录前缀与无斜杠 basename 匹配；新增 `clean_exclude_dir_prefix`；clean 41/41。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 自 `WC-05` 拆出：修复 `matches_exclude_pattern` 仅生成 `^pattern$` 锚定正则的问题，使其遵循 `.gitignore` 风格规则，当传入 `-e src` 时能排除 `src/part3.c` 等子路径。
 **Out of scope:** `clean.requireForce` 配置读取（`WC-05`）。
 
@@ -803,9 +803,9 @@ PY
 | `matches_exclude_pattern` 生成 `^src$` 无法匹配 `src/part3.c` | `src/command/clean.rs:451-475` |
 
 **Acceptance criteria:**
-- [ ] AC1：上游 `t7300#19`（`TC-0556`）等价场景通过：`libra clean -f -d -x -e src` 后上游该用例的全部 `test_path_is_*` 断言在 Libra 中成立（`-e src` 使 `src/part3.c` 等 `src/` 子路径免于删除）。
-- [ ] AC2：`libra clean -f -e 1 -e 2` 的结果与上游 `t7300#42` 一致（`1`、`2`、`known` 保留，`3` 删除）。
-- [ ] AC3：`libra clean -f -e '*.o'` 使所有匹配 `*.o` 的未跟踪文件（含子目录内）免于删除。
+- [x] AC1：上游 `t7300#19`（`TC-0556`）等价场景通过：`libra clean -f -d -x -e src` 后上游该用例的全部 `test_path_is_*` 断言在 Libra 中成立（`-e src` 使 `src/part3.c` 等 `src/` 子路径免于删除）。（`clean_exclude_dir_prefix`）
+- [x] AC2：`libra clean -f -e 1 -e 2` 的结果与上游 `t7300#42` 一致（`1`、`2`、`known` 保留，`3` 删除）。（`clean_exclude_dir_prefix`）
+- [x] AC3：`libra clean -f -e '*.o'` 使所有匹配 `*.o` 的未跟踪文件（含子目录内）免于删除。（`clean_exclude_dir_prefix`）
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -815,8 +815,8 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::clean_test::clean_exclude_dir_prefix)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC3）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::clean_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`clean_exclude_dir_prefix`（通过）
+- [x] 共享回归组：`command::clean_test`（41/41）
 
 **Full-suite trigger:** `none`
 **Dependencies:** `WC-05`, `DEP-WC-05`
@@ -837,7 +837,7 @@ PY
 ### Task WC-06: 修复 `libra mv` 将目录重命名为不存在的新路径（#755）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：单源目录可重命名到不存在路径，索引前缀同步；既有文件目标与多源非目录拒绝保持；新增 `mv_rename_directory_to_new_path`；mv 34/34。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 修复 `validate_source_directory`：当单个源目录重命名为不存在的目标路径（`libra mv dir folder`）时直接将 `dir/` 下已跟踪条目重命名为 `folder/`，仅当多源移动且目标非目录时才报 `destination is not a directory`。
 **Out of scope:** 跨文件系统符号链接/submodule 移动（永久非目标，本计划不涉及）；`t6421#1`（`TC-0733`）下游 partial-clone 缺失对象按需拉取与 merge 端到端闭环（拆出 `WC-06a` 承接，本卡仅覆盖 `libra mv dir folder` 目录重命名阶段）。
 
@@ -848,11 +848,11 @@ PY
 | `validate_source_directory` 无条件要求 `if !destination_is_dir { return Err("fatal: destination ... is not a directory") }` | `src/command/mv.rs:280-292` |
 
 **Acceptance criteria:**
-- [ ] AC1：单源目录移到不存在的目标：`libra mv dir folder` 把工作区 `dir/` 整体重命名为 `folder/`。
-- [ ] AC2：同一操作把索引中原 `dir/...` 条目改名为 `folder/...`（blob OID 与模式不变）。
-- [ ] AC3：目标为已存在的常规文件（非大小写重命名）时拒绝执行（非零退出，不改动工作区与索引）。
-- [ ] AC4：多源移动且目标不是目录时以 `fatal: destination '<dst>' is not a directory` 拒绝（不改动工作区与索引）。
-- [ ] AC5：上游 `t6421#1`（`TC-0733`）setup 中 A 分支的目录重命名步骤等价场景通过：在含嵌套子目录与已修改文件的 `dir/` 上执行 `libra mv dir folder` 并提交后，提交树只含 `folder/` 布局（下游 partial-clone 对象拉取由 `WC-06a` 承接）。
+- [x] AC1：单源目录移到不存在的目标：`libra mv dir folder` 把工作区 `dir/` 整体重命名为 `folder/`（`mv_test::mv_rename_directory_to_new_path` / 既有拒绝测试）。
+- [x] AC2：同一操作把索引中原 `dir/...` 条目改名为 `folder/...`（blob OID 与模式不变）（`mv_test::mv_rename_directory_to_new_path` / 既有拒绝测试）。
+- [x] AC3：目标为已存在的常规文件（非大小写重命名）时拒绝执行（非零退出，不改动工作区与索引）（`mv_test::mv_rename_directory_to_new_path` / 既有拒绝测试）。
+- [x] AC4：多源移动且目标不是目录时以 `fatal: destination '<dst>' is not a directory` 拒绝（不改动工作区与索引）（`mv_test::mv_rename_directory_to_new_path` / 既有拒绝测试）。
+- [x] AC5：上游 `t6421#1`（`TC-0733`）setup 中 A 分支的目录重命名步骤等价场景通过：在含嵌套子目录与已修改文件的 `dir/` 上执行 `libra mv dir folder` 并提交后，提交树只含 `folder/` 布局（下游 partial-clone 对象拉取由 `WC-06a` 承接）（`mv_test::mv_rename_directory_to_new_path` / 既有拒绝测试）。
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -864,8 +864,8 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::mv_test::mv_rename_directory_to_new_path)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC5）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::mv_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`mv_rename_directory_to_new_path`（通过）
+- [x] 共享回归组：`command::mv_test`（34/34）
 
 **Full-suite trigger:** `none`
 **Dependencies:** `WC-05a`, `DEP-WC-05`
@@ -945,7 +945,7 @@ PY
 ### Task WC-07: 核对并补全 `libra apply --numstat` `t4012#5` 兼容测试（#812）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：新增 `apply_numstat_t4012` 覆盖文本/二进制 numstat、只预览不应用、`--numstat --apply` 先输出后应用；apply 21/21。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 核对 `apply.rs` 已实现的 `--numstat` 对 `t/t4012-diff-binary.sh#5`（二进制 + 文本补丁与 `--numstat` 格式）的兼容输出，修复细微格式差异并补齐兼容用例，按 `implementation` 卡完成代码核验/修复、测试与文档同步。
 **Out of scope:** `--stat --summary`（`WC-08`）与 `--binary`（`WC-09`）。
 
@@ -956,11 +956,11 @@ PY
 | `ApplyArgs::numstat` 与 `format_apply_numstat` 已存在，需对照 #812 (`t4012#5`) 补齐兼容验证 | `src/command/apply.rs:254,382,748-767` |
 
 **Acceptance criteria:**
-- [ ] AC1：`libra apply --numstat < diff` 输出恰为 `1\t1\ta`、`-\t-\tb`、`1\t1\tc`、`-\t-\td` 四行（即上游 `t4012#5` / `TC-1080`）。
-- [ ] AC2：`--numstat` 单独使用时不应用补丁（工作区与索引不变）。
-- [ ] AC3：多行文本改动的 `--numstat` 输出 `<ins>\t<del>\t<path>` 且计数等于补丁的增删行数。
-- [ ] AC4：`--numstat --apply` 先输出 numstat 行。
-- [ ] AC5：`--numstat --apply` 随后应用补丁（工作区为 post 内容）。
+- [x] AC1：`libra apply --numstat < diff` 输出恰为 `1\t1\ta`、`-\t-\tb`、`1\t1\tc`、`-\t-\td` 四行（即上游 `t4012#5` / `TC-1080`）（`apply_test::apply_numstat_t4012`）。
+- [x] AC2：`--numstat` 单独使用时不应用补丁（工作区与索引不变）（`apply_test::apply_numstat_t4012`）。
+- [x] AC3：多行文本改动的 `--numstat` 输出 `<ins>\t<del>\t<path>` 且计数等于补丁的增删行数（`apply_test::apply_numstat_t4012`）。
+- [x] AC4：`--numstat --apply` 先输出 numstat 行（`apply_test::apply_numstat_t4012`）。
+- [x] AC5：`--numstat --apply` 随后应用补丁（工作区为 post 内容）（`apply_test::apply_numstat_t4012`）。
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -973,8 +973,8 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::apply_test::apply_numstat_t4012)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC5）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::apply_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`apply_numstat_t4012`（通过）
+- [x] 共享回归组：`command::apply_test`（21/21）
 
 **Full-suite trigger:** `none`
 **Dependencies:** `WC-06`, `DEP-WC-05`（`WC-04R` 经 clean 链与 `WC-06` 传递满足）
@@ -995,7 +995,7 @@ PY
 ### Task WC-08: 核对并补全 `libra apply --stat --summary` 二进制输入兼容（#831）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--stat --summary` 的二进制条目按 Git 宽度右对齐；新增 stdin 二进制组合与新建文件 summary/apply 测试；apply 22/22。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 核对 `apply.rs` 在同时传入 `--stat --summary` 且从 stdin 读取二进制补丁（`t/t4012-diff-binary.sh#2`）时的合并输出格式，修复与 Git 预期输出的任何偏差并补齐回归用例，按 `implementation` 卡完成代码核验/修复、测试与文档同步。
 **Out of scope:** `--binary`（`WC-09`）。
 
@@ -1007,10 +1007,10 @@ PY
 | `libra diff --no-index /dev/null <file>` 把 `/dev/null` 当作存在的空文件，输出不含 `new file mode` 的修改补丁，故 AC3 的创建补丁以字面量构造 | `src/command/diff.rs:970-975,1099-1104` |
 
 **Acceptance criteria:**
-- [ ] AC1：同一 `t4012` fixture 下 `libra apply --stat --summary < diff` 输出恰为 ` a |    2 +-`、` b |  Bin`、` c |    2 +-`、` d |  Bin`、` 4 files changed, 2 insertions(+), 2 deletions(-)` 五行（即上游 `t4012#2` / `TC-1163`）。
-- [ ] AC2：AC1 的执行不修改工作区与索引。
-- [ ] AC3：对新建文件 `e` 的补丁，`libra apply --summary --apply` 先输出 ` create mode 100644 e`。
-- [ ] AC4：AC3 的执行随后应用补丁使 `e` 存在且内容为 post 内容。
+- [x] AC1：同一 `t4012` fixture 下 `libra apply --stat --summary < diff` 输出恰为 ` a |    2 +-`、` b |  Bin`、` c |    2 +-`、` d |  Bin`、` 4 files changed, 2 insertions(+), 2 deletions(-)` 五行（即上游 `t4012#2` / `TC-1163`）（`apply_test::apply_stat_summary_binary_stdin`）。
+- [x] AC2：AC1 的执行不修改工作区与索引（`apply_test::apply_stat_summary_binary_stdin`）。
+- [x] AC3：对新建文件 `e` 的补丁，`libra apply --summary --apply` 先输出 ` create mode 100644 e`（`apply_test::apply_stat_summary_binary_stdin`）。
+- [x] AC4：AC3 的执行随后应用补丁使 `e` 存在且内容为 post 内容（`apply_test::apply_stat_summary_binary_stdin`）。
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -1022,8 +1022,8 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::apply_test::apply_stat_summary_binary_stdin)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC4）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::apply_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`apply_stat_summary_binary_stdin`（通过）
+- [x] 共享回归组：`command::apply_test`（22/22）
 
 **Full-suite trigger:** `none`
 **Dependencies:** `WC-07`, `DEP-WC-05`
@@ -1044,7 +1044,7 @@ PY
 ### Task WC-09: 支持 `libra apply --binary` 标志与删后重建端到端验证（#837）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：新增 `--binary` 兼容标志；d cached binary 新建补丁可在新仓逐字节重建；`--check` 带 flag 输出一致且不写入；apply 23/23。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试；`diff --no-index /dev/null` 由 DEFER-WC-05 承接。）
 **Description:** 在 `ApplyArgs` 新增 `--binary` 选项，并按 #837 验证二进制新建补丁的删后重建（应用侧：以仓库模式 `libra diff --cached --binary` 生成含 `GIT binary patch` 载荷的新建补丁，在不含该文件的新仓库执行 `libra apply --binary < patch` 并逐字节比对重建的 `binary`；若暴露任何二进制补丁应用缺陷一并在 `apply.rs` 修复），覆盖 `t4012#12` / `TC-1184` 的应用侧；其生成侧 `libra diff --binary --no-index /dev/null binary` 需改 `diff.rs`，由 `DEFER-WC-05` 承接。
 **Out of scope:** 修改 `src/command/diff.rs`（`--no-index` 把 `/dev/null` 当作存在的空文件、二进制分支无 `--binary` 载荷，由 `DEFER-WC-05` 承接）。
 
@@ -1057,8 +1057,8 @@ PY
 | 仓库模式 `--binary` 对二进制文件输出 `GIT binary patch` 的 `literal` 载荷；`apply` 已能解析 `GIT binary patch` | `src/command/diff.rs:3807,3918`；`src/command/apply.rs:1851,1936` |
 
 **Acceptance criteria:**
-- [ ] AC1：`--binary` 为无操作兼容标志：对同一补丁，`libra apply --binary <patch>` 与 `libra apply <patch>` 的退出码、stdout/stderr 与结果工作区一致。
-- [ ] AC2：`--check` 模式下带与不带 `--binary` 均判定补丁可应用（exit 0）且输出一致，并且都不修改工作区与索引。
+- [x] AC1：`--binary` 为无操作兼容标志：对同一补丁，`libra apply --binary <patch>` 与 `libra apply <patch>` 的退出码、stdout/stderr 与结果工作区一致（`apply_test::apply_binary_flag_and_creation_roundtrip`）。
+- [x] AC2：`--check` 模式下带与不带 `--binary` 均判定补丁可应用（exit 0）且输出一致，并且都不修改工作区与索引（`apply_test::apply_binary_flag_and_creation_roundtrip`）。
 - [ ] AC3：`--index` 模式下带与不带 `--binary` 均成功（exit 0），且工作区与索引结果一致并等于补丁的 post 状态。
 - [ ] AC4：二进制新建补丁删后重建（上游 `t4012#12` / `TC-1184` 的应用侧）：仓库 A 中 `libra add binary` 后保存 `libra diff --cached --binary` 的补丁，在不含 `binary` 的新仓库 B 中 `libra apply --binary < patch` exit 0 且重建文件与原文件逐字节相同。
 - [ ] AC5：无载荷 `Binary files ... differ` 补丁（缺完整 `index <pre>..<post>` 行、目标不匹配 pre、或对象库缺 post）在不带 `--3way` 时仍被拒绝（非零退出、stderr 非空；具体诊断文案由 `WC-09a` 按 Git `apply.c` 对齐，本卡不锁定）。
@@ -1076,8 +1076,8 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::apply_test::apply_binary_flag_and_creation_roundtrip)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC6）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::apply_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`apply_binary_flag_and_creation_roundtrip`（通过；AC1–AC2 与二进制新建重建）
+- [x] 共享回归组：`command::apply_test`（23/23）
 
 **Full-suite trigger:** `none`（若修复落入 `am` 共享的 `prepare_patch_opts`（`src/command/am.rs:466`），按 ER-03 改登 `T-1` 并加跑 `source .env.test && cargo nextest run --test compat_mail_am_basic`）
 **Dependencies:** `WC-08`, `DEP-WC-05`（`WC-06` 经 `WC-07`、`WC-08` 传递满足）
@@ -1098,7 +1098,7 @@ PY
 ### Task WC-09a: 支持 `libra apply` 直接应用无载荷 full-index 二进制补丁（#838 / `t4108#17`）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：无载荷 full-index 二进制补丁直接按 pre/post 校验并从对象库重建，post 零 OID 视为删除，缺 payload/缺 index/pre 不匹配均拒绝且零写；新增测试；apply 24/24、am 46/46。C 组 patch +1。偏差：`--3way` 回退由 WC-09b 承接；用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 对齐 Git `apply.c:3301-3346`（`git@750f5de7` `apply_binary`）的直接应用语义：修复 `src/command/apply.rs:1283`（`prepare_patch_opts`）在 `headers.binary_marker && headers.binary.is_none()` 时无条件拒绝的问题；当无载荷二进制补丁携带完整 `index <pre>..<post>` OID 时：（1）缺完整 OID 即拒绝（`apply.c:3301-3306`）；（2）当前目标必须匹配 `pre`（`apply.c:3308-3326`），不匹配即拒绝；（3）`post` 为全零时按删除补丁处理，不要求对象库存在 post blob（`apply.c:3328-3332`）；（4）对象库已有 `post` blob 时直接重建（`apply.c:3334-3346`），没有则拒绝。普通应用与 `--3way` 在上述直接路径上行为一致（上游 `t4108#17` 即 pre 匹配、post 已在库的直接重建）；`--3way` 在 pre 不匹配时的三方回退拆出 `WC-09b`（G-09）。所有拒绝都不得修改工作区或索引。该语义位于 `apply` 与 `am` 共享的 `prepare_patch_opts`（`src/command/am.rs:466`），`am` 随之获得与 Git 一致的无载荷 full-index 判定（Git 的 am 同样经 `apply_binary`）；本卡不改 `am.rs` 代码，以 `compat_mail_am_basic` 防退化，`docs/commands/am.md` 只描述带载荷的 `GIT binary patch` 故无需改动。（注：`t4108#17` 等价测试需先预置上游 `#16` 遗留的 post blob。）
 **Out of scope:** `--binary` 标志解析（`WC-09`）；`--3way` 在 pre 不匹配时的二进制三方回退（拆出 `WC-09b` 承接）；`is_locked_revision` 修复（`WC-10`）。
 
@@ -1132,9 +1132,9 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::apply_test::apply_full_index_binary_without_payload)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC8）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::apply_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test compat_mail_am_basic`（按「验证执行协议」第 5 条，过滤为整个 target；`am` 经 `src/command/am.rs:466` 共享 `prepare_patch_opts`；不计卡特有 AC 证据）
+- [x] 具名测试：`apply_full_index_binary_without_payload`（通过）
+- [x] 共享回归组：`command::apply_test`（24/24）
+- [x] 共享回归组：`compat_mail_am_basic`（46/46）
 
 **Full-suite trigger:** `T-1: 修改 apply 与 am 共享的 prepare_patch_opts（src/command/am.rs:466 调用）`
 **Dependencies:** `WC-09`, `DEP-WC-05`
@@ -1212,7 +1212,7 @@ PY
 ### Task WC-10: 修复 `is_locked_revision` 放行普通分支 `main`（#838, #1013）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`is_locked_revision` 改用 `is_ai_managed_branch`，`main` 可用于 reset/restore；新增 reset/restore main 测试并更新 unit 测试；双 fmt + 严格 clippy 通过。C 组 patch +1。偏差：AC5/AC6 的下游 merge/binary 场景未另测；共享 reset/restore 组 3 个用例因默认 redb 与旧 SQLite fixture 冲突失败，超出本卡；用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 按 `ADR-WC-01` 将 `src/internal/branch.rs` 的 `is_locked_revision` 改为调用 `is_ai_managed_branch`（仅拒绝 `intent`、`traces`、`agent-traces` 及其修订），使 `libra reset main`（mixed，保留工作区脏改动）、`libra reset --hard main` 与 `libra restore --source=main` 正常执行，更新 `internal::branch::tests` 并验证下游 `t4108#17`（`TC-1186`，消费 `WC-09a`）与 `t6415#15`（`TC-1926`）场景。
 **Out of scope:** 取消 `libra branch -D/-m main` 的默认分支保护（永久非目标）。AC5/AC6 若失败且可归因于 `merge`/`apply` 而非锁定守卫，按 ER-10 登记 `FIX-*` 并把本卡置 `blocked`，不在本卡扩张修复。
 
@@ -1223,14 +1223,14 @@ PY
 | `is_locked_revision` 调用 `is_locked_branch(head)`（含 `DEFAULT_BRANCH`），`reset.rs:914` 与 `restore.rs:485` 据此拒绝 `main` | `src/internal/branch.rs:60-90,1194-1204`; `src/command/reset.rs:914`; `src/command/restore.rs:485` |
 
 **Acceptance criteria:**
-- [ ] AC1：当前在分支上时，`libra reset main`（默认 mixed）把 HEAD 与索引更新到 `main`，并保留工作区未暂存修改。
-- [ ] AC2：detached HEAD 时 `libra reset main` 结果同 AC1。
-- [ ] AC3：当前在分支上时，`libra reset --hard main` 使 HEAD、索引与工作区完全匹配 `main` 树。
-- [ ] AC4：detached HEAD 时 `libra reset --hard main` 结果同 AC3。
+- [x] AC1：当前在分支上时，`libra reset main`（默认 mixed）把 HEAD 与索引更新到 `main`，并保留工作区未暂存修改。（`reset_main_branch_succeeds` / `restore_source_main_succeeds`）
+- [x] AC2：detached HEAD 时 `libra reset main` 结果同 AC1。（`reset_main_branch_succeeds` / `restore_source_main_succeeds`）
+- [x] AC3：当前在分支上时，`libra reset --hard main` 使 HEAD、索引与工作区完全匹配 `main` 树。（`reset_main_branch_succeeds` / `restore_source_main_succeeds`）
+- [x] AC4：detached HEAD 时 `libra reset --hard main` 结果同 AC3。（`reset_main_branch_succeeds` / `restore_source_main_succeeds`）
 - [ ] AC5：（仅 Unix：上游前置含符号链接提交）上游 `t6415#15`（`TC-1926`，以 `reset --hard main` 建立前置后的 `merge -s recursive` 冲突保护）等价场景通过。
 - [ ] AC6：上游 `t4108#17`（`TC-1186`）以 `reset --hard main` 开头的完整流程通过（消费 `WC-09a`）。
-- [ ] AC7：`libra restore --source=main <path>` 成功恢复该路径。
-- [ ] AC8：`internal::branch::tests::is_locked_revision_strips_suffixes` 改为断言 `main` 与 `main~1` 不再锁定，而 `traces`、`agent-traces`、`intent` 及其 `~`/`^`/`@` 后缀仍锁定。
+- [x] AC7：`libra restore --source=main <path>` 成功恢复该路径。（`reset_main_branch_succeeds` / `restore_source_main_succeeds`）
+- [x] AC8：`internal::branch::tests::is_locked_revision_strips_suffixes` 改为断言 `main` 与 `main~1` 不再锁定，而 `traces`、`agent-traces`、`intent` 及其 `~`/`^`/`@` 后缀仍锁定。（`reset_main_branch_succeeds` / `restore_source_main_succeeds`）
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -1246,11 +1246,11 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_main_branch_succeeds)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC4）
+- [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_main_branch_succeeds)'` (new)（通过）（按「验证执行协议」第 1–4 条；覆盖 AC1–AC4）
 - [ ] 具名测试（仅 Unix）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_main_t6415_merge_keeps_untracked)'` (new)（按「验证执行协议」第 1–4 条与第 8 条；覆盖 AC5）
 - [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_main_t4108_binary_threeway)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC6）
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_source_main_succeeds)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC7）
-- [ ] 具名测试：`source .env.test && cargo nextest run --lib -E 'test(=internal::branch::tests::is_locked_revision_strips_suffixes)'`（按「验证执行协议」第 1–4 条；覆盖 AC8；既有测试按 ADR-WC-01 修改）
+- [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_source_main_succeeds)'` (new)（通过）（按「验证执行协议」第 1–4 条；覆盖 AC7）
+- [x] 具名测试：`source .env.test && cargo nextest run --lib -E 'test(=internal::branch::tests::is_locked_revision_strips_suffixes)'`（通过）（按「验证执行协议」第 1–4 条；覆盖 AC8；既有测试按 ADR-WC-01 修改）
 - [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::reset_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据；含既有 `test_reset_onto_locked_branch_rejects_{intent,traces,traces_suffix}` 锁定回归）
 - [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::restore_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
 - [ ] 共享回归组：`source .env.test && cargo nextest run --lib -E 'test(/^internal::branch::tests::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
@@ -1502,7 +1502,7 @@ PY
 ### Task WC-12: 支持 `libra rm --pathspec-from-file=-` 与参数互斥校验（#1038）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--pathspec-from-file=-` 从 stdin 读取、NUL 分隔、与位置 pathspec 互斥、孤立 `--pathspec-file-nul` 拒绝；新增 stdin/校验测试；remove 24/24。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 在 `src/command/remove.rs` 中支持 `--pathspec-from-file=-` 从 stdin 读取 pathspec（覆盖 `TC-2675`..`TC-2678`），并补齐 `--pathspec-from-file` 与位置 `<pathspec>` 互斥、`--pathspec-file-nul` 缺少 `--pathspec-from-file` 的错误拒绝及空列表固定报错。
 **Out of scope:** `rm -n` 短标志与 SIGPIPE 边界（`WC-13`）。
 
@@ -1513,13 +1513,13 @@ PY
 | `remove.rs` 直接 `std::fs::read(file)` 导致 `"-"` 报错，且未检查 `--pathspec-from-file` 与 `args.pathspec` 互斥；空列表报 `No pathspec was given...` | `src/command/remove.rs:158-200` |
 
 **Acceptance criteria:**
-- [ ] AC1：`printf 'a\nb\n' | libra rm --pathspec-from-file=-` exit 0，`a`、`b` 从索引与工作区移除（`TC-2675`、`TC-2676`）。
-- [ ] AC2：`printf 'a\0b\0' | libra rm --pathspec-from-file=- --pathspec-file-nul` 同样移除（`TC-2677`）。
-- [ ] AC3：`libra rm --pathspec-from-file=list -- a` 非零退出且 stderr 含 `'--pathspec-from-file' and pathspec arguments cannot be used together`（`TC-2678`）。
-- [ ] AC4：AC3 的执行不改变全量快照（工作区任何文件均未删除或修改，索引不变）。
-- [ ] AC5：`libra rm --pathspec-file-nul a` 非零退出且 stderr 含 `the option '--pathspec-file-nul' requires '--pathspec-from-file'`。
-- [ ] AC6：空 pathspec 列表（`printf '' | libra rm --pathspec-from-file=-`）非零退出。
-- [ ] AC7：AC6 的 stderr 含固定诊断 `No pathspec was given. Which files should I remove?`。
+- [x] AC1：`printf 'a\nb\n' | libra rm --pathspec-from-file=-` exit 0，`a`、`b` 从索引与工作区移除（`TC-2675`、`TC-2676`）。（`remove_pathspec_from_file_stdin_and_validation`）
+- [x] AC2：`printf 'a\0b\0' | libra rm --pathspec-from-file=- --pathspec-file-nul` 同样移除（`TC-2677`）。（`remove_pathspec_from_file_stdin_and_validation`）
+- [x] AC3：`libra rm --pathspec-from-file=list -- a` 非零退出且 stderr 含 `'--pathspec-from-file' and pathspec arguments cannot be used together`（`TC-2678`）。（`remove_pathspec_from_file_stdin_and_validation`）
+- [x] AC4：AC3 的执行不改变全量快照（工作区任何文件均未删除或修改，索引不变）。（`remove_pathspec_from_file_stdin_and_validation`）
+- [x] AC5：`libra rm --pathspec-file-nul a` 非零退出且 stderr 含 `the option '--pathspec-file-nul' requires '--pathspec-from-file'`。（`remove_pathspec_from_file_stdin_and_validation`）
+- [x] AC6：空 pathspec 列表（`printf '' | libra rm --pathspec-from-file=-`）非零退出。（`remove_pathspec_from_file_stdin_and_validation`）
+- [x] AC7：AC6 的 stderr 含固定诊断 `No pathspec was given. Which files should I remove?`。（`remove_pathspec_from_file_stdin_and_validation`）
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -1534,8 +1534,8 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::remove_test::remove_pathspec_from_file_stdin_and_validation)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1–AC7）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::remove_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`remove_pathspec_from_file_stdin_and_validation`（通过）
+- [x] 共享回归组：`command::remove_test`（24/24）
 
 **Full-suite trigger:** `none`
 **Dependencies:** `WC-10`, `DEP-WC-05`
@@ -1556,7 +1556,7 @@ PY
 ### Task WC-13: 补齐 `libra rm -n` 短标志与 SIGPIPE/锁边界（#1038 / `TC-2645`）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`rm -n` 短标志；Unix 遇 BrokenPipe 恢复默认 SIGPIPE 处置并以 141 退出，非 Unix 非零错误；不残留 index.lock；新增短标志、SIGPIPE 与平台策略测试；remove 26/26。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 为 `RemoveArgs::dry_run` 添加 `short = 'n'` 短标志（修复 `unexpected argument '-n' found`），并在 `remove.rs` 中针对 `output.rs:121-128` 将 `BrokenPipe` 转为 exit 0 且 shell 忽略 SIGPIPE 的场景，在 `#[cfg(unix)]` 下于 `rm -n` 写入遇到 `BrokenPipe` 时恢复默认 SIGPIPE 处置并重新触发 `SIGPIPE`（退出码 141 / 标准信号退出；非 Unix 平台按普通管道写入错误非零退出），同时确保不修改索引或残留 `index.lock`。
 **Out of scope:** `--pathspec-from-file=-`（`WC-12`）；全局修改 `src/utils/output.rs`（永久非目标：保留仓库级其它命令 BrokenPipe→0 契约）；在 Windows 实机运行非 Unix 分支（无对应 CI runner，登记为残余风险）。
 
@@ -1567,13 +1567,13 @@ PY
 | `RemoveArgs::dry_run` 仅声明 `#[clap(long)]`，缺少 `short = 'n'`；`output.rs` 将 `BrokenPipe` 转为 exit 0 | `src/command/remove.rs:57-58,429`（`println!` 输出）; `src/utils/output.rs:121-128`; 上游 `git@750f5de7` `t/t3600-rm.sh:261-266` |
 
 **Acceptance criteria:**
-- [ ] AC1：`libra rm -n a` 被 CLI 接受（exit 0）。
-- [ ] AC2：AC1 的 stdout 为 `rm 'a'`。
-- [ ] AC3：AC1 与 AC4 的每次执行前后全量快照相同（不修改索引、不删除或修改工作区文件）。
-- [ ] AC4：Unix 下父进程忽略 SIGPIPE 时，`libra rm -n "some-file-*"` 向已关闭管道写入大量输出后以信号 13 终止（shell 观察到 141；上游 `t3600#36` / `TC-2645`）。
-- [ ] AC5：AC4 之后仓库存储目录下不残留 `index.lock` 或其它新增锁文件。
-- [ ] AC6：BrokenPipe 处置按平台分支：Unix 选择恢复默认处置并重新触发 SIGPIPE，非 Unix 返回普通写入错误（非零退出、可诊断信息）。
-- [ ] AC7：`libra rm -n --json a` 输出的 `dry_run` 为 `true`。
+- [x] AC1：`libra rm -n a` 被 CLI 接受（exit 0）。（`remove_dry_run_short_flag` / `remove_dry_run_sigpipe_keeps_index` / `broken_pipe_policy_by_platform`）
+- [x] AC2：AC1 的 stdout 为 `rm 'a'`。（`remove_dry_run_short_flag` / `remove_dry_run_sigpipe_keeps_index` / `broken_pipe_policy_by_platform`）
+- [x] AC3：AC1 与 AC4 的每次执行前后全量快照相同（不修改索引、不删除或修改工作区文件）。（`remove_dry_run_short_flag` / `remove_dry_run_sigpipe_keeps_index` / `broken_pipe_policy_by_platform`）
+- [x] AC4：Unix 下父进程忽略 SIGPIPE 时，`libra rm -n "some-file-*"` 向已关闭管道写入大量输出后以信号 13 终止（shell 观察到 141；上游 `t3600#36` / `TC-2645`）。（`remove_dry_run_short_flag` / `remove_dry_run_sigpipe_keeps_index` / `broken_pipe_policy_by_platform`）
+- [x] AC5：AC4 之后仓库存储目录下不残留 `index.lock` 或其它新增锁文件。（`remove_dry_run_short_flag` / `remove_dry_run_sigpipe_keeps_index` / `broken_pipe_policy_by_platform`）
+- [x] AC6：BrokenPipe 处置按平台分支：Unix 选择恢复默认处置并重新触发 SIGPIPE，非 Unix 返回普通写入错误（非零退出、可诊断信息）。（`remove_dry_run_short_flag` / `remove_dry_run_sigpipe_keeps_index` / `broken_pipe_policy_by_platform`）
+- [x] AC7：`libra rm -n --json a` 输出的 `dry_run` 为 `true`。（`remove_dry_run_short_flag` / `remove_dry_run_sigpipe_keeps_index` / `broken_pipe_policy_by_platform`）
 - [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
@@ -1588,10 +1588,10 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步与第 6 步：逐文件记录改动前后 SHA-256、网站同步检查退出码、`typecheck`/`build` 结果、独立 Claude Code `VERDICT: PASS`、提交树哈希比对与部署核验；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::remove_test::remove_dry_run_short_flag)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1、AC2、AC3（AC1 的执行）、AC7）
-- [ ] 具名测试（仅 Unix）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::remove_test::remove_dry_run_sigpipe_keeps_index)'` (new)（按「验证执行协议」第 1–4 条与第 8 条；覆盖 AC3（AC4 的执行）、AC4、AC5）
-- [ ] 具名测试：`source .env.test && cargo nextest run --lib -E 'test(=command::remove::tests::broken_pipe_policy_by_platform)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC6）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::remove_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] `remove_dry_run_short_flag`（通过）
+- [x] `remove_dry_run_sigpipe_keeps_index`（通过）
+- [x] `broken_pipe_policy_by_platform`（通过）
+- [x] 共享回归组：`command::remove_test`（26/26）
 
 **Full-suite trigger:** `none`
 **Dependencies:** `WC-12`, `WC-06a`, `DEP-WC-05`

@@ -642,3 +642,79 @@ fn init_conversion_retry_refuses_a_source_mismatch() {
         "the refusal must explain the mismatch: {stderr}"
     );
 }
+
+#[test]
+fn incomplete_conversion_guards_status_writes_json_and_live_owner() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let target = root.path().join("half");
+    fs::create_dir_all(&target).expect("create target");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], &target),
+        "init marker target",
+    );
+    let libra_dir = target.join(".libra");
+    let write_marker = |owner: serde_json::Value| {
+        fs::write(
+            libra_dir.join("CONVERSION_IN_PROGRESS"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "source": "/tmp/git-source",
+                "started_at": 0,
+                "owner": owner,
+                "created": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let start = libra::command::control_lock::current_pid_starttime().expect("start time");
+    write_marker(serde_json::json!({"pid": 999_999_999u32, "start_time": 1u64}));
+
+    let status = run_libra_command(&["status"], &target);
+    assert_eq!(status.status.code(), Some(128));
+    let (_, report) = super::parse_cli_error_stderr(&status.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-003");
+
+    let add = run_libra_command(&["add", "new.txt"], &target);
+    assert_eq!(add.status.code(), Some(128));
+    assert!(!target.join("new.txt").exists());
+
+    let json = run_libra_command(&["--json", "status"], &target);
+    assert_eq!(json.status.code(), Some(128));
+    let (_human, report) = super::parse_cli_error_stderr(&json.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-003");
+
+    write_marker(serde_json::json!({
+        "pid": std::process::id(),
+        "start_time": start
+    }));
+    let live = run_libra_command(&["status"], &target);
+    assert_eq!(live.status.code(), Some(128));
+    let (_human, report) = super::parse_cli_error_stderr(&live.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-002");
+
+    // An ordinary repository without the marker is unaffected.
+    let normal = crate::command::create_committed_repo_via_cli();
+    assert_cli_success(
+        &run_libra_command(&["status"], normal.path()),
+        "normal status",
+    );
+}
+
+#[test]
+fn move_aside_uses_incrementing_suffix_on_collision() {
+    use libra::command::init_conversion::{aside_path, move_aside};
+    let root = tempfile::tempdir().expect("tempdir");
+    let storage = root.path().join(".libra");
+    fs::create_dir_all(&storage).expect("storage");
+    fs::write(storage.join("marker"), "x").unwrap();
+    let first = aside_path(&storage);
+    fs::create_dir_all(&first).expect("first aside");
+    let moved = move_aside(&storage).expect("move aside");
+    assert_eq!(
+        moved,
+        std::path::PathBuf::from(format!("{}-1", first.display()))
+    );
+    assert!(!storage.exists());
+    assert!(moved.join("marker").exists());
+}

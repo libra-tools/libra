@@ -321,14 +321,14 @@ Remove an ordinary worktree by name or `--path`. By default the directory remain
 
 Reattach a named entry with `libra worktree add <NAME>`; for an unnamed detached entry use `libra worktree add <NAME> --path <registered-path>` to assign a name and reattach it. The command verifies the directory identity and common-storage pointer; it does not check out a commit or overwrite staged and unstaged work. Do not supply `TARGET`, `-b` or `--detach`; when supplied for a named entry, `--path` must equal the stored path.
 
-Use `--delete-dir` to complete removal. It checks for uncommitted changes and verifies that the directory still belongs to the registered worktree before deletion. In standard builds, `--force` bypasses the dirty-worktree refusal; **`--delete-dir --force` deletes uncommitted changes**. A replacement directory, symlink or invalid identity is refused. Only a confirmed missing path is treated as absent; inspection errors do not authorize deletion. Scoped cleanup follows directory deletion. If cleanup fails, the `tombstone` entry and its name remain reserved for `libra worktree repair --confirm`; the name is released only when cleanup finishes. Main, locked and active-sequencer worktrees cannot be removed.
+Use `--delete-dir` to complete removal. It checks for uncommitted changes and verifies that the directory still belongs to the registered worktree before deletion. In standard builds, `--force` bypasses the dirty-worktree refusal; **`--delete-dir --force` deletes uncommitted changes**. A replacement directory, symlink or invalid identity is refused. Only a confirmed missing path is treated as absent; inspection errors do not authorize deletion. Scoped cleanup follows directory deletion. If cleanup fails, the `tombstone` entry and its name remain reserved for `libra worktree repair --confirm`; the name is released only when cleanup finishes. Main and active-sequencer worktrees cannot be removed; a locked worktree needs `-f -f` (double force).
 
 | Argument / Flag | Description |
 |-----------------|-------------|
 | `<NAME>` | Registered worktree name; mutually exclusive with `--path`. |
 | `--path <PATH>` | Select an existing worktree by its actual path. |
 | `--delete-dir` | Delete a verified directory and its scoped state, then release the registration and name. Without `--force`, the worktree must be clean. |
-| `-f, --force` | Standard builds only: bypass the uncommitted-changes check. Combined with `--delete-dir`, this deletes unsaved work. Unavailable in `worktree-fuse` builds. |
+| `-f, --force` | Standard builds only: bypass the uncommitted-changes check. Combined with `--delete-dir`, this deletes unsaved work. Repeat `-f -f` to remove a LOCKED worktree. Unavailable in `worktree-fuse` builds. |
 
 ```bash
 # Keep files, staging state and the reserved name

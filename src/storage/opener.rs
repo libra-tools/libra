@@ -39,6 +39,16 @@ pub const CACHE_SIZE_LONG_LIVED: usize = 64 * 1024 * 1024;
 const WRITE_BACKOFF_MIN_MS: u64 = 1;
 /// Upper bound on retry delay between `try_begin_write` polls.
 const WRITE_BACKOFF_MAX_MS: u64 = 25;
+/// Bounded wait budget for `open_redb_read_only` when a live `MultiWriter`
+/// process is mid-open/mid-close handover (`WRITER_BYTE` / `SHARED_WRITER_BYTE`
+/// held while `CONSISTENT_BYTE` is transitioning).
+const READ_ONLY_HANDOVER_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Byte offset of `redb 5.0`'s `WRITER_BYTE` (`1 << 62`); `SHARED_WRITER_BYTE`
+/// is immediately adjacent at `WRITER_BYTE + 1`.
+#[cfg(unix)]
+const REDB_WRITER_LOCK_START: u64 = 1u64 << 62;
+#[cfg(unix)]
+const REDB_WRITER_LOCK_LEN: u64 = 2;
 
 /// Complete set of cache and concurrency profiles for opening a `.redb` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -211,19 +221,107 @@ fn ensure_redb_writable_before_repair(path: &Path) -> StorageResult<()> {
     Ok(())
 }
 
+/// Read-only probe checking whether another live `MultiWriter` process
+/// currently holds `redb`'s `WRITER_BYTE` or `SHARED_WRITER_BYTE` on `path`.
+///
+/// Opens the file strictly `O_RDONLY` and performs a non-mutating OS lock
+/// query (`F_OFD_GETLK` on Linux, `F_GETLK` on other Unix platforms), so zero
+/// bytes are ever modified and no locks are acquired.
+#[cfg(unix)]
+fn has_live_redb_writer_lock(path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    let cmd = libc::F_OFD_GETLK;
+    #[cfg(not(target_os = "linux"))]
+    let cmd = libc::F_GETLK;
+
+    // SAFETY: zero-initialized `libc::flock` with explicit `l_type`,
+    // `l_whence`, `l_start`, and `l_len`; `l_pid` must be 0 for `F_OFD_GETLK`.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    lock.l_start = REDB_WRITER_LOCK_START as _;
+    lock.l_len = REDB_WRITER_LOCK_LEN as _;
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), cmd, &raw mut lock) };
+    if rc != 0 {
+        return false;
+    }
+    i64::from(lock.l_type) != i64::from(libc::F_UNLCK)
+}
+
+#[cfg(not(unix))]
+fn has_live_redb_writer_lock(_path: &Path) -> bool {
+    false
+}
+
 /// Open an existing `.redb` file strictly read-only with [`ConcurrencyMode::MultiWriter`]
 /// and the `16 MiB` read-only cache cap (`ADR-RB-03` #1/#2/#5).
 ///
 /// Never upgrades to a writable open and never modifies bytes on disk. If the
-/// database requires crash recovery, returns [`StorageBackendError::RepairAborted`]
-/// (`LBR-IO-001`) with explicit recovery guidance (`libra fsck` / `libra agent doctor --repair`).
+/// database genuinely requires crash recovery (no live `MultiWriter` peer holds
+/// the writer lock), returns [`StorageBackendError::RepairAborted`]
+/// (`LBR-IO-001`) immediately with explicit recovery guidance (`libra fsck` /
+/// `libra agent doctor --repair`).
+///
+/// During high-concurrency multi-process writes on real disks, a closing
+/// `MultiWriter` peer can release `CONSISTENT_BYTE` while an opening peer still
+/// holds `WRITER_BYTE` prior to `mark_consistent()`, causing `redb 5.0` to
+/// transiently report `DatabaseError::RepairAborted`. When a read-only OS lock
+/// probe observes an active live writer peer, retry `open_read_only` with
+/// bounded `1ms → 25ms` jittered backoff until the handover settles.
 pub fn open_redb_read_only(
     path: impl AsRef<Path>,
     role: DatabaseRole,
 ) -> StorageResult<ReadOnlyDatabase> {
-    redb_builder_for(RedbOpenProfile::ReadOnly)
-        .open_read_only(path)
-        .map_err(|err| map_database_error(err, role, "open redb read-only"))
+    let path = path.as_ref();
+    let started = Instant::now();
+    let mut backoff_ms = WRITE_BACKOFF_MIN_MS;
+    let mut confirmed_after_idle = false;
+
+    loop {
+        match redb_builder_for(RedbOpenProfile::ReadOnly).open_read_only(path) {
+            Ok(db) => return Ok(db),
+            Err(DatabaseError::RepairAborted) => {
+                let elapsed = started.elapsed();
+                if elapsed >= READ_ONLY_HANDOVER_WAIT_TIMEOUT {
+                    return Err(map_database_error(
+                        DatabaseError::RepairAborted,
+                        role,
+                        "open redb read-only",
+                    ));
+                }
+                if has_live_redb_writer_lock(path) {
+                    confirmed_after_idle = false;
+                    let remaining = READ_ONLY_HANDOVER_WAIT_TIMEOUT.saturating_sub(elapsed);
+                    let jitter_ceiling =
+                        backoff_ms.clamp(WRITE_BACKOFF_MIN_MS, WRITE_BACKOFF_MAX_MS);
+                    let jittered_ms = fastrand::u64(WRITE_BACKOFF_MIN_MS..=jitter_ceiling);
+                    thread::sleep(Duration::from_millis(jittered_ms).min(remaining));
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(WRITE_BACKOFF_MAX_MS);
+                    continue;
+                }
+                // Close the narrow window where the live writer completed its
+                // clean shutdown header and released its locks between our
+                // `open_read_only` call and the `has_live_redb_writer_lock`
+                // probe: perform at most one immediate confirmation re-open
+                // before failing closed with `RepairAborted`.
+                if !confirmed_after_idle {
+                    confirmed_after_idle = true;
+                    continue;
+                }
+                return Err(map_database_error(
+                    DatabaseError::RepairAborted,
+                    role,
+                    "open redb read-only",
+                ));
+            }
+            Err(err) => return Err(map_database_error(err, role, "open redb read-only")),
+        }
+    }
 }
 
 /// Create (or open existing) writable `.redb` file under an explicitly authorized
@@ -1659,5 +1757,35 @@ mod tests {
         let table = rtx.open_table(KV).expect("open kv table");
         assert_eq!(table.get("seed").unwrap().unwrap().value(), "intact");
         assert_eq!(table.get("after_repair").unwrap().unwrap().value(), "ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_writer_lock_probe_distinguishes_active_writer_from_idle_db() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("probe.redb");
+        let db = create_redb_writable(
+            &db_path,
+            DatabaseRole::Repository,
+            RedbRepairContext::WriteCommand,
+        )
+        .expect("create probe redb");
+
+        // While a writable `MultiWriter` handle is open, `SHARED_WRITER_BYTE`
+        // (and during transactions `WRITER_BYTE`) is held, so the read-only
+        // OS lock probe detects the live writer without modifying the file.
+        assert!(
+            has_live_redb_writer_lock(&db_path),
+            "read-only probe must detect live MultiWriter handle"
+        );
+
+        drop(db);
+
+        // Once the writer closes cleanly, no writer lock bytes remain held,
+        // so genuinely unrecovered crash fixtures fail closed immediately.
+        assert!(
+            !has_live_redb_writer_lock(&db_path),
+            "read-only probe must report no live writer once handle is closed"
+        );
     }
 }

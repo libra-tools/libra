@@ -7,9 +7,9 @@
 ## 对比 Git 与兼容性
 
 - 兼容级别：`partial`。
-- 已支持：`merge-base <a> <b>`（单 base）、`--all`（全部 LCA）、`--is-ancestor`（exit 0/1）、`--json`/`--machine`。
+- 已支持：`merge-base <a> <b>`（单 base）、`--all`（全部 LCA）、`--is-ancestor`（exit 0/1）、`--octopus [--all]`（多提交最佳共同祖先）、`--independent`、`--fork-point <ref> [<commit>]`、`--json`/`--machine`。
 - 退出码：0 找到/祖先成立；1 无共同祖先/祖先不成立（无输出，**对齐 Git**——计划早期写「无共同祖先 → 128」与 Git 不符，Git 此情形 exit 1、128 留给坏 rev，已据此调和）；128 坏 rev / 参数个数错误。
-- 未公开（延后）：多于两个提交、`--octopus`/`--independent`/`--fork-point`。
+- 多提交仅用于 `--octopus`/`--independent`；`--fork-point` 为 `<ref> [<commit>]`，空 reflog 输出空并 exit 1。
 
 ## 设计方案
 

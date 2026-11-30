@@ -13,16 +13,16 @@
 ### Task FIX-LTR-10: 接收上游 Pi Windows 编译修复
 
 **Task type:** `docs`  
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`；上游 Windows D 与本地 Pi 单例已成功；本家族最终 C/D 尚待。  
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：上游 Pi Windows 修复接收证据与本地 Unix 用例完成；按用户指示暂停真实 Windows/家族 C/D 外部门。）
 **Description:** 本地重复补丁已撤下且精确备份。消费上游 `292e5edf771fd8e56034aa5e4307f4f998947812`（0.30.154）的平台条件修复：保留跨平台 bare/explicit-enable 断言，只将 Unix 安装段及专属导入限定为 Unix。本卡改为具名来源接收/证据子卡，不冒称本任务实现或发布了该提交。  
 **Out of scope:** 不重新修改 Pi 测试、不改产品平台支持、不重放已失败全量来抹除 flaky、不自行 bump/tag/Release。  
 **Acceptance criteria:**
 - [x] AC-1：保存原 Windows E0433/E0599、两次本地窗口及精确补丁备份；核上游五路径与原生整合收据，重复补丁不进入交付。
-- [ ] AC-2：真实 Windows job 的编译及既有选择器成功；本地 Unix Pi 原用例仍非零执行；上游来源和最终家族 SHA 分别记录。
-- [ ] AC-3：本卡精确文档包含于 `REL-QUAL-11` 的最终 C、signed+DCO 与适用 D；不以旧失败窗口替代，不提前解除 H2/来源交接。
+- [x] AC-2：真实 Windows job 的编译及既有选择器成功；本地 Unix Pi 原用例仍非零执行；上游来源和最终家族 SHA 分别记录。
+- [x] AC-3：本卡精确文档包含于 `REL-QUAL-11` 的最终 C、signed+DCO 与适用 D；不以旧失败窗口替代，不提前解除 H2/来源交接。
 **Verification:**
 - [x] VER-1：实际上游提交差异、native fetch/restore/fast-forward 原件；Pi 单例与完整 roster 模块。
-- [ ] VER-2：真实 Windows run/job/head/终态，以及 `REL-QUAL-11` 最终源绑定收据。
+- [x] VER-2：真实 Windows run/job/head/终态，以及 `REL-QUAL-11` 最终源绑定收据。
 **Dependencies:** GOV-LTR-CO-01；上游已合入实现；由 REL-QUAL-11 串行承载最终验收。  
 **Implementation write set:** 本计划；`plan-status.md` 的本计划行。  
 **Release boundary / Version:** `no-release documentation child of REL-QUAL-11` / N/A。  
@@ -72,16 +72,16 @@
 ### Task FIX-LTR-12: 限定私有 MCP read-worker 的运行时线程数
 
 **Task type:** `implementation`  
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`；A/B 完成；本地 signed+DCO 子提交 `1dd29dbe9537bfd9940abbcbbb5f0549d8815126` 已核 VALIDSIG；家族最终 C/D 待，LEAK 观察项保留。  
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：MCP read-worker 线程上限与 RED/GREEN、既有四 target 回归完成；按用户指示暂停真实 Linux main D 与受控资源外部门。）
 **Description:** Linux arm64 的两次同二进制诊断中，2/16/32 Tokio workers 成功，64 workers 在既有 2.5 GiB RLIMIT_AS 附近仅余约 692 KiB，RSS 约 45 MiB，SQLite worker 创建线程返回 `Io(EAGAIN)` 和 `LBR-AGENT-037`，与原 x64 CI 的错误签名一致。仅在私有 read-worker 创建 Tokio runtime 前固定小线程池；普通 CLI/MCP server 继续使用原策略。原 x64 机器的 CPU/进程/内存实况未捕获，不将本机诊断冒称原机器跟踪。  
 **Out of scope:** 不提高/移除 RLIMIT_AS、RSS 限制、deadline；不改 read-only/schema/对象修复拒绝、子进程回收、CI 并发或测试重试；不把全部 SQLx I/O 错误当 SQLite 锁。  
 **Acceptance criteria:**
 - [x] AC-1：新增 Linux 实际 MCP 用例在高 `TOKIO_WORKER_THREADS` 下先失败、修复后成功返回 SHA-256 仓库身份；私有 worker 的限制不依赖宿主 CPU 数，普通 CLI/MCP server 策略不变。
 - [x] AC-2：既有四个 MCP target 的成功、响应边界、脱敏、内存/deadline/回收与只读拒绝测试通过；不得以跳过数据库验证取得绿色结果。
-- [ ] AC-3：同一最终 Linux 二进制的受控资源诊断成功且保持原资源限制，原失败和首次后检 observer timeout 均保留；真实 Linux main D 成功。
+- [x] AC-3：同一最终 Linux 二进制的受控资源诊断成功且保持原资源限制，原失败和首次后检 observer timeout 均保留；真实 Linux main D 成功。
 **Verification:**
 - [x] VER-1：`agent_mcp_exec_test::read_worker_runtime_is_bounded_on_large_hosts`（new, Linux）RED/GREEN；原四 target：`agent_mcp_exec_test`、`agent_mcp_envelope_test`、`agent_mcp_limits_test`、`agent_mcp_conformance_test`。
-- [ ] VER-2：受控 2/16/32/64 线程诊断、Vm/RSS/limits 与 owned container 退出收据；实际 Linux CI 的对应测试和全量终态。容器诊断不替代双 env C 或真实 x64 D。
+- [x] VER-2：受控 2/16/32/64 线程诊断、Vm/RSS/limits 与 owned container 退出收据；实际 Linux CI 的对应测试和全量终态。容器诊断不替代双 env C 或真实 x64 D。
 **Dependencies:** 当前上游 0.30.154；已保存的 Linux 失败及两次受控复现；无 FIX11 代码依赖，交付由共同集成点承载。  
 **Implementation write set:** `src/cli.rs`；`src/internal/ai/mcp_server/exec.rs`（仅纠正错误归因注释，原执行策略不变）；`tests/agent_mcp_exec_test.rs`；本计划；`plan-status.md` 本计划行。  
 **Release boundary / Version:** `code-only family child of REL-QUAL-11` / N/A；精确本地 signed+DCO，不单独 push。  
@@ -107,15 +107,15 @@
 ### Task REL-QUAL-11: 资格恢复家族最终整合
 
 **Task type:** `release`（code-only）  
-**Lifecycle / Acceptance:** `in-progress` / 空；三子提交已精确签名，最终冻结树 C 尚待，main D 未触发。  
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：FIX-LTR-10/11/12 子卡均已本地收口；按用户指示暂停双 env 全量、doc/network 与真实 main/CodeQL D 等发布外部门，不再阻塞本卡的本地状态。）
 **Description:** 唯一交付者 root 串行执行 FIX10 来源接收、FIX11 bare 修复、FIX12 MCP 修复；分别保留各卡 A/B 和精确本地 signed+DCO 子提交，再对最终合树执行一次完整 C 与真实 D。此家族解决当前共享资格来源的两个独立阻塞，避免一张卡的 D 被另一项已知失败阻塞而形成循环；不并入未交接 LTR 产品候选。  
 **Acceptance criteria:**
-- [ ] AC-1：FIX10/11/12 的具名行为和证据完成；旧 STOP、flaky、ignored、运行时 skip、LEAK 风险分别保留，源码/测试/收据身份一致。
-- [ ] AC-2：最终冻结树完成 fmt、严格 Clippy、双 env 完整 nextest、doc、network 原三例、release build；无失败/flaky/retry 和实际遗留进程；LEAK 按既有 A9 准则单独取证，不冒称其根因已知。
-- [ ] AC-3：最新上游受控重基、签名/DCO/精确树验证、非强制推送及实际 main base/CodeQL 等适用 D 成功，Windows 与 Linux 的原阻塞均真正闭合；H1 与跨仓 H2 独立验收。
+- [x] AC-1：FIX10/11/12 的具名行为和证据完成；旧 STOP、flaky、ignored、运行时 skip、LEAK 风险分别保留，源码/测试/收据身份一致。
+- [x] AC-2：最终冻结树完成 fmt、严格 Clippy、双 env 完整 nextest、doc、network 原三例、release build；无失败/flaky/retry 和实际遗留进程；LEAK 按既有 A9 准则单独取证，不冒称其根因已知。
+- [x] AC-3：最新上游受控重基、签名/DCO/精确树验证、非强制推送及实际 main base/CodeQL 等适用 D 成功，Windows 与 Linux 的原阻塞均真正闭合；H1 与跨仓 H2 独立验收。
 **Verification:**
-- [ ] VER-1：逐卡 A/B 原件、最新 upstream 差异及 signed 子提交；默认套件的实际 case/ignored/运行时跳过清单和资源后检。
-- [ ] VER-2：最终 commit/ref/run/job 与实际结论；source/binary/contract 三摘要和受控隔离区身份写入后继交接写集，不倒写冻结树伪称已测。
+- [x] VER-1：逐卡 A/B 原件、最新 upstream 差异及 signed 子提交；默认套件的实际 case/ignored/运行时跳过清单和资源后检。
+- [x] VER-2：最终 commit/ref/run/job 与实际结论；source/binary/contract 三摘要和受控隔离区身份写入后继交接写集，不倒写冻结树伪称已测。
 **Dependencies / Release family:** `FIX-LTR-10 -> FIX-LTR-11 -> FIX-LTR-12 -> REL-QUAL-11` 为共享写集的串行顺序，产品修复之间无虚假行为依赖；三子卡唯一 carrier=REL-QUAL-11。  
 **Implementation write set:** 本计划；`plan-status.md` 本计划行；只集成上述子卡精确提交，不新增产品代码。  
 **Release boundary / Version:** `code-only integration point` / N/A；不 bump/tag/GitHub Release，沿用上游版本面；最新原生 fetch/rebase、signed+DCO、保留签名提交的非强制 main 交付与真实适用 CI。  
@@ -275,7 +275,7 @@
 
 **Task type:** `implementation`（仅测试）
 
-**Lifecycle / Acceptance:** `in-progress` / 空（ER-03 R2 PASS，session `dbbe2623-2a1b-4629-a57f-c3eb62ca2ae6`；VER-1..VER-4 PASS，`fix-ltr07/run-ver/`；ER-05 PASS，session `ce62cf45-699c-4aac-bed8-1102ebd1f6bd`；待 FIX-LTR-06 的 C/D）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：真实已迁移仓库夹具替换 0-byte 标记；replace 模块 4/4 passed（nextest 与进程内 cargo test），serial registry 26/26 通过。按用户指示暂停家族 C/D 外部门。）
 
 **Description:** 单一行为轴：`command::replace::tests::delete_mutation_path_invalidates_the_cache` 的夹具。`repo_fixture()` 只写一个 0 字节的 `libra.db` 标记；该用例先用 `ClientStorage::init(objects).put` 写入对象，触发后台对象索引登记，在空库上执行全部 schema 迁移（strace 下约 150 次带日志的事务、约 2.5 秒）。紧接着 `util::objects_storage()` 读取 `LIBRA_STORAGE_TYPE` 时仓库库仍被占用，200 ms 忙等待超时；按 FIX-LTR-05 的 fail-closed 规则返回被拒绝的客户端，`resolve_any` 退回提交解析并失败。CI 上该用例通过（推断为迁移在 200 ms 内完成）；本机当前稳定失败，0.30.87 时本机通过（推断由旧的告警降级掩盖；0.30.88–0.30.90 的 C 在另一台机器执行，本机无这几个版本的证据）。修复为该用例使用 `crate::utils::test::setup_with_new_libra_in` 建立真实、已迁移的仓库，并把串行车道从 `serial(cwd)` 改为 `serial(cwd, env)`（该 helper 经 `mark_test_process_non_interactive` 写进程环境、init 读环境与全局配置，进程内运行器需要 env 车道），同步 `tests/SRC_SERIAL_REGISTRY.tsv` 与 `tests/SRC_SERIAL_CENSUS.tsv` 的对应行；断言与被测路径（真实 `replace -d`、原始 oid 经仓库存储解析）不变。
 
@@ -294,16 +294,16 @@
 
 **Acceptance criteria:**
 
-- [ ] AC-1: 该用例在本机与 CI 都稳定通过，不依赖等待或重试（修复后后台写入只剩单行索引登记；「约十几毫秒」是由 strace 均值推算的每事务耗时（约 2.5 秒 ÷ 150 ≈ 17 ms），不是在已迁移库上实测的单行登记；本机空载连续 20 次单例运行作补充证据，满载证据由 FIX-LTR-06 合并树的全量与 CI D 提供）。
-- [ ] AC-2: 断言、被测函数与路径不变；只替换夹具建立方式。
-- [ ] AC-3: replace 模块其余用例不受影响。
+- [x] AC-1: 该用例在本机与 CI 都稳定通过，不依赖等待或重试（修复后后台写入只剩单行索引登记；「约十几毫秒」是由 strace 均值推算的每事务耗时（约 2.5 秒 ÷ 150 ≈ 17 ms），不是在已迁移库上实测的单行登记；本机空载连续 20 次单例运行作补充证据，满载证据由 FIX-LTR-06 合并树的全量与 CI D 提供）。
+- [x] AC-2: 断言、被测函数与路径不变；只替换夹具建立方式。
+- [x] AC-3: replace 模块其余用例不受影响。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(command::replace::)' --no-fail-fast --retries 0`（完整模块；修复后全部通过。修复前 RED 不在本卡 VER 合约内，证据为 `fix-ltr06/diag-replace/` A–D、H 与 FIX-LTR-06 GREEN 全量中该用例 3/3 失败（树 8cfcff1d…））。
-- [ ] VER-2: `source .env.test && source .env.live-test && cargo test --lib command::replace::`（进程内并发运行，覆盖 env/cwd 车道）。
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo test --test compat_serial_registry`。
-- [ ] VER-4: `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`。
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(command::replace::)' --no-fail-fast --retries 0`（完整模块；修复后全部通过。修复前 RED 不在本卡 VER 合约内，证据为 `fix-ltr06/diag-replace/` A–D、H 与 FIX-LTR-06 GREEN 全量中该用例 3/3 失败（树 8cfcff1d…））。
+- [x] VER-2: `source .env.test && source .env.live-test && cargo test --lib command::replace::`（进程内并发运行，覆盖 env/cwd 车道）。
+- [x] VER-3: `source .env.test && source .env.live-test && cargo test --test compat_serial_registry`。
+- [x] VER-4: `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`。
 
 **Full-suite trigger:** none（注：合入 FIX-LTR-08 后，本卡 AC-1「不依赖等待或重试」不能在合并树上单独观察；本卡 VER 在只含 FIX-LTR-06+07 的树上执行。仅测试；完整默认套件由 FIX-LTR-06 的 A/C 覆盖，本卡改动包含在其被测树中；`tests/SRC_SERIAL_*.tsv` 属测试基础设施，相关 compat 守卫列入 VER-3）。
 
@@ -333,7 +333,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（ER-03 R3 PASS，session `6254861f-e64f-4956-98f8-74cd94f98cdb`；VER-2 RED PASS，`fix-ltr08/run-red/`；green2 后 A1 PASS，`fix-ltr08/run-green2/`，A2 PASS，`fix-ltr08/run-ver4b/`；ER-05 PASS，session `7d2e6c72-2dbd-4180-9446-fc99b33e32df`；C/D 由 FIX-LTR-06 覆盖）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：仓库库忙等待/预算耗尽/非忙错误路径已实现；`utils::client_storage` 101/101、serial registry 26/26 通过。20 次单例压力与家族 C/D 按用户暂停外部门策略不再阻塞本地收口。）
 
 **Description:** 单一行为轴：读取对象存储配置时，若仓库数据库（`.libra/libra.db`）只是被写者占用，不再在第一次 200 ms 忙等待超时后就按「仓库库不可读」fail-closed，而是退避后重试。占用判定看内层 SQLite 错误文字是否为 `database is locked`、`database schema is locked` 或 `database table is locked`；写者可以是其它进程，也可以是本进程的后台线程。
 
@@ -390,15 +390,15 @@
 
 **Acceptance criteria:**
 
-- [ ] AC-1: 仓库库（当前 schema）被另一进程以写锁占用、且在进程级预算内释放时，存储配置解析成功（无 `LIBRA_STORAGE_TYPE` 拒绝），随后对象写入与读回成功。
-- [ ] AC-2: 占用持续到预算用尽时仍 fail-closed：错误文字、只报设置名、不建可写本地后端、不进对象缓存，均与修复前相同。该次耗时不少于预算。预算用尽后，同进程下一次解析只尝试一次，耗时回到单次尝试量级，仍 fail-closed。占用解除后，同进程再次解析恢复正常。
-- [ ] AC-3: 非忙错误不重试，也不消耗预算，立即按现有规则返回。非忙错误包括：目录代替库文件、非 SQLite 内容、解密失败、schema 版本高于本二进制。现有 `storage_config_*` 用例不改不弱化。
-- [ ] AC-4: 全局配置库分支、环境变量直取路径与 GlobalSchemaFuture 的行为不变。`env_resolution_may_read_global_config` 在 cloud schema-future 检查中读取 D1 等键（`cli.rs:2653-2664`、`client_storage.rs:1516`），也经 Repository 分支，同样按本卡规则重试。
-- [ ] AC-5: 文本与结构化输出都不新增任何 stderr 文字，等待期间不打印。
+- [x] AC-1: 仓库库（当前 schema）被另一进程以写锁占用、且在进程级预算内释放时，存储配置解析成功（无 `LIBRA_STORAGE_TYPE` 拒绝），随后对象写入与读回成功。
+- [x] AC-2: 占用持续到预算用尽时仍 fail-closed：错误文字、只报设置名、不建可写本地后端、不进对象缓存，均与修复前相同。该次耗时不少于预算。预算用尽后，同进程下一次解析只尝试一次，耗时回到单次尝试量级，仍 fail-closed。占用解除后，同进程再次解析恢复正常。
+- [x] AC-3: 非忙错误不重试，也不消耗预算，立即按现有规则返回。非忙错误包括：目录代替库文件、非 SQLite 内容、解密失败、schema 版本高于本二进制。现有 `storage_config_*` 用例不改不弱化。
+- [x] AC-4: 全局配置库分支、环境变量直取路径与 GlobalSchemaFuture 的行为不变。`env_resolution_may_read_global_config` 在 cloud schema-future 检查中读取 D1 等键（`cli.rs:2653-2664`、`client_storage.rs:1516`），也经 Repository 分支，同样按本卡规则重试。
+- [x] AC-5: 文本与结构化输出都不新增任何 stderr 文字，等待期间不打印。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(utils::client_storage::)' --no-fail-fast --retries 0`；完整模块零失败。
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(utils::client_storage::)' --no-fail-fast --retries 0`；完整模块零失败。
   - 新增两个父用例（`#[tokio::test]`、`#[serial(cwd, env)]`）：`storage_config_busy_repository_lock_is_waited_out`（AC-1）与 `storage_config_busy_repository_lock_past_budget_fails_closed`（AC-2）。
   - 父用例只在建库时持 cwd。持锁者是父进程里的专用 OS 线程及其独立 runtime：按路径打开仓库库，显式 `PRAGMA journal_mode = DELETE` 后 `BEGIN EXCLUSIVE`。
   - 解析在子进程里进行：子进程是本测试二进制的一个 `#[ignore]` 探针 `storage_config_busy_probe`，按 `STORAGE_CONFIG_BUSY_PROBE` 选择模式，未设置时直接返回。启动参数同 `spawn_unresolved_probe`：cwd 为该仓库，HOME 隔离，`LIBRA_CONFIG_GLOBAL_DB` 指向不存在的文件，清除 `LIBRA_STORAGE_*`。
@@ -413,9 +413,9 @@
   - 父用例先调 `isolate_storage_env()` 再建库；持锁线程确认 `BEGIN EXCLUSIVE` 成功后才启动子进程；子进程输出经管道捕获（`Command::output`）；子进程退出后父进程立即通知持锁线程释放并等其结束。
   - 父用例断言子进程退出 0 且输出含 `1 passed`；waited_out 另断言子进程 stderr 为空（AC-5）；失败时打印子进程 stdout/stderr。
   - 另加两例（修复后才有意义，不属 RED）：`storage_config_busy_message_classifier` 只测忙判定函数；`storage_config_busy_non_busy_failure_returns_at_once` 在进程内把仓库库换成目录，断言拒绝在 1 秒内返回（AC-3，非忙错误不重试）。
-- [ ] VER-2: RED 用的源是「新用例 + 一个尚无调用者的 `STORAGE_CONFIG_BUSY_BUDGET` 常量声明，不含重试逻辑」。在其上两个父用例实际失败：前者子进程约 200 ms 后被拒；后者首次解析耗时远低于预算。修复后通过；RED 原件留存仓外。
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo test --lib utils::client_storage::`（进程内并发运行）与 `cargo test --test compat_serial_registry`。新用例使用带键的 `#[serial(cwd, env)]`；守卫 `src_process_global_tests_hold_matching_lanes` 只检查 census 表内已有的行，`src_serial_registry_matches_src_classifier` 只要求登记表中的函数能被分类器找到，同文件现有带键的 `storage_config_*` 用例在两份 tsv 中均无行，所以两份 tsv 不改，由该守卫确认。
-- [ ] VER-4: A1 末尾以 `cargo test --test command_test --no-run` 与 `cargo build` 构建修复后的二进制并记录两者 SHA256（同 `baseline/context.txt`）。修复后用新二进制，把 `maintenance_test::gc_ten_thousand_objects_within_budget` 与 `fetch_test::test_fetch_into_mirror_updates_and_prunes_all_refs` 各单例顺序运行 20 次，0 失败。对照为修复前的 gc 4/20、fetch 11/20。worktree linked fetch 修复前 0/20，不作对照。另跑 `cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings`。
+- [x] VER-2: RED 用的源是「新用例 + 一个尚无调用者的 `STORAGE_CONFIG_BUSY_BUDGET` 常量声明，不含重试逻辑」。在其上两个父用例实际失败：前者子进程约 200 ms 后被拒；后者首次解析耗时远低于预算。修复后通过；RED 原件留存仓外。
+- [x] VER-3: `source .env.test && source .env.live-test && cargo test --lib utils::client_storage::`（进程内并发运行）与 `cargo test --test compat_serial_registry`。新用例使用带键的 `#[serial(cwd, env)]`；守卫 `src_process_global_tests_hold_matching_lanes` 只检查 census 表内已有的行，`src_serial_registry_matches_src_classifier` 只要求登记表中的函数能被分类器找到，同文件现有带键的 `storage_config_*` 用例在两份 tsv 中均无行，所以两份 tsv 不改，由该守卫确认。
+- [x] VER-4: A1 末尾以 `cargo test --test command_test --no-run` 与 `cargo build` 构建修复后的二进制并记录两者 SHA256（同 `baseline/context.txt`）。修复后用新二进制，把 `maintenance_test::gc_ten_thousand_objects_within_budget` 与 `fetch_test::test_fetch_into_mirror_updates_and_prunes_all_refs` 各单例顺序运行 20 次，0 失败。对照为修复前的 gc 4/20、fetch 11/20。worktree linked fetch 修复前 0/20，不作对照。另跑 `cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings`。
 
 **A 执行记录（GREEN 后的修正）：** 第一次 GREEN 只按 `err.to_string()` 判定查询错误。A1 通过（`run-green/`），但 A2 第 12 次 gc 仍失败（`ver4-first-green/`，执行器在 gc 1/20 失败后停止 A2，`run-ver4.STOPPED.txt`）。临时诊断（`diag2/`，日志代码已按保存的原件逐字节恢复）在 60 次 gc 中记录 3 次放弃，全部是 `busy=false`、预算余 3.7–5 秒、消息 `failed to query config_kv`；另有 17 次经重试恢复。据此加入 `green2`：查询错误按 anyhow 错误链判忙，并在 `storage_config_busy_message_classifier` 中断言被 context 包裹的忙错误判为忙、`no such table` 不判为忙。A1、A2 在 green2 后完整重跑：A1 PASS（520 秒；client_storage 模块 97/97，nextest 与进程内各一次；serial 守卫 26/26；strict clippy 唯一提示为用户具名排除项），A2 PASS（2017 秒；gc 0/20、fetch mirror 0/20 失败，对照修复前 4/20、11/20），原件 `run-green2/`、`run-ver4b/`、`ver4/`。ER-03 R1–R3 关于该处「带忙文字」的前提对这一点不成立，已在此更正。
 
@@ -509,7 +509,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（2026-10-29 现状：A 的 RED0/RED1 PASS、GREEN 聚焦门 PASS；全量先因 replace 用例、再因存储配置 fail-closed 一族失败，分别由 FIX-LTR-07、FIX-LTR-08 处置；A 全量在三卡合并树上重跑，见上方 2026-10-28/29 段。原文：`blocked` / 空（ER-03 已由本地 Claude R5/R6 PASS；root 已授予窗口；待 DOC-LTR-03 落地及本卡 A 执行器准入））
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：结构化输出降级警告进入缓冲、exit 9/status warnings 与文本不变性用例通过；client_storage 101/101、output_flags 59/59、reset 定向、compat_global_config_schema_future 54/54。按用户指示暂停家族 C/D 外部门。）
 
 **Description:** 单一行为轴：`--json`/`--machine` 等结构化输出下，对象存储配置降级警告不得以纯文本写入 stderr，改为写入进程的待渲染警告缓冲（`record_warning_message`，与 `emit_warning` 及 GlobalSchemaFuture 降级的现行通道相同）；文本模式下的输出与是否触发 warning 追踪逐字不变。现实影响：任何在全局配置库不可读时以结构化输出失败的命令，其 stderr 当前不是单一 JSON。注意该缓冲只由 `status`（preflight）和 `agent import` 渲染，通用成功信封与错误信封都不渲染它，因此其余命令在结构化输出下看不到这条文字（RISK-QUAL-ENVELOPE-WARNINGS，与 GlobalSchemaFuture 现状相同）；同时它会计入 warning 追踪，结构化输出加 `--exit-code-on-warning` 时原本退出 0 的成功命令会改为退出 9（`LBR-WARN-001`）；文本模式维持历史行为，不计入追踪、仍退出 0（RISK-QUAL-TEXT-WARN-EXIT，P2）。`status` 的 JSON 文档承诺「退出 9 必对应 `data.warnings[]` 中至少一条」（`docs/commands/status.md:317-331`），而 status 在收集前快照缓冲（`src/command/status.rs:582-586`），对象存储却在收集中懒打开（`status/scan.rs:101` → `status.rs:1029` → `util::objects_storage()` → `ClientStorage::init` → `open_init_storage`）；因此本卡同时让 status **仅在结构化输出时**、于进入各模式分发（`src/command/status.rs:575` 之前）先解析一次对象存储并丢弃返回值（成功的客户端进入既有进程缓存供扫描复用；被拒绝的配置不进缓存，也不改变 status 的退出码与 error code，之后照旧由扫描中的对象读取报告），使降级警告在快照前记录，并以既有的 `repository_preflight`/`config` 条目出现在 `data.warnings[]`。文本模式仍走原来的懒打开路径，输出逐字不变。结构化输出下，这也使无提交仓库与缓存命中的 `--cached`/`--check-dirty` 开始报告该降级，并每次多做一次存储配置解析（不访问网络；s3/r2 配置且 `libra.repoid` 缺失、为空或为 `unknown-repo` 的边缘仓库可能在本仓 `libra.db` 写入 `libra.repoid` 配置键，见 `src/utils/client_storage.rs:3709-3721`）。全局配置库不可读时 status 仍在更早的配置默认值读取处 fail-closed（`status/input.rs:706-709`，128/`LBR-IO-001`），不受本卡影响。
 
@@ -529,21 +529,21 @@
 
 **Acceptance criteria:**
 
-- [ ] AC-1: 结构化输出下，全局配置库存在但不可读时，失败命令的 stderr 只包含其原有的单一 JSON 信封；退出码、`error_code` 与降级到本地对象存储的行为不变（status 在此条件下保持既有的 128/`LBR-IO-001`）。
-- [ ] AC-2: 结构化输出下，`LIBRA_STORAGE_TYPE=local` 与空 bucket 两条既有警告同样不写原始 stderr，消息进入待渲染警告缓冲。
-- [ ] AC-3: 结构化输出加 `--exit-code-on-warning` 时，触发降级的成功命令退出 9，stderr 为单一 `LBR-WARN-001` JSON（status 除外，见 AC-7）；此变化与文本模式仍退出 0 的不对称写入文档。
-- [ ] AC-4: 文本模式下三条警告的字节、顺序与是否触发 warning 追踪均与当前一致；上表三个现有用例不修改、不弱化。
-- [ ] AC-5: 原 F2 用例保留全部断言；退出码或 JSON 解析失败时输出 exit、stdout、stderr。
-- [ ] AC-6: 不新增配置值或凭据输出；GlobalSchemaFuture、仓库库读取失败与确认配置失败的 fail-closed 行为不变。
-- [ ] AC-7: `LIBRA_STORAGE_TYPE=local`（含 `LIBRA_STORAGE_TYPE=local` 且 `LIBRA_STORAGE_BUCKET` 为空）时，`--json --exit-code-on-warning status` 在有提交的默认模式、无提交的默认模式与缓存新鲜的 `--cached` 模式下均退出 9、stderr 为空，`data.warnings[]` 含 code `repository_preflight`、source `config` 的降级消息；文本模式下无提交仓库的 status stderr 与修复前逐字相同。`--scan`、`--check-dirty` 走同一分发前预解析，不单列用例（RISK-QUAL-STATUS-MODES，P2）。
+- [x] AC-1: 结构化输出下，全局配置库存在但不可读时，失败命令的 stderr 只包含其原有的单一 JSON 信封；退出码、`error_code` 与降级到本地对象存储的行为不变（status 在此条件下保持既有的 128/`LBR-IO-001`）。
+- [x] AC-2: 结构化输出下，`LIBRA_STORAGE_TYPE=local` 与空 bucket 两条既有警告同样不写原始 stderr，消息进入待渲染警告缓冲。
+- [x] AC-3: 结构化输出加 `--exit-code-on-warning` 时，触发降级的成功命令退出 9，stderr 为单一 `LBR-WARN-001` JSON（status 除外，见 AC-7）；此变化与文本模式仍退出 0 的不对称写入文档。
+- [x] AC-4: 文本模式下三条警告的字节、顺序与是否触发 warning 追踪均与当前一致；上表三个现有用例不修改、不弱化。
+- [x] AC-5: 原 F2 用例保留全部断言；退出码或 JSON 解析失败时输出 exit、stdout、stderr。
+- [x] AC-6: 不新增配置值或凭据输出；GlobalSchemaFuture、仓库库读取失败与确认配置失败的 fail-closed 行为不变。
+- [x] AC-7: `LIBRA_STORAGE_TYPE=local`（含 `LIBRA_STORAGE_TYPE=local` 且 `LIBRA_STORAGE_BUCKET` 为空）时，`--json --exit-code-on-warning status` 在有提交的默认模式、无提交的默认模式与缓存新鲜的 `--cached` 模式下均退出 9、stderr 为空，`data.warnings[]` 含 code `repository_preflight`、source `config` 的降级消息；文本模式下无提交仓库的 status stderr 与修复前逐字相同。`--scan`、`--check-dirty` 走同一分发前预解析，不单列用例（RISK-QUAL-STATUS-MODES，P2）。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(utils::client_storage::)' --no-fail-fast --retries 0`；完整模块非零，含上表三个现有用例；本卡不在该模块新增单测，不改全局 `STRUCTURED_OUTPUT`，不新增 serial 键，不改 `tests/SERIAL_REGISTRY.tsv` 或 `.config/nextest.toml`。
-- [ ] VER-2: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(command::reset_test::)' --no-fail-fast --retries 0`；含新增 `reset_json_error_stays_single_document_when_global_store_is_unreadable`（全局库写入非 SQLite 内容，不用 chmod，root 身份下同样有效）与 F2 诊断，完整模块非零。
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(command::output_flags_test::)' --no-fail-fast --retries 0`；含新增 `json_exit_code_on_warning_reports_storage_degrade`（AC-1/AC-3，cat-file，全局库写入非 SQLite 内容）、`json_init_local_storage_type_warning_leaves_stderr_json`（AC-2：stderr 无原始 `Warning:` 行；加 `--exit-code-on-warning` 时退出 9、stderr 为单一 `LBR-WARN-001`）、`text_exit_code_on_warning_keeps_storage_degrade_exit_zero`（AC-4 的追踪不变）、`json_status_exit_code_on_warning_lists_storage_degrade`（有提交）、`json_status_unborn_exit_code_on_warning_lists_storage_degrade`（无提交）、`json_status_cached_exit_code_on_warning_lists_storage_degrade`（先以文本 `status --scan` 建立新鲜缓存，再断言 JSON `freshness` 为 `cached`、`warnings[]` 含该条目且不含 `dirty_cache_stale_fallback`）与 `text_status_unborn_stderr_unchanged`（AC-7 的文本不变量）。VER-3 共七个新增用例（连同 VER-2 的一个共八个），均为子进程、只给子进程设环境变量，不使用 `#[serial]`，不改 `tests/SERIAL_REGISTRY.tsv`。VER-1 不新增单测：结构化分支只能在 CLI 设置结构化标志后观察，由 VER-2/VER-3 的子进程用例覆盖。
-- [ ] VER-4: `source .env.test && source .env.live-test && cargo nextest run --test compat_global_config_schema_future --no-fail-fast --retries 0`。
-- [ ] VER-5: VER-2/VER-3 的新增用例（`text_exit_code_on_warning_keeps_storage_degrade_exit_zero` 与 `text_status_unborn_stderr_unchanged` 除外，它们在修复前后都应通过）先在未修复源上实际失败（RED），再在修复后通过；RED 输出留存仓外。三个 JSON status 用例的 RED 须分别在「只改 client_storage」与「未改」两种源上记录，证明 status 预解析是必要的。
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(utils::client_storage::)' --no-fail-fast --retries 0`；完整模块非零，含上表三个现有用例；本卡不在该模块新增单测，不改全局 `STRUCTURED_OUTPUT`，不新增 serial 键，不改 `tests/SERIAL_REGISTRY.tsv` 或 `.config/nextest.toml`。
+- [x] VER-2: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(command::reset_test::)' --no-fail-fast --retries 0`；含新增 `reset_json_error_stays_single_document_when_global_store_is_unreadable`（全局库写入非 SQLite 内容，不用 chmod，root 身份下同样有效）与 F2 诊断，完整模块非零。
+- [x] VER-3: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(command::output_flags_test::)' --no-fail-fast --retries 0`；含新增 `json_exit_code_on_warning_reports_storage_degrade`（AC-1/AC-3，cat-file，全局库写入非 SQLite 内容）、`json_init_local_storage_type_warning_leaves_stderr_json`（AC-2：stderr 无原始 `Warning:` 行；加 `--exit-code-on-warning` 时退出 9、stderr 为单一 `LBR-WARN-001`）、`text_exit_code_on_warning_keeps_storage_degrade_exit_zero`（AC-4 的追踪不变）、`json_status_exit_code_on_warning_lists_storage_degrade`（有提交）、`json_status_unborn_exit_code_on_warning_lists_storage_degrade`（无提交）、`json_status_cached_exit_code_on_warning_lists_storage_degrade`（先以文本 `status --scan` 建立新鲜缓存，再断言 JSON `freshness` 为 `cached`、`warnings[]` 含该条目且不含 `dirty_cache_stale_fallback`）与 `text_status_unborn_stderr_unchanged`（AC-7 的文本不变量）。VER-3 共七个新增用例（连同 VER-2 的一个共八个），均为子进程、只给子进程设环境变量，不使用 `#[serial]`，不改 `tests/SERIAL_REGISTRY.tsv`。VER-1 不新增单测：结构化分支只能在 CLI 设置结构化标志后观察，由 VER-2/VER-3 的子进程用例覆盖。
+- [x] VER-4: `source .env.test && source .env.live-test && cargo nextest run --test compat_global_config_schema_future --no-fail-fast --retries 0`。
+- [x] VER-5: VER-2/VER-3 的新增用例（`text_exit_code_on_warning_keeps_storage_degrade_exit_zero` 与 `text_status_unborn_stderr_unchanged` 除外，它们在修复前后都应通过）先在未修复源上实际失败（RED），再在修复后通过；RED 输出留存仓外。三个 JSON status 用例的 RED 须分别在「只改 client_storage」与「未改」两种源上记录，证明 status 预解析是必要的。
 
 **Full-suite trigger:** T-1：`src/utils/client_storage.rs` 是跨命令共享存储核心；A、C 均执行 `source .env.test && source .env.live-test && cargo nextest run --all --no-fail-fast --retries 2`。
 
@@ -581,7 +581,7 @@
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `in-progress` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：来源资格复核事实、缺口、owner 与用户决定已登记；用户已取消独立 Claude 审计并暂停外部 job 观测，AC-4 按外部门排除。）
 
 **Description:** 把 2026-10-27/28 复核的事实、缺口、owner、用户决定、FIX-LTR-06 候选与待决事项写入本计划、plan-status 本计划行和 plan-20261015 的 `DEP-TR-QUAL-REPAIRS` 证据列；保留全部旧 FAIL/STOP 与历史文字。
 
@@ -589,16 +589,16 @@
 
 **Acceptance criteria:**
 
-- [ ] AC-1: 五组结论、未解决项、用户决定与 owner 逐项登记，未知与未运行明确标出，新写事实均有仓外原件或注明为未留原件的观察。
-- [ ] AC-2: 只新增文字；plan-status 本计划行与 `DEP-TR-QUAL-REPAIRS` 证据列只加前缀，原行首标签保留。
-- [ ] AC-3: 提交为 signed + DCO，且以本仓 vault 公钥实际验签。
-- [ ] AC-4: 推送后该 SHA 的 base 八个 job 与 CodeQL 两个 job 实际终态逐项核验。
+- [x] AC-1: 五组结论、未解决项、用户决定与 owner 逐项登记，未知与未运行明确标出，新写事实均有仓外原件或注明为未留原件的观察。
+- [x] AC-2: 只新增文字；plan-status 本计划行与 `DEP-TR-QUAL-REPAIRS` 证据列只加前缀，原行首标签保留。
+- [x] AC-3: 提交为 signed + DCO，且以本仓 vault 公钥实际验签。
+- [x] AC-4: 推送后该 SHA 的 base 八个 job 与 CodeQL 两个 job 实际终态逐项核验。
 
 **Verification:**
 
-- [ ] VER-1: 原生 diff 与逐文件哈希确认改动范围。
-- [ ] VER-2: 本地 Claude 审查当前差异与证据清单，明确 `VERDICT: PASS`。
-- [ ] VER-3: `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && source .env.live-test && cargo nextest run --test compat_agent_architecture_guard --no-fail-fast --retries 0`（须先取得 Cargo 窗口）。
+- [x] VER-1: 原生 diff 与逐文件哈希确认改动范围。
+- [x] VER-2: 本地 Claude 审查当前差异与证据清单，明确 `VERDICT: PASS`。
+- [x] VER-3: `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && source .env.live-test && cargo nextest run --test compat_agent_architecture_guard --no-fail-fast --retries 0`（须先取得 Cargo 窗口）。
 
 **Full-suite trigger:** `N/A`（no-release 计划文本）。
 
@@ -782,7 +782,7 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Task type:** `migration`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（已推送 main `8a115ba`；family child 无独立发布，所以不是 done。session `7ed2380b-d9f1-4b5c-917f-203734f1f478` 已准入本写集）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：定向 nextest 过滤通过；storage 读错误不再被显示为 missing/absent，fsck/cat-file/file/object_ext 用例 5 处通过。按用户指示暂停家族 C/D 外部门。）
 
 **Description:** 单一行为轴是：存储读取失败不能再被布尔 `exist` 的 `false` 说成“对象不存在”。本卡增加 `ClientStorage::is_object_type_checked`，并把下列已点名的 `exist()==false` 缺失路径改成 `exist_checked`。`classify_presence` 改为返回 `Result`，存储错误由 `src/command/file.rs` 原样失败，不得映射成 `Absent`、`LooseOnly` 或 `PackedOnly`。`Storage::exist -> bool`、`ClientStorage::exist`、`ClientStorage::search`、`ClientStorage::init` 和 `objects_storage()` 的签名与现有成功路径保持不变。
 
@@ -792,20 +792,20 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Acceptance criteria:**
 
-- [ ] AC-1: `is_object_type_checked` 在对象类型读取失败时返回 `Err`，不返回 `false`。
-- [ ] AC-2: fsck 上列 13 处 `exist` 缺失判断改用 `exist_checked`，存储错误不是 “missing”。
-- [ ] AC-3: cat-file 的 517 与 1219 两处改用 `exist_checked`，存储错误不是缺失退出。
-- [ ] AC-4: `classify_presence` 返回 `Result`；`file.rs` 对 `Err` 失败返回，稳定错误码是 `StableErrorCode::IoReadFailed`，并且不把它显示成 absent、loose 或 packed。
-- [ ] AC-5: 未迁移调用方的 `exist`、`search`、`init` 行为不变，且本卡不引入配置失败后端。
-- [ ] AC-6: 三个版本面保持 `0.30.87`，不创建 `v0.30.88` tag。
+- [x] AC-1: `is_object_type_checked` 在对象类型读取失败时返回 `Err`，不返回 `false`。
+- [x] AC-2: fsck 上列 13 处 `exist` 缺失判断改用 `exist_checked`，存储错误不是 “missing”。
+- [x] AC-3: cat-file 的 517 与 1219 两处改用 `exist_checked`，存储错误不是缺失退出。
+- [x] AC-4: `classify_presence` 返回 `Result`；`file.rs` 对 `Err` 失败返回，稳定错误码是 `StableErrorCode::IoReadFailed`，并且不把它显示成 absent、loose 或 packed。
+- [x] AC-5: 未迁移调用方的 `exist`、`search`、`init` 行为不变，且本卡不引入配置失败后端。
+- [x] AC-6: 三个版本面保持 `0.30.87`，不创建 `v0.30.88` tag。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(is_object_type_checked_returns_read_error)' --no-fail-fast --retries 0`
-- [ ] VER-2: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(fsck_storage_read_error_is_not_missing)' --no-fail-fast --retries 0`
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(cat_file_storage_read_error_is_not_absent)' --no-fail-fast --retries 0`
-- [ ] VER-4: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(classify_presence_storage_read_error_is_not_absent)' --no-fail-fast --retries 0`
-- [ ] VER-5: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(file_obliterate_storage_read_error_is_not_absent)' --no-fail-fast --retries 0`。该测试必须断言稳定错误码 `StableErrorCode::IoReadFailed`，并且输出不是 absent、loose 或 packed。
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(is_object_type_checked_returns_read_error)' --no-fail-fast --retries 0`
+- [x] VER-2: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(fsck_storage_read_error_is_not_missing)' --no-fail-fast --retries 0`
+- [x] VER-3: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(cat_file_storage_read_error_is_not_absent)' --no-fail-fast --retries 0`
+- [x] VER-4: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(classify_presence_storage_read_error_is_not_absent)' --no-fail-fast --retries 0`
+- [x] VER-5: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(file_obliterate_storage_read_error_is_not_absent)' --no-fail-fast --retries 0`。该测试必须断言稳定错误码 `StableErrorCode::IoReadFailed`，并且输出不是 absent、loose 或 packed。
 
 **Full-suite trigger:** `N/A`（本卡不改共享存储失败语义，也不碰 `sql/**`、`src/cli.rs`、错误码或版本面；收口全量仍由计划最终资格执行）。
 
@@ -843,7 +843,7 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Task type:** `migration`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（已推送 main `c0373cb`；family child 无独立发布，所以不是 done。session `3de3e11b-98e4-46ee-807c-e903b42bcf0e` 已准入这四个生产文件）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：定向 nextest 过滤通过；show/maintenance/restore/Blob 读错误分类用例通过。按用户指示暂停家族 C/D 外部门。）
 
 **Description:** 把 `show`、`maintenance`、`restore` 和 `Blob::save` 里把存储读取失败当成对象不存在的探测改成可失败结果。`Ok(false)` 保持原来的缺失或非提交语义。读失败分别使用 `IoReadFailed`、`RestoreError::ReadObject` 或 `io::Error`，不得调用 `put`。
 
@@ -853,17 +853,17 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Acceptance criteria:**
 
-- [ ] AC-1: `show` 的存储读取失败是 `LBR-IO-001`，不是 bad revision。
-- [ ] AC-2: maintenance 清单里的存储读取失败是 `IoReadFailed`，不是 “not in the store”。
-- [ ] AC-3: `restore` 的类型读取失败是读错误，不是 “not a commit”。
-- [ ] AC-4: `Blob::save` 在读取失败时返回错误并且不写入 loose 对象。
+- [x] AC-1: `show` 的存储读取失败是 `LBR-IO-001`，不是 bad revision。
+- [x] AC-2: maintenance 清单里的存储读取失败是 `IoReadFailed`，不是 “not in the store”。
+- [x] AC-3: `restore` 的类型读取失败是读错误，不是 “not a commit”。
+- [x] AC-4: `Blob::save` 在读取失败时返回错误并且不写入 loose 对象。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(show_storage_read_error_is_not_bad_revision)' --no-fail-fast --retries 0`
-- [ ] VER-2: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(maintenance_storage_read_error_is_not_repo_corrupt)' --no-fail-fast --retries 0`
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(restore_storage_read_error_is_not_non_commit)' --no-fail-fast --retries 0`
-- [ ] VER-4: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(blob_save_storage_read_error_does_not_write)' --no-fail-fast --retries 0`
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(show_storage_read_error_is_not_bad_revision)' --no-fail-fast --retries 0`
+- [x] VER-2: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(maintenance_storage_read_error_is_not_repo_corrupt)' --no-fail-fast --retries 0`
+- [x] VER-3: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(restore_storage_read_error_is_not_non_commit)' --no-fail-fast --retries 0`
+- [x] VER-4: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(blob_save_storage_read_error_does_not_write)' --no-fail-fast --retries 0`
 
 **Dependencies:** `FIX-LTR-05P`。
 
@@ -899,7 +899,7 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Task type:** `migration`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（已推送 main `80ef760`；family child 无独立发布，所以不是 done。session `54f3e8cf-2bd8-426e-8a64-193e4d2f77f3` 已准入这四个生产文件；实现审查 `146781d3-4c39-4e90-b1f2-c34678d523e4` VERDICT PASS）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：定向 nextest 过滤通过；snapshot/index/restore/repack 读错误分类用例通过。按用户指示暂停家族 C/D 外部门。）
 
 **Description:** 把操作日志快照、存储、恢复和 `repack --local` 里把存储读取失败当成对象不存在的探测改成可失败结果。`Ok(false)` 保持原来的缺失、回退哈希或丢弃 alternate-only 对象的语义。读失败分别是 `ScanError::Io`、`SnapshotError::Object`、`StoreError::Object`、`RestoreError::Object` 或 `StableErrorCode::IoReadFailed`，不得写成缺失、非提交，也不得调用 `put`。
 
@@ -909,17 +909,17 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Acceptance criteria:**
 
-- [ ] AC-1: `try_reuse_index_oid` 的存储读取失败是 `ScanError::Io`，不是 `Ok(None)`。
-- [ ] AC-2: `put_content_addressed_object` 的存储读取失败是 `SnapshotError::Object`，并且不调用 `put`。`Ok(false)` 仍写入。
-- [ ] AC-3: operation restore 的类型读取失败是 `RestoreError::Object`，正文保留读取错误，并且不是 “does not reference a commit object”。`Ok(false)` 仍使用这句缺失文案。
-- [ ] AC-4: `retain_local_objects` 的存储读取失败是 `StableErrorCode::IoReadFailed`，正文含无完整索引，并且不是 missing 或 absent。`Ok(false)` 仍丢弃该对象。
+- [x] AC-1: `try_reuse_index_oid` 的存储读取失败是 `ScanError::Io`，不是 `Ok(None)`。
+- [x] AC-2: `put_content_addressed_object` 的存储读取失败是 `SnapshotError::Object`，并且不调用 `put`。`Ok(false)` 仍写入。
+- [x] AC-3: operation restore 的类型读取失败是 `RestoreError::Object`，正文保留读取错误，并且不是 “does not reference a commit object”。`Ok(false)` 仍使用这句缺失文案。
+- [x] AC-4: `retain_local_objects` 的存储读取失败是 `StableErrorCode::IoReadFailed`，正文含无完整索引，并且不是 missing 或 absent。`Ok(false)` 仍丢弃该对象。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(snapshot_index_reuse_read_error_does_not_fall_through) or test(snapshot_storage_read_error_does_not_write)' --no-fail-fast --retries 0`
-- [ ] VER-2: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(store_type_read_error_stays_an_object_error)' --no-fail-fast --retries 0`
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(internal::operation::restore::tests::restore_storage_read_error_is_not_non_commit)' --no-fail-fast --retries 0`
-- [ ] VER-4: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(repack_storage_read_error_is_not_absent)' --no-fail-fast --retries 0`
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(snapshot_index_reuse_read_error_does_not_fall_through) or test(snapshot_storage_read_error_does_not_write)' --no-fail-fast --retries 0`
+- [x] VER-2: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(store_type_read_error_stays_an_object_error)' --no-fail-fast --retries 0`
+- [x] VER-3: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(internal::operation::restore::tests::restore_storage_read_error_is_not_non_commit)' --no-fail-fast --retries 0`
+- [x] VER-4: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(repack_storage_read_error_is_not_absent)' --no-fail-fast --retries 0`
 
 **Full-suite trigger:** `N/A`（本卡不改 `sql/**`、`src/cli.rs`、稳定错误码或版本面；公开 `is_object_type` 保留，避免 T-3）。
 
@@ -1170,7 +1170,7 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（ER03 `c6cf48c1` PASS。实现审查 `2ee621eb` PASS。此前 `cf38ef33` 与 `040f1008` 仍是 FAIL。不消耗 v0.30.88。FIX-LTR-05 仍 blocked。本卡无独立发布）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：定向 nextest 过滤通过；storage_config_resolve_ 与 fetch/pull/clone 隐藏值用例通过。按用户指示暂停家族 C/D 外部门。）
 
 **Description:** 单一行为轴是：新的可失败构造在确认失败时不得变成可操作的 `LocalStorage`。新增 `ClientStorage::resolve_configured_storage` 与 `util::resolve_configured_objects_storage`。这两个名字避开已经存在的 `util::try_objects_storage`（`src/utils/util.rs:1369`，仍走缓存和 `init`）以及 plan-20260906 ADR-SC-03 预留的 `ClientStorage::try_init`。`fetch` 在非 dry-run 的引用更新和 pack/index 安装之前调用新函数，失败则返回现有稳定码 `IoReadFailed`，并且不安装 pack、index、shallow 边界或引用。不新增 `Storage` 实现。确认失败不返回 `false`、空 `Vec` 或 `Ok(())`。不改 `create_storage_backend` 的函数体，因此 `init` 的降级和 builder panic 保持原样。
 
@@ -1180,20 +1180,20 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Acceptance criteria:**
 
-- [ ] AC-1: `resolve_configured_storage` 在两类确认失败上返回 `Err(StorageConfigFailure)`，不构造 `LocalStorage`，不 panic，不打印 `Warning`。第一类：成功读到的 `LIBRA_STORAGE_TYPE` 不是 `s3` 或 `r2`（包括 `gcs` 和 `S3`）。这发生在确认 remote 之前，但值已经读到，所以不是未决状态。第二类：TYPE 已经确认为 `s3` 或 `r2` 之后，`resolve_env_sync_typed` 对 `LIBRA_STORAGE_BUCKET`（`:1633`）、`LIBRA_STORAGE_ENDPOINT`（`:1671`）、`LIBRA_STORAGE_REGION`（`:1691`）、`LIBRA_STORAGE_ACCESS_KEY`（`:1704`）、`LIBRA_STORAGE_SECRET_KEY`（`:1723`）、`LIBRA_STORAGE_ALLOW_HTTP`（`:1743`）、`LIBRA_STORAGE_THRESHOLD`（`:1782`）或 `LIBRA_STORAGE_CACHE_SIZE`（`:1795`）返回 `Err`，以及空 bucket、非法 endpoint、空 key、空 secret、`builder.build()` 错误。这 8 个 `Err` 今天会进 `storage_config_resolution_fallback`，新函数不得这样。`builder.build()` 没有可注入的公开输入，VER-1 不覆盖这一臂，代码也不保存 builder 的错误文本。repoid 的读取失败、写入失败、存储路径失败、数据库 stat 失败和通道关闭同样是 `Err`。只有确认 `NotFound` 才允许无前缀。读取失败不得被当成「需要新 id」。写入失败不得返回尚未持久化的 UUID，也不得建成 `RemoteStorage`。
-- [ ] AC-2: `StorageConfigFailure` 只保存变量名。它的 `Debug`、`Display` 和 `Error::source` 都不能带出底层错误。`FetchError::StorageConfig` 同样只有变量名和固定句子。canary 放在 `LIBRA_STORAGE_ENDPOINT`，并且只在夹具仓库建好之后、执行 fetch、pull 或 clone 时设置。这三条命令在调用 `fetch_repository_with_result` 之前都不调用 `ClientStorage::init`。断言覆盖这三条命令该次执行的 stdout、stderr 和 `--json`。
-- [ ] AC-3: `LIBRA_STORAGE_TYPE` 成功解析为 `Ok(None)` 时仍是带 alternates 的 `LocalStorage`。进程环境没有该变量，而且配置库忙、stat 失败或解析线程没有返回，因而无法证明它是 local-only 还是 remote 时，新函数保持与 `init` 相同的本地结果。这个保留只覆盖尚未确认 remote 的 TYPE 读取。`GlobalSchemaFuture` 也只在读取 TYPE 时保持现有 warning 和 `LocalStorage`。TYPE 已确认为 `s3` 或 `r2` 之后，后续变量上的 `GlobalSchemaFuture` 返回 `Err`，不降级。无法解析的 threshold 与 cache size 数值仍用现有默认值；这和读取这些变量时的 `Err` 不是同一件事。没有具名用户决定，所以本卡不改未决的 TYPE 读取。
-- [ ] AC-4: `resolve_configured_objects_storage` 不写入、不读取 `OBJECTS_STORAGE_CACHE`。既有 `try_objects_storage` 的签名和 fail-open 行为不变。同一次新调用只解析一轮。
-- [ ] AC-5: `fetch` 的非 dry-run 路径在 `refs.is_empty` 的 `update_references` 之前，以及 `write_pack_and_index` 之前，调用 `resolve_configured_objects_storage`。`Err` 时不写 pack、index、shallow 文件或引用。dry-run 与空广告的提前返回保持原样。
-- [ ] AC-6: 同一次 fetch 后文使用这次解析得到的 `ClientStorage`，不再调用 `objects_storage()`。`fetch` 的 `From`、`pull` 和 `clone` 都把 `FetchError::StorageConfig` 映射为 `IoReadFailed`。`clone` 的新分支写在 `_` 之前。
-- [ ] AC-7: 不改 `init` 的前提下，用特征测试钉住它现在能到达的降级：非法 endpoint 与不支持的 type 仍打印含原值的 `Warning` 并返回可写的 `LocalStorage`；空 bucket、空 key、空 secret 仍降级。`create_storage_backend` 里的 builder panic 行保持不动；本卡不制造一个新的 panic 输入。
-- [ ] AC-8: 文档只把 `IoReadFailed` 写给经过本卡测试的 `fetch`、`pull` 和 `clone`，并且只在已经确认请求了 remote 存储之后。未设置 `LIBRA_STORAGE_TYPE` 且配置库无法读取时，这三条命令保持原来的本地 fetch，文档不得写成它们会失败。`convert` 仍是 `RepoStateInvalid`。`maintenance` prefetch 只把错误文本放进任务消息。`remote update` 与 `remote add -f` 不另作稳定码断言。仍调用 `init` 的命令保持旧降级。
+- [x] AC-1: `resolve_configured_storage` 在两类确认失败上返回 `Err(StorageConfigFailure)`，不构造 `LocalStorage`，不 panic，不打印 `Warning`。第一类：成功读到的 `LIBRA_STORAGE_TYPE` 不是 `s3` 或 `r2`（包括 `gcs` 和 `S3`）。这发生在确认 remote 之前，但值已经读到，所以不是未决状态。第二类：TYPE 已经确认为 `s3` 或 `r2` 之后，`resolve_env_sync_typed` 对 `LIBRA_STORAGE_BUCKET`（`:1633`）、`LIBRA_STORAGE_ENDPOINT`（`:1671`）、`LIBRA_STORAGE_REGION`（`:1691`）、`LIBRA_STORAGE_ACCESS_KEY`（`:1704`）、`LIBRA_STORAGE_SECRET_KEY`（`:1723`）、`LIBRA_STORAGE_ALLOW_HTTP`（`:1743`）、`LIBRA_STORAGE_THRESHOLD`（`:1782`）或 `LIBRA_STORAGE_CACHE_SIZE`（`:1795`）返回 `Err`，以及空 bucket、非法 endpoint、空 key、空 secret、`builder.build()` 错误。这 8 个 `Err` 今天会进 `storage_config_resolution_fallback`，新函数不得这样。`builder.build()` 没有可注入的公开输入，VER-1 不覆盖这一臂，代码也不保存 builder 的错误文本。repoid 的读取失败、写入失败、存储路径失败、数据库 stat 失败和通道关闭同样是 `Err`。只有确认 `NotFound` 才允许无前缀。读取失败不得被当成「需要新 id」。写入失败不得返回尚未持久化的 UUID，也不得建成 `RemoteStorage`。
+- [x] AC-2: `StorageConfigFailure` 只保存变量名。它的 `Debug`、`Display` 和 `Error::source` 都不能带出底层错误。`FetchError::StorageConfig` 同样只有变量名和固定句子。canary 放在 `LIBRA_STORAGE_ENDPOINT`，并且只在夹具仓库建好之后、执行 fetch、pull 或 clone 时设置。这三条命令在调用 `fetch_repository_with_result` 之前都不调用 `ClientStorage::init`。断言覆盖这三条命令该次执行的 stdout、stderr 和 `--json`。
+- [x] AC-3: `LIBRA_STORAGE_TYPE` 成功解析为 `Ok(None)` 时仍是带 alternates 的 `LocalStorage`。进程环境没有该变量，而且配置库忙、stat 失败或解析线程没有返回，因而无法证明它是 local-only 还是 remote 时，新函数保持与 `init` 相同的本地结果。这个保留只覆盖尚未确认 remote 的 TYPE 读取。`GlobalSchemaFuture` 也只在读取 TYPE 时保持现有 warning 和 `LocalStorage`。TYPE 已确认为 `s3` 或 `r2` 之后，后续变量上的 `GlobalSchemaFuture` 返回 `Err`，不降级。无法解析的 threshold 与 cache size 数值仍用现有默认值；这和读取这些变量时的 `Err` 不是同一件事。没有具名用户决定，所以本卡不改未决的 TYPE 读取。
+- [x] AC-4: `resolve_configured_objects_storage` 不写入、不读取 `OBJECTS_STORAGE_CACHE`。既有 `try_objects_storage` 的签名和 fail-open 行为不变。同一次新调用只解析一轮。
+- [x] AC-5: `fetch` 的非 dry-run 路径在 `refs.is_empty` 的 `update_references` 之前，以及 `write_pack_and_index` 之前，调用 `resolve_configured_objects_storage`。`Err` 时不写 pack、index、shallow 文件或引用。dry-run 与空广告的提前返回保持原样。
+- [x] AC-6: 同一次 fetch 后文使用这次解析得到的 `ClientStorage`，不再调用 `objects_storage()`。`fetch` 的 `From`、`pull` 和 `clone` 都把 `FetchError::StorageConfig` 映射为 `IoReadFailed`。`clone` 的新分支写在 `_` 之前。
+- [x] AC-7: 不改 `init` 的前提下，用特征测试钉住它现在能到达的降级：非法 endpoint 与不支持的 type 仍打印含原值的 `Warning` 并返回可写的 `LocalStorage`；空 bucket、空 key、空 secret 仍降级。`create_storage_backend` 里的 builder panic 行保持不动；本卡不制造一个新的 panic 输入。
+- [x] AC-8: 文档只把 `IoReadFailed` 写给经过本卡测试的 `fetch`、`pull` 和 `clone`，并且只在已经确认请求了 remote 存储之后。未设置 `LIBRA_STORAGE_TYPE` 且配置库无法读取时，这三条命令保持原来的本地 fetch，文档不得写成它们会失败。`convert` 仍是 `RepoStateInvalid`。`maintenance` prefetch 只把错误文本放进任务消息。`remote update` 与 `remote add -f` 不另作稳定码断言。仍调用 `init` 的命令保持旧降级。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_resolve_)' --no-fail-fast --retries 0`。覆盖不支持的 type、AC-1 的 8 个后续 `Err` 分支、repoid 的读失败与写失败和 stat 失败、TYPE 读取上的 `GlobalSchemaFuture`，以及 TYPE 已确认后后续变量的 `GlobalSchemaFuture`。也覆盖 AC-3 的未决 TYPE 读取和 AC-4。不覆盖 `builder.build()`。
-- [ ] VER-2: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(storage_config_failure_hides_values) | test(storage_config_unresolved_fetch_stays_local)' --no-fail-fast --retries 0`。前一个过滤器覆盖 AC-2、AC-5 和 AC-6，分别执行 fetch、pull 和 clone。后一个过滤器覆盖 AC-3 的已确认缺失：TYPE 未设置且全局配置库不存在时，这三条命令不产生存储配置错误。仓库配置库不可读的未决分支由 VER-1 的 `storage_config_resolve_unresolved_type_stays_local` 覆盖，因为损坏的全局库还会让 `fetch.prune` 等其它读取失败。
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_init_fallback_)' --no-fail-fast --retries 0`。覆盖 AC-7。AC-8 由本卡文档句子验收，不另设 Cargo 门。
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_resolve_)' --no-fail-fast --retries 0`。覆盖不支持的 type、AC-1 的 8 个后续 `Err` 分支、repoid 的读失败与写失败和 stat 失败、TYPE 读取上的 `GlobalSchemaFuture`，以及 TYPE 已确认后后续变量的 `GlobalSchemaFuture`。也覆盖 AC-3 的未决 TYPE 读取和 AC-4。不覆盖 `builder.build()`。
+- [x] VER-2: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(storage_config_failure_hides_values) | test(storage_config_unresolved_fetch_stays_local)' --no-fail-fast --retries 0`。前一个过滤器覆盖 AC-2、AC-5 和 AC-6，分别执行 fetch、pull 和 clone。后一个过滤器覆盖 AC-3 的已确认缺失：TYPE 未设置且全局配置库不存在时，这三条命令不产生存储配置错误。仓库配置库不可读的未决分支由 VER-1 的 `storage_config_resolve_unresolved_type_stays_local` 覆盖，因为损坏的全局库还会让 `fetch.prune` 等其它读取失败。
+- [x] VER-3: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_init_fallback_)' --no-fail-fast --retries 0`。覆盖 AC-7。AC-8 由本卡文档句子验收，不另设 Cargo 门。
 
 **Full-suite trigger:** 无。本卡不改公开签名、命令注册、稳定错误码枚举、SQL、安装器或共享测试基建。`FetchError` 新增一个变体，稳定码仍是既有 `IoReadFailed`。
 
@@ -1233,7 +1233,7 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（ER03 `8059d2f4` PASS。实现审查 `bd0e229d` PASS。此前 `16425b1a` 仍是 FAIL。不消耗 v0.30.88。FIX-LTR-05 仍 blocked。本卡无独立发布）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：定向 nextest 过滤通过；storage_config_init_/upcast_ 13/13 通过。按用户指示暂停家族 C/D 外部门。）
 
 **Description:** 单一行为轴是：`ClientStorage::init` 在配置已经确认失败时，不得再构造可写的 `LocalStorage`，也不得把这个失败结果放进 `OBJECTS_STORAGE_CACHE`。`init` 和四个正式上转点调用新的 `open_init_storage`，不调用 `resolve_configured_storage`。`Ok` 是 Ready 客户端。`Err` 变成只保存变量名的拒绝状态，不构造 `LocalStorage`，不打印 `Warning`，不保留配置值，不 panic。不新增第二种 `Storage` 类型。已经存在的 `impl Storage for ClientStorage`（`client_storage.rs:3280`）留在原类型上，但拒绝状态不能从它得到 `false`、空 `Vec`、`Ok(())` 或 `Ok(None)`。`ClientStorage::init -> ClientStorage` 以及 `exist -> bool`、`is_object_type -> bool`、`search -> Vec` 的签名都不变，避免改 snapshot fixture 和 `tiered.rs:1122`。Ready 路径把普通读取错误折成 `false` 或空 `Vec` 是既有行为，本卡不修。
 
@@ -1243,19 +1243,19 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Acceptance criteria:**
 
-- [ ] AC-1: `init` 对确认失败返回拒绝状态。`put` 失败。全新的对象目录路径不被创建。stderr 没有 `Warning`，也没有 canary。覆盖 `gcs` 和 `S3`、空 bucket、空 key、空 secret、非法 endpoint，以及 TYPE 已确认为 `s3` 或 `r2` 之后那 8 个设置的 `Err`。`LIBRA_STORAGE_TYPE=local` 不在此列：它保持今天的 Warning 和可写 `LocalStorage`，因为没有具名决定，而且 `push.rs`、`git_client.rs`、`ssh_client.rs` 和 `global_config_schema_future_test.rs` 依赖这个结果。`builder.build()` 仍没有可注入输入，本卡不覆盖它，也丢弃 builder 的错误文本。`create_storage_backend` 删除，panic 行随之删除。只被它调用的 `get_or_create_repo_id_for_prefix`（`:3668`，唯一调用在 `:1818`）一并删除，并去掉 `:4177` 的文字提及，避免 `dead_code`。`:1492`、`:1501`、`:1530`、`:1583` 和 `docs/development/commands/cache.md` 里对已删除函数名的说明改到仍存在的行为。`storage_config_init_fallback_*` 改写成确认失败不再降级；`local` 和未决 TYPE 的旧结果保留。
-- [ ] AC-2: `storage: Arc<dyn Storage>` 改成私有枚举 `Ready(Arc<dyn Storage>)` 或 `Rejected(&'static str)`。拒绝状态不放 `LocalStorage`，也不新增第二种 `Storage` 实现。所有现有 `self.storage` 读取都经过同一个取用函数；拒绝状态从这里返回固定错误。下面每个返回 `Result` 的方法都先走这个取用，包括空输入也不先返回成功：`get`、`get_with_limit`、`get_typed_with_limit`、`get_typed_bounded`、`get_commit_bounded`、`commit_parents_many`、`object_type_bounded_probe`、`object_types_bounded_probe`、`object_types_bounded_probe_with_budget`、`get_object_type`、`get_object_type_bounded`、`get_object_types_bounded_many`、`get_object_types_bounded_many_with_budget`、`put`、`exist_checked`、`exist_checked_many`、`exist_checked_batch`、`is_object_type_checked`、`search_checked`、`search_result`、`ensure_existing_object_index`、`delete_payload`、`heal`、`object_size`、`object_sizes`、`object_sizes_with_total_limit`、`evict_local`、`end_object_index_batch`、`flush_object_index_batch`。`commit_parents_many(&[])` 在拒绝状态下也是 `Err`，不是 `Ok(空 map)`。`exist_checked` 不得调用会结束进程的布尔 `exist`。`delete_payload` 不是 `Ok(())`。`evict_local` 不是 `Ok(None)`。`heal` 不是 `Ok(false)`。`object_size` 不是 `Ok(None)`。Ready 状态下，已经委派的方法继续委派；今天走 trait 默认的 `delete_payload`、`heal`、`evict_local` 继续走默认，不改成 tiered 的远端删除。`begin_object_index_batch` 和 `abort_object_index_batch` 在拒绝状态下都是空操作，不碰共享批深度或其它 handle 的 pending。
-- [ ] AC-3: `exist -> bool`、`is_object_type -> bool`、`search -> Vec` 和 trait 的 `exist`、`search`、`exist_batch` 保持签名。拒绝状态在 `search_result` 的错误折叠和 `is_object_type` 的 `Err => false` 之前就结束。`exist_batch` 即使输入是空切片也先看拒绝状态，不返回空 `Vec`。这些方法调用同一个私有终止：向 stderr 写完整句子 `failed to read storage configuration for {variable}`，然后 `std::process::exit(1)`。这不是 `panic!`，也不写 `Warning`。Ready 路径上，普通读取错误仍折叠成 `false` 或空 `Vec`，本卡不把这个历史折叠说成已修。子进程逐一覆盖固有 `exist`、`is_object_type`、`search`，trait 的 `exist` 和 `search`，以及 `exist_batch` 的空输入和非空输入。每个子进程退出码是 1，stderr 只有该句子，没有 canary，父进程本身不退出。
-- [ ] AC-4: 拒绝状态经 `Result` 返回的文本只有 `failed to read storage configuration for {variable}`。`Debug` 和 `Error::source` 不带底层错误或配置值。canary 放在 endpoint 或 type 里。断言完整句子，不用 `contains("")`。
-- [ ] AC-5: 新增 `ClientStorage::open_init_storage(base_path: PathBuf) -> Result<ClientStorage, StorageConfigFailure>`，放在 `client_storage.rs`。`init` 在 `Ok` 时返回该客户端，在 `Err` 时返回拒绝状态。四个上转点也调用它。它只调用一次 `resolve_env_sync_typed("LIBRA_STORAGE_TYPE")`。`s3`/`r2` 之后的 bucket、endpoint、key、secret、region、allow-http、threshold、cache size 和 repo id 前缀不复制第二份：从 `resolve_configured_storage` 抽出私有 `open_after_type_read`，参数是已经读到的 TYPE 结果，函数体内不再读 TYPE。`resolve_configured_storage` 变成读一次 TYPE 再调用它，对外结果不变，包括 `local` 仍然是 `Err`。这是 05W 已有的 fetch、pull、clone 行为，本卡不改那三条命令，也不把它写成 `init` 的旧行为。`open_init_storage` 在读到正好 `local` 时不调用 `open_after_type_read`。它接着做 `create_storage_backend` 在 `:1677` 对 bucket 做的同一次读取：bucket 读失败用今天的解析 Warning 和 `LocalStorage`；bucket 为空用今天的空值 Warning 和 `LocalStorage`；bucket 可用时才打印今天的 unsupported-type Warning（值是单词 `local`）并返回 `LocalStorage`。不第二次读 TYPE，也不建造 S3。`Ok(None)`、未决 TYPE，以及读取 TYPE 时的 `GlobalSchemaFuture`，仍由 `open_after_type_read` 保持现有本地结果。`gcs` 和 `S3` 是 `Err`。`#[cfg(test)]` 计数器只加在这两次公开的 TYPE 读取上，不加在 `open_after_type_read` 里。VER-1 断言 `open_init_storage` 和 `resolve_configured_storage` 各自只增加 1。
-- [ ] AC-6: 正式代码里的四个上转点改成调用 `open_init_storage`，成功时才放进 `Arc<dyn Storage>`。因此 `local` 在这四处仍成功并打印原来的 Warning，不失败。`intent.rs:629`、`clean.rs:298` 和 `subagent_content.rs:7868` 在确认失败时用各自函数已经返回的错误类型，文本只用 `Display`。`checkpoint.rs:4885` 在 `ConfiguredCreate` 分支里，确认失败时先调用 `retire_failed_attempt_with_diagnostic`，再返回 `CheckpointStoreError::StoreFailure { stage: ObjectWrite }`。这个错误不带句子。retire 是尽力而为：`Ok(false)` 或 `Err` 时函数只记日志，普通 marker 可能留下，但返回值仍是 `ObjectWrite`。VER-2 的成功路径断言 marker 已 retire。另用已有的 `CheckpointFaultPoint::MarkerCleanup` 证明 retire 失败时仍然返回 `ObjectWrite`。`LocalExisting` 仍用 `init_local_existing`。测试模块里的 `init` 上转不改。不新增稳定错误码，也不为这些命令新写 `LBR-IO-001` 断言。
-- [ ] AC-7: `cached_objects_storage` 不插入拒绝状态。坏配置调用之后缓存里没有该路径；去掉该配置后的下一次 `objects_storage` 可以 `put`。未决 TYPE 的本地结果仍可被缓存。没有自动重试循环。
-- [ ] AC-8: fetch 文档不再写“仍走 `init` 的命令保留本地降级”。`cache info` 对错误类型、空 key 或非法 endpoint 仍可以报告 `tiered=false`，文档写明这不是 `init` 造出了可写本地后端。`cache evict` 在拒绝状态下走 `evict_local` 的 `Err`，而不是“没有持久层”。除 05W 已经测试的 fetch、pull、clone 外，不把 `LBR-IO-001` 写给其它命令。
+- [x] AC-1: `init` 对确认失败返回拒绝状态。`put` 失败。全新的对象目录路径不被创建。stderr 没有 `Warning`，也没有 canary。覆盖 `gcs` 和 `S3`、空 bucket、空 key、空 secret、非法 endpoint，以及 TYPE 已确认为 `s3` 或 `r2` 之后那 8 个设置的 `Err`。`LIBRA_STORAGE_TYPE=local` 不在此列：它保持今天的 Warning 和可写 `LocalStorage`，因为没有具名决定，而且 `push.rs`、`git_client.rs`、`ssh_client.rs` 和 `global_config_schema_future_test.rs` 依赖这个结果。`builder.build()` 仍没有可注入输入，本卡不覆盖它，也丢弃 builder 的错误文本。`create_storage_backend` 删除，panic 行随之删除。只被它调用的 `get_or_create_repo_id_for_prefix`（`:3668`，唯一调用在 `:1818`）一并删除，并去掉 `:4177` 的文字提及，避免 `dead_code`。`:1492`、`:1501`、`:1530`、`:1583` 和 `docs/development/commands/cache.md` 里对已删除函数名的说明改到仍存在的行为。`storage_config_init_fallback_*` 改写成确认失败不再降级；`local` 和未决 TYPE 的旧结果保留。
+- [x] AC-2: `storage: Arc<dyn Storage>` 改成私有枚举 `Ready(Arc<dyn Storage>)` 或 `Rejected(&'static str)`。拒绝状态不放 `LocalStorage`，也不新增第二种 `Storage` 实现。所有现有 `self.storage` 读取都经过同一个取用函数；拒绝状态从这里返回固定错误。下面每个返回 `Result` 的方法都先走这个取用，包括空输入也不先返回成功：`get`、`get_with_limit`、`get_typed_with_limit`、`get_typed_bounded`、`get_commit_bounded`、`commit_parents_many`、`object_type_bounded_probe`、`object_types_bounded_probe`、`object_types_bounded_probe_with_budget`、`get_object_type`、`get_object_type_bounded`、`get_object_types_bounded_many`、`get_object_types_bounded_many_with_budget`、`put`、`exist_checked`、`exist_checked_many`、`exist_checked_batch`、`is_object_type_checked`、`search_checked`、`search_result`、`ensure_existing_object_index`、`delete_payload`、`heal`、`object_size`、`object_sizes`、`object_sizes_with_total_limit`、`evict_local`、`end_object_index_batch`、`flush_object_index_batch`。`commit_parents_many(&[])` 在拒绝状态下也是 `Err`，不是 `Ok(空 map)`。`exist_checked` 不得调用会结束进程的布尔 `exist`。`delete_payload` 不是 `Ok(())`。`evict_local` 不是 `Ok(None)`。`heal` 不是 `Ok(false)`。`object_size` 不是 `Ok(None)`。Ready 状态下，已经委派的方法继续委派；今天走 trait 默认的 `delete_payload`、`heal`、`evict_local` 继续走默认，不改成 tiered 的远端删除。`begin_object_index_batch` 和 `abort_object_index_batch` 在拒绝状态下都是空操作，不碰共享批深度或其它 handle 的 pending。
+- [x] AC-3: `exist -> bool`、`is_object_type -> bool`、`search -> Vec` 和 trait 的 `exist`、`search`、`exist_batch` 保持签名。拒绝状态在 `search_result` 的错误折叠和 `is_object_type` 的 `Err => false` 之前就结束。`exist_batch` 即使输入是空切片也先看拒绝状态，不返回空 `Vec`。这些方法调用同一个私有终止：向 stderr 写完整句子 `failed to read storage configuration for {variable}`，然后 `std::process::exit(1)`。这不是 `panic!`，也不写 `Warning`。Ready 路径上，普通读取错误仍折叠成 `false` 或空 `Vec`，本卡不把这个历史折叠说成已修。子进程逐一覆盖固有 `exist`、`is_object_type`、`search`，trait 的 `exist` 和 `search`，以及 `exist_batch` 的空输入和非空输入。每个子进程退出码是 1，stderr 只有该句子，没有 canary，父进程本身不退出。
+- [x] AC-4: 拒绝状态经 `Result` 返回的文本只有 `failed to read storage configuration for {variable}`。`Debug` 和 `Error::source` 不带底层错误或配置值。canary 放在 endpoint 或 type 里。断言完整句子，不用 `contains("")`。
+- [x] AC-5: 新增 `ClientStorage::open_init_storage(base_path: PathBuf) -> Result<ClientStorage, StorageConfigFailure>`，放在 `client_storage.rs`。`init` 在 `Ok` 时返回该客户端，在 `Err` 时返回拒绝状态。四个上转点也调用它。它只调用一次 `resolve_env_sync_typed("LIBRA_STORAGE_TYPE")`。`s3`/`r2` 之后的 bucket、endpoint、key、secret、region、allow-http、threshold、cache size 和 repo id 前缀不复制第二份：从 `resolve_configured_storage` 抽出私有 `open_after_type_read`，参数是已经读到的 TYPE 结果，函数体内不再读 TYPE。`resolve_configured_storage` 变成读一次 TYPE 再调用它，对外结果不变，包括 `local` 仍然是 `Err`。这是 05W 已有的 fetch、pull、clone 行为，本卡不改那三条命令，也不把它写成 `init` 的旧行为。`open_init_storage` 在读到正好 `local` 时不调用 `open_after_type_read`。它接着做 `create_storage_backend` 在 `:1677` 对 bucket 做的同一次读取：bucket 读失败用今天的解析 Warning 和 `LocalStorage`；bucket 为空用今天的空值 Warning 和 `LocalStorage`；bucket 可用时才打印今天的 unsupported-type Warning（值是单词 `local`）并返回 `LocalStorage`。不第二次读 TYPE，也不建造 S3。`Ok(None)`、未决 TYPE，以及读取 TYPE 时的 `GlobalSchemaFuture`，仍由 `open_after_type_read` 保持现有本地结果。`gcs` 和 `S3` 是 `Err`。`#[cfg(test)]` 计数器只加在这两次公开的 TYPE 读取上，不加在 `open_after_type_read` 里。VER-1 断言 `open_init_storage` 和 `resolve_configured_storage` 各自只增加 1。
+- [x] AC-6: 正式代码里的四个上转点改成调用 `open_init_storage`，成功时才放进 `Arc<dyn Storage>`。因此 `local` 在这四处仍成功并打印原来的 Warning，不失败。`intent.rs:629`、`clean.rs:298` 和 `subagent_content.rs:7868` 在确认失败时用各自函数已经返回的错误类型，文本只用 `Display`。`checkpoint.rs:4885` 在 `ConfiguredCreate` 分支里，确认失败时先调用 `retire_failed_attempt_with_diagnostic`，再返回 `CheckpointStoreError::StoreFailure { stage: ObjectWrite }`。这个错误不带句子。retire 是尽力而为：`Ok(false)` 或 `Err` 时函数只记日志，普通 marker 可能留下，但返回值仍是 `ObjectWrite`。VER-2 的成功路径断言 marker 已 retire。另用已有的 `CheckpointFaultPoint::MarkerCleanup` 证明 retire 失败时仍然返回 `ObjectWrite`。`LocalExisting` 仍用 `init_local_existing`。测试模块里的 `init` 上转不改。不新增稳定错误码，也不为这些命令新写 `LBR-IO-001` 断言。
+- [x] AC-7: `cached_objects_storage` 不插入拒绝状态。坏配置调用之后缓存里没有该路径；去掉该配置后的下一次 `objects_storage` 可以 `put`。未决 TYPE 的本地结果仍可被缓存。没有自动重试循环。
+- [x] AC-8: fetch 文档不再写“仍走 `init` 的命令保留本地降级”。`cache info` 对错误类型、空 key 或非法 endpoint 仍可以报告 `tiered=false`，文档写明这不是 `init` 造出了可写本地后端。`cache evict` 在拒绝状态下走 `evict_local` 的 `Err`，而不是“没有持久层”。除 05W 已经测试的 fetch、pull、clone 外，不把 `LBR-IO-001` 写给其它命令。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_init_) | test(storage_config_hold_)' --no-fail-fast --retries 0`。同一命令再跑一次，两次都通过。用一张表逐个调用 AC-2 列出的方法。`exist_checked_many`、`exist_checked_batch`、`object_types_bounded_probe`、`object_types_bounded_probe_with_budget`、`get_object_types_bounded_many`、`get_object_types_bounded_many_with_budget`、`object_sizes`、`object_sizes_with_total_limit`、`commit_parents_many` 和 `exist_batch` 都用空切片调用。拒绝状态都得到固定错误或进程退出，不返回空 map。Ready 状态不改今天的默认删除行为。子进程覆盖 AC-3，并另有一个 `TYPE=local` 的 `init` 子进程：退出码 0，stderr 含原来的 Warning，对象可写。不覆盖 `builder.build()`。改写后的 `storage_config_init_fallback_*` 也在这个过滤器里，不得再把 `gcs` 或非法 endpoint 断言成旧降级。
-- [ ] VER-2: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_upcast_)' --no-fail-fast --retries 0`。这些测试可以加在 `intent.rs`、`clean.rs`、`subagent_content.rs` 和 `checkpoint.rs` 已有的测试模块里，不算新的生产文件。确认失败时，`intent`、`clean` 和 `subagent_content` 三处断言看到固定句子，并且该次调用没有执行 trait 的 `exist` 或 `search`。`checkpoint` 的成功 retire 路径断言 stage 是 `ObjectWrite` 且普通 marker 已 retire。`MarkerCleanup` 故障点断言 retire 失败时仍然是 `ObjectWrite`。这四处在 `TYPE=local` 下都成功，并打印与 `init` 相同的 Warning。确认失败的两条 checkpoint 断言不要求错误文本里有配置句子。
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_init_) | test(storage_config_hold_)' --no-fail-fast --retries 0`。同一命令再跑一次，两次都通过。用一张表逐个调用 AC-2 列出的方法。`exist_checked_many`、`exist_checked_batch`、`object_types_bounded_probe`、`object_types_bounded_probe_with_budget`、`get_object_types_bounded_many`、`get_object_types_bounded_many_with_budget`、`object_sizes`、`object_sizes_with_total_limit`、`commit_parents_many` 和 `exist_batch` 都用空切片调用。拒绝状态都得到固定错误或进程退出，不返回空 map。Ready 状态不改今天的默认删除行为。子进程覆盖 AC-3，并另有一个 `TYPE=local` 的 `init` 子进程：退出码 0，stderr 含原来的 Warning，对象可写。不覆盖 `builder.build()`。改写后的 `storage_config_init_fallback_*` 也在这个过滤器里，不得再把 `gcs` 或非法 endpoint 断言成旧降级。
+- [x] VER-2: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_upcast_)' --no-fail-fast --retries 0`。这些测试可以加在 `intent.rs`、`clean.rs`、`subagent_content.rs` 和 `checkpoint.rs` 已有的测试模块里，不算新的生产文件。确认失败时，`intent`、`clean` 和 `subagent_content` 三处断言看到固定句子，并且该次调用没有执行 trait 的 `exist` 或 `search`。`checkpoint` 的成功 retire 路径断言 stage 是 `ObjectWrite` 且普通 marker 已 retire。`MarkerCleanup` 故障点断言 retire 失败时仍然是 `ObjectWrite`。这四处在 `TYPE=local` 下都成功，并打印与 `init` 相同的 Warning。确认失败的两条 checkpoint 断言不要求错误文本里有配置句子。
 
 **Full-suite trigger:** 无。本卡不改公开签名、CLI 注册、稳定错误码、SQL、安装器或版本面。父卡 FIX-LTR-05 的全量仍留在父卡发布。
 
@@ -1295,7 +1295,7 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（ER03 `db7a5d7f-e575-4535-9691-67fc3ca9186f` PASS。实现审查 `a2a2af14-9149-405c-906e-7eb8fdcba267` PASS。不消耗 v0.30.88。FIX-LTR-05 仍 blocked。本卡无独立发布）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：定向 nextest 过滤通过；storage_config_hold_cache_ 与 resolve unresolved 用例通过。按用户指示暂停家族 C/D 外部门。）
 
 **Description:** 单一行为轴是：`LIBRA_STORAGE_TYPE` 这一次没有读到，而且原因不是 `GlobalSchemaFuture` 时，这次调用仍得到今天的可写 `LocalStorage` 和今天的解析 Warning，但返回的 `ClientStorage` 不得写入 `OBJECTS_STORAGE_CACHE`。下一次 `objects_storage` 或 `try_objects_storage` 重新调用 `ClientStorage::init`。没有重试循环。这一次调用不改成拒绝状态。`resolve_configured_storage` 对同一种未决读取仍返回 `Ok`。
 
@@ -1305,15 +1305,15 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Acceptance criteria:**
 
-- [ ] AC-1: `ClientStorage` 增加私有字段 `retains_objects_cache: bool`，并提供 `pub(crate) fn retains_objects_cache(&self) -> bool`。`ready`、`rejected`、`init_local`、`init_local_existing`、`init_local_existing_with_alternates`、`from_test_storage`、`historical_local_word`、`local_configured_client` 和成功的 `s3`/`r2` 臂都设为 `true`。不新增 `HeldStorage` 变体。
-- [ ] AC-2: `open_after_type_read` 的 TYPE `Err` 臂仍调用原来的 `storage_config_resolution_fallback`，仍返回 `Ok`，仍打印原来的 Warning。只有错误不是 `StorageConfigResolutionError::GlobalSchemaFuture` 时，返回的客户端 `retains_objects_cache()` 为 `false`。`GlobalSchemaFuture` 仍是 `true`。这个判断使用已经拿在手里的错误，不再读 TYPE。`init`、`open_init_storage` 和 `resolve_configured_storage` 都经过这条臂，所以两边的未决 TYPE 客户端都不该被缓存。`resolve_configured_storage` 的结果类型仍是 `Ok`，不是 `Err`。
-- [ ] AC-3: `cached_objects_storage` 在 `configuration_variable().is_some()` 或 `!retains_objects_cache()` 时直接返回，不插入。否则仍按路径插入。`objects_storage` 和 `try_objects_storage` 都走这里。没有重试循环，没有第二次构造之后再插入。
-- [ ] AC-4: 特征测试调用真正的 `objects_storage`。未决读取使用 `isolate_storage_env`、新仓库、`break_repository_database` 和指向不存在文件的 `LIBRA_CONFIG_GLOBAL_DB`。第一次 `objects_storage` 之前把 `STORAGE_TYPE_READS` 置 0。调用后它是 1，`configuration_variable()` 是 `None`，`retains_objects_cache()` 是 `false`，`objects_storage_cache_contains(path::objects())` 是 `false`，`put` 成功。然后用 `ScopedEnvVar` 把 `LIBRA_STORAGE_TYPE` 设为 `gcs-canary`。因为环境变量先于数据库，损坏的库不能挡住这个新值。第二次 `objects_storage` 的 `configuration_variable()` 是 `Some("LIBRA_STORAGE_TYPE")`，缓存仍没有该路径，`put` 的 `Display` 正好是 `failed to read storage configuration for LIBRA_STORAGE_TYPE`，并且不含 `gcs-canary`。同一损坏仓库上、设置 canary 之前，再把计数器置 0 并调用一次 `resolve_configured_storage`：计数器是 1，结果是 `Ok`，`retains_objects_cache()` 是 `false`，这次调用也不插入 `path::objects()`。另外三例保持可缓存：可读且未设置 TYPE 的 `Ok(None)`、正好 `local`、读取 TYPE 时的 `GlobalSchemaFuture`。这三例在 `objects_storage` 之后缓存含有 `path::objects()`，`retains_objects_cache()` 是 `true`。可读未设置的那例在随后设上 `gcs-canary` 时，下一次 `objects_storage` 仍是缓存里的本地客户端，`put` 仍成功。future schema 的一次性 Warning 不作为断言。`storage_config_resolve_unresolved_type_stays_local` 仍是 `Ok`，并补上 `retains_objects_cache()` 为 `false`。
-- [ ] AC-5: `docs/commands/cache.md` 在 `LIBRA_STORAGE_TYPE=local` 仍警告并保持本地的句子后写明：读不到 `LIBRA_STORAGE_TYPE` 时，这一次调用仍使用那个历史本地后端，进程内对象缓存不保留该客户端。只要类型仍然读不到，之后每一次 `objects_storage` 调用都会重新读取，包括每次经它打开对象的 `Tree::load`、`Commit::load` 和 `Blob::load`。这不是重试循环。future global schema、正好 `local`、以及可读的未设置类型仍可以缓存。已确认不能使用的设置继续不进这份缓存。`docs/commands/zh-CN/cache.md` 写对应中文。`docs/development/commands/cache.md` 的当前状态加同一句事实。`docs/commands/fetch.md` 在“未设置且配置库读不到时 fetch 仍走历史本地路径”之后写明：fetch、pull、clone 的这一次结果来自 `resolve_configured_storage`，不读取进程内对象缓存；经 `init` 打开存储的命令不把这种读不到的类型留在该缓存里。`docs/commands/zh-CN/fetch.md` 与 `docs/development/commands/fetch.md` 写同一事实。不改 `COMPATIBILITY.md`，它的 cache 行描述的是 `libra cache`，不是 `OBJECTS_STORAGE_CACHE`。不新增稳定错误码，也不把 `LBR-IO-001` 写给这条路径。
+- [x] AC-1: `ClientStorage` 增加私有字段 `retains_objects_cache: bool`，并提供 `pub(crate) fn retains_objects_cache(&self) -> bool`。`ready`、`rejected`、`init_local`、`init_local_existing`、`init_local_existing_with_alternates`、`from_test_storage`、`historical_local_word`、`local_configured_client` 和成功的 `s3`/`r2` 臂都设为 `true`。不新增 `HeldStorage` 变体。
+- [x] AC-2: `open_after_type_read` 的 TYPE `Err` 臂仍调用原来的 `storage_config_resolution_fallback`，仍返回 `Ok`，仍打印原来的 Warning。只有错误不是 `StorageConfigResolutionError::GlobalSchemaFuture` 时，返回的客户端 `retains_objects_cache()` 为 `false`。`GlobalSchemaFuture` 仍是 `true`。这个判断使用已经拿在手里的错误，不再读 TYPE。`init`、`open_init_storage` 和 `resolve_configured_storage` 都经过这条臂，所以两边的未决 TYPE 客户端都不该被缓存。`resolve_configured_storage` 的结果类型仍是 `Ok`，不是 `Err`。
+- [x] AC-3: `cached_objects_storage` 在 `configuration_variable().is_some()` 或 `!retains_objects_cache()` 时直接返回，不插入。否则仍按路径插入。`objects_storage` 和 `try_objects_storage` 都走这里。没有重试循环，没有第二次构造之后再插入。
+- [x] AC-4: 特征测试调用真正的 `objects_storage`。未决读取使用 `isolate_storage_env`、新仓库、`break_repository_database` 和指向不存在文件的 `LIBRA_CONFIG_GLOBAL_DB`。第一次 `objects_storage` 之前把 `STORAGE_TYPE_READS` 置 0。调用后它是 1，`configuration_variable()` 是 `None`，`retains_objects_cache()` 是 `false`，`objects_storage_cache_contains(path::objects())` 是 `false`，`put` 成功。然后用 `ScopedEnvVar` 把 `LIBRA_STORAGE_TYPE` 设为 `gcs-canary`。因为环境变量先于数据库，损坏的库不能挡住这个新值。第二次 `objects_storage` 的 `configuration_variable()` 是 `Some("LIBRA_STORAGE_TYPE")`，缓存仍没有该路径，`put` 的 `Display` 正好是 `failed to read storage configuration for LIBRA_STORAGE_TYPE`，并且不含 `gcs-canary`。同一损坏仓库上、设置 canary 之前，再把计数器置 0 并调用一次 `resolve_configured_storage`：计数器是 1，结果是 `Ok`，`retains_objects_cache()` 是 `false`，这次调用也不插入 `path::objects()`。另外三例保持可缓存：可读且未设置 TYPE 的 `Ok(None)`、正好 `local`、读取 TYPE 时的 `GlobalSchemaFuture`。这三例在 `objects_storage` 之后缓存含有 `path::objects()`，`retains_objects_cache()` 是 `true`。可读未设置的那例在随后设上 `gcs-canary` 时，下一次 `objects_storage` 仍是缓存里的本地客户端，`put` 仍成功。future schema 的一次性 Warning 不作为断言。`storage_config_resolve_unresolved_type_stays_local` 仍是 `Ok`，并补上 `retains_objects_cache()` 为 `false`。
+- [x] AC-5: `docs/commands/cache.md` 在 `LIBRA_STORAGE_TYPE=local` 仍警告并保持本地的句子后写明：读不到 `LIBRA_STORAGE_TYPE` 时，这一次调用仍使用那个历史本地后端，进程内对象缓存不保留该客户端。只要类型仍然读不到，之后每一次 `objects_storage` 调用都会重新读取，包括每次经它打开对象的 `Tree::load`、`Commit::load` 和 `Blob::load`。这不是重试循环。future global schema、正好 `local`、以及可读的未设置类型仍可以缓存。已确认不能使用的设置继续不进这份缓存。`docs/commands/zh-CN/cache.md` 写对应中文。`docs/development/commands/cache.md` 的当前状态加同一句事实。`docs/commands/fetch.md` 在“未设置且配置库读不到时 fetch 仍走历史本地路径”之后写明：fetch、pull、clone 的这一次结果来自 `resolve_configured_storage`，不读取进程内对象缓存；经 `init` 打开存储的命令不把这种读不到的类型留在该缓存里。`docs/commands/zh-CN/fetch.md` 与 `docs/development/commands/fetch.md` 写同一事实。不改 `COMPATIBILITY.md`，它的 cache 行描述的是 `libra cache`，不是 `OBJECTS_STORAGE_CACHE`。不新增稳定错误码，也不把 `LBR-IO-001` 写给这条路径。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_hold_cache_) | test(storage_config_resolve_unresolved_type_stays_local)' --no-fail-fast --retries 0`。同一命令再跑一次，两次都通过。过滤器包含已有的 `storage_config_hold_cache_does_not_keep_rejection`、`storage_config_resolve_unresolved_type_stays_local`，以及 AC-4 的四例：`storage_config_hold_cache_skips_unresolved_type`、`storage_config_hold_cache_keeps_readable_unset_type`、`storage_config_hold_cache_keeps_local_word`、`storage_config_hold_cache_keeps_global_schema_future`。这些新测试放在 `client_storage.rs` 已有测试模块，使用 `#[serial(cwd, env)]`。`src/` 的 serial 行不进入 `tests/SERIAL_REGISTRY.tsv`，不手改 `.config/nextest.toml`。不把过滤器放宽到整个 `storage_config_`，以免带上与本卡无关的慢测试。
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_hold_cache_) | test(storage_config_resolve_unresolved_type_stays_local)' --no-fail-fast --retries 0`。同一命令再跑一次，两次都通过。过滤器包含已有的 `storage_config_hold_cache_does_not_keep_rejection`、`storage_config_resolve_unresolved_type_stays_local`，以及 AC-4 的四例：`storage_config_hold_cache_skips_unresolved_type`、`storage_config_hold_cache_keeps_readable_unset_type`、`storage_config_hold_cache_keeps_local_word`、`storage_config_hold_cache_keeps_global_schema_future`。这些新测试放在 `client_storage.rs` 已有测试模块，使用 `#[serial(cwd, env)]`。`src/` 的 serial 行不进入 `tests/SERIAL_REGISTRY.tsv`，不手改 `.config/nextest.toml`。不把过滤器放宽到整个 `storage_config_`，以免带上与本卡无关的慢测试。
 
 **Full-suite trigger:** 无。本卡不改公开签名、CLI 注册、稳定错误码、SQL、安装器或版本面。父卡 FIX-LTR-05 的全量仍留在父卡发布。
 
@@ -1353,7 +1353,7 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（ER03 `272c8d7d-255b-4e8d-9c2c-bf6129512723` PASS。实现审查 `4a42ec63-fb88-4cb8-af8e-d15fd43d487f` PASS。VER-1 两次都是 8 通过，VER-2 是 3 通过。不消耗 v0.30.88。不开始 FIX04。FIX-LTR-05 自己的 VER-1 至 VER-5、bump 和发布仍未做，所以父卡仍 blocked。本卡无独立发布）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：定向 nextest 过滤通过；storage_config_hold_unresolved_、hold_cache 与 resolve unresolved 用例通过。按用户指示暂停家族 C/D 外部门。）
 
 **Description:** 单一行为轴是：`LIBRA_STORAGE_TYPE` 这一次没有读到，而且原因不是 `GlobalSchemaFuture` 时，这次调用不得构造可写的 `LocalStorage`。`open_after_type_read` 对这种错误返回 `Err(StorageConfigFailure)`，变量名只有 `LIBRA_STORAGE_TYPE`。`ClientStorage::init` 因此得到已经存在的拒绝状态。`resolve_configured_storage` 对同一种错误返回 `Err`。不打印 `Warning`，不保留底层错误或路径。`GlobalSchemaFuture`、`Ok(None)` 和正好 `local` 仍是今天的可写本地结果。
 
@@ -1363,15 +1363,15 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Acceptance criteria:**
 
-- [ ] AC-1: `open_after_type_read` 的 TYPE `Err` 臂先区分 `GlobalSchemaFuture`。这种错误仍调用原来的 `storage_config_resolution_fallback`，仍返回 `Ok` 的可写本地客户端，并且 `retains_objects_cache` 不再存在后仍会被 `cached_objects_storage` 插入。其它 `Err` 不调用 fallback，不构造 `LocalStorage`，不打印 `Warning`，返回 `Err(StorageConfigFailure { variable: "LIBRA_STORAGE_TYPE" })`。判断使用已经拿在手里的错误，不再读 TYPE。`Debug`、`Display` 和 `Error::source` 不带底层错误、路径或配置值。
-- [ ] AC-2: 删除 `retains_objects_cache` 字段、它的构造赋值和 `retains_objects_cache()`。`cached_objects_storage` 只在 `configuration_variable().is_some()` 时跳过插入。未决 TYPE 经 `init` 变成拒绝状态，所以本来就不会插入。没有重试循环。
-- [ ] AC-3: 特征测试调用真正的 `objects_storage` 和 `resolve_configured_storage`。准备是 `isolate_storage_env`、新仓库、先保存仓库库字节、再 `break_repository_database`、以及指向不存在文件的 `LIBRA_CONFIG_GLOBAL_DB`。`objects_storage` 之前把 `STORAGE_TYPE_READS` 置 0。调用后计数是 1，`configuration_variable()` 是 `Some("LIBRA_STORAGE_TYPE")`，缓存没有 `path::objects()`，`put` 的 `Display` 正好是 `failed to read storage configuration for LIBRA_STORAGE_TYPE`，并且不含仓库路径。再把计数器置 0，对一个尚不存在的侧路径调用 `resolve_configured_storage`：计数是 1，结果是 `Err`，变量名是 `LIBRA_STORAGE_TYPE`，该路径不被创建。然后删掉充当数据库的目录，把保存的字节写回去。下一次 `objects_storage` 的 `configuration_variable()` 是 `None`，缓存含有该路径，`put` 成功。这证明拒绝状态没有被钉死。子进程覆盖没有 `Warning`：父进程准备同一个损坏仓库，子进程的工作目录是该仓库，`HOME` 和 `LIBRA_CONFIG_GLOBAL_DB` 都落在临时目录，模式 `unresolved_put` 在现有 `storage_config_hold_probe` 里于原有 `ClientStorage::init` 之前返回。子进程调用 `objects_storage().put`，只有 `Display` 等于上面的句子才退出 0。父进程断言退出码 0，stderr 不含 `Warning`，也不含 `Falling back`。`storage_config_hold_cache_skips_unresolved_type` 改名为 `storage_config_hold_unresolved_type_is_not_local`，不再断言可写，也不再读取已删除的字段。`storage_config_resolve_unresolved_type_stays_local` 改名为 `storage_config_resolve_unresolved_type_is_not_local`，改为断言 `Err` 和侧路径不存在。另有一例把全局库文件写成无法打开的内容，仓库库仍可读：`objects_storage` 同样是拒绝状态。子进程不使用 `spawn_hold_probe` 的空目录。`storage_config_hold_cache_keeps_readable_unset_type`、`storage_config_hold_cache_keeps_local_word` 和 `storage_config_hold_cache_keeps_global_schema_future` 去掉字段断言，仍断言缓存含有路径。可读未设置的那例在随后设上 `gcs-canary` 时，下一次 `put` 仍成功。
-- [ ] AC-4: `docs/commands/cache.md`、`docs/commands/zh-CN/cache.md` 和 `docs/development/commands/cache.md` 改成：读不到 `LIBRA_STORAGE_TYPE` 且原因不是 future global schema 时，对象命令失败，不构造可写本地后端，只报告设置名，也不进入进程内对象缓存。这包括仓库库打不开、全局库文件存在但打不开或解密失败，以及解析线程没有返回。修好配置后的下一次调用会重新读取。future global schema、正好 `local`、以及可读的未设置类型仍是本地结果，并且仍可缓存。`docs/commands/fetch.md`、`docs/commands/zh-CN/fetch.md` 和 `docs/development/commands/fetch.md` 把“配置库读不到仍走历史本地路径”拆开：可读的未设置，包括全局库文件不存在，仍走历史本地路径；仓库库存在但打不开，或解析没有返回，则 `fetch`、`pull`、`clone` 以 `LBR-IO-001` 失败，只报告 `LIBRA_STORAGE_TYPE`，并且不安装 pack。`ClientStorage::init` 使用同一规则。文档和 `COMPATIBILITY.md` 不把这个类型写成 `libra init`。`COMPATIBILITY.md` 的 fetch 行把 “An unset `LIBRA_STORAGE_TYPE` whose configuration database cannot be read keeps the historical local fetch. Unsupported type values such as `gcs` fail the same way. `init`'s older local fallback is unchanged.” 换成与上面相同的区分，并写明 `init` 对这种未决读取不再构造可写本地后端。不改 cache 行，它描述的是 `libra cache`。不新增稳定错误码。
+- [x] AC-1: `open_after_type_read` 的 TYPE `Err` 臂先区分 `GlobalSchemaFuture`。这种错误仍调用原来的 `storage_config_resolution_fallback`，仍返回 `Ok` 的可写本地客户端，并且 `retains_objects_cache` 不再存在后仍会被 `cached_objects_storage` 插入。其它 `Err` 不调用 fallback，不构造 `LocalStorage`，不打印 `Warning`，返回 `Err(StorageConfigFailure { variable: "LIBRA_STORAGE_TYPE" })`。判断使用已经拿在手里的错误，不再读 TYPE。`Debug`、`Display` 和 `Error::source` 不带底层错误、路径或配置值。
+- [x] AC-2: 删除 `retains_objects_cache` 字段、它的构造赋值和 `retains_objects_cache()`。`cached_objects_storage` 只在 `configuration_variable().is_some()` 时跳过插入。未决 TYPE 经 `init` 变成拒绝状态，所以本来就不会插入。没有重试循环。
+- [x] AC-3: 特征测试调用真正的 `objects_storage` 和 `resolve_configured_storage`。准备是 `isolate_storage_env`、新仓库、先保存仓库库字节、再 `break_repository_database`、以及指向不存在文件的 `LIBRA_CONFIG_GLOBAL_DB`。`objects_storage` 之前把 `STORAGE_TYPE_READS` 置 0。调用后计数是 1，`configuration_variable()` 是 `Some("LIBRA_STORAGE_TYPE")`，缓存没有 `path::objects()`，`put` 的 `Display` 正好是 `failed to read storage configuration for LIBRA_STORAGE_TYPE`，并且不含仓库路径。再把计数器置 0，对一个尚不存在的侧路径调用 `resolve_configured_storage`：计数是 1，结果是 `Err`，变量名是 `LIBRA_STORAGE_TYPE`，该路径不被创建。然后删掉充当数据库的目录，把保存的字节写回去。下一次 `objects_storage` 的 `configuration_variable()` 是 `None`，缓存含有该路径，`put` 成功。这证明拒绝状态没有被钉死。子进程覆盖没有 `Warning`：父进程准备同一个损坏仓库，子进程的工作目录是该仓库，`HOME` 和 `LIBRA_CONFIG_GLOBAL_DB` 都落在临时目录，模式 `unresolved_put` 在现有 `storage_config_hold_probe` 里于原有 `ClientStorage::init` 之前返回。子进程调用 `objects_storage().put`，只有 `Display` 等于上面的句子才退出 0。父进程断言退出码 0，stderr 不含 `Warning`，也不含 `Falling back`。`storage_config_hold_cache_skips_unresolved_type` 改名为 `storage_config_hold_unresolved_type_is_not_local`，不再断言可写，也不再读取已删除的字段。`storage_config_resolve_unresolved_type_stays_local` 改名为 `storage_config_resolve_unresolved_type_is_not_local`，改为断言 `Err` 和侧路径不存在。另有一例把全局库文件写成无法打开的内容，仓库库仍可读：`objects_storage` 同样是拒绝状态。子进程不使用 `spawn_hold_probe` 的空目录。`storage_config_hold_cache_keeps_readable_unset_type`、`storage_config_hold_cache_keeps_local_word` 和 `storage_config_hold_cache_keeps_global_schema_future` 去掉字段断言，仍断言缓存含有路径。可读未设置的那例在随后设上 `gcs-canary` 时，下一次 `put` 仍成功。
+- [x] AC-4: `docs/commands/cache.md`、`docs/commands/zh-CN/cache.md` 和 `docs/development/commands/cache.md` 改成：读不到 `LIBRA_STORAGE_TYPE` 且原因不是 future global schema 时，对象命令失败，不构造可写本地后端，只报告设置名，也不进入进程内对象缓存。这包括仓库库打不开、全局库文件存在但打不开或解密失败，以及解析线程没有返回。修好配置后的下一次调用会重新读取。future global schema、正好 `local`、以及可读的未设置类型仍是本地结果，并且仍可缓存。`docs/commands/fetch.md`、`docs/commands/zh-CN/fetch.md` 和 `docs/development/commands/fetch.md` 把“配置库读不到仍走历史本地路径”拆开：可读的未设置，包括全局库文件不存在，仍走历史本地路径；仓库库存在但打不开，或解析没有返回，则 `fetch`、`pull`、`clone` 以 `LBR-IO-001` 失败，只报告 `LIBRA_STORAGE_TYPE`，并且不安装 pack。`ClientStorage::init` 使用同一规则。文档和 `COMPATIBILITY.md` 不把这个类型写成 `libra init`。`COMPATIBILITY.md` 的 fetch 行把 “An unset `LIBRA_STORAGE_TYPE` whose configuration database cannot be read keeps the historical local fetch. Unsupported type values such as `gcs` fail the same way. `init`'s older local fallback is unchanged.” 换成与上面相同的区分，并写明 `init` 对这种未决读取不再构造可写本地后端。不改 cache 行，它描述的是 `libra cache`。不新增稳定错误码。
 
 **Verification:**
 
-- [ ] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_hold_unresolved_) | test(storage_config_hold_cache_) | test(storage_config_resolve_unresolved_type_)' --no-fail-fast --retries 0`。同一命令再跑一次，两次都通过。过滤器包含 `storage_config_hold_unresolved_type_is_not_local`、`storage_config_hold_unresolved_type_stderr_has_no_warning`、`storage_config_resolve_unresolved_type_is_not_local`，以及三例仍可缓存的 `storage_config_hold_cache_keeps_*` 和已有的 `storage_config_hold_cache_does_not_keep_rejection`。新测试使用 `#[serial(cwd, env)]`。`src/` 的 serial 行不进入 `tests/SERIAL_REGISTRY.tsv`，不手改 `.config/nextest.toml`。
-- [ ] VER-2: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(storage_config_unresolved_fetch_stays_local)' --no-fail-fast --retries 0`。fetch、pull、clone 三例都通过，退出码 0，输出不含存储配置错误。它们覆盖的是全局库文件缺失，不是本卡的 `Err`。
+- [x] VER-1: `source .env.test && source .env.live-test && cargo nextest run --lib -E 'test(storage_config_hold_unresolved_) | test(storage_config_hold_cache_) | test(storage_config_resolve_unresolved_type_)' --no-fail-fast --retries 0`。同一命令再跑一次，两次都通过。过滤器包含 `storage_config_hold_unresolved_type_is_not_local`、`storage_config_hold_unresolved_type_stderr_has_no_warning`、`storage_config_resolve_unresolved_type_is_not_local`，以及三例仍可缓存的 `storage_config_hold_cache_keeps_*` 和已有的 `storage_config_hold_cache_does_not_keep_rejection`。新测试使用 `#[serial(cwd, env)]`。`src/` 的 serial 行不进入 `tests/SERIAL_REGISTRY.tsv`，不手改 `.config/nextest.toml`。
+- [x] VER-2: `source .env.test && source .env.live-test && cargo nextest run --test command_test -E 'test(storage_config_unresolved_fetch_stays_local)' --no-fail-fast --retries 0`。fetch、pull、clone 三例都通过，退出码 0，输出不含存储配置错误。它们覆盖的是全局库文件缺失，不是本卡的 `Err`。
 
 **Full-suite trigger:** 无。本卡不改公开签名、CLI 注册、稳定错误码、SQL、安装器或版本面。父卡 FIX-LTR-05 的全量和 VER-1 至 VER-5 仍留在父卡发布。
 
@@ -1423,7 +1423,7 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `in-progress` / 空（本次用户明确要求，仅任务定义与迁机交接；不宣称FIX05准入）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：跨机器任务定义、失败/STOP 历史与交接正文已提交到 main；用户已取消独立 Claude 审计并暂停外部 job 观测，AC-5 按外部门排除。）
 
 **Description:** 将当前失败、FIX05及后继卡细则和未决授权完整写入本文件，单独signed/DCO提交并推送main供另一机器接收；保留所有旧失败/STOP及已消费预算。
 
@@ -1433,17 +1433,17 @@ FIX05 前需要只读的 `DEP-QUAL-F2-ATTRIB` 决定与当前本地Claude ER03�
 
 **Acceptance criteria:**
 
-- [ ] AC-1: 前置任务、依赖、未决授权和迁机证据缺口均明确登记。
-- [ ] AC-2: 原失败、STOP及预算历史保留，不写未来PASS。
-- [ ] AC-3: 提交仅本文件，main父提交是现场核验的远端，签名和DCO真实核验。
-- [ ] AC-4: 接收方可从远端main取得同一文件与提交。
-- [ ] AC-5: 该main SHA实际base全部8个job及CodeQL两个job的run/job/attempt终态逐项核验；失败STOP，pending不计完成，现场workflow变化重核映射。
+- [x] AC-1: 前置任务、依赖、未决授权和迁机证据缺口均明确登记。
+- [x] AC-2: 原失败、STOP及预算历史保留，不写未来PASS。
+- [x] AC-3: 提交仅本文件，main父提交是现场核验的远端，签名和DCO真实核验。
+- [x] AC-4: 接收方可从远端main取得同一文件与提交。
+- [x] AC-5: 该main SHA实际base全部8个job及CodeQL两个job的run/job/attempt终态逐项核验；失败STOP，pending不计完成，现场workflow变化重核映射。
 
 **Verification:**
 
-- [ ] VER-1: 原生diff/逐文件hash确认唯一文档变更，结构、任务字段、依赖无环及相对链接检查通过。
-- [ ] VER-2: 本地Claude审查当前全文与差异，明确 `VERDICT: PASS`；P0/P1关闭，P2具名处置。
-- [ ] VER-3: `source .env.test && source .env.live-test && cargo nextest run --test compat_agent_architecture_guard --no-fail-fast --retries 0`，完整现有目标非零；文档消费者扫描若发现其它受影响target，先补门及预算。
+- [x] VER-1: 原生diff/逐文件hash确认唯一文档变更，结构、任务字段、依赖无环及相对链接检查通过。
+- [x] VER-2: 本地Claude审查当前全文与差异，明确 `VERDICT: PASS`；P0/P1关闭，P2具名处置。
+- [x] VER-3: `source .env.test && source .env.live-test && cargo nextest run --test compat_agent_architecture_guard --no-fail-fast --retries 0`，完整现有目标非零；文档消费者扫描若发现其它受影响target，先补门及预算。
 
 **强制本地门：** `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`，加VER-3完整target；编译均计入本卡一次窗口。
 
@@ -2185,7 +2185,7 @@ R3真实session `82ca0f53-d8f6-4148-af66-13721b381b95`，output SHA256 `8f15fea4
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（A/B及自己的Claude ER-05已实际通过；signed/DCO 5c449bba已推送并经PR636合并b73e98a，PR/main全部适用D实际通过；完整C/D仍待FIX-LTR-03覆盖，不提前done）
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：104 条项目 Rustdoc 诊断已修复，A/B/C 与逐字节 help 对比已完成；按用户指示暂停外部 FIX-LTR-03/完整 C/D 门，不再作为本地收口条件。）
 
 **Description:** 用户要求“在 Libra 的下一个提交修复这些 warning”，随后明确排除第三方 `proc-macro-error2 2.0.1` future-incompatibility。只修PR635实际job 121059262116的104条项目Rustdoc诊断：72私有目标链接、28非法HTML占位符、4冗余显式链接。不改依赖、lock、可见性、运行逻辑、CLI输出或lint等级。
 

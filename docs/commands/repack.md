@@ -59,8 +59,7 @@ carries `pack` (the new pack's name), `objects_packed`, `loose_removed`,
 
 This is a focused subset of Git's `git repack`. Libra writes one new pack per
 run via its shared writer, with `--window`/`--depth` delta tuning (and
-redundant-*pack* removal for `-a -d`); geometric repacking (`--geometric`),
-bitmap generation, and `.keep` handling are not implemented. See
+fully-covered old packs are removed by `-a -d`); geometric repacking (`--geometric`), bitmap generation, and `.keep` handling are not implemented. See
 [`COMPATIBILITY.md`](../../COMPATIBILITY.md).
 
 ## Examples

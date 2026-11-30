@@ -63,7 +63,7 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | | `[<start-point>]` | positional | Optional commit, tag, or branch used with `-b` / `-B` as the new branch tip |
 | | `--orphan` | `<name>` | Create an unborn orphan branch, preserve the index/worktree, and switch HEAD to it. A separate start-point is not supported. A dirty worktree is carried over untouched (Git never switches the tree for `--orphan`), so no clean-tree check is performed and `-f` is accepted but unneeded. |
 | `-d` | `--detach` | | Detach HEAD at the named commit even when it is a branch. With no target, detach at the current HEAD instead of showing the current branch (unborn HEAD is refused: `You are on a branch yet to be born`, `LBR-REPO-003`, exit 128) |
-| `-t` | `--track` | | Set up upstream tracking for the new `-b` / `-B` branch. A remote-tracking start point is tracked by default (DWIM); `--track` additionally tracks a local-branch start point, matching Git's explicit request. A start point that only names a tag or commit is not a valid tracking branch. A tracking error can occur after `-b` has created the branch or `-B` has reset and switched to it; those effects are not rolled back. |
+| `-t` | `--track` | | Set up upstream tracking for the new `-b` / `-B` branch. A remote-tracking start point is tracked by default (DWIM); `--track` additionally tracks a local-branch start point, matching Git's explicit request. A start point that only names a tag or commit is not a valid tracking branch. Remote-HEAD/tracking queries are resolved before creating the branch, and a later `-b`/`-B` failure removes the just-created branch when it is not the current HEAD. |
 | | `--ignore-other-worktrees` | | Accepted for CLI compatibility, but **does NOT** bypass Libra's other-worktree safety guard (intentionally-different from Git): Libra never allows the same shared branch checked out in two worktrees. It is a silent no-op in a single-worktree repo; against a real collision the checkout is still refused. |
 | | `--no-progress` | | Do not show a progress meter. Accepted as a no-op: Libra's checkout never renders a progress meter. |
 | | `--no-overlay` | | Do not check out paths in overlay mode (paths missing from the source are still removed). Accepted as a no-op: Libra's checkout is never in overlay mode, matching the Git default. (Git's `--overlay` is not implemented.) |
@@ -333,3 +333,7 @@ remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
 > `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
 > listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
 > `completions` run in that layout.
+
+`checkout -b <branch> A...B` (or `A...`, defaulting the right side to `HEAD`) uses the single best merge base as the new branch start; zero or multiple best merge bases fail with `LBR-CLI-003` without creating the branch or changing HEAD.
+
+Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.

@@ -268,3 +268,205 @@ fn test_cf_102_predicates() {
         assert_eq!(out.status.code(), Some(1));
     }
 }
+
+#[test]
+#[serial(cwd)]
+fn test_cf_100_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    for (legacy, sub) in [("sub.legacy", "sub.command")] {
+        for key in [legacy, sub] {
+            for value in ["one", "two"] {
+                assert_cli_success(
+                    &run_libra_command(&["config", "--add", key, value], repo.path()),
+                    "add",
+                );
+            }
+        }
+    }
+    let legacy = run_libra_command(&["config", "--unset", "sub.legacy", "^one$"], repo.path());
+    let sub = run_libra_command(
+        &["config", "unset", "sub.command", "--value=^one$"],
+        repo.path(),
+    );
+    assert_eq!(
+        legacy.status.code(),
+        sub.status.code(),
+        "patterned unset exit"
+    );
+    for key in ["sub.legacy", "sub.command"] {
+        let left = run_libra_command(&["config", "--get-all", key], repo.path());
+        assert_cli_success(&left, "remaining");
+        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "two");
+    }
+
+    for key in ["sub.legacy", "sub.command"] {
+        for value in ["a", "b"] {
+            assert_cli_success(
+                &run_libra_command(&["config", "--add", key, value], repo.path()),
+                "re-add",
+            );
+        }
+    }
+    let legacy_all = run_libra_command(&["config", "--unset-all", "sub.legacy"], repo.path());
+    let sub_all = run_libra_command(&["config", "unset", "--all", "sub.command"], repo.path());
+    assert_eq!(
+        legacy_all.status.code(),
+        sub_all.status.code(),
+        "unset-all exit"
+    );
+    for key in ["sub.legacy", "sub.command"] {
+        let gone = run_libra_command(&["config", "--get-all", key], repo.path());
+        assert_eq!(gone.status.code(), Some(1), "all values removed");
+    }
+
+    let legacy_missing = run_libra_command(&["config", "--unset", "missing.legacy"], repo.path());
+    let sub_missing = run_libra_command(&["config", "unset", "missing.command"], repo.path());
+    assert_eq!(
+        legacy_missing.status.code(),
+        sub_missing.status.code(),
+        "missing key exit"
+    );
+}
+
+#[test]
+#[serial(cwd)]
+fn test_cf_101_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    for (key, value) in [("list.one", "1"), ("list.two", "2")] {
+        assert_cli_success(
+            &run_libra_command(&["config", "--local", key, value], repo.path()),
+            "set",
+        );
+    }
+    for flag in ["--show-scope", "--show-origin", "--name-only"] {
+        let legacy = run_libra_command(&["config", "--local", "--list", flag], repo.path());
+        let sub = run_libra_command(&["config", "list", "--local", flag], repo.path());
+        assert_cli_success(&legacy, flag);
+        assert_cli_success(&sub, flag);
+        assert_eq!(legacy.stdout, sub.stdout, "{flag} parity");
+    }
+}
+
+#[test]
+#[serial(cwd)]
+fn test_cf_99_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "--local", "legacy.k", "one"],
+            repo.path(),
+        ),
+        "legacy all seed",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "--add", "legacy.k", "two"], repo.path()),
+        "legacy all add",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--replace-all", "legacy.k", "three"],
+            repo.path(),
+        ),
+        "legacy replace",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "--local", "sub.k", "one"], repo.path()),
+        "sub all seed",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "--local", "--append", "sub.k", "two"],
+            repo.path(),
+        ),
+        "append",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "--local", "--all", "sub.k", "three"],
+            repo.path(),
+        ),
+        "set all",
+    );
+    for key in ["legacy.k", "sub.k"] {
+        let values = run_libra_command(&["config", "--get-all", key], repo.path());
+        assert_eq!(
+            String::from_utf8_lossy(&values.stdout).trim(),
+            "three",
+            "{key}"
+        );
+    }
+
+    assert_cli_success(
+        &run_libra_command(&["config", "--add", "sub.k", "four"], repo.path()),
+        "add four",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "--local",
+                "--value=^three$",
+                "sub.k",
+                "five",
+            ],
+            repo.path(),
+        ),
+        "set value",
+    );
+    let values = run_libra_command(&["config", "--get-all", "sub.k"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&values.stdout).trim(), "five\nfour");
+
+    let ambiguous = run_libra_command(&["config", "set", "--local", "sub.k", "six"], repo.path());
+    assert_eq!(ambiguous.status.code(), Some(5), "multi set exits 5");
+    assert!(
+        String::from_utf8_lossy(&ambiguous.stderr)
+            .contains("Use --value=<pattern>, --append or --all"),
+        "hint: {}",
+        String::from_utf8_lossy(&ambiguous.stderr)
+    );
+}
+
+#[test]
+#[serial(cwd)]
+fn test_cf_103_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "parity.k", "v"], repo.path()),
+        "seed",
+    );
+    let legacy_get = run_libra_command(&["config", "--get", "parity.k"], repo.path());
+    let sub_get = run_libra_command(&["config", "get", "parity.k"], repo.path());
+    assert_eq!(legacy_get.status.code(), sub_get.status.code());
+    assert_eq!(legacy_get.stdout, sub_get.stdout);
+
+    let legacy_list = run_libra_command(&["config", "--local", "--list"], repo.path());
+    let sub_list = run_libra_command(&["config", "list", "--local"], repo.path());
+    assert_eq!(legacy_list.status.code(), sub_list.status.code());
+    assert_eq!(legacy_list.stdout, sub_list.stdout);
+
+    let legacy_set = run_libra_command(&["config", "--local", "parity.k", "v2"], repo.path());
+    let sub_set = run_libra_command(&["config", "set", "--local", "parity.k", "v2"], repo.path());
+    assert_eq!(legacy_set.status.code(), sub_set.status.code());
+    assert_eq!(legacy_set.stdout, sub_set.stdout);
+    assert_eq!(legacy_set.stderr, sub_set.stderr);
+
+    let legacy_unset = run_libra_command(&["config", "--unset", "parity.k"], repo.path());
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "parity.sub", "v"], repo.path()),
+        "seed sub",
+    );
+    let sub_unset = run_libra_command(&["config", "unset", "parity.sub"], repo.path());
+    assert_eq!(legacy_unset.status.code(), sub_unset.status.code());
+    let normalize = |text: &[u8]| String::from_utf8_lossy(text).replace("parity.k", "parity.sub");
+    assert_eq!(
+        normalize(&legacy_unset.stdout),
+        String::from_utf8_lossy(&sub_unset.stdout)
+    );
+}

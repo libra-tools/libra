@@ -5901,3 +5901,45 @@ fn cherry_pick_t3501_12_signoff_dash_tc0484() {
     assert_eq!(libra_file, git_file, "AC5 result file matches Git");
     assert_eq!(libra_file, "1\n", "AC5 base content preserved");
 }
+
+/// CS-18b AC6: a `commit --reset-author --no-edit` that concludes a stopped
+/// cherry-pick is allowed and applies the current author environment.
+#[test]
+fn cherry_pick_continue_commit_reset_author() {
+    let (repo, feat) = conflict_repo();
+    let p = repo.path();
+    assert_eq!(
+        run_libra_command(&["cherry-pick", &feat], p).status.code(),
+        Some(128),
+        "conflict"
+    );
+    fs::write(p.join("shared.txt"), "resolved\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "shared.txt"], p),
+        "add resolution",
+    );
+    let out = run_libra_command_with_env(
+        &[
+            "commit",
+            "--reset-author",
+            "--no-edit",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        p,
+        &[
+            ("GIT_AUTHOR_NAME", "Now Author"),
+            ("GIT_AUTHOR_EMAIL", "now@example.com"),
+            ("GIT_AUTHOR_DATE", "1700000000 +0200"),
+        ],
+    );
+    assert_cli_success(&out, "commit concludes cherry-pick with reset author");
+    let commit = run_libra_command(&["cat-file", "commit", "HEAD"], p);
+    assert_cli_success(&commit, "cat-file");
+    let body = String::from_utf8_lossy(&commit.stdout);
+    assert!(
+        body.lines()
+            .any(|line| line == "author Now Author <now@example.com> 1700000000 +0200"),
+        "author line missing: {body}"
+    );
+}

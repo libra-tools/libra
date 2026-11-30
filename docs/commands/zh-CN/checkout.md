@@ -56,7 +56,7 @@ libra checkout [<tree-ish>] [--] <pathspec>...
 | | `[<start-point>]` | 位置参数 | 与 `-b` / `-B` 搭配使用的可选提交、标签或分支，作为新分支 tip |
 | | `--orphan` | `<name>` | 创建 unborn orphan 分支，保留索引/工作树，并把 HEAD 切到该分支。不支持额外 start-point。工作树有本地修改时原样带过去（Git 的 `--orphan` 不会切换工作树，因此不做 clean 检查；`-f` 被接受但非必需）。 |
 | `-d` | `--detach` | | 即使目标是分支也在其提交处 detach HEAD。不给目标时在当前 HEAD 处分离，而不是显示当前分支（未诞生 HEAD 拒绝：`You are on a branch yet to be born`，`LBR-REPO-003`，退出码 128） |
-| `-t` | `--track` | | 为通过 `-b` / `-B` 创建的分支配置 upstream。远程跟踪 start-point 默认通过 DWIM 建立跟踪；显式 `--track` 也可跟踪本地分支 start-point。仅指向标签或 commit 的 start-point 不是有效的跟踪分支。跟踪配置报错前，`-b` 可能已创建分支，`-B` 可能已重置并切换到该分支；这些操作不会随报错自动回滚。 |
+| `-t` | `--track` | | 为通过 `-b` / `-B` 创建的分支配置 upstream。远程跟踪 start-point 默认通过 DWIM 建立跟踪；显式 `--track` 也可跟踪本地分支 start-point。仅指向标签或 commit 的 start-point 不是有效的跟踪分支。remote HEAD/tracking 查询在创建分支前完成；`-b`/`-B` 后续失败时，若刚创建的分支不是当前 HEAD 则会被删除。 |
 | | `--ignore-other-worktrees` | | 为 CLI 兼容而接受，但**不会**绕过 Libra 的 other-worktree 安全保护（有意与 Git 不同）：Libra 绝不允许同一共享分支在两个 worktree 同时 checkout。单 worktree 仓库中为静默 no-op；存在真实冲突时 checkout 仍被拒绝。 |
 | | `--no-progress` | | 不显示进度条。接受式 no-op：Libra 的 checkout 从不渲染进度条。 |
 | | `--no-overlay` | | 不以 overlay 模式检出路径（source 中缺失的路径仍会被移除）。接受式 no-op：Libra 的 checkout 从不处于 overlay 模式，已是 Git 默认。（Git 的 `--overlay` 未实现。） |
@@ -318,3 +318,7 @@ Git 肌肉记忆根深蒂固。使用 `git checkout` 多年的开发者会本能
 
 
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
+
+`checkout -b <branch> A...B`（或右侧省略的 `A...`，以 `HEAD` 补全）以唯一最佳 merge-base 为起点；零个或多个最佳 merge-base 时以 `LBR-CLI-003` 失败，且不创建分支、不改变 HEAD。
+
+operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。

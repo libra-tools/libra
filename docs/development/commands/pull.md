@@ -59,7 +59,7 @@ flowchart TD
 - 公开参数/子命令包括：`[<repository>]`、`[<refspec>]`、`-r, --rebase`、`--no-rebase`、`--allow-unrelated-histories`、`--ff-only`、`--ff`、`--no-ff`、`--depth <n>`、`--squash`、`--no-commit`、`--commit`、`--autostash`、`--no-progress`。`--depth` 不在 pull 层实现浅历史，而是原样透传给 fetch；本地 Libra upstream 的 fail-closed 行为在 fetch 层发生，失败后不进入集成阶段。`--autostash` 在 fetch 之后、整合（merge/rebase）之前 stash 已跟踪改动（`stash::autostash_push`，无改动时返回 false 不 stash），整合完成（成功或失败）后再 `stash::autostash_pop` 回；为此 `run_pull` 把整合结果捕获为 `integrate_result` 以便失败时也能先 pop 再传播错误。pop 失败映射为 `PullError::Autostash`，提示用 `libra stash pop` 恢复。`--no-progress` 把进度抑制转发给 fetch：`run_pull` 用 `fetch::apply_no_progress` 把传给 fetch 的 child output 的 `progress` 强制为 `ProgressMode::None`，从而抑制 fetch 的 “Receiving objects” 进度条，对齐 `git pull --no-progress`。`--no-rebase`（经 clap `overrides_with` 与 `-r`/`--rebase` 互为最后一个生效）选择 merge 路径并覆盖 `pull.rebase`；CLI 未指定 rebase/ff 行为时，`branch.<name>.rebase`、`pull.rebase` 与 `pull.ff` 按 local → global → system 级联参与合成有效选项；无效/空值在任何 fetch 或集成副作用前失败。
 - `--commit`：提交 merge 结果；与 `--no-commit` 互为 last-one-wins（命令行最后出现者生效），与 `--squash`/`--rebase` 冲突。它可与 `--ff`/`--no-ff`/`--ff-only` 组合且不自行覆盖快进策略；`--ff-only` 也可与 `--squash`/`--no-commit` 组合，对齐 Git 的参数表面。配置选中的 rebase 会在成功 JSON 中表现为 `data.rebase`，即使命令行没有 `--rebase`；有效 rebase 不读取 merge-only 的 `pull.ff`。
 - 无 upstream 的 `libra pull`：保留 `LBR-REPO-003` / exit 128，但 human stderr 使用 Git 风格 advisory block（无 `error:` 前缀），包含 `libra pull <remote> <branch>` 和 `libra branch --set-upstream-to=...`；当且仅当配置里只有一个 remote 时，set-upstream 示例使用该 remote 名，否则保留 `<remote>/<branch>` 占位。
-- 本地 upstream（`branch.<name>.remote=.`，由 HF-07 的 `branch -u` 写入）：在解析到跟踪配置后、查找 `remote.<name>` / 建立连接之前零写入拒绝，`LBR-CLI-003` / exit 129，文案指向 issues/480 HP-16（HF-30 / ADR-HF-08 第 4 条）。显式 `libra pull .` 仍报 `remote '.' not found`。Git 2.54 的 `pull` 可用，属有意差异（DEFER-08）。
+- 本地 upstream：`branch.<name>.remote=.` 上 `pull`/`pull --rebase` 直接整合本地分支（issues/480 HP-16 D1/D4）；显式 `libra pull . <branch>` 也合并当前仓库 ref。
 
 
 ## 还未实现的功能
@@ -363,3 +363,19 @@ See the user-facing `pull` page for the local-path Git `objectformat=sha256` rej
 **`clone --separate-git-dir` 指针布局（2026-11-20，CL-28）：** `.libra` 为 `gitdir:` 指针文件时，`src/cli.rs::command_preflight` 在分发前以 `LBR-UNSUPPORTED-001` 默认拒绝本命令，因此不会写错目录；放行名单与逐变体判定见 `docs/development/commands/_compatibility.md` 的「指针布局：命令放行清单」。
 
 - 2026-11-25（I997-01 / #997）：`pull <remote> refs/tags/<tag>:<branch>`（或短 tag `<tag>:<branch>`）先由 fetch 抓取 tag object 与 peeled commit 并写入 `<branch>`，再以该分支的 peeled commit 进入既有 ff/merge；冲突沿用既有 `LBR-CONFLICT-*`。回归：`pull_test::tag_refspec_ff_uses_peeled_commit`、`tag_refspec_conflict_keeps_existing_error_code`；`fetch_test`+`pull_test` 135/135。
+
+initial pull into an unborn branch records initial pull.
+
+merge and pull ff-only print git's diverging advice.
+
+`--rebase`/`--ff*` 可组合；解析优先级见命令文档，配置 `pull.ff=only` 优先于 `pull.rebase`。
+
+显式 `. <branch>` 的 rebase 上游直接解析为本地分支，不要求 branch.<name>.remote/merge。
+
+- 2026-11-25（issues/480 HP-11）：裸 `pull` 使用 `branch.<name>.merge` 时先去掉 `refs/heads/` 前缀再作为 fetch 的单分支与 tracking destination；远端空 advertisement 下的精确单分支请求返回 `couldn't find remote ref <name>`，不再静默 `Already up to date`。回归 `pull_test::test_pull_deleted_upstream_branch_diagnostic`、`test_pull_existing_branch_still_merges`。
+
+- 2026-11-25（issues/480 HP-28）：pull 的仓库参数与 fetch 共用解析：缺失路径失败零写入，已配置远端名优先于同名目录，本地 Libra 源可作为匿名路径。
+
+- 2026-11-29（issues/480 HP-10）：`--allow-unrelated-histories` 与 `--rebase` 组合时从根重放本地历史；与 `--ff-only` 组合时仍拒绝无关历史；结构化错误的 `hints` 含该旗标。回归 `pull_test::test_pull_unrelated_histories_matrix`、`test_pull_allow_unrelated_with_rebase_and_ff_only`。
+
+- 2026-11-29（issues/480 HP-12）：`pull --rebase --allow-unrelated-histories` 无共同祖先时从根重放；冲突停在 rebase，`rebase --abort` 恢复 pre-pull HEAD，解决后 `rebase --continue` 完成。回归 `pull_test::test_pull_rebase_unrelated_histories_conflict_abort_and_continue`。

@@ -54,7 +54,7 @@ pub struct RemoveArgs {
     #[clap(short, long)]
     pub force: bool,
     /// show what would be removed without actually removing
-    #[clap(long)]
+    #[clap(long, short = 'n')]
     pub dry_run: bool,
     /// Exit with a zero status even if no files matched.
     #[clap(long)]
@@ -154,15 +154,35 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         }
     };
 
+    if args.pathspec_from_file.is_some() && !args.pathspec.is_empty() {
+        return Err(CliError::command_usage(
+            "fatal: --pathspec-from-file and <pathspec> are mutually exclusive",
+        ));
+    }
+    if args.pathspec_file_nul && args.pathspec_from_file.is_none() {
+        return Err(CliError::command_usage(
+            "fatal: --pathspec-file-nul requires --pathspec-from-file",
+        ));
+    }
+
     // Build effective pathspec list
     let pathspecs: Vec<String> = if let Some(file) = &args.pathspec_from_file {
-        let data = match std::fs::read(file) {
-            Ok(d) => d,
-            Err(e) => {
-                return Err(CliError::fatal(format!(
-                    "cannot read pathspec file '{}': {}",
-                    file, e
-                )));
+        let data = if file == "-" {
+            let mut buffer = Vec::new();
+            use std::io::Read as _;
+            std::io::stdin()
+                .read_to_end(&mut buffer)
+                .map_err(|e| CliError::fatal(format!("cannot read pathspec from stdin: {e}")))?;
+            buffer
+        } else {
+            match std::fs::read(file) {
+                Ok(d) => d,
+                Err(e) => {
+                    return Err(CliError::fatal(format!(
+                        "cannot read pathspec file '{}': {}",
+                        file, e
+                    )));
+                }
             }
         };
 
@@ -217,7 +237,14 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
             .with_hint("use supported pathspec magic: top, exclude, icase, literal, glob")
     })?;
 
-    let tracked_files = index.tracked_files();
+    let mut unmerged_paths: std::collections::HashSet<String> = (1..=3)
+        .flat_map(|stage| index.tracked_entries(stage))
+        .map(|entry| entry.name.clone())
+        .collect();
+    let mut tracked_files = index.tracked_files();
+    tracked_files.extend(unmerged_paths.iter().map(std::path::PathBuf::from));
+    tracked_files.sort();
+    tracked_files.dedup();
     if let Some(unmatched) = compiled.unmatched_positive(&tracked_files)
         && !args.ignore_unmatch
     {
@@ -259,15 +286,24 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
                 return Err(CliError::from(err));
             }
         };
-        let changes_committed = match changes_to_be_committed_safe().await {
+        let mut changes_committed = match changes_to_be_committed_safe().await {
             Ok(c) => c.polymerization(),
             Err(err) => {
                 return Err(CliError::from(err));
             }
         };
+        let mut changes_staged = changes_staged;
+        changes_staged
+            .retain(|path| !unmerged_paths.contains(&path.to_string_lossy().into_owned()));
+        changes_committed
+            .retain(|path| !unmerged_paths.contains(&path.to_string_lossy().into_owned()));
         // Check for both
         let mut buf = Vec::new();
         for path_str in remove_list.iter() {
+            if unmerged_paths.contains(path_str) {
+                // Git skips local-modification checks for unmerged paths.
+                continue;
+            }
             // WT-07 (ADR-WT-05): `git rm --cached <intent-to-add>` succeeds —
             // the empty-blob entry is only a placeholder, so there is no
             // staged content to protect. A worktree `rm` (no --cached) is the
@@ -380,13 +416,18 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
 
     for path_str in remove_list.iter() {
         if !args.dry_run {
-            index.remove(path_str, 0);
+            for stage in 0..=3 {
+                index.remove(path_str, stage);
+            }
+            unmerged_paths.remove(path_str);
         }
     }
     if !args.cached && !args.dry_run {
         for path_str in &remove_list {
             let path = workdir.join(path_str);
-            if let Err(e) = fs::remove_file(&path).await {
+            if let Err(e) = fs::remove_file(&path).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
                 return Err(CliError::failure(format!(
                     "failed to remove file '{}': {}",
                     path_str, e
@@ -425,10 +466,50 @@ fn render_remove_output(result: &RemoveOutput, output: &OutputConfig) -> CliResu
     if output.quiet {
         return Ok(());
     }
+    use std::io::Write as _;
+    let stdout = std::io::stdout();
+    let mut writer = stdout.lock();
     for path in &result.paths {
-        println!("rm '{}'", path.path.bright_yellow());
+        if let Err(error) = writeln!(writer, "rm '{}'", path.path.bright_yellow()) {
+            if error.kind() == std::io::ErrorKind::BrokenPipe {
+                return handle_broken_pipe();
+            }
+            return Err(CliError::fatal(format!(
+                "failed to write rm output: {error}"
+            )));
+        }
     }
     Ok(())
+}
+
+fn handle_broken_pipe() -> CliResult<()> {
+    #[cfg(unix)]
+    {
+        // Remove's stdout contract follows Git: a closed pipe terminates the
+        // process with SIGPIPE (shell status 141), unlike the generic
+        // BrokenPipe→0 renderer used by other commands.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            libc::raise(libc::SIGPIPE);
+        }
+        Err(CliError::silent_exit(broken_pipe_exit_code()))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(CliError::fatal("failed to write rm output: broken pipe")
+            .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed))
+    }
+}
+
+const fn broken_pipe_exit_code() -> i32 {
+    #[cfg(unix)]
+    {
+        128 + libc::SIGPIPE
+    }
+    #[cfg(not(unix))]
+    {
+        1
+    }
 }
 
 fn matched_directory_prefixes(pathspecs: &PathspecSet, workdir: &std::path::Path) -> Vec<PathBuf> {
@@ -450,4 +531,17 @@ fn plain_directory_prefixes_for_removal(
         .filter(|path| path != std::path::Path::new(".") && !path.as_os_str().is_empty())
         .filter(|path| workdir.join(path).is_dir())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::broken_pipe_exit_code;
+
+    #[test]
+    fn broken_pipe_policy_by_platform() {
+        #[cfg(unix)]
+        assert_eq!(broken_pipe_exit_code(), 141);
+        #[cfg(not(unix))]
+        assert_eq!(broken_pipe_exit_code(), 1);
+    }
 }

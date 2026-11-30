@@ -55,6 +55,32 @@ pub const ROOT_DIR: &str = ".libra";
 /// The Git metadata directory. Like Git, Libra always force-ignores any `.git`
 /// directory in the worktree so a nested Git repository is never surfaced as
 /// untracked or staged, and it cannot be un-ignored via `.libraignore`.
+/// Process-wide Git `--bare` context for this invocation. It never writes
+/// `core.bare`; code paths that need a worktree consult it explicitly.
+static GLOBAL_BARE_CONTEXT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_global_bare_context(active: bool) {
+    GLOBAL_BARE_CONTEXT.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn global_bare_context_active() -> bool {
+    GLOBAL_BARE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static GLOBAL_GIT_DIR_OVERRIDE: std::sync::OnceLock<std::path::PathBuf> =
+    std::sync::OnceLock::new();
+static GLOBAL_WORK_TREE_OVERRIDE: std::sync::OnceLock<std::path::PathBuf> =
+    std::sync::OnceLock::new();
+
+pub fn set_global_git_dir_override(path: std::path::PathBuf) {
+    let _ = GLOBAL_GIT_DIR_OVERRIDE.set(path);
+}
+
+pub fn set_global_work_tree_override(path: std::path::PathBuf) {
+    let _ = GLOBAL_WORK_TREE_OVERRIDE.set(path);
+}
+
 pub const GIT_DIR: &str = ".git";
 const LIBRAIGNORE_FILE: &str = ".libraignore";
 const GITIGNORE_FILE: &str = ".gitignore";
@@ -218,7 +244,7 @@ fn is_valid_storage_dir(path: &Path) -> bool {
     if is_global_libra_home(path) {
         return false;
     }
-    if path.join(DATABASE).exists() {
+    if path.join(DATABASE).exists() || crate::storage::runtime::has_redb_storage_markers(path) {
         return true;
     }
     // lore.md 2.1: a linked worktree's `.libra` holds only `commondir` +
@@ -495,7 +521,7 @@ fn is_terminal_common_storage(path: &Path) -> bool {
     ) {
         return false;
     }
-    if path.join(DATABASE).exists() {
+    if path.join(DATABASE).exists() || crate::storage::runtime::has_redb_storage_markers(path) {
         return true;
     }
     ["objects", "info/exclude", "hooks"]
@@ -728,6 +754,14 @@ fn try_get_paths_full_with_storage_lookup(
     path: Option<PathBuf>,
     explicit_storage_lookup: bool,
 ) -> Result<(PathBuf, PathBuf, PathBuf), io::Error> {
+    if let Some(git_dir) = GLOBAL_GIT_DIR_OVERRIDE.get() {
+        let work_tree = GLOBAL_WORK_TREE_OVERRIDE
+            .get()
+            .cloned()
+            .or_else(|| git_dir.parent().map(std::path::Path::to_path_buf))
+            .ok_or_else(|| io::Error::other("git-dir has no parent for a work tree"))?;
+        return Ok((git_dir.clone(), work_tree, git_dir.clone()));
+    }
     let mut path = path.unwrap_or_else(cur_dir);
     if !path.is_absolute() {
         path = env::current_dir()?.join(path);
@@ -812,9 +846,13 @@ fn try_get_paths_full_with_storage_lookup(
             ));
         }
         let standard_repo = path.join(ROOT_DIR);
-        if standard_repo.join(DATABASE).exists() && is_global_libra_home(&standard_repo) {
+        let standard_has_db = standard_repo.join(DATABASE).exists()
+            || crate::storage::runtime::has_redb_storage_markers(&standard_repo);
+        let path_has_db = path.join(DATABASE).exists()
+            || crate::storage::runtime::has_redb_storage_markers(&path);
+        if standard_has_db && is_global_libra_home(&standard_repo) {
             skipped_home = Some(standard_repo.clone());
-        } else if path.join(DATABASE).exists() && is_global_libra_home(&path) {
+        } else if path_has_db && is_global_libra_home(&path) {
             skipped_home = Some(path.clone());
         }
         if standard_repo.is_dir() && is_valid_storage_dir(&standard_repo) {
@@ -836,7 +874,8 @@ fn try_get_paths_full_with_storage_lookup(
             return Ok((common, path.clone(), gitdir));
         }
 
-        if path.join(DATABASE).exists()
+        if (path.join(DATABASE).exists()
+            || crate::storage::runtime::has_redb_storage_markers(&path))
             && path.join("objects").exists()
             && !is_global_libra_home(&path)
         {
@@ -1820,7 +1859,16 @@ pub fn workdir_to_current<P>(path: P) -> PathBuf
 where
     P: AsRef<Path>,
 {
-    workdir_to_relative(path, cur_dir())
+    let workdir = working_dir();
+    let cwd = cur_dir();
+    let base = if cwd.starts_with(&workdir) {
+        cwd
+    } else {
+        // An explicit `--work-tree` may be outside the process cwd; paths are
+        // then displayed relative to that work tree, not through `../`.
+        workdir
+    };
+    workdir_to_relative(path, base)
 }
 
 /// List all files in the given dir and its sub_dir, except `.libra`
@@ -2337,15 +2385,12 @@ async fn resolve_remote_head_atom_typed(
     remote: &str,
     display_name: &str,
 ) -> Result<Option<ResolvedAtom>, CommitBaseError> {
-    let db = get_db_conn_instance().await;
-    let head = Head::remote_current_result_with_conn(&db, remote)
-        .await
-        .map_err(|error| {
-            CommitBaseError::from_branch_store_error(
-                format!("failed to resolve remote HEAD for '{display_name}' on remote '{remote}'"),
-                error,
-            )
-        })?;
+    let head = Head::remote_current_result(remote).await.map_err(|error| {
+        CommitBaseError::from_branch_store_error(
+            format!("failed to resolve remote HEAD for '{display_name}' on remote '{remote}'"),
+            error,
+        )
+    })?;
     let (object_id, reflog_ref) = match head {
         Some(Head::Branch(branch_name)) => {
             let full_ref = format!("refs/remotes/{remote}/{branch_name}");
@@ -2795,12 +2840,36 @@ async fn resolve_reflog_selector_typed(
     index: usize,
     display_name: &str,
 ) -> Result<ObjectHash, CommitBaseError> {
-    let db = get_db_conn_instance().await;
-    let entries = Reflog::find_all(&db, ref_name).await.map_err(|error| {
+    let entries = match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
         CommitBaseError::ReadFailure(format!(
-            "failed to read reflog '{ref_name}' while resolving '{display_name}': {error}"
+            "failed to detect repository backend while resolving '{display_name}': {error}"
         ))
-    })?;
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|error| {
+                    CommitBaseError::ReadFailure(format!(
+                        "failed to open reflog store while resolving '{display_name}': {error}"
+                    ))
+                })?;
+            Reflog::find_all_with_store(&*store, ref_name)
+                .await
+                .map_err(|error| {
+                    CommitBaseError::ReadFailure(format!(
+                        "failed to read reflog '{ref_name}' while resolving '{display_name}': {error}"
+                    ))
+                })?
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = get_db_conn_instance().await;
+            Reflog::find_all(&db, ref_name).await.map_err(|error| {
+                CommitBaseError::ReadFailure(format!(
+                    "failed to read reflog '{ref_name}' while resolving '{display_name}': {error}"
+                ))
+            })?
+        }
+    };
     let entry = entries.get(index).ok_or_else(|| {
         CommitBaseError::InvalidReference(format!(
             "reflog entry '{ref_name}@{{{index}}}' does not exist"
@@ -3296,16 +3365,19 @@ pub async fn resolve_object_spec_typed(name: &str) -> Result<ObjectHash, CommitB
 pub async fn resolve_object_spec_with_auto_merge_typed(
     name: &str,
 ) -> Result<ObjectHash, CommitBaseError> {
-    let auto_merge = crate::internal::pseudo_ref::PseudoRef::AutoMerge.name();
-    let suffix = name.strip_prefix(auto_merge);
-    if let Some(suffix) = suffix.filter(|suffix| {
-        suffix.is_empty() || matches!(suffix.as_bytes().first(), Some(b'^' | b'~' | b':'))
-    }) {
+    for pseudo in [
+        crate::internal::pseudo_ref::PseudoRef::AutoMerge,
+        crate::internal::pseudo_ref::PseudoRef::MergeAutostash,
+    ] {
+        let spelling = pseudo.name();
+        let Some(suffix) = name.strip_prefix(spelling) else {
+            continue;
+        };
+        if !(suffix.is_empty() || matches!(suffix.as_bytes().first(), Some(b'^' | b'~' | b':'))) {
+            continue;
+        }
         let refs = crate::internal::pseudo_ref::WorktreePseudoRefs::for_request();
-        return match refs
-            .resolve(crate::internal::pseudo_ref::PseudoRef::AutoMerge)
-            .await
-        {
+        return match refs.resolve(pseudo).await {
             Ok(Some(value)) => {
                 let projected_spec = format!("{}{suffix}", value.oid);
                 resolve_object_spec_typed(&projected_spec).await
@@ -3334,6 +3406,21 @@ pub async fn resolve_tree_ish_with_auto_merge_typed(
 }
 
 pub async fn get_commit_base_typed(name: &str) -> Result<ObjectHash, CommitBaseError> {
+    if let Some((left, right)) = name.split_once("...") {
+        let left = if left.is_empty() { "HEAD" } else { left };
+        let right = if right.is_empty() { "HEAD" } else { right };
+        let a = Box::pin(get_commit_base_typed(left)).await?;
+        let b = Box::pin(get_commit_base_typed(right)).await?;
+        let bases = crate::internal::merge_base::merge_bases(&a, &b)
+            .map_err(|error| CommitBaseError::ReadFailure(error.to_string()))?;
+        return match bases.as_slice() {
+            [base] => Ok(*base),
+            _ => Err(CommitBaseError::InvalidReference(format!(
+                "symmetric difference '{name}' has {} best merge bases, expected exactly one",
+                bases.len()
+            ))),
+        };
+    }
     let object_id = resolve_object_spec_typed(name).await?;
     peel_object_to_type_typed(object_id, Some(ObjectType::Commit), name)
 }
@@ -6500,5 +6587,77 @@ mod test {
         );
         assert_eq!(candidates_json[1]["type"], "blob");
         assert_eq!(candidates_json[1]["abbrev"], "1f2ae0c");
+    }
+}
+
+#[cfg(all(test, feature = "storage-redb"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn redb_repo_discovery_and_home_rejection() {
+        let tmp = tempfile::tempdir().expect("tmp");
+
+        // 1. Standard non-bare redb repository (no libra.db).
+        let worktree = tmp.path().join("normal-repo");
+        let dot_libra = worktree.join(".libra");
+        let sub = worktree.join("nested/dir");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        let _paths = crate::storage::runtime::init_redb_repository_storage(&dot_libra)
+            .await
+            .expect("init normal redb");
+        assert!(!dot_libra.join("libra.db").exists());
+        assert!(is_valid_storage_dir(&dot_libra));
+        let found = try_get_storage_path(Some(sub.clone())).expect("discover normal redb");
+        assert_eq!(
+            std::fs::canonicalize(&found).unwrap_or(found),
+            std::fs::canonicalize(&dot_libra).unwrap_or(dot_libra.clone())
+        );
+
+        // 2. Bare redb repository (no libra.db).
+        let bare = tmp.path().join("bare-repo.libra");
+        std::fs::create_dir_all(bare.join("objects")).expect("mkdir bare objects");
+        std::fs::create_dir_all(bare.join("hooks")).expect("mkdir bare hooks");
+        let _bare_paths = crate::storage::runtime::init_redb_repository_storage(&bare)
+            .await
+            .expect("init bare redb");
+        assert!(!bare.join("libra.db").exists());
+        let (storage, workdir, gitdir) =
+            try_get_paths_full(Some(bare.join("objects"))).expect("discover bare redb");
+        let expected_bare = std::fs::canonicalize(&bare).unwrap_or(bare.clone());
+        assert_eq!(
+            std::fs::canonicalize(&storage).unwrap_or(storage),
+            expected_bare
+        );
+        assert_eq!(
+            std::fs::canonicalize(&workdir).unwrap_or(workdir),
+            expected_bare
+        );
+        assert_eq!(
+            std::fs::canonicalize(&gitdir).unwrap_or(gitdir),
+            expected_bare
+        );
+
+        // 3. $LIBRA_HOME containing storage-format.json or redb/ MUST still be rejected!
+        let fake_home = tmp.path().join("fake-home");
+        let home_libra = fake_home.join(".libra");
+        let outside_dir = fake_home.join("projects/uninit");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        let _home_paths = crate::storage::runtime::init_redb_repository_storage(&home_libra)
+            .await
+            .expect("init fake home redb");
+        let prev_home = std::env::var_os("LIBRA_HOME");
+        // SAFETY: test holds #[serial_test::serial(cwd, env)].
+        unsafe { std::env::set_var("LIBRA_HOME", &home_libra) };
+        let res = try_get_storage_path(Some(outside_dir));
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("LIBRA_HOME", v) },
+            None => unsafe { std::env::remove_var("LIBRA_HOME") },
+        }
+        assert!(
+            res.is_err(),
+            "$LIBRA_HOME with redb markers must never be adopted as a repository: {res:?}"
+        );
     }
 }

@@ -4,6 +4,7 @@
 
 use std::fs;
 
+use serial_test::serial;
 use tempfile::{TempDir, tempdir};
 
 use super::{
@@ -647,4 +648,230 @@ fn test_apply_three_way_matrix() {
     );
     let status = String::from_utf8_lossy(&p(&repo, &["status", "--short"]).stdout).into_owned();
     assert!(status.contains("MM a.txt"), "{status}");
+}
+
+#[test]
+#[serial(cwd)]
+fn apply_numstat_t4012() {
+    use std::fs;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    assert_cli_success(&run_libra_command(&["init", "--vault=false"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], root),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@t.io"], root),
+        "email",
+    );
+    for file in ["a", "b", "c", "d"] {
+        fs::write(root.join(file), format!("old-{file}\n")).unwrap();
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "a", "b", "c", "d"], root),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init"], root),
+        "commit",
+    );
+    fs::write(root.join("a"), "new-a\n").unwrap();
+    fs::write(root.join("b"), b"\0\x01binary-new\0").unwrap();
+    fs::write(root.join("c"), "new-c\n").unwrap();
+    fs::write(root.join("d"), b"\0\x02binary-new\0").unwrap();
+    let diff = run_libra_command(&["diff", "--binary"], root);
+    assert_cli_success(&diff, "diff --binary");
+    let before = run_libra_command(&["status", "--porcelain"], root);
+    let numstat = run_libra_command_with_stdin(
+        &["apply", "--numstat"],
+        root,
+        &String::from_utf8_lossy(&diff.stdout),
+    );
+    assert_cli_success(&numstat, "apply --numstat");
+    assert_eq!(
+        String::from_utf8_lossy(&numstat.stdout),
+        "1\t1\ta\n-\t-\tb\n1\t1\tc\n-\t-\td\n"
+    );
+    let after = run_libra_command(&["status", "--porcelain"], root);
+    assert_eq!(before.stdout, after.stdout, "numstat must not apply");
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"new-a\n");
+
+    for file in ["a", "b", "c", "d"] {
+        fs::write(root.join(file), format!("old-{file}\n")).unwrap();
+    }
+    let apply = run_libra_command_with_stdin(
+        &["apply", "--numstat", "--apply"],
+        root,
+        &String::from_utf8_lossy(&diff.stdout),
+    );
+    assert_cli_success(&apply, "apply --numstat --apply");
+    assert!(
+        String::from_utf8_lossy(&apply.stdout).starts_with("1\t1\ta\n-\t-\tb\n"),
+        "{}",
+        String::from_utf8_lossy(&apply.stdout)
+    );
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"new-a\n");
+    assert_eq!(fs::read(root.join("b")).unwrap(), b"\0\x01binary-new\0");
+}
+
+#[test]
+#[serial(cwd)]
+fn apply_stat_summary_binary_stdin() {
+    use std::fs;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    assert_cli_success(&run_libra_command(&["init", "--vault=false"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], root),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@t.io"], root),
+        "email",
+    );
+    fs::write(root.join("a"), "old-a\nkeep-a\n").unwrap();
+    fs::write(root.join("b"), b"\0\x01old-b\0").unwrap();
+    fs::write(root.join("c"), "old-c\nkeep-c\n").unwrap();
+    fs::write(root.join("d"), b"\0\x02old-d\0").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a", "b", "c", "d"], root),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init"], root),
+        "commit",
+    );
+    fs::write(root.join("a"), "new-a\nkeep-a\n").unwrap();
+    fs::write(root.join("b"), b"\0\x01new-b\0").unwrap();
+    fs::write(root.join("c"), "new-c\nkeep-c\n").unwrap();
+    fs::write(root.join("d"), b"\0\x02new-d\0").unwrap();
+    let diff = run_libra_command(&["diff", "--binary"], root);
+    assert_cli_success(&diff, "diff --binary");
+    let before = run_libra_command(&["status", "--porcelain"], root);
+    let stat = run_libra_command_with_stdin(
+        &["apply", "--stat", "--summary"],
+        root,
+        &String::from_utf8_lossy(&diff.stdout),
+    );
+    assert_cli_success(&stat, "apply --stat --summary");
+    assert_eq!(
+        String::from_utf8_lossy(&stat.stdout),
+        " a |    2 +-\n b |  Bin\n c |    2 +-\n d |  Bin\n 4 files changed, 2 insertions(+), 2 deletions(-)\n"
+    );
+    let after = run_libra_command(&["status", "--porcelain"], root);
+    assert_eq!(before.stdout, after.stdout, "stat/summary must not apply");
+
+    fs::write(root.join("e"), "new-file\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-N", "e"], root), "intent add");
+    let new_diff = run_libra_command(&["diff", "--binary", "--", "e"], root);
+    assert_cli_success(&new_diff, "new file diff");
+    fs::remove_file(root.join("e")).unwrap();
+    let applied = run_libra_command_with_stdin(
+        &["apply", "--summary", "--apply"],
+        root,
+        &String::from_utf8_lossy(&new_diff.stdout),
+    );
+    assert_cli_success(&applied, "apply summary --apply");
+    assert_eq!(
+        String::from_utf8_lossy(&applied.stdout),
+        " create mode 100644 e\n"
+    );
+    assert_eq!(fs::read(root.join("e")).unwrap(), b"new-file\n");
+}
+
+#[test]
+#[serial(cwd)]
+fn apply_binary_flag_and_creation_roundtrip() {
+    use std::fs;
+
+    let source = tempdir().unwrap();
+    let source_root = source.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], source_root),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], source_root),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@t.io"], source_root),
+        "email",
+    );
+    let payload = b"\0\x01\x02binary-\xff-payload\0";
+    fs::write(source_root.join("binary"), payload).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "binary"], source_root), "add");
+    let patch = run_libra_command(&["diff", "--cached", "--binary"], source_root);
+    assert_cli_success(&patch, "diff --cached --binary");
+    let patch_text = String::from_utf8_lossy(&patch.stdout).to_string();
+    assert!(patch_text.contains("GIT binary patch"), "{patch_text}");
+
+    let target = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], target.path()),
+        "target init",
+    );
+    let applied = run_libra_command_with_stdin(&["apply", "--binary"], target.path(), &patch_text);
+    assert_cli_success(&applied, "apply --binary");
+    assert_eq!(fs::read(target.path().join("binary")).unwrap(), payload);
+
+    let target2 = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], target2.path()),
+        "target2 init",
+    );
+    let check_binary = run_libra_command_with_stdin(
+        &["apply", "--check", "--binary"],
+        target2.path(),
+        &patch_text,
+    );
+    assert_cli_success(&check_binary, "apply --check --binary");
+    let check_plain =
+        run_libra_command_with_stdin(&["apply", "--check"], target2.path(), &patch_text);
+    assert_cli_success(&check_plain, "apply --check");
+    assert_eq!(check_binary.stdout, check_plain.stdout);
+    assert_eq!(check_binary.stderr, check_plain.stderr);
+    assert!(!target2.path().join("binary").exists());
+}
+
+#[test]
+#[serial(cwd)]
+fn apply_full_index_binary_without_payload() {
+    use std::fs;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    assert_cli_success(&run_libra_command(&["init", "--vault=false"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], root),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@t.io"], root),
+        "email",
+    );
+    let post = b"\0\x01full-index-post\0";
+    fs::write(root.join("binary"), post).unwrap();
+    let stored = run_libra_command(&["hash-object", "-w", "binary"], root);
+    assert_cli_success(&stored, "hash post");
+    let post_oid = String::from_utf8_lossy(&stored.stdout).trim().to_string();
+    let pre = b"\0\x01full-index-pre\0";
+    fs::write(root.join("binary"), pre).unwrap();
+    let pre_hash = run_libra_command(&["hash-object", "binary"], root);
+    assert_cli_success(&pre_hash, "hash pre");
+    let pre_oid = String::from_utf8_lossy(&pre_hash.stdout).trim().to_string();
+    let patch = format!(
+        "diff --git a/binary b/binary\nindex {pre_oid}..{post_oid} 100644\nBinary files a/binary and b/binary differ\n"
+    );
+    let applied = run_libra_command_with_stdin(&["apply"], root, &patch);
+    assert_cli_success(&applied, "apply full index binary");
+    assert_eq!(fs::read(root.join("binary")).unwrap(), post);
+
+    fs::write(root.join("binary"), b"wrong preimage").unwrap();
+    let rejected = run_libra_command_with_stdin(&["apply"], root, &patch);
+    assert!(!rejected.status.success(), "mismatched preimage rejected");
+    assert_eq!(fs::read(root.join("binary")).unwrap(), b"wrong preimage");
 }

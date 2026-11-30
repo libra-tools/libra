@@ -5,7 +5,7 @@ use std::fs;
 use serial_test::serial;
 use tempfile::tempdir;
 
-use crate::command::{assert_cli_success, run_libra_command};
+use crate::command::{assert_cli_success, run_libra_command, run_libra_command_with_stdin};
 
 /// CF-13 (M-FILEW X1..X7): `--file` writes follow Git placement/quoting,
 /// replace atomically, and refuse vault/stdin writes.
@@ -280,4 +280,431 @@ fn test_cf_91_predicates() {
             "no write: {args:?}"
         );
     }
+}
+
+#[test]
+#[serial(cwd)]
+fn test_cf_82_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    let get = run_libra_command(
+        &["config", "--file", "missing.cfg", "--get", "a.b"],
+        repo.path(),
+    );
+    assert_eq!(get.status.code(), Some(1), "missing file get");
+    let list = run_libra_command(&["config", "--file", "missing.cfg", "--list"], repo.path());
+    assert_eq!(list.status.code(), Some(128), "missing file list");
+    assert!(
+        String::from_utf8_lossy(&list.stderr).contains("unable to read config file"),
+        "stderr: {}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_92_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], repo.path()),
+        "init",
+    );
+    let cfg = repo.path().join("upstream.cfg");
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "upstream.cfg", "core.editor", "vim"],
+            repo.path(),
+        ),
+        "create",
+    );
+    assert_eq!(
+        fs::read_to_string(&cfg).unwrap(),
+        "[core]\n\teditor = vim\n"
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "upstream.cfg", "core.editor", "nano"],
+            repo.path(),
+        ),
+        "update",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "--file",
+                "upstream.cfg",
+                "remote.origin.url",
+                "git://h/r",
+            ],
+            repo.path(),
+        ),
+        "subsection",
+    );
+    assert_eq!(
+        fs::read_to_string(&cfg).unwrap(),
+        "[core]\n\teditor = nano\n\n[remote \"origin\"]\n\turl = git://h/r\n"
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "upstream.cfg", "core.note", "a;b"],
+            repo.path(),
+        ),
+        "quote",
+    );
+    assert!(
+        fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("\tnote = \"a;b\"\n")
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "upstream.cfg", "--unset", "core.note"],
+            repo.path(),
+        ),
+        "unset",
+    );
+    assert!(!fs::read_to_string(&cfg).unwrap().contains("note"));
+}
+
+#[test]
+#[serial(cwd)]
+fn test_cf_81_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    let cfg = repo.path().join("order.cfg");
+    fs::write(&cfg, "[a]\n\tone = 1\n\ttwo = 2\n[b]\n\tthree = 3\n").unwrap();
+    let list = run_libra_command(&["config", "--file", "order.cfg", "--list"], repo.path());
+    assert_cli_success(&list, "list");
+    assert_eq!(
+        String::from_utf8_lossy(&list.stdout).trim(),
+        "a.one=1\na.two=2\nb.three=3"
+    );
+    let regexp = run_libra_command(
+        &["config", "--file", "order.cfg", "--get-regexp", "^[ab]\\."],
+        repo.path(),
+    );
+    assert_cli_success(&regexp, "regexp");
+    assert_eq!(
+        String::from_utf8_lossy(&regexp.stdout).trim(),
+        "a.one 1\na.two 2\nb.three 3"
+    );
+    let all = run_libra_command(
+        &["config", "--file", "order.cfg", "--get-all", "a.two"],
+        repo.path(),
+    );
+    assert_cli_success(&all, "get-all");
+    assert_eq!(String::from_utf8_lossy(&all.stdout).trim(), "2");
+    let patterned = run_libra_command(
+        &[
+            "config",
+            "--file",
+            "order.cfg",
+            "--get-regexp",
+            "^a\\.",
+            "2",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&patterned, "value pattern");
+    assert_eq!(String::from_utf8_lossy(&patterned.stdout).trim(), "a.two 2");
+}
+
+#[test]
+#[serial(cwd)]
+fn test_cf_83_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    fs::write(repo.path().join("cfg"), "[a]\nb = c\n").unwrap();
+    for args in [
+        vec!["config", "--file", "cfg", "--global", "--list"],
+        vec!["config", "--file", "cfg", "--blob", "HEAD:cfg", "--list"],
+    ] {
+        let out = run_libra_command(&args, repo.path());
+        assert_eq!(out.status.code(), Some(129), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("only one config file at a time"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+#[serial(cwd)]
+fn test_cf_90_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    let stdin = run_libra_command(&["config", "--file", "-", "a.b", "c"], repo.path());
+    assert_eq!(stdin.status.code(), Some(128));
+    assert!(String::from_utf8_lossy(&stdin.stderr).contains("writing to stdin is not supported"));
+    let blob = run_libra_command(&["config", "--blob", "HEAD:cfg", "a.b", "c"], repo.path());
+    assert_eq!(blob.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&blob.stderr).contains("writing config blobs is not supported")
+    );
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_85_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "user.name", "T"], repo.path()),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "user.email", "t@t.io"], repo.path()),
+        "email",
+    );
+    fs::write(repo.path().join("cfg"), "[blob]\n\tkey = value\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "cfg"], repo.path()), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "cfg"], repo.path()),
+        "commit",
+    );
+    let list = run_libra_command(&["config", "--blob", "HEAD:cfg", "--list"], repo.path());
+    assert_cli_success(&list, "blob list");
+    assert_eq!(
+        String::from_utf8_lossy(&list.stdout).trim(),
+        "blob.key=value"
+    );
+    let missing = run_libra_command(
+        &["config", "--blob", "HEAD:missing.cfg", "--list"],
+        repo.path(),
+    );
+    assert_eq!(missing.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("unable to resolve config blob"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_86_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "user.name", "T"], repo.path()),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "user.email", "t@t.io"], repo.path()),
+        "email",
+    );
+    fs::write(repo.path().join("cfg"), "[a]\n\tb = c\n").unwrap();
+    let file = run_libra_command(
+        &["config", "--file", "cfg", "--show-origin", "--list"],
+        repo.path(),
+    );
+    assert_cli_success(&file, "file origin");
+    assert_eq!(
+        String::from_utf8_lossy(&file.stdout).trim(),
+        "file:cfg\ta.b=c"
+    );
+    let file_scope = run_libra_command(
+        &["config", "--file", "cfg", "--show-scope", "--list"],
+        repo.path(),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&file_scope.stdout).trim(),
+        "command\ta.b=c"
+    );
+
+    let stdin = run_libra_command_with_stdin(
+        &["config", "--file", "-", "--show-origin", "--list"],
+        repo.path(),
+        "[a]\n\tb = c\n",
+    );
+    assert_cli_success(&stdin, "stdin origin");
+    assert_eq!(
+        String::from_utf8_lossy(&stdin.stdout).trim(),
+        "standard input:\ta.b=c"
+    );
+
+    assert_cli_success(&run_libra_command(&["add", "cfg"], repo.path()), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "cfg"], repo.path()),
+        "commit",
+    );
+    let blob = run_libra_command(
+        &["config", "--blob", "HEAD:cfg", "--show-origin", "--list"],
+        repo.path(),
+    );
+    assert_cli_success(&blob, "blob origin");
+    assert_eq!(
+        String::from_utf8_lossy(&blob.stdout).trim(),
+        "blob:HEAD:cfg\ta.b=c"
+    );
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_t1300_file_origin() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "user.name", "T"], repo.path()),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "user.email", "t@t.io"], repo.path()),
+        "email",
+    );
+    fs::write(repo.path().join("cfg"), "[a]\n\tb = c\n").unwrap();
+    let file = run_libra_command(
+        &["config", "--file", "cfg", "--show-origin", "--list"],
+        repo.path(),
+    );
+    assert!(String::from_utf8_lossy(&file.stdout).starts_with("file:cfg\ta.b=c"));
+    let stdin = run_libra_command_with_stdin(
+        &["config", "--file", "-", "--show-origin", "--list"],
+        repo.path(),
+        "[a]\n\tb = c\n",
+    );
+    assert!(String::from_utf8_lossy(&stdin.stdout).starts_with("standard input:\ta.b=c"));
+    assert_cli_success(&run_libra_command(&["add", "cfg"], repo.path()), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "cfg"], repo.path()),
+        "commit",
+    );
+    let blob = run_libra_command(
+        &["config", "--blob", "HEAD:cfg", "--show-origin", "--list"],
+        repo.path(),
+    );
+    assert!(String::from_utf8_lossy(&blob.stdout).starts_with("blob:HEAD:cfg\ta.b=c"));
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_file_include_not_followed() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    fs::write(repo.path().join("included.cfg"), "[inc]\n\tkey = secret\n").unwrap();
+    fs::write(
+        repo.path().join("cfg"),
+        "[a]\n\tb = c\n[include]\n\tpath = included.cfg\n",
+    )
+    .unwrap();
+    let list = run_libra_command(&["config", "--file", "cfg", "--list"], repo.path());
+    assert_cli_success(&list, "list");
+    let text = String::from_utf8_lossy(&list.stdout);
+    assert!(text.contains("a.b=c"), "{text}");
+    assert!(
+        !text.contains("inc.key"),
+        "include must not be followed: {text}"
+    );
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_87_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    fs::write(
+        repo.path().join("syntax.cfg"),
+        "[remote \"origin\"]\n\turl = git://h/r\n[section.sub]\n\tkey = value ; comment\n[CoRe]\n\tNaMe = V\n\tflag\n\tquoted = \"a\\nb\\t\\\"c\\\"\"\n\tcontinued = one\\\n\t\ttwo\n",
+    )
+    .unwrap();
+    let list = run_libra_command(&["config", "--file", "syntax.cfg", "--list"], repo.path());
+    assert_cli_success(&list, "list");
+    let text = String::from_utf8_lossy(&list.stdout);
+    assert!(text.contains("remote.origin.url=git://h/r"), "{text}");
+    assert!(text.contains("section.sub.key=value"), "{text}");
+    assert!(text.contains("core.name=V"), "{text}");
+    assert!(text.contains("core.flag=true"), "{text}");
+    assert!(text.contains("core.quoted=a\nb\t\"c\""), "{text}");
+    assert!(text.contains("core.continued=onetwo"), "{text}");
+    let quoted = run_libra_command(
+        &["config", "--file", "syntax.cfg", "--get", "core.quoted"],
+        repo.path(),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&quoted.stdout).trim(),
+        "a\nb\t\"c\""
+    );
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_88_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    let cfg = repo.path().join("mut.cfg");
+    fs::write(&cfg, "[a]\n\tone = 1\n\ttwo = 2\n[b]\n\tthree = 3\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "mut.cfg", "--unset", "a.two"],
+            repo.path(),
+        ),
+        "unset",
+    );
+    assert_eq!(
+        fs::read_to_string(&cfg).unwrap(),
+        "[a]\n\tone = 1\n[b]\n\tthree = 3\n"
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "mut.cfg", "--add", "a.multi", "1"],
+            repo.path(),
+        ),
+        "add1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "mut.cfg", "--add", "a.multi", "2"],
+            repo.path(),
+        ),
+        "add2",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "mut.cfg", "--unset-all", "a.multi"],
+            repo.path(),
+        ),
+        "unset-all",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "mut.cfg", "--add", "a.r", "1"],
+            repo.path(),
+        ),
+        "r1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "mut.cfg", "--add", "a.r", "2"],
+            repo.path(),
+        ),
+        "r2",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "mut.cfg", "--replace-all", "a.r", "9"],
+            repo.path(),
+        ),
+        "replace-all",
+    );
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert_eq!(text.matches("r = 9").count(), 1, "{text}");
+    assert!(!text.contains("r = 1") && !text.contains("r = 2"), "{text}");
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "mut.cfg", "--rename-section", "b", "c"],
+            repo.path(),
+        ),
+        "rename",
+    );
+    assert!(fs::read_to_string(&cfg).unwrap().contains("[c]"));
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--file", "mut.cfg", "--remove-section", "c"],
+            repo.path(),
+        ),
+        "remove",
+    );
+    assert!(!fs::read_to_string(&cfg).unwrap().contains("[c]"));
 }

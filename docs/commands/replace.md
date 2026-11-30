@@ -79,9 +79,9 @@ libra replace -d <old-commit>    # stop replacing it
 
 Differences and deferred features: replacements are stored as loose refs under
 `.libra/refs/replace/` rather than in the SQLite reference table, so `show-ref` /
-`for-each-ref` do not list them yet; `-l` prints object ids only (Git's default
-short format) and filters by whole-name `wildmatch`; `--format`, `--edit`,
-`--graft`, and `--convert-graft-file` are not implemented. Mode validation
+`for-each-ref` do not list them yet; `-l` supports `--format=short|medium|long`
+and whole-name `wildmatch`; `--graft`/`--edit`/`--convert-graft-file` are
+implemented, and graft targets/parents peel annotated tags to commits. Mode validation
 matches Git: `-d` with `-l`, `--format` without `-l`, `-f` outside a write
 mode, more than one `-l` pattern, and a create with anything other than exactly
 two positional arguments are all usage errors (`LBR-CLI-002`) rejected before

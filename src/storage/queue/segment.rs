@@ -8313,7 +8313,7 @@ mod non_unix_seg {
             next_seg: u32,
             _append_lock: &File,
             observer: &mut SegmentObserver,
-        ) -> StorageResult<(File, WindowsFileIdentity)> {
+        ) -> StorageResult<(File, WinFileIdentity)> {
             let seg_path = lane_dir.join(segment_log_file_name(next_seg));
             let (file, size, identity) = open_windows_file_nofollow(
                 &seg_path,

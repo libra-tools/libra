@@ -54,4 +54,4 @@ libra replace -d <old-commit>    # 停止替换
 | 删除 | `libra replace -d <o>` | `git replace -d <o>` |
 | 列出 | `libra replace -l` | `git replace -l` |
 
-差异与延后项：替换以松散 ref 存于 `.libra/refs/replace/` 而非 SQLite reference 表，故 `show-ref` / `for-each-ref` 暂不列出；`-l` 仅打印对象 id（Git 默认短格式）且按整名 `wildmatch` 过滤；`--format`、`--edit`、`--graft`、`--convert-graft-file` 未实现。
+差异与延后项：替换以松散 ref 存于 `.libra/refs/replace/` 而非 SQLite reference 表，故 `show-ref` / `for-each-ref` 暂不列出；`-l` 支持 `--format=short|medium|long` 且按整名 `wildmatch` 过滤；`--edit`、`--graft`、`--convert-graft-file` 已实现，graft 的目标/父提交会剥离 annotated tag 到 commit。

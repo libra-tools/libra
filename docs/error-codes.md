@@ -106,7 +106,7 @@ structured report is always present.
 | `128` | `LBR-CONFIG-001` | `config` | Required Global/System config has a future configuration schema or unsupported migration receipt | `pull`, `push`, `fetch`, `clone`, or `cloud` must not silently ignore unsupported defaults; `configuration_schema_versions` is role-scoped and known Repository receipts / valid configuration barriers are accepted |
 | `128` | `LBR-UPGRADE-001` | `config` | Reserved upgrade settings file (`{LIBRA_HOME}/upgrade/settings.json`) is unreadable or corrupt (unsupported `upgrade.*` config spellings are usage errors, `LBR-CLI-002`) | `libra config get --global upgrade.mode` on a hand-edited, non-JSON settings file |
 | `128` / `1` | `LBR-CONFLICT-001` | `conflict` | Unresolved conflict is present | merge/rebase conflict still unresolved; `revert` also uses it to refuse a staged index before writing (`your local changes would be overwritten by revert`); `cherry-pick` empty replay stop uses the command-level exit code 1 |
-| `128` | `LBR-CONFLICT-002` | `conflict` | Operation blocked to avoid overwriting state | non-fast-forward, destination exists, dirty worktree, an unsafe v2 restore target/lease/CAS state, or an ambiguous undo/redo/revert transition |
+| `128` / `1` / `2` | `LBR-CONFLICT-002` | `conflict` | Operation blocked to avoid overwriting state | merge/pull conflict exits **1**; a fast-forward dirty/untracked refusal exits **1** and a three-way dirty/untracked refusal exits **2**; other failures such as non-fast-forward or an unsafe state remain **128** |
 | `128` | `LBR-POLICY-001` | `conflict` | Branch policy (protect/archive metadata) blocked the ref update | `branch reset`, `branch -f`, or `update-ref` on a protected or archived branch |
 | `128` | `LBR-CASE-001` | `conflict` | Paths that differ only by case collide on a case-insensitive filesystem | `add`/`checkout`/`switch`/`mv` under `core.casehandling=error` |
 | `128` | `LBR-LAYER-001` | `conflict` | A layer overlay path collided with tracked content, or a layer path was staged | `layer apply` collision / `add` of a layer overlay path (lore.md 2.4) |
@@ -163,10 +163,11 @@ structured report is always present.
 | `frame` | `LBR-AGENT-038` | `internal` | Bridge mutation fence drifted — HEAD moved, or the index/worktree is dirty where the operation requires a clean one; refused **before** any write | `commit.create` with a stale `expected_head`, or `checkpoint.restore` against a dirty working tree |
 | `128` | `LBR-AGENT-039` | `internal` | Reserved historical outcome: a removed controlled-fix path was denied at a Code-runtime tool or sandbox approval gate; no patch was applied | former `review --fix` / `investigate fix` denial |
 | `128` | `LBR-AGENT-040` | `internal` | Reserved historical outcome: a removed controlled-fix path stopped without a clean patch or deterministic repair result | former invalid terminal response, later denial after a patch, or controlled-execution timeout |
-| `128` | `LBR-AGENT-046` | `internal` | Realtime capture queue is full: `ready/` plus `quarantine/` already hold 1024 files or 256 MiB, or `tmp/` already holds 64 in-flight files. The hook wrote no `ready/` file | many parallel agent hooks while the capture consumer is stopped; retry after `libra __capture-spool-drain` stores the queue |
-| `128` | `LBR-AGENT-047` | `internal` | `.libra/private/capture.db` stayed busy past the consumer's 30-second wait. Queued events stay in `ready/` for the next consumer | `libra __capture-spool-drain` while another process holds a long capture write transaction; also `libra agent doctor` when it cannot open the busy capture database |
-| `128` | `LBR-AGENT-048` | `internal` | `.libra/private/capture.db` was written by a newer Libra. Only the capture database is refused; queued events stay in `ready/` | `libra __capture-spool-drain` run by an older binary after a newer one migrated `capture.db`; also `libra agent doctor` from such a binary (a damaged `capture.db` is `LBR-IO-001` instead) |
-| `128` | `LBR-AGENT-049` | `internal` | Another process held the realtime capture queue lock (`capture-spool/capacity.lock`) for the hook's whole wait window (its remaining capture budget, at most 30 seconds). The hook wrote no `ready/` file | many hooks publishing at once on a slow filesystem; retry the hook |
+| `128` | `LBR-AGENT-046` | `internal` | Realtime capture queue is full: on Redb (official release default), `capture-queue/{priority,normal,quarantine}` hit the 256 MiB total cap or 256-segment rotation cap; on SQLite (including repositories rolled back via `libra-migrate --to sqlite`), `ready/` plus `quarantine/` already hold 1024 files or 256 MiB, or `tmp/` already holds 64 in-flight files. The hook wrote no queued entry | many parallel agent hooks while the capture consumer is stopped; retry after `libra __capture-queue-drain` (Redb) or `libra __capture-spool-drain` (SQLite) stores the queue |
+| `128` | `LBR-AGENT-047` | `internal` | Capture database (`.libra/private/capture.db` on SQLite or `.libra/private/capture.gen-*.redb` on Redb) stayed busy past the consumer's wait window. Queued events stay durable for the next consumer | `libra __capture-spool-drain` / `libra __capture-queue-drain` while another process holds a long capture write transaction; also `libra agent doctor` when it cannot open the busy capture database |
+| `128` | `LBR-AGENT-048` | `internal` | Capture database (`.libra/private/capture.db` on SQLite or `.libra/private/capture.gen-*.redb` on Redb) was written by a newer Libra. Only the capture database is refused; queued events stay durable | `libra __capture-spool-drain` / `libra __capture-queue-drain` run by an older binary after a newer one upgraded the capture database; also `libra agent doctor` from such a binary (a damaged database is `LBR-IO-001` instead) |
+| `128` | `LBR-AGENT-049` | `internal` | Another process held the realtime capture queue lock (`capture-spool/capacity.lock` on SQLite or `capture-queue/append.lock` on Redb) for the hook's whole wait window (its remaining capture budget, at most 30 seconds). The hook wrote no queued entry | many hooks publishing at once on a slow filesystem; retry the hook |
+| `diag` | `LBR-AGENT-050` | `internal` | Redb capture queue recovery isolated damaged uncommitted tail or orphan segment bytes into `.libra/private/capture-queue/quarantine/`; committed frames and DB highwaters remain intact | reported by `libra agent doctor` (human `Capture queue` line and JSON `capture_queue.redb_queue.quarantine_diagnostic_code`) when `quarantine/` holds one or more isolated artifacts after a producer crash |
 | `128` | `LBR-MEMORY-001` | `repo` | Memory projection is stale and refuses to answer (ADR-DM-10 fail-closed) | `libra memory status`/`list`/`show` after a commit/change advanced beyond the last rebuild; pass `--allow-stale` to read anyway |
 | `128` | `LBR-MEMORY-002` | `repo` | Requested memory episode id is absent from the current window projection | `libra memory show <id>` with an unknown episode id |
 | `9` | `LBR-WARN-001` | `warning` | Command completed with warnings | `--exit-code-on-warning` |
@@ -312,10 +313,11 @@ evidence on uncertainty. See [repair recovery](commands/config.md#confirmed-lega
 | `LBR-AGENT-038` | Bridge mutation fence drifted (HEAD moved or the index/worktree is dirty); refused before any write |
 | `LBR-AGENT-039` | Reserved historical controlled-fix approval denial; the removed `review --fix` / `investigate fix` paths no longer emit it |
 | `LBR-AGENT-040` | Reserved historical controlled-fix failure without a clean patch or deterministic repair result; the removed paths no longer emit it |
-| `LBR-AGENT-046` | Realtime capture queue is full; the hook did not queue its event |
-| `LBR-AGENT-047` | Capture database busy; queued events stay durable and are retried |
-| `LBR-AGENT-048` | Capture database schema is newer than this binary; only `capture.db` is refused |
-| `LBR-AGENT-049` | Realtime capture queue lock stayed busy for the hook's wait window; the hook did not queue its event |
+| `LBR-AGENT-046` | Realtime capture queue is full (SQLite `capture-spool/` or Redb `capture-queue/`); the hook did not queue its event |
+| `LBR-AGENT-047` | Capture database busy (`capture.db` or `capture.gen-*.redb`); queued events stay durable and are retried |
+| `LBR-AGENT-048` | Capture database schema is newer than this binary; only `capture.db` / `capture.gen-*.redb` is refused |
+| `LBR-AGENT-049` | Realtime capture queue lock (`capacity.lock` or `append.lock`) stayed busy for the hook's wait window; the hook did not queue its event |
+| `LBR-AGENT-050` | Redb capture queue recovery isolated damaged uncommitted tail/orphan bytes in `.libra/private/capture-queue/quarantine/` (surfaced by `libra agent doctor`) |
 
 ### Unsupported
 
@@ -724,3 +726,25 @@ RG-03 opaque reasoning export: `LBR-AGENT-013` refuses missing/blank authorizati
 pattern unset with no match exits 5.
 
 invalid get pattern exits 6.
+
+config file read exit-code exception.
+
+invalid unset pattern exits 6.
+
+config unrecognized type exit-code exception.
+
+get prints the last value matching the pattern.
+
+invalid key pattern exits 6.
+
+key without a section exits 1.
+
+missing key get-all exits 1.
+
+key without a section exits 1 or 2.
+
+config set exit-code exception.
+
+missing key unset exits 5.
+
+scoped regexp keeps upgrade.mode fail-closed only for global.

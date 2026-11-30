@@ -3975,3 +3975,147 @@ fn eol_consumer_commit_all_does_not_create_representation_only_commit(auto: bool
     );
     assert_ne!(i1062_ok(&repo, &["rev-parse", "HEAD"]), before);
 }
+
+#[test]
+fn commit_trailer_only_message_is_empty() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let trailer_only = p.join("trailer-only.txt");
+    fs::write(
+        &trailer_only,
+        "\n\nSigned-off-by: C O <co@example.com>\n  \n",
+    )
+    .unwrap();
+    let with_body = p.join("with-body.txt");
+    fs::write(
+        &with_body,
+        "subject\n\nSigned-off-by: C O <co@example.com>\n",
+    )
+    .unwrap();
+
+    fs::write(p.join("a.txt"), "one\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "stage one");
+    let empty = run_libra_command(
+        &[
+            "commit",
+            "-F",
+            trailer_only.to_str().unwrap(),
+            "--no-verify",
+        ],
+        p,
+    );
+    assert!(!empty.status.success(), "trailer-only message is empty");
+    assert!(
+        String::from_utf8_lossy(&empty.stderr).contains("LBR-REPO-003"),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+
+    let allowed = run_libra_command(
+        &[
+            "commit",
+            "-F",
+            trailer_only.to_str().unwrap(),
+            "--allow-empty-message",
+            "--no-verify",
+        ],
+        p,
+    );
+    assert_cli_success(&allowed, "allow-empty-message");
+
+    fs::write(p.join("a.txt"), "two\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "stage two");
+    let body = run_libra_command(
+        &["commit", "-F", with_body.to_str().unwrap(), "--no-verify"],
+        p,
+    );
+    assert_cli_success(&body, "message with body");
+
+    fs::write(p.join("a.txt"), "three\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "stage three");
+    let verbatim = run_libra_command(
+        &[
+            "commit",
+            "--cleanup=verbatim",
+            "-F",
+            trailer_only.to_str().unwrap(),
+            "--no-verify",
+        ],
+        p,
+    );
+    assert_cli_success(&verbatim, "verbatim trailer-only");
+    let object = run_libra_command(&["cat-file", "commit", "HEAD"], p);
+    assert_cli_success(&object, "cat-file");
+    let object = String::from_utf8_lossy(&object.stdout).into_owned();
+    let message = object
+        .split_once("\n\n")
+        .map(|(_, message)| message.to_string())
+        .expect("commit message");
+    let raw = fs::read_to_string(&trailer_only).unwrap();
+    let without_one = raw.strip_suffix('\n').unwrap_or(&raw);
+    assert!(
+        message == raw || message == without_one,
+        "verbatim message kept byte-for-byte: {message:?}"
+    );
+}
+
+#[test]
+fn commit_signoff_dedup_and_placement() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "C O"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "co@example.com"], p),
+        "email",
+    );
+    let signoff = "Signed-off-by: C O <co@example.com>";
+    let cases = [
+        (
+            format!("subject\n\n{signoff}\n"),
+            format!("subject\n\n{signoff}"),
+        ),
+        (
+            "subject\n\nSigned-off-by: X <x@example.com>\n".to_string(),
+            format!("subject\n\nSigned-off-by: X <x@example.com>\n{signoff}"),
+        ),
+        (
+            format!("subject\n\n{signoff}\nSigned-off-by: X <x@example.com>\n"),
+            format!("subject\n\n{signoff}\nSigned-off-by: X <x@example.com>\n{signoff}"),
+        ),
+        (
+            "subject\n\n---\nbody\n".to_string(),
+            format!("subject\n\n---\nbody\n\n{signoff}"),
+        ),
+        (
+            "single paragraph\n".to_string(),
+            format!("single paragraph\n\n{signoff}"),
+        ),
+    ];
+    for (index, (input, expected)) in cases.iter().enumerate() {
+        let file = format!("case{index}.txt");
+        let msg_path = p.join(format!("msg{index}.txt"));
+        fs::write(p.join(&file), format!("{index}\n")).unwrap();
+        fs::write(&msg_path, input).unwrap();
+        assert_cli_success(&run_libra_command(&["add", &file], p), "stage");
+        let out = run_libra_command(
+            &[
+                "commit",
+                "-s",
+                "-F",
+                msg_path.to_str().unwrap(),
+                "--no-gpg-sign",
+                "--no-verify",
+            ],
+            p,
+        );
+        assert_cli_success(&out, &format!("case {index}"));
+        let object = run_libra_command(&["cat-file", "commit", "HEAD"], p);
+        assert_cli_success(&object, "cat-file");
+        let object = String::from_utf8_lossy(&object.stdout).into_owned();
+        let actual = object.split_once("\n\n").map(|(_, m)| m).unwrap_or("");
+        assert_eq!(actual, expected, "case {index}");
+    }
+}

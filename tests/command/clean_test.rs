@@ -25,7 +25,7 @@ async fn test_clean_dry_run_keeps_files() {
 
     clean::execute(CleanArgs {
         dry_run: true,
-        force: false,
+        force: 0,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -50,7 +50,7 @@ async fn test_clean_force_removes_files() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -124,7 +124,7 @@ async fn test_clean_force_keeps_tracked_files() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -150,8 +150,8 @@ async fn test_clean_force_removes_nested_untracked() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
-        directories: false,
+        force: 1,
+        directories: true,
         ignored: false,
         only_ignored: false,
         exclude: vec![],
@@ -160,7 +160,7 @@ async fn test_clean_force_removes_nested_untracked() {
     .await;
 
     assert!(!std::path::Path::new("dir/sub/untracked.txt").exists());
-    assert!(std::path::Path::new("dir/sub").exists());
+    assert!(!std::path::Path::new("dir/sub").exists());
 }
 
 #[tokio::test]
@@ -200,7 +200,7 @@ async fn test_clean_force_respects_ignore_rules() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -251,7 +251,7 @@ async fn test_clean_force_multiple_untracked_with_tracked() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -282,7 +282,7 @@ async fn test_clean_force_with_missing_index() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -311,6 +311,7 @@ async fn test_clean_force_with_corrupted_index_returns_fatal_128() {
         .current_dir(test_dir.path())
         .arg("clean")
         .arg("-f")
+        .arg("protected/untracked.txt")
         .output()
         .expect("failed to execute `libra clean`");
 
@@ -402,8 +403,8 @@ async fn test_clean_force_with_long_path() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
-        directories: false,
+        force: 1,
+        directories: true,
         ignored: false,
         only_ignored: false,
         exclude: vec![],
@@ -431,7 +432,7 @@ async fn test_clean_force_does_not_follow_symlink_dirs() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -468,6 +469,7 @@ async fn test_clean_force_permission_error_returns_io_exit_code() {
         .current_dir(test_dir.path())
         .arg("clean")
         .arg("-f")
+        .arg("protected/untracked.txt")
         .output()
         .expect("failed to execute `libra clean`");
 
@@ -520,7 +522,7 @@ async fn test_clean_d_flag_removes_untracked_dirs() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: true,
         ignored: false,
         only_ignored: false,
@@ -571,7 +573,7 @@ async fn test_clean_d_flag_keeps_dirs_with_tracked_files() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: true,
         ignored: false,
         only_ignored: false,
@@ -625,7 +627,7 @@ async fn test_clean_x_flag_removes_ignored_files() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: true,
         only_ignored: false,
@@ -678,7 +680,7 @@ async fn test_clean_x_flag_removes_only_ignored_files() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: true,
@@ -706,7 +708,7 @@ async fn test_clean_exclude_flag_excludes_patterns() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -735,7 +737,7 @@ async fn test_clean_exclude_multiple_patterns() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -831,7 +833,7 @@ async fn test_clean_dx_removes_ignored_directories() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: true,
         ignored: true,
         only_ignored: false,
@@ -857,7 +859,7 @@ async fn test_clean_pathspec_matches_single_file() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -887,7 +889,7 @@ async fn test_clean_pathspec_matches_directory_prefix() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -915,7 +917,7 @@ async fn test_clean_pathspec_matches_nothing_cleans_nothing() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -944,7 +946,7 @@ async fn test_clean_pathspec_with_d_removes_matching_dir() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: true,
         ignored: false,
         only_ignored: false,
@@ -1295,4 +1297,258 @@ fn clean_single_force_pathspec_keeps_nested_repos() {
             "pathspec {pathspec} must keep nested repository {dir}"
         );
     }
+}
+
+#[test]
+#[serial(cwd)]
+fn clean_relative_pathspec_prefix() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/part3.c"), "x").unwrap();
+    fs::write(root.join("src/local.c"), "x").unwrap();
+    fs::write(root.join("docs/here.c"), "x").unwrap();
+    fs::write(root.join("src/tracked.c"), "x").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "user.name", "T"], root),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "user.email", "t@t.io"], root),
+        "email",
+    );
+    assert_cli_success(&run_libra_command(&["add", "src/tracked.c"], root), "track");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "track"], root),
+        "commit",
+    );
+
+    let preview = run_libra_command(&["clean", "-n", "../src"], &root.join("docs"));
+    assert_cli_success(&preview, "clean -n ../src");
+    let text = String::from_utf8_lossy(&preview.stdout);
+    assert!(text.contains("Would remove ../src/part3.c"), "{text}");
+    assert!(text.contains("Would remove ../src/local.c"), "{text}");
+    assert!(!text.contains("here.c"), "{text}");
+
+    let local = run_libra_command(&["clean", "-n"], &root.join("src"));
+    assert_cli_success(&local, "clean -n cwd");
+    let text = String::from_utf8_lossy(&local.stdout);
+    assert!(text.contains("Would remove part3.c"), "{text}");
+    assert!(!text.contains("src/"), "{text}");
+
+    let force = run_libra_command(&["clean", "-f", "../src/part3.c"], &root.join("docs"));
+    assert_cli_success(&force, "clean -f");
+    assert!(String::from_utf8_lossy(&force.stdout).contains("Removing ../src/part3.c"));
+    let json = run_libra_command(
+        &["--json", "clean", "-n", "../src/local.c"],
+        &root.join("docs"),
+    );
+    assert_cli_success(&json, "json clean");
+    let parsed: serde_json::Value = serde_json::from_slice(&json.stdout).expect("json");
+    assert_eq!(parsed["data"]["removed"][0], "src/local.c");
+
+    fs::remove_file(root.join("src/local.c")).unwrap();
+    fs::write(root.join("src/part3.c"), "x").unwrap();
+    let directory = run_libra_command(&["clean", "-f", "../src"], &root.join("docs"));
+    assert_cli_success(&directory, "clean -f ../src");
+    let text = String::from_utf8_lossy(&directory.stdout);
+    assert!(text.contains("Removing ../src/part3.c"), "{text}");
+    assert!(!root.join("src/part3.c").exists());
+}
+
+#[test]
+#[serial(cwd, env)]
+fn clean_respects_core_excludesfile() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let xdg = home.join("xdg");
+    let global_dir = temp.path().join("global-dir");
+    fs::create_dir_all(&global_dir).unwrap();
+    let global_db = global_dir.join("config.db");
+    let exclude = temp.path().join("global-ignore");
+    fs::write(&exclude, "*.tmp\n").unwrap();
+    let envs = [
+        ("HOME", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "config",
+                "--global",
+                "core.excludesfile",
+                exclude.to_str().unwrap(),
+            ],
+            &repo,
+            &envs,
+        ),
+        "set excludesfile",
+    );
+    fs::write(repo.join("keep.c"), "x").unwrap();
+    fs::write(repo.join("skip.tmp"), "x").unwrap();
+    let out = run_libra_command_with_env(&["clean", "-n"], &repo, &envs);
+    assert_cli_success(&out, "clean");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("keep.c"), "{text}");
+    assert!(!text.contains("skip.tmp"), "{text}");
+}
+
+#[test]
+#[serial(cwd)]
+fn clean_does_not_descend_untracked_dirs_without_d() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    fs::write(root.join("tracked.c"), "x").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.c"], root), "add");
+    fs::write(root.join("loose.c"), "x").unwrap();
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(root.join("docs/manual.txt"), "x").unwrap();
+    let preview = run_libra_command(&["clean", "-n"], root);
+    assert_cli_success(&preview, "clean -n");
+    let text = String::from_utf8_lossy(&preview.stdout);
+    assert!(text.contains("loose.c"), "{text}");
+    assert!(!text.contains("manual.txt"), "{text}");
+
+    let force = run_libra_command(&["clean", "-f"], root);
+    assert_cli_success(&force, "clean -f");
+    assert!(!root.join("loose.c").exists());
+    assert!(
+        root.join("docs/manual.txt").exists(),
+        "untracked dir survives without -d"
+    );
+
+    let explicit = run_libra_command(&["clean", "-f", "docs/manual.txt"], root);
+    assert_cli_success(&explicit, "explicit file pathspec");
+    assert!(!root.join("docs/manual.txt").exists());
+}
+
+#[test]
+#[serial(cwd)]
+fn clean_double_force_nested_repo() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    for nested in ["foo", "baz/boo"] {
+        let git = root.join(nested).join(".git");
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(git.join("index"), "").unwrap();
+    }
+    fs::write(root.join("foo/hello.world"), "hello\n").unwrap();
+    fs::write(root.join("baz/boo/deeper.world"), "deeper\n").unwrap();
+    fs::create_dir_all(root.join("bar")).unwrap();
+    fs::write(root.join("bar/goodbye.people"), "").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "lib"], root),
+        "nested libra init",
+    );
+    fs::write(root.join("lib/notes.txt"), "notes\n").unwrap();
+
+    let single = run_libra_command(&["clean", "-n", "-d"], root);
+    let single_text = String::from_utf8_lossy(&single.stdout);
+    assert!(!single_text.contains("foo"), "{single_text}");
+    assert!(!single_text.contains("baz"), "{single_text}");
+    assert!(!single_text.contains("lib"), "{single_text}");
+
+    let double = run_libra_command(&["clean", "-f", "-f", "-d"], root);
+    assert_cli_success(&double, "double force");
+    assert!(!String::from_utf8_lossy(&double.stderr).contains("cannot be used multiple times"));
+    for gone in ["foo", "bar", "baz", "lib"] {
+        assert!(!root.join(gone).exists(), "{gone} should be removed");
+    }
+
+    fs::create_dir_all(root.join("foo")).unwrap();
+    fs::write(root.join("foo/file.txt"), "x").unwrap();
+    let compact = run_libra_command(&["clean", "-ffd"], root);
+    assert_cli_success(&compact, "-ffd");
+    assert!(!root.join("foo").exists());
+}
+
+#[test]
+#[serial(cwd)]
+fn clean_require_force_config() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "clean.requireForce", "false"], root),
+        "set false",
+    );
+    fs::write(root.join("untracked.txt"), "x").unwrap();
+    let allowed = run_libra_command(&["clean"], root);
+    assert_cli_success(&allowed, "clean without force when config false");
+    assert!(!root.join("untracked.txt").exists());
+
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "clean.requireForce", "true"], root),
+        "set true",
+    );
+    fs::write(root.join("untracked.txt"), "x").unwrap();
+    let rejected = run_libra_command(&["clean"], root);
+    assert_eq!(rejected.status.code(), Some(129));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("clean requires -f or -n"));
+
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "clean.requireForce", "maybe"], root),
+        "set invalid",
+    );
+    let invalid = run_libra_command(&["clean", "-f"], root);
+    assert_eq!(invalid.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        stderr.contains("bad boolean config value 'maybe' for 'clean.requireforce'"),
+        "{stderr}"
+    );
+}
+
+#[test]
+#[serial(cwd)]
+fn clean_exclude_dir_prefix() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/part3.c"), "x").unwrap();
+    fs::write(root.join("other.c"), "x").unwrap();
+    fs::create_dir_all(root.join("logs")).unwrap();
+    fs::write(root.join("logs/a.log"), "x").unwrap();
+    let out = run_libra_command(&["clean", "-n", "-e", "src", "-e", "*.log"], root);
+    assert_cli_success(&out, "clean -e prefixes");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("other.c"), "{text}");
+    assert!(!text.contains("src/part3.c"), "{text}");
+    assert!(!text.contains("logs/a.log"), "{text}");
 }

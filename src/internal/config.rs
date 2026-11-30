@@ -47,7 +47,7 @@ use crate::{
     utils::util::{DATABASE, try_get_storage_path},
 };
 
-mod global_migration;
+pub(crate) mod global_migration;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ConfigKv — new flat key/value API backed by the `config_kv` table
@@ -588,42 +588,196 @@ impl ConfigKv {
     // `db.transaction(|txn| { ... })` block — that deadlocks. Use the
     // `_with_conn` variant instead.
 
+    pub async fn get_with_store(
+        store: &dyn crate::storage::ConfigStore,
+        key: &str,
+    ) -> Result<Option<ConfigKvEntry>> {
+        let entry = store
+            .get(key)
+            .await
+            .map_err(|err| anyhow!("failed to query config_kv from store: {err}"))?;
+        Ok(entry.map(|e| ConfigKvEntry {
+            key: e.key,
+            value: e.value,
+            encrypted: e.encrypted,
+        }))
+    }
+
+    pub async fn get_all_with_store(
+        store: &dyn crate::storage::ConfigStore,
+        key: &str,
+    ) -> Result<Vec<ConfigKvEntry>> {
+        let rows = store
+            .get_all(key)
+            .await
+            .map_err(|err| anyhow!("failed to query config_kv from store: {err}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|e| ConfigKvEntry {
+                key: e.key,
+                value: e.value,
+                encrypted: e.encrypted,
+            })
+            .collect())
+    }
+
+    pub async fn set_with_store(
+        store: &dyn crate::storage::ConfigStore,
+        key: &str,
+        value: &str,
+        encrypted: bool,
+    ) -> Result<()> {
+        store
+            .set(key, value, encrypted)
+            .await
+            .map_err(|err| anyhow!("failed to set config_kv in store: {err}"))
+    }
+
+    pub async fn add_with_store(
+        store: &dyn crate::storage::ConfigStore,
+        key: &str,
+        value: &str,
+        encrypted: bool,
+    ) -> Result<()> {
+        store
+            .add(key, value, encrypted)
+            .await
+            .map_err(|err| anyhow!("failed to add config_kv in store: {err}"))
+    }
+
+    pub async fn unset_with_store(
+        store: &dyn crate::storage::ConfigStore,
+        key: &str,
+    ) -> Result<usize> {
+        store
+            .unset(key)
+            .await
+            .map_err(|err| anyhow!("failed to unset config_kv in store: {err}"))
+    }
+
+    pub async fn unset_all_with_store(
+        store: &dyn crate::storage::ConfigStore,
+        key: &str,
+    ) -> Result<usize> {
+        store
+            .unset_all(key)
+            .await
+            .map_err(|err| anyhow!("failed to unset_all config_kv in store: {err}"))
+    }
+
+    pub async fn list_all_with_store(
+        store: &dyn crate::storage::ConfigStore,
+    ) -> Result<Vec<ConfigKvEntry>> {
+        let rows = store
+            .list_all()
+            .await
+            .map_err(|err| anyhow!("failed to list config_kv from store: {err}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|e| ConfigKvEntry {
+                key: e.key,
+                value: e.value,
+                encrypted: e.encrypted,
+            })
+            .collect())
+    }
+
+    pub async fn get_by_prefix_with_store(
+        store: &dyn crate::storage::ConfigStore,
+        prefix: &str,
+    ) -> Result<Vec<ConfigKvEntry>> {
+        let rows = store
+            .get_by_prefix(prefix)
+            .await
+            .map_err(|err| anyhow!("failed to query config_kv by prefix from store: {err}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|e| ConfigKvEntry {
+                key: e.key,
+                value: e.value,
+                encrypted: e.encrypted,
+            })
+            .collect())
+    }
+
+    /// Read a key from an external configuration scope (`GlobalConfig` or
+    /// `SystemConfig`) obeying `ADR-RB-02` #2 (checks `config-format.json` first,
+    /// dispatches by `runtime_backend`, fails closed on unmigrated/missing scope
+    /// under pure-redb instead of silently returning empty config).
+    pub async fn get_in_config_scope(
+        scope_dir: &Path,
+        role: DatabaseRole,
+        runtime_backend: crate::storage::StorageBackendKind,
+        key: &str,
+    ) -> crate::storage::StorageResult<Option<ConfigKvEntry>> {
+        let store =
+            crate::storage::open_config_scope_for_read(scope_dir, role, runtime_backend).await?;
+        let entry = store.get(key).await?;
+        Ok(entry.map(|e| ConfigKvEntry {
+            key: e.key,
+            value: e.value,
+            encrypted: e.encrypted,
+        }))
+    }
+
     /// Pool-acquiring counterpart of [`Self::get_with_conn`].
     pub async fn get(key: &str) -> Result<Option<ConfigKvEntry>> {
-        let db = get_db_conn_instance().await;
-        Self::get_with_conn(&db, key).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::get_with_conn(&db, key).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::get_with_store(store.as_ref(), key).await
+            }
+        }
     }
 
     /// Non-panicking counterpart of [`Self::get`].
-    ///
-    /// [`Self::get`] resolves its connection through [`get_db_conn_instance`],
-    /// which **panics** when the repository database is missing or its schema
-    /// is out of date. That is unacceptable for best-effort / background
-    /// reads — for example the SSH transport setup performed during
-    /// `clone`/`fetch`, which may walk up into an *enclosing* repository whose
-    /// schema this binary no longer supports. This variant resolves the
-    /// database path fallibly and surfaces any open/compatibility failure as
-    /// an `Err`, so callers can degrade gracefully instead of dumping a panic
-    /// to stderr.
     pub async fn get_best_effort(key: &str) -> Result<Option<ConfigKvEntry>> {
-        let db_path = try_get_storage_path(None)
-            .map_err(|err| anyhow!("not inside a libra repository: {err}"))?
-            .join(DATABASE);
-        let db = get_db_conn_instance_for_path(&db_path)
-            .await
-            .map_err(|err| {
-                anyhow!(
-                    "failed to open repository database {}: {err}",
-                    db_path.display()
-                )
-            })?;
-        Self::get_with_conn(&db, key).await
+        let storage_dir = try_get_storage_path(None)
+            .map_err(|err| anyhow!("not inside a libra repository: {err}"))?;
+        match crate::storage::runtime::detect_repo_backend(&storage_dir)
+            .map_err(|err| anyhow!(err))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_path = storage_dir.join(DATABASE);
+                let db = get_db_conn_instance_for_path(&db_path)
+                    .await
+                    .map_err(|err| {
+                        anyhow!(
+                            "failed to open repository database {}: {err}",
+                            db_path.display()
+                        )
+                    })?;
+                Self::get_with_conn(&db, key).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_repo_config_store_read_only(&storage_dir)
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::get_with_store(store.as_ref(), key).await
+            }
+        }
     }
 
     /// Pool-acquiring counterpart of [`Self::get_all_with_conn`].
     pub async fn get_all(key: &str) -> Result<Vec<ConfigKvEntry>> {
-        let db = get_db_conn_instance().await;
-        Self::get_all_with_conn(&db, key).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::get_all_with_conn(&db, key).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::get_all_with_store(store.as_ref(), key).await
+            }
+        }
     }
 
     /// Pool-acquiring counterpart of
@@ -632,44 +786,138 @@ impl ConfigKv {
         prefix: &str,
         variable: &str,
     ) -> Result<Vec<ConfigKvEntry>> {
-        let db = get_db_conn_instance().await;
-        Self::get_var_all_case_insensitive_with_conn(&db, prefix, variable).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::get_var_all_case_insensitive_with_conn(&db, prefix, variable).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                let rows = Self::get_by_prefix_with_store(store.as_ref(), prefix).await?;
+                Ok(rows
+                    .into_iter()
+                    .filter(|row| {
+                        row.key
+                            .strip_prefix(prefix)
+                            .is_some_and(|name| name.eq_ignore_ascii_case(variable))
+                    })
+                    .collect())
+            }
+        }
     }
 
     /// Pool-acquiring counterpart of [`Self::set_with_conn`].
     pub async fn set(key: &str, value: &str, encrypted: bool) -> Result<()> {
-        let db = get_db_conn_instance().await;
-        Self::set_with_conn(&db, key, value, encrypted).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::set_with_conn(&db, key, value, encrypted).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::set_with_store(store.as_ref(), key, value, encrypted).await
+            }
+        }
     }
 
     /// Pool-acquiring counterpart of [`Self::add_with_conn`].
     pub async fn add(key: &str, value: &str, encrypted: bool) -> Result<()> {
-        let db = get_db_conn_instance().await;
-        Self::add_with_conn(&db, key, value, encrypted).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::add_with_conn(&db, key, value, encrypted).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::add_with_store(store.as_ref(), key, value, encrypted).await
+            }
+        }
     }
 
     /// Pool-acquiring counterpart of [`Self::unset_with_conn`].
     pub async fn unset(key: &str) -> Result<usize> {
-        let db = get_db_conn_instance().await;
-        Self::unset_with_conn(&db, key).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::unset_with_conn(&db, key).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::unset_with_store(store.as_ref(), key).await
+            }
+        }
     }
 
     /// Pool-acquiring counterpart of [`Self::unset_all_with_conn`].
     pub async fn unset_all(key: &str) -> Result<usize> {
-        let db = get_db_conn_instance().await;
-        Self::unset_all_with_conn(&db, key).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::unset_all_with_conn(&db, key).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::unset_all_with_store(store.as_ref(), key).await
+            }
+        }
     }
 
     /// Pool-acquiring counterpart of [`Self::list_all_with_conn`].
     pub async fn list_all() -> Result<Vec<ConfigKvEntry>> {
-        let db = get_db_conn_instance().await;
-        Self::list_all_with_conn(&db).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::list_all_with_conn(&db).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::list_all_with_store(store.as_ref()).await
+            }
+        }
     }
 
     /// Pool-acquiring counterpart of [`Self::get_by_prefix_with_conn`].
     pub async fn get_by_prefix(prefix: &str) -> Result<Vec<ConfigKvEntry>> {
-        let db = get_db_conn_instance().await;
-        Self::get_by_prefix_with_conn(&db, prefix).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::get_by_prefix_with_conn(&db, prefix).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::get_by_prefix_with_store(store.as_ref(), prefix).await
+            }
+        }
+    }
+
+    /// Storage-trait counterpart of [`Self::get_var_case_insensitive_with_conn`].
+    pub async fn get_var_case_insensitive_with_store(
+        store: &dyn crate::storage::config_store::ConfigStore,
+        prefix: &str,
+        variable: &str,
+    ) -> Result<Option<ConfigKvEntry>> {
+        let rows = Self::get_by_prefix_with_store(store, prefix).await?;
+        let needle = variable.to_ascii_lowercase();
+        Ok(rows.into_iter().rev().find(|entry| {
+            entry
+                .key
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.to_ascii_lowercase() == needle)
+        }))
     }
 
     /// Pool-acquiring counterpart of [`Self::get_var_case_insensitive_with_conn`].
@@ -677,11 +925,44 @@ impl ConfigKv {
         prefix: &str,
         variable: &str,
     ) -> Result<Option<ConfigKvEntry>> {
-        let db = get_db_conn_instance().await;
-        Self::get_var_case_insensitive_with_conn(&db, prefix, variable).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::get_var_case_insensitive_with_conn(&db, prefix, variable).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::get_var_case_insensitive_with_store(store.as_ref(), prefix, variable).await
+            }
+        }
     }
 
     // ── Type helpers ─────────────────────────────────────────────────────
+
+    /// Storage-trait counterpart of [`Self::get_bool_with_conn`].
+    pub async fn get_bool_with_store(
+        store: &dyn crate::storage::config_store::ConfigStore,
+        key: &str,
+    ) -> Result<Option<bool>> {
+        let entry = Self::get_with_store(store, key).await?;
+        match entry {
+            None => Ok(None),
+            Some(e) => {
+                let v = e.value.to_ascii_lowercase();
+                match v.as_str() {
+                    "true" | "yes" | "on" | "1" => Ok(Some(true)),
+                    "false" | "no" | "off" | "0" => Ok(Some(false)),
+                    _ => Err(anyhow!(
+                        "invalid value '{}' for key '{}': expected bool (true/false)",
+                        if e.encrypted { "<REDACTED>" } else { &e.value },
+                        key
+                    )),
+                }
+            }
+        }
+    }
 
     /// Get a boolean config value. Normalises `true/yes/on/1` -> `true`,
     /// `false/no/off/0` -> `false`.
@@ -762,8 +1043,11 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::get_remote_url_with_conn`].
     pub async fn get_remote_url(remote: &str) -> Result<String> {
-        let db = get_db_conn_instance().await;
-        Self::get_remote_url_with_conn(&db, remote).await
+        let key = format!("remote.{remote}.url");
+        match Self::get(&key).await? {
+            Some(entry) => Ok(entry.value),
+            None => Err(anyhow!("fatal: No URL configured for remote '{remote}'.")),
+        }
     }
 
     /// Get remote name for a branch from `branch.<branch>.remote`.
@@ -779,8 +1063,8 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::get_remote_with_conn`].
     pub async fn get_remote(branch: &str) -> Result<Option<String>> {
-        let db = get_db_conn_instance().await;
-        Self::get_remote_with_conn(&db, branch).await
+        let key = format!("branch.{branch}.remote");
+        Ok(Self::get(&key).await?.map(|e| e.value))
     }
 
     /// Get remote for the current HEAD branch.
@@ -800,8 +1084,10 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::get_current_remote_with_conn`].
     pub async fn get_current_remote() -> Result<Option<String>> {
-        let db = get_db_conn_instance().await;
-        Self::get_current_remote_with_conn(&db).await
+        match Head::current().await {
+            Head::Branch(name) => Self::get_remote(&name).await,
+            Head::Detached(_) => Err(anyhow!("fatal: HEAD is detached, cannot get remote")),
+        }
     }
 
     /// Get remote URL for the current HEAD branch.
@@ -820,8 +1106,10 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::get_current_remote_url_with_conn`].
     pub async fn get_current_remote_url() -> Result<Option<String>> {
-        let db = get_db_conn_instance().await;
-        Self::get_current_remote_url_with_conn(&db).await
+        match Self::get_current_remote().await? {
+            Some(remote) => Ok(Some(Self::get_remote_url(&remote).await?)),
+            None => Ok(None),
+        }
     }
 
     /// Enumerate every configured remote and its URL.
@@ -860,8 +1148,28 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::all_remote_configs_with_conn`].
     pub async fn all_remote_configs() -> Result<Vec<RemoteConfig>> {
-        let db = get_db_conn_instance().await;
-        Self::all_remote_configs_with_conn(&db).await
+        let entries = Self::get_by_prefix("remote.").await?;
+        let mut remote_names: Vec<String> = Vec::new();
+        for e in &entries {
+            if let Some(rest) = e.key.strip_prefix("remote.")
+                && let Some((name, suffix)) = rest.rsplit_once('.')
+                && suffix == "url"
+                && !remote_names.iter().any(|remote| remote == name)
+            {
+                remote_names.push(name.to_string());
+            }
+        }
+        let mut configs = Vec::new();
+        for name in remote_names {
+            let url_key = format!("remote.{name}.url");
+            if let Some(entry) = entries.iter().find(|e| e.key == url_key) {
+                configs.push(RemoteConfig {
+                    name: name.clone(),
+                    url: entry.value.clone(),
+                });
+            }
+        }
+        Ok(configs)
     }
 
     /// Get a specific remote's config (`Ok(None)` when no `remote.<name>.url`).
@@ -881,8 +1189,14 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::remote_config_with_conn`].
     pub async fn remote_config(name: &str) -> Result<Option<RemoteConfig>> {
-        let db = get_db_conn_instance().await;
-        Self::remote_config_with_conn(&db, name).await
+        let url_key = format!("remote.{name}.url");
+        match Self::get(&url_key).await? {
+            Some(entry) => Ok(Some(RemoteConfig {
+                name: name.to_owned(),
+                url: entry.value,
+            })),
+            None => Ok(None),
+        }
     }
 
     /// Get branch tracking configuration (the upstream remote and merge ref).
@@ -920,8 +1234,24 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::branch_config_with_conn`].
     pub async fn branch_config(name: &str) -> Result<Option<BranchConfig>> {
-        let db = get_db_conn_instance().await;
-        Self::branch_config_with_conn(&db, name).await
+        let remote_key = format!("branch.{name}.remote");
+        let merge_key = format!("branch.{name}.merge");
+        let remote = Self::get(&remote_key).await?;
+        let merge = Self::get(&merge_key).await?;
+        match (remote, merge) {
+            (Some(r), Some(m)) => {
+                let mut merge_val = m.value;
+                if let Some(stripped) = merge_val.strip_prefix("refs/heads/") {
+                    merge_val = stripped.to_string();
+                }
+                Ok(Some(BranchConfig {
+                    name: name.to_owned(),
+                    merge: merge_val,
+                    remote: r.value,
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Remove all config entries for a remote, including its SSH credentials.
@@ -971,8 +1301,45 @@ impl ConfigKv {
 
     /// Pool-acquiring counterpart of [`Self::remove_remote_with_conn`].
     pub async fn remove_remote(name: &str) -> Result<()> {
-        let db = get_db_conn_instance().await;
-        Self::remove_remote_with_conn(&db, name).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::remove_remote_with_store(&*store, name).await
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::remove_remote_with_conn(&db, name).await
+            }
+        }
+    }
+
+    /// Storage-trait counterpart of [`Self::remove_remote_with_conn`].
+    pub async fn remove_remote_with_store(
+        store: &dyn crate::storage::config_store::ConfigStore,
+        name: &str,
+    ) -> Result<()> {
+        let prefix = format!("remote.{name}.");
+        let entries = Self::get_by_prefix_with_store(store, &prefix).await?;
+        let matching: Vec<_> = entries
+            .into_iter()
+            .filter(|entry| remote_namespace_variable(&entry.key, name).is_some())
+            .collect();
+        if matching.is_empty() {
+            return Err(anyhow!("fatal: No such remote: '{name}'"));
+        }
+        let mut keys_to_unset: BTreeSet<String> = matching.into_iter().map(|e| e.key).collect();
+        let ssh_prefix = format!("vault.ssh.{name}.");
+        for entry in Self::get_by_prefix_with_store(store, &ssh_prefix).await? {
+            if ssh_remote_namespace_variable(&entry.key, name).is_some() {
+                keys_to_unset.insert(entry.key);
+            }
+        }
+        for key in keys_to_unset {
+            Self::unset_all_with_store(store, &key).await?;
+        }
+        Ok(())
     }
 
     /// Rename a remote, updating all related config entries atomically.
@@ -1136,10 +1503,109 @@ impl ConfigKv {
         Ok(())
     }
 
+    /// Storage-trait counterpart of [`Self::rename_remote_with_conn`].
+    pub async fn rename_remote_with_store(
+        store: &dyn crate::storage::config_store::ConfigStore,
+        old: &str,
+        new: &str,
+    ) -> Result<()> {
+        let old_prefix = format!("remote.{old}.");
+        let new_prefix = format!("remote.{new}.");
+        let entries: Vec<_> = Self::get_by_prefix_with_store(store, &old_prefix)
+            .await?
+            .into_iter()
+            .filter(|entry| remote_namespace_variable(&entry.key, old).is_some())
+            .collect();
+        if entries.is_empty() {
+            return Err(anyhow!("fatal: No such remote: {old}"));
+        }
+        let target_exists = Self::get_by_prefix_with_store(store, &new_prefix)
+            .await?
+            .into_iter()
+            .any(|entry| remote_namespace_variable(&entry.key, new).is_some());
+        if target_exists {
+            return Err(anyhow!("fatal: remote {new} already exists."));
+        }
+        let ssh_old_prefix = format!("vault.ssh.{old}.");
+        let ssh_new_prefix = format!("vault.ssh.{new}.");
+        let target_ssh_exists = Self::get_by_prefix_with_store(store, &ssh_new_prefix)
+            .await?
+            .into_iter()
+            .any(|entry| ssh_remote_namespace_variable(&entry.key, new).is_some());
+        if target_ssh_exists {
+            return Err(anyhow!(
+                "fatal: SSH key namespace for remote '{new}' already exists"
+            ));
+        }
+
+        let old_keys: BTreeSet<String> = entries.iter().map(|e| e.key.clone()).collect();
+        for key in &old_keys {
+            Self::unset_all_with_store(store, key).await?;
+        }
+        for entry in entries {
+            let new_key = entry.key.replacen(&old_prefix, &new_prefix, 1);
+            let new_value = if remote_namespace_variable(&entry.key, old)
+                .is_some_and(|variable| variable.eq_ignore_ascii_case("fetch"))
+            {
+                rewrite_fetch_refspec_destination(&entry.value, old, new)
+            } else {
+                entry.value
+            };
+            Self::add_with_store(store, &new_key, &new_value, entry.encrypted).await?;
+        }
+
+        for be in Self::get_by_prefix_with_store(store, "branch.").await? {
+            let is_upstream = be.key.ends_with(".remote");
+            let is_push_remote = be
+                .key
+                .strip_prefix("branch.")
+                .and_then(|k| k.rsplit_once('.'))
+                .map(|(_, var)| var.eq_ignore_ascii_case("pushRemote"))
+                .unwrap_or(false);
+            if (is_upstream || is_push_remote) && be.value == old {
+                Self::set_with_store(store, &be.key, new, be.encrypted).await?;
+            }
+        }
+        for entry in Self::get_by_prefix_with_store(store, "remote.").await? {
+            if entry
+                .key
+                .strip_prefix("remote.")
+                .is_some_and(|var| var.eq_ignore_ascii_case("pushDefault"))
+                && entry.value == old
+            {
+                Self::set_with_store(store, &entry.key, new, entry.encrypted).await?;
+            }
+        }
+        let ssh_entries: Vec<_> = Self::get_by_prefix_with_store(store, &ssh_old_prefix)
+            .await?
+            .into_iter()
+            .filter(|entry| ssh_remote_namespace_variable(&entry.key, old).is_some())
+            .collect();
+        let ssh_old_keys: BTreeSet<String> = ssh_entries.iter().map(|e| e.key.clone()).collect();
+        for key in &ssh_old_keys {
+            Self::unset_all_with_store(store, key).await?;
+        }
+        for entry in ssh_entries {
+            let new_key = entry.key.replacen(&ssh_old_prefix, &ssh_new_prefix, 1);
+            Self::add_with_store(store, &new_key, &entry.value, entry.encrypted).await?;
+        }
+        Ok(())
+    }
+
     /// Pool-acquiring counterpart of [`Self::rename_remote_with_conn`].
     pub async fn rename_remote(old: &str, new: &str) -> Result<()> {
-        let db = get_db_conn_instance().await;
-        Self::rename_remote_with_conn(&db, old, new).await
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|err| anyhow!(err))? {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .map_err(|err| anyhow!(err))?;
+                Self::rename_remote_with_store(&*store, old, new).await
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::rename_remote_with_conn(&db, old, new).await
+            }
+        }
     }
 }
 
@@ -1996,53 +2462,92 @@ async fn read_config_keys_by_prefix_from_db_path(
     prefix: &str,
     role: DatabaseRole,
 ) -> Result<BTreeSet<String>> {
-    let exists = db_path
-        .try_exists()
-        .with_context(|| format!("failed to inspect config database '{}'", db_path.display()))?;
-    if !exists {
-        return Ok(BTreeSet::new());
-    }
-
-    let conn = open_scoped_config_reader(db_path, role)
-        .await
-        .with_context(|| format!("failed to open config database '{}'", db_path.display()))?;
-    let mut keys = BTreeSet::new();
-    if scoped_config_has_kv(&conn, role).await? {
-        for row in config_kv::Entity::find()
-            .order_by_asc(config_kv::Column::Key)
-            .all(&conn)
-            .await
-            .with_context(|| format!("failed to query config keys in '{}'", db_path.display()))?
-        {
-            if config_key_has_prefix(&row.key, prefix) {
-                keys.insert(row.key);
+    match detect_config_backend_for_db_path(db_path, role) {
+        crate::storage::StorageBackendKind::Redb => {
+            let Some(store) = open_redb_config_store_for_db_path(db_path, role).await? else {
+                return Ok(BTreeSet::new());
+            };
+            let mut keys = BTreeSet::new();
+            for row in ConfigKv::list_all_with_store(store.as_ref())
+                .await
+                .with_context(|| {
+                    format!("failed to query config keys in '{}'", db_path.display())
+                })?
+            {
+                if config_key_has_prefix(&row.key, prefix) {
+                    keys.insert(row.key);
+                }
             }
-        }
-    }
-
-    if crate::internal::db::sqlite_schema_contains(&conn, "table", "config").await? {
-        for row in config::Entity::find()
-            .order_by_asc(config::Column::Id)
-            .all(&conn)
-            .await
-            .with_context(|| {
+            for row in store.list_legacy_entries().await.with_context(|| {
                 format!(
                     "failed to query legacy config keys in '{}'",
                     db_path.display()
                 )
-            })?
-        {
-            let key = match row.name {
-                Some(name) => format!("{}.{}.{}", row.configuration, name, row.key),
-                None => format!("{}.{}", row.configuration, row.key),
-            };
-            if config_key_has_prefix(&key, prefix) {
-                keys.insert(key);
+            })? {
+                let key = match row.name {
+                    Some(name) => format!("{}.{}.{}", row.configuration, name, row.key),
+                    None => format!("{}.{}", row.configuration, row.key),
+                };
+                if config_key_has_prefix(&key, prefix) {
+                    keys.insert(key);
+                }
             }
+            Ok(keys)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let exists = db_path.try_exists().with_context(|| {
+                format!("failed to inspect config database '{}'", db_path.display())
+            })?;
+            if !exists {
+                return Ok(BTreeSet::new());
+            }
+
+            let conn = open_scoped_config_reader(db_path, role)
+                .await
+                .with_context(|| {
+                    format!("failed to open config database '{}'", db_path.display())
+                })?;
+            let mut keys = BTreeSet::new();
+            if scoped_config_has_kv(&conn, role).await? {
+                for row in config_kv::Entity::find()
+                    .order_by_asc(config_kv::Column::Key)
+                    .all(&conn)
+                    .await
+                    .with_context(|| {
+                        format!("failed to query config keys in '{}'", db_path.display())
+                    })?
+                {
+                    if config_key_has_prefix(&row.key, prefix) {
+                        keys.insert(row.key);
+                    }
+                }
+            }
+
+            if crate::internal::db::sqlite_schema_contains(&conn, "table", "config").await? {
+                for row in config::Entity::find()
+                    .order_by_asc(config::Column::Id)
+                    .all(&conn)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to query legacy config keys in '{}'",
+                            db_path.display()
+                        )
+                    })?
+                {
+                    let key = match row.name {
+                        Some(name) => format!("{}.{}.{}", row.configuration, name, row.key),
+                        None => format!("{}.{}", row.configuration, row.key),
+                    };
+                    if config_key_has_prefix(&key, prefix) {
+                        keys.insert(key);
+                    }
+                }
+            }
+
+            Ok(keys)
         }
     }
-
-    Ok(keys)
 }
 
 fn config_key_has_prefix(key: &str, prefix: &str) -> bool {
@@ -2161,85 +2666,145 @@ async fn read_subsection_entries_from_db_path(
     variable: &str,
     role: DatabaseRole,
 ) -> Result<Vec<(String, ConfigKvEntry)>> {
-    let exists = db_path
-        .try_exists()
-        .with_context(|| format!("failed to inspect config database '{}'", db_path.display()))?;
-    if !exists {
-        return Ok(Vec::new());
-    }
-
-    let conn = open_scoped_config_reader(db_path, role)
-        .await
-        .with_context(|| format!("failed to open config database '{}'", db_path.display()))?;
-    let rows = if scoped_config_has_kv(&conn, role).await? {
-        config_kv::Entity::find()
-            .order_by_desc(config_kv::Column::Id)
-            .all(&conn)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to query {section}.*.{variable} from config database '{}'",
-                    db_path.display()
-                )
-            })?
-    } else {
-        Vec::new()
-    };
-    let mut seen = HashSet::new();
-    let mut entries = Vec::new();
-    for row in &rows {
-        let Some((stored_section, Some(subsection), stored_variable)) =
-            split_git_config_key(&row.key)
-        else {
-            continue;
-        };
-        if stored_section.eq_ignore_ascii_case(section)
-            && stored_variable.eq_ignore_ascii_case(variable)
-            && seen.insert(subsection.to_string())
-        {
-            entries.push((subsection.to_string(), ConfigKvEntry::from_model(row)));
-        }
-    }
-
-    let has_legacy_table = crate::internal::db::sqlite_schema_contains(&conn, "table", "config")
-        .await
-        .with_context(|| {
-            format!(
-                "failed to inspect legacy config schema in database '{}'",
-                db_path.display()
-            )
-        })?;
-    if has_legacy_table {
-        let legacy_rows = config::Entity::find()
-            .order_by_desc(config::Column::Id)
-            .all(&conn)
-            .await
-            .with_context(|| {
+    match detect_config_backend_for_db_path(db_path, role) {
+        crate::storage::StorageBackendKind::Redb => {
+            let Some(store) = open_redb_config_store_for_db_path(db_path, role).await? else {
+                return Ok(Vec::new());
+            };
+            let rows = ConfigKv::list_all_with_store(store.as_ref())
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to query {section}.*.{variable} from config database '{}'",
+                        db_path.display()
+                    )
+                })?;
+            let mut seen = HashSet::new();
+            let mut entries = Vec::new();
+            for row in rows.into_iter().rev() {
+                let Some((stored_section, Some(subsection), stored_variable)) =
+                    split_git_config_key(&row.key)
+                else {
+                    continue;
+                };
+                if stored_section.eq_ignore_ascii_case(section)
+                    && stored_variable.eq_ignore_ascii_case(variable)
+                    && seen.insert(subsection.to_string())
+                {
+                    entries.push((subsection.to_string(), row));
+                }
+            }
+            let legacy_rows = store.list_legacy_entries().await.with_context(|| {
                 format!(
                     "failed to query legacy {section}.*.{variable} config from database '{}'",
                     db_path.display()
                 )
             })?;
-        for row in legacy_rows {
-            let Some(subsection) = row.name else {
-                continue;
-            };
-            if row.configuration.eq_ignore_ascii_case(section)
-                && row.key.eq_ignore_ascii_case(variable)
-                && seen.insert(subsection.clone())
-            {
-                entries.push((
-                    subsection.clone(),
-                    ConfigKvEntry {
-                        key: format!("{section}.{subsection}.{variable}"),
-                        value: row.value,
-                        encrypted: false,
-                    },
-                ));
+            for row in legacy_rows.into_iter().rev() {
+                let Some(subsection) = row.name else {
+                    continue;
+                };
+                if row.configuration.eq_ignore_ascii_case(section)
+                    && row.key.eq_ignore_ascii_case(variable)
+                    && seen.insert(subsection.clone())
+                {
+                    entries.push((
+                        subsection.clone(),
+                        ConfigKvEntry {
+                            key: format!("{section}.{subsection}.{variable}"),
+                            value: row.value,
+                            encrypted: false,
+                        },
+                    ));
+                }
             }
+            Ok(entries)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let exists = db_path.try_exists().with_context(|| {
+                format!("failed to inspect config database '{}'", db_path.display())
+            })?;
+            if !exists {
+                return Ok(Vec::new());
+            }
+
+            let conn = open_scoped_config_reader(db_path, role)
+                .await
+                .with_context(|| {
+                    format!("failed to open config database '{}'", db_path.display())
+                })?;
+            let rows = if scoped_config_has_kv(&conn, role).await? {
+                config_kv::Entity::find()
+                    .order_by_desc(config_kv::Column::Id)
+                    .all(&conn)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to query {section}.*.{variable} from config database '{}'",
+                            db_path.display()
+                        )
+                    })?
+            } else {
+                Vec::new()
+            };
+            let mut seen = HashSet::new();
+            let mut entries = Vec::new();
+            for row in &rows {
+                let Some((stored_section, Some(subsection), stored_variable)) =
+                    split_git_config_key(&row.key)
+                else {
+                    continue;
+                };
+                if stored_section.eq_ignore_ascii_case(section)
+                    && stored_variable.eq_ignore_ascii_case(variable)
+                    && seen.insert(subsection.to_string())
+                {
+                    entries.push((subsection.to_string(), ConfigKvEntry::from_model(row)));
+                }
+            }
+
+            let has_legacy_table =
+                crate::internal::db::sqlite_schema_contains(&conn, "table", "config")
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to inspect legacy config schema in database '{}'",
+                            db_path.display()
+                        )
+                    })?;
+            if has_legacy_table {
+                let legacy_rows = config::Entity::find()
+                    .order_by_desc(config::Column::Id)
+                    .all(&conn)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to query legacy {section}.*.{variable} config from database '{}'",
+                            db_path.display()
+                        )
+                    })?;
+                for row in legacy_rows {
+                    let Some(subsection) = row.name else {
+                        continue;
+                    };
+                    if row.configuration.eq_ignore_ascii_case(section)
+                        && row.key.eq_ignore_ascii_case(variable)
+                        && seen.insert(subsection.clone())
+                    {
+                        entries.push((
+                            subsection.clone(),
+                            ConfigKvEntry {
+                                key: format!("{section}.{subsection}.{variable}"),
+                                value: row.value,
+                                encrypted: false,
+                            },
+                        ));
+                    }
+                }
+            }
+            Ok(entries)
         }
     }
-    Ok(entries)
 }
 
 async fn decrypt_strict_config_entry(
@@ -2461,9 +3026,6 @@ async fn global_env_value(name: &str, vault_key: &str) -> Result<Option<String>>
     let Some(global_path) = global_config_path_for_read().await else {
         return Ok(None);
     };
-    if !global_path.exists() {
-        return Ok(None);
-    }
 
     let Some(entry) =
         read_config_entry_from_db_path(&global_path, vault_key, DatabaseRole::GlobalConfig).await?
@@ -2517,9 +3079,6 @@ async fn global_config_value(key: &str) -> Result<Option<String>> {
     let Some(db_path) = global_config_path_for_read().await else {
         return Ok(None);
     };
-    if !db_path.exists() {
-        return Ok(None);
-    }
     global_config_value_at(&db_path, key).await
 }
 
@@ -2599,14 +3158,32 @@ async fn skip_global_scope_if_schema_future(db_path: &Path, error: anyhow::Error
 /// optional plaintext keys such as `core.excludesFile` and is best-effort
 /// by contract.
 pub async fn read_cascaded_config_value_fresh_conn(key: &str) -> Option<String> {
-    let local_db = match try_get_storage_path(None) {
-        Ok(storage) => Some(storage.join(DATABASE)),
+    let storage_dir = match try_get_storage_path(None) {
+        Ok(storage) => Some(storage),
         // Not inside a repository: local scope is genuinely absent.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         // Repository resolution itself failed: same fail-quiet rule as a
         // failing local store — do not let global answer for it.
         Err(_) => return None,
     };
+    if let Some(storage) = storage_dir.as_deref()
+        && let Ok(crate::storage::StorageBackendKind::Redb) =
+            crate::storage::runtime::detect_repo_backend(storage)
+    {
+        let store = match crate::storage::runtime::open_repo_config_store_read_only(storage).await {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+        if let Ok(Some(entry)) = ConfigKv::get_with_store(&*store, key).await {
+            if entry.encrypted {
+                return None;
+            }
+            return Some(entry.value);
+        }
+        let global_db = global_config_path_for_read().await;
+        return read_cascaded_fresh_conn_at(None, global_db.as_deref(), key).await;
+    }
+    let local_db = storage_dir.map(|storage| storage.join(DATABASE));
     let global_db = global_config_path_for_read().await;
     read_cascaded_fresh_conn_at(local_db.as_deref(), global_db.as_deref(), key).await
 }
@@ -2655,56 +3232,98 @@ async fn read_cascaded_fresh_conn_at(
     }
 
     async fn fresh_conn_read(db_path: &Path, key: &str, role: DatabaseRole) -> ScopeRead {
-        // `try_exists`, not `exists` (Codex r13): `exists()` answers false
-        // for metadata/access ERRORS too, which would misclassify an
-        // unreadable store as Absent and let global answer for it. Only a
-        // proven NotFound is Absent; any other metadata failure is
-        // Unusable.
-        match db_path.try_exists() {
-            Ok(true) => {}
-            Ok(false) => return ScopeRead::Absent,
-            Err(_) => return ScopeRead::Unusable,
-        }
-        // No schema inspection/migration on open: this best-effort READ
-        // path must never mutate the store it reads (a 200 ms busy timeout
-        // against a concurrent writer could half-apply migrations). An
-        // incompatible schema surfaces as a query error → Unusable.
-        let conn = match schema::open_readonly_connection_for_role(
-            db_path,
-            std::time::Duration::from_millis(200),
-            role,
-        )
-        .await
-        {
-            Ok(conn) => conn,
-            Err(_) => return ScopeRead::Unusable,
-        };
-        match ConfigKv::get_with_conn(&conn, key).await {
-            Ok(Some(entry)) if entry.encrypted => ScopeRead::Unusable,
-            Ok(Some(entry)) => {
-                let trimmed = entry.value.trim();
-                if trimmed.is_empty() {
-                    ScopeRead::Absent
-                } else {
-                    ScopeRead::Value(trimmed.to_string())
+        match detect_config_backend_for_db_path(db_path, role) {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = match open_redb_config_store_for_db_path(db_path, role).await {
+                    Ok(Some(store)) => store,
+                    Ok(None) => return ScopeRead::Absent,
+                    Err(_) => return ScopeRead::Unusable,
+                };
+                match ConfigKv::get_with_store(store.as_ref(), key).await {
+                    Ok(Some(entry)) if entry.encrypted => ScopeRead::Unusable,
+                    Ok(Some(entry)) => {
+                        let trimmed = entry.value.trim();
+                        if trimmed.is_empty() {
+                            ScopeRead::Absent
+                        } else {
+                            ScopeRead::Value(trimmed.to_string())
+                        }
+                    }
+                    Ok(None) => match ConfigKv::list_all_with_store(store.as_ref()).await {
+                        Ok(entries) => match entries
+                            .into_iter()
+                            .rev()
+                            .find(|entry| entry.key.eq_ignore_ascii_case(key))
+                        {
+                            Some(entry) if entry.encrypted => ScopeRead::Unusable,
+                            Some(entry) => {
+                                let trimmed = entry.value.trim();
+                                if trimmed.is_empty() {
+                                    ScopeRead::Absent
+                                } else {
+                                    ScopeRead::Value(trimmed.to_string())
+                                }
+                            }
+                            None => ScopeRead::Absent,
+                        },
+                        Err(_) => ScopeRead::Unusable,
+                    },
+                    Err(_) => ScopeRead::Unusable,
                 }
             }
-            // Git config keys are case-insensitive; honour any spelling of the
-            // same key (e.g. `core.attributesfile` for `core.attributesFile`).
-            Ok(None) => match config_kv_ci_lookup(&conn, key).await {
-                Ok(Some((_value, true))) => ScopeRead::Unusable,
-                Ok(Some((value, false))) => {
-                    let trimmed = value.trim();
-                    if trimmed.is_empty() {
-                        ScopeRead::Absent
-                    } else {
-                        ScopeRead::Value(trimmed.to_string())
-                    }
+            crate::storage::StorageBackendKind::Sqlite => {
+                // `try_exists`, not `exists` (Codex r13): `exists()` answers false
+                // for metadata/access ERRORS too, which would misclassify an
+                // unreadable store as Absent and let global answer for it. Only a
+                // proven NotFound is Absent; any other metadata failure is
+                // Unusable.
+                match db_path.try_exists() {
+                    Ok(true) => {}
+                    Ok(false) => return ScopeRead::Absent,
+                    Err(_) => return ScopeRead::Unusable,
                 }
-                Ok(None) => ScopeRead::Absent,
-                Err(_) => ScopeRead::Unusable,
-            },
-            Err(_) => ScopeRead::Unusable,
+                // No schema inspection/migration on open: this best-effort READ
+                // path must never mutate the store it reads (a 200 ms busy timeout
+                // against a concurrent writer could half-apply migrations). An
+                // incompatible schema surfaces as a query error → Unusable.
+                let conn = match schema::open_readonly_connection_for_role(
+                    db_path,
+                    std::time::Duration::from_millis(200),
+                    role,
+                )
+                .await
+                {
+                    Ok(conn) => conn,
+                    Err(_) => return ScopeRead::Unusable,
+                };
+                match ConfigKv::get_with_conn(&conn, key).await {
+                    Ok(Some(entry)) if entry.encrypted => ScopeRead::Unusable,
+                    Ok(Some(entry)) => {
+                        let trimmed = entry.value.trim();
+                        if trimmed.is_empty() {
+                            ScopeRead::Absent
+                        } else {
+                            ScopeRead::Value(trimmed.to_string())
+                        }
+                    }
+                    // Git config keys are case-insensitive; honour any spelling of the
+                    // same key (e.g. `core.attributesfile` for `core.attributesFile`).
+                    Ok(None) => match config_kv_ci_lookup(&conn, key).await {
+                        Ok(Some((_value, true))) => ScopeRead::Unusable,
+                        Ok(Some((value, false))) => {
+                            let trimmed = value.trim();
+                            if trimmed.is_empty() {
+                                ScopeRead::Absent
+                            } else {
+                                ScopeRead::Value(trimmed.to_string())
+                            }
+                        }
+                        Ok(None) => ScopeRead::Absent,
+                        Err(_) => ScopeRead::Unusable,
+                    },
+                    Err(_) => ScopeRead::Unusable,
+                }
+            }
         }
     }
 
@@ -2727,23 +3346,29 @@ async fn open_scoped_config_reader(
     db_path: &Path,
     role: DatabaseRole,
 ) -> Result<DatabaseConnection> {
-    match role {
-        DatabaseRole::Repository => get_db_conn_instance_for_path(db_path)
-            .await
-            .map_err(Into::into),
-        DatabaseRole::GlobalConfig | DatabaseRole::SystemConfig => {
-            let conn = schema::open_readonly_connection_for_role(
-                db_path,
-                std::time::Duration::from_secs(30),
-                role,
-            )
-            .await?;
-            schema::check_configuration_schema(&conn, role).await?;
-            Ok(conn)
-        }
-        DatabaseRole::Derived | DatabaseRole::Capture => Err(anyhow!(
-            "{role} databases cannot supply configuration defaults; select the owning configuration scope"
+    match detect_config_backend_for_db_path(db_path, role) {
+        crate::storage::StorageBackendKind::Redb => Err(anyhow!(
+            "config database '{}' uses redb storage; SQLite reader is unavailable",
+            db_path.display()
         )),
+        crate::storage::StorageBackendKind::Sqlite => match role {
+            DatabaseRole::Repository => get_db_conn_instance_for_path(db_path)
+                .await
+                .map_err(Into::into),
+            DatabaseRole::GlobalConfig | DatabaseRole::SystemConfig => {
+                let conn = schema::open_readonly_connection_for_role(
+                    db_path,
+                    std::time::Duration::from_secs(30),
+                    role,
+                )
+                .await?;
+                schema::check_configuration_schema(&conn, role).await?;
+                Ok(conn)
+            }
+            DatabaseRole::Derived | DatabaseRole::Capture => Err(anyhow!(
+                "{role} databases cannot supply configuration defaults; select the owning configuration scope"
+            )),
+        },
     }
 }
 
@@ -2777,30 +3402,125 @@ async fn read_config_value_from_db_path(
 /// Returns `Ok(None)` when the file does not exist (so callers can probe
 /// optional config locations cheaply). Errors are wrapped with the path so
 /// the user can diagnose `permission denied`/`schema mismatch` problems.
+fn detect_config_backend_for_db_path(
+    db_path: &Path,
+    role: DatabaseRole,
+) -> crate::storage::StorageBackendKind {
+    use crate::storage::{
+        StorageBackendKind,
+        config_store::{
+            CONFIG_REDB_FILE_NAME, ConfigScopeAuthority, inspect_config_scope_authority,
+        },
+    };
+    if db_path
+        .file_name()
+        .is_some_and(|name| name == CONFIG_REDB_FILE_NAME)
+        || db_path.extension().is_some_and(|ext| ext == "redb")
+    {
+        return StorageBackendKind::Redb;
+    }
+    let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return StorageBackendKind::Sqlite;
+    };
+    match role {
+        DatabaseRole::Repository => {
+            if crate::storage::runtime::has_redb_storage_markers(parent)
+                && matches!(
+                    crate::storage::runtime::detect_repo_backend(parent),
+                    Ok(StorageBackendKind::Redb)
+                )
+            {
+                StorageBackendKind::Redb
+            } else {
+                StorageBackendKind::Sqlite
+            }
+        }
+        DatabaseRole::GlobalConfig | DatabaseRole::SystemConfig => {
+            match inspect_config_scope_authority(parent, role) {
+                Ok(ConfigScopeAuthority::Manifest { manifest, .. }) => manifest.backend,
+                Ok(ConfigScopeAuthority::UnmanifestedRedb { .. }) => StorageBackendKind::Redb,
+                _ => StorageBackendKind::Sqlite,
+            }
+        }
+        _ => StorageBackendKind::Sqlite,
+    }
+}
+
+async fn open_redb_config_store_for_db_path(
+    db_path: &Path,
+    role: DatabaseRole,
+) -> Result<Option<std::sync::Arc<dyn crate::storage::ConfigStore>>> {
+    let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    let result = match role {
+        DatabaseRole::Repository => {
+            crate::storage::runtime::open_repo_config_store_read_only(parent).await
+        }
+        DatabaseRole::GlobalConfig | DatabaseRole::SystemConfig => {
+            crate::storage::config_store::open_config_scope_for_read(
+                parent,
+                role,
+                crate::storage::StorageBackendKind::Redb,
+            )
+            .await
+        }
+        DatabaseRole::Derived | DatabaseRole::Capture => {
+            return Err(anyhow!(
+                "{role} databases cannot supply configuration defaults; select the owning configuration scope"
+            ));
+        }
+    };
+    match result {
+        Ok(store) => Ok(Some(store)),
+        Err(crate::storage::error::StorageBackendError::NotFound { .. }) => Ok(None),
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to open redb config store at '{}'", parent.display())),
+    }
+}
+
 async fn read_config_entry_from_db_path(
     db_path: &Path,
     key: &str,
     role: DatabaseRole,
 ) -> Result<Option<ConfigKvEntry>> {
-    if !db_path
-        .try_exists()
-        .with_context(|| format!("failed to inspect config database '{}'", db_path.display()))?
-    {
-        return Ok(None);
-    }
+    match detect_config_backend_for_db_path(db_path, role) {
+        crate::storage::StorageBackendKind::Redb => {
+            let Some(store) = open_redb_config_store_for_db_path(db_path, role).await? else {
+                return Ok(None);
+            };
+            ConfigKv::get_with_store(store.as_ref(), key)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to query '{key}' from redb config store '{}'",
+                        db_path.display()
+                    )
+                })
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            if !db_path.try_exists().with_context(|| {
+                format!("failed to inspect config database '{}'", db_path.display())
+            })? {
+                return Ok(None);
+            }
 
-    let conn = open_scoped_config_reader(db_path, role)
-        .await
-        .with_context(|| format!("failed to open config database '{}'", db_path.display()))?;
-    if !scoped_config_has_kv(&conn, role).await? {
-        return Ok(None);
+            let conn = open_scoped_config_reader(db_path, role)
+                .await
+                .with_context(|| {
+                    format!("failed to open config database '{}'", db_path.display())
+                })?;
+            if !scoped_config_has_kv(&conn, role).await? {
+                return Ok(None);
+            }
+            ConfigKv::get_with_conn(&conn, key).await.with_context(|| {
+                format!(
+                    "failed to query '{key}' from config database '{}'",
+                    db_path.display()
+                )
+            })
+        }
     }
-    ConfigKv::get_with_conn(&conn, key).await.with_context(|| {
-        format!(
-            "failed to query '{key}' from config database '{}'",
-            db_path.display()
-        )
-    })
 }
 
 pub async fn read_local_config_value_from_db_path(
@@ -2818,79 +3538,128 @@ async fn read_config_entry_from_db_path_case_insensitive(
     key: &str,
     role: DatabaseRole,
 ) -> Result<Option<ConfigKvEntry>> {
-    let exists = db_path
-        .try_exists()
-        .with_context(|| format!("failed to inspect config database '{}'", db_path.display()))?;
-    if !exists {
-        return Ok(None);
-    }
-
-    let Some((section, subsection, variable)) = split_git_config_key(key) else {
-        return Ok(None);
-    };
-    let conn = open_scoped_config_reader(db_path, role)
-        .await
-        .with_context(|| format!("failed to open config database '{}'", db_path.display()))?;
-
-    let entries = if scoped_config_has_kv(&conn, role).await? {
-        config_kv::Entity::find()
-            .order_by_desc(config_kv::Column::Id)
-            .all(&conn)
-            .await
-            .with_context(|| {
+    match detect_config_backend_for_db_path(db_path, role) {
+        crate::storage::StorageBackendKind::Redb => {
+            let Some(store) = open_redb_config_store_for_db_path(db_path, role).await? else {
+                return Ok(None);
+            };
+            let entries = ConfigKv::list_all_with_store(store.as_ref())
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to query '{key}' from redb config store '{}'",
+                        db_path.display()
+                    )
+                })?;
+            if let Some(entry) = entries
+                .into_iter()
+                .rev()
+                .find(|entry| git_config_key_matches(&entry.key, key))
+            {
+                return Ok(Some(entry));
+            }
+            let Some((section, subsection, variable)) = split_git_config_key(key) else {
+                return Ok(None);
+            };
+            let legacy_entries = store.list_legacy_entries().await.with_context(|| {
                 format!(
-                    "failed to query '{key}' from config database '{}'",
+                    "failed to query legacy config for '{key}' from redb config store '{}'",
                     db_path.display()
                 )
-            })?
-    } else {
-        Vec::new()
-    };
-    if let Some(entry) = entries
-        .iter()
-        .find(|entry| git_config_key_matches(&entry.key, key))
-    {
-        return Ok(Some(ConfigKvEntry::from_model(entry)));
-    }
+            })?;
+            Ok(legacy_entries
+                .into_iter()
+                .rev()
+                .find(|entry| {
+                    entry.configuration.eq_ignore_ascii_case(section)
+                        && entry.name.as_deref() == subsection
+                        && entry.key.eq_ignore_ascii_case(variable)
+                })
+                .map(|entry| ConfigKvEntry {
+                    key: key.to_string(),
+                    value: entry.value,
+                    encrypted: false,
+                }))
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let exists = db_path.try_exists().with_context(|| {
+                format!("failed to inspect config database '{}'", db_path.display())
+            })?;
+            if !exists {
+                return Ok(None);
+            }
 
-    // A database missing the legacy `config` table entirely has no legacy rows
-    // by construction. Probing first keeps a store whose bootstrap omitted the
-    // table from failing every lookup with `no such table: config` (which made
-    // `libra init` unusable from `$HOME`, where the config cascade reads the
-    // home DB as the local scope).
-    let has_legacy_table = crate::internal::db::sqlite_schema_contains(&conn, "table", "config")
-        .await
-        .with_context(|| {
-            format!(
-                "failed to inspect legacy config schema in database '{}'",
-                db_path.display()
-            )
-        })?;
-    if !has_legacy_table {
-        return Ok(None);
+            let Some((section, subsection, variable)) = split_git_config_key(key) else {
+                return Ok(None);
+            };
+            let conn = open_scoped_config_reader(db_path, role)
+                .await
+                .with_context(|| {
+                    format!("failed to open config database '{}'", db_path.display())
+                })?;
+
+            let entries = if scoped_config_has_kv(&conn, role).await? {
+                config_kv::Entity::find()
+                    .order_by_desc(config_kv::Column::Id)
+                    .all(&conn)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to query '{key}' from config database '{}'",
+                            db_path.display()
+                        )
+                    })?
+            } else {
+                Vec::new()
+            };
+            if let Some(entry) = entries
+                .iter()
+                .find(|entry| git_config_key_matches(&entry.key, key))
+            {
+                return Ok(Some(ConfigKvEntry::from_model(entry)));
+            }
+
+            // A database missing the legacy `config` table entirely has no legacy rows
+            // by construction. Probing first keeps a store whose bootstrap omitted the
+            // table from failing every lookup with `no such table: config` (which made
+            // `libra init` unusable from `$HOME`, where the config cascade reads the
+            // home DB as the local scope).
+            let has_legacy_table =
+                crate::internal::db::sqlite_schema_contains(&conn, "table", "config")
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to inspect legacy config schema in database '{}'",
+                            db_path.display()
+                        )
+                    })?;
+            if !has_legacy_table {
+                return Ok(None);
+            }
+            let legacy_entries = config::Entity::find()
+                .order_by_desc(config::Column::Id)
+                .all(&conn)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to query legacy config for '{key}' from database '{}'",
+                        db_path.display()
+                    )
+                })?;
+            Ok(legacy_entries
+                .iter()
+                .find(|entry| {
+                    entry.configuration.eq_ignore_ascii_case(section)
+                        && entry.name.as_deref() == subsection
+                        && entry.key.eq_ignore_ascii_case(variable)
+                })
+                .map(|entry| ConfigKvEntry {
+                    key: key.to_string(),
+                    value: entry.value.clone(),
+                    encrypted: false,
+                }))
+        }
     }
-    let legacy_entries = config::Entity::find()
-        .order_by_desc(config::Column::Id)
-        .all(&conn)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to query legacy config for '{key}' from database '{}'",
-                db_path.display()
-            )
-        })?;
-    Ok(legacy_entries
-        .iter()
-        .find(|entry| {
-            entry.configuration.eq_ignore_ascii_case(section)
-                && entry.name.as_deref() == subsection
-                && entry.key.eq_ignore_ascii_case(variable)
-        })
-        .map(|entry| ConfigKvEntry {
-            key: key.to_string(),
-            value: entry.value.clone(),
-            encrypted: false,
-        }))
 }
 
 /// Split a Git-style dotted config key into section, optional subsection, and
@@ -3321,63 +4090,196 @@ impl Config {
         Ok(())
     }
 
+    fn legacy_dotted_key(configuration: &str, name: Option<&str>, key: &str) -> String {
+        match name {
+            Some(n) => format!("{configuration}.{n}.{key}"),
+            None => format!("{configuration}.{key}"),
+        }
+    }
+
+    fn detect_current_backend() -> crate::storage::StorageBackendKind {
+        crate::storage::runtime::detect_current_repo_backend()
+            .unwrap_or(crate::storage::StorageBackendKind::Sqlite)
+    }
+
     /// Pool-acquiring counterpart of [`Self::insert_with_conn`]. Deprecated.
     pub async fn insert(configuration: &str, name: Option<&str>, key: &str, value: &str) {
-        let db = get_db_conn_instance().await;
-        Self::insert_with_conn(&db, configuration, name, key, value).await;
+        match Self::detect_current_backend() {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .expect("legacy Config::insert: failed to open redb config store");
+                let dotted = Self::legacy_dotted_key(configuration, name, key);
+                store
+                    .add(&dotted, value, false)
+                    .await
+                    .expect("legacy Config::insert: redb store add failed");
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::insert_with_conn(&db, configuration, name, key, value).await;
+            }
+        }
     }
 
     /// Update one configuration entry in database using given configuration, name, key and value.
     pub async fn update(configuration: &str, name: Option<&str>, key: &str, value: &str) -> Model {
-        let db = get_db_conn_instance().await;
-        Self::update_with_conn(&db, configuration, name, key, value).await
+        match Self::detect_current_backend() {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .expect("legacy Config::update: failed to open redb config store");
+                let dotted = Self::legacy_dotted_key(configuration, name, key);
+                store
+                    .set(&dotted, value, false)
+                    .await
+                    .expect("legacy Config::update: redb store set failed");
+                Model {
+                    id: 0,
+                    configuration: configuration.to_string(),
+                    name: name.map(str::to_string),
+                    key: key.to_string(),
+                    value: value.to_string(),
+                }
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::update_with_conn(&db, configuration, name, key, value).await
+            }
+        }
     }
 
     /// Get one configuration value (legacy table). Deprecated.
     pub async fn get(configuration: &str, name: Option<&str>, key: &str) -> Option<String> {
-        let db = get_db_conn_instance().await;
-        Self::get_with_conn(&db, configuration, name, key).await
+        match Self::detect_current_backend() {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                    .await
+                    .expect("legacy Config::get: failed to open redb config store");
+                let dotted = Self::legacy_dotted_key(configuration, name, key);
+                store
+                    .get_all(&dotted)
+                    .await
+                    .expect("legacy Config::get: redb store query failed")
+                    .into_iter()
+                    .next()
+                    .map(|e| e.value)
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::get_with_conn(&db, configuration, name, key).await
+            }
+        }
     }
 
     /// Get remote repo name by branch name (legacy).
     /// - Returns `None` when `branch.<name>.remote` is unset; callers usually
     ///   need to `branch --set-upstream` first.
     pub async fn get_remote(branch: &str) -> Option<String> {
-        let db = get_db_conn_instance().await;
-        Self::get_remote_with_conn(&db, branch).await
+        match Self::detect_current_backend() {
+            crate::storage::StorageBackendKind::Redb => {
+                Self::get("branch", Some(branch), "remote").await
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::get_remote_with_conn(&db, branch).await
+            }
+        }
     }
 
     /// Get remote repo name of current branch (legacy).
     /// Returns `Err(())` when HEAD is detached.
     pub async fn get_current_remote() -> Result<Option<String>> {
-        let db = get_db_conn_instance().await;
-        Self::get_current_remote_with_conn(&db).await
+        match Self::detect_current_backend() {
+            crate::storage::StorageBackendKind::Redb => match Head::current().await {
+                Head::Branch(name) => Ok(Self::get_remote(&name).await),
+                Head::Detached(_) => anyhow::bail!("HEAD is detached, cannot get remote"),
+            },
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::get_current_remote_with_conn(&db).await
+            }
+        }
     }
 
     /// Pool-acquiring counterpart of [`Self::get_remote_url_with_conn`].
     /// Panics when no URL is configured (legacy behaviour).
     pub async fn get_remote_url(remote: &str) -> String {
-        let db = get_db_conn_instance().await;
-        Self::get_remote_url_with_conn(&db, remote).await
+        match Self::detect_current_backend() {
+            crate::storage::StorageBackendKind::Redb => {
+                match Self::get("remote", Some(remote), "url").await {
+                    Some(url) => url,
+                    None => panic!("fatal: No URL configured for remote '{remote}'."),
+                }
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::get_remote_url_with_conn(&db, remote).await
+            }
+        }
     }
 
     /// Returns `None` if no remote is set on the current branch.
     pub async fn get_current_remote_url() -> Option<String> {
-        let db = get_db_conn_instance().await;
-        Self::get_current_remote_url_with_conn(&db).await
+        match Self::detect_current_backend() {
+            crate::storage::StorageBackendKind::Redb => match Self::get_current_remote()
+                .await
+                .expect("legacy Config::get_current_remote_url: HEAD is detached")
+            {
+                Some(remote) => Some(Self::get_remote_url(&remote).await),
+                None => None,
+            },
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::get_current_remote_url_with_conn(&db).await
+            }
+        }
     }
 
     /// Get all configuration values (legacy multi-value reader).
     /// e.g. `remote.origin.fetch` may have multiple entries.
     pub async fn get_all(configuration: &str, name: Option<&str>, key: &str) -> Vec<String> {
-        let db = get_db_conn_instance().await;
-        Self::get_all_with_conn(&db, configuration, name, key).await
+        match Self::detect_current_backend() {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                    .await
+                    .expect("legacy Config::get_all: failed to open redb config store");
+                let dotted = Self::legacy_dotted_key(configuration, name, key);
+                store
+                    .get_all(&dotted)
+                    .await
+                    .expect("legacy Config::get_all: redb store query failed")
+                    .into_iter()
+                    .map(|e| e.value)
+                    .collect()
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::get_all_with_conn(&db, configuration, name, key).await
+            }
+        }
     }
 
     /// Get literally all the entries in database without any filtering.
     pub async fn list_all() -> Vec<(String, String)> {
-        let db = get_db_conn_instance().await;
-        Self::list_all_with_conn(&db).await
+        match Self::detect_current_backend() {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                    .await
+                    .expect("legacy Config::list_all: failed to open redb config store");
+                store
+                    .list_all()
+                    .await
+                    .expect("legacy Config::list_all: redb store query failed")
+                    .into_iter()
+                    .map(|e| (e.key, e.value))
+                    .collect()
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::list_all_with_conn(&db).await
+            }
+        }
     }
 
     /// Delete one or all configuration entries using given key and value pattern.
@@ -3388,16 +4290,53 @@ impl Config {
         valuepattern: Option<&str>,
         delete_all: bool,
     ) -> Result<(), sea_orm::DbErr> {
-        let db = get_db_conn_instance().await;
-        Self::remove_config_with_conn(
-            db.as_db_conn_ref(),
-            configuration,
-            name,
-            key,
-            valuepattern,
-            delete_all,
-        )
-        .await
+        match Self::detect_current_backend() {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+                let dotted = Self::legacy_dotted_key(configuration, name, key);
+                let entries = store
+                    .get_all(&dotted)
+                    .await
+                    .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+                let mut kept = Vec::with_capacity(entries.len());
+                let mut removed_any = false;
+                for entry in entries {
+                    let matches = valuepattern.is_none_or(|vp| entry.value.contains(vp));
+                    if matches && (delete_all || !removed_any) {
+                        removed_any = true;
+                    } else {
+                        kept.push(entry);
+                    }
+                }
+                if removed_any {
+                    store
+                        .unset_all(&dotted)
+                        .await
+                        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+                    for entry in kept {
+                        store
+                            .add(&dotted, &entry.value, entry.encrypted)
+                            .await
+                            .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+                    }
+                }
+                Ok(())
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::remove_config_with_conn(
+                    db.as_db_conn_ref(),
+                    configuration,
+                    name,
+                    key,
+                    valuepattern,
+                    delete_all,
+                )
+                .await
+            }
+        }
     }
 
     /// Remove every row matching the given `(configuration, name, key)` triple.
@@ -3415,8 +4354,32 @@ impl Config {
 
     /// Pool-acquiring counterpart of [`Self::remove_remote_with_conn`].
     pub async fn remove_remote(name: &str) -> Result<(), String> {
-        let db = get_db_conn_instance().await;
-        Self::remove_remote_with_conn(&db, name).await
+        match Self::detect_current_backend() {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let prefix = format!("remote.{name}.");
+                let entries = store
+                    .get_by_prefix(&prefix)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if entries.is_empty() {
+                    return Err(format!("fatal: No such remote: {name}"));
+                }
+                let mut keys: Vec<String> = entries.into_iter().map(|e| e.key).collect();
+                keys.sort();
+                keys.dedup();
+                for k in keys {
+                    store.unset_all(&k).await.map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::remove_remote_with_conn(&db, name).await
+            }
+        }
     }
 }
 
@@ -4310,6 +5273,25 @@ mod tests {
     /// value falls through, and nothing on this READ path may mutate the
     /// store (no migration on open).
     #[tokio::test]
+    async fn cascaded_fresh_read_matches_variable_case_insensitively() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let local = temp.path().join("local.db");
+        let global = temp.path().join("global.db");
+        write_config_db(&local, "core.attributesfile", "/local/attributes", false).await;
+        write_config_db(&global, "core.attributesFile", "/global/attributes", false).await;
+        assert_eq!(
+            read_cascaded_fresh_conn_at(Some(&local), Some(&global), "core.attributesFile").await,
+            Some("/local/attributes".to_string()),
+            "case-insensitive local key wins"
+        );
+        assert_eq!(
+            read_cascaded_fresh_conn_at(None, Some(&global), "core.attributesFile").await,
+            Some("/global/attributes".to_string()),
+            "case-insensitive global key"
+        );
+    }
+
+    #[tokio::test]
     async fn fresh_conn_cascade_pins_precedence_and_failure_isolation() {
         let temp = tempfile::tempdir().expect("create tempdir");
         let key = "core.excludesFile";
@@ -4617,6 +5599,121 @@ mod tests {
         let re_keys: Vec<String> = re_entries.into_iter().map(|e| e.key).collect();
         assert_eq!(re_keys, vec!["zz.key", "aa.key", "mm.key"]);
         db.close().await.expect("close db");
+    }
+
+    /// `RB-13` AC3 & AC4: verify repository `ConfigKv` on pure `Redb`, `GlobalConfig`
+    /// & `SystemConfig` `ADR-RB-02` #2 dispatch (fail-closed on unmigrated SQLite
+    /// under `Redb` runtime instead of returning empty config), and `vault.rs` KV
+    /// access via `ConfigStore` while preserving `.libra/vault.db` isolation.
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(cwd, env)]
+    async fn redb_config_cascade_global_system_fallback_and_vault_kv() {
+        use crate::{
+            internal::vault,
+            storage::{
+                StorageBackendKind, config_store::open_or_create_locked_config_scope_for_write,
+                runtime::init_redb_repository_storage,
+            },
+            utils::test::ChangeDirGuard,
+        };
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let repo_root = tmp.path().join("repo");
+        let dot_libra = repo_root.join(".libra");
+        std::fs::create_dir_all(dot_libra.join("objects")).expect("mkdir objects");
+        let _paths = init_redb_repository_storage(&dot_libra)
+            .await
+            .expect("init pure redb repo");
+        let _guard = ChangeDirGuard::new(&repo_root);
+
+        // 1. Repository ConfigKv read/write on pure redb (zero libra.db).
+        ConfigKv::set("user.name", "redb-dev", false)
+            .await
+            .expect("set user.name on redb");
+        ConfigKv::set("user.email", "redb@example.com", false)
+            .await
+            .expect("set user.email on redb");
+        assert_eq!(
+            ConfigKv::get("user.name")
+                .await
+                .expect("get user.name")
+                .map(|e| e.value),
+            Some("redb-dev".to_string())
+        );
+
+        // 2. Vault KV helper routes through ConfigStore without touching vault.db.
+        let cfg_rw = crate::storage::runtime::open_current_repo_config_store_read_write()
+            .await
+            .expect("open redb config store rw");
+        vault::restore_cfg_value_with_store(
+            cfg_rw.as_ref(),
+            "vault.gpg.generated_key_name",
+            Some("libra-signing-test".to_string()),
+        )
+        .await
+        .expect("write vault key via ConfigStore");
+        assert_eq!(
+            vault::read_cfg_value_with_store(cfg_rw.as_ref(), "vault.gpg.generated_key_name").await,
+            Some("libra-signing-test".to_string())
+        );
+        assert!(
+            !dot_libra.join("vault.db").exists(),
+            "vault KV ConfigStore path must not touch or synthesize vault.db"
+        );
+        assert!(
+            !dot_libra.join("libra.db").exists(),
+            "redb config ops must never create libra.db"
+        );
+
+        // 3. GlobalConfig & SystemConfig ADR-RB-02 #2 dispatch under Redb runtime:
+        //    (a) Fresh redb scope writes and reads cleanly.
+        let global_dir = tmp.path().join("global-redb");
+        let system_dir = tmp.path().join("system-redb");
+        std::fs::create_dir_all(&global_dir).expect("mkdir global");
+        std::fs::create_dir_all(&system_dir).expect("mkdir system");
+        {
+            let g_scope = open_or_create_locked_config_scope_for_write(
+                &global_dir,
+                DatabaseRole::GlobalConfig,
+                StorageBackendKind::Redb,
+                crate::storage::DEFAULT_CONFIG_SCOPE_LOCK_TIMEOUT,
+            )
+            .await
+            .expect("create global redb config scope");
+            g_scope
+                .store()
+                .set("core.editor", "hx", false)
+                .await
+                .expect("set global core.editor");
+        }
+        assert_eq!(
+            ConfigKv::get_in_config_scope(
+                &global_dir,
+                DatabaseRole::GlobalConfig,
+                StorageBackendKind::Redb,
+                "core.editor",
+            )
+            .await
+            .expect("read global redb scope")
+            .map(|e| e.value),
+            Some("hx".to_string())
+        );
+
+        //    (b) Unmigrated legacy SQLite `config.db` under Redb runtime fails closed
+        //        (never silently returns empty config!).
+        let unmigrated_sys = tmp.path().join("system-legacy-sqlite");
+        std::fs::create_dir_all(&unmigrated_sys).expect("mkdir unmigrated system");
+        std::fs::write(unmigrated_sys.join("config.db"), b"SQLite format 3\0").expect("seed db");
+        let err = ConfigKv::get_in_config_scope(
+            &unmigrated_sys,
+            DatabaseRole::SystemConfig,
+            StorageBackendKind::Redb,
+            "core.editor",
+        )
+        .await
+        .expect_err("pure-redb runtime must fail closed on unmigrated SQLite SystemConfig");
+        assert_eq!(err.stable_code_str(), "LBR-CLI-003");
     }
 }
 

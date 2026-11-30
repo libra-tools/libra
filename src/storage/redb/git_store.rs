@@ -499,7 +499,7 @@ fn initialize_rb04b_git_tables(wtx: &WriteTransaction) -> StorageResult<()> {
     Ok(())
 }
 
-fn initialize_core_git_tables(wtx: &WriteTransaction) -> StorageResult<()> {
+pub(crate) fn initialize_core_git_tables(wtx: &WriteTransaction) -> StorageResult<()> {
     let _ = wtx
         .open_table(REFERENCE_TABLE)
         .map_err(|err| map_redb_table_err(err, "init reference table"))?;
@@ -2079,6 +2079,79 @@ impl GitStore for RedbGitStore {
         .await
     }
 
+    async fn delete_reflog_entries(
+        &self,
+        ref_name: &str,
+        worktree_id: Option<&str>,
+        ids: &[i64],
+    ) -> StorageResult<usize> {
+        if ref_name.is_empty() || ref_name.contains('\0') {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "reflog ref_name must be non-empty".to_string(),
+            });
+        }
+        validate_worktree_filter(worktree_id)?;
+        if ref_name != REFLOG_HEAD_REF_NAME && worktree_id.is_some() {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "non-HEAD reflog mutations must not specify a worktree_id".to_string(),
+            });
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let ref_name_owned = ref_name.to_string();
+        let wt_scope = worktree_id.unwrap_or_default().to_string();
+        let ids_owned: Vec<u64> = ids
+            .iter()
+            .filter_map(|&id| u64::try_from(id).ok())
+            .collect();
+
+        self.run_write_conditional(move |wtx| {
+            let mut idx_table = wtx
+                .open_table(REFLOG_BY_REF_INDEX)
+                .map_err(|err| map_redb_table_err(err, "open reflog_by_ref index"))?;
+            let mut reflog_table = wtx
+                .open_table(REFLOG_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reflog table"))?;
+
+            let mut deleted = 0usize;
+            for id in ids_owned {
+                let removed_idx = idx_table
+                    .remove((ref_name_owned.as_str(), wt_scope.as_str(), id))
+                    .map_err(|err| map_redb_storage_err(err, "remove reflog_by_ref index entry"))?
+                    .is_some();
+                if removed_idx {
+                    let _ = reflog_table
+                        .remove(id)
+                        .map_err(|err| map_redb_storage_err(err, "remove reflog primary row"))?;
+                    deleted += 1;
+                }
+            }
+            Ok((true, deleted))
+        })
+        .await
+    }
+
+    async fn list_all_reflogs(&self) -> StorageResult<Vec<ReflogEntry>> {
+        self.run_read(move |rtx| {
+            let Some(reflog_table) =
+                open_optional_read_table(rtx, REFLOG_TABLE, "open reflog table")?
+            else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            let iter = reflog_table
+                .iter()
+                .map_err(|err| map_redb_storage_err(err, "iterate reflog table"))?;
+            for entry in iter.rev() {
+                let (k, v) = entry.map_err(|err| map_redb_storage_err(err, "read reflog row"))?;
+                out.push(decode_reflog_row(k.value(), v.value())?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     async fn prepare_bridge_publication(
         &self,
         operation_id: &str,
@@ -2367,6 +2440,36 @@ impl GitStore for RedbGitStore {
                 }
             }
             Ok((updated > 0, updated))
+        })
+        .await
+    }
+
+    async fn delete_object_index_rows(
+        &self,
+        repo_id: &str,
+        o_ids: &[String],
+    ) -> StorageResult<usize> {
+        validate_non_empty_identifier(repo_id, "object_index repo_id")?;
+        if o_ids.is_empty() {
+            return Ok(0);
+        }
+        let repo_owned = repo_id.to_string();
+        let oids_owned: Vec<String> = o_ids.to_vec();
+        self.run_write_conditional(move |wtx| {
+            let mut obj_table = wtx
+                .open_table(OBJECT_INDEX_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open object_index table for delete"))?;
+            let mut deleted = 0usize;
+            for oid in &oids_owned {
+                if obj_table
+                    .remove((repo_owned.as_str(), oid.as_str()))
+                    .map_err(|err| map_redb_storage_err(err, "remove object_index row"))?
+                    .is_some()
+                {
+                    deleted += 1;
+                }
+            }
+            Ok((deleted > 0, deleted))
         })
         .await
     }
@@ -2708,6 +2811,31 @@ impl GitStore for RedbGitStore {
                 if found_ref != ref_owned {
                     break;
                 }
+                let blob = decode_note_row(v.value())?;
+                out.push(NoteRecord {
+                    notes_ref: found_ref.to_string(),
+                    object: found_obj.to_string(),
+                    blob,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn list_all_notes(&self) -> StorageResult<Vec<NoteRecord>> {
+        self.run_read(move |rtx| {
+            let Some(table) = open_optional_read_table(rtx, NOTES_TABLE, "open notes table")?
+            else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            let iter = table
+                .iter()
+                .map_err(|err| map_redb_storage_err(err, "iterate notes table"))?;
+            for entry in iter {
+                let (k, v) = entry.map_err(|err| map_redb_storage_err(err, "read note entry"))?;
+                let (found_ref, found_obj) = k.value();
                 let blob = decode_note_row(v.value())?;
                 out.push(NoteRecord {
                     notes_ref: found_ref.to_string(),

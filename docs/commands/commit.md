@@ -169,7 +169,9 @@ libra commit -e -m "Draft message"
 
 ### `--allow-empty-message`
 
-Allow a commit whose message is empty after cleanup. This also bypasses the
+Allow a commit whose message is empty after cleanup. Without this flag, a message
+containing only blank lines and `Signed-off-by:` trailers is treated as empty;
+`--cleanup=verbatim` keeps any non-empty byte sequence. This also bypasses the
 unedited-template abort. It does **not** imply `--allow-empty` (an empty index
 still needs that flag). A `commit-msg` hook can still reject the empty file.
 
@@ -181,7 +183,8 @@ used directly. When the `-t` flag is unset, the `commit.template` config (a file
 leading `~/` expanded to `$HOME`) is consulted. The template is **ignored** when a message
 source (`-m`/`-F`/`-C`/`-c`/`--fixup`/`--squash`) is given — that source wins and the template
 file is not even read. As in Git, if the editor leaves the template unchanged the commit is
-aborted ("you did not edit the message"); a template that cleans to an empty message
+aborted ("you did not edit the message") — except under `--cleanup=verbatim`,
+where a non-empty unchanged template is committed byte-for-byte; a template that cleans to an empty message
 (comment-only under `strip`/`default`) reports `aborting commit due to empty commit message`
 instead. `--no-edit` bypasses the unedited-template check.
 
@@ -315,7 +318,9 @@ and commits it — matching Git's `t2203` behavior.
 ### `-s, --signoff`
 
 Add a `Signed-off-by` trailer at the end of the commit message, using the committer's
-identity.
+identity. If the message's final trailer line is already that exact signoff, nothing is
+appended; otherwise the signoff joins the existing trailer block without an extra blank
+line.
 
 ```bash
 libra commit -s -m "Add feature"
@@ -606,10 +611,14 @@ libra commit --no-agent-trailer -m "Keep association local"
 
 ### `--reset-author`
 
-When amending, reset the author to the current author identity and date instead
-of preserving the amended commit's original author. Current author identity/date
-honors `GIT_AUTHOR_*` and `--date` as described above. For new non-amend commits
-this is already the default.
+`--amend --author=<ident>` replaces only the author name/email and preserves
+the amended commit's original author date and timezone unless `--date` is given.
+When amending, `--reset-author` instead resets the author to the current author
+identity and date. Current author identity/date
+honors `GIT_AUTHOR_*` and `--date` as described above. `--reset-author` is accepted
+only with `-C`, `-c`, or `--amend`, or while concluding a stopped cherry-pick; it
+cannot be combined with `--author`. During a stopped cherry-pick, a plain `commit`
+(including `--no-edit`) seeds the picked commit's message.
 
 ```bash
 libra commit --amend --reset-author --no-edit
@@ -644,6 +653,12 @@ Normal commit:
 [main abc1234] Add new feature
  2 files changed (new: 1, modified: 1, deleted: 0)
 ```
+
+When `--author` (or reused author metadata) differs from the committer identity by name or
+email, the summary adds ` Author: Name <email>` before the file statistics. When `--date`
+is used, or `-C`/`-c`/`--amend` reuses an author without `--reset-author`, it also adds
+` Date: <Git default author date>` in the author's own timezone offset. `--json` and
+`--quiet` do not emit these lines.
 
 Root commit:
 
@@ -911,3 +926,7 @@ records a commit whose message is empty
 > `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
 > listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
 > `completions` run in that layout.
+
+commit rejects -m with fixup amend or reword and unknown prefixes.
+
+Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.

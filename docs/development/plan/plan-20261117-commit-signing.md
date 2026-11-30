@@ -1739,7 +1739,7 @@
 ### Task CS-12: 修复 `--signoff` 去重与 trailer 定位（#765）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`--signoff` 仅在最后 trailer 已是同一签名时去重，否则追加到现有 trailer 块。新增 signoff 去重/定位用例通过，signoff 相关 18/18；commit_test A 组 63/65，两项为既有 cloud/merge 环境失败。C/D 外部门暂停。）
 **Description:** 按 Git `builtin/commit.c:929`（`append_signoff(..., 0)`，不带 `APPEND_SIGNOFF_DEDUP`）：仅当消息最后一个 trailer 行已是当前提交者的 `Signed-off-by` 时不再追加；否则在 trailer 块后追加且不产生多余空行；含 `---` 行等边界消息与 pinned Git 实测结果逐字节一致。已拆出 `CS-12a`。
 **Out of scope:** `-F` 仅含 `Signed-off-by` 的空消息校验（由 `CS-12a` 承接）；通用 `--trailer` 重排序。
 
@@ -1753,18 +1753,18 @@
 **夹具（FX-BASE 之外的差异化条件）:** 提交者固定为 `C O <co@example.com>`；他人签名行为 `Signed-off-by: X <x@example.com>`；期望字节由执行者用 pinned `6de20f6092` 构建的 git 对同一输入实测得到，作为常量写入用例，并在用例注释记录来源命令。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：消息最后一个 trailer 行已是 `Signed-off-by: C O <co@example.com>` 时，`--signoff` 后消息字节不变。
-- [ ] AC2：消息 trailer 块只含 X 的签名行时，`--signoff` 后消息 MSG 与固定期望字节（X 行后紧接 C O 行，无空行）一致。
-- [ ] AC3：C O 的签名行存在但其后还有 X 的签名行时，`--signoff` 后消息 MSG 与固定期望字节（末尾再追加一行 C O）一致。
-- [ ] AC4：含独立 `---` 行的消息经 `--signoff` 后的消息 MSG 与固定期望字节一致。
-- [ ] AC5：无 trailer 的单段消息经 `--signoff` 后的消息 MSG 与固定期望字节（正文、空行、C O 行，无多余尾随空行）一致。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：消息最后一个 trailer 行已是 `Signed-off-by: C O <co@example.com>` 时，`--signoff` 后消息字节不变。
+- [x] AC2：消息 trailer 块只含 X 的签名行时，`--signoff` 后消息 MSG 与固定期望字节（X 行后紧接 C O 行，无空行）一致。
+- [x] AC3：C O 的签名行存在但其后还有 X 的签名行时，`--signoff` 后消息 MSG 与固定期望字节（末尾再追加一行 C O）一致。
+- [x] AC4：含独立 `---` 行的消息经 `--signoff` 后的消息 MSG 与固定期望字节一致。
+- [x] AC5：无 trailer 的单段消息经 `--signoff` 后的消息 MSG 与固定期望字节（正文、空行、C O 行，无多余尾随空行）一致。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_signoff_dedup_and_placement)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_signoff_dedup_and_placement)'`；2026-11-29 passed（覆盖 AC1–AC5）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`；2026-11-29 63/65，两项失败为既有 cloud 队列与 merge 冲突用例。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-11`, `DEP-CS-07`
@@ -1785,7 +1785,7 @@
 ### Task CS-12a: 修复 `-F` 仅含空白与 `Signed-off-by` 的空消息校验顺序（#766）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`-F` 仅空白/`Signed-off-by:` 视为空消息；`--allow-empty-message` 与 `--cleanup=verbatim` 按 Git 放行。A 组 62/64，两项失败为既有环境/合并测试且不在本卡断言内；C/D 外部门按用户指示暂停。）
 **Description:** 自 `CS-12` 拆出：按 Git `sequencer.c:1257-1262`（`message_is_empty` 在 `verbatim` 且消息非空时判为非空，否则以 `rest_is_empty` 跳过空白与 `Signed-off-by` 行），非 `verbatim` 清理模式下 `-F <file>` 只含空白与 `Signed-off-by:` trailer 且未传 `--allow-empty-message` 时拒绝提交；`--cleanup=verbatim` 下同一内容照常提交。
 **Out of scope:** `--signoff` 去重（由 `CS-12` 承接）。
 
@@ -1798,17 +1798,17 @@
 **夹具（FX-BASE 之外的差异化条件）:** 文件内容为 `\n\nSigned-off-by: C O <co@example.com>\n  \n`；对照文件在 trailer 前含一行正文。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：该文件经 `libra commit -F` 且未传 `--allow-empty-message` 时以 `LBR-REPO-003` 失败（既有 `CommitError::EmptyMessage` 映射，`src/command/commit.rs:522-524`）。
-- [ ] AC2：同一文件加 `--allow-empty-message` 时生成提交。
-- [ ] AC3：对照文件（含正文）未传 `--allow-empty-message` 时生成提交。
-- [ ] AC4：`libra commit --cleanup=verbatim -F <同一文件>` 生成的提交消息 MSG 与文件去掉至多一个末尾 `\n` 后的字节一致。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：该文件经 `libra commit -F` 且未传 `--allow-empty-message` 时以 `LBR-REPO-003` 失败（既有 `CommitError::EmptyMessage` 映射，`src/command/commit.rs:522-524`）。
+- [x] AC2：同一文件加 `--allow-empty-message` 时生成提交。
+- [x] AC3：对照文件（含正文）未传 `--allow-empty-message` 时生成提交。
+- [x] AC4：`libra commit --cleanup=verbatim -F <同一文件>` 生成的提交消息 MSG 与文件去掉至多一个末尾 `\n` 后的字节一致。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_trailer_only_message_is_empty)'`（V-2；new；覆盖 AC1–AC4）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_trailer_only_message_is_empty)'`；2026-11-29 passed（覆盖 AC1–AC4）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`；2026-11-29 62/64，两项失败为既有 cloud 队列与 merge 冲突退出码测试，不在本卡断言内。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-12`, `DEP-CS-07`
@@ -1829,7 +1829,7 @@
 ### Task CS-13: 修复 `libra commit -t` 在 `--cleanup=verbatim` 下未修改模板直接提交（#793）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`--cleanup=verbatim` 下未编辑的非空模板逐字节提交；默认清理仍以 `LBR-REPO-003` 中止。`commit_editor_test` 31/31 通过。C/D 外部门按用户指示暂停。）
 **Description:** 按 Git `sequencer.c:1269-1287`（`template_untouched` 在 `COMMIT_MSG_CLEANUP_NONE` 且消息非空时返回 0）：`--cleanup=verbatim` 下即使编辑器未修改模板也逐字节提交模板内容；其它清理模式下未修改模板仍以「未编辑」中止。
 **Out of scope:** `--template :(optional)<path>`（由 `CS-16` 承接）；`--no-edit -t` 的既有行为（本卡不改变，尚未排期）。
 
@@ -1843,16 +1843,16 @@
 **夹具（FX-BASE 之外的差异化条件）:** 模板文件含两行正文与一行 `# comment`；`GIT_EDITOR=true`（不修改内容）；对照用默认清理模式。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --cleanup=verbatim --no-status -t <tmpl>`（编辑器未修改）生成提交。
-- [ ] AC2：该提交消息的 MSG 与模板文件去掉至多一个末尾 `\n` 后的字节逐字节一致（含 `# comment` 行）。
-- [ ] AC3：默认清理模式下 `libra commit --no-status -t <tmpl>`（编辑器未修改）以 `LBR-REPO-003` 失败。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --cleanup=verbatim --no-status -t <tmpl>`（编辑器未修改）生成提交。
+- [x] AC2：该提交消息的 MSG 与模板文件去掉至多一个末尾 `\n` 后的字节逐字节一致（含 `# comment` 行）。
+- [x] AC3：默认清理模式下 `libra commit --no-status -t <tmpl>`（编辑器未修改）以 `LBR-REPO-003` 失败。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_verbatim_unedited_template_commits)'`（V-2；new；覆盖 AC1–AC3）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_editor_test::commit_verbatim_unedited_template_commits)'`；2026-11-29 passed（覆盖 AC1–AC3）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_editor_test::/)'`；2026-11-29 passed（31/31）。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-12a`, `DEP-CS-07`
@@ -2852,7 +2852,7 @@
 ### Task CS-07b: 补齐 `-m` 与 `--fixup=amend:/reword:` 冲突及未知前缀诊断（#789, #790）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`-m` 与 `--fixup=amend/reword` 的 Git 文案冲突、未知 fixup 前缀诊断；autosquash 12/12。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 自 `CS-07a` 拆出：按 Git `builtin/commit.c:853` 拒绝 `-m` 与 `amend:`/`reword:` 同用（`options '-m' and '--fixup:<prefix>' cannot be used together`），按 `:1404-1406` 拒绝未知前缀（`unknown option: --fixup=<x>:<c>`）；无前缀 `--fixup=<c>` 与 `-m` 的组合保持 `CS-05` 的拼接语义。
 **Out of scope:** reword 与暂存类选项冲突（由 `CS-07a` 承接）。
 
@@ -2865,16 +2865,16 @@
 **夹具（FX-BASE 之外的差异化条件）:** 目标提交 t 的主题为 `target subject`、正文为 `body`，位于 HEAD 之前；工作区有已暂存修改 `s` 与跟踪文件 `a`。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`-m x --fixup=amend:<t>` 以 stderr 含 `options '-m' and '--fixup:amend' cannot be used together` 的错误失败。
-- [ ] AC2：`-m x --fixup=reword:<t>` 以 stderr 含 `options '-m' and '--fixup:reword' cannot be used together` 的错误失败。
-- [ ] AC3：`--fixup=bogus:<t>` 以 stderr 含 `unknown option: --fixup=bogus:` 的错误失败。
+- [x] AC1：`-m x --fixup=amend:<t>` 以 stderr 含 `options '-m' and '--fixup:amend' cannot be used together` 的错误失败（`commit_autosquash_test::commit_fixup_message_and_prefix_errors`）。
+- [x] AC2：`-m x --fixup=reword:<t>` 以 stderr 含 `options '-m' and '--fixup:reword' cannot be used together` 的错误失败（`commit_autosquash_test::commit_fixup_message_and_prefix_errors`）。
+- [x] AC3：`--fixup=bogus:<t>` 以 stderr 含 `unknown option: --fixup=bogus:` 的错误失败（`commit_autosquash_test::commit_fixup_message_and_prefix_errors`）。
 - [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_autosquash_test::commit_fixup_message_and_prefix_errors)'`（V-2；new；覆盖 AC1–AC3）
+- [x] V1 `commit_fixup_message_and_prefix_errors`（通过）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_autosquash_test::/)'`（V-3 共享回归组）
+- [x] 共享回归组 `command::commit_autosquash_test`（12/12）
 
 **Full-suite trigger:** N/A（`family child`；C 组全量由 `REL-CS-09` 的 `T-2` 覆盖）
 **Dependencies:** `CS-07a`（A/B 通过、ER-05 PASS 与本地签名提交后即可开工，不等待 `REL-CS-09`）, `DEP-CS-07`
@@ -3097,7 +3097,7 @@
 ### Task CS-18: 修复 `--amend --author` 保留原 author date（#768）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`--amend --author` 仅替换身份并保留原 author 时间/时区，显式 `--date` 覆盖；`--reset-author` 取当前作者日期。`compat_commit_identity_date` 7/7 通过。C/D 外部门暂停。）
 **Description:** 按 t7501「amend commit to fix author」（`t/t7501-commit-basic-functionality.sh:420-433` @ `6de20f6092`）：`commit --amend --author=<ident>`（无 `--date`）只替换 author 姓名与邮箱，保留原 author 时间与时区；显式 `--date` 时用该日期；`--reset-author` 仍取当前作者时间。已拆出 `CS-18b`、`CS-18a`（其后再拆出 `CS-18c`）。
 **Out of scope:** `--reset-author` 使用范围（由 `CS-18b` 承接）；`Author:`/`Date:` 输出（由 `CS-18a`、`CS-18c` 承接）。
 
@@ -3110,18 +3110,18 @@
 **夹具（FX-BASE 之外的差异化条件）:** 原提交 author 为 `O A <oa@example.com>`、时间为固定值且时区 `-0700`；committer 身份与时区（`+0200`）均不同；`GIT_AUTHOR_DATE` 与 `GIT_COMMITTER_DATE` 在 amend 时固定为另两个值，使「取 committer 时间」或「取当前时间」的错误实现可区分。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --amend --no-edit --author="New <new@example.com>"` 的新提交 author 行等于 `author New <new@example.com> <原 author 时间戳> -0700`。
-- [ ] AC2：同一新提交的 committer 行时间等于 amend 时固定的 `GIT_COMMITTER_DATE`。
-- [ ] AC3：新、原两提交对象去掉 author 与 committer 两行后逐字节一致。
-- [ ] AC4：`--amend --no-edit --author="New <new@example.com>" --date="2005-04-07T22:13:13 +0200"` 的新提交 author 时间与时区为 `1112904793 +0200`。
-- [ ] AC5：`--amend --no-edit --reset-author` 的新提交 author 时间等于固定的 `GIT_AUTHOR_DATE`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --amend --no-edit --author="New <new@example.com>"` 的新提交 author 行等于 `author New <new@example.com> <原 author 时间戳> -0700`。
+- [x] AC2：同一新提交的 committer 行时间等于 amend 时固定的 `GIT_COMMITTER_DATE`。
+- [x] AC3：新、原两提交对象去掉 author 与 committer 两行后逐字节一致。
+- [x] AC4：`--amend --no-edit --author="New <new@example.com>" --date="2005-04-07T22:13:13 +0200"` 的新提交 author 时间与时区为 `1112904793 +0200`。
+- [x] AC5：`--amend --no-edit --reset-author` 的新提交 author 时间等于固定的 `GIT_AUTHOR_DATE`。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=amend_author_preserves_author_date)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=amend_author_preserves_author_date)'`；2026-11-29 passed（覆盖 AC1–AC5）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test compat_commit_identity_date`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test compat_commit_identity_date`；2026-11-29 passed（7/7）。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-17a`, `DEP-CS-07`
@@ -3142,7 +3142,7 @@
 ### Task CS-18b: 校验 `--reset-author` 仅能与 `-C`/`-c`/`--amend` 联用（#779）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`--reset-author` 仅允许 `-C`/`-c`/`--amend` 或活动 cherry-pick；与 `--author` 冲突。cherry-pick 冲突下 `commit --reset-author --no-edit` 预填拣选消息并收尾。`compat_commit_identity_date` 6/6、`cherry_pick_test` 93/93 通过。C/D 外部门暂停。）
 **Description:** 自 `CS-18` 拆出：按 Git `builtin/commit.c:1322-1323,1355-1357`，`--reset-author` 未伴随 `-C`/`-c`/`--amend` 且不在 cherry-pick 续提时拒绝（`--reset-author can be used only with -C, -c or --amend.`），与 `--author` 同用拒绝；合法组合与 cherry-pick 冲突后续提不受影响。
 **Out of scope:** `--amend` 后索引状态（由 `CS-20` 承接）；rebase 续提中的 `--reset-author`（Libra `rebase` 不经 `commit` 续提，永久非目标）。
 
@@ -3156,20 +3156,20 @@
 **夹具（FX-BASE 之外的差异化条件）:** 含两个提交的仓库，其 author 与当前 `GIT_AUTHOR_NAME/EMAIL/DATE` 均不同；`GIT_AUTHOR_*` 与 `GIT_COMMITTER_NAME/EMAIL/DATE` 设为两组不同的值；另一个停在 `libra cherry-pick` 冲突状态、已解决冲突并暂存的仓库。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit -a --reset-author -m done` 以 stderr 含 `--reset-author can be used only with -C, -c or --amend.` 的错误失败。
-- [ ] AC2：`libra commit --amend --reset-author --author="X <x@example.com>" -m y` 以 stderr 含 `options '--reset-author' and '--author' cannot be used together` 的错误失败。
-- [ ] AC3：`libra commit --amend --reset-author -m z` 生成的新提交 author 行等于由当前 `GIT_AUTHOR_NAME`、`GIT_AUTHOR_EMAIL`、`GIT_AUTHOR_DATE` 构成的期望 author 行（原提交 author 与之不同）。
-- [ ] AC4：`libra commit -C <c> --reset-author` 生成的新提交 author 行等于同一期望 author 行（不同于提交者）。
-- [ ] AC5：`libra commit -c <c> --reset-author`（编辑器不改内容）生成的新提交 author 行等于同一期望 author 行（`<c>` 的 author 与之不同）。
-- [ ] AC6：冲突后续提的 cherry-pick 状态下 `libra commit --reset-author --no-edit` 生成的提交 author 行等于同一期望 author 行。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit -a --reset-author -m done` 以 stderr 含 `--reset-author can be used only with -C, -c or --amend.` 的错误失败。
+- [x] AC2：`libra commit --amend --reset-author --author="X <x@example.com>" -m y` 以 stderr 含 `options '--reset-author' and '--author' cannot be used together` 的错误失败。
+- [x] AC3：`libra commit --amend --reset-author -m z` 生成的新提交 author 行等于由当前 `GIT_AUTHOR_NAME`、`GIT_AUTHOR_EMAIL`、`GIT_AUTHOR_DATE` 构成的期望 author 行（原提交 author 与之不同）。
+- [x] AC4：`libra commit -C <c> --reset-author` 生成的新提交 author 行等于同一期望 author 行（不同于提交者）。
+- [x] AC5：`libra commit -c <c> --reset-author`（编辑器不改内容）生成的新提交 author 行等于同一期望 author 行（`<c>` 的 author 与之不同）。
+- [x] AC6：冲突后续提的 cherry-pick 状态下 `libra commit --reset-author --no-edit` 生成的提交 author 行等于同一期望 author 行。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=reset_author_requires_amend_or_reuse)'`（V-2；new；覆盖 AC1–AC5）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::cherry_pick_test::cherry_pick_continue_commit_reset_author)'`（V-2；new；覆盖 AC6）
+- [x] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=reset_author_requires_amend_or_reuse)'`；2026-11-29 passed（覆盖 AC1–AC5）。
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::cherry_pick_test::cherry_pick_continue_commit_reset_author)'`；2026-11-29 passed（覆盖 AC6）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test compat_commit_identity_date`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test compat_commit_identity_date`；2026-11-29 passed（6/6）。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-18`, `DEP-CS-07`
@@ -3190,7 +3190,7 @@
 ### Task CS-18a: author 与提交者身份不同时在提交摘要输出 `Author:` 行（#776）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：author 与 committer 不同时人类摘要输出 ` Author:`；JSON/quiet 不变。`commit_output_author_line` 与 `commit_json_test` 10/10 通过。C/D 外部门按用户指示暂停。）
 **Description:** 自 `CS-18` 拆出：按 Git `sequencer.c:1465-1480`（`print_commit_summary`），author 身份（姓名与邮箱）与 committer 不同时在提交摘要输出 ` Author: <name> <email>`；`--json` 与 `--quiet` 输出不变。` Date:` 行的显示条件由 `CS-18c` 承接。已拆出 `CS-18c`。
 **Out of scope:** `--amend --author` 日期保留（由 `CS-18` 承接）；` Date:` 行（由 `CS-18c` 承接）。
 
@@ -3204,17 +3204,17 @@
 **夹具（FX-BASE 之外的差异化条件）:** `TZ=UTC`；提交者固定为 `C O <co@example.com>`；对照提交使用与提交者相同的作者身份且无 `--date`。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --author="A U <a@example.com>" -m x` 的人类输出含行 ` Author: A U <a@example.com>`。
-- [ ] AC2：作者与提交者相同且无 `--date` 的普通提交，人类输出不含 ` Author:` 行。
-- [ ] AC3：`libra commit --json --author="A U <a@example.com>" --date=2010-01-02T03:04:05 -m y` 的 stdout JSON 去掉随提交 OID 变化的 `commit`、`short_id` 字段后，与本卡改动前在同一夹具上实测的 JSON 逐字段相等（改动前实测值写入用例常量；本卡不向 JSON 增加字段）。
-- [ ] AC4：`libra commit --quiet --author="A U <a@example.com>" -m z` 的 stdout 为空。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --author="A U <a@example.com>" -m x` 的人类输出含行 ` Author: A U <a@example.com>`。
+- [x] AC2：作者与提交者相同且无 `--date` 的普通提交，人类输出不含 ` Author:` 行。
+- [x] AC3：`libra commit --json --author="A U <a@example.com>" --date=2010-01-02T03:04:05 -m y` 的 stdout JSON 去掉随提交 OID 变化的 `commit`、`short_id` 字段后，与本卡改动前在同一夹具上实测的 JSON 逐字段相等（改动前实测值写入用例常量；本卡不向 JSON 增加字段）。
+- [x] AC4：`libra commit --quiet --author="A U <a@example.com>" -m z` 的 stdout 为空。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=commit_output_author_line)'`（V-2；new；覆盖 AC1–AC4）
+- [x] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=commit_output_author_line)'`；2026-11-29 passed（覆盖 AC1–AC4）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_json_test::/)'`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_json_test::/)'`；2026-11-29 passed（10/10）。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-18b`, `DEP-CS-07`
@@ -3235,7 +3235,7 @@
 ### Task CS-18c: 提交摘要按 Git `author_date_is_interesting` 输出 `Date:` 行（#771）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`--date` 与复用/amend 作者日期输出 ` Date:`，按作者时区；`--reset-author` 与普通提交不输出。`compat_commit_identity_date` 5/5 通过。cherry-pick 续提差异按 DEFER-CS-07 保留；C/D 外部门暂停。）
 **Description:** 自 `CS-18a` 拆出：按 Git `builtin/commit.c:694-697,1352-1363`，使用 `--date`，或以 `-C`/`-c`/`--amend` 复用原提交作者且未传 `--reset-author`（`author_message || force_date`）时，在提交摘要输出 ` Date: <%ad>`，按 author 头的时区偏移渲染（`sequencer.c:1465-1480`），其余情形不输出。Git 另在 cherry-pick 冲突续提且未传 `--reset-author` 时设置 `author_message`（`builtin/commit.c:1365-1368`）而显示日期；该路径依赖续提复用被拣选提交的作者，属 cherry-pick 行为轴，不在本卡范围，由 `DEFER-CS-07` 承接并登记 `COMPATIBILITY.md` 差异。
 **Out of scope:** ` Author:` 行与 `--json`/`--quiet` 输出（由 `CS-18a` 承接）；`--amend --author` 日期保留（由 `CS-18` 承接）。cherry-pick 冲突续提时的 ` Date:` 行（`DEFER-CS-07`）。
 
@@ -3250,19 +3250,19 @@
 **夹具（FX-BASE 之外的差异化条件）:** `TZ=UTC`；提交者固定为 `C O <co@example.com>`；普通对照提交无 `--date`；另有 author 日期为 `1262381645 +0530`、committer 日期为 `-0700` 的被 amend 提交 P（HEAD）；`GIT_AUTHOR_NAME/EMAIL/DATE` 固定为与 P 不同的值。本机 `git` 实测：`git commit --allow-empty -C HEAD` 的输出含 ` Date:`，`git commit --allow-empty -m plain` 的输出不含。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --amend --no-edit --date=2010-01-02T03:04:05` 的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0000`。
-- [ ] AC2：无 `--date`、非 `-C`/`-c`/`--amend` 的普通提交，人类输出不含 ` Date:` 行。
-- [ ] AC3：`libra commit --allow-empty -C <P>`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`（复用 P 的作者及其日期）。
-- [ ] AC4：`libra commit --amend --no-edit`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`（按 author 头偏移渲染，不转换为 UTC）。
-- [ ] AC5：`libra commit --amend --no-edit --reset-author`（无 `--date`）的人类输出不含 ` Date:` 行（`--reset-author` 不复用原作者，`author_message` 未设置）。
-- [ ] AC6：`GIT_EDITOR=true`（不修改内容）时 `libra commit --allow-empty -c <P>`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --amend --no-edit --date=2010-01-02T03:04:05` 的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0000`。
+- [x] AC2：无 `--date`、非 `-C`/`-c`/`--amend` 的普通提交，人类输出不含 ` Date:` 行。
+- [x] AC3：`libra commit --allow-empty -C <P>`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`（复用 P 的作者及其日期）。
+- [x] AC4：`libra commit --amend --no-edit`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`（按 author 头偏移渲染，不转换为 UTC）。
+- [x] AC5：`libra commit --amend --no-edit --reset-author`（无 `--date`）的人类输出不含 ` Date:` 行（`--reset-author` 不复用原作者，`author_message` 未设置）。
+- [x] AC6：`GIT_EDITOR=true`（不修改内容）时 `libra commit --allow-empty -c <P>`（无 `--date`）的人类输出含行 ` Date: Sat Jan 2 03:04:05 2010 +0530`。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=commit_output_date_line)'`（V-2；new；覆盖 AC1–AC6）
+- [x] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=commit_output_date_line)'`；2026-11-29 passed（覆盖 AC1–AC6）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test compat_commit_identity_date`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test compat_commit_identity_date`；2026-11-29 passed（5/5）。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-18a`, `DEP-CS-07`

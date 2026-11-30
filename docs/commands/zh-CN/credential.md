@@ -59,3 +59,5 @@ printf 'protocol=https\nhost=example.com\n' | libra credential erase
 | Erase | `libra credential erase` | `git credential-store erase` |
 
 差异：存储为 vault 加密（非明文 `~/.git-credentials`）且**仓库范围**（vault unseal key 按仓库），条目带过期（默认 30 天），每个 `protocol/host/path` 仅一条凭证。未公开：`credential-cache`、每 host 多用户名、消费侧 `credential.helper` 链（Libra **是**助手，不调用外部助手）。
+
+仓库外使用时，用户级凭据写入 global 配置库；该库在 Unix 上以 `0600` 创建，凭据值以 vault 密文落盘，不出现明文 host/username/password。

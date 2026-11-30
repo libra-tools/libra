@@ -222,7 +222,7 @@ Libra 接受 `conflict`，以及 `true`/`false` 的 Git 兼容布尔拼写（包
 
 ### 会改变历史的 merge 默认值
 
-未传对应 CLI 标志时，Libra 按 local → global → system 级联读取 Git 兼容默认值：`merge.ff=true|false|only` 分别允许快进、强制 merge commit、仅允许快进（`--ff`/`--no-ff`/`--ff-only` 优先且彼此 last-one-wins；`only` 与 `--ff-only` 只允许单头可快进历史，非 already-up-to-date 的 octopus 永不快进）；`merge.log=true|false|<n>` 在自动生成的 merge 消息中追加最多 20 条或 `<n>` 条目标侧提交 subject。`--log[=<n>]` / `--no-log` 覆盖配置并 last-one-wins，bare `--log` 为 20；显式 `-m` 会抑制仅来自配置的 `merge.log`，但显式 `--log` 仍会把 shortlog 追加到自定义消息。非 squash 合并将解析后的消息记录进 merge state，冲突或 `--no-commit` 后用 `merge --continue` 收尾时原样提交；squash 不记录 merge state，提交消息由随后普通 `libra commit` 提供；`merge.verifySignatures=true|false` 控制 tip 签名验证（正反 CLI 标志优先），验证在每个已解析目标上、任何变更（包括 autostash 创建）之前执行——被拒绝的 merge 不写任何内容（无 stash 条目、无对象）。`commit.gpgSign=true|false` 控制 merge commit 签名：`-S`/`--gpg-sign` 强制使用 vault，`--no-gpg-sign` 关闭；未给 flag 时 `commit.gpgSign` 优先于 `vault.signing`。解析结果会持久化给 `--continue`/`--restart`；旧 state 缺少该字段时回退读取当前默认值。`--signoff` 会在最终消息处理后追加 `Signed-off-by: <committer name> <committer email>`；初始请求在冲突或 `--no-commit` 的 `--continue` 中持久化，已存在相同且符合 Git trailer 规则的末尾 trailer 时不重复追加。merge 的 `-s` 已用于策略，故 `--signoff` 没有短选项；`--abort`、`--restart`、`--squash`、`--dry-run` 不会创建 merge commit，不能与它组合。vault 签名失败不会移动 HEAD，也不会写 merge commit。无效或不可读的 local/global 值在修改 HEAD/index/工作树/merge state 前失败：无法解析的值，`merge.ff` 与 `merge.verifySignatures` 报 `LBR-CLI-002`，`merge.autostash`、`merge.conflictStyle`、`merge.renames`、`merge.renameLimit`、`merge.directoryRenames`、`merge.renormalize` 报 `LBR-REPO-003`；完全读不出来的值报 `LBR-IO-001`；local/global 加密值先解密，不可读或不支持的 system scope 跳过。例外：schema 比当前 Libra 二进制更新的全局配置库会在一次性去重警告后被跳过而不失败（见 `LBR-CONFIG-001`）。`merge.renormalize` 的阶段性读取时机见上文。
+未传对应 CLI 标志时，Libra 按 local → global → system 级联读取 Git 兼容默认值：`merge.ff=true|false|only` 分别允许快进、强制 merge commit、仅允许快进（`--ff`/`--no-ff`/`--ff-only` 优先且彼此 last-one-wins；`only` 与 `--ff-only` 只允许单头可快进历史，非 already-up-to-date 的 octopus 永不快进）；`merge.log=true|false|<n>` 在自动生成的 merge 消息中追加最多 20 条或 `<n>` 条目标侧提交 subject。`--log[=<n>]` / `--no-log` 覆盖配置并 last-one-wins，bare `--log` 为 20；显式 `-m` 会抑制仅来自配置的 `merge.log`，但显式 `--log` 仍会把 shortlog 追加到自定义消息。非 squash 合并将解析后的消息记录进 merge state，冲突或 `--no-commit` 后用 `merge --continue` 收尾时原样提交；squash 不记录 merge state，提交消息由随后普通 `libra commit` 提供；`merge.verifySignatures=true|false` 控制 tip 签名验证（正反 CLI 标志优先），验证在每个已解析目标上、任何变更（包括 autostash 创建）之前执行——被拒绝的 merge 不写任何内容（无 stash 条目、无对象）。验证成功时在 stdout 输出 `Commit <oid7> has a good GPG signature by <signer>`，`-q`/`--json` 会抑制该行。 `gpg.minTrustLevel` 接受 `undefined`/`never`/`marginal`/`fully`/`ultimate`（大小写不敏感）；仓库 vault 密钥按 `ultimate` 计，因此任一阈值都放行，其它值仅在请求验签时以 `LBR-CLI-002` 拒绝。`commit.gpgSign=true|false` 控制 merge commit 签名：`-S`/`--gpg-sign` 强制使用 vault，`--no-gpg-sign` 关闭；未给 flag 时 `commit.gpgSign` 优先于 `vault.signing`。解析结果会持久化给 `--continue`/`--restart`；旧 state 缺少该字段时回退读取当前默认值。`--signoff` 会在最终消息处理后追加 `Signed-off-by: <committer name> <committer email>`；初始请求在冲突或 `--no-commit` 的 `--continue` 中持久化，已存在相同且符合 Git trailer 规则的末尾 trailer 时不重复追加。merge 的 `-s` 已用于策略，故 `--signoff` 没有短选项；`--abort`、`--restart`、`--squash`、`--dry-run` 不会创建 merge commit，不能与它组合。vault 签名失败不会移动 HEAD，也不会写 merge commit。无效或不可读的 local/global 值在修改 HEAD/index/工作树/merge state 前失败：无法解析的值，`merge.ff` 与 `merge.verifySignatures` 报 `LBR-CLI-002`，`merge.autostash`、`merge.conflictStyle`、`merge.renames`、`merge.renameLimit`、`merge.directoryRenames`、`merge.renormalize` 报 `LBR-REPO-003`；完全读不出来的值报 `LBR-IO-001`；local/global 加密值先解密，不可读或不支持的 system scope 跳过。例外：schema 比当前 Libra 二进制更新的全局配置库会在一次性去重警告后被跳过而不失败（见 `LBR-CONFIG-001`）。`merge.renormalize` 的阶段性读取时机见上文。
 
 ### `--dry-run`（Libra 扩展）
 
@@ -271,7 +271,7 @@ Libra 接受 `conflict`，以及 `true`/`false` 的 Git 兼容布尔拼写（包
 | `--continue` | 在冲突已解决并暂存后完成进行中的非 squash 合并，使用 merge 状态记录的 parent 集合。squash 没有可继续的 merge 状态。 |
 | `--abort` | 恢复进行中的非 squash 合并开始前的 HEAD、索引和工作树。`--squash` 后不可用。 |
 | `--quit` | 忘记进行中的非 squash merge，但不重置 HEAD、索引或工作树。它只删除 merge state，故冲突 stage 与 marker 文件保持原样。held autostash 会转存为可见 stash，不会回贴；`--quit` 不接受分支或其它 merge 选项。 |
-| `--autostash` / `--no-autostash` | 合并前保存本地 tracked 变更，并在结束时分别恢复 staged index 与 unstaged worktree 层；非 squash 冲突期间 held 在 `stash list` 之外，直到 `--continue`/`--abort`，或由 `--quit` 转存进可见 stash list。干净的 squash 在命令返回时尝试恢复；冲突 squash 则直接把 autostash 保存进 `stash list`，不执行回贴，保留未解决的索引和工作树。解决并提交 squash 后再运行 `libra stash pop`；保存失败时警告并保留 held sidecar 对原改动的引用。恢复冲突会先保存到普通 stash list 并提示，变更不会丢失。配置项为 `merge.autostash`（布尔；无效值硬错误）；不保存 untracked 文件。`--json` 增加 `autostash: applied\|stashed\|kept`。 |
+| `--autostash` / `--no-autostash` | 合并前保存本地 tracked 变更，并在结束时分别恢复 staged index 与 unstaged worktree 层；非 squash 冲突期间 held 在 `stash list` 之外，直到 `--continue`/`--abort`，或由 `--quit` 转存进可见 stash list。干净三方 squash 把 autostash 保留在 `merge-autostash.json`，由随后的 `commit` 应用；可快进 squash 立即恢复。冲突 squash 同样保留 sidecar，解决并提交时再应用。恢复冲突会输出 `Your local changes are stashed, however applying them resulted in conflicts.`，先保存到普通 stash list，变更不会丢失。配置项为 `merge.autostash`（布尔；无效值硬错误）；不保存 untracked 文件。`--json` 增加 `autostash: applied\|stashed\|kept`。 |
 | `--dry-run` | Libra 扩展：预演合并结果而不写任何东西（见上文）。干净预演退出 0，会冲突退出 1。与 `--continue`/`--abort`/`--quit`/`--restart`/`--squash`/`--no-commit`/`--edit` 互斥。 |
 | `--restart` | Libra 扩展：对有冲突的非 squash 合并，像 `--abort` 一样恢复合并前状态（丢弃解决工作）后，立刻对记录的目标提交与所选策略重跑同一合并（见上文）。不接受分支与合并选项。 |
 | `--json` | 输出结构化成功信封。实际运行了后端时，`selected_strategy` 指明具体后端；既有 `strategy` 仍是结果类别。 |
@@ -458,3 +458,61 @@ Merge aborted.
 
 
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
+
+initial pull into an unborn branch records initial pull.
+
+merge and pull ff-only print git's diverging advice.
+
+merge --no-commit still fast-forwards.
+
+merge combines --strategy with --strategy-option.
+
+merge rejects squash with no-ff and allows squash ff-only.
+
+merge --continue applies and clears a held MERGE_AUTOSTASH.
+
+编辑器以非 0 退出或无法启动时，Libra 已把合并结果写入索引与工作树并保留 merge state，输出 `Not committing merge; use 'libra commit' to complete the merge.`；随后可用 `libra commit`、`merge --continue` 或 `merge --abort` 完成或撤销。
+
+内容冲突进度（`Auto-merging <path>`、`CONFLICT (content): Merge conflict in <path>`、`Automatic merge failed; fix conflicts and then commit the result.`）与 autostash 提示（`Created autostash: <oid>`、`When finished, apply stashed changes with `libra stash pop``）写到 stdout；`--json`/`-q` 抑制。
+
+`--no-commit` 允许无关的未暂存修改并原样保留；只有与本次合并实际重写路径重叠的修改才会被拒绝并列出路径。合并写入会跳过结果已与 HEAD 相同的路径，保留其 mtime 与无关工作树内容。
+
+`-s resolve` 先输出 `Trying really trivial in-index merge...`；若每个路径至多一侧修改，则输出 `Wonderful.` 并以 `In-index merge` 完成，否则输出 `Nope.` 后继续普通三方合并。`-q` 与 `--json` 抑制这些诊断。
+
+`-s octopus` 可显式选择八爪鱼策略：多目标逐个暂存；单目标只接受快进或真正平凡索引内合并，否则输出 `Merge with strategy octopus failed.` 且不改变仓库；`--no-commit` 不进入单目标平凡路径。
+
+operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。
+
+当嵌套的 rename 冲突被外层 add/add 包裹时，外层标记保持 7 个字符，嵌套 rename 标记保持 8 个字符，与 Git 一致。
+
+即使使用 `--no-commit`，索引中的已暂存修改仍会被拒绝并列出路径，避免合并消耗用户已准备的索引。
+
+二进制 rename/rename(1to2) 无法合并内容时输出 `Cannot merge binary files: <old> (<ours-label> vs. <theirs-label>)`，两个目标各记录己侧 blob 与工作树内容。
+
+`--commit` 强制创建合并提交并覆盖 `branch.<name>.mergeOptions=--no-commit`；`--no-commit`/`--commit` last-one-wins。读取当前分支的 `branch.<name>.mergeOptions` 中 `--commit`/`--no-commit`/`--squash`，显式 CLI 优先；`--squash` 与最终生效的 `--commit` 组合以 `options '--squash' and '--commit.' cannot be used together` 拒绝。
+
+`--into-name <name>` 替换自动消息中的目标分支；`merge.suppressDest`（可重复 glob，空值清空先前值，未配置时默认 `main`/`master`）在目标匹配时省略 ` into <name>`；显式 `-m`/`-F` 不受影响。
+
+八爪鱼自动消息按 Git 列举目标（`Merge branches 'a' and 'b'` 或 `'a', 'b' and 'c'`），支持 `--into-name`，并由 `merge.suppressDest` 决定是否省略目标后缀。
+
+`-s` 名称按 `[A-Za-z0-9_.-]+` 白名单校验（排除 `.`/`..`）；找不到外部 `git-merge-<name>` 时输出 `Could not find merge strategy '<name>'.`（退出 1），找到可执行策略在本版仍以 `LBR-UNSUPPORTED-001` 拒绝。
+
+非内置策略不能与其它 `-s` 组合：名称白名单与 PATH 查找后，在解析目标前以 `LBR-UNSUPPORTED-001` 和 `external merge strategy '<name>' cannot be combined with other strategies` 拒绝。
+
+`rename/rename(1to2)` 的旧源路径保留在索引 stage 1，两个目标分别在 stage 2/3；可用 `libra rm <old>` 移除该源路径阶段。
+
+真实合并冲突退出码为 **1**；可快进因脏工作区/未跟踪冲突拒绝为 **1**，三方合并同类拒绝为 **2**；稳定码仍为 `LBR-CONFLICT-002`。
+
+重复 `-s` 链中某策略因本地工作树/未跟踪状态无法处理时，Libra 在下一个策略前输出 `Rewinding the tree to pristine...`；全部未处理时输出 `No merge strategy handled the merge.` 并以 **2** 退出，仓库不变。
+
+重命名产生的按内容冲突会在两侧标记后附加各自路径（`<<<<<<< HEAD:<ours-path>` / `>>>>>>> <target>:<theirs-path>`）；同路径冲突保持无后缀标签。
+
+`--squash` 写入 Git 风格 `SQUASH_MSG`：`Squashed commit of the following:` 后接目标侧各提交的 medium `show -s` 块（新到旧，使用作者身份/日期）；冲突 squash 在末尾追加 `# Conflicts:` 段，供随后普通 `commit` 使用。
+
+找到单个非内置 `git-merge-<name>` 时直接执行（无 shell），argv 为 `[--<xopt>...] <base>... -- HEAD <remote>...`，工作目录为工作树根，并释放仓库锁以允许脚本调用 `libra`；脚本暂存的索引成为合并树。策略非 0 退出时恢复合并前索引/工作树并输出 `Merge with strategy <name> failed.`（退出 1）。`--json`/`--machine` 下抑制外部策略的 stdout/stderr，stdout 仍只含一个 JSON 记录。
+
+外部策略退出 1 时保留其索引结果并写入 `external_strategy: <name>` 的 merge state（不新增 strategy 枚举值），退出 1；退出 2 时恢复合并前索引/工作树，输出 `Merge with strategy <name> failed.` 并退出 2。
+
+rename/rename 的目标与另一侧目录冲突时，落盘为 `one~HEAD` / `two~<branch>` 并报告 file/directory 冲突；原目录下的空文件保留。
+
+冲突 squash 的注释段使用 `core.commentChar`（单字符，默认 `#`）。

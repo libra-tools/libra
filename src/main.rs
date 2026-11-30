@@ -541,9 +541,11 @@ fn desktop_display_available() -> bool {
 fn run_desktop_ui() -> i32 {
     if !desktop_display_available() {
         let err = libra::command::ui::display_unavailable_error();
-        let argv: Vec<String> = std::env::args_os()
-            .filter_map(|arg| arg.into_string().ok())
-            .collect();
+        let argv: Vec<String> = cli::error_render_argv().unwrap_or_else(|| {
+            std::env::args_os()
+                .filter_map(|arg| arg.into_string().ok())
+                .collect()
+        });
         let output = OutputConfig::resolve_from_argv(&argv);
         err.print_for_output(&output);
         return err.exit_code();
@@ -703,6 +705,7 @@ fn main() {
         let argv: Vec<String> = std::env::args_os()
             .filter_map(|arg| arg.into_string().ok())
             .collect();
+        let argv = cli::sanitize_git_dir_and_work_tree_argv(&argv);
         let output = OutputConfig::resolve_from_argv(&argv);
         err.print_for_output(&output);
         flush_telemetry();
@@ -774,6 +777,7 @@ fn init_tracing() {
     let argv: Vec<String> = std::env::args_os()
         .filter_map(|arg| arg.into_string().ok())
         .collect();
+    let argv = cli::sanitize_git_dir_and_work_tree_argv(&argv);
     let structured_output = OutputConfig::resolve_from_argv(&argv).is_json();
 
     // OTLP layer (lore.md 1.7): compiled only with the feature, active only

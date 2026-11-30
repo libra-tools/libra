@@ -10,9 +10,9 @@ libra init [OPTIONS] [DIRECTORY]
 
 ## 说明
 
-`libra init` 创建新的 Libra 仓库，在 `.libra/libra.db` 中初始化 SQLite-backed 元数据，配置 `HEAD`，并可选导入已有本地 Git 仓库。
+`libra init` 创建新的 Libra 仓库，初始化仓库元数据存储（`stable` 默认发布通道与默认 `storage-sqlite` 源码构建均默认使用 SQLite `.libra/libra.db`；`beta` 双后端发布通道默认使用 Redb：创建 `.libra/redb/git.gen-00000001.redb`、`.libra/private/capture.gen-00000001.redb`、`.libra/storage-format.json` 与 `0400` 权限的 `.libra/private/capture-spool/{tmp,ready,quarantine}` 墓碑文件，不创建 `.libra/libra.db`，并兼容读取已有 SQLite 仓库；在 `beta` 通道下设置 `LIBRA_STORAGE_BACKEND=sqlite` 可为新仓库指定 SQLite），配置 `HEAD`，并可选导入已有本地 Git 仓库。已有仓库可通过 `libra-migrate --to redb` / `libra-migrate --to sqlite` 无损双向迁移。
 
-在已有目录中运行 `libra init` 会创建 `.libra` 子目录，其中包含对象存储、SQLite 数据库、默认配置、指向初始分支的 HEAD，以及（默认）vault-backed PGP 签名密钥。如果给出 `DIRECTORY` 且该目录不存在，会先创建该目录。
+在已有目录中运行 `libra init` 会创建 `.libra` 子目录，其中包含对象存储、元数据数据库（`stable` 通道默认 SQLite；`beta` 通道默认 Redb，设置 `LIBRA_STORAGE_BACKEND=sqlite` 时使用 SQLite）、默认配置、指向初始分支的 HEAD，以及（默认）vault-backed PGP 签名密钥。如果给出 `DIRECTORY` 且该目录不存在，会先创建该目录。
 
 与 Git 一致，`libra init` 会让新工作树保持干净：**不会**创建默认 `.libraignore`。需要
 Libra 专有 ignore 规则时请自行创建（或转换现有 `.gitignore`）；ignore 来源按需读取，
@@ -138,7 +138,7 @@ libra init --template=            # 完全不使用模板
 
 指定仓库将在多个用户之间共享（镜像 Git 的 `--shared` 标志，用于组权限）。无值传入 `--shared` 时默认取 `group`；指定模式时须以 `--shared=<MODE>` 传入。支持 `false`、`umask`、`no`、`off`、`0`、`true`、`group`、`yes`、`on`、`1`、`all`、`world`、`everybody`、`2`，或 `0660`、`0640`、`0600`、`0664` 等八进制文件模式。
 
-`group`/`true`/`1` 在 `core.sharedRepository` 中保存为 `1`；`all`/`world`/`everybody`/`2` 保存为 `2`；八进制模式与 `0666` 按位与掩码后以 `0%o` 格式持久化（如 `0660`）。`umask`/`false`/`0` 不持久化 `core.sharedRepository`，且在重新初始化时移除已存值。旧版 Libra 写入的值（`group`、`all`、`umask`、`false`、`0775`）继续兼容读取并在重新初始化时改写为 Git 表示。未显式传入 `--shared` 时，按 `local` -> `global` -> `system` 读取 `core.sharedRepository`。
+`group`/`true`/`1` 在 `core.sharedRepository` 中保存为 `1`；`all`/`world`/`everybody`/`2` 保存为 `2`；八进制模式与 `0666` 按位与掩码后以 `0%o` 格式持久化（如 `0660`、`0666`）。例如 `libra init --shared=0666 repo` 会让仓库目录保持可遍历（`2777`），`storage-format.json`（SQLite 后端为 `.libra/libra.db`）等存储文件为 `0666`。`umask`/`false`/`0` 不持久化 `core.sharedRepository`，且在重新初始化时移除已存值。旧版 Libra 写入的值（`group`、`all`、`umask`、`false`、`0775`）继续兼容读取并在重新初始化时改写为 Git 表示。未显式传入 `--shared` 时，按 `local` -> `global` -> `system` 读取 `core.sharedRepository`。
 
 八进制模式会在任何仓库布局写入前校验文件 owner 必须具备读写权限（`mode & 0600 == 0600`）。缺少 owner 读/写权限的模式（如 `0400`、`0200`）会在创建任何文件前以 `LBR-CLI-002` 拒绝。
 
@@ -351,3 +351,11 @@ mv /path/to/separate/storage .libra
 
 
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
+
+reinit warns with git's ignored initial-branch line.
+
+`--template` 指向不存在或不可读目录（含 `ENAMETOOLONG` 超长路径）时输出 `warning: templates not found in <path>`，并按空模板布局继续初始化，不再致命失败。
+
+仓库命令会在运行前校验 `core.repositoryformatversion` 与 `extensions.*`：版本大于 1、版本 0 携带 `extensions.objectformat`、或版本 1 携带未支持扩展都会以 `LBR-REPO-002` 失败；`config` 豁免以便修复。
+
+版本 1 还校验 `extensions.objectformat` 与 `core.objectformat` 一致（非法或不一致为 `LBR-REPO-002`）以及 `extensions.refstorage`（接受 `files`，`reftable` 不支持，其它值非法）。

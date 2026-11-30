@@ -318,6 +318,7 @@ pub(crate) fn conflict_kind_name(kind: &ConflictKind) -> &'static str {
         ConflictKind::FileDirectory { .. } => "file-directory",
         // A 1to2 destination with another add is a content collision as well
         // as a path conflict; pre-rendering must not hide that public kind.
+        ConflictKind::RenameSourceOnly { .. } => "rename-rename",
         ConflictKind::RenameMerged { kind, .. } => match kind {
             RenameConflictKind::RenameRename => "rename-rename",
             RenameConflictKind::Content => "content",
@@ -400,23 +401,11 @@ pub(crate) fn write_conflict_markers(
         }
         ConflictKind::OursModifiedTheirsDeleted { ours } => {
             let ours_blob: Blob = load_object(&ours).map_err(|error| error.to_string())?;
-            let ours = conflict_payload(&ours_blob.data);
-            render_whole_file_conflict(
-                ours.as_bytes(),
-                &[],
-                GitConflictLabels::OURS,
-                &format!("{} (deleted)", labels.theirs),
-            )
+            ours_blob.data
         }
         ConflictKind::TheirsModifiedOursDeleted { theirs } => {
             let theirs_blob: Blob = load_object(&theirs).map_err(|error| error.to_string())?;
-            let theirs = conflict_payload(&theirs_blob.data);
-            render_whole_file_conflict(
-                &[],
-                theirs.as_bytes(),
-                &format!("{} (deleted)", GitConflictLabels::OURS),
-                &labels.theirs,
-            )
+            theirs_blob.data
         }
         // The directory kept the original path; `path` here is already the
         // file's `unique_path`, and its content is written verbatim — Git
@@ -436,6 +425,10 @@ pub(crate) fn write_conflict_markers(
         ConflictKind::DirectorySplit { content } => {
             let blob: Blob = load_object(&content.hash).map_err(|error| error.to_string())?;
             return write_workdir_entry(workdir, path, content.mode, &blob.data);
+        }
+        ConflictKind::RenameSourceOnly { entry } => {
+            let blob: Blob = load_object(&entry.hash).map_err(|error| error.to_string())?;
+            return write_workdir_entry(workdir, path, entry.mode, &blob.data);
         }
     };
     write_workdir_file_with_mode(workdir, path, &content, worktree_conflict_executable(path))
@@ -550,7 +543,18 @@ pub(crate) fn conflict_marker_length(sides: &[&[u8]]) -> usize {
             let Some(&first) = line.first() else { continue };
             if matches!(first, b'<' | b'>' | b'=' | b'|') {
                 let run = line.iter().take_while(|&&b| b == first).count();
-                if run >= DEFAULT_MARKER_LENGTH {
+                if run < DEFAULT_MARKER_LENGTH {
+                    continue;
+                }
+                let label = line
+                    .get(run + 1..)
+                    .map(|rest| rest.strip_suffix(b"\r").unwrap_or(rest))
+                    .unwrap_or_default();
+                // Nested conflict labels (`HEAD:path`, `base:path`, …) are
+                // content being wrapped, not a reason to widen the outer
+                // markers. Virtual-ancestor labels stay distinguishable and
+                // therefore still widen one level.
+                if label.starts_with(b"Temporary merge branch") {
                     longest = longest.max(run);
                 }
             }

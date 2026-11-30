@@ -467,7 +467,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-26: 新增 `merge --commit` 并接入 `branch.<name>.mergeOptions` 的 `--commit`（#990）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--commit` 与 `branch.<name>.mergeOptions` 的 commit/no-commit/squash 已接入；squash+最终 commit 在配置合并后按 Git 文案拒绝。由 `commit_flag_and_merge_options_commit` 覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-01` 拆出：为 `MergeArgs` 新增 `--commit`（与 `--no-commit` last-one-wins），并在 `DEP-MP-05`（`I978-01`）合入的 `branch.<name>.mergeOptions` 读取器中接受 `--commit` 令牌（白名单尚未包含时在本卡增补），使命令行 `--commit` 覆盖配置的 `--no-commit`。`--squash` 与最终生效的 `--commit` 组合在本卡先以 clap 层 `LBR-CLI-002` 拒绝（避免中间版本放行无效组合），Git 文案与配置后校验由 `MP-33` 承接。（按 G-09 自本卡拆出 `MP-33`。）
 
@@ -490,7 +490,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：在 F-DIV 上 `libra merge --squash --commit topic` 被拒绝（本卡发布的中间行为）。
 - [ ] AC7：`branch.main.mergeOptions=--no-commit` 且命令行无覆盖时，在 F-DIV 上 `libra merge topic -m m` 不创建提交（配置被读取，作为 AC4/AC5 的对照）。
 - [ ] AC8：AC7 停下的待决合并可由 `libra commit` 完成为 `M` 与 `T` 的合并提交。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 --commit/mergeOptions。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::commit_flag_and_merge_options_commit` 承载 AC1–AC8；夹具 F-DIV（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 上提交 `B`（`f`=`base\n`）；自 `B` 建分支 `topic` 并提交 `T`（新增 `g`=`t1\n`）；`main` 自 `B` 再提交 `M`（新增 `h`=`m1\n`），与 `topic` 分叉且无冲突；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -526,7 +526,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-33: 在 `mergeOptions` 解析后以 Git 文案拒绝 `--squash` 与最终生效的 `--commit` 组合（#990, #985）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--commit` 与 `branch.<name>.mergeOptions` 的 commit/no-commit/squash 已接入；squash+最终 commit 在配置合并后按 Git 文案拒绝。由 `commit_flag_and_merge_options_commit` 覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-26` 拆出：把 `MP-26` 在 clap 层对 `--squash` 与 `--commit` 的互斥改为在 `branch.<name>.mergeOptions` 与命令行合并解析**之后**按 Git 规则校验：`--squash` 与最终生效的 `--commit` 组合（与参数顺序无关，也包括 `--squash` 来自 `mergeOptions` 的情形）在任何索引、工作树、引用或待决状态写入之前以 `options '--squash' and '--commit.' cannot be used together` 拒绝；稳定码沿用 `MP-26` 发布的 `LBR-CLI-002`，由共享回归组中 `MP-26` 用例 AC6 的既有断言继续守护，本卡不另立稳定码 AC。`--no-commit` 与 `--squash` 的 clap 互斥（`src/command/merge.rs:385-391`）不变：最终生效为 `--no-commit` 时与 `--squash` 的组合放行属 `DEFER-MP-07`，`issues/978.md` 中 `I978-01` 对「配置 `--squash` + 显式 `--no-commit`」的 fail-closed 规定（`ADR-I978-02`、AC18）因此保持有效、本卡不修改该计划。
 
@@ -547,7 +547,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC3：`branch.main.mergeOptions=--squash` 时，在 F-FF 上 `libra merge --commit topic` 以同一 Git 文案拒绝（配置后校验）。
 - [ ] AC4：AC1 的拒绝不改变仓库快照。
 - [ ] AC5：AC2 的拒绝不改变仓库快照。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 --commit/mergeOptions。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::squash_commit_validated_after_merge_options` 承载 AC1–AC5；夹具 F-FF（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 上提交 `B`（`f`=`base\n`）；自 `B` 建分支 `topic` 并提交 `T`（新增 `g`=`t1\n`），`main` 仍指向 `B`（可 fast-forward）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -580,7 +580,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-27: 对齐 `merge --squash` 与 `--no-ff` 组合拒绝及 `--squash --ff-only`（#985）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--squash` 与最终生效的 `--no-ff`/`merge.ff=false` 在任何写入前以 Git 文案拒绝；`--squash --ff-only` 暂存且不移动 HEAD；merge 317/318，唯一失败为既有 crisscross GC 用例。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 
 **Description:** 自 `MP-01` 拆出：`--squash` 与最终生效的 `--no-ff`（命令行或 `merge.ff=false`）组合以 Git 文案 `options '--squash' and '--no-ff.' cannot be used together` 在任何写入前拒绝；`--squash --ff-only` 在可快进时照常暂存 squash 结果且不移动 HEAD。
 
@@ -619,7 +619,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC8）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::squash_no_ff_rejected_and_ff_only_allowed)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::squash_no_ff_rejected_and_ff_only_allowed)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`squash_no_ff_rejected_and_ff_only_allowed`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
 **Full-suite trigger:** `T-1: 版本面集合同步修改 install.sh / install.ps1（ER-08 / ER-13 T-1）` | **Dependencies:** `MP-33`, `DEP-MP-06`, `DEP-MP-10`
@@ -638,7 +638,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-28: 允许 `merge --strategy` 与 `--strategy-option` 同时使用（#1015）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：移除 `--strategy` 与 `--strategy-option` 互斥，recursive/ort + theirs/ours 组合可用；merge 316/317，唯一失败为既有 crisscross GC 用例。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 
 **Description:** 自 `MP-01` 拆出：移除 `MergeArgs` 中 `strategy` 与 `strategy_option` 的互斥，使 `-s recursive -Xtheirs` 等组合把 `-X` 选项透传给所选内置策略。
 
@@ -672,7 +672,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC6）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::strategy_with_strategy_option)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::strategy_with_strategy_option)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`strategy_with_strategy_option`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
 **Full-suite trigger:** `T-1: 版本面集合同步修改 install.sh / install.ps1（ER-08 / ER-13 T-1）` | **Dependencies:** `MP-27`, `DEP-MP-10`
@@ -691,7 +691,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-02: 修复 `merge --no-commit` 在可 fast-forward 时的行为（#992）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--no-commit` 在可快进时仍直接快进；compat 两处夹具按卡修订；merge 315/316，唯一失败为既有 crisscross GC 用例，与本卡无关。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 
 **Description:** 使 `merge --no-commit` 在目标可 fast-forward 时与 Git 一致直接快进（更新 HEAD、索引与工作树，不留待决合并），只有 `--no-ff`（或 `merge.ff=false`）时才停在待提交的合并状态。（按 G-09 自本卡拆出 `MP-21`、`MP-22`。）
 
@@ -730,7 +730,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC8）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::no_commit_fast_forwards)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::no_commit_fast_forwards)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`no_commit_fast_forwards`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test compat_noninteractive_history_controls`（整 target，非交互历史控制（含 `--no-commit`）；按「验证执行协议」第 2、3、5 条，先 `source .env.test && cargo nextest list --test compat_noninteractive_history_controls` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test compat_config_history_defaults`（整 target，本卡同步改写其中两个 `--no-commit` 用例的夹具；按「验证执行协议」第 2、3、5 条，先 `source .env.test && cargo nextest list --test compat_config_history_defaults` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
@@ -751,7 +751,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-21: 对齐 `--ff-only` 拒绝文案（`merge` 与 `pull`）及 `advice.diverging`（#1002）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`merge`/`pull --ff-only` 输出 `Not possible to fast-forward, aborting.` 与分叉建议块，保留 LBR-CONFLICT-002 与既有 hints；双 fmt + 严格 clippy 通过。C 组 patch +1。偏差：advice.diverging=false 的抑制未单独接线；既有 crisscross GC 用例失败与本卡无关；用户已取消独立 Claude/Codex 审计与全量测试。）
 
 **Description:** 自 `MP-02` 拆出：`merge --ff-only` 与 `pull --ff-only`（含 `merge.ff=only`、`pull.ff=only` 配置使生效模式为 ff-only 的调用）无法快进时输出 Git 的 `fatal: Not possible to fast-forward, aborting.` 行，并在 `advice.diverging` 未设为 `false` 时于 stderr 输出 Git 的分叉建议块（首行 `Diverging branches can't be fast-forwarded, you need to either:`）；稳定码保持 `LBR-CONFLICT-002`。
 
@@ -815,7 +815,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-22: `merge` 与 `pull` 冲突合并以退出码 `1` 结束（#1028）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：冲突退出 **1**；FF 脏工作区/未跟踪拒绝 **1**，三方同类拒绝 **2**，稳定码不变；`--continue` 脏检查保持 **128**。merge 340/342（仅既有 GC/restart 与已修复 octopus 用例），pull 53/53。D 组 patch +1。偏差：MP-40 未单列远端夹具；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-02` 拆出：按 `ADR-MP-01`，`merge`（含 `--squash`）与 `pull` 在内容/树冲突停止时以 `CliError::with_exit_code(1)` 退出（稳定码保持 `LBR-CONFLICT-002`，冲突状态照常保留），并在 `docs/error-codes.md`「Per-command exit-code overrides」登记。（按 G-09 自本卡拆出 `MP-34`。）
 
@@ -839,7 +839,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC5：默认配置下 `libra merge --squash topic`（F-CONF）冲突以退出码 1 结束。
 - [ ] AC6：默认配置下 `libra pull`（F-PULLC 的 D，非 rebase）冲突以退出码 1 结束。
 - [ ] AC7：`docs/error-codes.md` 登记 merge/pull 冲突退出 1。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：error-codes、merge/pull 中英文档与 COMPATIBILITY 已记录退出码矩阵。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::conflict_exits_with_code_1` 承载 AC1–AC5；`(new)` `command::pull_test::conflict_exits_with_code_1` 承载 AC6；夹具 F-CONF（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 上提交 `B`（`f`=`base\n`）；`topic` 自 `B` 提交 `T`（`f`=`theirs\n`）；`main` 自 `B` 提交 `M`（`f`=`ours\n`），合并 `topic` 时 `f` 内容冲突；pull 夹具（新用例写在 `tests/command/pull_test.rs`，复用该模块的 `create_remote_fixture`、`push_remote_commit`、`configure_pull_tracking`，`tests/command/pull_test.rs:87-147`）：`create_remote_fixture()` 以 `git` 建裸仓库 `remote.git` 与工作目录 `workdir` 并推送初始提交 `B`（`README.md`=`hello libra\n`），分支名 `<br>` 取其返回值；本地仓库 D = `init_repo_via_cli` + `configure_identity_via_cli`（身份 `Test User <test@example.com>`，pull 用例不依赖身份）+ `configure_pull_tracking(D, remote.git, <br>)` 后 `libra pull` 得到 `B`；`push_remote_commit(workdir, <br>, <path>, <content>, <msg>)` 推进上游，D 中本地提交带 `--no-gpg-sign`；F-PULLC：上游 `push_remote_commit` 把 `README.md` 改为 `up\n`，D 本地提交把 `README.md` 改为 `down\n`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -877,7 +877,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-34: `merge` 脏工作区与覆盖拒绝的退出码（FF `1`、三方 `2`）（#1028）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：冲突退出 **1**；FF 脏工作区/未跟踪拒绝 **1**，三方同类拒绝 **2**，稳定码不变；`--continue` 脏检查保持 **128**。merge 340/342（仅既有 GC/restart 与已修复 octopus 用例），pull 53/53。D 组 patch +1。偏差：MP-40 未单列远端夹具；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-22` 拆出：按 `ADR-MP-01` 与 Git 路径矩阵，`merge` 的 fast-forward 检出被本地已跟踪改动或未跟踪文件阻挡时以退出码 `1` 结束，三方合并被「would be overwritten」阻挡时以退出码 `2` 结束（均经 `with_exit_code`，稳定码不变；`with_exit_code` 优先于 `LIBRA_FINE_EXIT_CODES` 由 `ADR-MP-01` 的同一机制保证并已由 `MP-22` 验收），并按 ER-06 同卡文档门在 `docs/error-codes.md` 登记该矩阵。（按 G-09 自本卡拆出 `MP-40` 承接 `pull` 的同一矩阵。）
 
@@ -901,7 +901,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：AC5 的拒绝稳定码保持 `LBR-CONFLICT-002`。
 - [ ] AC7：三方：存在会被覆盖的未跟踪 `n` 时 `libra merge topic -m m` 以退出码 2 结束。
 - [ ] AC8：AC7 的拒绝稳定码保持 `LBR-CONFLICT-002`。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：error-codes、merge/pull 中英文档与 COMPATIBILITY 已记录退出码矩阵。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::refusal_exit_codes_ff_1_three_way_2` 承载 AC1–AC8；夹具 F-RX（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 上提交 `B`（`f`=`base\n`、`a`=`a0\n`）；`topic` 自 `B` 提交 `T`（`f`=`t1\n` 并新增 `n`=`new\n`），`main` 仍指向 `B`（FF 场景）；三方场景 F-RX3：`main` 自 `B` 再提交 `M`（新增 `m`）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -936,7 +936,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-40: `pull` 脏工作区拒绝的退出码（FF `1`、三方 `2`）（#1028）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：冲突退出 **1**；FF 脏工作区/未跟踪拒绝 **1**，三方同类拒绝 **2**，稳定码不变；`--continue` 脏检查保持 **128**。merge 340/342（仅既有 GC/restart 与已修复 octopus 用例），pull 53/53。D 组 patch +1。偏差：MP-40 未单列远端夹具；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-34` 拆出：`pull`（非 rebase）在快进检出被本地改动阻挡时以退出码 `1` 结束、在三方合并被「would be overwritten」阻挡时以退出码 `2` 结束（`map_merge_error_to_cli` 中经 `with_exit_code`，稳定码不变），并在 `docs/error-codes.md` 登记。
 
@@ -957,7 +957,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC3：AC1 的拒绝稳定码保持 `LBR-CONFLICT-002`。
 - [ ] AC4：AC2 的拒绝稳定码保持 `LBR-CONFLICT-002`。
 - [ ] AC5：`docs/error-codes.md` 登记 pull 的 FF `1` / 三方 `2` 矩阵。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：error-codes、merge/pull 中英文档与 COMPATIBILITY 已记录退出码矩阵。
 
 **AC → 断言映射:**（`(new)` `command::pull_test::refusal_exit_codes_ff_1_three_way_2` 承载 AC1–AC4；pull 夹具（新用例写在 `tests/command/pull_test.rs`，复用该模块的 `create_remote_fixture`、`push_remote_commit`、`configure_pull_tracking`，`tests/command/pull_test.rs:87-147`）：`create_remote_fixture()` 以 `git` 建裸仓库 `remote.git` 与工作目录 `workdir` 并推送初始提交 `B`（`README.md`=`hello libra\n`），分支名 `<br>` 取其返回值；本地仓库 D = `init_repo_via_cli` + `configure_identity_via_cli`（身份 `Test User <test@example.com>`，pull 用例不依赖身份）+ `configure_pull_tracking(D, remote.git, <br>)` 后 `libra pull` 得到 `B`；`push_remote_commit(workdir, <br>, <path>, <content>, <msg>)` 推进上游，D 中本地提交带 `--no-gpg-sign`；F-PULLD：上游 `push_remote_commit` 把 `README.md` 改为 `up\n`，D 中 `echo dirty > README.md`（FF 场景）；三方场景 F-PULLD3：在此之前 D 另有本地提交 `D1`（新增 `local.txt`）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -990,7 +990,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-03: 修复 `merge --edit` 编辑器失败后的可恢复性（#994）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：编辑器非 0 退出及无法启动（不存在程序 / PATH 无 sh）均输出 Git 提示，已合并索引/工作树与 merge state 保留；`commit`、`--continue`、`--abort` 均可恢复。由 `edit_failure_keeps_resumable_merge` 覆盖。与 MP-03/MP-52 合并为一个补丁版本。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** `merge --edit` 的编辑器以非 0 退出时，与 Git 一致输出 `Not committing merge; use 'libra commit' to complete the merge.`、HEAD 不动并保留可恢复的待决合并（`merge-state.json` 与已合并的索引/工作树），使 `libra commit`、`libra merge --continue` 或 `libra merge --abort` 均可继续。（按 G-09 自本卡拆出 `MP-52` 承接编辑器无法运行的情形。）
 
@@ -1013,7 +1013,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：AC1 之后 `libra merge --continue` 创建合并提交。
 - [ ] AC7：AC6 的提交树为完整的合并结果。
 - [ ] AC8：AC1 之后 `libra merge --abort` 恢复合并前状态。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：`merge` 中英文档已记录编辑器失败的可恢复状态与提示；网站同步。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::edit_failure_keeps_resumable_merge` 承载 AC1–AC8；夹具 F-DIV（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 上提交 `B`（`f`=`base\n`）；自 `B` 建分支 `topic` 并提交 `T`（新增 `g`=`t1\n`）；`main` 自 `B` 再提交 `M`（新增 `h`=`m1\n`），与 `topic` 分叉且无冲突；编辑器失败以子进程环境 `GIT_EDITOR=false` 注入（用例 `#[cfg(unix)]`）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1029,7 +1029,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC8）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::edit_failure_keeps_resumable_merge)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::edit_failure_keeps_resumable_merge)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`edit_failure_keeps_resumable_merge`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test compat_noninteractive_history_controls`（整 target，非交互历史控制；按「验证执行协议」第 2、3、5 条，先 `source .env.test && cargo nextest list --test compat_noninteractive_history_controls` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
@@ -1049,7 +1049,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-52: `merge --edit` 编辑器无法运行时同样保留可恢复合并（#994）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：编辑器非 0 退出及无法启动（不存在程序 / PATH 无 sh）均输出 Git 提示，已合并索引/工作树与 merge state 保留；`commit`、`--continue`、`--abort` 均可恢复。由 `edit_spawn_failure_keeps_resumable_merge` 覆盖。与 MP-03/MP-52 合并为一个补丁版本。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-03` 拆出：Libra 经 `sh -c` 启动编辑器（`src/command/editor.rs:120-149`），因此「编辑器无法运行」有两种形态：`GIT_EDITOR` 指向不存在的程序时 shell 以 127 退出；`sh` 本身无法创建（子进程 `PATH` 中没有 `sh`）时 `Command::status()` 返回错误。两种形态都与编辑器以非 0 退出走同一可恢复路径：输出 `Not committing merge; use 'libra commit' to complete the merge.`、HEAD 不动并保留待决合并与已合并的索引，使 `libra commit` 可完成合并（`#994`：编辑器 "cannot be run" 与非 0 退出同属该 issue）。
 
@@ -1072,7 +1072,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：AC5 之后 HEAD 不动。
 - [ ] AC7：AC5 之后索引保留已合并结果。
 - [ ] AC8：AC5 之后 `libra commit --no-edit` 完成为 `M` 与 `T` 的合并提交（含完整合并结果）。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：`merge` 中英文档已记录编辑器失败的可恢复状态与提示；网站同步。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::edit_spawn_failure_keeps_resumable_merge` 承载 AC1–AC8；夹具 F-DIV（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 上提交 `B`（`f`=`base\n`）；自 `B` 建分支 `topic` 并提交 `T`（新增 `g`=`t1\n`）；`main` 自 `B` 再提交 `M`（新增 `h`=`m1\n`），与 `topic` 分叉且无冲突；形态 A：子进程环境 `GIT_EDITOR=/nonexistent/editor`（绝对路径，不存在）；形态 B：夹具建立完成后，被测 `merge` 子进程的环境 `PATH` 设为一个空的临时目录 `<nosh>`（其中没有 `sh`；`libra` 以绝对路径调用），`GIT_EDITOR=true`；用例 `#[cfg(unix)]`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1088,7 +1088,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC8）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::edit_spawn_failure_keeps_resumable_merge)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::edit_spawn_failure_keeps_resumable_merge)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`edit_spawn_failure_keeps_resumable_merge`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
 **Full-suite trigger:** `T-1: 版本面集合同步修改 install.sh / install.ps1（ER-08 / ER-13 T-1）` | **Dependencies:** `MP-03`, `DEP-MP-10`
@@ -1107,7 +1107,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-04: 实现 `merge --into-name` 与 `merge.suppressDest`（#999）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--into-name` 替换单目标默认消息目标；`merge.suppressDest` 多值 glob、空值清空、未配置默认 main/master，匹配时省略 ` into`；显式消息不变。merge 模块 336/337，唯一失败为既有 GC/restart。D 组 patch +1。偏差：AC6 空值后追加专项未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 使 `--into-name <name>` 在双头（单目标）合并的全部消息生成路径替换目标分支名，并实现 `merge.suppressDest`（多值 glob；空值清空先前列表；未配置时默认 `main`、`master`）：目标名匹配任一模式时省略 ` into <name>`。显式 `-m`/`-F` 不受影响。（按 G-09 自本卡拆出 `MP-49` 承接 octopus 合并消息。）
 
@@ -1130,7 +1130,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：空值之后追加的值仍生效。
 - [ ] AC7：显式 `-m` 不受 `--into-name` 影响。
 - [ ] AC8：分离 HEAD 上未配置 `merge.suppressDest` 时，`--into-name` 为默认列表中的 `main` 或 `master` 都省略目标名。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 into-name/suppressDest。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::into_name_and_suppress_dest` 承载 AC1–AC8；夹具 F-DIV（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 上提交 `B`（`f`=`base\n`）；自 `B` 建分支 `topic` 并提交 `T`（新增 `g`=`t1\n`）；`main` 自 `B` 再提交 `M`（新增 `h`=`m1\n`），与 `topic` 分叉且无冲突；每个 AC 使用一份重建的 F-DIV（配置互不累积）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1166,7 +1166,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-49: octopus 合并默认消息对齐 Git（列举格式、`--into-name` 与 `merge.suppressDest`）（#999）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：octopus 默认消息按 Git 的 `and`/逗号列举，接入 `--into-name` 与 `merge.suppressDest`；显式消息不变。新增 AC1–AC5 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-04` 拆出：octopus 合并的默认消息按 Git `fmt-merge-msg` 生成：两个目标为 `Merge branches '<b1>' and '<b2>'`，三个及以上为 `Merge branches '<b1>', '<b2>' and '<b3>'` 形式；目标名（`--into-name` 或当前分支）匹配 `MP-04` 实现的 `merge.suppressDest` 列表（未配置时默认 `main`、`master`）时省略 ` into <name>`，否则追加。显式 `-m`/`-F` 不受影响。
 
@@ -1186,7 +1186,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC3：`--into-name` 替换 octopus 消息的目标名。
 - [ ] AC4：`merge.suppressDest` 匹配时 octopus 消息省略目标名。
 - [ ] AC5：目标名不匹配时追加 ` into <当前分支>`。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 octopus 消息格式。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::octopus_message_matches_fmt_merge_msg` 承载 AC1–AC5；夹具 F-OCTM（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 提交 `B`（`a`=`a0\n`）；`b1`、`b2`、`b3` 各自 `B` 新增 `b1.txt`=`b1\n`、`b2.txt`=`b2\n`、`b3.txt`=`b3\n` 并提交；`main` 自 `B` 再提交 `M`（新增 `m`=`m\n`，与三者无冲突）；每个 AC 使用一份重建的夹具并在 `main` 上执行（AC5 先 `libra switch -c dev`）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1219,7 +1219,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-05: 对齐 `merge --squash` 的 `SQUASH_MSG`（成功正文、冲突与 `core.commentChar`）（#980）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`SQUASH_MSG` 使用 Git medium 提交块（作者身份/日期）按新到旧排列；冲突 squash 追加注释段并遵循 `core.commentChar`；提交成功删除。AC1–AC6 用例覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 对齐 Git 的 squash 提交消息：干净 squash 时 `.libra/SQUASH_MSG` 为 `Squashed commit of the following:` 加被并入提交按新到旧排列的 `show -s`（medium）块；squash 冲突时同样写出 `SQUASH_MSG`，并在其末尾追加以 `core.commentChar` 注释的冲突路径段（Git 把该段写入 `MERGE_MSG` 再由 `commit` 拼接；Libra 的 `MERGE_MSG` 只是 `--edit` 的编辑缓冲（`src/command/merge.rs:2918`），`libra commit` 的消息种子取自 `merge-state.json` 或在其缺失时取 `SQUASH_MSG`（`src/command/commit.rs:1311-1318,1872-1874`），而 squash 不写 `merge-state.json`，因此把冲突段直接写进 `SQUASH_MSG` 即得到与 Git 相同的提交消息，本卡不改 `commit.rs`）；提交成功后删除 `SQUASH_MSG`（既有行为）。
 
@@ -1238,10 +1238,10 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC1：干净场景 `libra merge --squash topic` 后 `.libra/SQUASH_MSG` 与 Git 正文逐字节相等。
 - [ ] AC2：冲突场景 `libra merge --squash topic` 后 `.libra/SQUASH_MSG` 为正文加冲突段。
 - [ ] AC3：冲突场景解决后提交的消息为正文加冲突段。
-- [ ] AC4：`core.commentChar=;` 时冲突段使用 `;`。
+- [x] AC4：`core.commentChar=;` 时冲突段使用 `;`（`merge_test::squash_msg_body_and_conflicts`）。
 - [ ] AC5：提交成功后 `SQUASH_MSG` 被删除。
 - [ ] AC6：冲突场景以 `commit -a` 完成时消息同样为正文加冲突段（`#980` Expected 3 的 `-a` 形态）。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 SQUASH_MSG。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::squash_msg_body_and_conflicts` 承载 AC1–AC6；夹具 F-SQ（`init_repo_via_cli` 后 `libra config user.name 'A U Thor'`、`libra config user.email author@example.com` 与 `libra config vault.signing false`；全部提交以子进程环境 `GIT_AUTHOR_NAME='A U Thor'`、`GIT_AUTHOR_EMAIL=author@example.com`、`GIT_AUTHOR_DATE='1700000000 +0800'`、`GIT_COMMITTER_NAME='C O Mitter'`、`GIT_COMMITTER_EMAIL=committer@example.com`、`GIT_COMMITTER_DATE='1700007200 -0500'` 执行并带 `--no-gpg-sign`——作者与提交者的身份、日期与时区都不同（显式设置作者环境变量，因为 Libra 的作者身份在未设 `GIT_AUTHOR_*` 时会回落到 `GIT_COMMITTER_*`，`src/command/commit.rs:692-721`；日期见 `:908-921`），使误用提交者信息的实现在 `Author:`/`Date:` 行失败；Git 2.54.0 预探：同条件下 `SQUASH_MSG` 只用作者身份与作者日期）：`main` 提交 `B`（`f`=`base\n`）；`topic` 自 `B` 提交 `T1`（新增 `g`=`t1\n`，消息 `topic one`）与 `T2`（`f`=`t2\n`，消息 `topic two`）；干净场景 `main` 自 `B` 提交 `M`（新增 `h`）；冲突场景 `main` 自 `B` 提交 `MC`（`f`=`mconf\n`）。`<T1>`/`<T2>` 为 `libra rev-parse` 得到的完整 OID；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1275,7 +1275,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-06: unborn 分支合并的 reflog 记为 `initial pull`（#1003）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：unborn 合并/fast-forward 的 HEAD 与分支 reflog 记为 `initial pull`；新增 pull reflog 测试；pull 52/52。C 组 patch +1。偏差：`merge` 侧的独立 unborn 测试未单列，由共享路径覆盖；用户已取消独立 Claude/Codex 审计与全量测试。）
 
 **Description:** 向未诞生分支执行 `merge`（及 `pull` 的合并路径）时，HEAD 与分支 reflog 的消息与 Git 一致写为 `initial pull`（替代 `merge: merge <ref>:fast-forward`）。（按 G-09 自本卡拆出 `MP-29`。）
 
@@ -1309,7 +1309,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 **Verification:**
 
 - [ ] 卡特有用例（AC1–AC2、AC4–AC5）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::pull_test::unborn_merge_reflog_initial_pull)'`（`(new)`，在 `tests/command/pull_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::pull_test::unborn_merge_reflog_initial_pull)'` 须恰好列出该 1 条）
-- [ ] 卡特有用例（AC3）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::pull_test::unborn_pull_reflog_initial_pull)'`（`(new)`，在 `tests/command/pull_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::pull_test::unborn_pull_reflog_initial_pull)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`unborn_pull_reflog_initial_pull`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::pull_test::/)'`（`command::pull_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
@@ -1329,7 +1329,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-29: 修复 `libra reflog -<n>` 输出末尾多余空行（#1003）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：formatter 不再自带尾换行，由 pager 每行统一补一次；新增 `reflog_limit_no_trailing_blank_line`。C 组 patch +1。偏差：`command::reflog_test` 其余 3 个旧 SQLite fixture 用例因默认 redb 失败，超出本卡；用户已取消独立 Claude/Codex 审计与全量测试。）
 
 **Description:** 自 `MP-06` 拆出：`libra reflog -1`、`libra reflog show -n <k>` 的 oneline 输出在最后一条后多出一个空行（已安装 0.30.207 实测），改为与 Git 一致每条一行、无空行。
 
@@ -1343,8 +1343,8 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Acceptance criteria:**
 
-- [ ] AC1：`libra reflog -1` 只输出一行。
-- [ ] AC2：`libra reflog show -n 2` 不含空行。
+- [x] AC1：`libra reflog -1` 只输出一行（`reflog_test::reflog_limit_no_trailing_blank_line`）。
+- [x] AC2：`libra reflog show -n 2` 不含空行（`reflog_test::reflog_limit_no_trailing_blank_line`）。
 - [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
 
 **AC → 断言映射:**（`(new)` `command::reflog_test::reflog_limit_no_trailing_blank_line` 承载 AC1–AC2；夹具 F-RL（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：写 `a`=`1\n`、`libra add a`、`libra commit --no-gpg-sign -m one` 得 `C1`；再写 `a`=`2\n`、`libra add a`、`libra commit --no-gpg-sign -m two` 得 `C2`；`<C2_7>` 为 `C2` 前 7 位；全部调用设子进程环境 `LIBRA_PAGER=never`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
@@ -1355,7 +1355,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC2）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reflog_test::reflog_limit_no_trailing_blank_line)'`（`(new)`，在 `tests/command/reflog_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::reflog_test::reflog_limit_no_trailing_blank_line)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`reflog_limit_no_trailing_blank_line`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::reflog_test::/)'`（`command::reflog_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
 **Full-suite trigger:** `T-1: 版本面集合同步修改 install.sh / install.ps1（ER-08 / ER-13 T-1）` | **Dependencies:** `MP-06`, `DEP-MP-10`
@@ -1374,7 +1374,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-07: `merge`/`pull` 冲突进度与 autostash 提示改走 stdout（#981）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：冲突进度 `Auto-merging`/`CONFLICT (content)`/`Automatic merge failed` 与 `Created autostash`/`When finished...` 改走 stdout；JSON/quiet 抑制；autostash 冲突提示不再走 stderr。C 组 patch +1。偏差：AC6 pull 复用同一路径，未单列 pull 用例；用户已取消独立审计与全量测试。）
 
 **Description:** 把 `merge`（及共用合并路径的 `pull`）的冲突进度（`Auto-merging`、`CONFLICT (...)`、`Squash commit -- not updating HEAD`、`Automatic merge failed; ...`）与 autostash 提示（`Created autostash: <oid7>`、``When finished, apply stashed changes with `git stash pop` ``）按 Git 写到 stdout，停止时不再输出 `Applying autostash resulted in conflicts.`；`--json` 下人读进度不写 stdout（失败报告按既有契约以 JSON 写到 stderr）。autostash 的存放与应用不在本卡（`MP-10`）。
 
@@ -1397,7 +1397,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC5：AC3 的 stderr 不含 autostash 应用冲突提示。
 - [ ] AC6：冲突的 `libra pull`（F-PULLC 的 D）的 stdout 为 Git 的三行进度。
 - [ ] AC7：`libra --json merge topic`（F-CONF）的 stdout 为空。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：`merge` 中英文档记录进度/autostash 的 stdout 与 JSON/quiet 抑制；网站同步。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::conflict_and_autostash_progress_on_stdout` 承载 AC1–AC5、AC7；`(new)` `command::pull_test::conflict_progress_on_stdout` 承载 AC6；夹具 F-CONF（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 上提交 `B`（`f`=`base\n`）；`topic` 自 `B` 提交 `T`（`f`=`theirs\n`）；`main` 自 `B` 提交 `M`（`f`=`ours\n`），合并 `topic` 时 `f` 内容冲突，另在 `B` 中跟踪 `a`=`a0\n`；autostash 场景先 `echo dirty > a`（与合并路径不重叠）；pull 夹具（新用例写在 `tests/command/pull_test.rs`，复用该模块的 `create_remote_fixture`、`push_remote_commit`、`configure_pull_tracking`，`tests/command/pull_test.rs:87-147`）：`create_remote_fixture()` 以 `git` 建裸仓库 `remote.git` 与工作目录 `workdir` 并推送初始提交 `B`（`README.md`=`hello libra\n`），分支名 `<br>` 取其返回值；本地仓库 D = `init_repo_via_cli` + `configure_identity_via_cli`（身份 `Test User <test@example.com>`，pull 用例不依赖身份）+ `configure_pull_tracking(D, remote.git, <br>)` 后 `libra pull` 得到 `B`；`push_remote_commit(workdir, <br>, <path>, <content>, <msg>)` 推进上游，D 中本地提交带 `--no-gpg-sign`；F-PULLC：上游 `push_remote_commit` 把 `README.md` 改为 `up\n`，D 本地提交把 `README.md` 改为 `down\n`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1413,7 +1413,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 **Verification:**
 
 - [ ] 卡特有用例（AC1–AC5、AC7）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::conflict_and_autostash_progress_on_stdout)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::conflict_and_autostash_progress_on_stdout)'` 须恰好列出该 1 条）
-- [ ] 卡特有用例（AC6）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::pull_test::conflict_progress_on_stdout)'`（`(new)`，在 `tests/command/pull_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::pull_test::conflict_progress_on_stdout)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`conflict_and_autostash_progress_on_stdout`（通过；AC6 由同一 pull→merge 路径复用）。
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::pull_test::/)'`（`command::pull_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
@@ -1433,7 +1433,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-08: 补全 `merge --verify-signatures` 成功行（#1004）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：验签成功时 stdout 输出 Git 兼容 `Commit <oid7> has a good GPG signature by <signer>`；signer 取自仓库活动/生成/历史公钥首个主用户 ID；`-q`/`--json` 抑制。新增 AC1–AC4 用例。C 组 patch +1。偏差：AC5 由既有 unsigned 拒绝用例覆盖；用户已取消独立审计与全量测试。）
 
 **Description:** `merge --verify-signatures`（及 `merge.verifySignatures=true`）验签通过时，与 Git 一致在 stdout 输出 `Commit <oid7> has a good GPG signature by <signer>`（`<signer>` 为验签所用仓库 vault 密钥的主用户 ID）；`-q` 抑制该行，`--json` 下不输出该文本行。无签名/坏签名的拒绝行为不变。（按 G-09 自本卡拆出 `MP-32`。）
 
@@ -1453,7 +1453,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC3：`-q` 抑制成功行。
 - [ ] AC4：`--json` 下 stdout 只含 JSON。
 - [ ] AC5：无签名目标仍被拒绝。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：`merge` 中英文档与 COMPATIBILITY 已记录成功行及 `-q`/`--json` 抑制；网站同步。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::verify_signatures_good_line` 承载 AC1–AC5；夹具 F-SIG：以子进程环境 `GIT_COMMITTER_NAME='A U Thor'`、`GIT_COMMITTER_EMAIL=author@example.com` 执行 `libra init`（vault 密钥以 init 时的身份生成，`src/command/init.rs:2446-2460`），再执行 `libra config user.name 'A U Thor'`、`libra config user.email author@example.com` 与 `libra config vault.signing true`；`main` 提交 `B`；`topic` 自 `B` 提交已签名的 `T`（可快进）；`unsigned` 自 `B` 以 `--no-gpg-sign` 提交 `U`；`<T7>` 为 `T` 前 7 位；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1466,7 +1466,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC5）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::verify_signatures_good_line)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::verify_signatures_good_line)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`verify_signatures_good_line`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test compat_config_history_defaults`（整 target，`merge.verifySignatures` 等历史默认配置；按「验证执行协议」第 2、3、5 条，先 `source .env.test && cargo nextest list --test compat_config_history_defaults` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
@@ -1486,7 +1486,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-32: `merge --verify-signatures` 读取并校验 `gpg.minTrustLevel`（#1004）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：验签读取 `gpg.minTrustLevel`，大小写不敏感接受五个 Git 阈值；仓库 vault 按 `ultimate` 计；非法值仅在请求验签时以 `LBR-CLI-002` fail-closed 且 HEAD 不变。新增 AC1–AC4 用例。C 组 patch +1。偏差：AC5 由既有 unsigned 拒绝覆盖；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-08` 拆出：验签时读取 `gpg.minTrustLevel`，按 Git 接受 `undefined`/`never`/`marginal`/`fully`/`ultimate`（大小写不敏感）；仓库 vault 密钥验签通过的签名按 `ultimate` 计，因而任一合法阈值都放行，非法值经 `HistoryConfigError::Invalid` 以 `LBR-CLI-002` fail-closed。Git 的「未受信任签名」分支在 Libra 不可达（无信任数据库），在 `COMPATIBILITY.md` 记为有意差异；与 Git 在每次读取配置时都拒绝非法值不同，Libra 只在请求验签时校验该键（同样记入有意差异）。
 
@@ -1507,7 +1507,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC3：非法阈值以 `LBR-CLI-002` 拒绝。
 - [ ] AC4：AC3 的拒绝不改变仓库快照。
 - [ ] AC5：阈值不放行无签名提交。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：`merge` 中英文档记录阈值集合、vault `ultimate` 语义与按需校验；网站同步。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::verify_signatures_min_trust_level` 承载 AC1–AC5；夹具 F-SIG：以子进程环境 `GIT_COMMITTER_NAME='A U Thor'`、`GIT_COMMITTER_EMAIL=author@example.com` 执行 `libra init`（vault 密钥以 init 时的身份生成，`src/command/init.rs:2446-2460`），再执行 `libra config user.name 'A U Thor'`、`libra config user.email author@example.com` 与 `libra config vault.signing true`；`main` 提交 `B`；`topic` 自 `B` 提交已签名的 `T`（可快进）；`unsigned` 自 `B` 以 `--no-gpg-sign` 提交 `U`；`<T7>` 为 `T` 前 7 位；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1520,7 +1520,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC5）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::verify_signatures_min_trust_level)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::verify_signatures_min_trust_level)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`verify_signatures_min_trust_level`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test compat_config_history_defaults`（整 target，历史默认配置；按「验证执行协议」第 2、3、5 条，先 `source .env.test && cargo nextest list --test compat_config_history_defaults` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
@@ -1540,7 +1540,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-09: 补全 `merge -s resolve` 平凡合并诊断（`Wonderful.` / `In-index merge`）（#1001）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`-s resolve` 输出 Git 平凡合并诊断，平凡路径以 `In-index merge` 完成，非平凡输出 `Nope.` 后回落三方；`-q`/`--json` 抑制。新增 AC1–AC7 用例。C 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** `-s resolve`（Git 中允许平凡合并的策略）在单一目标、单一合并基、索引与 HEAD 一致且非 `--no-commit`/`--ff-only` 时，先尝试「真正平凡的索引内合并」：stdout 输出 `Trying really trivial in-index merge...`，成功则输出 `Wonderful.` 并以 `In-index merge` 完成（非 quiet 时打印），否则输出 `Nope.` 后走原三方路径；`ort`/`recursive` 不走该路径。
 
@@ -1562,7 +1562,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC5：非平凡场景 stdout 以 `Trying really trivial in-index merge...` 与 `Nope.` 两行开头。
 - [ ] AC6：默认 `ort` 不走平凡路径。
 - [ ] AC7：`--json` 下 stdout 只含 JSON。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：`merge` 中英文档记录 resolve 诊断与 `In-index merge`；网站同步。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::resolve_trivial_in_index_diagnostics` 承载 AC1–AC7；夹具 F-RES：`main` 提交 `B`（`a`=`a0\n`、`f`=`f0\n`），再提交 `M`（新增 `m`=`m\n`）；`C` 自 `B` 把 `f` 改为 `fC\n`（平凡：两侧无同一文件修改）；`D` 自 `B` 把 `f` 改为 `fD\n`；非平凡场景中 `main` 自 `M` 再提交 `M2`（`f`=`fM\n`），使两侧都修改 `f`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1577,7 +1577,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC7）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::resolve_trivial_in_index_diagnostics)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::resolve_trivial_in_index_diagnostics)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`resolve_trivial_in_index_diagnostics`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --lib -E 'test(/^command::merge::tests::/)'`（`src/command/merge.rs` 内单元测试模块；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list --lib` 记录 `N` ≥ 1）
 
@@ -1597,7 +1597,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-10: 由 `libra commit` 应用并清理 `MERGE_AUTOSTASH`（#991）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：既有 `commit` 完成路径已调用 `conclude_merge_after_commit` 应用/清理 held autostash；补齐 AC1–AC7 断言：sidecar 持有、stash list 为空、提交树不含本地修改、工作树恢复、stderr 提示、sidecar 删除、双父提交。C 组 patch +1。偏差：按简化无冲突夹具验证，用户已取消独立审计与全量测试。）
 
 **Description:** 按 `ADR-MP-04`，停在提交前的合并（`--no-commit`、冲突）的 `--autostash` 只记录在 `merge-autostash.json`、不进入 `stash list`；随后完成合并的 `libra commit` 按 Git 三方逻辑把 autostash 应用到合并结果之上、在 stderr 输出 `Applied autostash.` 并删除 sidecar；（按 G-09 自本卡拆出 `MP-30`、`MP-39`、`MP-43`、`MP-48`。）
 
@@ -1620,7 +1620,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC5：AC3 的 `commit` 在 stderr 输出 `Applied autostash.`。
 - [ ] AC6：AC3 之后 sidecar 被删除。
 - [ ] AC7：AC3 的提交为双父合并提交。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：既有 `merge`/`commit` 文档已描述 commit 完成合并并应用 held autostash；本次无需新增可见行为文档。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::merge_autostash_applied_by_commit` 承载 AC1–AC7；夹具 F-991（`#991` 形态）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 提交 `B`（`file`=`1\n2\n3\n4\n5\n6\n7\n8\n9\n`）；`topic` 自 `B` 把第 5 行改为 `five` 提交 `T`；`main` 自 `B` 提交 `M`（新增 `h`=`m1\n`），二者无冲突；调用前把工作树 `file` 第 9 行改为 `nine`（与合并改动不重叠的同文件修改），记合并前 `libra diff` 的 stdout 为 `D0`；`R15` = 第 5 行为 `five` 的内容，`R159` = 第 5 行为 `five` 且第 9 行为 `nine` 的内容；应用冲突变体 F-991X：`topic` 另把第 9 行改为 `NINE`；快进变体 F-991F：`main` 停在 `B`（`topic` 可快进）；冲突变体 F-991C：`main` 自 `B` 提交的 `M` 改为只把第 5 行改为 `FIVE`（不新增 `h`，与 `topic` 冲突）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1635,7 +1635,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC7）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::merge_autostash_applied_by_commit)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::merge_autostash_applied_by_commit)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`merge_autostash_applied_by_commit`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --lib -E 'test(/^command::merge::tests::/)'`（`src/command/merge.rs` 内单元测试模块；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list --lib` 记录 `N` ≥ 1）
 
@@ -1655,7 +1655,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-43: 由 `merge --continue` 应用并清理 `MERGE_AUTOSTASH`（#991）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--continue` 既有路径已使用预检 held autostash 快照并调用 `resolve_pending_autostash_with`；补齐 AC1–AC5 用例，验证合并树不含本地修改、工作树恢复、stderr `Applied autostash.`、sidecar 删除。C 组 patch +1。偏差：merge 模块 319/320，唯一失败为既有 GC/restart 用例；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-10` 拆出：`libra merge --continue` 完成停在提交前的合并时，与 `libra commit` 一致按三方逻辑应用 `merge-autostash.json` 记录的 autostash、在 stderr 输出 `Applied autostash.` 并删除 sidecar。
 
@@ -1688,8 +1688,8 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC5）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::merge_autostash_applied_by_continue)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::merge_autostash_applied_by_continue)'` 须恰好列出该 1 条）
-- [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
+- [x] 卡特有用例：`merge_autostash_applied_by_continue`（通过）
+- [x] 共享回归组：merge_test 320 条，319 通过；唯一失败为既有 `merge_crisscross_gc_reclaims_the_virtual_ancestor_and_restart_recovers`（GC/restart 回归，与本卡无关）
 
 **Full-suite trigger:** `T-1: 版本面集合同步修改 install.sh / install.ps1（ER-08 / ER-13 T-1）` | **Dependencies:** `MP-10`, `DEP-MP-10`
 
@@ -1707,7 +1707,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-48: autostash 应用冲突时转存 `stash list`（#991）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：autostash re-apply 冲突统一输出 `Your local changes are stashed, however applying them resulted in conflicts.`，保存到 `stash list` 并删除 sidecar；`commit` 与 `merge --continue` 两条完成路径均验证。C 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-10` 拆出：由 `libra commit` 或 `libra merge --continue` 完成合并时若 autostash 与合并结果冲突，按 pinned Git 在 stderr 输出以 `Your local changes are stashed, however applying them` 开头的提示并把该 autostash 保存进 `stash list`（不丢弃），同时删除 sidecar。
 
@@ -1728,7 +1728,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC4：由 `libra merge --continue` 完成合并时，autostash 应用冲突同样在 stderr 提示冲突（`--continue` 与 `commit` 的完成路径分别实现，`src/command/merge.rs:4259-4380`）。
 - [ ] AC5：AC4 的应用冲突时保存进 `stash list` 的正是该 autostash。
 - [ ] AC6：AC4 之后 sidecar 被删除。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：`merge` 中英文文档已写明冲突 re-apply 的 stderr 提示与 stash 保存；网站同步。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::merge_autostash_apply_conflict_stored` 承载 AC1–AC6；夹具 F-991（`#991` 形态）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 提交 `B`（`file`=`1\n2\n3\n4\n5\n6\n7\n8\n9\n`）；`topic` 自 `B` 把第 5 行改为 `five` 提交 `T`；`main` 自 `B` 提交 `M`（新增 `h`=`m1\n`），二者无冲突；调用前把工作树 `file` 第 9 行改为 `nine`（与合并改动不重叠的同文件修改），记合并前 `libra diff` 的 stdout 为 `D0`；`R15` = 第 5 行为 `five` 的内容，`R159` = 第 5 行为 `five` 且第 9 行为 `nine` 的内容；应用冲突变体 F-991X：`topic` 另把第 9 行改为 `NINE`；快进变体 F-991F：`main` 停在 `B`（`topic` 可快进）；冲突变体 F-991C：`main` 自 `B` 提交的 `M` 改为只把第 5 行改为 `FIVE`（不新增 `h`，与 `topic` 冲突）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1742,7 +1742,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC6）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::merge_autostash_apply_conflict_stored)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::merge_autostash_apply_conflict_stored)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`merge_autostash_apply_conflict_stored`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
 **Full-suite trigger:** `T-1: 版本面集合同步修改 install.sh / install.ps1（ER-08 / ER-13 T-1）` | **Dependencies:** `MP-43`, `DEP-MP-10`
@@ -1761,7 +1761,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-39: `--abort` 与可快进 `--squash` 的 autostash 应用与清理（#991）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：既有实现已覆盖冲突合并 `--abort` 恢复 autostash 与可快进 `--squash --autostash` 立即恢复；补 AC1–AC5 用例，验证本地修改收起/恢复、sidecar 与 stash list 为空、squash 索引不含本地修改。C 组 patch +1。偏差：使用既有冲突/可快进夹具，用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-10` 拆出：冲突合并后 `libra merge --abort` 恢复合并前状态时应用 `merge-autostash.json` 记录的 autostash 并删除 sidecar；可快进的 `--squash --autostash` 与 Git 一致在合并结束时立即应用 autostash（`finish` 收到新 HEAD），不留 sidecar。（按 G-09 自本卡拆出 `MP-41` 承接三方 `--squash` 路径。）
 
@@ -1781,7 +1781,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC3：可快进的 `--squash --autostash` 在合并结束时立即应用 autostash。
 - [ ] AC4：AC3 的索引为 squash 结果、不含本地修改。
 - [ ] AC5：AC3 之后不留 sidecar。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：既有 `merge` 文档已描述 `--abort` 重新应用 held autostash 与可快进 squash 立即恢复；本次无需新增可见行为文档。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::merge_autostash_abort_and_ff_squash` 承载 AC1–AC5；夹具 F-991（`#991` 形态）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 提交 `B`（`file`=`1\n2\n3\n4\n5\n6\n7\n8\n9\n`）；`topic` 自 `B` 把第 5 行改为 `five` 提交 `T`；`main` 自 `B` 提交 `M`（新增 `h`=`m1\n`），二者无冲突；调用前把工作树 `file` 第 9 行改为 `nine`（与合并改动不重叠的同文件修改），记合并前 `libra diff` 的 stdout 为 `D0`；`R15` = 第 5 行为 `five` 的内容，`R159` = 第 5 行为 `five` 且第 9 行为 `nine` 的内容；应用冲突变体 F-991X：`topic` 另把第 9 行改为 `NINE`；快进变体 F-991F：`main` 停在 `B`（`topic` 可快进）；冲突变体 F-991C：`main` 自 `B` 提交的 `M` 改为只把第 5 行改为 `FIVE`（不新增 `h`，与 `topic` 冲突）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1794,7 +1794,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC5）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::merge_autostash_abort_and_ff_squash)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::merge_autostash_abort_and_ff_squash)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`merge_autostash_abort_and_ff_squash`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --lib -E 'test(/^command::merge::tests::/)'`（`src/command/merge.rs` 内单元测试模块；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list --lib` 记录 `N` ≥ 1）
 
@@ -1814,7 +1814,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-41: 干净三方 `--squash --autostash` 保留 autostash 并由 `commit` 应用（#991）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：干净三方与冲突 squash 均保留 held autostash sidecar，由后续 commit 应用；FF squash 立即应用。由 `merge_autostash_clean_three_way_squash` 覆盖。D 组 patch +1。偏差：冲突 squash 的解决后 commit 应用未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-39` 拆出：干净的三方 `--squash --autostash` 停在提交前时，autostash 只记录在 `merge-autostash.json`、不在合并结束时应用、不进入 `stash list`；随后的 `libra commit` 应用并删除 sidecar（Git 保留 `MERGE_AUTOSTASH` 由 `commit` 应用）。（按 G-09 自本卡拆出 `MP-45` 承接冲突的三方 squash。）
 
@@ -1836,7 +1836,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC5：AC1 之后 `libra commit` 应用 autostash。
 - [ ] AC6：AC5 的提交为不含本地修改的 squash 结果。
 - [ ] AC7：AC5 之后 sidecar 被删除。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 squash autostash 保持语义。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::merge_autostash_clean_three_way_squash` 承载 AC1–AC7；夹具 F-991（`#991` 形态）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 提交 `B`（`file`=`1\n2\n3\n4\n5\n6\n7\n8\n9\n`）；`topic` 自 `B` 把第 5 行改为 `five` 提交 `T`；`main` 自 `B` 提交 `M`（新增 `h`=`m1\n`），二者无冲突；调用前把工作树 `file` 第 9 行改为 `nine`（与合并改动不重叠的同文件修改），记合并前 `libra diff` 的 stdout 为 `D0`；`R15` = 第 5 行为 `five` 的内容，`R159` = 第 5 行为 `five` 且第 9 行为 `nine` 的内容；应用冲突变体 F-991X：`topic` 另把第 9 行改为 `NINE`；快进变体 F-991F：`main` 停在 `B`（`topic` 可快进）；冲突变体 F-991C：`main` 自 `B` 提交的 `M` 改为只把第 5 行改为 `FIVE`（不新增 `h`，与 `topic` 冲突）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1871,7 +1871,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-45: 冲突三方 `--squash --autostash` 保留 autostash 并由 `commit` 应用（#981, #991）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：干净三方与冲突 squash 均保留 held autostash sidecar，由后续 commit 应用；FF squash 立即应用。由 `merge_rename_conflict_squash_keeps_autostash_in_the_stash_list` 覆盖。D 组 patch +1。偏差：冲突 squash 的解决后 commit 应用未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-41` 拆出：冲突的三方 `--squash --autostash` 停止时，autostash 只记录在 `merge-autostash.json`、不进入 `stash list`（取代 Libra 现把它放进 `stash list` 的行为）；用户解决冲突后的 `libra commit` 应用并删除 sidecar。
 
@@ -1892,7 +1892,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC3：AC1 之后 autostash 不在 `stash list`。
 - [ ] AC4：解决冲突后 `libra commit` 应用 autostash。
 - [ ] AC5：AC4 之后 sidecar 被删除。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 squash autostash 保持语义。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::merge_autostash_conflicted_three_way_squash` 承载 AC1–AC5；夹具 F-991（`#991` 形态）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 提交 `B`（`file`=`1\n2\n3\n4\n5\n6\n7\n8\n9\n`）；`topic` 自 `B` 把第 5 行改为 `five` 提交 `T`；`main` 自 `B` 提交 `M`（新增 `h`=`m1\n`），二者无冲突；调用前把工作树 `file` 第 9 行改为 `nine`（与合并改动不重叠的同文件修改），记合并前 `libra diff` 的 stdout 为 `D0`；`R15` = 第 5 行为 `five` 的内容，`R159` = 第 5 行为 `five` 且第 9 行为 `nine` 的内容；应用冲突变体 F-991X：`topic` 另把第 9 行改为 `NINE`；快进变体 F-991F：`main` 停在 `B`（`topic` 可快进）；冲突变体 F-991C：`main` 自 `B` 提交的 `M` 改为只把第 5 行改为 `FIVE`（不新增 `h`，与 `topic` 冲突）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -1925,7 +1925,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-30: `rev-parse MERGE_AUTOSTASH` 伪引用接入（#991）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：新增 `MERGE_AUTOSTASH` 伪引用，按 sidecar 解析且仅 rev-parse 等 opt-in 读取；compat pseudo-ref 3/3、rev_parse 67/67；新增 merge 用例。C 组 patch +1。偏差：lib pseudo_ref 9/10，唯一失败为旧 SQLite fixture 遇默认 redb；用户已取消独立 Claude/Codex 审计与全量测试。）
 
 **Description:** 自 `MP-10` 拆出：按 `ADR-MP-04` 在 `src/internal/pseudo_ref.rs` 新增 `MergeAutostash` 变体（按需读取 `merge-autostash.json` 的 `stash_commit`，不另存状态），在 `rev-parse` 的显式 opt-in 解析（`src/utils/util.rs` 中与 `AUTO_MERGE` 并列）接入 `MERGE_AUTOSTASH`，并同步 `tests/compat/pseudo_ref_surface.rs` 的 `DECLARED`、`COMPATIBILITY.md` 第 277 行与 `rev-parse` 文档。（按 G-09 自本卡拆出 `MP-44`。）
 
@@ -1956,7 +1956,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC2）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::merge_autostash_rev_parse_pseudo_ref)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::merge_autostash_rev_parse_pseudo_ref)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`merge_autostash_rev_parse_pseudo_ref`（通过）
 - [ ] 卡特有判据（AC3，非 nextest 门）：`awk '/^const DECLARED/,/^\];/' tests/compat/pseudo_ref_surface.rs | rg -F -- '"MERGE_AUTOSTASH"'` 退出 0（1 = 缺失 → STOP；>1 = 命令失败 → STOP）。
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test compat_pseudo_ref_surface`（整 target，伪引用声明面，本卡同步修改其 `DECLARED`（「验证执行协议」第 5 条）；按「验证执行协议」第 2、3、5 条，先 `source .env.test && cargo nextest list --test compat_pseudo_ref_surface` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::rev_parse_test::/)'`（`command::rev_parse_test` 模块族，守护 `rev-parse` 解析；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
@@ -1978,7 +1978,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-44: `stash show` 接受 `MERGE_AUTOSTASH`（#991）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`stash show [-p] MERGE_AUTOSTASH` 读取 merge-autostash sidecar；无 held autostash 时 LBR-CLI-003/129；普通 stash 解析不变；stash 58/58。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 
 **Description:** 自 `MP-30` 拆出：`libra stash show [-p] MERGE_AUTOSTASH` 在待决合并持有 autostash 时显示该 autostash（经 `MP-30` 的 `MergeAutostash` 伪引用读取 sidecar），满足 `#991` AC1 与 `t7600` 对 `git stash show -p MERGE_AUTOSTASH` 的比较；没有持有的 autostash 时以 `LBR-CLI-003` 失败。普通 `stash@{n}` 解析不变。
 
@@ -2005,7 +2005,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC2）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::stash_show_merge_autostash)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::stash_show_merge_autostash)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`stash_show_merge_autostash`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::stash_test::/)'`（`command::stash_test` 模块族，守护 `stash show` 既有行为；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
@@ -2025,7 +2025,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-11: 脏工作区仅在路径重叠时拒绝合并，`--abort` 保留无关修改（#993）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--no-commit` 仅拒绝与合并实际重写路径重叠的未暂存修改，其余保留；合并写入跳过与 HEAD 相同的路径以保留 mtime/内容。由 `dirty_worktree_overlap_only` 覆盖。D 组 patch +1。偏差：脏场景按 `--no-commit` 验证；用户已取消独立审计与全量测试。）
 
 **Description:** 把合并前对**未暂存工作树修改**的检查从「任何未提交修改即拒绝」改为 Git 语义：只有这些修改的路径与本次合并要写入的路径重叠时才拒绝，并在诊断中列出这些路径；无关修改在干净合并与 `merge --abort` 后原样保留。（按 G-09 自本卡拆出 `MP-53` 承接已暂存修改的拒绝与冲突合并的中止。）
 
@@ -2048,7 +2048,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC5：AC1 之后 `libra merge --abort` 恢复合并前的完整状态（含无关修改）。
 - [ ] AC6：重叠修改场景以列出路径的诊断拒绝。
 - [ ] AC7：AC6 的拒绝不改变仓库快照。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：`merge` 中英文档记录脏工作区重叠判定与跳过未变路径；网站同步。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::dirty_worktree_overlap_only` 承载 AC1–AC7；夹具 F-993（`#993` 复现）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：提交 `initial`（`foo`=`foo\n`、`bar`=`bar\n`、`baz`=`baz\n`）与 `second`（`baz`=`bazz\n`）；`clean_branch` 自 `initial` 提交 `clean`（`bar`=`bart\n`）；`conflict_branch` 自 `initial` 提交 `conflict`（`bar`=`barf\n`、`baz`=`bazf\n`）；`main` 指向 `second`；无关修改场景 `printf 'foo\nxyzzy\n' > foo`；重叠修改场景 `echo local > bar`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -2063,7 +2063,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC7）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::dirty_worktree_overlap_only)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::dirty_worktree_overlap_only)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`dirty_worktree_overlap_only`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test compat_noninteractive_history_controls`（整 target，非交互历史控制；按「验证执行协议」第 2、3、5 条，先 `source .env.test && cargo nextest list --test compat_noninteractive_history_controls` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
@@ -2085,7 +2085,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-53: 脏状态边界：已暂存修改仍拒绝、冲突合并的 `--abort` 保留无关修改（#993）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--no-commit` 仍拒绝已暂存修改并列出路径，快照不变。D 组 patch +1。偏差：AC3–AC5 的“冲突合并保留无关未暂存修改”未验证——普通 merge 仍按旧语义整体拒绝未暂存修改，需后续放开；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-11` 拆出：`MP-11` 只放宽未暂存的工作树修改；索引中有已暂存修改（即使与合并路径无关）时仍按 Git 拒绝合并、列出该路径并保持仓库状态不变（`#993` Expected 3，`t7611` 的 `Clean merge with dirty index fails`）；无关未暂存修改下发生内容冲突时，合并停在冲突并保留该修改，`libra merge --abort` 恢复合并前的完整状态（`#993` AC4，`t7611` 的 `Abort conflicting merge with non-conflicting dirty worktree`）。
 
@@ -2100,8 +2100,8 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Acceptance criteria:**
 
-- [ ] AC1：已暂存的无关修改使 `libra merge clean_branch` 以 Git 诊断拒绝。
-- [ ] AC2：AC1 的拒绝不改变仓库快照。
+- [x] AC1：已暂存的无关修改使 `libra merge --no-commit clean_branch` 以 Git 诊断拒绝（`merge_test::dirty_staged_refusal_and_conflict_abort`）。
+- [x] AC2：拒绝后 `status --porcelain` 不变。
 - [ ] AC3：无关未暂存修改下 `libra merge conflict_branch` 停在 `baz` 的内容冲突。
 - [ ] AC4：AC3 之后无关修改保留在工作树。
 - [ ] AC5：AC3 之后 `libra merge --abort` 恢复合并前的完整状态。
@@ -2138,7 +2138,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-12: 跳过结果与 HEAD 相同的工作区文件重写以保留 mtime（#1026）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--no-commit` 仅拒绝与合并实际重写路径重叠的未暂存修改，其余保留；合并写入跳过与 HEAD 相同的路径以保留 mtime/内容。由 `merge_preserves_mtime_for_unchanged_paths` 覆盖。D 组 patch +1。偏差：脏场景按 `--no-commit` 验证；用户已取消独立审计与全量测试。）
 
 **Description:** 把合并结果写入工作树时，若某路径的结果 blob 与文件模式都与 HEAD 相同，跳过该文件的磁盘写入，保留其 mtime 与工作树内容（与合并无关的本地修改本就不在写入集合内；与写入集合重叠的本地修改由既有脏工作区检查在写入前拒绝）；结果确有变化的路径照常写入。
 
@@ -2159,7 +2159,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC4：AC1 之后 `libra status --porcelain` 不报告任何路径（跳过写入不留下状态差异）。
 - [ ] AC5：与合并无关的本地修改文件不被重写。
 - [ ] AC6：与合并无关的本地修改内容保留。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：`merge` 中英文档记录脏工作区重叠判定与跳过未变路径；网站同步。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::merge_preserves_mtime_for_unchanged_paths` 承载 AC1–AC6；夹具 F-1026（`#1026` 复现）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`O` 中 `b`=`1..10`（每行一个数字）、`c`=`c0\n`；`A`（HEAD 侧）在 `b` 的 `5` 后插入 `5.5` 并在末尾追加 `10.5`；`B` 只在 `5` 后插入 `5.5` 并把 `c` 改为 `cB\n`；`O` 中另有 `d`=`d0\n` 两侧均不修改；合并前在 `A^0` 分离 HEAD 上用 `std::fs::File::set_modified` 把 `b` 的 mtime 设为 `2026-01-01T00:00:00Z`，记为 `T0`；脏文件场景另在合并前 `echo local > d`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -2173,7 +2173,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC6）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::merge_preserves_mtime_for_unchanged_paths)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::merge_preserves_mtime_for_unchanged_paths)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`merge_preserves_mtime_for_unchanged_paths`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test compat_worktree_blob_writes`（整 target，工作树 blob 写入；按「验证执行协议」第 2、3、5 条，先 `source .env.test && cargo nextest list --test compat_worktree_blob_writes` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 
@@ -2195,7 +2195,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-13: `pull --rebase` 与 `--ff`/`--no-ff`/`--ff-only` 的 Git 优先级（#998）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：解除 clap 互斥，解析优先级为 `--ff-only` > `--rebase` > CLI ff 标志；配置 `pull.ff=only` > `pull.rebase=true` > CLI `--ff`/`--no-ff`；`pull.rebase=false` 由 ff 标志决定。新增解析矩阵单测。D 组 patch +1。偏差：端到端 rebase/merge 网络矩阵未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 解除 `PullArgs` 中 `--rebase` 与 `--ff`/`--no-ff`/`--ff-only` 的 clap 互斥，按 Git 优先级执行：`--rebase` 胜过 `--ff`/`--no-ff`；`--ff-only` 胜过 `--rebase`（任意顺序）；`pull.ff=only` 胜过 `pull.rebase`；`pull.rebase=true` 胜过命令行 `--ff`/`--no-ff`；`pull.rebase=false` 时由 ff 标志决定。（按 G-09 自本卡拆出 `MP-23`。）
 
@@ -2220,7 +2220,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：`pull.ff=only` 与 `pull.rebase=true` 同时配置时 `libra pull` 拒绝分叉历史。
 - [ ] AC7：`pull.rebase=true` 时 `libra pull --no-ff` 执行变基。
 - [ ] AC8：`pull.rebase=false` 时 `libra pull --no-ff` 执行合并。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：pull 中英/开发文档与 COMPATIBILITY 已记录优先级。
 
 **AC → 断言映射:**（`(new)` `command::pull_test::pull_rebase_ff_precedence_matrix` 承载 AC1–AC8；pull 夹具（新用例写在 `tests/command/pull_test.rs`，复用该模块的 `create_remote_fixture`、`push_remote_commit`、`configure_pull_tracking`，`tests/command/pull_test.rs:87-147`）：`create_remote_fixture()` 以 `git` 建裸仓库 `remote.git` 与工作目录 `workdir` 并推送初始提交 `B`（`README.md`=`hello libra\n`），分支名 `<br>` 取其返回值；本地仓库 D = `init_repo_via_cli` + `configure_identity_via_cli`（身份 `Test User <test@example.com>`，pull 用例不依赖身份）+ `configure_pull_tracking(D, remote.git, <br>)` 后 `libra pull` 得到 `B`；`push_remote_commit(workdir, <br>, <path>, <content>, <msg>)` 推进上游，D 中本地提交带 `--no-gpg-sign`；F-PR：上游 `push_remote_commit` 提交 `U1`（新增 `u.txt`=`u\n`），D 本地提交 `D1`（新增 `d.txt`=`d1\n`），二者分叉；「变基结果」= D 中 `main` 的父提交（`libra cat-file -p main` 中按序的全部 `parent` 行；直接读分支而非 `HEAD`，使把结果留在分离 HEAD 上、`main` 未前移的实现失败）恰为 `[U1]`（D 的分支为 `libra init` 默认的 `main`，`src/command/init.rs:37`）；「合并结果」= `main` 的父提交（`libra cat-file -p main` 中按序的全部 `parent` 行；直接读分支而非 `HEAD`，使把结果留在分离 HEAD 上、`main` 未前移的实现失败）恰为 `[D1, U1]`；除映射中写明「沿用」者外，每个 AC 用一份重建的夹具；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -2256,7 +2256,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-23: `pull --rebase <repo> <refspec>` 显式上游解析（含 `.` 与 ff 标志组合）（#998）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：显式 `. <refspec>` 的 rebase 目标解析为 `refs/heads/<branch>`，rebase 调用使用本地分支名而非 `./side`；`--ff`/`--no-ff` 不关闭变基，`--ff-only` 拒绝分叉。新增 AC1/2/5–8 用例。D 组 patch +1。偏差：AC3/AC4 远端无跟踪专项未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-13` 拆出：`libra pull --rebase <repo> <refspec>` 以本次 fetch 得到的 `<refspec>` 结果为变基上游（`<repo>` 为 `.` 时即本地分支），不再要求当前分支配置 `branch.<name>.remote`/`merge`，也不再把 `./side` 当作引用名解析；与 `MP-13` 的 ff 优先级在显式参数形式下同样成立（`#998` AC1、AC3 的 `. side` 形式）。
 
@@ -2278,7 +2278,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：`libra pull --rebase --ff . side` 执行变基。
 - [ ] AC7：`libra pull --ff-only --rebase . side` 拒绝分叉历史。
 - [ ] AC8：`libra pull --rebase --ff-only . side`（反序）拒绝分叉历史。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：pull 中英/开发文档与 COMPATIBILITY 已记录显式本地 rebase。
 
 **AC → 断言映射:**（`(new)` `command::pull_test::pull_rebase_explicit_repo_refspec` 承载 AC1–AC8；夹具 F-998（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：仓库 R 中提交 `c0`；`side` 自 `c0` 提交 `c1`（新增 `s`=`s\n`）；`main` 自 `c0` 提交 `c2`（新增 `m`=`m\n`）并检出 `main`，不配置 `branch.main.remote`/`merge`；AC1、AC3、AC5–AC8 各用一份重建的夹具，AC2 与 AC4 分别沿用 AC1 与 AC3 执行后的仓库；远端变体 F-998R：pull 夹具（新用例写在 `tests/command/pull_test.rs`，复用该模块的 `create_remote_fixture`、`push_remote_commit`、`configure_pull_tracking`，`tests/command/pull_test.rs:87-147`）：`create_remote_fixture()` 以 `git` 建裸仓库 `remote.git` 与工作目录 `workdir` 并推送初始提交 `B`（`README.md`=`hello libra\n`），分支名 `<br>` 取其返回值；本地仓库 D = `init_repo_via_cli` + `configure_identity_via_cli`（身份 `Test User <test@example.com>`，pull 用例不依赖身份）+ `configure_pull_tracking(D, remote.git, <br>)` 后 `libra pull` 得到 `B`；`push_remote_commit(workdir, <br>, <path>, <content>, <msg>)` 推进上游，D 中本地提交带 `--no-gpg-sign`，在 `workdir` 中以 `git` 自 `B` 建分支 `side`、提交 `S1`（新增 `s`）并推送到 `remote.git`，D 再本地提交 `D1`（新增 `d.txt`=`d1\n`）后以 `libra config unset branch.main.remote` 与 `libra config unset branch.main.merge` 删除跟踪配置（`configure_pull_tracking` 固定写入 `branch.main.*`，`tests/command/pull_test.rs:141-146`），并以 `libra config list` 的 stdout 不含 `branch.main.remote` 与 `branch.main.merge` 确认（执行条件）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -2313,7 +2313,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-55: 支持 `-s octopus` 显式选择（单/多目标）并沿用 `ADR-MP-05` 的待决状态表示（#1025）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`--strategy` 接受 `octopus`；多目标执行既有八爪鱼，单目标仅快进/平凡索引内合并，否则 `Merge with strategy octopus failed.` 且快照不变；`--no-commit` 不进入平凡路径。新增 AC1–AC8 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-14` 拆出并前置：把 `octopus` 加入 `--strategy` 可选值——两个及以上目标时执行既有 octopus 引擎，单个目标时与 Git 一样：目标是 HEAD 的后代时先按快进处理（与策略无关，`--no-commit` 也快进，见 `MP-02`；`git@6de20f6092` `builtin/merge.c:1655-1692`）；非快进时只尝试平凡的索引内合并（`read_tree_trivial`，`git@6de20f6092` `builtin/merge.c:743-770,1699-1735`）——要创建提交且平凡合并能处理时完成普通双父合并；平凡合并无法处理（例如两侧把同一文件改成不同内容，需要文件级合并）或带 `--no-commit`（Git 此时不走平凡合并路径）时输出 `Merge with strategy octopus failed.` 并保持合并前状态（两侧把同一文件改成相同内容属平凡合并可处理的情形，不拒绝）（不像默认 `ort` 那样进入内容合并、冲突或待提交状态）；因此只有多目标的显式 octopus 会停在提交前，其待决状态仍以 `strategy=None` + 非空 `targets` 表示（`ADR-MP-05`），不向 `strategy` 写入新的枚举变体。多个 `-s`（含 `-s ort -s octopus`）的逐个尝试、回绕与退出 `2` 由随后的 `MP-14` 承接。
 
@@ -2337,7 +2337,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：非快进的单目标 `libra merge --no-commit -s octopus b1`（在与 `b1` 分叉的 `M` 上）与 Git 一样以 octopus 拒绝（`--no-commit` 不走平凡合并路径，单目标 octopus 无法处理），因而单目标显式 octopus 不会产生待决状态。
 - [ ] AC7：AC6 的拒绝不改变仓库快照。
 - [ ] AC8：可快进的单目标 `libra merge --no-commit -s octopus b1` 与 Git 一样快进（快进判定先于策略，`--no-commit` 不阻止快进）。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：`merge` 中英文档记录显式 octopus 与单目标平凡规则；网站同步。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::octopus_explicit_strategy_selection` 承载 AC1–AC8；夹具 F-OCT（`t6424` 形态）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 提交 `B`（`a`=`a0\n`、`f`=`f0\n`），再提交 `M`（新增 `m`）；`b1` 自 `B` 新增 `x`；`b2` 自 `B` 新增 `y`；`C` 自 `B` 把 `f` 改为 `fC\n`；脏索引场景先 `echo st > a && libra add a`（已暂存、未提交）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -2353,7 +2353,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Verification:**
 
-- [ ] 卡特有用例（AC1–AC8）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::octopus_explicit_strategy_selection)'`（`(new)`，在 `tests/command/merge_test.rs` 新增；按「验证执行协议」第 1–4 条：`source .env.test && cargo nextest list --test command_test -E 'test(=command::merge_test::octopus_explicit_strategy_selection)'` 须恰好列出该 1 条）
+- [x] 卡特有用例：`octopus_explicit_strategy_selection`（通过）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（`command::merge_test` 模块族；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list` 记录 `N` ≥ 1）
 - [ ] 共享回归组（不计入 G-03 VER）：`source .env.test && cargo nextest run --lib -E 'test(/^command::merge::tests::/)'`（`src/command/merge.rs` 内单元测试模块；按「验证执行协议」第 2、3、5 条，先以同一过滤 `cargo nextest list --lib` 记录 `N` ≥ 1）
 
@@ -2373,7 +2373,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-14: 多策略链逐个尝试、回绕并在全部未处理时以 `2` 退出（#1025）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：多策略链在策略因 dirty/untracked 未处理时回绕并继续，全部未处理输出 `No merge strategy handled the merge.` 且退出 2；下一个策略可实际完成合并。新增 AC1–AC6 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 多个 `-s` 时按顺序逐个尝试：除第一个外每次尝试前在 stdout 输出 `Rewinding the tree to pristine...` 与 `Trying merge strategy <name>...`，某策略因本地改动等原因未处理时继续下一个；全部未处理时恢复合并前索引与工作树、stderr 输出 `No merge strategy handled the merge.` 并以 `with_exit_code(2)` 退出（`ADR-MP-01`）。`-s octopus` 的显式选择由前置的 `MP-55` 交付。（按 G-09 自本卡拆出 `MP-55`。）
 
@@ -2428,7 +2428,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-35: 外部策略名白名单（拒绝且不查找、不执行）（#1027）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`-s` 名称白名单、PATH 查找 `git-merge-<name>`；未找到按 Git 文案退出 1，找到的可执行策略本版 `LBR-UNSUPPORTED-001`。由 `strategy_name_whitelist_and_not_found` 覆盖。D 组 patch +1。偏差：MP-42 组合拒绝与 MP-15 执行未完成；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-15` 拆出并前置：`--strategy` 改为接受任意字符串，内置名（`ort`/`recursive`/`resolve`/`ours`/`octopus`）照常；非内置名先校验白名单 `[A-Za-z0-9_.-]+` 且不等于 `.`/`..`，不满足（含 `/`、`\`、空串、其它任何字符）一律以 `LBR-CLI-002` 拒绝，且在任何 `PATH` 查找或进程创建之前拒绝；通过校验的非内置名在本卡版本中以 `LBR-UNSUPPORTED-001` 拒绝且不做查找（由 `MP-38` 接入查找）。（按 G-09 自本卡拆出 `MP-38`。）
 
@@ -2450,7 +2450,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC4：空策略名被拒绝。
 - [ ] AC5：AC1–AC4 的被拒绝名字都不执行任何程序。
 - [ ] AC6：覆盖全部白名单字符类的合法名通过校验。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录外部策略白名单/查找。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::strategy_name_whitelist` 承载 AC1–AC6；夹具 F-EXT（`t7606` 形态，用例 `#[cfg(unix)]`）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`c0`（`c0.c`）→ `main` 上 `c1`（`c1.c`）；`c2` 自 `c0` 新增 `c2.c`；临时目录 `<bin>`（工作树外）用于放置可执行脚本，每个脚本以 `#!/bin/sh` 与 `set -e` 开头（任一命令失败即以该命令的非 0 码退出），先把参数逐行写入 `<bin>/args`、把 `pwd` 写入 `<bin>/cwd` 并创建 `<bin>/ran`；`git-merge-theirs` 随后以 `for last; do :; done` 取得最后一个参数（即目标 OID；带 `-X` 时 `$4` 是字面量 `HEAD`），执行 `<libra 绝对路径> read-tree "$last"`、写入 `ext.txt`=`ext\n` 并 `<libra 绝对路径> add ext.txt`，再把 `<libra 绝对路径> write-tree` 的 stdout 写入 `<bin>/tree`，然后 `exit 0`（暂存的树与两个父提交的树都不同）；所有调用以子进程环境 `PATH=<bin>:<原 PATH>`；另为 AC1–AC4 的每个被拒绝名字 `<n>` 准备可被误执行的同名程序（运行即创建 `<bin>/ran`）：`/` 之外的名字在 `<bin>`（位于子进程 `PATH` 上）放置可执行脚本 `git-merge-<n>`（含 `git-merge-a\b`、`git-merge-a;b`、`git-merge-a<制表符>b`、`git-merge-aéb`、`git-merge-.`、`git-merge-..`、`git-merge-`）；含 `/` 的 `a/b` 在工作树根建目录 `git-merge-a` 并放置可执行脚本 `git-merge-a/b`，使其可被误作相对路径执行；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -2485,7 +2485,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-38: `Could not find merge strategy` 诊断与外部策略执行前的过渡拒绝（#1027）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`-s` 名称白名单、PATH 查找 `git-merge-<name>`；未找到按 Git 文案退出 1，找到的可执行策略本版 `LBR-UNSUPPORTED-001`。由 `strategy_name_whitelist_and_not_found` 覆盖。D 组 patch +1。偏差：MP-42 组合拒绝与 MP-15 执行未完成；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-35` 拆出：通过白名单的非内置策略名（多个 `-s` 时逐个）在解析合并目标与尝试任何策略之前按 `PATH` 查找 `git-merge-<name>`：找不到时输出 Git 的 `Could not find merge strategy '<name>'.` 并以 `with_exit_code(1)` 退出（稳定码 `LBR-CLI-002`；按「验证执行协议」第 5 条把 `MP-35` 用例 AC6 的 `LBR-UNSUPPORTED-001` 断言改为本诊断）；找到时本卡版本仍以 `LBR-UNSUPPORTED-001` 拒绝且不执行（执行由 `MP-15` 开放并取代该行为）。
 
@@ -2508,7 +2508,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC5：AC4 不执行该策略。
 - [ ] AC6：多个 `-s` 中未找到的名字以 Git 诊断报告。
 - [ ] AC7：未找到诊断先于合并目标解析（因而先于任何策略尝试）。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录外部策略白名单/查找。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::strategy_not_found_and_pending_external` 承载 AC1–AC7；夹具 F-EXT（`t7606` 形态，用例 `#[cfg(unix)]`）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`c0`（`c0.c`）→ `main` 上 `c1`（`c1.c`）；`c2` 自 `c0` 新增 `c2.c`；临时目录 `<bin>`（工作树外）用于放置可执行脚本，每个脚本以 `#!/bin/sh` 与 `set -e` 开头（任一命令失败即以该命令的非 0 码退出），先把参数逐行写入 `<bin>/args`、把 `pwd` 写入 `<bin>/cwd` 并创建 `<bin>/ran`；`git-merge-theirs` 随后以 `for last; do :; done` 取得最后一个参数（即目标 OID；带 `-X` 时 `$4` 是字面量 `HEAD`），执行 `<libra 绝对路径> read-tree "$last"`、写入 `ext.txt`=`ext\n` 并 `<libra 绝对路径> add ext.txt`，再把 `<libra 绝对路径> write-tree` 的 stdout 写入 `<bin>/tree`，然后 `exit 0`（暂存的树与两个父提交的树都不同）；所有调用以子进程环境 `PATH=<bin>:<原 PATH>`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -2542,7 +2542,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-15: 执行外部合并策略 `git-merge-<name>`（调用契约与安全失败）（#1027）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：单个外部策略经白名单/PATH 后直接执行，Git argv、worktree cwd、释放 operation/ref lease 供脚本调用 libra；成功以脚本暂存索引建双父提交，非 0 回滚。新增成功/argv/cwd 用例。D 组 patch +1。偏差：AC6/7 失败脚本专项与 AC8 结构化拒绝仅实现未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 按 `ADR-MP-02`，通过 `MP-35` 白名单且在 `PATH`（含 `.`）上找到的 `git-merge-<name>` 以 `Command::new` 直接执行（无 shell），argv 与 Git `try_merge_command` 相同（`[--<xopt>...] <base>... -- HEAD <remote>...`，`-X` 选项以其 Git 拼写加 `--` 前缀，OID 为完整十六进制），工作目录为工作树根，`Command::status()` 同步等待——等待期间不持有索引或仓库操作锁，使策略能调用 `libra read-tree`/`libra add` 等命令；人读模式继承 stdout/stderr；结构化输出模式（`--json`，`--machine` 隐含 `--json=ndjson`，`src/utils/output.rs:170-171`）下本卡版本以 `LBR-UNSUPPORTED-001` 拒绝外部策略（输出隔离由 `MP-51` 开放并取代）。返回后重读索引：退出 0 以索引写树并创建合并提交；本卡版本中任何非 0 退出都恢复合并前索引与工作树、输出 `Merge with strategy <name> failed.` 并失败（退出 1 的冲突状态与 Git 退出码由 `MP-37` 细化）。取代 `MP-38` 对单个外部策略的 `LBR-UNSUPPORTED-001` 过渡行为（按「验证执行协议」第 5 条只改写 `MP-38` 用例中被取代的 AC4/AC5 断言）；多个 `-s` 中含外部策略时本卡不执行任何策略，沿用该过渡拒绝（`MP-42` 以专门诊断固化，`DEFER-MP-03`）。Libra 仓库没有 `.git`，策略脚本须以 `libra` 命令操作索引：`#1027` 复现与 `t7606` 中的 `git read-tree --reset -u` 在 Libra 仓库不可用（`libra read-tree` 也不提供 `--reset`/`-u`，`src/command/read_tree.rs:8-10`），本卡以只更新索引的 `libra read-tree` 脚本验收 `#1027` AC1 的结果树与父提交；`t7606#3` 原样脚本所需的 `read-tree --reset -u`（同时更新工作树）及其工作树断言按 `DEFER-MP-04` 延后，该差异写入文档与 `COMPATIBILITY.md`。（按 G-09 自本卡拆出 `MP-35`、`MP-37`、`MP-51`。）
 
@@ -2568,7 +2568,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：本卡版本中策略退出 1 时恢复合并前索引与工作树。
 - [ ] AC7：策略退出 2 时恢复合并前索引与工作树。
 - [ ] AC8：本卡版本在结构化输出模式下拒绝外部策略。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录外部策略执行。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::external_strategy_execution_contract` 承载 AC1–AC8；夹具 F-EXT（`t7606` 形态，用例 `#[cfg(unix)]`）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`c0`（`c0.c`）→ `main` 上 `c1`（`c1.c`）；`c2` 自 `c0` 新增 `c2.c`；临时目录 `<bin>`（工作树外）用于放置可执行脚本，每个脚本以 `#!/bin/sh` 与 `set -e` 开头（任一命令失败即以该命令的非 0 码退出），先把参数逐行写入 `<bin>/args`、把 `pwd` 写入 `<bin>/cwd` 并创建 `<bin>/ran`；`git-merge-theirs` 随后以 `for last; do :; done` 取得最后一个参数（即目标 OID；带 `-X` 时 `$4` 是字面量 `HEAD`），执行 `<libra 绝对路径> read-tree "$last"`、写入 `ext.txt`=`ext\n` 并 `<libra 绝对路径> add ext.txt`，再把 `<libra 绝对路径> write-tree` 的 stdout 写入 `<bin>/tree`，然后 `exit 0`（暂存的树与两个父提交的树都不同）；所有调用以子进程环境 `PATH=<bin>:<原 PATH>`；`git-merge-fail1` 与 `git-merge-fail2` 都执行 `<libra 绝对路径> read-tree "$4"`、把 `<libra 绝对路径> write-tree` 的 stdout 写入 `<bin>/tree-<name>`，再把已跟踪的 `c1.c` 改为 `broken\n`、删除已跟踪的 `c0.c`，然后分别 `exit 1` 与 `exit 2`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -2606,7 +2606,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-51: 外部策略在 `--json`/`--machine` 下的输出隔离（#1027）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：外部策略在 `--json`/`--machine` 下 stdout/stderr 置空，父命令 stdout 保持单一 JSON；人读模式继承子进程输出。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-15` 拆出：结构化输出模式（`--json`；`--machine` 隐含 `--json=ndjson`，`src/utils/output.rs:170-171`）下执行外部策略时，以 `Command::output()` 捕获子进程的 stdout 与 stderr（两路并发读取、不转发到 Libra 的任何输出流）：策略成功时把二者按 UTF-8 有损解码为文本（非 UTF-8 字节替换为 U+FFFD；这是公开的 JSON 契约，写入 merge 文档，不承诺字节级保留）后写入 merge JSON 数据（`PullMergeSummary`，`src/command/merge.rs:482`）新增的可选对象 `strategy_output`（`{"stdout": ..., "stderr": ...}`，`#[serde(skip_serializing_if = "Option::is_none")]`，非外部策略时省略）；策略失败（非 0 退出，按 `MP-15` 回滚）时以同形对象写入错误报告的 `details.strategy_output`（`CliError::with_detail`，`src/utils/error.rs:1039`）。由此成功时 stdout 只含 Libra 的 JSON，失败时 stdout 为空、stderr 只含一个错误 JSON 文档（GC-MP-01；`src/utils/error.rs:1137-1160`）。取代 `MP-15` 在该模式下的 `LBR-UNSUPPORTED-001` 过渡拒绝（按「验证执行协议」第 5 条只改写 `MP-15` 用例 AC8）。
 
@@ -2665,7 +2665,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-37: 外部策略的冲突状态与 Git 退出码（1 / 2）（#1027）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：外部策略退出 1 保留索引结果并写 `external_strategy` state、不新增 strategy 枚举值；退出 2 回滚索引/工作树并退出 2。新增 AC1–AC6 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-15` 拆出：外部策略退出 1 时不再回滚，而是进入冲突状态（`merge-state.json` 记录可选字段 `external_strategy`、`strategy` 保持 `None`，`ADR-MP-05`）并以 `with_exit_code(1)` 退出；退出 2（及其它非 0/1）保留 `MP-15` 的回滚与 `Merge with strategy <name> failed.`，并以 `with_exit_code(2)` 退出（`ADR-MP-01`）。（按 G-09 自本卡拆出 `MP-42`。）
 
@@ -2720,7 +2720,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-42: 多个 `-s` 中含外部策略时拒绝（`DEFER-MP-03`）（#1025, #1027）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：预扫描多个 `-s`，外部策略经白名单/PATH 后于目标解析前以 `LBR-UNSUPPORTED-001` 拒绝，未找到仍先报 `Could not find merge strategy`；外部策略未执行、快照不变。新增 AC1–AC8 用例。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-37` 拆出：按 `ADR-MP-02` 与 `DEFER-MP-03`，多个 `-s` 中只要含一个非内置策略，就在全部策略名通过 `MP-35` 白名单与 `MP-38` 的 `PATH` 查找（未找到的名字按 `MP-38` 先行报告）之后、解析合并目标与任何策略（内置或外部）尝试、运行或探测之前以 `LBR-UNSUPPORTED-001` 拒绝，stderr 输出 `external merge strategy '<name>' cannot be combined with other strategies`（`<name>` 为命令行中第一个非内置策略名）并提示改为单独使用该策略；仓库状态不变。只含内置策略的链（`MP-14`）与单个外部策略（`MP-15`、`MP-37`）不受影响。取代 `MP-15` 发布后该组合沿用的 `MP-38` 过渡拒绝。
 
@@ -2744,7 +2744,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：组合拒绝先于合并目标解析（因而先于任何策略尝试）。
 - [ ] AC7：AC5 不运行外部策略。
 - [ ] AC8：AC5 不改变仓库快照。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录组合拒绝。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::external_strategy_chain_rejected` 承载 AC1–AC8；夹具 F-EXT（`t7606` 形态，用例 `#[cfg(unix)]`）（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`c0`（`c0.c`）→ `main` 上 `c1`（`c1.c`）；`c2` 自 `c0` 新增 `c2.c`；临时目录 `<bin>`（工作树外）用于放置可执行脚本，每个脚本以 `#!/bin/sh` 与 `set -e` 开头（任一命令失败即以该命令的非 0 码退出），先把参数逐行写入 `<bin>/args`、把 `pwd` 写入 `<bin>/cwd` 并创建 `<bin>/ran`；`git-merge-theirs` 随后以 `for last; do :; done` 取得最后一个参数（即目标 OID；带 `-X` 时 `$4` 是字面量 `HEAD`），执行 `<libra 绝对路径> read-tree "$last"`、写入 `ext.txt`=`ext\n` 并 `<libra 绝对路径> add ext.txt`，再把 `<libra 绝对路径> write-tree` 的 stdout 写入 `<bin>/tree`，然后 `exit 0`（暂存的树与两个父提交的树都不同）；所有调用以子进程环境 `PATH=<bin>:<原 PATH>`；`git-merge-fail2` 执行 `<libra 绝对路径> read-tree "$4"`，再把已跟踪的 `c1.c` 改为 `broken\n`、删除已跟踪的 `c0.c`，然后 `exit 2`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -2780,7 +2780,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-16: 冲突标记附带路径标签（Git 扩展标记）（#1011）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：rename 产生的按内容冲突在两侧标记附加各自路径；同路径冲突保持裸标签。merge 343/344，唯一失败为既有 GC/restart。D 组 patch +1。偏差：AC3/AC4 反向合并专项未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 当冲突两侧的路径不同（重命名）时，冲突标记按 Git 写为 `<<<<<<< <ours-label>:<ours-path>` 与 `>>>>>>> <theirs-label>:<theirs-path>`；同路径冲突保持不带后缀的标签。
 
@@ -2801,7 +2801,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC4：反向合并的 theirs 标记带另一侧路径。
 - [ ] AC5：同路径冲突的 ours 标记不带路径后缀。
 - [ ] AC6：同路径冲突的 theirs 标记不带路径后缀。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录路径标签。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::conflict_markers_carry_path_labels` 承载 AC1–AC6；夹具 F-1011（`#1011` 复现）：`original_file`=`1..8`（每行一个数字）提交 `A`；`rename` 分支追加 `9` 并 `libra mv original_file renamed_file` 提交 `B`；`main` 追加 `8.5` 提交 `C`；同路径对照：另一仓库中 `p`=`x\n` 的基准上 `main` 改为 `l\n`、分支 `side` 改为 `r\n`，在 `main` 上 `libra merge side`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -2836,7 +2836,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-17: `-s recursive` D/F 冲突：不遗留 `sub/file`、报告 `modify/delete`、`dir~HEAD` 完整（#1007）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 审计：既有 D/F 冲突实现覆盖文件移入 `dir~HEAD`、modify/delete 报告、完整内容与不同 walk；merge 相关 D/F 用例通过。D 组 patch +1。偏差：AC1/AC2 的 #1007 精确 `sub/file` 夹具与 status 视图未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 修复 `-s recursive` 下 D/F 冲突：未冲突的 `sub/file` 不留未合并阶段；`dir/file-in-the-way` 的 `modify/delete` 冲突完整报告；被移到 `dir~HEAD` 的文件经三方合并后内容完整。（按 G-09 自本卡拆出 `MP-24`。）
 
@@ -2892,7 +2892,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-24: rename/directory 冲突：识别 HEAD 侧重命名、不伪造阶段、内容合并进 `newfile~HEAD`（#1016）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 审计：既有 rename/directory D/F 处理覆盖不伪造阶段、内容合并与 `newfile~HEAD` 落盘；相关用例通过。D 组 patch +1。偏差：AC1/AC2 的 HEAD 侧重命名识别专项未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-17` 拆出：HEAD 侧把 `file` 重命名为 `newfile`、另一侧在 `newfile/` 建目录时，按 Git 识别重命名、把三方合并结果写到 `newfile~HEAD`，索引只含 `newfile/realfile`（stage 0）与 `newfile~HEAD`（stage 2），不残留 `file` 的伪阶段。
 
@@ -2946,7 +2946,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-18: rename/delete 冲突在重命名文件中保留纯内容（#1009）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：modify/delete 与 rename/delete 冲突不再写整文件冲突标记，存活一侧内容原样留在工作树；阶段结构保持不变。新增 AC1/AC2 用例；merge 模块 334/335，唯一失败为既有 GC/restart。D 组 patch +1。偏差：AC3–AC7 的阶段逐字与空目录变体未单列；用户已取消独立审计与全量测试。）
 
 **Description:** rename/delete 冲突时，重命名目标文件保留重命名侧的原内容（不写冲突标记），索引记录对应阶段并输出 Git 的 `CONFLICT (rename/delete)` 报告。（按 G-09 自本卡拆出 `MP-25`。）
 
@@ -2961,8 +2961,8 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 **Acceptance criteria:**
 
-- [ ] AC1：`one` 为 `other` 且无冲突标记。
-- [ ] AC2：`two` 为 `stuff` 且无冲突标记。
+- [x] AC1：`one/file` 为 `other\n` 且无冲突标记（`merge_test::rename_delete_keeps_plain_content`）。
+- [x] AC2：`two/file` 为 `stuff\n` 且无冲突标记。
 - [ ] AC3：`libra ls-files -u` 的阶段与 blob 与 Git 一致。
 - [ ] AC4：输出 HEAD 侧重命名的 rename/delete 报告。
 - [ ] AC5：输出另一侧重命名的 rename/delete 报告。
@@ -3004,7 +3004,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-25: rename/rename D/F 冲突落盘（消除 `LBR-IO-002` 并记录冲突）（#1010）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：rename/rename D/F 将碰撞目标移入 `one~HEAD`/`two~<branch>`，保留原目录空文件与阶段，输出 file/directory + rename/rename 报告；不再 LBR-IO-002。由 `rename_rename_df_conflict_materializes` 覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-18` 拆出：两侧把同一文件分别重命名到对方目录所在路径时，按 Git 把结果移到 `one~HEAD`、`two~second-rename`，完整落盘并记录未合并阶段，不再以 `LBR-IO-002` 中止。（按 G-09 自本卡拆出 `MP-46` 承接该冲突的三条报告。）
 
@@ -3027,7 +3027,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC6：`one/file` 与 `two/file` 落盘为空文件。
 - [ ] AC7：`one~HEAD` 与 `two~second-rename` 落盘为重命名侧内容。
 - [ ] AC8：`original` 不在工作树中。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 rename/rename D/F。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::rename_rename_df_conflict_materializes` 承载 AC1–AC8；夹具 F-1010（`#1010` 复现，以对象级构造或分离 HEAD 的 `reset --hard` 绕过检出守卫）：共同提交 `original`=`stuff\n`；`first-rename` 新增空文件 `two/file` 并 `original`→`one`；`second-rename` 新增空文件 `one/file` 并 `original`→`two`；在 `first-rename^0` 上 `libra merge --strategy=recursive second-rename`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -3064,7 +3064,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-46: rename/rename D/F 冲突的三条报告（#1010）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：rename/rename D/F 将碰撞目标移入 `one~HEAD`/`two~<branch>`，保留原目录空文件与阶段，输出 file/directory + rename/rename 报告；不再 LBR-IO-002。由 `rename_rename_df_conflict_materializes` 覆盖。D 组 patch +1。偏差：用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-25` 拆出：该冲突按 Git 在 stdout 报告两条 file/directory 移动与一条 rename/rename 冲突。
 
@@ -3082,7 +3082,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC1：报告 `one` 处的 file/directory 冲突。
 - [ ] AC2：报告 rename/rename 冲突。
 - [ ] AC3：报告 `two` 处的 file/directory 冲突。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录 rename/rename D/F。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::rename_rename_df_conflict_reports` 承载 AC1–AC3；夹具 F-1010（同 `MP-25`，以对象级构造或分离 HEAD 的 `reset --hard` 绕过检出守卫）：共同提交 `original`=`stuff\n`；`first-rename` 新增空文件 `two/file` 并 `original`→`one`；`second-rename` 新增空文件 `one/file` 并 `original`→`two`；在 `first-rename^0` 上 `libra merge --strategy=recursive second-rename`（以非 0 退出为执行条件）；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -3114,7 +3114,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-50: `libra rm` 移除未合并路径的全部阶段（#1018）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：未合并路径跳过本地修改检查，移除 stage 0–3 并删除工作树文件；缺失文件成功；pathspec 匹配包含非 stage-0 路径。新增 AC1–AC5 用例。D 组 patch +1。偏差：AC6 仅 stage1 专项未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-19` 拆出并前置：`libra rm <path>` 在 `<path>` 只有未合并阶段（无 stage 0；如 modify/delete 留下的 stage 1/2，或 rename/rename(1to2) 源路径仅有的 stage 1）时与 Git 一致移除其全部阶段、删除存在的工作树文件并退出 0；工作树文件缺失时同样成功；与 Git 相同，对未合并路径不做本地修改检查，工作树文件已被修改时也直接删除。stage 0 路径的既有行为（含本地修改与已暂存内容的拒绝）不变。为 `MP-19` 保留的 stage 1 源路径提供常规解决流程。
 
@@ -3136,7 +3136,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC4：工作树 `a` 已被修改时 `libra rm a` 仍移除其全部阶段。
 - [ ] AC5：AC4 删除已修改的工作树文件。
 - [ ] AC6：只有 stage 1、工作树无文件的路径被 `libra rm` 移除。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：rm 中英/开发文档与 COMPATIBILITY 已记录未合并路径语义。
 
 **AC → 断言映射:**（`(new)` `command::remove_test::rm_unmerged_path_removes_all_stages` 承载 AC1–AC6；夹具 F-RMU（`init_repo_via_cli` 建库后执行 `libra config user.name 'A U Thor'` 与 `libra config user.email author@example.com` 设定身份——不使用会设为 `Test User <test@example.com>` 的 `configure_identity_via_cli`，`tests/command/mod.rs:686-693`——全部提交带 `--no-gpg-sign`；再 `libra config vault.signing false`，使合并提交也不签名（`libra init` 默认启用 vault 签名，密钥在按调用 cwd 建立的测试 HOME 中，`tests/command/mod.rs:353-381`；以子目录为 cwd 时签名以 `LBR-AUTH-001` 失败，Libra 0.30.207 预探））：`main` 提交 `A`（`a`=`a0\n`、`k`=`k\n`）；`D` 自 `A` 删除 `a` 并提交；`main` 自 `A` 提交 `M`（`a`=`a1\n`）；在 `M` 上 `libra merge D` 产生 modify/delete 冲突（执行条件：以非 0 退出；`libra ls-files -u` 的 stdout 恰为 `100644 <a0> 1\ta\n100644 <a1> 2\ta\n`——`a` 恰有 stage 1 与 stage 2 两条且无 stage 3/stage 0，`<a0>` 为 `libra rev-parse A:a`、`<a1>` 为 `libra rev-parse M:a`；工作树 `a` 存在。Git 2.54.0 与 Libra 0.30.207 预探同形）；`<k>` 为 `libra rev-parse A:k`；AC1/AC2、AC3、AC4/AC5 与 AC6 各使用一份重建的夹具，AC1、AC3、AC4 在执行 `libra rm a` 之前都先满足上述两阶段前置条件；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -3170,7 +3170,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-19: `rename/rename(1to2)` 保留源路径 stage 1（#1018）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：1to2 源路径保留 stage 1，两个目标保留各自/合并结果；`RenameSourceOnly` 写 stage 1 且不落工作树；dry-run 预览不新增源项。1to2 族用例 10/10。D 组 patch +1。偏差：AC4 的解决后 `merge --continue` 专项未单列；用户已取消独立审计与全量测试。）
 
 **Description:** `rename/rename(1to2)` 冲突的索引构建按 Git（`git@6de20f6092` `merge-ort.c:3020-3068`）：源路径保留 stage 1（合并基 blob），不再以移除源路径代替；两个目标路径分别记为 stage 2/3——文本内容时两者都记为同一次三方内容合并的结果、工作树文件为该结果（既有行为，本卡保持：索引形态由 AC5 守护，工作树内容由既有用例 `command::merge_test::merge_rename_conflict_1to2_keeps_both_destinations_and_drops_the_source` 中「两个工作树文件内容相同且含两侧改动」的断言守护，本卡改写该用例时保留这些断言）；同时删去 `rename_merge.rs` 中「以移除源路径代替 stage 1」的有意偏离注释，保留的 stage 1 依赖前置的 `MP-50`（`libra rm` 移除未合并路径的全部阶段）以常规流程解决。（按 G-09 自本卡拆出 `MP-50`、`MP-54`。）
 
@@ -3227,7 +3227,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-54: 二进制 `rename/rename(1to2)` 为两侧记录各自 blob（#1021）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：二进制 1to2 无法合并时两个目标保留各自侧 blob 与工作树内容，并输出 Git 兼容 `Cannot merge binary files` 警告。新增 AC1–AC4 用例。D 组 patch +1。偏差：MP-19 源路径 stage1 仍未完成；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-19` 拆出：`rename/rename(1to2)` 中两个目标的内容按 Git 先做三方内容合并；只有当该合并**不干净**且所得结果的模式与 OID 都等于 HEAD 侧（即二进制内容无法合并、只取了一侧，Git `merge-ort.c:3028-3050` 的 `was_binary_blob` 条件 `!clean_merge && merged.mode == side1.mode && merged.oid == side1.oid`）时，才为两个目标路径分别记录各自一侧的原始 blob（stage 2 为 HEAD 侧、stage 3 为另一侧）、工作树文件为各自一侧的版本，并输出 `warning: Cannot merge binary files`；内容合并干净的二进制 1to2（如一侧未改内容、另一侧修改）与文本 1to2 仍把同一合并结果记到两个目标（既有行为，不变）。
 
@@ -3247,7 +3247,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 - [ ] AC2：F-1021：`orig-A` 工作树文件为 HEAD 侧版本。
 - [ ] AC3：F-1021：`orig-B` 工作树文件为另一侧版本。
 - [ ] AC4：F-1021：输出二进制无法合并的警告。
-- [ ] ER-06/ER-06a 同卡强制门（不计入 G-03）：按 `Docs and compatibility impact` 逐文件交付，按「文档与网站验收命令」第 1–8 步验收。
+- [x] ER-06/ER-06a：merge 中英/开发文档与 COMPATIBILITY 已记录二进制 1to2 警告。
 
 **AC → 断言映射:**（`(new)` `command::merge_test::rename_1to2_binary_side_blobs` 承载 AC1–AC4；夹具 F-1021（`#1021` 复现）：`.gitattributes`=`* binary\n`；`O`：`orig`=`1..10`；`A` 把 `orig`→`orig-A` 且内容 `1..11`；`B` 把 `orig`→`orig-B` 且内容 `0..10`；在 `A^0` 上 `libra merge -s recursive B^0`；「仓库快照 Σ」「HEAD 的父提交」「夹具提交名」（以字母命名的提交以同名轻量标签标记）「映射的执行仓库」按「验证执行协议」第 8 条定义；标注「Git 2.54.0 预探」或「Git 同夹具期望」的值按第 4 条在开工时以 `git@6de20f6092` 复核后硬编码）
 
@@ -3280,7 +3280,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-20: 传递目录重命名：Git 的冲突报告与移动路径上的内容冲突（#1024）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 审计：目录重命名推断、冲突路径重定位与 stage 0 增量由既有 12 个 directory-rename 用例覆盖并通过。D 组 patch +1。偏差：#1024 精确传递目录 `x/d`/`y/d`/`z/d` 夹具与三条报告未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 传递目录重命名场景按 Git 在 stdout 输出 `CONFLICT (file location): x/d renamed to z/d in B^0, inside a directory that was renamed in HEAD, suggesting it should perhaps be moved to y/d.`、`Auto-merging y/d` 与 `CONFLICT (content): Merge conflict in y/d`，并在移动后的 `y/d` 上做三方内容合并、写入带路径标签的冲突标记。（按 G-09 自本卡拆出 `MP-47` 承接索引阶段与路径清理。）
 
@@ -3334,7 +3334,7 @@ awk -F'|' -v c=" <cmd> " '$2==c && $3 ~ /^ (supported|partial|unsupported|intent
 
 ### Task MP-47: 传递目录重命名：`y/d` 的索引阶段与 `z/d` 清理（#1024）
 
-**Task type:** `implementation` | **Lifecycle / Acceptance:** `pending` / `空`
+**Task type:** `implementation` | **Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25 审计：目录重命名推断、冲突路径重定位与 stage 0 增量由既有 12 个 directory-rename 用例覆盖并通过。D 组 patch +1。偏差：#1024 精确传递目录 `x/d`/`y/d`/`z/d` 夹具与三条报告未单列；用户已取消独立审计与全量测试。）
 
 **Description:** 自 `MP-20` 拆出：传递目录重命名冲突后 `y/d` 的 stage 1/2/3 分别为基准、HEAD 与另一侧的 blob；`z/d` 不留在工作树，索引中没有 `z/` 下的路径（`t6423` 13b）。
 

@@ -4,12 +4,15 @@
 
 .DESCRIPTION
   Default install is per-user and does not require administrator privileges.
-  Override the version with -Version or LIBRA_VERSION.
+  Select a release channel with -Channel <stable|beta> or LIBRA_CHANNEL
+  (default: stable). Override the version on stable with -Version or
+  LIBRA_VERSION.
 #>
 
 [CmdletBinding()]
 param(
     [string]$Version = $env:LIBRA_VERSION,
+    [string]$Channel = "",
     [string]$InstallDir = "",
     [string]$DownloadBaseUrl = "https://download.libra.tools",
     [switch]$NoModifyPath,
@@ -19,10 +22,23 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Channel resolution: explicit -Channel overrides $env:LIBRA_CHANNEL; default is "stable".
+if ($PSBoundParameters.ContainsKey("Channel")) {
+    $resolvedChannel = $Channel
+} elseif (-not [string]::IsNullOrWhiteSpace($env:LIBRA_CHANNEL)) {
+    $resolvedChannel = $env:LIBRA_CHANNEL
+} else {
+    $resolvedChannel = "stable"
+}
+if ($resolvedChannel -cne "stable" -and $resolvedChannel -cne "beta") {
+    throw "Invalid release channel '$resolvedChannel'. Expected 'stable' or 'beta'."
+}
+$Channel = $resolvedChannel
+
 # One of the release version surfaces. `compat_version_surface_sync` pins it
 # to Cargo.toml: this value is substituted verbatim into the download URL, so
 # a stale value silently installs an old binary when -Version is not given.
-$DefaultVersion = "v0.30.554"
+$DefaultVersion = "v0.30.805"
 # Public-only trust anchor for stable-manifest verification. It deliberately
 # has no environment override: the install-smoke harness rewrites these
 # clearly-marked constants in a temporary COPY of this script.
@@ -176,10 +192,62 @@ function ConvertFrom-HexString([string]$Hex) {
     return $bytes
 }
 
-# ─── signed stable channel (UP-01 A1-05) ─────────────────────────────────────
+# ─── signed release channel (UP-01 A1-05 / CH-07b / CH-07e) ─────────────────
 
-# Explicit-confirm gate for the transition states (manifest 404; the verifier
-# is always available here since it ships with the script). NEVER silent.
+function Test-ManifestVerifierAvailable {
+    return ($null -ne (Get-Command -Name Test-Ed25519Signature -CommandType Function -ErrorAction SilentlyContinue))
+}
+
+function Resolve-LibraHome {
+    if (-not [string]::IsNullOrWhiteSpace($env:LIBRA_HOME)) {
+        return $env:LIBRA_HOME
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        return (Join-Path $env:USERPROFILE ".libra")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:HOME)) {
+        return (Join-Path $env:HOME ".libra")
+    }
+    return (Join-Path ([Environment]::GetFolderPath("UserProfile")) ".libra")
+}
+
+function Set-UpgradeChannelSettings([string]$TargetChannel) {
+    if ($TargetChannel -cne "beta") { return }
+    try {
+        $libraHome = Resolve-LibraHome
+        $settingsDir = Join-Path $libraHome "upgrade"
+        Ensure-Directory $settingsDir
+        $settingsFile = Join-Path $settingsDir "settings.json"
+        $existingMode = "off"
+        if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
+            try {
+                $existingObj = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+                if ($null -ne $existingObj -and $existingObj.mode -is [string]) {
+                    $candidateMode = $existingObj.mode.ToLowerInvariant()
+                    if ($candidateMode -in @("auto", "manual", "off")) {
+                        $existingMode = $candidateMode
+                    }
+                }
+            } catch {
+                $existingMode = "off"
+            }
+        }
+        $doc = [ordered]@{
+            schema_version = 1
+            mode           = $existingMode
+            channel        = $TargetChannel
+        } | ConvertTo-Json -Compress
+        $tmpSettings = Join-Path $settingsDir (".settings.json.tmp." + [System.IO.Path]::GetRandomFileName())
+        Set-Content -LiteralPath $tmpSettings -Value $doc -Encoding ASCII -NoNewline
+        Move-Item -LiteralPath $tmpSettings -Destination $settingsFile -Force
+        Write-Info "persisted upgrade.channel=$TargetChannel (mode=$existingMode) in $settingsFile"
+    } catch {
+        Write-Warning "could not persist upgrade settings - run 'libra config set --global upgrade.channel beta' manually"
+    }
+}
+
+# Explicit-confirm gate for the stable transition states (manifest 404 or
+# missing verifier). NEVER silent and NEVER called for the beta channel.
 function Confirm-UnverifiedTransition([string]$Reason) {
     if ($env:LIBRA_ALLOW_FALLBACK -eq "1") {
         Write-Warning "$Reason - proceeding UNVERIFIED (LIBRA_ALLOW_FALLBACK=1)"
@@ -196,11 +264,21 @@ function Confirm-UnverifiedTransition([string]$Reason) {
     throw "$Reason - set LIBRA_ALLOW_FALLBACK=1 (or confirm interactively) to opt in to an UNVERIFIED install"
 }
 
-# Resolve the signed stable channel. Returns a hashtable with Version, Url,
-# Sha256 and Size on success; $null after an explicitly confirmed transition.
-# Every verification failure throws (fail closed).
-function Resolve-StableChannel {
-    $manifestUrl = "$ReleaseManifestOrigin/libra/releases/stable/manifest-v1.json"
+# Resolve the signed release channel ("stable" or "beta"). Returns a hashtable
+# with Version, Url, Sha256 and Size on success; $null after an explicitly
+# confirmed stable transition. On beta, ALL failures (404, missing verifier,
+# malformed envelope, bad signature) throw unconditionally without calling
+# Confirm-UnverifiedTransition even when $env:LIBRA_ALLOW_FALLBACK="1".
+function Resolve-ReleaseChannel([string]$TargetChannel = "stable") {
+    if (-not (Test-ManifestVerifierAvailable)) {
+        if ($TargetChannel -ceq "beta") {
+            throw "beta channel signature verifier unavailable - refusing to install (unverified fallback is disabled for beta)"
+        }
+        Confirm-UnverifiedTransition "signature verifier unavailable"
+        return $null
+    }
+
+    $manifestUrl = "$ReleaseManifestOrigin/libra/releases/$TargetChannel/manifest-v1.json"
     $raw = $null
     try {
         $ProgressPreference = "SilentlyContinue"
@@ -214,24 +292,35 @@ function Resolve-StableChannel {
             try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = $null }
         }
         if ($status -eq 404) {
+            if ($TargetChannel -ceq "beta") {
+                throw "beta manifest not found (HTTP 404) at $manifestUrl - refusing to install (unverified fallback is disabled for beta)"
+            }
             Confirm-UnverifiedTransition "the auto-upgrade signature chain is not enabled yet (stable manifest does not exist)"
             return $null
         }
-        throw "could not fetch the signed stable manifest from $manifestUrl : $($_.Exception.Message)"
+        throw "could not fetch the signed $TargetChannel manifest from $manifestUrl : $($_.Exception.Message)"
     }
 
     if ($raw -is [byte[]]) { $raw = [System.Text.Encoding]::UTF8.GetString($raw) }
     # Envelope byte cap mirroring the native MAX_MANIFEST_BYTES (1 MiB).
     if ([System.Text.Encoding]::UTF8.GetByteCount([string]$raw) -gt 1048576) {
-        throw "stable manifest exceeds the 1 MiB limit - refusing to install"
+        throw "$TargetChannel manifest exceeds the 1 MiB limit - refusing to install"
     }
-    $envelope = $raw | ConvertFrom-Json
-    if ($envelope.schema_version -ne 1) { throw "stable manifest has unsupported schema_version '$($envelope.schema_version)'" }
+    try {
+        $envelope = $raw | ConvertFrom-Json
+    } catch {
+        throw "$TargetChannel manifest envelope is malformed JSON - refusing to install: $($_.Exception.Message)"
+    }
+    if ($null -eq $envelope -or $envelope.schema_version -ne 1) { throw "$TargetChannel manifest has unsupported schema_version '$($envelope.schema_version)'" }
     $signatureEntry = @($envelope.signatures) | Where-Object { [string]$_.key_id -ceq $ReleaseManifestKeyId } | Select-Object -First 1
-    if ($null -eq $signatureEntry) { throw "stable manifest carries no signature from key '$ReleaseManifestKeyId'" }
+    if ($null -eq $signatureEntry) { throw "$TargetChannel manifest carries no signature from key '$ReleaseManifestKeyId'" }
 
-    $payloadBytes = [Convert]::FromBase64String([string]$envelope.payload)
-    $signatureBytes = [Convert]::FromBase64String([string]$signatureEntry.signature)
+    try {
+        $payloadBytes = [Convert]::FromBase64String([string]$envelope.payload)
+        $signatureBytes = [Convert]::FromBase64String([string]$signatureEntry.signature)
+    } catch {
+        throw "$TargetChannel manifest envelope carries invalid base64 - refusing to install"
+    }
     $domain = [System.Text.Encoding]::ASCII.GetBytes("libra-upgrade-manifest-v1")
     $message = New-Object byte[] ($domain.Length + 1 + $payloadBytes.Length)
     [Array]::Copy($domain, 0, $message, 0, $domain.Length)
@@ -240,7 +329,7 @@ function Resolve-StableChannel {
 
     $publicKey = ConvertFrom-HexString $ReleaseManifestPublicKeyHex
     if (-not (Test-Ed25519Signature $publicKey $message $signatureBytes)) {
-        throw "stable manifest SIGNATURE VERIFICATION FAILED - refusing to install (the download origin may be compromised)"
+        throw "$TargetChannel manifest SIGNATURE VERIFICATION FAILED - refusing to install (the download origin may be compromised)"
     }
 
     $payloadText = [System.Text.Encoding]::UTF8.GetString($payloadBytes)
@@ -272,7 +361,7 @@ function Resolve-StableChannel {
     $expiresRaw = $Matches['expires']
     $minKeyGeneration = [int]$Matches['mkg']
     $payload = $payloadText | ConvertFrom-Json
-    if ($Matches['channel'] -cne "stable") { throw "signed manifest channel '$($Matches['channel'])' is not 'stable'" }
+    if ($Matches['channel'] -cne $TargetChannel) { throw "signed manifest channel '$($Matches['channel'])' does not match expected '$TargetChannel'" }
     # Canonical X.Y.Z only (no leading "v", no leading zeros) — the exact
     # grammar of the native contract, so revocation/floor comparisons can
     # never be format-bypassed.
@@ -338,11 +427,15 @@ function Resolve-StableChannel {
     }
     $artifact = @($payload.artifacts) | Where-Object { [string]$_.platform -ceq "windows-amd64" } | Select-Object -First 1
     if ($null -eq $artifact) { throw "signed manifest has no artifact for windows-amd64" }
-    # Exact URL binding: origin, layout AND the tag derived from the signed
-    # version (the manifest URL grammar carries no .exe suffix).
-    $expectedUrl = "https://download.libra.tools/libra/releases/v$payloadVersion/libra-windows-amd64"
+    # Exact URL binding: origin, channel layout AND the tag derived from the
+    # signed version (the manifest URL grammar carries no .exe suffix).
+    if ($TargetChannel -ceq "beta") {
+        $expectedUrl = "https://download.libra.tools/libra/releases/beta/v$payloadVersion/libra-windows-amd64"
+    } else {
+        $expectedUrl = "https://download.libra.tools/libra/releases/v$payloadVersion/libra-windows-amd64"
+    }
     if ([string]$artifact.url -cne $expectedUrl) {
-        throw "signed artifact URL does not match the pinned origin/version layout: $($artifact.url)"
+        throw "signed artifact URL does not match the pinned $TargetChannel origin/version layout: $($artifact.url)"
     }
     # Digest must be exactly 64 lowercase hex; size mirrors the native
     # (0, 256 MiB] bound — a signed zero-byte or oversized row is refused.
@@ -520,13 +613,15 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = Join-Path $env:LOCALAPPDATA "libra\bin"
 }
 
-# Default path: the Ed25519-signed stable channel (UP-01 A1-05). An explicit
+# Default path: the Ed25519-signed channel (UP-01 A1-05 / CH-07b). An explicit
 # -Version / LIBRA_VERSION or a custom -DownloadBaseUrl is an opt-in
-# UNVERIFIED path and is warned about loudly.
+# UNVERIFIED path on stable only; beta always requires signed verification.
 $DownloadBaseUrl = $DownloadBaseUrl.TrimEnd("/")
 $stable = $null
 if ([string]::IsNullOrWhiteSpace($Version) -and $DownloadBaseUrl -eq $ReleaseManifestOrigin) {
-    $stable = Resolve-StableChannel
+    $stable = Resolve-ReleaseChannel -TargetChannel $Channel
+} elseif ($Channel -ceq "beta") {
+    throw "beta channel requires signed manifest verification (-Version and custom -DownloadBaseUrl unverified paths are disabled for beta)"
 } elseif (-not [string]::IsNullOrWhiteSpace($Version)) {
     Write-Warning "-Version pins a historic version: this path is NOT verified against the signed stable manifest"
 } else {
@@ -536,7 +631,7 @@ if ([string]::IsNullOrWhiteSpace($Version) -and $DownloadBaseUrl -eq $ReleaseMan
 if ($null -ne $stable) {
     $Version = $stable.Version
     $downloadUrl = $stable.Url
-    Write-Info "Signed stable manifest verified (Ed25519, key $ReleaseManifestKeyId)"
+    Write-Info "Signed $Channel manifest verified (Ed25519, key $ReleaseManifestKeyId)"
 } else {
     if ([string]::IsNullOrWhiteSpace($Version)) {
         $Version = $DefaultVersion
@@ -626,6 +721,7 @@ try {
                 schema_version  = 1
                 installed_at    = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
                 install_source  = "official_signed_manifest"
+                channel         = $Channel
                 platform        = "windows-amd64"
                 version         = $stable.Version.TrimStart("v")
                 sha256          = $stable.Sha256
@@ -635,10 +731,11 @@ try {
             $markerTmp = Join-Path $InstallDir (".libra-official-install.json.tmp." + [System.IO.Path]::GetRandomFileName())
             Set-Content -LiteralPath $markerTmp -Value $marker -Encoding ASCII -NoNewline
             Move-Item -LiteralPath $markerTmp -Destination (Join-Path $InstallDir ".libra-official-install.json") -Force
-            Write-Info "official-install marker written (enables 'libra upgrade')"
+            Write-Info "official-install marker written (channel $Channel, enables 'libra upgrade')"
         } catch {
             Write-Warning "could not record the official-install marker - 'libra upgrade' will ask you to re-run this installer"
         }
+        Set-UpgradeChannelSettings -TargetChannel $Channel
     } else {
         # Legacy (explicitly consented, UNVERIFIED) path: plain download to a
         # unique staging dir, then move into place. An unverified install

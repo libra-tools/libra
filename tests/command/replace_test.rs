@@ -8,7 +8,10 @@ use std::fs;
 
 use tempfile::{TempDir, tempdir};
 
-use super::{assert_cli_success, create_committed_repo_via_cli, run_libra_command};
+use super::{
+    assert_cli_success, create_committed_repo_via_cli, run_libra_command,
+    run_libra_command_with_env,
+};
 
 /// A repo with a root commit "base" (HEAD~1) and a child commit "second" (HEAD).
 fn two_commit_repo() -> TempDir {
@@ -227,6 +230,57 @@ fn replace_formats_graft_and_convert_graft_file() {
         medium.starts_with(&head) && medium.contains(" -> "),
         "--graft registered a replacement: {medium}"
     );
+
+    // P3: an annotated tag is peeled both as a parent and as the replaced
+    // object, and the grafted commit carries the peeled parent.
+    super::assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "graft-parent-tag", "-m", "tag", &parent],
+            root,
+        ),
+        "annotated parent tag",
+    );
+    super::assert_cli_success(
+        &run_libra_command(&["tag", "-a", "graft-head-tag", "-m", "tag", &head], root),
+        "annotated head tag",
+    );
+    let grafted = run_libra_command(
+        &["replace", "--graft", &head, "graft-parent-tag", "-f"],
+        root,
+    );
+    assert!(
+        grafted.status.success(),
+        "--graft with annotated parent failed: {}",
+        String::from_utf8_lossy(&grafted.stderr)
+    );
+    let replacement = String::from_utf8_lossy(
+        &run_libra_command(&["replace", "-l", "--format=medium"], root).stdout,
+    )
+    .trim()
+    .to_string();
+    let replacement = replacement
+        .split(" -> ")
+        .nth(1)
+        .expect("medium line contains replacement")
+        .to_string();
+    let commit_output = run_libra_command(&["cat-file", "-p", &replacement], root);
+    let commit = String::from_utf8_lossy(&commit_output.stdout);
+    assert!(
+        commit.contains(&format!("parent {parent}")),
+        "grafted parent is the peeled commit: {commit}"
+    );
+    let by_tag = run_libra_command(&["replace", "--graft", "graft-head-tag", "-f"], root);
+    assert!(
+        by_tag.status.success(),
+        "--graft by annotated tag failed: {}",
+        String::from_utf8_lossy(&by_tag.stderr)
+    );
+    let listed_output = run_libra_command(&["replace", "-l"], root);
+    let listed = String::from_utf8_lossy(&listed_output.stdout);
+    assert!(
+        listed.lines().any(|line| line == head),
+        "annotated-tag object peeled to the commit ref: {listed}"
+    );
 }
 
 #[test]
@@ -426,5 +480,102 @@ fn replace_delete_continues_and_reports_errors() {
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("LBR-CLI-002"),
         "AC7 code"
+    );
+}
+
+#[test]
+fn replace_edit_and_convert_graft_file_matrix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = super::create_committed_repo_via_cli();
+    let root = repo.path();
+    fs::write(root.join("second.txt"), "second\n").unwrap();
+    super::assert_cli_success(&run_libra_command(&["add", "second.txt"], root), "add");
+    super::assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], root),
+        "commit",
+    );
+
+    let editor = root.join("edit.sh");
+    fs::write(&editor, "#!/bin/sh\nsed -i 's/^second$/edited/' \"$1\"\n").unwrap();
+    let mut perms = fs::metadata(&editor).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&editor, perms).unwrap();
+    let editor = editor.to_str().unwrap().to_string();
+
+    let edited = run_libra_command_with_env(
+        &["replace", "--edit", "HEAD"],
+        root,
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert!(
+        edited.status.success(),
+        "replace --edit failed: {}",
+        String::from_utf8_lossy(&edited.stderr)
+    );
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    let medium = String::from_utf8_lossy(
+        &run_libra_command(&["replace", "-l", "--format=medium"], root).stdout,
+    )
+    .trim()
+    .to_string();
+    let replacement = medium
+        .strip_prefix(&format!("{head} -> "))
+        .expect("edited replacement listed")
+        .to_string();
+    let commit = run_libra_command(&["cat-file", "-p", &replacement], root);
+    assert!(
+        String::from_utf8_lossy(&commit.stdout).contains("edited"),
+        "edited commit message is stored"
+    );
+
+    let same = run_libra_command_with_env(
+        &["replace", "--edit", "HEAD", "-f"],
+        root,
+        &[("GIT_EDITOR", "true")],
+    );
+    assert!(!same.status.success(), "E2: unchanged edit must fail");
+    let failed = run_libra_command_with_env(
+        &["replace", "--edit", "HEAD", "-f"],
+        root,
+        &[("GIT_EDITOR", "false")],
+    );
+    assert!(!failed.status.success(), "E2: editor failure must fail");
+    let unchanged = String::from_utf8_lossy(
+        &run_libra_command(&["replace", "-l", "--format=medium"], root).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(unchanged, medium, "failed edits do not change the ref");
+
+    // E3: dual layouts fail closed and preserve both files.
+    let libra_grafts = root.join(".libra").join("info").join("grafts");
+    let git_grafts = root.join(".git").join("info").join("grafts");
+    fs::create_dir_all(libra_grafts.parent().unwrap()).unwrap();
+    fs::create_dir_all(git_grafts.parent().unwrap()).unwrap();
+    fs::write(&libra_grafts, format!("{head}\n")).unwrap();
+    fs::write(&git_grafts, format!("{head}\n")).unwrap();
+    let both = run_libra_command(&["replace", "--convert-graft-file"], root);
+    assert!(!both.status.success(), "E3: dual graft files must fail");
+    assert!(libra_grafts.exists() && git_grafts.exists());
+
+    fs::remove_file(&libra_grafts).unwrap();
+    let converted = run_libra_command(&["replace", "--convert-graft-file"], root);
+    assert!(
+        converted.status.success(),
+        ".git grafts conversion failed: {}",
+        String::from_utf8_lossy(&converted.stderr)
+    );
+    assert!(!git_grafts.exists(), ".git grafts removed after conversion");
+
+    // A malformed line fails without deleting the source file.
+    fs::write(&git_grafts, "not-an-object\n").unwrap();
+    let malformed = run_libra_command(&["replace", "--convert-graft-file"], root);
+    assert!(!malformed.status.success(), "malformed graft must fail");
+    assert!(
+        git_grafts.exists(),
+        "malformed conversion keeps the grafts file"
     );
 }

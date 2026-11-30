@@ -10,11 +10,20 @@ libra init [OPTIONS] [DIRECTORY]
 
 ## Description
 
-`libra init` creates a new Libra repository, seeds the SQLite-backed metadata in
-`.libra/libra.db`, configures `HEAD`, and optionally imports an existing local Git repository.
+`libra init` creates a new Libra repository, initializes its metadata storage
+(SQLite `.libra/libra.db` by default on the `stable` release channel and in
+default `storage-sqlite` source builds; or Redb by default on the `beta`
+dual-backend release channel via `.libra/redb/git.gen-00000001.redb`,
+`.libra/private/capture.gen-00000001.redb`, `.libra/storage-format.json`, and
+`0400` `.libra/private/capture-spool/{tmp,ready,quarantine}` tombstones — where
+`LIBRA_STORAGE_BACKEND=sqlite` still selects SQLite for new repositories and
+existing SQLite repositories remain readable), configures `HEAD`, and optionally
+imports an existing local Git repository. Existing repositories migrate
+bidirectionally with `libra-migrate --to redb` or `libra-migrate --to sqlite`.
 
 Running `libra init` in an existing directory creates a `.libra` subdirectory with the
-object store, SQLite database, default configuration, HEAD pointing to the initial branch,
+object store, metadata database (SQLite by default on `stable`; Redb by default on
+`beta`, or SQLite when `LIBRA_STORAGE_BACKEND=sqlite` is set), default configuration, HEAD pointing to the initial branch,
 and (by default) a vault-backed PGP signing key. If `DIRECTORY` is given and does not exist,
 it is created first.
 
@@ -219,7 +228,7 @@ libra init --vault false
 
 Path to a template directory whose contents are copied into the new `.libra` directory.
 An empty value (`--template=`) means "no template", like Git: nothing is copied and the
-built-in `info/exclude` + hook templates are skipped.
+built-in `info/exclude` + hook templates are skipped. A missing or unreadable template path (including an over-long `ENAMETOOLONG` name) prints `warning: templates not found in <path>` and initializes the same no-template layout instead of failing.
 
 The template can never be copied into itself. A template that **is** the target
 repository is refused with a CLI error (`LBR-CLI-002`), and a template that **contains**
@@ -246,7 +255,7 @@ Specify that the repository is to be shared amongst several users (mirrors the G
 `everybody`, `2`, or an octal file mode such as `0660`, `0640`, `0600`, or `0664`.
 
 `group`/`true`/`1` is recorded in `core.sharedRepository` as `1`; `all`/`world`/`everybody`/`2`
-is recorded as `2`; octal modes are masked with `0666` and persisted in `0%o` format (e.g. `0660`).
+is recorded as `2`; octal modes are masked with `0666` and persisted in `0%o` format (e.g. `0660`, `0666`). For example, `libra init --shared=0666 repo` leaves repository directories traversable (`2777`) and storage files such as `storage-format.json` (and `.libra/libra.db` on SQLite builds) at `0666`.
 `umask`/`false`/`0` does not persist `core.sharedRepository` and removes any existing value on
 re-initialization. Legacy Libra values (`group`, `all`, `umask`, `false`, `0775`) remain fully
 readable and are rewritten to the Git format upon re-initialization. When `--shared` is omitted,
@@ -514,3 +523,9 @@ mv /path/to/separate/storage .libra
 > `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
 > listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
 > `completions` run in that layout.
+
+reinit warns with git's ignored initial-branch line.
+
+Repository commands validate `core.repositoryformatversion` and `extensions.*` before running: a version above 1, a version-0 repository carrying `extensions.objectformat`, or a version-1 repository carrying an unsupported extension fails with `LBR-REPO-002`. `config` is exempt so the offending keys can be repaired.
+
+Version 1 also validates `extensions.objectformat` against `core.objectformat` (invalid or mismatched values are `LBR-REPO-002`) and `extensions.refstorage` (`files` accepted, `reftable` unsupported, other values invalid).

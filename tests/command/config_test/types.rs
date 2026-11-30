@@ -307,8 +307,8 @@ fn test_type_expiry_date_matrix() {
     );
     assert_eq!(
         String::from_utf8_lossy(&now_out.stdout).trim(),
-        i64::MAX.to_string(),
-        "now maps to the far-future sentinel"
+        u64::MAX.to_string(),
+        "now maps to Git's far-future sentinel"
     );
 
     // E3: absolute dates.
@@ -557,4 +557,312 @@ fn test_cf_80_predicates() {
     assert_eq!(invalid.status.code(), Some(129), "invalid expiry set");
     let stored = run_libra_command(&["config", "--local", "--get", "date.bad"], repo.path());
     assert_eq!(stored.status.code(), Some(1), "invalid set writes nothing");
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_74_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], repo.path()),
+        "init",
+    );
+    for (input, expected) in [("red", "\x1b[31m"), ("bold blue", "\x1b[1;34m")] {
+        assert_cli_success(
+            &run_libra_command(&["config", "--local", "color.k", input], repo.path()),
+            "set",
+        );
+        let out = run_libra_command(
+            &["config", "--local", "--type=color", "--get", "color.k"],
+            repo.path(),
+        );
+        assert_cli_success(&out, "get color");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{expected}\n")
+        );
+        let stored = run_libra_command(&["config", "--local", "--get", "color.k"], repo.path());
+        assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), input);
+    }
+    let invalid = run_libra_command(
+        &[
+            "config",
+            "--local",
+            "--type=color",
+            "color.k",
+            "not-a-color",
+        ],
+        repo.path(),
+    );
+    assert_eq!(invalid.status.code(), Some(129));
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_75_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], repo.path()),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "color.bad", "bogus"], repo.path()),
+        "store invalid spelling",
+    );
+    let get = run_libra_command(
+        &["config", "--local", "--type=color", "--get", "color.bad"],
+        repo.path(),
+    );
+    assert_eq!(get.status.code(), Some(129), "invalid color get");
+    assert!(
+        String::from_utf8_lossy(&get.stderr).contains("invalid color value"),
+        "stderr: {}",
+        String::from_utf8_lossy(&get.stderr)
+    );
+    let set = run_libra_command(
+        &["config", "--local", "--type=color", "color.new", "bogus"],
+        repo.path(),
+    );
+    assert_eq!(set.status.code(), Some(129), "invalid color set");
+    let missing = run_libra_command(&["config", "--local", "--get", "color.new"], repo.path());
+    assert_eq!(missing.status.code(), Some(1), "invalid set writes nothing");
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_78_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], repo.path()),
+        "init",
+    );
+    for input in [
+        "2024-01-01T00:00:00Z",
+        "Mon, 01 Jan 2024 00:00:00 +0000",
+        "2024-01-01",
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", "--local", "date.k", input],
+                repo.path(),
+                &[("TZ", "UTC")],
+            ),
+            "set date",
+        );
+        let out = run_libra_command_with_env(
+            &["config", "--local", "--type=expiry-date", "--get", "date.k"],
+            repo.path(),
+            &[("TZ", "UTC")],
+        );
+        assert_cli_success(&out, input);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "1704067200",
+            "{input}"
+        );
+    }
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_79_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], repo.path()),
+        "init",
+    );
+    for (key, value) in [("exp.never", "never"), ("exp.bad", "abc")] {
+        assert_cli_success(
+            &run_libra_command(&["config", "--local", key, value], repo.path()),
+            "seed",
+        );
+    }
+    let valid = run_libra_command(
+        &[
+            "config",
+            "--local",
+            "--type=expiry-date",
+            "--get",
+            "exp.never",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&valid, "valid expiry");
+    assert_eq!(String::from_utf8_lossy(&valid.stdout).trim(), "0");
+    let invalid = run_libra_command(
+        &[
+            "config",
+            "--local",
+            "--type=expiry-date",
+            "--get",
+            "exp.bad",
+        ],
+        repo.path(),
+    );
+    assert_eq!(invalid.status.code(), Some(129), "invalid expiry");
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("not a valid timestamp"));
+    let listed = run_libra_command(
+        &["config", "--local", "list", "--type=expiry-date"],
+        repo.path(),
+    );
+    assert_cli_success(&listed, "list expiry");
+    let text = String::from_utf8_lossy(&listed.stdout);
+    assert!(text.contains("exp.never=0"), "{text}");
+    assert!(!text.contains("exp.bad"), "{text}");
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_72_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], repo.path()),
+        "init",
+    );
+    let out = run_libra_command(
+        &["config", "--type=bogus", "--get", "user.name"],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(128), "unknown type exits 128");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unrecognized --type argument"), "{stderr}");
+    assert!(!stderr.contains("error: error:"), "{stderr}");
+    assert!(stderr.contains("LBR-CLI-002"), "{stderr}");
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_70_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], repo.path()),
+        "init",
+    );
+    for (input, expected) in [("1", "1"), ("yes", "true"), ("1k", "1024")] {
+        assert_cli_success(
+            &run_libra_command(&["config", "--local", "bo.k", input], repo.path()),
+            "set",
+        );
+        let typed = run_libra_command(
+            &["config", "--local", "--type=bool-or-int", "--get", "bo.k"],
+            repo.path(),
+        );
+        assert_cli_success(&typed, "type");
+        assert_eq!(String::from_utf8_lossy(&typed.stdout).trim(), expected);
+        let shortcut = run_libra_command(
+            &["config", "--local", "--bool-or-int", "--get", "bo.k"],
+            repo.path(),
+        );
+        assert_cli_success(&shortcut, "shortcut");
+        assert_eq!(shortcut.stdout, typed.stdout, "--bool-or-int parity");
+    }
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_bool_or_str_and_bool_or_int_matrix() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], repo.path()),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "combo.k", "maybe"], repo.path()),
+        "set maybe",
+    );
+    let raw = run_libra_command(&["config", "--local", "--get", "combo.k"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&raw.stdout).trim(), "maybe");
+    let typed = run_libra_command(
+        &[
+            "config",
+            "--local",
+            "--type=bool-or-str",
+            "--get",
+            "combo.k",
+        ],
+        repo.path(),
+    );
+    assert_eq!(String::from_utf8_lossy(&typed.stdout).trim(), "maybe");
+    let sub = run_libra_command(
+        &["config", "get", "--local", "--type=bool-or-str", "combo.k"],
+        repo.path(),
+    );
+    assert_eq!(sub.stdout, typed.stdout);
+
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "combo.k", "yes"], repo.path()),
+        "set yes",
+    );
+    let yes = run_libra_command(
+        &[
+            "config",
+            "--local",
+            "--type=bool-or-str",
+            "--get",
+            "combo.k",
+        ],
+        repo.path(),
+    );
+    assert_eq!(String::from_utf8_lossy(&yes.stdout).trim(), "true");
+    let int = run_libra_command(
+        &["config", "--local", "--bool-or-int", "--get", "combo.k"],
+        repo.path(),
+    );
+    assert_eq!(String::from_utf8_lossy(&int.stdout).trim(), "true");
+}
+
+#[test]
+#[serial(cwd, env)]
+fn test_cf_77_predicates() {
+    let repo = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault=false"], repo.path()),
+        "init",
+    );
+    for (word, expected) in [
+        ("never", Some("0".to_string())),
+        ("now", Some(u64::MAX.to_string())),
+        ("all", Some(u64::MAX.to_string())),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", "--local", "exp.k", word],
+                repo.path(),
+                &[("TZ", "UTC")],
+            ),
+            "set",
+        );
+        let out = run_libra_command_with_env(
+            &["config", "--local", "--type=expiry-date", "--get", "exp.k"],
+            repo.path(),
+            &[("TZ", "UTC")],
+        );
+        assert_cli_success(&out, word);
+        assert_eq!(
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string()),
+            expected
+        );
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    for word in ["yesterday", "noon"] {
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", "--local", "exp.k", word],
+                repo.path(),
+                &[("TZ", "UTC")],
+            ),
+            "set",
+        );
+        let out = run_libra_command_with_env(
+            &["config", "--local", "--type=expiry-date", "--get", "exp.k"],
+            repo.path(),
+            &[("TZ", "UTC")],
+        );
+        assert_cli_success(&out, word);
+        let ts: i64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        assert!((ts - now).abs() < 2 * 86_400, "{word}: {ts} vs {now}");
+    }
 }

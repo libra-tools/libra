@@ -41,6 +41,8 @@ libra maintenance run [--task <task>] [--dry-run] [--quiet]
 | `loose-objects` | Pack old loose objects into a new pack file |
 | `pack-refs` | Collapse individual ref files into `packed-refs` |
 | `incremental-repack` | Repack existing pack files |
+
+Maintenance repacking uses the shared pack writer with Git's delta defaults (`pack.window=10`, `pack.depth=50`); the chain-cap forwarding limitation is documented under `repack`.
 | `commit-graph` | Write a Git-compatible v1 commit-graph file (incl. octopus merges via the EDGE chunk, and SHA-256 repositories with 32-byte OIDs + a SHA-256 trailer). **blake3 repositories skip this task** (Git CGPH has no blake3 `hash_version`): emit a warning, leave any existing `objects/info/commit-graph*` untouched, and rely on object-walk history (`log` / `rev-list`) |
 | `prefetch` | Prefetch remote refs (requires remote config; skipped) |
 
@@ -104,5 +106,5 @@ libra --json maintenance status
 
 ## See Also
 
-- [`libra gc`](./gc.md) (not yet implemented)
+- [`libra gc`](./gc.md)
 - [`libra fsck`](./fsck.md)

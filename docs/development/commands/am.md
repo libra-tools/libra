@@ -19,7 +19,8 @@
 - staging：worktree 写入后以 exact targets 调用 `add::run_add(force=true)`，继续保留 layer exclusion、LFS lock policy、case collision 与 index save 约束。
 - commit：从 index 走 `tree_plumbing::write_tree_from_index`，author/date 来自 mail，committer 来自当前 config/env；commit object 先落 object store，再由 `with_reflog` transaction 同时更新 branch、reflog 和下一 `sequence_state`（最后一封则 clear）。因此不存在“branch 已移动但 state 仍指旧邮件”的 crash window；失败只可能留下 unreachable object。
 - state：`am` 通过 crate-private kind 共用统一 `sequence_state` row，不向 public `SequenceKind` enum 增加会破坏 exhaustive match 的 variant；`head_orig` 是 abort anchor，`current_oid` 存当前步骤预期 HEAD，payload 存 bounded mails/current ordinal。continue/skip 必须同时匹配 branch name 和 expected HEAD；若 state 已推进但 index/tracked worktree 仍 pristine（initial save 后或 commits 间中断），continue 重试 current mail；abort 只要求原 branch，允许从 same-branch tip drift 恢复。
-- rollback：skip reset 当前 HEAD；abort reset `head_orig`。两者在 reset 后清理“当前 mail target 且 restored index 不跟踪”的文件，并向上删除空目录，覆盖 write 后/stage 前中断的新文件残留；新 series 已预拒绝所有 target untracked collision，因此不会删用户原有 untracked data。
+- rollback：skip reset 当前 HEAD；abort reset `head_orig`。
+- unborn 起点 abort： SQLite 下删除分支引用与清除 `am` 状态位于同一写事务（`LIBRA_TEST_AM_FAIL_IN_ABORT_TXN` 注入验证回滚）；事务内比较 `expected_head` 与当前引用，`LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO` 注入的并发移动会回滚并拒绝。 `head_orig=None` 且当前 HEAD 存在但不等于 `expected_head` 时，在任何写入前以 `LBR-REPO-003` 拒绝，提示改为“分支在 am 暂停时尚未出生，没有更早的 tip；先把新提交保存到另一分支”，保留分支、符号 HEAD、索引、工作树与序列状态（Git 会告警并清除状态、不回退；Libra 有意不同）。`head_orig=None` 时先 reset 到空树（经一次性空根提交走共享 reset 路径），再删除首封创建的分支引用；符号 HEAD 保留、分支回到 unborn，untracked 文件不动，最后清除 `am` 状态。两者在 reset 后清理“当前 mail target 且 restored index 不跟踪”的文件，并向上删除空目录，覆盖 write 后/stage 前中断的新文件残留；新 series 已预拒绝所有 target untracked collision，因此不会删用户原有 untracked data。
 - continue guard：拒绝 unresolved stage、当前 target unstaged、无关 tracked worktree change、空 staged resolution，以及 staged path 超出当前 mail targets；仅完全 pristine 的 clean-window recovery 会自动重试 current mail。
 - sequencer mutex：crate-private `ensure_none_for_am` 与统一 table 使 am/merge/rebase/revert/cherry-pick 互斥；status 显示 am recovery hint。
 - status detection：读取统一/legacy sequencer 失败或遇到未知 kind 时以 `LBR-REPO-003` fail-closed，不把损坏状态静默吞成“无进行中操作”。
@@ -52,3 +53,5 @@
 干净度预检遵循显式 `text`/`eol` 规则，因此等价的 CRLF 表示不会阻止应用邮件补丁。真实未暂存修改和已有序列或冲突状态仍保留原有保护。 `text=auto` 同样使用该比较链路，并保留二进制探测和历史 CRLF 索引保护；`--renormalize`、索引读取额度及剩余配置边界见 [add](add.md)。
 
 调用现有共享状态入口并消费 `worktree_conversion` 的显式策略；保留原始快照/物化 API，未将其它命令的 raw blob 读取批量改成 clean。属性版本变化及读取失败不得复用旧的 clean 结论。回归位于既有 `command_test` 对应模块的 `i1062_` 用例（am 为 `worktree_isolation_test`）。
+
+am applies mail series to an unborn branch.

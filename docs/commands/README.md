@@ -23,6 +23,13 @@ Every Libra command accepts the following global flags:
 |------|-------|-------------|
 | `--json` | `-J` | Output as JSON (formats: `pretty`, `compact`, `ndjson`) |
 | `--machine` | | Strict machine mode (implies `--json=ndjson --no-pager --color=never --quiet`) |
+| `-C <path>` | | Change to `<path>` before running the command; repeatable in order and usable after other global flags. Empty path is a no-op. |
+| `--bare` | | Treat the current directory as a bare repository for this invocation (does not write `core.bare`); with `init`, same as `init --bare`. |
+| `--git-dir=<path>` / `--git-dir <path>` | | Use `<path>` as the repository storage directory. |
+| `--work-tree=<path>` / `--work-tree <path>` | | Use `<path>` as the work tree. |
+| `GIT_DIR` | env | Repository storage directory; overridden by `--git-dir`. |
+| `GIT_WORK_TREE` | env | Work tree root; overridden by `--work-tree`. |
+| `alias.<name>` | config | Expand an unknown subcommand from local/global config using POSIX-style quoting; `!` shell aliases are rejected. |
 | `--no-pager` | | Disable pager (`less`) |
 | `--color` | | When to use colors (`auto`, `never`, `always`) |
 | `--no-color` | | Disable colors; equivalent to `--color=never` |

@@ -23,7 +23,10 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::lock::{EntryKind, InstallDir, InstallDirError};
+use super::{
+    lock::{EntryKind, InstallDir, InstallDirError},
+    settings::UpgradeChannel,
+};
 
 /// Marker file name inside the install directory.
 pub const MARKER_FILE_NAME: &str = ".libra-official-install.json";
@@ -50,6 +53,18 @@ pub struct InstallMarker {
     pub size: u64,
     /// Key id of the manifest signature that authorized the install.
     pub manifest_key_id: String,
+    /// Release channel that authorized the install (`None` for legacy markers
+    /// written before channel support; interpreted as `Stable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<UpgradeChannel>,
+}
+
+impl InstallMarker {
+    /// Effective release channel of this installation: explicit `channel` when
+    /// recorded, defaulting to [`UpgradeChannel::Stable`] for legacy markers.
+    pub fn effective_channel(&self) -> UpgradeChannel {
+        self.channel.unwrap_or(UpgradeChannel::Stable)
+    }
 }
 
 /// Why an install is not official.
@@ -173,6 +188,7 @@ mod tests {
             sha256: hex::encode(Sha256::digest(contents)),
             size: contents.len() as u64,
             manifest_key_id: "test-key-1".into(),
+            channel: None,
         }
     }
 
@@ -254,5 +270,69 @@ mod tests {
             official_marker_for_target(&dir, "darwin-arm64"),
             Err(MarkerError::TargetMissing)
         ));
+    }
+
+    #[test]
+    fn legacy_marker_without_channel_defaults_to_stable() {
+        let (_g, dir) = install_dir_with_target(b"binary");
+        let sha = hex::encode(Sha256::digest(b"binary"));
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "installed_at": "2026-07-17T00:00:00Z",
+            "install_source": OFFICIAL_INSTALL_SOURCE,
+            "platform": "darwin-arm64",
+            "version": "1.2.3",
+            "sha256": sha,
+            "size": 6,
+            "manifest_key_id": "test-key-1"
+        });
+        dir.write_file_atomic(
+            MARKER_FILE_NAME,
+            &serde_json::to_vec(&legacy_json).expect("serialize legacy marker"),
+            0o600,
+        )
+        .expect("write legacy marker");
+
+        let marker = official_marker_for_target(&dir, "darwin-arm64")
+            .expect("legacy marker should validate")
+            .expect("official");
+        assert_eq!(marker.channel, None);
+        assert_eq!(marker.effective_channel(), UpgradeChannel::Stable);
+    }
+
+    #[test]
+    fn channel_field_roundtrips_for_beta_and_stable_and_rejects_unknown() {
+        let (_g, dir) = install_dir_with_target(b"binary");
+        for ch in [UpgradeChannel::Beta, UpgradeChannel::Stable] {
+            let mut m = marker_for(b"binary");
+            m.channel = Some(ch);
+            write_marker(&dir, &m).expect("write marker");
+            let reread = official_marker_for_target(&dir, "darwin-arm64")
+                .expect("read marker")
+                .expect("official");
+            assert_eq!(reread.channel, Some(ch));
+            assert_eq!(reread.effective_channel(), ch);
+        }
+
+        // Unknown channel spelling fails closed as corrupt JSON.
+        let sha = hex::encode(Sha256::digest(b"binary"));
+        let bad = serde_json::json!({
+            "schema_version": 1,
+            "installed_at": "2026-07-17T00:00:00Z",
+            "install_source": OFFICIAL_INSTALL_SOURCE,
+            "platform": "darwin-arm64",
+            "version": "1.2.3",
+            "sha256": sha,
+            "size": 6,
+            "manifest_key_id": "test-key-1",
+            "channel": "nightly"
+        });
+        dir.write_file_atomic(
+            MARKER_FILE_NAME,
+            &serde_json::to_vec(&bad).expect("serialize"),
+            0o600,
+        )
+        .expect("write bad marker");
+        assert!(matches!(read_marker(&dir), Err(MarkerError::Corrupt(_))));
     }
 }

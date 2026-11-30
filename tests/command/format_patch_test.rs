@@ -8711,3 +8711,513 @@ fn filename_max_length_git_parity() {
         "v4-0004-This-is-an-excessively-long-subject-line-for-a-me.patch"
     );
 }
+
+#[test]
+#[serial(cwd, env)]
+fn signoff_identity_failures() {
+    let repo = repo_with_commits(1);
+    let out = tempdir().unwrap();
+    let out_path = out.path().to_str().unwrap().to_string();
+
+    let empty_committer = run_libra_command_with_env(
+        &["format-patch", "-s", "-o", &out_path, "HEAD~1"],
+        repo.path(),
+        &[("GIT_COMMITTER_NAME", "")],
+    );
+    assert!(!empty_committer.status.success());
+    assert!(empty_committer.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&empty_committer.stderr).contains("LBR-CLI-003"),
+        "{}",
+        String::from_utf8_lossy(&empty_committer.stderr)
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["config", "--unset", "user.email"], repo.path()),
+        "unset email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.useConfigOnly", "true"], repo.path()),
+        "useConfigOnly",
+    );
+    let email_only = run_libra_command_with_env(
+        &["format-patch", "-s", "-o", &out_path, "HEAD~1"],
+        repo.path(),
+        &[("EMAIL", "m@x")],
+    );
+    assert!(!email_only.status.success());
+    assert!(email_only.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&email_only.stderr).contains("LBR-CLI-003"));
+
+    assert_cli_success(
+        &run_libra_command(&["config", "--unset", "user.name"], repo.path()),
+        "unset name",
+    );
+    let missing = run_libra_command_with_env(
+        &["format-patch", "-s", "-o", &out_path, "HEAD~1"],
+        repo.path(),
+        &[
+            ("GIT_COMMITTER_NAME", ""),
+            ("GIT_COMMITTER_EMAIL", ""),
+            ("GIT_AUTHOR_NAME", ""),
+            ("GIT_AUTHOR_EMAIL", ""),
+            ("EMAIL", ""),
+        ],
+    );
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("LBR-CLI-003"));
+}
+
+// ---------------------------------------------------------------------------
+// issues/529 FP-04: subject prefix composition
+// ---------------------------------------------------------------------------
+
+fn fp04_repo() -> tempfile::TempDir {
+    repo_with_patch_subjects(&["1", "2", "4", "rename"])
+}
+
+fn fp04_subjects(repo: &tempfile::TempDir, args: &[&str]) -> Vec<String> {
+    let mut argv = vec!["format-patch"];
+    argv.extend_from_slice(args);
+    argv.push("--stdout");
+    let output = run_libra_command(&argv, repo.path());
+    assert_cli_success(&output, &format!("format-patch {args:?}"));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("Subject: "))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn fp04_case(args: &[&str], expected: &[&str]) {
+    let repo = fp04_repo();
+    assert_eq!(
+        fp04_subjects(&repo, args),
+        expected
+            .iter()
+            .map(|value| (*value).to_string())
+            .collect::<Vec<_>>(),
+        "format-patch {args:?}"
+    );
+}
+
+#[test]
+fn fp04_empty_prefix() {
+    fp04_case(&["--subject-prefix=", "-1"], &["rename"]);
+}
+
+#[test]
+fn fp04_empty_prefix_cover() {
+    fp04_case(
+        &["--subject-prefix=", "--cover-letter", "-2"],
+        &["[0/2] *** SUBJECT HERE ***", "[1/2] 4", "[2/2] rename"],
+    );
+}
+
+#[test]
+fn fp04_rfc_cover() {
+    fp04_case(
+        &["--rfc", "--cover-letter", "-2"],
+        &[
+            "[RFC PATCH 0/2] *** SUBJECT HERE ***",
+            "[RFC PATCH 1/2] 4",
+            "[RFC PATCH 2/2] rename",
+        ],
+    );
+}
+
+#[test]
+fn fp04_rfc_reroll_cover() {
+    fp04_case(
+        &["--rfc=WIP", "-v2", "--cover-letter", "-2"],
+        &[
+            "[WIP PATCH v2 0/2] *** SUBJECT HERE ***",
+            "[WIP PATCH v2 1/2] 4",
+            "[WIP PATCH v2 2/2] rename",
+        ],
+    );
+}
+
+#[test]
+fn fp04_dash_rfc() {
+    fp04_case(&["--rfc=-(WIP)", "-1"], &["[PATCH (WIP)] rename"]);
+}
+
+#[test]
+fn fp04_dash_rfc_cover() {
+    fp04_case(
+        &["--rfc=-(WIP)", "--cover-letter", "-2"],
+        &[
+            "[PATCH (WIP) 0/2] *** SUBJECT HERE ***",
+            "[PATCH (WIP) 1/2] 4",
+            "[PATCH (WIP) 2/2] rename",
+        ],
+    );
+}
+
+#[test]
+fn fp04_empty_rfc() {
+    fp04_case(&["--rfc=", "-1"], &["[PATCH] rename"]);
+}
+
+#[test]
+fn fp04_n_prefix() {
+    fp04_case(
+        &["-n", "-1", "--subject-prefix=PREFIX"],
+        &["[PREFIX 1/1] rename"],
+    );
+}
+
+#[test]
+fn fp04_n_rfc() {
+    fp04_case(&["-n", "-1", "--rfc"], &["[RFC PATCH 1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_empty_prefix() {
+    fp04_case(&["-n", "-1", "--subject-prefix="], &["[1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_rfc_no_rfc() {
+    fp04_case(&["-n", "-1", "--rfc", "--no-rfc"], &["[PATCH 1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_repeated_rfc_empty_last() {
+    fp04_case(&["-n", "-1", "--rfc", "--rfc="], &["[PATCH 1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_repeated_rfc_text_last() {
+    fp04_case(
+        &["-n", "-1", "--rfc=A", "--rfc=B"],
+        &["[B PATCH 1/1] rename"],
+    );
+}
+
+#[test]
+fn fp04_n_rfc_wip() {
+    fp04_case(&["-n", "-1", "--rfc=WIP"], &["[WIP PATCH 1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_dash_rfc() {
+    fp04_case(&["-n", "-1", "--rfc=-(WIP)"], &["[PATCH (WIP) 1/1] rename"]);
+}
+
+#[test]
+fn fp04_n_rfc_then_prefix() {
+    fp04_case(
+        &["-n", "-1", "--rfc", "--subject-prefix=PATCH foobar"],
+        &["[RFC PATCH foobar 1/1] rename"],
+    );
+}
+
+#[test]
+fn fp04_n_prefix_then_rfc() {
+    fp04_case(
+        &["-n", "-1", "--subject-prefix=PATCH foobar", "--rfc"],
+        &["[RFC PATCH foobar 1/1] rename"],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// issues/529 FP-13: --commit-list-format implies a cover letter
+// ---------------------------------------------------------------------------
+
+fn fp13_fixture_s() -> tempfile::TempDir {
+    let repo = repo_with_patch_subjects(&["1", "2", "4", "rename"]);
+    fs::write(repo.path().join("subject.txt"), "subject\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "subject.txt"], repo.path()),
+        "add subject",
+    );
+    let env = [
+        ("GIT_AUTHOR_NAME", "A U Thor"),
+        ("GIT_AUTHOR_EMAIL", "author@example.com"),
+        ("GIT_COMMITTER_NAME", "A U Thor"),
+        ("GIT_COMMITTER_EMAIL", "author@example.com"),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-m", "This is a subject", "--no-verify"],
+            repo.path(),
+            &env,
+        ),
+        "commit subject",
+    );
+    repo
+}
+
+fn fp13_strip_envelope(output: &str) -> String {
+    let mut out = String::new();
+    let mut skip_date = false;
+    for line in output.lines() {
+        if skip_date {
+            skip_date = false;
+            continue;
+        }
+        if line.starts_with("From 0000000000000000000000000000000000000000 ")
+            || (line.starts_with("From ")
+                && line.split_whitespace().nth(1).is_some_and(|oid| {
+                    oid.len() == 40 && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }))
+        {
+            skip_date = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn fp13_modern_implies_cover() {
+    let repo = fp13_fixture_s();
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--commit-list-format=modern",
+            "-o",
+            "patches",
+            "HEAD~1",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "modern implies cover");
+    let cover = fs::read_to_string(repo.path().join("patches/0000-cover-letter.patch")).unwrap();
+    assert!(cover.contains("[1/1] This is a subject"), "{cover}");
+}
+
+#[test]
+fn fp13_shortlog_implies_cover() {
+    let repo = fp13_fixture_s();
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--commit-list-format=shortlog",
+            "-o",
+            "patches",
+            "HEAD~1",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "shortlog implies cover");
+    let cover = fs::read_to_string(repo.path().join("patches/0000-cover-letter.patch")).unwrap();
+    assert!(
+        cover.contains("A U Thor (1):\n  This is a subject"),
+        "{cover}"
+    );
+}
+
+#[test]
+fn fp13_shortlog_matches_default() {
+    let repo = repo_with_patch_subjects(&["1", "2", "4", "rename"]);
+    let default = run_libra_command(
+        &["format-patch", "--cover-letter", "-2", "--stdout"],
+        repo.path(),
+    );
+    assert_cli_success(&default, "default cover");
+    let shortlog = run_libra_command(
+        &[
+            "format-patch",
+            "--cover-letter",
+            "--commit-list-format=shortlog",
+            "-2",
+            "--stdout",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&shortlog, "shortlog cover");
+    assert_eq!(
+        fp13_strip_envelope(&String::from_utf8_lossy(&shortlog.stdout)),
+        fp13_strip_envelope(&String::from_utf8_lossy(&default.stdout))
+    );
+}
+
+#[test]
+fn fp13_no_cover_with_format() {
+    let repo = fp13_fixture_s();
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--no-cover-letter",
+            "--commit-list-format=modern",
+            "-o",
+            "patches",
+            "HEAD~1",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "no cover with format");
+    assert!(!repo.path().join("patches/0000-cover-letter.patch").exists());
+}
+
+#[test]
+fn fp13_implied_cover_once() {
+    let repo = repo_with_patch_subjects(&["1", "2", "4", "rename"]);
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--commit-list-format=modern",
+            "-2",
+            "--stdout",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "implied cover once");
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        body.matches("Subject: [PATCH 0/2] *** SUBJECT HERE ***")
+            .count(),
+        1,
+        "{body}"
+    );
+}
+
+#[test]
+fn fp13_cover_flag_after_no() {
+    let repo = repo_with_patch_subjects(&["1", "2", "4", "rename"]);
+    let out = run_libra_command(
+        &[
+            "format-patch",
+            "--no-cover-letter",
+            "--cover-letter",
+            "--commit-list-format=modern",
+            "-2",
+            "--stdout",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "cover after no");
+    let body = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        body.matches("Subject: [PATCH 0/2] *** SUBJECT HERE ***")
+            .count(),
+        1,
+        "{body}"
+    );
+}
+
+// issues/529 FP-09: --stdout and -o are mutually exclusive; --stdout is silent.
+fn assert_fp09_refusal(argv: &[&str], sentinel: bool, gate: RefusalGate, message: &str) {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    if sentinel {
+        fs::create_dir_all(repo.path().join("d")).unwrap();
+        fs::write(repo.path().join("d/keep"), "keep\n").unwrap();
+    }
+    let before = matches!(gate, RefusalGate::Files).then(|| format_patch_snapshot(repo.path()));
+    let mut args = argv.to_vec();
+    match gate {
+        RefusalGate::Json => args.push("--json"),
+        RefusalGate::Machine => args.push("--machine"),
+        _ => {}
+    }
+    let output = run_libra_command(&args, repo.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match gate {
+        RefusalGate::Message => assert_eq!(
+            stderr.lines().next(),
+            Some(format!("fatal: {message}").as_str())
+        ),
+        RefusalGate::Code => assert_eq!(stderr.lines().nth(1), Some("Error-Code: LBR-CLI-002")),
+        RefusalGate::Exit => assert_eq!(output.status.code(), Some(129), "{stderr}"),
+        RefusalGate::Stdout => assert!(output.stdout.is_empty()),
+        RefusalGate::Files => {
+            let before = before.expect("snapshot");
+            let after = format_patch_snapshot(repo.path());
+            let changed: std::collections::BTreeSet<_> = before
+                .keys()
+                .chain(after.keys())
+                .filter(|path| before.get(*path) != after.get(*path))
+                .collect();
+            assert!(changed.is_empty(), "refusal changed paths: {changed:?}");
+        }
+        RefusalGate::Json | RefusalGate::Machine => {
+            if matches!(gate, RefusalGate::Machine) {
+                assert_eq!(stderr.lines().count(), 1);
+            }
+            let actual: serde_json::Value =
+                serde_json::from_slice(&output.stderr).expect("structured error");
+            assert_eq!(
+                actual,
+                serde_json::json!({
+                    "ok": false, "error_code": "LBR-CLI-002", "category": "cli",
+                    "exit_code": 129, "severity": "fatal", "message": message,
+                })
+            );
+        }
+    }
+}
+
+macro_rules! fp09_refusal_gates {
+    ($sentinel:expr, $args:expr, $message:expr; $($name:ident => $gate:ident),+ $(,)?) => {
+        $(
+            #[test]
+            #[allow(non_snake_case)]
+            fn $name() {
+                assert_fp09_refusal($args, $sentinel, RefusalGate::$gate, $message);
+            }
+        )+
+    };
+}
+
+fp09_refusal_gates!(
+    false,
+    &["format-patch", "--stdout", "-o", "d", "-1"],
+    "options '--stdout' and '--output-directory' cannot be used together";
+    fp09_stdout_then_dir_absent__msg => Message,
+    fp09_stdout_then_dir_absent__code => Code,
+    fp09_stdout_then_dir_absent__exit => Exit,
+    fp09_stdout_then_dir_absent__stdout => Stdout,
+    fp09_stdout_then_dir_absent__fs => Files,
+    fp09_stdout_then_dir_absent__json => Json,
+    fp09_stdout_then_dir_absent__machine => Machine,
+);
+fp09_refusal_gates!(
+    true,
+    &["format-patch", "--stdout", "-o", "d", "-1"],
+    "options '--stdout' and '--output-directory' cannot be used together";
+    fp09_stdout_then_dir_sentinel__msg => Message,
+    fp09_stdout_then_dir_sentinel__code => Code,
+    fp09_stdout_then_dir_sentinel__exit => Exit,
+    fp09_stdout_then_dir_sentinel__stdout => Stdout,
+    fp09_stdout_then_dir_sentinel__fs => Files,
+    fp09_stdout_then_dir_sentinel__json => Json,
+    fp09_stdout_then_dir_sentinel__machine => Machine,
+);
+fp09_refusal_gates!(
+    false,
+    &["format-patch", "-o", "d", "--stdout", "-1"],
+    "options '--stdout' and '--output-directory' cannot be used together";
+    fp09_dir_then_stdout_absent__msg => Message,
+    fp09_dir_then_stdout_absent__code => Code,
+    fp09_dir_then_stdout_absent__exit => Exit,
+    fp09_dir_then_stdout_absent__stdout => Stdout,
+    fp09_dir_then_stdout_absent__fs => Files,
+    fp09_dir_then_stdout_absent__json => Json,
+    fp09_dir_then_stdout_absent__machine => Machine,
+);
+fp09_refusal_gates!(
+    true,
+    &["format-patch", "-o", "d", "--stdout", "-1"],
+    "options '--stdout' and '--output-directory' cannot be used together";
+    fp09_dir_then_stdout_sentinel__msg => Message,
+    fp09_dir_then_stdout_sentinel__code => Code,
+    fp09_dir_then_stdout_sentinel__exit => Exit,
+    fp09_dir_then_stdout_sentinel__stdout => Stdout,
+    fp09_dir_then_stdout_sentinel__fs => Files,
+    fp09_dir_then_stdout_sentinel__json => Json,
+    fp09_dir_then_stdout_sentinel__machine => Machine,
+);
+
+#[test]
+fn fp09_stdout_stderr_empty() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let out = run_libra_command(&["format-patch", "--stdout", "-1"], repo.path());
+    assert_cli_success(&out, "--stdout");
+    assert!(out.stderr.is_empty(), "stderr: {:?}", out.stderr);
+}

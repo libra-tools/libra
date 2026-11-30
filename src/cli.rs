@@ -109,60 +109,249 @@ static CLI_INVOCATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 ///   panic.
 /// - Currently accepts only `"sha1"` and `"sha256"`; anything else is rejected with a
 ///   fatal error.
+///
+/// Route CLI backend selection and manifest/migration validation through
+/// `crate::storage::backend::StorageBackendKind::resolve` (`RB-16` AC5–AC6).
+///
+/// Before `RB-29a` unlocks `REDB_RUNTIME_UNLOCKED`, any request asking for
+/// `LIBRA_STORAGE_BACKEND=redb` (or targeting a `redb` repo through the
+/// production CLI entry) returns `LBR-CLI-003` (`CliInvalidArguments`).
+pub(crate) fn resolve_cli_storage_backend(
+    storage: Option<&Path>,
+) -> CliResult<crate::storage::StorageBackendKind> {
+    let result = match storage {
+        Some(path) => crate::storage::backend::StorageBackendKind::resolve(path),
+        None => crate::storage::backend::StorageBackendKind::resolve_without_repo(),
+    };
+    result.map_err(CliError::from)
+}
+
 async fn set_local_hash_kind_for_storage(storage: &Path) -> CliResult<()> {
-    let db_path = storage.join(utils::util::DATABASE);
-    if !db_path.exists() {
-        return Err(CliError::fatal(format!(
-            "repository database not found at '{}'",
-            db_path.display()
-        )));
-    }
+    let backend = crate::storage::runtime::detect_repo_backend(storage).map_err(CliError::from)?;
+    let object_format = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(storage)
+                .await
+                .map_err(CliError::from)?;
+            ConfigKv::get_with_store(&*store, "core.objectformat")
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to read core.objectformat from repository store '{}': {}",
+                        storage.display(),
+                        e
+                    ))
+                })?
+                .map(|e| e.value)
+                .unwrap_or_else(|| "sha1".to_string())
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = storage.join(utils::util::DATABASE);
+            if !db_path.exists() {
+                return Err(CliError::fatal(format!(
+                    "repository database not found at '{}'",
+                    db_path.display()
+                )));
+            }
 
-    let db_conn = db::get_db_conn_instance_for_path(&db_path)
-        .await
-        .map_err(|e| {
-            CliError::fatal(format!(
-                "failed to open repository database '{}': {}",
-                db_path.display(),
-                e
-            ))
-        })?;
-    let object_format = ConfigKv::get_with_conn(&db_conn, "core.objectformat")
-        .await
-        .map_err(|e| {
-            CliError::fatal(format!(
-                "failed to read core.objectformat from repository database '{}': {}",
-                db_path.display(),
-                e
-            ))
-        })?
-        .map(|e| e.value)
-        .unwrap_or_else(|| "sha1".to_string());
+            let db_conn = db::get_db_conn_instance_for_path(&db_path)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to open repository database '{}': {}",
+                        db_path.display(),
+                        e
+                    ))
+                })?;
+            ConfigKv::get_with_conn(&db_conn, "core.objectformat")
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to read core.objectformat from repository database '{}': {}",
+                        db_path.display(),
+                        e
+                    ))
+                })?
+                .map(|e| e.value)
+                .unwrap_or_else(|| "sha1".to_string())
+        }
+    };
 
+    validate_repository_format_for_storage(storage, backend, false, &object_format).await?;
     set_hash_kind_from_object_format(object_format)
 }
 
 async fn set_local_hash_kind_for_storage_without_schema_guard(storage: &Path) -> CliResult<()> {
-    let db_path = storage.join(utils::util::DATABASE);
-    if !db_path.exists() {
-        return Err(CliError::fatal(format!(
-            "repository database not found at '{}'",
-            db_path.display()
-        )));
-    }
+    let backend = crate::storage::runtime::detect_repo_backend(storage).map_err(CliError::from)?;
+    let object_format = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(storage)
+                .await
+                .map_err(CliError::from)?;
+            ConfigKv::get_with_store(&*store, "core.objectformat")
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to read core.objectformat from repository store '{}': {}",
+                        storage.display(),
+                        e
+                    ))
+                })?
+                .map(|e| e.value)
+                .unwrap_or_else(|| "sha1".to_string())
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = storage.join(utils::util::DATABASE);
+            if !db_path.exists() {
+                return Err(CliError::fatal(format!(
+                    "repository database not found at '{}'",
+                    db_path.display()
+                )));
+            }
 
-    let db_conn = db::open_database_without_migrations(&db_path)
-        .await
-        .map_err(|e| {
-            CliError::fatal(format!(
-                "failed to open repository database '{}': {}",
-                db_path.display(),
-                e
-            ))
-        })?;
-    let object_format = read_schema_free_object_format(&db_conn, &db_path).await?;
+            let db_conn = db::open_database_without_migrations(&db_path)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to open repository database '{}': {}",
+                        db_path.display(),
+                        e
+                    ))
+                })?;
+            read_schema_free_object_format(&db_conn, &db_path).await?
+        }
+    };
 
+    validate_repository_format_for_storage(storage, backend, true, &object_format).await?;
     set_hash_kind_from_object_format(object_format)
+}
+
+static SKIP_REPOSITORY_FORMAT_VALIDATION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+async fn validate_repository_format_for_storage(
+    storage: &Path,
+    backend: crate::storage::StorageBackendKind,
+    without_schema_guard: bool,
+    core_objectformat: &str,
+) -> CliResult<()> {
+    if SKIP_REPOSITORY_FORMAT_VALIDATION.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let (version, extensions): (Option<String>, Vec<(String, String)>) = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(storage)
+                .await
+                .map_err(CliError::from)?;
+            let version = ConfigKv::get_with_store(&*store, "core.repositoryformatversion")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to read repository format: {error}"))
+                })?
+                .map(|entry| entry.value);
+            let extensions = ConfigKv::get_by_prefix_with_store(&*store, "extensions.")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to read repository extensions: {error}"))
+                })?
+                .into_iter()
+                .map(|entry| (entry.key, entry.value))
+                .collect();
+            (version, extensions)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = storage.join(utils::util::DATABASE);
+            let connection = if without_schema_guard {
+                db::open_database_without_migrations(&db_path).await
+            } else {
+                db::get_db_conn_instance_for_path(&db_path).await
+            }
+            .map_err(|error| {
+                CliError::fatal(format!("failed to open repository database: {error}"))
+            })?;
+            let version = ConfigKv::get_with_conn(&connection, "core.repositoryformatversion")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to read repository format: {error}"))
+                })?
+                .map(|entry| entry.value);
+            let extensions = ConfigKv::get_by_prefix_with_conn(&connection, "extensions.")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to read repository extensions: {error}"))
+                })?
+                .into_iter()
+                .map(|entry| (entry.key, entry.value))
+                .collect();
+            (version, extensions)
+        }
+    };
+    let version = version
+        .as_deref()
+        .unwrap_or("0")
+        .parse::<u32>()
+        .map_err(|_| {
+            CliError::fatal("unsupported core.repositoryformatversion".to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt)
+        })?;
+    if version > 1 {
+        return Err(
+            CliError::fatal(format!("unsupported repository format version {version}"))
+                .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt),
+        );
+    }
+    if version == 0 {
+        if let Some((key, _)) = extensions
+            .iter()
+            .find(|(key, _)| key == "extensions.objectformat" || key == "extensions.refstorage")
+        {
+            return Err(CliError::fatal(format!(
+                "repo version is 0, but v1-only extension found: {key}"
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
+        }
+        return Ok(());
+    }
+    for (key, value) in extensions {
+        match key.as_str() {
+            "extensions.objectformat" => {
+                let Ok(parsed) = crate::internal::object_format::parse_config_value(&value) else {
+                    return Err(CliError::fatal(format!(
+                        "invalid value for 'extensions.objectformat': {value}"
+                    ))
+                    .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
+                };
+                if crate::internal::object_format::as_str(parsed) != core_objectformat {
+                    return Err(CliError::fatal(format!(
+                        "extensions.objectformat '{value}' does not match core.objectformat '{core_objectformat}'"
+                    ))
+                    .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
+                }
+            }
+            "extensions.refstorage" => match value.as_str() {
+                "files" => {}
+                "reftable" => {
+                    return Err(CliError::fatal(
+                        "extensions.refstorage 'reftable' is not supported".to_string(),
+                    )
+                    .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
+                }
+                other => {
+                    return Err(CliError::fatal(format!(
+                        "invalid value for 'extensions.refstorage': {other}"
+                    ))
+                    .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
+                }
+            },
+            _ => {
+                return Err(CliError::fatal(format!(
+                    "repo version is 1, but extension '{key}' is not supported"
+                ))
+                .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn read_schema_free_object_format(
@@ -223,15 +412,423 @@ fn set_hash_kind_from_object_format(object_format: String) -> CliResult<()> {
     Ok(())
 }
 
+/// Remove `--git-dir`/`--work-tree` (equals or space form) from an argv used
+/// only for output-mode/error rendering. The value token is consumed even when
+/// it starts with `-`, matching the dispatcher's pre-scan.
+pub fn sanitize_git_dir_and_work_tree_argv(argv: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut index = 0;
+    while index < argv.len() {
+        let text = argv[index].as_str();
+        if text == "--git-dir" || text == "--work-tree" {
+            index += 2;
+            continue;
+        }
+        if text.starts_with("--git-dir=") || text.starts_with("--work-tree=") {
+            index += 1;
+            continue;
+        }
+        out.push(argv[index].clone());
+        index += 1;
+    }
+    out
+}
+
+static ERROR_RENDER_ARGV: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+fn remember_error_render_argv(argv: &[std::ffi::OsString]) {
+    let argv: Vec<String> = argv
+        .iter()
+        .filter_map(|arg| arg.clone().into_string().ok())
+        .collect();
+    if let Ok(mut slot) = ERROR_RENDER_ARGV.lock() {
+        *slot = Some(argv);
+    }
+}
+
+/// Expanded argv for error rendering after an alias was substituted.
+pub fn error_render_argv() -> Option<Vec<String>> {
+    ERROR_RENDER_ARGV.lock().ok().and_then(|slot| slot.clone())
+}
+
+async fn expand_git_aliases(
+    mut argv: Vec<std::ffi::OsString>,
+) -> CliResult<Vec<std::ffi::OsString>> {
+    use crate::internal::config::{LocalIdentityTarget, read_cascaded_config_value_strict};
+
+    let command = <Cli as clap::CommandFactory>::command();
+    let builtins: std::collections::HashSet<String> = command
+        .get_subcommands()
+        .flat_map(|sub| {
+            std::iter::once(sub.get_name().to_string())
+                .chain(sub.get_all_aliases().map(str::to_string))
+        })
+        .collect();
+    for _ in 0..16 {
+        let Some(name) = argv.get(1).and_then(|arg| arg.to_str()) else {
+            break;
+        };
+        if name.starts_with('-') || builtins.contains(name) {
+            break;
+        }
+        let key = format!("alias.{name}");
+        let Some(value) = read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, &key)
+            .await
+            .map_err(|error| {
+                CliError::fatal(format!("failed to read {key}: {error}"))
+                    .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
+            })?
+        else {
+            break;
+        };
+        if value.starts_with('!') {
+            return Err(
+                CliError::command_usage(format!("shell alias '{name}' is not supported"))
+                    .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments),
+            );
+        }
+        let expanded = tokenize_alias_value(&value).map_err(|message| {
+            CliError::command_usage(format!("invalid alias '{name}': {message}"))
+                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+        })?;
+        argv.splice(1..2, expanded.into_iter().map(std::ffi::OsString::from));
+    }
+    if let Some(name) = argv.get(1).and_then(|arg| arg.to_str())
+        && !name.starts_with('-')
+        && !builtins.contains(name)
+        && read_cascaded_config_value_strict(
+            LocalIdentityTarget::CurrentRepo,
+            &format!("alias.{name}"),
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Err(
+            CliError::command_usage("alias expansion exceeded 16 levels".to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments),
+        );
+    }
+    Ok(argv)
+}
+
+fn tokenize_alias_value(value: &str) -> Result<Vec<String>, &'static str> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut chars = value.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+                started = true;
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => {
+                    started = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                _ => current.push(ch),
+            },
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    started = true;
+                }
+                '\\' => {
+                    started = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if started {
+                        tokens.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    started = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("unclosed quote");
+    }
+    if started {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+fn extract_git_dir_and_work_tree_overrides(
+    mut argv: Vec<std::ffi::OsString>,
+) -> CliResult<Vec<std::ffi::OsString>> {
+    let mut git_dir = None;
+    let mut work_tree = None;
+    let mut index = 1;
+    while index < argv.len() {
+        let text = argv[index].to_string_lossy().into_owned();
+        if text == "--" {
+            break;
+        }
+        if text == "--git-dir" || text == "--work-tree" {
+            let is_git_dir = text == "--git-dir";
+            if index + 1 >= argv.len() {
+                return Err(CliError::command_usage(format!("{text} requires a path"))
+                    .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments));
+            }
+            let value = argv.remove(index + 1);
+            argv.remove(index);
+            if is_git_dir {
+                git_dir = Some(std::path::PathBuf::from(value));
+            } else {
+                work_tree = Some(std::path::PathBuf::from(value));
+            }
+            continue;
+        }
+        if let Some(value) = text.strip_prefix("--git-dir=") {
+            if value.is_empty() {
+                return Err(
+                    CliError::command_usage("--git-dir= requires a path".to_string())
+                        .with_stable_code(
+                            crate::utils::error::StableErrorCode::CliInvalidArguments,
+                        ),
+                );
+            }
+            git_dir = Some(std::path::PathBuf::from(value));
+            argv.remove(index);
+            continue;
+        }
+        if let Some(value) = text.strip_prefix("--work-tree=") {
+            if value.is_empty() {
+                return Err(
+                    CliError::command_usage("--work-tree= requires a path".to_string())
+                        .with_stable_code(
+                            crate::utils::error::StableErrorCode::CliInvalidArguments,
+                        ),
+                );
+            }
+            work_tree = Some(std::path::PathBuf::from(value));
+            argv.remove(index);
+            continue;
+        }
+        index += 1;
+    }
+    if git_dir.is_none()
+        && let Some(value) = std::env::var_os("GIT_DIR")
+    {
+        git_dir = Some(std::path::PathBuf::from(value));
+    }
+    if work_tree.is_none()
+        && let Some(value) = std::env::var_os("GIT_WORK_TREE")
+    {
+        work_tree = Some(std::path::PathBuf::from(value));
+    }
+    if let Some(git_dir) = git_dir {
+        if !git_dir.is_dir() {
+            return Err(CliError::repo_not_found());
+        }
+        crate::utils::util::set_global_git_dir_override(git_dir);
+    }
+    if let Some(work_tree) = work_tree {
+        if !work_tree.is_dir() {
+            return Err(CliError::fatal(format!(
+                "cannot use '{}' as a work tree: not a directory",
+                work_tree.display()
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed));
+        }
+        crate::utils::util::set_global_work_tree_override(work_tree);
+    }
+    Ok(argv)
+}
+
+static EXTERNAL_STRATEGY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn take_external_strategy() -> Option<String> {
+    EXTERNAL_STRATEGY
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
+pub fn external_strategy_pending() -> bool {
+    EXTERNAL_STRATEGY
+        .lock()
+        .ok()
+        .is_some_and(|slot| slot.is_some())
+}
+
+fn extract_single_external_strategy(
+    mut argv: Vec<std::ffi::OsString>,
+) -> Result<Vec<std::ffi::OsString>, CliError> {
+    if !argv.iter().any(|arg| arg == "merge") {
+        return Ok(argv);
+    }
+    let mut strategies: Vec<(String, usize, usize)> = Vec::new();
+    let mut index = 1;
+    while index < argv.len() {
+        let text = argv[index].to_string_lossy();
+        if text == "--" {
+            break;
+        }
+        if text == "-s" || text == "--strategy" {
+            if let Some(value) = argv.get(index + 1) {
+                strategies.push((value.to_string_lossy().into_owned(), index, 2));
+                index += 2;
+                continue;
+            }
+        } else if let Some(value) = text.strip_prefix("--strategy=") {
+            strategies.push((value.to_string(), index, 1));
+        }
+        index += 1;
+    }
+    if strategies.len() != 1 {
+        return Ok(argv);
+    }
+    let (name, start, count) = &strategies[0];
+    let builtin = matches!(
+        name.as_str(),
+        "ort" | "recursive" | "resolve" | "ours" | "octopus"
+    );
+    let valid = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+    if builtin || !valid {
+        return Ok(argv);
+    }
+    let executable = format!("git-merge-{name}");
+    let found = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| dir.join(&executable).is_file())
+    });
+    if !found {
+        return Err(
+            CliError::command_usage(format!("Could not find merge strategy '{name}'."))
+                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+                .with_exit_code(1),
+        );
+    }
+    if let Ok(mut slot) = EXTERNAL_STRATEGY.lock() {
+        *slot = Some(name.clone());
+    }
+    argv.drain(*start..*start + *count);
+    Ok(argv)
+}
+
+fn reject_external_strategy_chain(argv: &[std::ffi::OsString]) -> Result<(), CliError> {
+    let has_merge = argv.iter().any(|arg| arg == "merge");
+    if !has_merge {
+        return Ok(());
+    }
+    let mut strategies: Vec<String> = Vec::new();
+    let mut index = 1;
+    while index < argv.len() {
+        let text = argv[index].to_string_lossy();
+        if text == "--" {
+            break;
+        }
+        if text == "-s" || text == "--strategy" {
+            if let Some(value) = argv.get(index + 1) {
+                strategies.push(value.to_string_lossy().into_owned());
+                index += 2;
+                continue;
+            }
+        } else if let Some(value) = text.strip_prefix("--strategy=") {
+            strategies.push(value.to_string());
+        }
+        index += 1;
+    }
+    if strategies.len() < 2 {
+        return Ok(());
+    }
+    let builtin = |name: &str| matches!(name, "ort" | "recursive" | "resolve" | "ours" | "octopus");
+    let Some(external) = strategies.iter().find(|name| !builtin(name)) else {
+        return Ok(());
+    };
+    let valid = !external.is_empty()
+        && external != "."
+        && external != ".."
+        && external
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+    if !valid {
+        return Ok(());
+    }
+    let executable = format!("git-merge-{external}");
+    let found = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| dir.join(&executable).is_file())
+    });
+    if !found {
+        return Err(CliError::command_usage(format!(
+            "Could not find merge strategy '{external}'."
+        ))
+        .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+        .with_exit_code(1));
+    }
+    Err(CliError::failure(format!(
+        "external merge strategy '{external}' cannot be combined with other strategies"
+    ))
+    .with_stable_code(crate::utils::error::StableErrorCode::Unsupported)
+    .with_hint("use the external strategy alone, without other '-s' values"))
+}
+
+fn strip_empty_leading_dash_c(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if argv.len() >= 3
+        && argv.get(1).is_some_and(|arg| arg == "-C")
+        && argv.get(2).is_some_and(|arg| arg.is_empty())
+    {
+        argv.drain(1..=2);
+    }
+    argv
+}
+
+#[cfg(feature = "storage-redb")]
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\nchannel: beta (default storage: redb)"
+);
+
+#[cfg(not(feature = "storage-redb"))]
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\nchannel: stable (default storage: sqlite)"
+);
+
 // The Cli struct represents the root of the command line interface.
 #[derive(Parser, Debug)]
 #[command(
     about = "Libra: An AI native version control system for monorepo and trunk-based development.",
     version = env!("CARGO_PKG_VERSION"),
+    long_version = LONG_VERSION,
     after_help = ROOT_AFTER_HELP,
     arg_required_else_help = true,
 )]
 pub(crate) struct Cli {
+    /// Change to this directory before running the command (Git's leading `-C`).
+    #[arg(short = 'C', value_name = "PATH", action = clap::ArgAction::Append)]
+    current_dir: Vec<std::path::PathBuf>,
+
+    /// Treat the current directory as a bare repository for this invocation
+    /// (Git's global `--bare`).
+    #[arg(long = "bare")]
+    bare: bool,
+
     /// Emit machine-readable JSON to stdout.
     /// Use `--json` alone for pretty output, or `--json=compact` / `--json=ndjson`
     /// to select an alternative layout.  The `=` is required when specifying a format
@@ -2175,6 +2772,10 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         Commands::Agent(command::agent::AgentArgs {
             command: command::agent::AgentSubcommand::Doctor(_),
             ..
+        })
+        | Commands::Agent(command::agent::AgentArgs {
+            command: command::agent::AgentSubcommand::Daemon(_),
+            ..
         }) => {
             utils::util::try_get_storage_path(None)
                 .map_err(|error| repo_resolution_error(error, None))?;
@@ -3471,6 +4072,25 @@ pub fn lookup_declined_interactive(
 }
 
 fn classify_parse_error(argv: &[std::ffi::OsString], err: &clap::Error) -> CliError {
+    let rendered = err.to_string();
+    if rendered.contains("external merge strategy '") {
+        return CliError::failure(
+            "external merge strategies are not supported by this release".to_string(),
+        )
+        .with_stable_code(utils::error::StableErrorCode::Unsupported)
+        .with_hint("use one of the built-in strategies");
+    }
+    if let Some(index) = rendered.find("Could not find merge strategy '") {
+        let tail = &rendered[index..];
+        let message = tail
+            .split_once('\'')
+            .and_then(|(_, rest)| rest.split_once('\''))
+            .map(|(name, _)| format!("Could not find merge strategy '{name}'."))
+            .unwrap_or_else(|| "Could not find merge strategy.".to_string());
+        return CliError::command_usage(message)
+            .with_stable_code(utils::error::StableErrorCode::CliInvalidArguments)
+            .with_exit_code(1);
+    }
     if let Some(entry) = lookup_declined_interactive(argv, err) {
         let mut cli_error = CliError::failure(entry.message)
             .with_stable_code(utils::error::StableErrorCode::Unsupported);
@@ -3709,6 +4329,64 @@ pub async fn parse_async(args: Option<&[&str]>) -> CliResult<()> {
                 }
             });
     }
+    if argv.get(1).and_then(|arg| arg.to_str())
+        == Some(crate::internal::ai::capture::spool::QUEUE_DRAIN_ARG)
+    {
+        if argv.len() != 2 {
+            return Err(CliError::fatal(
+                "capture queue drain does not accept arguments".to_string(),
+            ));
+        }
+        #[cfg(feature = "storage-redb")]
+        {
+            return crate::internal::ai::capture::drain::run_queue_from_repository()
+                .await
+                .map(|_| ())
+                .map_err(|error| {
+                    if error.chain().any(|cause| {
+                        cause.is::<crate::internal::ai::capture::drain::CaptureDatabaseBusy>()
+                    }) {
+                        CliError::fatal(
+                            crate::internal::ai::capture::drain::CaptureDatabaseBusy.to_string(),
+                        )
+                        .with_stable_code(crate::utils::error::StableErrorCode::CaptureDatabaseBusy)
+                    } else if error.chain().any(|cause| {
+                        cause.is::<crate::internal::ai::capture::drain::CaptureSchemaTooNew>()
+                    }) {
+                        CliError::fatal(
+                            crate::internal::ai::capture::drain::CaptureSchemaTooNew.to_string(),
+                        )
+                        .with_stable_code(crate::utils::error::StableErrorCode::CaptureSchemaTooNew)
+                    } else if let Some(storage_err) =
+                        error.downcast_ref::<crate::storage::StorageBackendError>()
+                    {
+                        CliError::fatal(storage_err.to_string())
+                            .with_stable_code(storage_err.stable_error_code())
+                    } else if let Some(class) =
+                        crate::internal::ai::capture::scope_binding::active_repository_failure_class(
+                            &error,
+                        )
+                    {
+                        crate::command::hooks::active_repository_failure_error(
+                            class,
+                            "capture queue drain failed",
+                        )
+                    } else {
+                        CliError::fatal(
+                            "capture queue drain could not store queued events; queued events stay in place, run `libra agent doctor`".to_string(),
+                        )
+                    }
+                });
+        }
+        #[cfg(not(feature = "storage-redb"))]
+        {
+            return Err(crate::storage::StorageBackendError::UnsupportedBackend {
+                requested: "redb".to_string(),
+                detail: "this Libra binary was compiled without `storage-redb`".to_string(),
+            }
+            .into_cli_error());
+        }
+    }
     // MCP read worker (MC-29): before clap, schema migration, object-index
     // repair, and the auto-upgrade check. It only reads one server-built
     // request and writes one result.
@@ -3787,6 +4465,9 @@ fn reject_unsupported_single_dash_control(utf8_argv: &[String]) -> CliResult<()>
 }
 
 async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
+    let argv = expand_git_aliases(argv).await?;
+    remember_error_render_argv(&argv);
+    let argv = extract_git_dir_and_work_tree_overrides(argv)?;
     let argv = rewrite_short_number_args(argv, "log");
     let argv = rewrite_short_number_args(argv, "reflog");
     // `format-patch -<n>` is Git's "last n commits" shorthand (the same numeric
@@ -3815,6 +4496,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     if is_error_codes_help_topic(&argv) {
         return print_error_codes_help();
     }
+    let argv = strip_empty_leading_dash_c(argv);
+    let argv = extract_single_external_strategy(argv)?;
+    reject_external_strategy_chain(&argv)?;
     let mut args = match Cli::try_parse_from(argv.clone()) {
         Ok(args) => args,
         Err(err) => match err.kind() {
@@ -3829,6 +4513,28 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             _ => return Err(classify_parse_error(&argv, &err)),
         },
     };
+    if args.bare {
+        crate::utils::util::set_global_bare_context(true);
+        if let Commands::Init(init) = &mut args.command {
+            init.bare = true;
+        }
+    }
+    for directory in &args.current_dir {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        std::env::set_current_dir(directory).map_err(|error| {
+            CliError::fatal(format!(
+                "cannot change to '{}': {error}",
+                directory.display()
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
+        })?;
+    }
+    SKIP_REPOSITORY_FORMAT_VALIDATION.store(
+        matches!(&args.command, Commands::Config(_)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let log_diff_format_positions = if matches!(&args.command, Commands::Log(_)) {
         let parsed_matches = <Cli as clap::CommandFactory>::command()
             .try_get_matches_from(argv.clone())
@@ -3995,6 +4701,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     let require_complete_object_index = command_requires_complete_object_index(&args.command);
     enforce_sparse_checkout_guard(&args.command).await?;
     let preflight = command_preflight(&args.command, args.json.is_some() || args.machine)?;
+    // RB-16 AC5–AC6: route backend resolution, `finalized == false` check, and
+    // pre-unlock `LBR-CLI-003` gate through `crate::storage::backend`.
+    let _active_storage_backend = resolve_cli_storage_backend(preflight.storage.as_deref())?;
     // ADR-IG-04 (issue #487): an interrupted Git conversion leaves a
     // valid-looking but history-less repository. Refuse every command except
     // `init` (which owns the retry) instead of presenting it as empty.

@@ -2275,6 +2275,7 @@ async fn test_push_ssh_host_key_failure_is_reported() {
             "verify the host fingerprint",
             "trusted provider console",
             "ssh.strictHostKeyChecking",
+            "~/.ssh/known_hosts",
         ] {
             assert!(
                 report.message.contains(expected),
@@ -2812,6 +2813,454 @@ async fn test_push_local_libra_target_updates_ref() {
         stdout.contains(&format!("refs/heads/{branch}")),
         "target should advertise the pushed branch, got: {stdout}"
     );
+
+    // P2: relative path, file:// URL and configured local path remote all work.
+    let relative = repo_dir.join("relative-target");
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", relative.to_str().unwrap()], &repo_dir),
+        "init relative target",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "./relative-target", branch.as_str()], &repo_dir),
+        "push relative path",
+    );
+    let url = format!("file://{}", relative.to_str().unwrap());
+    assert_cli_success(
+        &run_libra_command(&["push", url.as_str(), branch.as_str()], &repo_dir),
+        "push file URL",
+    );
+    libra::internal::config::ConfigKv::set("remote.localtarget.url", url.as_str(), false)
+        .await
+        .expect("set local push remote");
+    assert_cli_success(
+        &run_libra_command(&["push", "localtarget", branch.as_str()], &repo_dir),
+        "push configured local path remote",
+    );
+
+    // P3: --dry-run writes nothing.
+    let dry = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", dry.path().to_str().unwrap()], &repo_dir),
+        "init dry target",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "push",
+                "--dry-run",
+                dry.path().to_str().unwrap(),
+                branch.as_str(),
+            ],
+            &repo_dir,
+        ),
+        "push --dry-run",
+    );
+    let dry_ls = run_libra_command(&["ls-remote", dry.path().to_str().unwrap()], &repo_dir);
+    assert_cli_success(&dry_ls, "ls-remote dry target");
+    assert!(
+        !String::from_utf8_lossy(&dry_ls.stdout).contains(&format!("refs/heads/{branch}")),
+        "P3: --dry-run must not create the target ref"
+    );
+
+    // P4: --porcelain emits Git-shaped per-ref lines.
+    let porcelain_target = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--bare", porcelain_target.path().to_str().unwrap()],
+            &repo_dir,
+        ),
+        "init porcelain target",
+    );
+    let porcelain = run_libra_command(
+        &[
+            "push",
+            "--porcelain",
+            porcelain_target.path().to_str().unwrap(),
+            branch.as_str(),
+        ],
+        &repo_dir,
+    );
+    assert_cli_success(&porcelain, "push --porcelain");
+    let porcelain = String::from_utf8_lossy(&porcelain.stdout);
+    assert!(
+        porcelain.contains(&format!("refs/heads/{branch}:refs/heads/{branch}")),
+        "P4: porcelain line names source and destination: {porcelain}"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_push_local_libra_hash_mismatch_leaves_refs_unchanged() {
+    let repo = create_committed_repo_via_cli();
+    let repo_dir = repo.path().to_path_buf();
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    let current = run_libra_command(&["branch", "--show-current"], &repo_dir);
+    assert_cli_success(&current, "show current branch");
+    let branch = String::from_utf8_lossy(&current.stdout).trim().to_string();
+
+    let target = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "init",
+                "--bare",
+                "--object-format",
+                "sha256",
+                "--vault",
+                "false",
+                target.path().to_str().unwrap(),
+            ],
+            &repo_dir,
+        ),
+        "init sha256 bare target",
+    );
+
+    fn snapshot_objects(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        fn walk(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
+        ) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if path.is_file() {
+                    out.push((
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        fs::read(&path).unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, &root.join("objects"), &mut out);
+        out.sort();
+        out
+    }
+
+    let before_ls = run_libra_command(&["ls-remote", target.path().to_str().unwrap()], &repo_dir);
+    let before_reflog = run_libra_command(&["reflog", "show", "refs/heads/main"], target.path());
+    let before_objects = snapshot_objects(target.path());
+    let out = run_libra_command(
+        &["push", target.path().to_str().unwrap(), branch.as_str()],
+        &repo_dir,
+    );
+    assert!(!out.status.success(), "P10: hash mismatch must fail");
+    let (human, _report) = parse_cli_error_stderr(&out.stderr);
+    assert!(
+        human.to_lowercase().contains("object format")
+            || human.to_lowercase().contains("object-format")
+            || human.to_lowercase().contains("sha256"),
+        "P10: diagnostic names the format mismatch: {human}"
+    );
+    let after_ls = run_libra_command(&["ls-remote", target.path().to_str().unwrap()], &repo_dir);
+    assert_eq!(after_ls.stdout, before_ls.stdout, "P10: refs unchanged");
+    let after_reflog = run_libra_command(&["reflog", "show", "refs/heads/main"], target.path());
+    assert_eq!(
+        after_reflog.stdout, before_reflog.stdout,
+        "P10: reflog unchanged"
+    );
+    assert_eq!(
+        snapshot_objects(target.path()),
+        before_objects,
+        "P10: objects unchanged"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_push_local_atomic_follow_tags_and_mirror() {
+    let repo = create_committed_repo_via_cli();
+    let repo_dir = repo.path().to_path_buf();
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    let branch = String::from_utf8_lossy(
+        &run_libra_command(&["branch", "--show-current"], &repo_dir).stdout,
+    )
+    .trim()
+    .to_string();
+    let base =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo_dir).stdout)
+            .trim()
+            .to_string();
+
+    let target = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--bare", target.path().to_str().unwrap()],
+            &repo_dir,
+        ),
+        "init bare target",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", target.path().to_str().unwrap(), branch.as_str()],
+            &repo_dir,
+        ),
+        "seed target",
+    );
+    fs::write(repo_dir.join("divergent.txt"), "d").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "."], &repo_dir),
+        "add divergent",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "divergent", "--no-verify"], &repo_dir),
+        "commit divergent",
+    );
+    let divergent =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo_dir).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &["push", target.path().to_str().unwrap(), branch.as_str()],
+            &repo_dir,
+        ),
+        "push divergent",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", base.as_str()], &repo_dir),
+        "reset base",
+    );
+    fs::write(repo_dir.join("sibling.txt"), "s").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add sibling");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sibling", "--no-verify"], &repo_dir),
+        "commit sibling",
+    );
+    let sibling =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo_dir).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other", sibling.as_str()], &repo_dir),
+        "branch other",
+    );
+
+    // O1: one rejected ref leaves the atomic push's other ref unwritten.
+    let atomic = run_libra_command(
+        &[
+            "push",
+            "--atomic",
+            target.path().to_str().unwrap(),
+            branch.as_str(),
+            "other",
+        ],
+        &repo_dir,
+    );
+    assert!(!atomic.status.success(), "O1: non-ff atomic push must fail");
+    let ls = run_libra_command(&["ls-remote", target.path().to_str().unwrap()], &repo_dir);
+    let ls = String::from_utf8_lossy(&ls.stdout);
+    assert!(ls.contains(&divergent), "O1: target ref unchanged: {ls}");
+    assert!(
+        !ls.contains("refs/heads/other"),
+        "O1: no partial update: {ls}"
+    );
+
+    // O3: --follow-tags pushes a reachable annotated tag.
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1", "-m", "v1"], &repo_dir),
+        "annotated tag",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "push",
+                "--force",
+                "--follow-tags",
+                target.path().to_str().unwrap(),
+                branch.as_str(),
+            ],
+            &repo_dir,
+        ),
+        "O3: follow-tags local push",
+    );
+    let ls = run_libra_command(&["ls-remote", target.path().to_str().unwrap()], &repo_dir);
+    assert!(
+        String::from_utf8_lossy(&ls.stdout).contains("refs/tags/v1"),
+        "O3: tag reached target"
+    );
+
+    // O4: --mirror deletes a target ref absent locally.
+    assert_cli_success(
+        &run_libra_command(
+            &["push", target.path().to_str().unwrap(), "other"],
+            &repo_dir,
+        ),
+        "push other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "other"], &repo_dir),
+        "delete other",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", "--mirror", target.path().to_str().unwrap()],
+            &repo_dir,
+        ),
+        "O4: mirror local push",
+    );
+    let ls = run_libra_command(&["ls-remote", target.path().to_str().unwrap()], &repo_dir);
+    assert!(
+        !String::from_utf8_lossy(&ls.stdout).contains("refs/heads/other"),
+        "O4: mirror removed the target-only branch"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_push_local_libra_non_ff_force_upstream_and_other_branch() {
+    let repo = create_committed_repo_via_cli();
+    let repo_dir = repo.path().to_path_buf();
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    let current = run_libra_command(&["branch", "--show-current"], &repo_dir);
+    assert_cli_success(&current, "show current branch");
+    let branch = String::from_utf8_lossy(&current.stdout).trim().to_string();
+    let base = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&base, "base");
+    let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+
+    let target = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--bare", target.path().to_str().unwrap()],
+            &repo_dir,
+        ),
+        "init bare target",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", target.path().to_str().unwrap(), branch.as_str()],
+            &repo_dir,
+        ),
+        "seed local push",
+    );
+
+    fs::write(repo_dir.join("divergent.txt"), "divergent").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "."], &repo_dir),
+        "add divergent",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "divergent", "--no-verify"], &repo_dir),
+        "commit divergent",
+    );
+    let divergent = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&divergent, "divergent head");
+    let divergent = String::from_utf8_lossy(&divergent.stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &["push", target.path().to_str().unwrap(), branch.as_str()],
+            &repo_dir,
+        ),
+        "push divergent fast-forward",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", base.as_str()], &repo_dir),
+        "reset to base",
+    );
+    fs::write(repo_dir.join("sibling.txt"), "sibling").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add sibling");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sibling", "--no-verify"], &repo_dir),
+        "commit sibling",
+    );
+    let sibling = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&sibling, "sibling head");
+    let sibling = String::from_utf8_lossy(&sibling.stdout).trim().to_string();
+
+    let rejected = run_libra_command(
+        &["push", target.path().to_str().unwrap(), branch.as_str()],
+        &repo_dir,
+    );
+    assert!(!rejected.status.success(), "P5: non-fast-forward must fail");
+    let (human, report) = parse_cli_error_stderr(&rejected.stderr);
+    assert!(
+        human.to_lowercase().contains("fast-forward")
+            || report.message.to_lowercase().contains("fast-forward"),
+        "P5: diagnostic should mention fast-forward: {human}"
+    );
+    let ls = run_libra_command(&["ls-remote", target.path().to_str().unwrap()], &repo_dir);
+    assert_cli_success(&ls, "ls-remote after rejection");
+    let ls_text = String::from_utf8_lossy(&ls.stdout);
+    assert!(
+        ls_text.contains(&divergent),
+        "P5: rejected push leaves the target ref unchanged: {ls_text}"
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "push",
+                "--force",
+                target.path().to_str().unwrap(),
+                branch.as_str(),
+            ],
+            &repo_dir,
+        ),
+        "P5: forced push",
+    );
+    let ls = run_libra_command(&["ls-remote", target.path().to_str().unwrap()], &repo_dir);
+    assert_cli_success(&ls, "ls-remote after force");
+    assert!(
+        String::from_utf8_lossy(&ls.stdout).contains(&sibling),
+        "P5: forced push advances the target"
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "push",
+                "-u",
+                target.path().to_str().unwrap(),
+                branch.as_str(),
+            ],
+            &repo_dir,
+        ),
+        "P6: push -u to local target",
+    );
+    let remote = run_libra_command(
+        &["config", "--get", &format!("branch.{branch}.remote")],
+        &repo_dir,
+    );
+    assert_cli_success(&remote, "P6 remote config");
+    assert!(!String::from_utf8_lossy(&remote.stdout).trim().is_empty());
+    let merge = run_libra_command(
+        &["config", "--get", &format!("branch.{branch}.merge")],
+        &repo_dir,
+    );
+    assert_cli_success(&merge, "P6 merge config");
+    assert_eq!(
+        String::from_utf8_lossy(&merge.stdout).trim(),
+        format!("refs/heads/{branch}")
+    );
+
+    // P7: a non-bare local Libra target still accepts a non-checked-out branch.
+    let nonbare = tempfile::tempdir().unwrap();
+    libra::utils::test::setup_with_new_libra_in(nonbare.path()).await;
+    assert_cli_success(
+        &run_libra_command(&["branch", "other", base.as_str()], &repo_dir),
+        "create other branch",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", nonbare.path().to_str().unwrap(), "other"],
+            &repo_dir,
+        ),
+        "P7: push other branch to non-bare target",
+    );
+    let ls = run_libra_command(&["ls-remote", nonbare.path().to_str().unwrap()], &repo_dir);
+    assert_cli_success(&ls, "ls-remote nonbare target");
+    assert!(
+        String::from_utf8_lossy(&ls.stdout).contains("refs/heads/other"),
+        "P7: other branch reaches the non-bare target"
+    );
 }
 
 #[tokio::test]
@@ -2859,6 +3308,19 @@ async fn test_push_local_git_target_updates_pack_and_ref() {
         .status()
         .expect("git init --bare");
     assert!(init.success(), "git init --bare failed");
+    assert!(
+        Command::new("git")
+            .args([
+                "-C",
+                target.path().to_str().unwrap(),
+                "config",
+                "core.logAllRefUpdates",
+                "true",
+            ])
+            .status()
+            .expect("git config")
+            .success()
+    );
 
     // Push the current branch directly to the bare Git target.
     let out = run_libra_command(
@@ -2884,6 +3346,369 @@ async fn test_push_local_git_target_updates_pack_and_ref() {
         .output()
         .expect("git fsck on target");
     assert!(fsck.status.success(), "target git fsck failed");
+
+    // Q3: an enabled target reflog records the pushed tip.
+    let head = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&head, "source head");
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    let reflog = target.path().join("logs").join("refs/heads").join(&branch);
+    let log = fs::read_to_string(&reflog).expect("target branch reflog");
+    assert!(
+        log.contains(&head),
+        "Q3: reflog records the pushed tip: {log}"
+    );
+
+    // Q2: deletion also rewrites packed-refs, not just the loose ref.
+    assert!(
+        Command::new("git")
+            .args(["-C", target.path().to_str().unwrap(), "pack-refs", "--all"])
+            .status()
+            .expect("git pack-refs")
+            .success()
+    );
+    assert!(
+        fs::read_to_string(target.path().join("packed-refs"))
+            .expect("packed-refs")
+            .contains(&format!("refs/heads/{branch}"))
+    );
+    let delete = run_libra_command(
+        &[
+            "push",
+            target.path().to_str().unwrap(),
+            &format!(":{branch}"),
+        ],
+        &repo_dir,
+    );
+    assert_cli_success(&delete, "delete packed local Git ref");
+    let show_ref = Command::new("git")
+        .args([
+            "-C",
+            target.path().to_str().unwrap(),
+            "show-ref",
+            "--verify",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .expect("git show-ref");
+    assert!(
+        !show_ref.status.success(),
+        "Q2: packed ref must be gone after deletion"
+    );
+    assert!(
+        !fs::read_to_string(target.path().join("packed-refs"))
+            .expect("packed-refs after")
+            .contains(&format!("refs/heads/{branch}")),
+        "Q2: packed-refs no longer lists the deleted branch"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_push_local_libra_force_with_lease() {
+    let repo = create_committed_repo_via_cli();
+    let repo_dir = repo.path().to_path_buf();
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    let branch = String::from_utf8_lossy(
+        &run_libra_command(&["branch", "--show-current"], &repo_dir).stdout,
+    )
+    .trim()
+    .to_string();
+    let base =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo_dir).stdout)
+            .trim()
+            .to_string();
+    let target = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--bare", target.path().to_str().unwrap()],
+            &repo_dir,
+        ),
+        "init target",
+    );
+    libra::internal::config::ConfigKv::set(
+        "remote.lease.url",
+        target.path().to_str().unwrap(),
+        false,
+    )
+    .await
+    .expect("set lease remote");
+
+    fs::write(repo_dir.join("d.txt"), "d").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "d.txt"], &repo_dir), "add d");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "d", "--no-verify"], &repo_dir),
+        "commit d",
+    );
+    let d = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo_dir).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["push", "--force", "lease", branch.as_str()], &repo_dir),
+        "push D",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "lease", branch.as_str()], &repo_dir),
+        "fetch lease tracking",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", base.as_str()], &repo_dir),
+        "reset base",
+    );
+    fs::write(repo_dir.join("e.txt"), "e").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "e.txt"], &repo_dir), "add e");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "e", "--no-verify"], &repo_dir),
+        "commit e",
+    );
+    let lease = run_libra_command(
+        &[
+            "push",
+            &format!("--force-with-lease={branch}:{d}"),
+            "lease",
+            branch.as_str(),
+        ],
+        &repo_dir,
+    );
+    assert_cli_success(&lease, "O2: matching lease updates");
+    let e = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo_dir).stdout)
+        .trim()
+        .to_string();
+    let target_head = run_libra_command(
+        &[
+            "ls-remote",
+            target.path().to_str().unwrap(),
+            &format!("refs/heads/{branch}"),
+        ],
+        &repo_dir,
+    );
+    assert!(
+        String::from_utf8_lossy(&target_head.stdout).contains(&e),
+        "O2: matching lease wrote the new tip"
+    );
+
+    fs::write(repo_dir.join("f.txt"), "f").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo_dir), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "f", "--no-verify"], &repo_dir),
+        "commit f",
+    );
+    let stale = run_libra_command(
+        &[
+            "push",
+            &format!("--force-with-lease={branch}:{d}"),
+            "lease",
+            branch.as_str(),
+        ],
+        &repo_dir,
+    );
+    assert!(!stale.status.success(), "O2: stale lease must fail");
+    let target_head = run_libra_command(
+        &[
+            "ls-remote",
+            target.path().to_str().unwrap(),
+            &format!("refs/heads/{branch}"),
+        ],
+        &repo_dir,
+    );
+    assert!(
+        String::from_utf8_lossy(&target_head.stdout).contains(&e),
+        "O2: stale lease leaves the target unchanged"
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn test_push_local_git_reject_and_reread() {
+    let repo = create_committed_repo_via_cli();
+    let repo_dir = repo.path().to_path_buf();
+    let _guard = ChangeDirGuard::new(&repo_dir);
+    let current = run_libra_command(&["branch", "--show-current"], &repo_dir);
+    assert_cli_success(&current, "show current branch");
+    let branch = String::from_utf8_lossy(&current.stdout).trim().to_string();
+    let base = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&base, "base");
+    let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+
+    // Q4: a non-bare Git target refuses its checked-out branch.
+    let nonbare = tempfile::tempdir().unwrap();
+    assert!(
+        Command::new("git")
+            .args([
+                "init",
+                "-b",
+                branch.as_str(),
+                nonbare.path().to_str().unwrap(),
+            ])
+            .status()
+            .expect("git init nonbare")
+            .success()
+    );
+    let rejected = run_libra_command(
+        &["push", nonbare.path().to_str().unwrap(), branch.as_str()],
+        &repo_dir,
+    );
+    assert!(
+        !rejected.status.success(),
+        "Q4: checked-out branch must be refused"
+    );
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("checked-out"), "Q4 message: {stderr}");
+
+    // Q4/P7: another branch is allowed on the same non-bare target.
+    assert_cli_success(
+        &run_libra_command(&["branch", "other", base.as_str()], &repo_dir),
+        "create other branch",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", nonbare.path().to_str().unwrap(), "other"],
+            &repo_dir,
+        ),
+        "Q4: other branch reaches non-bare Git target",
+    );
+
+    // Q5: an existing ref lock aborts the update without writing the ref.
+    let locked = tempfile::tempdir().unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", locked.path().to_str().unwrap()])
+            .status()
+            .expect("git init bare")
+            .success()
+    );
+    fs::create_dir_all(locked.path().join("refs/heads")).unwrap();
+    fs::write(
+        locked.path().join(format!("refs/heads/{branch}.lock")),
+        "occupied",
+    )
+    .unwrap();
+    let locked_push = run_libra_command(
+        &["push", locked.path().to_str().unwrap(), branch.as_str()],
+        &repo_dir,
+    );
+    assert!(!locked_push.status.success(), "Q5: existing lock must fail");
+    let locked_ref = Command::new("git")
+        .args([
+            "-C",
+            locked.path().to_str().unwrap(),
+            "show-ref",
+            "--verify",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .expect("git show-ref locked");
+    assert!(
+        !locked_ref.status.success(),
+        "Q5: lock failure writes no ref"
+    );
+
+    // Q6/Q7: non-fast-forward refusal, force, and Libra re-read.
+    let bare = tempfile::tempdir().unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", bare.path().to_str().unwrap()])
+            .status()
+            .expect("git init bare")
+            .success()
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", bare.path().to_str().unwrap(), branch.as_str()],
+            &repo_dir,
+        ),
+        "Q6: seed Git target",
+    );
+    fs::write(repo_dir.join("divergent.txt"), "d").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "."], &repo_dir),
+        "add divergent",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "divergent", "--no-verify"], &repo_dir),
+        "commit divergent",
+    );
+    let divergent = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&divergent, "divergent");
+    let divergent = String::from_utf8_lossy(&divergent.stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &["push", bare.path().to_str().unwrap(), branch.as_str()],
+            &repo_dir,
+        ),
+        "Q6: push divergent",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", base.as_str()], &repo_dir),
+        "reset base",
+    );
+    fs::write(repo_dir.join("sibling.txt"), "s").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add sibling");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sibling", "--no-verify"], &repo_dir),
+        "commit sibling",
+    );
+    let sibling = run_libra_command(&["rev-parse", "HEAD"], &repo_dir);
+    assert_cli_success(&sibling, "sibling");
+    let sibling = String::from_utf8_lossy(&sibling.stdout).trim().to_string();
+    let non_ff = run_libra_command(
+        &["push", bare.path().to_str().unwrap(), branch.as_str()],
+        &repo_dir,
+    );
+    assert!(!non_ff.status.success(), "Q6: non-fast-forward must fail");
+    let after_ref = Command::new("git")
+        .args([
+            "-C",
+            bare.path().to_str().unwrap(),
+            "rev-parse",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .expect("git rev-parse after rejection");
+    assert_eq!(
+        String::from_utf8_lossy(&after_ref.stdout).trim(),
+        divergent,
+        "Q6: rejected push leaves the Git target ref unchanged"
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "push",
+                "--force",
+                bare.path().to_str().unwrap(),
+                branch.as_str(),
+            ],
+            &repo_dir,
+        ),
+        "Q6: forced push",
+    );
+    let ls = run_libra_command(&["ls-remote", bare.path().to_str().unwrap()], &repo_dir);
+    assert_cli_success(&ls, "Q7: ls-remote");
+    assert!(
+        String::from_utf8_lossy(&ls.stdout).contains(&sibling),
+        "Q7: ls-remote reads the pushed tip"
+    );
+    let reader = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init"], reader.path()),
+        "Q7: init reader",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "remote.origin.url", bare.path().to_str().unwrap()],
+            reader.path(),
+        ),
+        "Q7: configure reader remote",
+    );
+    let fetched = run_libra_command(&["fetch", "origin", branch.as_str()], reader.path());
+    assert_cli_success(&fetched, "Q7: fetch from Git target");
+    let fetch_head = fs::read_to_string(reader.path().join(".libra/FETCH_HEAD")).unwrap();
+    assert!(
+        fetch_head.contains(&sibling),
+        "Q7: fetch reads the pushed tip: {fetch_head}"
+    );
 }
 
 #[tokio::test]

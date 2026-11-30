@@ -551,3 +551,13 @@ refuses a local upstream (`branch.<name>.remote=.`)
 > `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
 > listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
 > `completions` run in that layout.
+
+initial pull into an unborn branch records initial pull.
+
+merge and pull ff-only print git's diverging advice.
+
+Integration precedence: `--ff-only` wins over `--rebase`; `--rebase` wins over `--ff`/`--no-ff`; configured `pull.ff=only` wins over configured `pull.rebase`; configured `pull.rebase=true` wins over CLI `--ff`/`--no-ff`; configured `pull.rebase=false` lets the ff flags decide.
+
+With an explicit repository and refspec, `pull --rebase . <branch>` rebases onto that local branch without requiring `branch.<name>.remote`/`merge`; `--ff`/`--no-ff` do not disable the rebase, while `--ff-only` still rejects divergent history.
+
+A pull conflict exits **1**. A fast-forward dirty/untracked refusal exits **1**; the three-way equivalent exits **2**. The stable code remains `LBR-CONFLICT-002`.

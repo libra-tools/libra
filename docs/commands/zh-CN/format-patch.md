@@ -28,10 +28,10 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `-1` | `-1` | 只生成指定 commit；未给 revision 时生成 `HEAD` | false |
 | `--root` | | 包含 root commit 和所有可达的非 merge ancestors | false |
 | `--output-directory <DIR>` | `-o` | 将 patch 文件写入 `DIR` | 当前目录 |
-| `--stdout` | | 将所有 patches 打印到 stdout | false |
+| `--stdout` | | 将所有 patches 打印到 stdout；不能与 `-o`/`--output-directory` 同用（任意顺序均 `LBR-CLI-002`），且 stderr 不输出 `<stdout>` 或其它进度 | false |
 | `--numbered` | `-n` | 在 commit patch 的 Subject 行中加入 `[PATCH n/m]` 计数 | auto（多补丁或封面信） |
 | `--no-numbered` | `-N` | 不在 commit patch 或 cover-letter 的 Subject 行中加入 `[PATCH n/m]` 计数 | 关闭 |
-| `--rfc[=<text>]` | | 在主题前缀中加入 `RFC`（`[RFC PATCH]`）；给出值时用该文本替代（`--rfc=WIP` → `[WIP PATCH]`）。值必须用 `=` 紧跟，避免吞掉版本参数 | 关闭 |
+| `--rfc[=<text>]` | | 在主题前缀中加入 `RFC`（`[RFC PATCH]`）；给出值时用该文本替代（`--rfc=WIP` → `[WIP PATCH]`）。以 `-` 开头的值移到主题前缀之后（`--rfc=-(WIP)` → `[PATCH (WIP)]`），空值不添加标记；重复的 `--rfc` 以最后一个为准。值必须用 `=` 紧跟，避免吞掉版本参数 | 关闭 |
 | `--no-rfc` | | 取消此前的 `--rfc`（后写者生效） | 关闭 |
 | `--filename-max-length <N>` | | 将输出文件名截断到最多 `N` 字节（包含 `0001-` 前缀与后缀）；必要时可只保留序号，截断点与 Git 一致 | 不限制 |
 | `--commit-list-format <FMT>` | | 封面信的提交列表。默认（或 `short`）为 Git 的按作者分组 shortlog（`Name (N):` 加 72 列换行的主题）；`modern` 渲染 `[i/N] subject`；其他值按 pretty-format 解析（可带 `log:` 前缀），支持 `%h`、`%H`、`%s`、`%an`、`%ae`、`%n`、`%%`、`%(count)`/`%(total)`（`%(count)` 按 `%(total)` 位宽补零、自 1 起且不受 `--start-number` 影响）；不含 `%` 且无 `log:` 的字面量以 `'<fmt>' is not a valid format string` 拒绝 | `short` |
@@ -39,7 +39,7 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `--all`（不支持） | | 仅为明确缺口而接受：Libra 的版本语法没有 all-refs 选择器，请显式写分支范围（如 `main..topic`） | — |
 | `--no-base` | | 不输出 `base-commit:` 尾注，覆盖 `--base`（Libra 没有 `format.useAutoBase` 配置可重置） | 关闭 |
 | `--start-number <N>` | | 从 `N` 开始编号 | 1 |
-| `--subject-prefix <PREFIX>` | | 在 Subject: 行使用 `PREFIX` 而不是 `PATCH` | `PATCH` |
+| `--subject-prefix <PREFIX>` | | 在 Subject: 行使用 `PREFIX` 而不是 `PATCH`；空值在关闭编号时去掉空方括号，cover letter 与补丁共享组合后的标签 | `PATCH` |
 | `--interdiff <REV>` | | 在封面信输出 `Interdiff against v<n-1>:`（无 `-v` 时为 `Interdiff:`），直接比较 `<REV>` 的树与末个补丁的树；多补丁系列会隐含封面信；单补丁且无封面信时区块位于补丁 diff 之后、签名之前并缩进两空格，有封面信时补丁不重复输出 | 关闭 |
 | `--cover-from-description <MODE>` | | 分支描述如何进入封面信：`default`/`message` 整段写入正文，`subject` 把首段（空格拼接）写入 `Subject:`、其余写入正文，`none` 保留占位符，`auto` 仅在格式化首段不超过 100 字节时用 subject；非法模式即使没有 `--cover-letter` 也拒绝 | `default` |
 | `--cover-letter` | | 生成 cover-letter 模板（`0000-cover-letter<suffix>`，或 `--numbered-files` 下的 `0`） | false  覆盖 `format.coverLetter=false`；未给 `--from`/`format.from` 时，封面信 `From:` 默认取执行时提交者身份（`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`，否则 `user.name`/`user.email`）；补丁仍用提交作者。 `format.coverLetter=true|false|auto` 提供默认值（`auto` 仅在多补丁系列生成），`--commit-list-format` 隐含封面信（`--no-cover-letter` 可关闭）。 |
@@ -190,3 +190,5 @@ unified diff
 ## Blake3 仓库
 
 当 `core.objectformat` 为 `blake3` 时，`--base` 的 prerequisite-patch-id 使用 BLAKE3 摘要（64 位十六进制），而不是 SHA-1 仓所用的 Git stable patch-id 组合器。
+
+format-patch signoff identity failures exit LBR-CLI-003.

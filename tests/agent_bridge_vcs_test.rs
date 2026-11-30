@@ -11,6 +11,8 @@
 //!
 //! Every test is `#[serial]`: `ChangeDirGuard` mutates the process cwd.
 
+#![recursion_limit = "256"]
+
 #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
 use std::path::PathBuf;
 use std::{fs, io::Write, path::Path};

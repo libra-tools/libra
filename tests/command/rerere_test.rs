@@ -569,3 +569,34 @@ fn rerere_remaining_lists_unresolved_and_clears_on_resolution() {
         out(&remaining3)
     );
 }
+
+#[test]
+fn rerere_remaining_lists_two_paths_and_clears_after_staging() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    fs::write(p.join("other.txt"), "base-other\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "other.txt"], p), "add other");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "other base", "--no-verify"], p),
+        "commit other",
+    );
+    fs::write(p.join("tracked.txt"), CONFLICT).unwrap();
+    fs::write(p.join("other.txt"), CONFLICT).unwrap();
+    assert_cli_success(&run_libra_command(&["rerere"], p), "record preimages");
+
+    let remaining = run_libra_command(&["rerere", "remaining"], p);
+    let text = out(&remaining);
+    assert!(text.contains("tracked.txt"), "E1 tracked: {text}");
+    assert!(text.contains("other.txt"), "E1 other: {text}");
+
+    fs::write(p.join("tracked.txt"), RESOLVED).unwrap();
+    fs::write(p.join("other.txt"), RESOLVED).unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt", "other.txt"], p),
+        "stage both",
+    );
+    assert_cli_success(&run_libra_command(&["rerere"], p), "record resolutions");
+    let cleared = run_libra_command(&["rerere", "remaining"], p);
+    assert!(!out(&cleared).contains("tracked.txt"), "{}", out(&cleared));
+    assert!(!out(&cleared).contains("other.txt"), "{}", out(&cleared));
+}
