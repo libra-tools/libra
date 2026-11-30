@@ -609,8 +609,10 @@ libra commit --no-agent-trailer -m "Keep association local"
 
 ### `--reset-author`
 
-When amending, reset the author to the current author identity and date instead
-of preserving the amended commit's original author. Current author identity/date
+`--amend --author=<ident>` replaces only the author name/email and preserves
+the amended commit's original author date and timezone unless `--date` is given.
+When amending, `--reset-author` instead resets the author to the current author
+identity and date. Current author identity/date
 honors `GIT_AUTHOR_*` and `--date` as described above. `--reset-author` is accepted
 only with `-C`, `-c`, or `--amend`, or while concluding a stopped cherry-pick; it
 cannot be combined with `--author`. During a stopped cherry-pick, a plain `commit`

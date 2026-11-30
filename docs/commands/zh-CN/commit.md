@@ -270,7 +270,7 @@ libra commit -c HEAD~1
 
 ### `--reset-author`
 
-amend 时把 author 重置为当前 author 身份与日期，而不是保留被 amend 提交的原 author。当前 author 身份/日期按上面的 `GIT_AUTHOR_*` 与 `--date` 规则解析。`--reset-author` 仅可与 `-C`、`-c`、`--amend` 或正在收尾的 cherry-pick 联用，且不能与 `--author` 同用。cherry-pick 冲突状态下普通 `commit`（含 `--no-edit`）会预填被拣选提交的消息。
+`--amend --author=<ident>` 只替换 author 的姓名/邮箱；未给 `--date` 时保留被 amend 提交的原 author 日期与时区。`--reset-author` 则把 author 重置为当前 author 身份与日期。当前 author 身份/日期按上面的 `GIT_AUTHOR_*` 与 `--date` 规则解析。`--reset-author` 仅可与 `-C`、`-c`、`--amend` 或正在收尾的 cherry-pick 联用，且不能与 `--author` 同用。cherry-pick 冲突状态下普通 `commit`（含 `--no-edit`）会预填被拣选提交的消息。
 
 ```bash
 libra commit --amend --reset-author --no-edit

@@ -42,7 +42,7 @@ journal 并同步目录；失败报告 partial，重试擦除可清理。CX-20 �
 - 兼容级别：`partial`。
 
 - 当前矩阵承诺常用 Git commit 子集已支持；`commit.status` 按严格 local→global→system 级联读取，未设置默认 true，`--status`/`--no-status` last-wins 并短路覆盖。`--date`、Git 身份/日期环境变量、cleanup、dry-run/porcelain、fixup/squash、消息复用、trailers、reset-author、编辑器/verbose、template 与 vault 签名配置也已补齐。新增语义必须同步矩阵、用户文档和测试。
-- `--amend` 作者归属与 Git 对齐：默认**保留**被修订提交的原作者（name/email/authored date），只有显式 `--reset-author`、`--author <AUTHOR>`、`--date` 或 `-C/-c` 来源作者才会改写对应 author 字段；committer 始终取当前身份。此前 `--amend` 会静默把作者改成当前身份、使 `--reset-author` 沦为空操作，已修正（见 `src/command/commit.rs` amend 分支）。
+- `--amend` 作者归属与 Git 对齐：默认**保留**被修订提交的原作者（name/email/authored date）；`--author <AUTHOR>` 只替换姓名/邮箱并保留原 author 日期与时区，只有显式 `--date`、`--reset-author` 或 `-C/-c` 来源作者才会改写对应 author 字段；committer 始终取当前身份。此前 `--amend` 会静默把作者改成当前身份、使 `--reset-author` 沦为空操作，已修正（见 `src/command/commit.rs` amend 分支）。
 - `--amend --no-edit` 的 clean amend 行为与 Git 对齐：即使 tree、父列表、作者和消息都未变化，也必须生成替换提交并刷新 committer date，避免脚本看到成功摘要但 `HEAD` 未改变。实现点是 `refresh_noop_amend_committer_timestamp`：当新提交除 committer timestamp 外会复用父提交内容，且新 timestamp 不大于父提交时，将 committer timestamp 推进到父提交之后。
 
 

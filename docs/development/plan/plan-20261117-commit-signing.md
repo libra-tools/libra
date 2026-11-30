@@ -3097,7 +3097,7 @@
 ### Task CS-18: 修复 `--amend --author` 保留原 author date（#768）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-29：`--amend --author` 仅替换身份并保留原 author 时间/时区，显式 `--date` 覆盖；`--reset-author` 取当前作者日期。`compat_commit_identity_date` 7/7 通过。C/D 外部门暂停。）
 **Description:** 按 t7501「amend commit to fix author」（`t/t7501-commit-basic-functionality.sh:420-433` @ `6de20f6092`）：`commit --amend --author=<ident>`（无 `--date`）只替换 author 姓名与邮箱，保留原 author 时间与时区；显式 `--date` 时用该日期；`--reset-author` 仍取当前作者时间。已拆出 `CS-18b`、`CS-18a`（其后再拆出 `CS-18c`）。
 **Out of scope:** `--reset-author` 使用范围（由 `CS-18b` 承接）；`Author:`/`Date:` 输出（由 `CS-18a`、`CS-18c` 承接）。
 
@@ -3110,18 +3110,18 @@
 **夹具（FX-BASE 之外的差异化条件）:** 原提交 author 为 `O A <oa@example.com>`、时间为固定值且时区 `-0700`；committer 身份与时区（`+0200`）均不同；`GIT_AUTHOR_DATE` 与 `GIT_COMMITTER_DATE` 在 amend 时固定为另两个值，使「取 committer 时间」或「取当前时间」的错误实现可区分。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit --amend --no-edit --author="New <new@example.com>"` 的新提交 author 行等于 `author New <new@example.com> <原 author 时间戳> -0700`。
-- [ ] AC2：同一新提交的 committer 行时间等于 amend 时固定的 `GIT_COMMITTER_DATE`。
-- [ ] AC3：新、原两提交对象去掉 author 与 committer 两行后逐字节一致。
-- [ ] AC4：`--amend --no-edit --author="New <new@example.com>" --date="2005-04-07T22:13:13 +0200"` 的新提交 author 时间与时区为 `1112904793 +0200`。
-- [ ] AC5：`--amend --no-edit --reset-author` 的新提交 author 时间等于固定的 `GIT_AUTHOR_DATE`。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit --amend --no-edit --author="New <new@example.com>"` 的新提交 author 行等于 `author New <new@example.com> <原 author 时间戳> -0700`。
+- [x] AC2：同一新提交的 committer 行时间等于 amend 时固定的 `GIT_COMMITTER_DATE`。
+- [x] AC3：新、原两提交对象去掉 author 与 committer 两行后逐字节一致。
+- [x] AC4：`--amend --no-edit --author="New <new@example.com>" --date="2005-04-07T22:13:13 +0200"` 的新提交 author 时间与时区为 `1112904793 +0200`。
+- [x] AC5：`--amend --no-edit --reset-author` 的新提交 author 时间等于固定的 `GIT_AUTHOR_DATE`。
+- [x] 文档门（ER-06/ER-06a，不计入 G-03）：仓库内 EN/zh-CN/开发文档、兼容矩阵与网站页面已同步。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=amend_author_preserves_author_date)'`（V-2；new；覆盖 AC1–AC5）
+- [x] V1 `source .env.test && cargo nextest run --test compat_commit_identity_date -E 'test(=amend_author_preserves_author_date)'`；2026-11-29 passed（覆盖 AC1–AC5）。
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
-- [ ] `source .env.test && cargo nextest run --test compat_commit_identity_date`（V-3 共享回归组）
+- [x] `source .env.test && cargo nextest run --test compat_commit_identity_date`；2026-11-29 passed（7/7）。
 
 **Full-suite trigger:** `none`（执行阶段只跑本卡 A 组 focused 与 Verification）
 **Dependencies:** `CS-17a`, `DEP-CS-07`

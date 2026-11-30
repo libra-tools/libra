@@ -1435,8 +1435,18 @@ async fn run_commit_with_index(
         // with `--reset-author` or supplies a new one with `--author`. Without this
         // the amended commit would silently adopt the current committer identity,
         // which makes `--reset-author` a no-op and diverges from Git.
-        let author = if args.reset_author || args.author.is_some() || reused_author_applied {
+        let author = if args.reset_author || reused_author_applied {
             author
+        } else if args.author.is_some() {
+            // `--amend --author` replaces only the identity; without an
+            // explicit `--date`, Git keeps the amended commit's author date
+            // and timezone.
+            let mut new_author = author;
+            if args.date.is_none() {
+                new_author.timestamp = parent_commit.author.timestamp;
+                new_author.timezone = parent_commit.author.timezone.clone();
+            }
+            new_author
         } else {
             let mut parent_author = parent_commit.author.clone();
             if let Some(date) = args.date.as_deref() {

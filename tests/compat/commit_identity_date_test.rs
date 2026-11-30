@@ -654,3 +654,95 @@ fn reset_author_requires_amend_or_reuse() {
         expected
     );
 }
+
+#[test]
+fn amend_author_preserves_author_date() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.success(&fixture.repo, &["config", "set", "user.name", "C O"]);
+    fixture.success(
+        &fixture.repo,
+        &["config", "set", "user.email", "co@example.com"],
+    );
+    fs::write(fixture.repo.join("a.txt"), "a\n").expect("write a");
+    fixture.success(&fixture.repo, &["add", "a.txt"]);
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--author=O A <oa@example.com>",
+            "--date=2010-01-02 03:04:05 -0700",
+            "-m",
+            "original",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("GIT_COMMITTER_DATE", "1600000000 +0200")],
+    );
+    let original = fixture.cat_file("HEAD");
+
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--author=New <new@example.com>",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("GIT_COMMITTER_DATE", "1700000000 +0200")],
+    );
+    let amended = fixture.cat_file("HEAD");
+    assert_eq!(
+        first_line_with(&amended, "author "),
+        "author New <new@example.com> 1262426645 -0700"
+    );
+    assert_eq!(
+        first_line_with(&amended, "committer "),
+        "committer C O <co@example.com> 1700000000 +0200"
+    );
+    let strip_identities = |object: &str| {
+        object
+            .lines()
+            .filter(|line| !line.starts_with("author ") && !line.starts_with("committer "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(strip_identities(&original), strip_identities(&amended));
+
+    fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--author=New <new@example.com>",
+            "--date=2005-04-07 22:13:13 +0200",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(first_line_with(&fixture.cat_file("HEAD"), "author ").ends_with(" 1112904793 +0200"));
+
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--reset-author",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[
+            ("GIT_AUTHOR_NAME", "Reset Name"),
+            ("GIT_AUTHOR_EMAIL", "reset@example.com"),
+            ("GIT_AUTHOR_DATE", "1710000000 +0300"),
+        ],
+    );
+    assert_eq!(
+        first_line_with(&fixture.cat_file("HEAD"), "author "),
+        "author Reset Name <reset@example.com> 1710000000 +0300"
+    );
+}
