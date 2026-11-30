@@ -1,66 +1,25 @@
 //! Internal layer for the Libra runtime.
 //!
-//! This module is the seam between the user-facing CLI commands (in `src/command`)
-//! and the persistent state held inside `.libra/`:
-//!
-//! - [`branch`] / [`tag`] / [`head`] / [`reflog`]: high-level wrappers around the SQLite
-//!   `reference` and `reflog` tables; they expose Git-shaped concepts (refs, HEAD,
-//!   reflog entries) without leaking sea-orm details to callers.
-//! - [`config`]: typed accessor for the `config` and `config_kv` tables, used by
-//!   `libra config` and by every subsystem that needs to read repo-local settings.
-//! - [`db`]: SQLite bootstrap, migration runner, and pooled connection accessor.
-//! - [`model`]: raw sea-orm `Entity`/`Model`/`ActiveModel` definitions. Other modules
-//!   in this layer wrap these so callers do not depend on sea-orm directly.
-//! - [`protocol`]: clients for Git's wire protocols (smart HTTP, ssh, local fs) plus
-//!   the LFS client. These are pluggable behind the `protocol::SmartProtocol` trait.
-//! - [`log`]: rendering of `git log`–style output and date/time parsing helpers.
-//! - [`ai`]: agent runtime and external-agent capture services.
-//! - [`vault`]: encrypted at-rest storage for credentials and provider secrets.
-//!
-//! Modules here may depend on `git-internal` and on each other but should *not* depend
-//! on `src/command/*` — that direction is the CLI dispatch boundary.
+//! Core repository, database, and metadata modules live in `crates/libra-core`
+//! (with SeaORM entities in `crates/libra-model`) and are transparently
+//! re-exported here alongside the root-owned `ai`, `protocol`, and `repo_hooks`
+//! modules.
 
-pub mod account;
+pub use libra_core::internal::{
+    account, alternates, auth, branch, change, config, config_file, config_ownership, db, deps,
+    dirty, head, layer, log, maintenance_lock, merge_base, metadata, model,
+    mutable_state_ownership, notes, object_format, obliteration, operation, pack_writer,
+    patch_mode, process_terminate, pseudo_ref, reflog, revision_ordinal, sequencer, shallow,
+    sparse, tag, tree_plumbing, upgrade, vault, workspace, worktree_io, worktree_scope,
+};
+
 pub mod ai;
-pub mod alternates;
-pub mod auth;
-pub mod branch;
-pub mod change;
-pub mod config;
-pub mod config_file;
-pub mod config_ownership;
-pub mod db;
-pub mod deps;
-pub mod dirty;
-pub mod head;
-pub mod layer;
-pub mod log;
-pub mod maintenance_lock;
-pub mod merge_base;
-pub mod metadata;
-pub use libra_model as model;
-pub mod mutable_state_ownership;
-pub mod notes;
-pub mod object_format;
-pub mod obliteration;
-pub mod operation;
-pub mod pack_writer;
-pub mod patch_mode;
-pub mod process_terminate;
 pub mod protocol;
-pub mod pseudo_ref;
-pub mod reflog;
 pub mod repo_hooks;
-pub mod revision_ordinal;
-pub mod sequencer;
-pub mod shallow;
+
 #[cfg(test)]
+#[path = "../../crates/libra-core/src/internal/source_scan.rs"]
 pub mod source_scan;
-pub mod sparse;
-pub mod tag;
-pub mod tree_plumbing;
-pub mod upgrade;
-pub mod vault;
-pub mod workspace;
-pub mod worktree_io;
-pub mod worktree_scope;
+
+#[cfg(test)]
+mod metadata_ai_tests;

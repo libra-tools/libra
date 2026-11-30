@@ -432,6 +432,7 @@ impl BisectState {
     /// `Ok(None)` when no row exists.
     /// The row of an EXPLICITLY resolved scope (§C.4.2) — the `ORIG_HEAD`
     /// projection of §C.5 reads it for the scope its caller resolved.
+    #[allow(dead_code)]
     pub(crate) async fn load_for_scope(
         scope: &crate::internal::worktree_scope::WorktreeScope,
     ) -> Result<Option<BisectState>, String> {
@@ -2671,6 +2672,7 @@ async fn count_commits_to_test(state: &BisectState) -> Result<usize, String> {
 
 /// `ORIG_HEAD` for an explicitly resolved scope — the §C.5 projection. `None`
 /// when that worktree has no bisect session; an unreadable row is an ERROR.
+#[allow(dead_code)]
 pub(crate) async fn orig_head_for_scope(
     scope: &crate::internal::worktree_scope::WorktreeScope,
 ) -> Result<Option<String>, String> {

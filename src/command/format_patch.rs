@@ -125,6 +125,10 @@ pub struct FormatPatchArgs {
     #[arg(short = 'o', long = "output-directory", value_name = "DIR")]
     pub output_directory: Option<String>,
 
+    /// Write all patches into a single FILE instead of individual files.
+    #[arg(long = "output", value_name = "FILE")]
+    pub output: Option<String>,
+
     /// Print all patches to stdout instead of individual files.
     #[arg(long = "stdout")]
     pub stdout: bool,
@@ -556,6 +560,20 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
         );
     }
 
+    if args.stdout && args.output.is_some() {
+        return Err(
+            CliError::fatal("options '--stdout' and '--output' cannot be used together")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+
+    if args.output.is_some() && args.output_directory.is_some() {
+        return Err(CliError::fatal(
+            "options '--output' and '--output-directory' cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+
     if args.stdout && args.output_directory.is_some() {
         return Err(CliError::fatal(
             "options '--stdout' and '--output-directory' cannot be used together",
@@ -805,6 +823,24 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
 
     // 7. Persist only after every message has rendered successfully. Each file
     // uses temp+rename atomicity; stdout uses the shared BrokenPipe policy.
+    if let Some(raw_output) = args.output.as_deref() {
+        write_single_output_file(raw_output, &rendered, total, start_num)?;
+        if output.is_json() {
+            let records: Vec<PatchRecord> = rendered
+                .into_iter()
+                .map(|patch| PatchRecord {
+                    number: patch.number,
+                    commit: patch.commit,
+                    subject: patch.subject,
+                    path: raw_output.to_string(),
+                })
+                .collect();
+            let envelope = FormatPatchOutput { patches: records };
+            crate::utils::output::emit_json_data("format-patch", &envelope, output)?;
+        }
+        return Ok(());
+    }
+
     let out_dir = resolve_output_dir(&args)?;
     let mut records = Vec::with_capacity(rendered.len());
     for patch in rendered {
@@ -948,6 +984,7 @@ async fn resolve_range_commits(args: &FormatPatchArgs) -> Result<Vec<Commit>, Cl
         return Ok(commits);
     }
 
+    let mut exclude_reachable: HashMap<ObjectHash, Commit> = HashMap::new();
     let excluded: HashSet<ObjectHash> = {
         let mut set = HashSet::new();
         for spec in &excludes {
@@ -960,14 +997,19 @@ async fn resolve_range_commits(args: &FormatPatchArgs) -> Result<Vec<Commit>, Cl
                         "failed to walk excluded commits from '{spec}': {error}"
                     ))
                 })?;
-            set.extend(ancestors.into_iter().map(|commit| commit.id));
+            for commit in ancestors {
+                set.insert(commit.id);
+                exclude_reachable.entry(commit.id).or_insert(commit);
+            }
         }
         set
     };
 
+    let mut include_reachable: HashSet<ObjectHash> = HashSet::new();
     let mut by_id: HashMap<ObjectHash, Commit> = HashMap::new();
     for spec in &includes {
         let tip = resolve_single_rev(spec).await?;
+        include_reachable.insert(tip);
         let reachable = log::get_reachable_commits(tip.to_string(), None)
             .await
             .map_err(|error| {
@@ -976,6 +1018,7 @@ async fn resolve_range_commits(args: &FormatPatchArgs) -> Result<Vec<Commit>, Cl
                 ))
             })?;
         for commit in reachable {
+            include_reachable.insert(commit.id);
             if excluded.contains(&commit.id) || commit.parent_commit_ids.len() > 1 {
                 continue;
             }
@@ -1033,23 +1076,17 @@ async fn resolve_range_commits(args: &FormatPatchArgs) -> Result<Vec<Commit>, Cl
         commits = commits.split_off(commits.len() - limit);
     }
 
-    if args.ignore_if_in_upstream && !excludes.is_empty() {
+    if args.ignore_if_in_upstream && !excludes.is_empty() && !commits.is_empty() {
+        // Git's `get_patch_ids` ("given a range a..b get all patch ids for b..a")
+        // hashes only commits reachable from the excluded side that are not
+        // reachable from the included side, so history at or before the merge
+        // base never suppresses re-introduced changes.
         let mut upstream_patch_ids = HashSet::new();
-        for spec in &excludes {
-            let tip = resolve_single_rev(spec).await?;
-            let reachable = log::get_reachable_commits(tip.to_string(), None)
-                .await
-                .map_err(|error| {
-                    FormatPatchError::InvalidTarget(format!(
-                        "failed to walk upstream commits from '{spec}': {error}"
-                    ))
-                })?;
-            for commit in reachable
-                .iter()
-                .filter(|commit| commit.parent_commit_ids.len() <= 1)
-            {
-                upstream_patch_ids.insert(git_patch_id_for_commit(commit).await?);
+        for commit in exclude_reachable.values() {
+            if include_reachable.contains(&commit.id) || commit.parent_commit_ids.len() > 1 {
+                continue;
             }
+            upstream_patch_ids.insert(git_patch_id_for_commit(commit).await?);
         }
         let mut retained = Vec::with_capacity(commits.len());
         for commit in commits {
@@ -2585,6 +2622,131 @@ fn resolve_output_dir(args: &FormatPatchArgs) -> Result<PathBuf, CliError> {
     }
 }
 
+/// Test failpoint: `LIBRA_TEST=1` plus
+/// `LIBRA_TEST_FORMAT_PATCH_FAIL_BEFORE_REPLACE=1` aborts `--output` after
+/// staging all bytes into the temporary file and before atomically replacing
+/// the destination. Debug builds only — a release binary has no path to it.
+#[cfg(debug_assertions)]
+fn format_patch_fail_before_replace_failpoint() -> bool {
+    std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_FORMAT_PATCH_FAIL_BEFORE_REPLACE")
+            .is_ok_and(|value| value == "1")
+}
+
+#[cfg(not(debug_assertions))]
+fn format_patch_fail_before_replace_failpoint() -> bool {
+    false
+}
+
+fn format_output_open_error(raw_output: &str, err: &std::io::Error) -> CliError {
+    let reason = match err.kind() {
+        std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
+        std::io::ErrorKind::IsADirectory => "Is a directory".to_string(),
+        std::io::ErrorKind::NotADirectory => "Not a directory".to_string(),
+        std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
+        _ => err.to_string(),
+    };
+    CliError::fatal(format!(
+        "could not open '{raw_output}' for writing: {reason}"
+    ))
+    .with_stable_code(StableErrorCode::IoWriteFailed)
+}
+
+/// Write the complete `--stdout` byte stream into a single `--output=<file>`
+/// destination via `StreamingAtomicFile`.
+///
+/// Unlike `-o`/`--output-directory`, `--output` never auto-creates missing
+/// parent directories; the parent is verified before staging. Any write,
+/// failpoint, or atomic-replace failure drops the staging `NamedTempFile` and
+/// leaves the original destination untouched.
+fn write_single_output_file(
+    raw_output: &str,
+    rendered: &[RenderedPatch],
+    total: usize,
+    start_num: usize,
+) -> Result<(), CliError> {
+    if raw_output.is_empty() {
+        return Err(
+            CliError::fatal("could not open '' for writing: No such file or directory")
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        );
+    }
+
+    let target_path = Path::new(raw_output);
+    let resolved_target = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| format_output_open_error(raw_output, &err))?
+            .join(target_path)
+    };
+    let parent = resolved_target.parent().ok_or_else(|| {
+        CliError::fatal(format!(
+            "could not open '{raw_output}' for writing: Is a directory"
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    match std::fs::metadata(parent) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(CliError::fatal(format!(
+                "could not open '{raw_output}' for writing: Not a directory"
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        Err(err) => return Err(format_output_open_error(raw_output, &err)),
+    }
+
+    let mut writer = crate::utils::atomic_stream::StreamingAtomicFile::new_in(
+        parent,
+        atomic_write::sync_data_enabled(),
+    )
+    .map_err(|err| format_output_open_error(raw_output, &err))?;
+
+    let mut staged_bytes: usize = 0;
+    for patch in rendered {
+        let bytes = patch.body.as_bytes();
+        writer.write_all(bytes).map_err(|err| {
+            CliError::fatal(format!("could not write '{raw_output}': {err}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        staged_bytes += bytes.len();
+        let is_last = total > 0 && patch.number >= start_num + total - 1;
+        if !is_last {
+            writer.write_all(b"\n").map_err(|err| {
+                CliError::fatal(format!("could not write '{raw_output}': {err}"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+            staged_bytes += 1;
+        }
+    }
+    writer.flush().map_err(|err| {
+        CliError::fatal(format!("could not write '{raw_output}': {err}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    if format_patch_fail_before_replace_failpoint() {
+        drop(writer);
+        return Err(CliError::fatal(format!(
+            "could not write '{raw_output}': LIBRA_TEST_FORMAT_PATCH_FAIL_BEFORE_REPLACE failpoint after staging {staged_bytes} bytes"
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+
+    writer.persist(&resolved_target).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::IsADirectory || resolved_target.is_dir() {
+            CliError::fatal(format!(
+                "could not open '{raw_output}' for writing: Is a directory"
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        } else {
+            format_output_open_error(raw_output, &err)
+        }
+    })?;
+
+    Ok(())
+}
+
 /// Write `body` to a patch file (suffix from `--suffix`, default `.patch`;
 /// bare sequence number under `--numbered-files`) or stdout when `--stdout`
 /// is set.
@@ -2895,6 +3057,7 @@ async fn resolve_format_config(args: &mut FormatPatchArgs) -> Result<(), FormatP
         );
     }
     if !args.stdout
+        && args.output.is_none()
         && args.output_directory.is_none()
         && let Some(directory) = read_format_config("format.outputDirectory").await?
     {

@@ -59,9 +59,10 @@ pub(crate) mod history_config;
 pub mod hooks;
 pub mod hydrate;
 pub mod index_pack;
-mod index_pack_support;
-mod index_pack_v1;
-pub mod index_pack_v2;
+pub use libra_core::internal::index_pack::v2 as index_pack_v2;
+pub(crate) use libra_core::internal::index_pack::{
+    support as index_pack_support, v1 as index_pack_v1,
+};
 pub mod init;
 pub mod init_conversion;
 pub mod layer;
@@ -147,7 +148,7 @@ pub mod worktree;
 
 pub mod stash;
 pub mod status;
-pub mod status_io_worker;
+pub use libra_core::internal::status_io_worker;
 pub(crate) mod status_probe;
 pub(crate) mod status_untracked;
 pub(crate) mod status_untracked_paths;
@@ -174,7 +175,7 @@ use rpassword::read_password;
 use crate::{
     internal::protocol::https_client::BasicAuth,
     utils,
-    utils::{client_storage::ClientStorage, error::emit_warning, util},
+    utils::{error::emit_warning, util},
 };
 
 // impl load for all objects
@@ -247,102 +248,57 @@ pub(crate) fn require_registered_worktree_scope(
     }
 }
 
+struct RootLazyFetchPort;
+
+impl libra_core::internal::object_io::CoreLazyFetchPort for RootLazyFetchPort {
+    fn lazy_fetch_missing_object(&self, hash: &ObjectHash) -> Option<Vec<u8>> {
+        let hash = *hash;
+        let fetched = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()?;
+                    runtime
+                        .block_on(crate::command::fetch::lazy_fetch_object(&hash))
+                        .ok()
+                })
+                .join()
+                .ok()
+                .flatten()
+        })?;
+        if !fetched {
+            return None;
+        }
+        let storage = util::try_objects_storage().ok()?;
+        storage.get(&hash).ok()
+    }
+}
+
+static ROOT_LAZY_FETCH_PORT: RootLazyFetchPort = RootLazyFetchPort;
+
+pub(crate) fn ensure_lazy_fetch_port_registered() {
+    libra_core::internal::object_io::register_lazy_fetch_port(&ROOT_LAZY_FETCH_PORT);
+}
+
 pub fn load_object<T>(hash: &ObjectHash) -> Result<T, GitError>
 where
     T: ObjectTrait,
 {
-    // Apply any `refs/replace/<oid>` substitution before reading, so `log`,
-    // `show`, `rev-parse` peeling, etc. transparently see the replacement.
-    // Cheap no-op when no replacements exist.
-    let hash = replace::resolve(*hash);
-    let storage = util::try_objects_storage().map_err(GitError::IOError)?;
-    let data = match storage.get(&hash) {
-        Ok(data) => data,
-        Err(error) => match lazy_fetch_missing_object(&hash) {
-            Some(data) => data,
-            None => return Err(error),
-        },
-    };
-    T::from_bytes(&data.to_vec(), hash)
+    ensure_lazy_fetch_port_registered();
+    libra_core::internal::object_io::load_object(hash)
 }
 
-/// Promisor lazy fetch: when `extensions.partialClone` names a remote and the
-/// object is missing locally, fetch that single object and persist it.
-///
-/// `load_object` is synchronous, so the async fetch runs on a dedicated
-/// runtime thread. Under `LIBRA_TEST=1` the seam line
-/// `libra-test: lazy-fetch want=<n>` is written to stderr.
-/// Try the promisor lazy fetch for `hash`; returns `true` when it landed.
 pub(crate) fn try_lazy_fetch_object(hash: &ObjectHash) -> bool {
-    lazy_fetch_missing_object(hash).is_some()
+    ensure_lazy_fetch_port_registered();
+    libra_core::internal::object_io::try_lazy_fetch_object(hash)
 }
 
-fn lazy_fetch_missing_object(hash: &ObjectHash) -> Option<Vec<u8>> {
-    if matches!(
-        crate::utils::read_policy::read_policy(),
-        crate::utils::read_policy::ReadPolicy::LocalOnly
-    ) {
-        return None;
-    }
-    let hash = *hash;
-    let fetched = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                runtime
-                    .block_on(crate::command::fetch::lazy_fetch_object(&hash))
-                    .ok()
-            })
-            .join()
-            .ok()
-            .flatten()
-    })?;
-    if !fetched {
-        return None;
-    }
-    // The batch size seam lives in `fetch::lazy_fetch_objects`.
-    let storage = util::try_objects_storage().ok()?;
-    storage.get(&hash).ok()
-}
-
-/// RAW load: NO `refs/replace` substitution (plan-20260714 §C.4.1.1 process
-/// cache rules — the GC/repack reachability walk must traverse the ORIGINAL
-/// graph byte-for-byte; resolving replacements would leave the replaced
-/// object's own tree/parents unrooted and expose a corrupt history the
-/// moment the replace ref is deleted).
-pub fn load_object_raw<T>(hash: &ObjectHash) -> Result<T, GitError>
-where
-    T: ObjectTrait,
-{
-    let storage = util::try_objects_storage().map_err(GitError::IOError)?;
-    let data = storage.get(hash)?;
-    T::from_bytes(&data.to_vec(), *hash)
-}
-
-// impl save for all objects
-pub fn save_object<T>(object: &T, obj_id: &ObjectHash) -> Result<(), GitError>
-where
-    T: ObjectTrait,
-{
-    let storage = util::objects_storage()?;
-    save_object_to_storage(&storage, object, obj_id)
-}
-
-pub fn save_object_to_storage<T>(
-    storage: &ClientStorage,
-    object: &T,
-    obj_id: &ObjectHash,
-) -> Result<(), GitError>
-where
-    T: ObjectTrait,
-{
-    let data = object.to_data()?;
-    storage.put(obj_id, &data, object.get_type())?;
-    Ok(())
-}
+pub(crate) use libra_core::internal::object_io::verified_index_entry;
+pub use libra_core::internal::object_io::{
+    get_target_commit, load_object_raw, save_object, save_object_to_storage,
+};
 
 /// Ask for username and password (CLI interaction)
 fn ask_username_password() -> (String, String) {
@@ -903,82 +859,7 @@ pub(crate) fn read_symlink_blob_bytes(path: &Path) -> io::Result<Vec<u8>> {
     Ok(symlink_target_blob_bytes(&fs::read_link(path)?))
 }
 
-/// Build an index entry whose recorded stat PROVABLY describes the hashed
-/// content. The caller stats the file BEFORE reading/hashing it; this
-/// helper re-stats after (via `new_from_file`) and, when the two disagree
-/// — the racy window where an edit landed between the content read and
-/// the stat — zeroes the volatile stat fields so every later `status`
-/// content-compares the entry instead of trusting a post-edit stat paired
-/// with a pre-edit hash. The index writers previously statted only AFTER
-/// hashing, which produced exactly that poisoned pairing (2026-08-06
-/// R0-8 review: plain status hid a concurrently-edited file, and a
-/// non-`-a` commit would have built a stale tree from it).
-pub(crate) fn verified_index_entry(
-    name: &Path,
-    hash: ObjectHash,
-    workdir: &Path,
-    pre_read: Option<&fs::Metadata>,
-) -> io::Result<git_internal::internal::index::IndexEntry> {
-    use git_internal::internal::index::Time;
-
-    let mut entry = git_internal::internal::index::IndexEntry::new_from_file(name, hash, workdir)?;
-    // No pre-read stat means no proof — smudge.
-    if !pre_read.is_some_and(|pre_read| entry_stat_matches_metadata(&entry, pre_read)) {
-        entry.ctime = Time::from_system_time(std::time::UNIX_EPOCH);
-        entry.mtime = Time::from_system_time(std::time::UNIX_EPOCH);
-        entry.dev = 0;
-        entry.ino = 0;
-        entry.uid = 0;
-        entry.gid = 0;
-    }
-    Ok(entry)
-}
-
-/// Whether an entry's volatile stat triple equals `metadata`'s. Adapts
-/// [`fs::Metadata`] into the shared [`crate::utils::stat_diff`] helper so a
-/// pairing this returns `true` for is exactly one status would trust.
-fn entry_stat_matches_metadata(
-    entry: &git_internal::internal::index::IndexEntry,
-    metadata: &fs::Metadata,
-) -> bool {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[cfg(unix)]
-    fn stat_times(metadata: &fs::Metadata) -> (SystemTime, SystemTime) {
-        use std::{os::unix::fs::MetadataExt, time::Duration};
-
-        fn at(seconds: i64, nanos: i64) -> SystemTime {
-            if seconds < 0 {
-                return UNIX_EPOCH;
-            }
-            let nanos = u32::try_from(nanos)
-                .ok()
-                .filter(|nanos| *nanos < 1_000_000_000)
-                .unwrap_or(0);
-            UNIX_EPOCH + Duration::new(seconds as u64, nanos)
-        }
-        (
-            at(metadata.ctime(), metadata.ctime_nsec()),
-            at(metadata.mtime(), metadata.mtime_nsec()),
-        )
-    }
-    #[cfg(not(unix))]
-    fn stat_times(metadata: &fs::Metadata) -> (SystemTime, SystemTime) {
-        (
-            metadata
-                .created()
-                .or_else(|_| metadata.modified())
-                .unwrap_or(UNIX_EPOCH),
-            metadata
-                .modified()
-                .or_else(|_| metadata.created())
-                .unwrap_or(UNIX_EPOCH),
-        )
-    }
-
-    let (ctime, mtime) = stat_times(metadata);
-    crate::utils::stat_diff::entry_stat_matches(entry, ctime, mtime, metadata.len())
-}
+// `verified_index_entry` is re-exported from `libra_core::internal::object_io` above.
 
 #[cfg(unix)]
 pub fn symlink_target_blob_bytes(target: &Path) -> Vec<u8> {
@@ -1074,14 +955,7 @@ fn stream_file_blob_hash(path: impl AsRef<Path>) -> io::Result<ObjectHash> {
         .map_err(io::Error::other)
 }
 
-/// Get the commit hash from branch name or commit hash, support remote branch
-pub async fn get_target_commit(
-    branch_or_commit: &str,
-) -> Result<ObjectHash, Box<dyn std::error::Error>> {
-    util::get_commit_base(branch_or_commit)
-        .await
-        .map_err(|e| e.into())
-}
+// `get_target_commit` is re-exported from `libra_core::internal::object_io` above.
 
 #[cfg(test)]
 mod tests {

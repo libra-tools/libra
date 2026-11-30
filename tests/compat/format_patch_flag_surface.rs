@@ -38,6 +38,7 @@ fn format_patch_help_lists_expected_flags() {
     // Flags that MUST appear in --help
     for flag in [
         "--output-directory",
+        "--output",
         "-1",
         "--root",
         "--stdout",

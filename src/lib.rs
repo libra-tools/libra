@@ -33,6 +33,7 @@ pub mod lfs_structs;
 pub mod storage;
 pub mod utils;
 
+pub use libra_core::{cli_error, info_println};
 pub use utils::error::{CliError, CliErrorKind, CliResult};
 
 /// Execute a Libra command synchronously.

@@ -253,59 +253,7 @@ declare_status_warning_enum! {
 // Changes
 // ---------------------------------------------------------------------------
 
-/// path: to workdir
-#[derive(Debug, Default, Clone)]
-pub struct Changes {
-    pub new: Vec<PathBuf>,
-    pub modified: Vec<PathBuf>,
-    pub deleted: Vec<PathBuf>,
-    /// Detected renames: (source_path, target_path) pairs.
-    pub renamed: Vec<(PathBuf, PathBuf)>,
-}
-
-impl Changes {
-    pub fn is_empty(&self) -> bool {
-        self.new.is_empty()
-            && self.modified.is_empty()
-            && self.deleted.is_empty()
-            && self.renamed.is_empty()
-    }
-
-    /// to relative path(to cur_dir)
-    pub fn to_relative(&self) -> Changes {
-        let mut change = self.clone();
-        [&mut change.new, &mut change.modified, &mut change.deleted]
-            .into_iter()
-            .for_each(|paths| {
-                *paths = paths.iter().map(util::workdir_to_current).collect();
-            });
-        change.renamed = change
-            .renamed
-            .into_iter()
-            .map(|(old, new)| {
-                (
-                    util::workdir_to_current(&old),
-                    util::workdir_to_current(&new),
-                )
-            })
-            .collect();
-        change
-    }
-    pub fn polymerization(&self) -> Vec<PathBuf> {
-        let mut poly = self.new.clone();
-        poly.extend(self.modified.clone());
-        poly.extend(self.deleted.clone());
-        poly.extend(self.renamed.iter().map(|(_, new)| new.clone()));
-        poly
-    }
-
-    pub fn extend(&mut self, other: Changes) {
-        self.new.extend(other.new);
-        self.modified.extend(other.modified);
-        self.deleted.extend(other.deleted);
-        self.renamed.extend(other.renamed);
-    }
-}
+pub use libra_core::internal::status_types::Changes;
 
 // ---------------------------------------------------------------------------
 // StatusError + CliError mapping
@@ -1475,184 +1423,16 @@ fn changes_to_be_staged_split_force_with_index(
     Ok((visible, ignored))
 }
 
-/// A worktree entry's identity, metadata and content observed during status
-/// scanning.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WorktreeStamp {
-    pub identity: crate::utils::beneath::EntryIdentity,
-    pub stat: crate::utils::beneath::RawLstat,
-    /// The content digest in the write-fence row format, or `None` when the
-    /// path carries no content (a directory) or its content could not be read
-    /// within the fence's bounds.
-    pub digest: Option<String>,
-    /// The bytes the content digest covers, for the fence's byte budget.
-    pub bytes: u64,
-}
-
-/// What the status scan observed for one path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ObservedPath {
-    /// The path does not exist at the scan.
-    Absent,
-    /// The path was read, with its identity, metadata and content digest.
-    Observed(WorktreeStamp),
-    /// The path changed while the scan read it, so the scan cannot describe
-    /// it. The observation is never repaired afterwards.
-    Unstable,
-}
-
-/// Per-path observation of one status scan.
-pub(crate) type WorktreeStamps = HashMap<PathBuf, ObservedPath>;
+#[cfg(test)]
+use libra_core::internal::status_types::worktree_content_digest;
+pub(crate) use libra_core::internal::status_types::{
+    ObservedPath, WorktreeStamp, WorktreeStamps, capture_worktree_entry, capture_worktree_stamp,
+};
 
 /// A fence covers at most 32 MiB of changed content. Status may capture the
 /// same path at admission, during classification, and after classification,
 /// so allow at most three times that amount of bounded capture work.
 const STATUS_CHANGED_CAPTURE_BUDGET: u64 = 96 * 1024 * 1024;
-
-/// The digest of one worktree path in the write-fence row format.
-///
-/// The bridge's write fence uses the same format, so a fence built from a
-/// status observation and a fence recomputed from the current worktree are
-/// directly comparable.
-pub(crate) fn worktree_content_digest(
-    root: &std::fs::File,
-    relative: &Path,
-    remaining: &mut u64,
-) -> io::Result<(String, u64)> {
-    use std::io::Read;
-    const MAX_BYTES: u64 = 16 * 1024 * 1024;
-    let metadata = match crate::utils::beneath::lstat_beneath(root, relative) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(("missing".into(), 0)),
-        Err(error) => return Err(error),
-    };
-    let mode = metadata.mode;
-    if metadata.is_symlink {
-        let (target, first_read) =
-            crate::utils::beneath::read_symlink_beneath_counted(root, relative);
-        // The bytes that were read are charged on every outcome, also when
-        // the read exceeded the budget: an unbounded read must not be free.
-        // The write-side recheck reads the target twice (before and after the
-        // identity checks) and charges both reads, so the status capture
-        // charges the same amount: a fence the status publishes must be
-        // consumable by the write that recomputes it.
-        // A successful read is charged twice, matching the write-side recheck
-        // that reads the link before and after its identity checks. A failed
-        // read charges only what it actually read.
-        let read = if target.is_ok() {
-            first_read.saturating_mul(2)
-        } else {
-            first_read
-        };
-        let over_budget = read > *remaining;
-        *remaining = remaining.saturating_sub(read);
-        if over_budget {
-            return Err(io::Error::other("worktree content budget exceeded"));
-        }
-        let target = target?;
-        return Ok((format!("symlink:{mode}:{}", sha256_hex(&target)), read));
-    }
-    if !metadata.is_file || metadata.len > MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unsupported or oversized worktree path",
-        ));
-    }
-    let file = crate::utils::beneath::open_file_beneath_nonblocking(root, relative)?;
-    let available = MAX_BYTES.min(*remaining);
-    let mut bytes = Vec::new();
-    let read_result = (&file).take(available + 1).read_to_end(&mut bytes);
-    // The bytes that were read are charged on every outcome, also when the
-    // read exceeded the budget or failed after a partial read.
-    *remaining = remaining.saturating_sub(bytes.len() as u64);
-    read_result.map_err(|error| io::Error::other(error.to_string()))?;
-    if bytes.len() as u64 > available {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "oversized worktree path",
-        ));
-    }
-    Ok((
-        format!("file:{mode}:{}", sha256_hex(&bytes)),
-        bytes.len() as u64,
-    ))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(bytes))
-}
-
-/// Capture one entry without following links, and verify its identity did not
-/// change while the metadata was read.
-pub(crate) fn capture_worktree_stamp(
-    root: &std::fs::File,
-    path: &Path,
-    remaining: &mut u64,
-) -> io::Result<Option<WorktreeStamp>> {
-    #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-    if forced_path_matches(&FORCED_CAPTURE_FAILURE, path) {
-        return Err(io::Error::other("injected capture failure"));
-    }
-    let Some((identity, stat)) = capture_worktree_entry(root, path)? else {
-        return Ok(None);
-    };
-    let mut bytes = 0u64;
-    let digest = if stat.is_dir {
-        None
-    } else {
-        match worktree_content_digest(root, path, remaining) {
-            Ok((digest, charged)) => {
-                bytes = charged;
-                Some(digest)
-            }
-            // A path whose content is outside the fence's bounds does not
-            // become a fence row; the observation is simply not fenceable.
-            Err(_) => None,
-        }
-    };
-    Ok(Some(WorktreeStamp {
-        identity,
-        stat,
-        digest,
-        bytes,
-    }))
-}
-
-/// Capture one entry's identity and metadata without reading its content.
-pub(crate) fn capture_worktree_entry(
-    root: &std::fs::File,
-    path: &Path,
-) -> io::Result<
-    Option<(
-        crate::utils::beneath::EntryIdentity,
-        crate::utils::beneath::RawLstat,
-    )>,
-> {
-    #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-    if forced_path_matches(&FORCED_ENTRY_FAILURE, path) {
-        return Err(io::Error::other("injected metadata capture failure"));
-    }
-    // The seam makes the path vanish between the two identity reads.
-    #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-    if forced_path_matches(&FORCED_VANISHING_PATH, path) {
-        return Ok(None);
-    }
-    let identity_before = match crate::utils::beneath::entry_identity_beneath(root, path) {
-        Ok(identity) => identity,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let stat = crate::utils::beneath::lstat_beneath(root, path)?;
-    let identity_after = crate::utils::beneath::entry_identity_beneath(root, path)?;
-    if identity_before != identity_after {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "worktree entry changed while status captured its identity",
-        ));
-    }
-    Ok(Some((identity_before, stat)))
-}
 
 /// Capture the observation of one changed path: its identity, metadata and
 /// content digest, all taken while the scan classified it.
@@ -1673,7 +1453,7 @@ fn capture_changed_stamp(
     // The recapture seam fires on the tracked or untracked capture, so the
     // staged capture of the same path still succeeds.
     #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-    if forced_path_matches(&FORCED_RECAPTURE_FAILURE, path) {
+    if libra_core::internal::bridge_test_seams::take_forced_recapture_failure(path) {
         stamps.insert(path.to_path_buf(), ObservedPath::Unstable);
         return None;
     }
@@ -1748,228 +1528,19 @@ fn verify_changed_stamp(
     }
 }
 
-/// Test seam: rewrite a path between the classification read and the
-/// verification of its observation.
-///
-/// The seam exists so a test can prove that a path which changed while the
-/// scan classified it cannot enter the fence. It is not used by the protocol.
+use libra_core::internal::bridge_test_seams::{
+    recreate_staged_absence_before_untracked_walk, remove_after_staged_capture,
+    rewrite_after_second_classification_hash, rewrite_in_classification_window,
+};
 #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static CLASSIFICATION_WINDOW_REWRITE: std::sync::Mutex<Option<PathBuf>> =
-    std::sync::Mutex::new(None);
-
-/// Test seam: rewrite a path between the classification read and the
-/// verification of its observation.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_classification_window_rewrite_for_test(path: Option<PathBuf>) {
-    *CLASSIFICATION_WINDOW_REWRITE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: replace a path with a directory between the classification read
-/// and the verification.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static CLASSIFICATION_WINDOW_DIRECTORY: std::sync::Mutex<Option<PathBuf>> =
-    std::sync::Mutex::new(None);
-
-/// Test seam: replace a path with a directory between the classification read
-/// and the verification.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_classification_window_directory_for_test(path: Option<PathBuf>) {
-    *CLASSIFICATION_WINDOW_DIRECTORY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Rewrite a path between the classification read and the verification.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-fn rewrite_in_classification_window() {
-    if let Some(path) = CLASSIFICATION_WINDOW_DIRECTORY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    {
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::create_dir_all(&path);
-    }
-    let Some(path) = CLASSIFICATION_WINDOW_REWRITE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    else {
-        return;
-    };
-    let _ = std::fs::write(path, b"changed during the status scan\n");
-}
-
-#[cfg(not(all(feature = "test-bridge-hooks", debug_assertions)))]
-fn rewrite_in_classification_window() {}
-
-/// Whether a path-specific test seam names this path; a matching seam fires
-/// once and is cleared.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-fn forced_path_matches(seam: &std::sync::Mutex<Option<PathBuf>>, path: &Path) -> bool {
-    let mut guard = seam.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.as_deref() != Some(path) {
-        return false;
-    }
-    *guard = None;
-    true
-}
-
-/// Test seam: make the content capture of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCED_CAPTURE_FAILURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: make the content capture of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_forced_capture_failure_for_test(path: Option<PathBuf>) {
-    *FORCED_CAPTURE_FAILURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: make the capture of an already observed path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCED_RECAPTURE_FAILURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: make the capture of an already observed path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_forced_recapture_failure_for_test(path: Option<PathBuf>) {
-    *FORCED_RECAPTURE_FAILURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: make the metadata capture of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCED_ENTRY_FAILURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: make the metadata capture of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_forced_entry_failure_for_test(path: Option<PathBuf>) {
-    *FORCED_ENTRY_FAILURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: make the observation root unpinnable.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCE_OBSERVATION_ROOT_FAILURE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Test seam: make the observation root unpinnable.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_force_observation_root_failure_for_test(enabled: bool) {
-    FORCE_OBSERVATION_ROOT_FAILURE.store(enabled, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Test seam: make a path vanish while its identity is captured.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCED_VANISHING_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: make a path vanish while its identity is captured.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_forced_vanishing_path_for_test(path: Option<PathBuf>) {
-    *FORCED_VANISHING_PATH
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: make the worktree metadata read of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCED_WORKTREE_METADATA_FAILURE: std::sync::Mutex<Option<PathBuf>> =
-    std::sync::Mutex::new(None);
-
-/// Test seam: make the worktree metadata read of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_forced_worktree_metadata_failure_for_test(path: Option<PathBuf>) {
-    *FORCED_WORKTREE_METADATA_FAILURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: remove a path after the staged capture.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static REMOVE_AFTER_STAGED_CAPTURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: remove a path after the staged capture.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_remove_after_staged_capture_for_test(path: Option<PathBuf>) {
-    *REMOVE_AFTER_STAGED_CAPTURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-fn remove_after_staged_capture() {
-    let Some(path) = REMOVE_AFTER_STAGED_CAPTURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    else {
-        return;
-    };
-    let _ = std::fs::remove_file(path);
-}
-
-#[cfg(not(all(feature = "test-bridge-hooks", debug_assertions)))]
-fn remove_after_staged_capture() {}
-
-/// Test seam: rewrite a changed file after the second classification hash.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static CLASSIFICATION_DIGEST_WINDOW_REWRITE: std::sync::Mutex<Option<PathBuf>> =
-    std::sync::Mutex::new(None);
-
-/// Test seam: rewrite a changed file after the second classification hash.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_classification_digest_window_rewrite_for_test(path: Option<PathBuf>) {
-    *CLASSIFICATION_DIGEST_WINDOW_REWRITE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-fn rewrite_after_second_classification_hash() {
-    let Some(path) = CLASSIFICATION_DIGEST_WINDOW_REWRITE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    else {
-        return;
-    };
-    let _ = std::fs::write(path, b"changed after the second classification hash\\n");
-}
-
-#[cfg(not(all(feature = "test-bridge-hooks", debug_assertions)))]
-fn rewrite_after_second_classification_hash() {}
-
-/// Test seam: recreate a staged deletion before the untracked walk observes it.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static STAGED_ABSENCE_RECREATE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: recreate a staged deletion before the untracked walk observes it.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_staged_absence_recreate_for_test(path: Option<PathBuf>) {
-    *STAGED_ABSENCE_RECREATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-fn recreate_staged_absence_before_untracked_walk() {
-    let Some(path) = STAGED_ABSENCE_RECREATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    else {
-        return;
-    };
-    let _ = std::fs::write(path, b"recreated during status scan\n");
-}
-
-#[cfg(not(all(feature = "test-bridge-hooks", debug_assertions)))]
-fn recreate_staged_absence_before_untracked_walk() {}
+pub use libra_core::internal::bridge_test_seams::{
+    set_classification_digest_window_rewrite_for_test,
+    set_classification_window_directory_for_test, set_classification_window_rewrite_for_test,
+    set_force_observation_root_failure_for_test, set_forced_capture_failure_for_test,
+    set_forced_entry_failure_for_test, set_forced_recapture_failure_for_test,
+    set_forced_vanishing_path_for_test, set_forced_worktree_metadata_failure_for_test,
+    set_remove_after_staged_capture_for_test, set_staged_absence_recreate_for_test,
+};
 
 /// [`changes_to_be_staged_split_with_index`] with the metadata captured during
 /// that same scan. The bridge uses these stamps to reject a fence if a path
@@ -1987,7 +1558,7 @@ pub(crate) fn changes_to_be_staged_split_with_index_observation(
     // unobserved state, even if a later reopen happens to succeed.
     #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
     let forced_root_failure =
-        FORCE_OBSERVATION_ROOT_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst);
+        libra_core::internal::bridge_test_seams::take_force_observation_root_failure();
     #[cfg(not(all(feature = "test-bridge-hooks", debug_assertions)))]
     let forced_root_failure = false;
     let opened_root = if forced_root_failure {
@@ -2159,7 +1730,7 @@ fn changes_to_be_staged_split_with_index_inner(
         // The seam makes the metadata read fail for another reason than
         // absence.
         #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-        if forced_path_matches(&FORCED_WORKTREE_METADATA_FAILURE, file) {
+        if libra_core::internal::bridge_test_seams::take_forced_worktree_metadata_failure(file) {
             visible.deleted.push(file.clone());
             if let Some(stamps) = stamps.as_deref_mut() {
                 stamps.insert(file.clone(), ObservedPath::Unstable);

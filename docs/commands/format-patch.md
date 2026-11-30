@@ -41,8 +41,9 @@ body, and series metadata.
 | `[<revision>...]` | | One or more revisions: a single commit means `<commit>..HEAD`, `A..B` excludes `A`, `^<rev>` excludes everything reachable from `<rev>`, and multiple positive revisions are unioned | `HEAD` |
 | `-1` | `-1` | Generate only the named commit, or `HEAD` when no revision is given | false |
 | `--root` | | Include the root commit and all reachable non-merge ancestors | false |
-| `--output-directory <DIR>` | `-o` | Write patch files into `DIR` | current directory |
-| `--stdout` | | Print all patches to stdout. Cannot be combined with `-o`/`--output-directory` (either order is `LBR-CLI-002`); emits no `<stdout>` or other progress on stderr | false |
+| `--output-directory <DIR>` | `-o` | Write patch files into `DIR`. Cannot be combined with `--stdout` or `--output` (either order is `LBR-CLI-002`) | current directory |
+| `--output=<file>` | | Write all patches into a single file (byte-identical to `--stdout`, leaving stdout and stderr empty). Resolved relative to the current directory; never auto-creates missing parent directories and bypasses `format.outputDirectory`. Cannot be combined with `--stdout` or `-o`/`--output-directory` (either order is `LBR-CLI-002`); under `--json`, every `data.patches[].path` equals `<file>` | off |
+| `--stdout` | | Print all patches to stdout. Cannot be combined with `-o`/`--output-directory` or `--output` (either order is `LBR-CLI-002`); emits no `<stdout>` or other progress on stderr | false |
 | `--numbered` | `-n` | Add the `[PATCH n/m]` counter to commit patch Subject lines | auto (multi-patch or cover letter) |
 | `--no-numbered` | `-N` | Do not add `[PATCH n/m]` counters to commit patch or cover-letter Subject lines | off |
 | `--rfc[=<text>]` | | Prefix the subject with `RFC` (`[RFC PATCH]`); with a value, that text is used instead (`--rfc=WIP` → `[WIP PATCH]`). A value starting with `-` is moved after the subject prefix (`--rfc=-(WIP)` → `[PATCH (WIP)]`), and an empty value adds no marker. Repeated `--rfc` options use the last value. The value must be attached with `=` so a revision argument is never swallowed | off |
@@ -87,7 +88,7 @@ body, and series metadata.
 | `--full-diff` | | Accepted for Git compatibility. Libra accepts no `-- <path>` pathspec here, so without a pathspec the output is unchanged | false |
 | `--minimal` | | Request the smallest Myers edit script; Libra's default Myers backend already guarantees this, so output is equivalent to the default | false |
 | `--histogram` | | Generate text hunks with the Histogram diff algorithm | false |
-| `--ignore-if-in-upstream` | | Suppress commits whose stable patch-id already appears on the excluded side of the range | false |
+| `--ignore-if-in-upstream` | | Suppress commits whose stable patch-id already appears in the upstream set difference `b..a` (commits reachable from the excluded side and not reachable from the included side) | false |
 | `--src-prefix <PREFIX>` / `--dst-prefix <PREFIX>` | | Replace the default `a/` and `b/` diff path prefixes | `a/`, `b/` |
 | `-p`, `--no-stat` | | Suppress the diffstat summary | false |
 | `--keep-subject` | `-k` | Keep the commit subject byte-identical: no `[PATCH]` prefix and no `n/m` counter is added (Git's contract). Conflicts with explicit `-n`, non-empty `--rfc`, and `--subject-prefix` (including an empty prefix); a configured `format.subjectPrefix` does not conflict. Without it, a leading bracket group in the subject is stripped before the prefix is added | false |
@@ -104,7 +105,7 @@ body, and series metadata.
 When the corresponding CLI option is absent, `format.subjectPrefix`,
 `format.signOff`, `format.outputDirectory`, and `format.suffix` are read through
 the strict local → global → system config cascade. CLI values win, including
-`--no-signoff`; `--stdout` does not consult `format.outputDirectory`. Invalid
+`--no-signoff`; `--stdout` and `--output` do not consult `format.outputDirectory`. Invalid
 Git booleans and config read failures are reported instead of silently using a
 fallback.
 
@@ -237,9 +238,12 @@ stdout follows Libra's normal quiet BrokenPipe behavior.
 | Not in a Libra repository | `LBR-REPO-001` |
 | Unknown revision | `LBR-CLI-003` |
 | `-k` with `-n`, non-empty `--rfc`, or explicit `--subject-prefix` | `LBR-CLI-002` (exit 129; Git exits 128). The diagnostic names the options that cannot be used together; no patches are written |
+| `--output` with `--stdout`, or `--output` with `-o`/`--output-directory` | `LBR-CLI-002` (exit 129; Git exits 128). Rejected before opening or truncating any output file |
+| `--stdout` with `-o`/`--output-directory` | `LBR-CLI-002` (exit 129; Git exits 128). Rejected before writing any output |
 | `--base` is not an ancestor of the series | `LBR-CLI-003` (exit 128) |
 | `--base=auto` (unsupported) | `LBR-CLI-002` (exit 129) |
 | `--all` (unsupported) | `LBR-UNSUPPORTED-001` (exit 128) |
+| Cannot open or atomically replace `--output` target (missing parent directory or directory target) | `LBR-IO-002` (exit 128). Leaves existing targets untouched and removes temporary staging files |
 | Output file write failure | `LBR-IO-002` |
 | Output directory creation failure | `LBR-IO-002` |
 | Config read failure | `LBR-IO-001` |

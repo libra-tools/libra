@@ -9221,3 +9221,684 @@ fn fp09_stdout_stderr_empty() {
     assert_cli_success(&out, "--stdout");
     assert!(out.stderr.is_empty(), "stderr: {:?}", out.stderr);
 }
+
+// ---------------------------------------------------------------------------
+// issues/529 FP-08: --output=<file>
+// ---------------------------------------------------------------------------
+
+fn fp08_strip_cover_time_lines(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut stripped_from = false;
+    let mut stripped_date = false;
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        if !stripped_from && line.starts_with(b"From ") {
+            stripped_from = true;
+            continue;
+        }
+        if stripped_from && !stripped_date && line.starts_with(b"Date: ") {
+            stripped_date = true;
+            continue;
+        }
+        out.extend_from_slice(line);
+    }
+    assert!(
+        stripped_from && stripped_date,
+        "expected cover letter From and Date lines"
+    );
+    out
+}
+
+#[test]
+fn fp08_output_matches_stdout() {
+    let repo = repo_with_patch_subjects(&["1", "2", "3", "4"]);
+    let out_file = run_libra_command(&["format-patch", "-3", "--output=f", "HEAD"], repo.path());
+    assert_cli_success(&out_file, "-3 --output=f HEAD");
+    let out_stdout = run_libra_command(&["format-patch", "-3", "--stdout", "HEAD"], repo.path());
+    assert_cli_success(&out_stdout, "-3 --stdout HEAD");
+    let written = fs::read(repo.path().join("f")).expect("read --output file");
+    assert_eq!(written, out_stdout.stdout);
+}
+
+#[test]
+fn fp08_cover_output_matches_stdout() {
+    let repo = repo_with_patch_subjects(&["1", "2", "3", "4"]);
+    let out_file = run_libra_command(
+        &["format-patch", "--cover-letter", "-3", "--output=f", "HEAD"],
+        repo.path(),
+    );
+    assert_cli_success(&out_file, "--cover-letter -3 --output=f HEAD");
+    let out_stdout = run_libra_command(
+        &["format-patch", "--cover-letter", "-3", "--stdout", "HEAD"],
+        repo.path(),
+    );
+    assert_cli_success(&out_stdout, "--cover-letter -3 --stdout HEAD");
+    let written = fs::read(repo.path().join("f")).expect("read --output cover file");
+    assert_eq!(
+        fp08_strip_cover_time_lines(&written),
+        fp08_strip_cover_time_lines(&out_stdout.stdout)
+    );
+}
+
+#[test]
+fn fp08_output_stdout_empty() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let out = run_libra_command(&["format-patch", "-1", "--output=f"], repo.path());
+    assert_cli_success(&out, "-1 --output=f");
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {:?}",
+        out.stdout
+    );
+}
+
+#[test]
+fn fp08_output_stderr_empty() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let out = run_libra_command(&["format-patch", "-1", "--output=f"], repo.path());
+    assert_cli_success(&out, "-1 --output=f");
+    assert!(
+        out.stderr.is_empty(),
+        "expected empty stderr, got: {:?}",
+        out.stderr
+    );
+}
+
+#[test]
+fn fp08_output_skips_configured_dir() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let cfg = run_libra_command(
+        &["config", "set", "format.outputDirectory", "outdir"],
+        repo.path(),
+    );
+    assert_cli_success(&cfg, "set format.outputDirectory");
+    let out = run_libra_command(&["format-patch", "-1", "--output=f"], repo.path());
+    assert_cli_success(&out, "-1 --output=f with format.outputDirectory");
+    assert!(
+        !repo.path().join("outdir").exists(),
+        "configured outputDirectory must not be created when --output is used"
+    );
+}
+
+#[test]
+fn fp08_output_relative_to_cwd() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let sub = repo.path().join("sub");
+    fs::create_dir_all(&sub).expect("create sub/");
+    let out = run_libra_command(&["format-patch", "-1", "--output=f"], &sub);
+    assert_cli_success(&out, "-1 --output=f in sub/");
+    assert!(sub.join("f").is_file(), "expected sub/f to exist");
+}
+
+#[test]
+fn fp08_output_json_paths() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let out = run_libra_command(&["format-patch", "-2", "--output=f", "--json"], repo.path());
+    assert_cli_success(&out, "-2 --output=f --json");
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse format-patch --json output");
+    let patches = payload["data"]["patches"]
+        .as_array()
+        .expect("data.patches array");
+    assert_eq!(patches.len(), 2, "payload: {payload}");
+    assert!(
+        patches.iter().all(|patch| patch["path"] == "f"),
+        "all data.patches[].path must equal \"f\": {payload}"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum Fp08Fixture {
+    Absent,
+    SentinelFile,
+    SentinelFileAndDir,
+    SentinelDir,
+    FailBeforeReplace,
+}
+
+#[derive(Clone, Copy)]
+enum Fp08ErrorKind {
+    Usage,
+    Io,
+}
+
+fn assert_fp08_refusal(
+    argv: &[&str],
+    fixture: Fp08Fixture,
+    kind: Fp08ErrorKind,
+    gate: RefusalGate,
+    message: &str,
+) {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let expected_message = match fixture {
+        Fp08Fixture::Absent => message.to_string(),
+        Fp08Fixture::SentinelFile => {
+            fs::write(repo.path().join("f"), "sentinel").expect("seed sentinel f");
+            message.to_string()
+        }
+        Fp08Fixture::SentinelFileAndDir => {
+            fs::write(repo.path().join("f"), "sentinel").expect("seed sentinel f");
+            fs::create_dir_all(repo.path().join("d")).expect("seed sentinel d");
+            fs::write(repo.path().join("d/keep"), "sentinel").expect("seed d/keep");
+            message.to_string()
+        }
+        Fp08Fixture::SentinelDir => {
+            fs::create_dir_all(repo.path().join("f")).expect("seed sentinel-dir f");
+            fs::write(repo.path().join("f/keep"), "sentinel").expect("seed f/keep");
+            message.to_string()
+        }
+        Fp08Fixture::FailBeforeReplace => {
+            let stdout_probe = run_libra_command(&["format-patch", "-1", "--stdout"], repo.path());
+            assert_cli_success(&stdout_probe, "probe staged byte length");
+            let expected_len = stdout_probe.stdout.len();
+            fs::write(repo.path().join("f"), "sentinel").expect("seed sentinel f");
+            format!(
+                "could not write 'f': LIBRA_TEST_FORMAT_PATCH_FAIL_BEFORE_REPLACE failpoint after staging {expected_len} bytes"
+            )
+        }
+    };
+
+    let before = matches!(gate, RefusalGate::Files).then(|| format_patch_snapshot(repo.path()));
+    let mut args = argv.to_vec();
+    match gate {
+        RefusalGate::Json => args.push("--json"),
+        RefusalGate::Machine => args.push("--machine"),
+        _ => {}
+    }
+
+    let output = if matches!(fixture, Fp08Fixture::FailBeforeReplace) {
+        run_libra_command_with_env(
+            &args,
+            repo.path(),
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_FORMAT_PATCH_FAIL_BEFORE_REPLACE", "1"),
+            ],
+        )
+    } else {
+        run_libra_command(&args, repo.path())
+    };
+
+    let (expected_code, expected_category, expected_exit) = match kind {
+        Fp08ErrorKind::Usage => ("LBR-CLI-002", "cli", 129),
+        Fp08ErrorKind::Io => ("LBR-IO-002", "io", 128),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match gate {
+        RefusalGate::Message => assert_eq!(
+            stderr.lines().next(),
+            Some(format!("fatal: {expected_message}").as_str()),
+            "stderr: {stderr}"
+        ),
+        RefusalGate::Code => assert_eq!(
+            stderr.lines().nth(1),
+            Some(format!("Error-Code: {expected_code}").as_str()),
+            "stderr: {stderr}"
+        ),
+        RefusalGate::Exit => {
+            assert_eq!(output.status.code(), Some(expected_exit), "{stderr}");
+        }
+        RefusalGate::Stdout => assert!(
+            output.stdout.is_empty(),
+            "unexpected stdout: {:?}",
+            output.stdout
+        ),
+        RefusalGate::Files => {
+            let before = before.expect("captured snapshot");
+            let after = format_patch_snapshot(repo.path());
+            let changed: std::collections::BTreeSet<_> = before
+                .keys()
+                .chain(after.keys())
+                .filter(|path| before.get(*path) != after.get(*path))
+                .collect();
+            assert!(changed.is_empty(), "refusal changed paths: {changed:?}");
+            match fixture {
+                Fp08Fixture::SentinelDir => {
+                    assert!(repo.path().join("f").is_dir());
+                    assert_eq!(
+                        fs::read_to_string(repo.path().join("f/keep")).unwrap(),
+                        "sentinel"
+                    );
+                }
+                Fp08Fixture::SentinelFile | Fp08Fixture::FailBeforeReplace => {
+                    assert_eq!(
+                        fs::read_to_string(repo.path().join("f")).unwrap(),
+                        "sentinel"
+                    );
+                }
+                Fp08Fixture::SentinelFileAndDir => {
+                    assert_eq!(
+                        fs::read_to_string(repo.path().join("f")).unwrap(),
+                        "sentinel"
+                    );
+                    assert_eq!(
+                        fs::read_to_string(repo.path().join("d/keep")).unwrap(),
+                        "sentinel"
+                    );
+                }
+                Fp08Fixture::Absent => {}
+            }
+        }
+        RefusalGate::Json | RefusalGate::Machine => {
+            if matches!(gate, RefusalGate::Machine) {
+                assert_eq!(
+                    stderr.lines().count(),
+                    1,
+                    "machine error must be one JSON line: {stderr}"
+                );
+            }
+            let actual: serde_json::Value =
+                serde_json::from_slice(&output.stderr).expect("structured error");
+            assert_eq!(
+                actual,
+                serde_json::json!({
+                    "ok": false,
+                    "error_code": expected_code,
+                    "category": expected_category,
+                    "exit_code": expected_exit,
+                    "severity": "fatal",
+                    "message": expected_message,
+                })
+            );
+        }
+    }
+}
+
+macro_rules! fp08_refusal_gates {
+    ($fixture:expr, $kind:expr, $args:expr, $message:expr; $($name:ident => $gate:ident),+ $(,)?) => {
+        $(
+            #[test]
+            #[allow(non_snake_case)]
+            fn $name() {
+                assert_fp08_refusal($args, $fixture, $kind, RefusalGate::$gate, $message);
+            }
+        )+
+    };
+}
+
+fp08_refusal_gates!(
+    Fp08Fixture::Absent,
+    Fp08ErrorKind::Io,
+    &["format-patch", "--output=sub/f", "-1"],
+    "could not open 'sub/f' for writing: No such file or directory";
+    fp08_output_missing_parent__msg => Message,
+    fp08_output_missing_parent__code => Code,
+    fp08_output_missing_parent__exit => Exit,
+    fp08_output_missing_parent__stdout => Stdout,
+    fp08_output_missing_parent__fs => Files,
+    fp08_output_missing_parent__json => Json,
+    fp08_output_missing_parent__machine => Machine,
+);
+
+fp08_refusal_gates!(
+    Fp08Fixture::Absent,
+    Fp08ErrorKind::Usage,
+    &["format-patch", "--stdout", "--output=f", "-1"],
+    "options '--stdout' and '--output' cannot be used together";
+    fp08_stdout_then_output_absent__msg => Message,
+    fp08_stdout_then_output_absent__code => Code,
+    fp08_stdout_then_output_absent__exit => Exit,
+    fp08_stdout_then_output_absent__stdout => Stdout,
+    fp08_stdout_then_output_absent__fs => Files,
+    fp08_stdout_then_output_absent__json => Json,
+    fp08_stdout_then_output_absent__machine => Machine,
+);
+
+fp08_refusal_gates!(
+    Fp08Fixture::SentinelFile,
+    Fp08ErrorKind::Usage,
+    &["format-patch", "--stdout", "--output=f", "-1"],
+    "options '--stdout' and '--output' cannot be used together";
+    fp08_stdout_then_output_sentinel__msg => Message,
+    fp08_stdout_then_output_sentinel__code => Code,
+    fp08_stdout_then_output_sentinel__exit => Exit,
+    fp08_stdout_then_output_sentinel__stdout => Stdout,
+    fp08_stdout_then_output_sentinel__fs => Files,
+    fp08_stdout_then_output_sentinel__json => Json,
+    fp08_stdout_then_output_sentinel__machine => Machine,
+);
+
+fp08_refusal_gates!(
+    Fp08Fixture::Absent,
+    Fp08ErrorKind::Usage,
+    &["format-patch", "--output=f", "--stdout", "-1"],
+    "options '--stdout' and '--output' cannot be used together";
+    fp08_output_then_stdout_absent__msg => Message,
+    fp08_output_then_stdout_absent__code => Code,
+    fp08_output_then_stdout_absent__exit => Exit,
+    fp08_output_then_stdout_absent__stdout => Stdout,
+    fp08_output_then_stdout_absent__fs => Files,
+    fp08_output_then_stdout_absent__json => Json,
+    fp08_output_then_stdout_absent__machine => Machine,
+);
+
+fp08_refusal_gates!(
+    Fp08Fixture::SentinelFile,
+    Fp08ErrorKind::Usage,
+    &["format-patch", "--output=f", "--stdout", "-1"],
+    "options '--stdout' and '--output' cannot be used together";
+    fp08_output_then_stdout_sentinel__msg => Message,
+    fp08_output_then_stdout_sentinel__code => Code,
+    fp08_output_then_stdout_sentinel__exit => Exit,
+    fp08_output_then_stdout_sentinel__stdout => Stdout,
+    fp08_output_then_stdout_sentinel__fs => Files,
+    fp08_output_then_stdout_sentinel__json => Json,
+    fp08_output_then_stdout_sentinel__machine => Machine,
+);
+
+fp08_refusal_gates!(
+    Fp08Fixture::Absent,
+    Fp08ErrorKind::Usage,
+    &["format-patch", "--output=f", "-o", "d", "-1"],
+    "options '--output' and '--output-directory' cannot be used together";
+    fp08_output_then_dir_absent__msg => Message,
+    fp08_output_then_dir_absent__code => Code,
+    fp08_output_then_dir_absent__exit => Exit,
+    fp08_output_then_dir_absent__stdout => Stdout,
+    fp08_output_then_dir_absent__fs => Files,
+    fp08_output_then_dir_absent__json => Json,
+    fp08_output_then_dir_absent__machine => Machine,
+);
+
+fp08_refusal_gates!(
+    Fp08Fixture::SentinelFileAndDir,
+    Fp08ErrorKind::Usage,
+    &["format-patch", "--output=f", "-o", "d", "-1"],
+    "options '--output' and '--output-directory' cannot be used together";
+    fp08_output_then_dir_sentinel__msg => Message,
+    fp08_output_then_dir_sentinel__code => Code,
+    fp08_output_then_dir_sentinel__exit => Exit,
+    fp08_output_then_dir_sentinel__stdout => Stdout,
+    fp08_output_then_dir_sentinel__fs => Files,
+    fp08_output_then_dir_sentinel__json => Json,
+    fp08_output_then_dir_sentinel__machine => Machine,
+);
+
+fp08_refusal_gates!(
+    Fp08Fixture::Absent,
+    Fp08ErrorKind::Usage,
+    &["format-patch", "-o", "d", "--output=f", "-1"],
+    "options '--output' and '--output-directory' cannot be used together";
+    fp08_dir_then_output_absent__msg => Message,
+    fp08_dir_then_output_absent__code => Code,
+    fp08_dir_then_output_absent__exit => Exit,
+    fp08_dir_then_output_absent__stdout => Stdout,
+    fp08_dir_then_output_absent__fs => Files,
+    fp08_dir_then_output_absent__json => Json,
+    fp08_dir_then_output_absent__machine => Machine,
+);
+
+fp08_refusal_gates!(
+    Fp08Fixture::SentinelFileAndDir,
+    Fp08ErrorKind::Usage,
+    &["format-patch", "-o", "d", "--output=f", "-1"],
+    "options '--output' and '--output-directory' cannot be used together";
+    fp08_dir_then_output_sentinel__msg => Message,
+    fp08_dir_then_output_sentinel__code => Code,
+    fp08_dir_then_output_sentinel__exit => Exit,
+    fp08_dir_then_output_sentinel__stdout => Stdout,
+    fp08_dir_then_output_sentinel__fs => Files,
+    fp08_dir_then_output_sentinel__json => Json,
+    fp08_dir_then_output_sentinel__machine => Machine,
+);
+
+fp08_refusal_gates!(
+    Fp08Fixture::SentinelDir,
+    Fp08ErrorKind::Io,
+    &["format-patch", "--output=f", "-1"],
+    "could not open 'f' for writing: Is a directory";
+    fp08_output_replace_fails__msg => Message,
+    fp08_output_replace_fails__code => Code,
+    fp08_output_replace_fails__exit => Exit,
+    fp08_output_replace_fails__stdout => Stdout,
+    fp08_output_replace_fails__fs => Files,
+    fp08_output_replace_fails__json => Json,
+    fp08_output_replace_fails__machine => Machine,
+);
+
+fp08_refusal_gates!(
+    Fp08Fixture::FailBeforeReplace,
+    Fp08ErrorKind::Io,
+    &["format-patch", "--output=f", "-1"],
+    "";
+    fp08_output_fail_before_replace__msg => Message,
+    fp08_output_fail_before_replace__code => Code,
+    fp08_output_fail_before_replace__exit => Exit,
+    fp08_output_fail_before_replace__stdout => Stdout,
+    fp08_output_fail_before_replace__fs => Files,
+    fp08_output_fail_before_replace__json => Json,
+    fp08_output_fail_before_replace__machine => Machine,
+);
+
+// ---------------------------------------------------------------------------
+// plan-20261117-format-patch FPG-03: --ignore-if-in-upstream uses b..a set diff
+// ---------------------------------------------------------------------------
+
+/// FPG-03 (#882): `--ignore-if-in-upstream` computes upstream patch-ids only
+/// over `b..a` (commits reachable from the excluded side and not reachable from
+/// the included side), matching Git on t4014#4 (tags + chmod + apply --index),
+/// pre-merge-base revert/re-add, and all-unique ranges.
+#[test]
+fn ignore_if_in_upstream_tag_t4014_4() {
+    use std::process::Command;
+
+    fn run_vcs(root: &Path, libra: bool, args: &[&str]) -> std::process::Output {
+        let out = if libra {
+            run_libra_command(args, root)
+        } else {
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("HOME", root)
+                .output()
+                .expect("git")
+        };
+        assert!(
+            out.status.success(),
+            "vcs={} args={args:?} failed:\nstdout: {}\nstderr: {}",
+            if libra { "libra" } else { "git" },
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn init_vcs(root: &Path, libra: bool) {
+        if libra {
+            run_vcs(root, true, &["init", "."]);
+            run_vcs(root, true, &["config", "set", "user.name", "A U Thor"]);
+            run_vcs(
+                root,
+                true,
+                &["config", "set", "user.email", "author@example.com"],
+            );
+        } else {
+            run_vcs(root, false, &["init", "-q", "-b", "main", "."]);
+            run_vcs(root, false, &["config", "user.name", "A U Thor"]);
+            run_vcs(root, false, &["config", "user.email", "author@example.com"]);
+        }
+    }
+
+    fn subjects(bytes: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|line| line.starts_with("Subject: "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    // ---- AC1: t4014#4 setup with tags v2..v1, update-index --chmod=+x, apply --index ----
+    fn seed_t4014_4(root: &Path, libra: bool) {
+        init_vcs(root, libra);
+        let initial = (1..=10).map(|i| format!("{i}\n")).collect::<String>();
+        fs::write(root.join("file"), &initial).unwrap();
+        run_vcs(root, libra, &["add", "file"]);
+        run_vcs(root, libra, &["commit", "-m", "Initial"]);
+
+        run_vcs(root, libra, &["checkout", "-b", "side"]);
+        let side1 = ["1", "2", "5", "6", "A", "B", "C", "7", "8", "9", "10"]
+            .iter()
+            .map(|s| format!("{s}\n"))
+            .collect::<String>();
+        fs::write(root.join("file"), &side1).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join("file"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        run_vcs(root, libra, &["update-index", "--chmod=+x", "file"]);
+        run_vcs(root, libra, &["commit", "-m", "Side changes #1"]);
+
+        let side2 = format!("{side1}D\nE\nF\n");
+        fs::write(root.join("file"), &side2).unwrap();
+        run_vcs(root, libra, &["update-index", "file"]);
+        run_vcs(root, libra, &["commit", "-m", "Side changes #2"]);
+
+        let side3 = [
+            "5", "6", "1", "2", "3", "A", "4", "B", "C", "7", "8", "9", "10", "D", "E", "F",
+        ]
+        .iter()
+        .map(|s| format!("{s}\n"))
+        .collect::<String>();
+        fs::write(root.join("file"), &side3).unwrap();
+        run_vcs(root, libra, &["update-index", "file"]);
+        run_vcs(
+            root,
+            libra,
+            &[
+                "commit",
+                "-m",
+                r"Side changes #3 with \n backslash-n in it.",
+            ],
+        );
+
+        run_vcs(root, libra, &["checkout", "main"]);
+        let patch_out = run_vcs(root, libra, &["diff-tree", "-p", "side~2", "side~1"]);
+        let patch_path = root.join("side2.patch");
+        fs::write(&patch_path, &patch_out.stdout).unwrap();
+        run_vcs(root, libra, &["apply", "--index", "side2.patch"]);
+        fs::remove_file(&patch_path).unwrap();
+        run_vcs(root, libra, &["commit", "-m", "Main changes"]);
+
+        run_vcs(root, libra, &["tag", "v1", "side"]);
+        run_vcs(root, libra, &["tag", "v2", "main"]);
+    }
+
+    let libra_ac1 = tempdir().expect("libra ac1");
+    let git_ac1 = tempdir().expect("git ac1");
+    seed_t4014_4(libra_ac1.path(), true);
+    seed_t4014_4(git_ac1.path(), false);
+
+    let ac1_args = [
+        "format-patch",
+        "--ignore-if-in-upstream",
+        "--no-thread",
+        "--no-signature",
+        "--stdout",
+        "v2..v1",
+    ];
+    let libra_ac1_subjects = subjects(&run_vcs(libra_ac1.path(), true, &ac1_args).stdout);
+    let git_ac1_subjects = subjects(&run_vcs(git_ac1.path(), false, &ac1_args).stdout);
+    assert_eq!(libra_ac1_subjects, git_ac1_subjects);
+    assert_eq!(
+        libra_ac1_subjects,
+        vec![
+            "Subject: [PATCH 1/2] Side changes #1",
+            r"Subject: [PATCH 2/2] Side changes #3 with \n backslash-n in it.",
+        ]
+    );
+
+    // ---- AC3: pre-merge-base add X + revert X; topic re-adds X, dup, add Y; main adds dup-upstream ----
+    fn seed_ac3(root: &Path, libra: bool) {
+        init_vcs(root, libra);
+        fs::write(root.join("base.txt"), "base\n").unwrap();
+        run_vcs(root, libra, &["add", "base.txt"]);
+        run_vcs(root, libra, &["commit", "-m", "base"]);
+
+        fs::write(root.join("x.txt"), "feature X\n").unwrap();
+        run_vcs(root, libra, &["add", "x.txt"]);
+        run_vcs(root, libra, &["commit", "-m", "add X"]);
+
+        run_vcs(root, libra, &["rm", "x.txt"]);
+        run_vcs(root, libra, &["commit", "-m", "revert X"]);
+
+        run_vcs(root, libra, &["checkout", "-b", "topic"]);
+        fs::write(root.join("x.txt"), "feature X\n").unwrap();
+        run_vcs(root, libra, &["add", "x.txt"]);
+        run_vcs(root, libra, &["commit", "-m", "re-add X"]);
+
+        fs::write(root.join("dup.txt"), "shared change\n").unwrap();
+        run_vcs(root, libra, &["add", "dup.txt"]);
+        run_vcs(root, libra, &["commit", "-m", "dup"]);
+
+        fs::write(root.join("y.txt"), "feature Y\n").unwrap();
+        run_vcs(root, libra, &["add", "y.txt"]);
+        run_vcs(root, libra, &["commit", "-m", "add Y"]);
+
+        run_vcs(root, libra, &["checkout", "main"]);
+        fs::write(root.join("dup.txt"), "shared change\n").unwrap();
+        run_vcs(root, libra, &["add", "dup.txt"]);
+        run_vcs(root, libra, &["commit", "-m", "dup-upstream"]);
+    }
+
+    let libra_ac3 = tempdir().expect("libra ac3");
+    let git_ac3 = tempdir().expect("git ac3");
+    seed_ac3(libra_ac3.path(), true);
+    seed_ac3(git_ac3.path(), false);
+
+    let ac3_args = [
+        "format-patch",
+        "--ignore-if-in-upstream",
+        "--no-thread",
+        "--no-signature",
+        "--stdout",
+        "main..topic",
+    ];
+    let libra_ac3_subjects = subjects(&run_vcs(libra_ac3.path(), true, &ac3_args).stdout);
+    let git_ac3_subjects = subjects(&run_vcs(git_ac3.path(), false, &ac3_args).stdout);
+    assert_eq!(libra_ac3_subjects, git_ac3_subjects);
+    assert_eq!(
+        libra_ac3_subjects,
+        vec![
+            "Subject: [PATCH 1/2] re-add X",
+            "Subject: [PATCH 2/2] add Y",
+        ]
+    );
+
+    // ---- AC4: no tags, all commits unique -> outputs all commits ----
+    fn seed_ac4(root: &Path, libra: bool) {
+        init_vcs(root, libra);
+        fs::write(root.join("base.txt"), "base\n").unwrap();
+        run_vcs(root, libra, &["add", "base.txt"]);
+        run_vcs(root, libra, &["commit", "-m", "base"]);
+
+        run_vcs(root, libra, &["checkout", "-b", "topic"]);
+        fs::write(root.join("t1.txt"), "topic one\n").unwrap();
+        run_vcs(root, libra, &["add", "t1.txt"]);
+        run_vcs(root, libra, &["commit", "-m", "topic one"]);
+
+        fs::write(root.join("t2.txt"), "topic two\n").unwrap();
+        run_vcs(root, libra, &["add", "t2.txt"]);
+        run_vcs(root, libra, &["commit", "-m", "topic two"]);
+
+        run_vcs(root, libra, &["checkout", "main"]);
+        fs::write(root.join("u1.txt"), "upstream only\n").unwrap();
+        run_vcs(root, libra, &["add", "u1.txt"]);
+        run_vcs(root, libra, &["commit", "-m", "upstream only"]);
+    }
+
+    let libra_ac4 = tempdir().expect("libra ac4");
+    let git_ac4 = tempdir().expect("git ac4");
+    seed_ac4(libra_ac4.path(), true);
+    seed_ac4(git_ac4.path(), false);
+
+    let libra_ac4_subjects = subjects(&run_vcs(libra_ac4.path(), true, &ac3_args).stdout);
+    let git_ac4_subjects = subjects(&run_vcs(git_ac4.path(), false, &ac3_args).stdout);
+    assert_eq!(libra_ac4_subjects, git_ac4_subjects);
+    assert_eq!(
+        libra_ac4_subjects,
+        vec![
+            "Subject: [PATCH 1/2] topic one",
+            "Subject: [PATCH 2/2] topic two",
+        ]
+    );
+}

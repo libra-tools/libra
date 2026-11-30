@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs, io,
-    io::{BufRead, Read},
+    io::{BufRead, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -2169,6 +2169,627 @@ fn snapshot_revert_with_seam() -> Result<Option<Vec<u8>>, String> {
     crate::command::revert::snapshot_stopped_revert()
 }
 
+const SNAPSHOT_STREAM_BUF_SIZE: usize = 64 * 1024;
+
+#[derive(Debug)]
+enum StreamingWorktreeEntryKind {
+    Missing,
+    File {
+        backup_path: PathBuf,
+        #[cfg(unix)]
+        unix_mode: u32,
+    },
+    Symlink {
+        target: PathBuf,
+    },
+    Directory {
+        #[cfg(unix)]
+        unix_mode: u32,
+    },
+}
+
+#[derive(Debug)]
+struct StreamingWorktreeEntry {
+    path: PathBuf,
+    kind: StreamingWorktreeEntryKind,
+}
+
+#[derive(Debug, Clone)]
+struct RemovedDirectorySnapshot {
+    path: PathBuf,
+    #[cfg(unix)]
+    unix_mode: u32,
+}
+
+/// Pre-mutation streaming `0o700` worktree snapshot for `reset --hard`.
+///
+/// Captures the union of target-tree write paths and deletion paths (including
+/// any untracked blocking files, symlinks, or permissions sitting on target
+/// paths) before any mutation occurs, and records non-ignored empty directories
+/// removed during empty-directory cleanup so failure rollback restores them
+/// along with their Unix permissions. Dropping the snapshot cleans up its
+/// `0o700` temporary directory automatically.
+#[derive(Debug)]
+struct HardWorktreeSnapshot {
+    temp_dir: tempfile::TempDir,
+    next_backup_id: u64,
+    entries: Vec<StreamingWorktreeEntry>,
+    missing_ancestors: BTreeSet<PathBuf>,
+    removed_empty_dirs: Vec<RemovedDirectorySnapshot>,
+}
+
+impl HardWorktreeSnapshot {
+    fn new_temp_dir() -> Result<tempfile::TempDir, ResetError> {
+        let storage_path = util::try_get_storage_path(None).map_err(|source| {
+            if source.kind() == io::ErrorKind::NotFound {
+                ResetError::NotInRepo
+            } else {
+                ResetError::WorktreeRead(format!("failed to locate repository storage: {source}"))
+            }
+        })?;
+        let temp_dir = tempfile::Builder::new()
+            .prefix("reset-snapshot-")
+            .tempdir_in(&storage_path)
+            .map_err(|error| {
+                ResetError::WorktreeRestore(format!(
+                    "failed to create reset snapshot directory: {error}"
+                ))
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(temp_dir.path(), fs::Permissions::from_mode(0o700)).map_err(
+                |error| {
+                    ResetError::WorktreeRestore(format!(
+                        "failed to restrict reset snapshot directory permissions: {error}"
+                    ))
+                },
+            )?;
+        }
+        Ok(temp_dir)
+    }
+
+    fn capture(
+        target_commit_id: &ObjectHash,
+        previously_tracked_paths: &HashSet<PathBuf>,
+    ) -> Result<Self, ResetError> {
+        let commit: Commit = load_object(target_commit_id).map_err(|error| {
+            object_load_error("commit", target_commit_id.to_string(), error.to_string())
+        })?;
+        let tree: Tree = load_object(&commit.tree_id).map_err(|error| {
+            object_load_error("tree", commit.tree_id.to_string(), error.to_string())
+        })?;
+
+        let target_paths: Vec<PathBuf> = tree
+            .get_plain_items_with_mode()?
+            .into_iter()
+            .filter(|(_, _, mode)| *mode != TreeItemMode::Commit)
+            .map(|(path, _, _)| path)
+            .collect();
+        let target_path_set: HashSet<PathBuf> = target_paths.iter().cloned().collect();
+
+        let mut snapshot_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for path in previously_tracked_paths {
+            snapshot_paths.insert(path.clone());
+        }
+        for path in &target_paths {
+            snapshot_paths.insert(path.clone());
+        }
+
+        let workdir = util::working_dir();
+        let mut blocking_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut missing_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
+        for rel_path in &snapshot_paths {
+            let is_target_path = target_path_set.contains(rel_path);
+            let mut rel_cursor = PathBuf::new();
+            let component_count = rel_path.components().count();
+            for component in rel_path
+                .components()
+                .take(component_count.saturating_sub(1))
+            {
+                rel_cursor.push(component.as_os_str());
+                let full_cursor = workdir.join(&rel_cursor);
+                match fs::symlink_metadata(&full_cursor) {
+                    Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                        blocking_ancestors.insert(rel_cursor.clone());
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        if is_target_path {
+                            missing_ancestors.insert(rel_cursor.clone());
+                        }
+                    }
+                    Err(error) => {
+                        return Err(ResetError::WorktreeRead(format!(
+                            "failed to inspect ancestor {}: {error}",
+                            rel_cursor.display()
+                        )));
+                    }
+                }
+            }
+        }
+        snapshot_paths.extend(blocking_ancestors);
+
+        let mut snapshot = Self {
+            temp_dir: Self::new_temp_dir()?,
+            next_backup_id: 0,
+            entries: Vec::with_capacity(snapshot_paths.len()),
+            missing_ancestors,
+            removed_empty_dirs: Vec::new(),
+        };
+
+        for rel_path in snapshot_paths {
+            let entry = snapshot.capture_entry(&workdir, &rel_path)?;
+            snapshot.entries.push(entry);
+        }
+
+        Ok(snapshot)
+    }
+
+    fn capture_entry(
+        &mut self,
+        workdir: &Path,
+        rel_path: &Path,
+    ) -> Result<StreamingWorktreeEntry, ResetError> {
+        if relative_blocking_ancestor(workdir, rel_path)?.is_some() {
+            return Ok(StreamingWorktreeEntry {
+                path: rel_path.to_path_buf(),
+                kind: StreamingWorktreeEntryKind::Missing,
+            });
+        }
+        let full_path = workdir.join(rel_path);
+        let metadata = match fs::symlink_metadata(&full_path) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(StreamingWorktreeEntry {
+                    path: rel_path.to_path_buf(),
+                    kind: StreamingWorktreeEntryKind::Missing,
+                });
+            }
+            Err(error) => {
+                return Err(ResetError::WorktreeRead(format!(
+                    "failed to inspect {}: {error}",
+                    rel_path.display()
+                )));
+            }
+        };
+
+        if metadata.file_type().is_symlink() {
+            let target = fs::read_link(&full_path).map_err(|error| {
+                ResetError::WorktreeRead(format!(
+                    "failed to read symlink {}: {error}",
+                    rel_path.display()
+                ))
+            })?;
+            return Ok(StreamingWorktreeEntry {
+                path: rel_path.to_path_buf(),
+                kind: StreamingWorktreeEntryKind::Symlink { target },
+            });
+        }
+
+        if metadata.is_dir() {
+            #[cfg(unix)]
+            let unix_mode = {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o7777
+            };
+            return Ok(StreamingWorktreeEntry {
+                path: rel_path.to_path_buf(),
+                kind: StreamingWorktreeEntryKind::Directory {
+                    #[cfg(unix)]
+                    unix_mode,
+                },
+            });
+        }
+
+        #[cfg(unix)]
+        let unix_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o7777
+        };
+        let backup_path = self
+            .temp_dir
+            .path()
+            .join(format!("entry-{}", self.next_backup_id));
+        self.next_backup_id += 1;
+        let mut dst = fs::File::create(&backup_path).map_err(|error| {
+            ResetError::WorktreeRestore(format!(
+                "failed to create snapshot file for {}: {error}",
+                rel_path.display()
+            ))
+        })?;
+        stream_copy_to_writer(&full_path, &mut dst, rel_path)?;
+        Ok(StreamingWorktreeEntry {
+            path: rel_path.to_path_buf(),
+            kind: StreamingWorktreeEntryKind::File {
+                backup_path,
+                #[cfg(unix)]
+                unix_mode,
+            },
+        })
+    }
+
+    fn restore(&self) -> Result<(), ResetError> {
+        let workdir = util::working_dir();
+        let removed_dir_set: HashSet<&Path> = self
+            .removed_empty_dirs
+            .iter()
+            .map(|dir| dir.path.as_path())
+            .collect();
+
+        // Pass 1a: remove files/symlinks for entries that were missing,
+        // directories, or symlinks (deepest-first).
+        let mut entries_by_depth: Vec<&StreamingWorktreeEntry> = self.entries.iter().collect();
+        entries_by_depth.sort_by_key(|entry| std::cmp::Reverse(entry.path.components().count()));
+        for entry in &entries_by_depth {
+            if relative_blocking_ancestor(&workdir, &entry.path)?.is_some() {
+                continue;
+            }
+            if !matches!(
+                entry.kind,
+                StreamingWorktreeEntryKind::Missing
+                    | StreamingWorktreeEntryKind::Directory { .. }
+                    | StreamingWorktreeEntryKind::Symlink { .. }
+            ) {
+                continue;
+            }
+            let full_path = workdir.join(&entry.path);
+            match fs::symlink_metadata(&full_path) {
+                Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+                    fs::remove_file(&full_path).map_err(|error| {
+                        ResetError::WorktreeRestore(format!(
+                            "failed to clear {} during rollback: {error}",
+                            entry.path.display()
+                        ))
+                    })?;
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    return Err(ResetError::WorktreeRead(format!(
+                        "failed to inspect {} during rollback: {error}",
+                        entry.path.display()
+                    )));
+                }
+            }
+        }
+
+        // Pass 1b: remove empty ancestor directories newly created during the
+        // failed reset (deepest-first), never touching pre-existing dirs.
+        let mut missing_ancestors: Vec<&PathBuf> = self.missing_ancestors.iter().collect();
+        missing_ancestors.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+        for ancestor in missing_ancestors {
+            if removed_dir_set.contains(ancestor.as_path()) {
+                continue;
+            }
+            if relative_blocking_ancestor(&workdir, ancestor)?.is_some() {
+                continue;
+            }
+            let full_path = workdir.join(ancestor);
+            match fs::symlink_metadata(&full_path) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    match fs::remove_dir(&full_path) {
+                        Ok(()) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                            ) => {}
+                        Err(error) => {
+                            return Err(ResetError::WorktreeRestore(format!(
+                                "failed to remove newly created directory {} during rollback: {error}",
+                                ancestor.display()
+                            )));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    return Err(ResetError::WorktreeRead(format!(
+                        "failed to inspect directory {} during rollback: {error}",
+                        ancestor.display()
+                    )));
+                }
+            }
+        }
+
+        // Pass 1c: remove directories where the pre-mutation snapshot expects
+        // a non-directory (deepest-first).
+        for entry in &entries_by_depth {
+            if matches!(entry.kind, StreamingWorktreeEntryKind::Directory { .. }) {
+                continue;
+            }
+            if relative_blocking_ancestor(&workdir, &entry.path)?.is_some() {
+                continue;
+            }
+            let full_path = workdir.join(&entry.path);
+            match fs::symlink_metadata(&full_path) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    fs::remove_dir(&full_path).map_err(|error| {
+                        ResetError::WorktreeRestore(format!(
+                            "failed to clear directory {} during rollback: {error}",
+                            entry.path.display()
+                        ))
+                    })?;
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    return Err(ResetError::WorktreeRead(format!(
+                        "failed to inspect {} during rollback: {error}",
+                        entry.path.display()
+                    )));
+                }
+            }
+        }
+
+        // Pass 2: recreate removed empty directories and snapshotted
+        // directories (shallowest-first) before restoring file entries inside.
+        let mut dirs_to_create: Vec<&Path> = self
+            .removed_empty_dirs
+            .iter()
+            .map(|dir| dir.path.as_path())
+            .chain(self.entries.iter().filter_map(|entry| {
+                matches!(entry.kind, StreamingWorktreeEntryKind::Directory { .. })
+                    .then_some(entry.path.as_path())
+            }))
+            .collect();
+        dirs_to_create.sort_by_key(|path| path.components().count());
+        dirs_to_create.dedup();
+        for dir_path in dirs_to_create {
+            let full_path = workdir.join(dir_path);
+            fs::create_dir_all(&full_path).map_err(|error| {
+                ResetError::WorktreeRestore(format!(
+                    "failed to restore directory {}: {error}",
+                    dir_path.display()
+                ))
+            })?;
+        }
+
+        // Pass 3: restore files (streaming with exact Unix permissions) and
+        // symlinks (shallowest-first).
+        entries_by_depth.sort_by_key(|entry| entry.path.components().count());
+        for entry in entries_by_depth {
+            if matches!(
+                entry.kind,
+                StreamingWorktreeEntryKind::Missing | StreamingWorktreeEntryKind::Directory { .. }
+            ) {
+                continue;
+            }
+            if let Some(blocker) = relative_blocking_ancestor(&workdir, &entry.path)? {
+                return Err(ResetError::WorktreeRestore(format!(
+                    "refusing to restore '{}' through non-directory or symlink ancestor '{}'",
+                    entry.path.display(),
+                    blocker.display()
+                )));
+            }
+            let full_path = workdir.join(&entry.path);
+            if let Some(parent) = full_path.parent() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    ResetError::WorktreeRestore(format!(
+                        "failed to restore parent directory for {}: {error}",
+                        entry.path.display()
+                    ))
+                })?;
+            }
+            match &entry.kind {
+                StreamingWorktreeEntryKind::Missing
+                | StreamingWorktreeEntryKind::Directory { .. } => {}
+                StreamingWorktreeEntryKind::File {
+                    backup_path,
+                    #[cfg(unix)]
+                    unix_mode,
+                } => {
+                    let parent = full_path.parent().ok_or_else(|| {
+                        ResetError::WorktreeRestore(format!(
+                            "cannot restore file with no parent: {}",
+                            entry.path.display()
+                        ))
+                    })?;
+                    let mut writer =
+                        crate::utils::atomic_stream::StreamingAtomicFile::new_in(parent, false)
+                            .map_err(|error| {
+                                ResetError::WorktreeRestore(format!(
+                                    "failed to stage rollback file for {}: {error}",
+                                    entry.path.display()
+                                ))
+                            })?;
+                    stream_copy_to_writer(backup_path, &mut writer, &entry.path)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        writer
+                            .set_permissions(fs::Permissions::from_mode(*unix_mode))
+                            .map_err(|error| {
+                                ResetError::WorktreeRestore(format!(
+                                    "failed to restore permissions for {}: {error}",
+                                    entry.path.display()
+                                ))
+                            })?;
+                    }
+                    writer.persist(&full_path).map_err(|error| {
+                        ResetError::WorktreeRestore(format!(
+                            "failed to restore file {}: {error}",
+                            entry.path.display()
+                        ))
+                    })?;
+                }
+                StreamingWorktreeEntryKind::Symlink { target } => {
+                    restore_snapshot_symlink(&full_path, &entry.path, target)?;
+                }
+            }
+        }
+
+        // Pass 4: restore exact Unix permissions on removed empty directories
+        // and snapshotted directories (deepest-first so restrictive parent
+        // modes never block child restoration).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut dir_modes: HashMap<&Path, u32> = HashMap::new();
+            for dir in &self.removed_empty_dirs {
+                dir_modes.insert(dir.path.as_path(), dir.unix_mode);
+            }
+            for entry in &self.entries {
+                if let StreamingWorktreeEntryKind::Directory { unix_mode } = entry.kind {
+                    dir_modes.entry(entry.path.as_path()).or_insert(unix_mode);
+                }
+            }
+            let mut ordered_dirs: Vec<(&Path, u32)> = dir_modes.into_iter().collect();
+            ordered_dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+            for (rel_path, unix_mode) in ordered_dirs {
+                let full_path = workdir.join(rel_path);
+                fs::set_permissions(&full_path, fs::Permissions::from_mode(unix_mode)).map_err(
+                    |error| {
+                        ResetError::WorktreeRestore(format!(
+                            "failed to restore permissions for directory {}: {error}",
+                            rel_path.display()
+                        ))
+                    },
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn relative_blocking_ancestor(
+    workdir: &Path,
+    relative_path: &Path,
+) -> Result<Option<PathBuf>, ResetError> {
+    let mut rel_cursor = PathBuf::new();
+    let component_count = relative_path.components().count();
+    for component in relative_path
+        .components()
+        .take(component_count.saturating_sub(1))
+    {
+        rel_cursor.push(component.as_os_str());
+        let full_cursor = workdir.join(&rel_cursor);
+        match fs::symlink_metadata(&full_cursor) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Ok(Some(rel_cursor));
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(ResetError::WorktreeRead(format!(
+                    "failed to inspect ancestor {}: {error}",
+                    rel_cursor.display()
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn stream_copy_to_writer(
+    src_path: &Path,
+    dst: &mut impl Write,
+    rel_path: &Path,
+) -> Result<(), ResetError> {
+    let mut src = fs::File::open(src_path).map_err(|error| {
+        ResetError::WorktreeRead(format!("failed to open {}: {error}", rel_path.display()))
+    })?;
+    let mut buf = vec![0u8; SNAPSHOT_STREAM_BUF_SIZE];
+    loop {
+        let read = src.read(&mut buf).map_err(|error| {
+            ResetError::WorktreeRead(format!("failed to read {}: {error}", rel_path.display()))
+        })?;
+        if read == 0 {
+            break;
+        }
+        dst.write_all(&buf[..read]).map_err(|error| {
+            ResetError::WorktreeRestore(format!(
+                "failed to copy snapshot data for {}: {error}",
+                rel_path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restore_snapshot_symlink(
+    full_path: &Path,
+    relative_path: &Path,
+    target: &Path,
+) -> Result<(), ResetError> {
+    use std::os::unix::fs::symlink;
+
+    match fs::symlink_metadata(full_path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            return Err(ResetError::WorktreeRestore(format!(
+                "cannot replace directory {} with symlink during rollback",
+                relative_path.display()
+            )));
+        }
+        Ok(_) => fs::remove_file(full_path).map_err(|error| {
+            ResetError::WorktreeRestore(format!(
+                "failed to clear {} before restoring symlink: {error}",
+                relative_path.display()
+            ))
+        })?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ResetError::WorktreeRead(format!(
+                "failed to inspect {} during rollback: {error}",
+                relative_path.display()
+            )));
+        }
+    }
+
+    symlink(target, full_path).map_err(|error| {
+        ResetError::WorktreeRestore(format!(
+            "failed to restore symlink {}: {error}",
+            relative_path.display()
+        ))
+    })
+}
+
+#[cfg(not(unix))]
+fn restore_snapshot_symlink(
+    _full_path: &Path,
+    relative_path: &Path,
+    _target: &Path,
+) -> Result<(), ResetError> {
+    Err(ResetError::WorktreeRestore(format!(
+        "symlink rollback is not supported on this platform: {}",
+        relative_path.display()
+    )))
+}
+
 async fn perform_reset(
     target_commit_id: ObjectHash,
     mode: ResetMode,
@@ -2222,22 +2843,36 @@ async fn perform_reset(
         )
         .await;
     }
-    let previously_tracked_paths = if matches!(mode, ResetMode::Hard) {
-        tracked_paths_for_hard_reset(&old_oid)?
+    let index_snapshot = if matches!(mode, ResetMode::Mixed | ResetMode::Hard) {
+        Some(capture_index_snapshot()?)
     } else {
-        HashSet::new()
+        None
+    };
+    let (previously_tracked_paths, mut hard_snapshot) = if matches!(mode, ResetMode::Hard) {
+        let tracked = tracked_paths_for_hard_reset(&old_oid)?;
+        let snapshot = HardWorktreeSnapshot::capture(&target_commit_id, &tracked)?;
+        (tracked, Some(snapshot))
+    } else {
+        (HashSet::new(), None)
     };
     // INVARIANT: apply index/worktree changes before moving HEAD. If a
-    // filesystem write fails, rollback can still restore the old index/worktree
-    // while refs continue to point at the previous commit.
-    let stats =
-        match apply_reset_side_effects(mode, &target_commit_id, &previously_tracked_paths).await {
-            Ok(stats) => stats,
-            Err(error) => {
-                let rollback = rollback_reset_side_effects(mode, &old_oid, &target_commit_id).await;
-                return Err(merge_reset_failure(error, rollback));
-            }
-        };
+    // filesystem write fails, rollback restores the pre-mutation index/worktree
+    // snapshot while refs continue to point at the previous commit.
+    let stats = match apply_reset_side_effects(
+        mode,
+        &target_commit_id,
+        &previously_tracked_paths,
+        hard_snapshot.as_mut(),
+    )
+    .await
+    {
+        Ok(stats) => stats,
+        Err(error) => {
+            let rollback =
+                rollback_reset_side_effects(mode, index_snapshot.as_ref(), hard_snapshot.as_ref());
+            return Err(merge_reset_failure(error, rollback));
+        }
+    };
 
     if let Some(current_head_state) = current_head_state
         && let Err(error) = update_reset_reference(
@@ -2249,9 +2884,10 @@ async fn perform_reset(
         .await
     {
         // INVARIANT: if the final ref move fails after side effects, restore the
-        // index/worktree to match the old commit so the visible checkout does
-        // not diverge from HEAD.
-        let rollback = rollback_reset_side_effects(mode, &old_oid, &target_commit_id).await;
+        // pre-mutation index/worktree snapshot so the visible checkout does not
+        // diverge from HEAD.
+        let rollback =
+            rollback_reset_side_effects(mode, index_snapshot.as_ref(), hard_snapshot.as_ref());
         return Err(merge_reset_failure(error, rollback));
     }
 
@@ -2262,6 +2898,7 @@ async fn apply_reset_side_effects(
     mode: ResetMode,
     target_commit_id: &ObjectHash,
     previously_tracked_paths: &HashSet<PathBuf>,
+    hard_snapshot: Option<&mut HardWorktreeSnapshot>,
 ) -> Result<ResetStats, ResetError> {
     let mut stats = ResetStats::default();
     match mode {
@@ -2271,9 +2908,12 @@ async fn apply_reset_side_effects(
         }
         ResetMode::Hard => {
             reset_index_to_commit_typed(target_commit_id)?;
-            let worktree_stats =
-                reset_working_directory_to_commit(target_commit_id, previously_tracked_paths)
-                    .await?;
+            let worktree_stats = reset_working_directory_to_commit(
+                target_commit_id,
+                previously_tracked_paths,
+                hard_snapshot,
+            )
+            .await?;
             stats.files_restored = worktree_stats.files_restored;
             stats.warnings = worktree_stats.warnings;
         }
@@ -2286,26 +2926,33 @@ async fn apply_reset_side_effects(
     Ok(stats)
 }
 
-async fn rollback_reset_side_effects(
+fn rollback_reset_side_effects(
     mode: ResetMode,
-    old_oid: &ObjectHash,
-    target_commit_id: &ObjectHash,
+    index_snapshot: Option<&IndexSnapshot>,
+    hard_snapshot: Option<&HardWorktreeSnapshot>,
 ) -> Result<(), ResetError> {
     match mode {
         ResetMode::Soft => Ok(()),
-        ResetMode::Mixed => reset_index_to_commit_typed(old_oid),
+        ResetMode::Mixed => {
+            let snapshot = index_snapshot.ok_or_else(|| {
+                ResetError::IndexSave("missing pre-mutation index snapshot for rollback".into())
+            })?;
+            restore_index_snapshot(snapshot)
+        }
         ResetMode::Hard => {
-            reset_index_to_commit_typed(old_oid)?;
-            let rollback_paths = tracked_paths_for_hard_reset(target_commit_id)?;
-            let rollback_stats =
-                reset_working_directory_to_commit(old_oid, &rollback_paths).await?;
-            if !rollback_stats.warnings.is_empty() {
-                tracing::warn!(
-                    warnings = ?rollback_stats.warnings,
-                    "rollback after reset completed with worktree warnings"
-                );
-            }
-            Ok(())
+            let worktree_rollback = match hard_snapshot {
+                Some(snapshot) => snapshot.restore(),
+                None => Err(ResetError::WorktreeRestore(
+                    "missing pre-mutation worktree snapshot for rollback".into(),
+                )),
+            };
+            let index_rollback = match index_snapshot {
+                Some(snapshot) => restore_index_snapshot(snapshot),
+                None => Err(ResetError::IndexSave(
+                    "missing pre-mutation index snapshot for rollback".into(),
+                )),
+            };
+            worktree_rollback.and(index_rollback)
         }
         ResetMode::Merge | ResetMode::Keep => Err(ResetError::WorktreeRestore(
             "internal reset rollback mode dispatch failure".to_string(),
@@ -2470,6 +3117,7 @@ pub(crate) fn reset_index_to_commit(commit_id: &ObjectHash) -> Result<(), String
 async fn reset_working_directory_to_commit(
     commit_id: &ObjectHash,
     previously_tracked_paths: &HashSet<PathBuf>,
+    hard_snapshot: Option<&mut HardWorktreeSnapshot>,
 ) -> Result<ResetStats, ResetError> {
     let commit: Commit = load_object(commit_id)
         .map_err(|e| object_load_error("commit", commit_id.to_string(), e.to_string()))?;
@@ -2494,21 +3142,39 @@ async fn reset_working_directory_to_commit(
     for file_path in previously_tracked_paths {
         if !target_files_set.contains(file_path) {
             let full_path = workdir.join(file_path);
-            if full_path.exists() {
-                fs::remove_file(&full_path).map_err(|e| {
-                    ResetError::WorktreeRestore(format!(
-                        "failed to remove file {}: {}",
-                        full_path.display(),
+            match fs::symlink_metadata(&full_path) {
+                Ok(_) => {
+                    fs::remove_file(&full_path).map_err(|e| {
+                        ResetError::WorktreeRestore(format!(
+                            "failed to remove file {}: {}",
+                            file_path.display(),
+                            e
+                        ))
+                    })?;
+                    files_restored += 1;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(e) => {
+                    return Err(ResetError::WorktreeRead(format!(
+                        "failed to inspect file {}: {}",
+                        file_path.display(),
                         e
-                    ))
-                })?;
-                files_restored += 1;
+                    )));
+                }
             }
         }
     }
 
-    // Remove empty directories
-    let warnings = remove_empty_directories_with_warnings(&workdir)?;
+    // Remove empty directories, recording removed non-ignored empty directories
+    // and their Unix permissions in the rollback snapshot when available.
+    let warnings = remove_empty_directories_with_warnings_recording(
+        &workdir,
+        hard_snapshot.map(|snapshot| &mut snapshot.removed_empty_dirs),
+    )?;
 
     // Restore files from target tree
     files_restored += restore_working_directory_from_tree_counted_typed(&tree, &workdir, "")?;
@@ -2828,14 +3494,33 @@ pub(crate) fn remove_empty_directories(workdir: &Path) -> Result<(), String> {
 }
 
 fn remove_empty_directories_with_warnings(workdir: &Path) -> Result<Vec<String>, ResetError> {
+    remove_empty_directories_with_warnings_recording(workdir, None)
+}
+
+fn remove_empty_directories_with_warnings_recording(
+    workdir: &Path,
+    mut removed_dirs: Option<&mut Vec<RemovedDirectorySnapshot>>,
+) -> Result<Vec<String>, ResetError> {
     let workdir_buf = workdir.to_path_buf();
     fn remove_empty_dirs_recursive(
         dir: &Path,
         workdir: &Path,
         workdir_buf: &PathBuf,
         warnings: &mut Vec<String>,
+        mut removed_dirs: Option<&mut Vec<RemovedDirectorySnapshot>>,
     ) -> Result<bool, ResetError> {
-        if !dir.is_dir() || dir == workdir {
+        let dir_meta = match fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(ResetError::WorktreeRead(format!(
+                    "failed to inspect directory {}: {}",
+                    dir.display(),
+                    e
+                )));
+            }
+        };
+        if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() || dir == workdir {
             return Ok(true);
         }
 
@@ -2850,16 +3535,24 @@ fn remove_empty_directories_with_warnings(workdir: &Path) -> Result<Vec<String>,
                 ResetError::WorktreeRead(format!("failed to read directory entry: {e}"))
             })?;
             let path = entry.path();
+            let file_type = entry.file_type().map_err(|e| {
+                ResetError::WorktreeRead(format!("failed to read directory entry type: {e}"))
+            })?;
 
-            if path.is_dir() {
+            if file_type.is_dir() {
                 // Don't remove .libra directory or ignored directories
                 if path.file_name().and_then(|n| n.to_str()) == Some(".libra")
-                    || util::check_gitignore(workdir_buf, &path)
+                    || util::check_gitignore_as_dir(workdir_buf, &path, true)
                 {
                     has_files = true;
                 } else {
-                    has_files |=
-                        remove_empty_dirs_recursive(&path, workdir, workdir_buf, warnings)?;
+                    has_files |= remove_empty_dirs_recursive(
+                        &path,
+                        workdir,
+                        workdir_buf,
+                        warnings,
+                        removed_dirs.as_deref_mut(),
+                    )?;
                 }
             } else {
                 has_files = true;
@@ -2868,6 +3561,25 @@ fn remove_empty_directories_with_warnings(workdir: &Path) -> Result<Vec<String>,
 
         // Remove this directory if it's empty and not the working directory
         if !has_files && dir != workdir {
+            let snapshot_entry = if removed_dirs.is_some() {
+                let rel_path = dir.strip_prefix(workdir).map_err(|e| {
+                    ResetError::WorktreeRead(format!(
+                        "failed to normalize empty directory path: {e}"
+                    ))
+                })?;
+                #[cfg(unix)]
+                let unix_mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    dir_meta.permissions().mode() & 0o7777
+                };
+                Some(RemovedDirectorySnapshot {
+                    path: rel_path.to_path_buf(),
+                    #[cfg(unix)]
+                    unix_mode,
+                })
+            } else {
+                None
+            };
             if let Err(e) = fs::remove_dir(dir) {
                 warnings.push(format!(
                     "failed to remove empty directory {}: {}",
@@ -2875,6 +3587,9 @@ fn remove_empty_directories_with_warnings(workdir: &Path) -> Result<Vec<String>,
                     e
                 ));
                 return Ok(true);
+            }
+            if let (Some(removals), Some(entry)) = (removed_dirs, snapshot_entry) {
+                removals.push(entry);
             }
             return Ok(false);
         }
@@ -2892,12 +3607,21 @@ fn remove_empty_directories_with_warnings(workdir: &Path) -> Result<Vec<String>,
             ResetError::WorktreeRead(format!("failed to read directory entry: {e}"))
         })?;
         let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| {
+            ResetError::WorktreeRead(format!("failed to read directory entry type: {e}"))
+        })?;
 
-        if path.is_dir()
+        if file_type.is_dir()
             && path.file_name().and_then(|n| n.to_str()) != Some(".libra")
-            && !util::check_gitignore(&workdir_buf, &path)
+            && !util::check_gitignore_as_dir(&workdir_buf, &path, true)
         {
-            let _ = remove_empty_dirs_recursive(&path, workdir, &workdir_buf, &mut warnings)?;
+            let _ = remove_empty_dirs_recursive(
+                &path,
+                workdir,
+                &workdir_buf,
+                &mut warnings,
+                removed_dirs.as_deref_mut(),
+            )?;
         }
     }
 
@@ -3441,5 +4165,321 @@ mod tests {
                 .message()
                 .contains("failed to restore working tree")
         );
+    }
+
+    async fn commit_all_for_reset_test(message: &str) -> ObjectHash {
+        let add_args =
+            crate::command::add::AddArgs::try_parse_from(["add", "-A"]).expect("parse add -A args");
+        crate::command::add::execute_safe(add_args, &OutputConfig::default())
+            .await
+            .expect("stage test files");
+        let commit_args = crate::command::commit::CommitArgs::try_parse_from([
+            "commit",
+            "-m",
+            message,
+            "--no-verify",
+        ])
+        .expect("parse commit args");
+        crate::command::commit::execute_safe(commit_args, &OutputConfig::default())
+            .await
+            .expect("create test commit");
+        Head::current_commit()
+            .await
+            .expect("HEAD should point to new commit")
+    }
+
+    async fn setup_reset_snapshot_test_repo(dir: &Path) -> crate::utils::test::ChangeDirGuard {
+        let guard = crate::utils::test::ChangeDirGuard::new(dir);
+        crate::utils::test::setup_with_new_libra_in(dir).await;
+        crate::internal::config::ConfigKv::set("user.name", "Test User", false)
+            .await
+            .expect("set user.name");
+        crate::internal::config::ConfigKv::set("user.email", "test@example.com", false)
+            .await
+            .expect("set user.email");
+        guard
+    }
+
+    fn assert_no_lingering_snapshot_dirs(repo_root: &Path) {
+        let libra_dir = repo_root.join(".libra");
+        let lingering: Vec<_> = fs::read_dir(&libra_dir)
+            .expect("read .libra directory")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("reset-snapshot-"))
+            })
+            .collect();
+        assert!(
+            lingering.is_empty(),
+            "expected reset snapshot temp dirs to be cleaned up on drop, found: {lingering:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn hard_snapshot_restores_untracked_blocker_bytes() {
+        let temp = tempfile::tempdir().expect("create temp repo");
+        let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+        fs::write("base.txt", b"base\n").expect("write base.txt");
+        let commit1 = commit_all_for_reset_test("commit 1").await;
+
+        fs::write("a_blocker.txt", b"target commit blocker bytes\n")
+            .expect("write target a_blocker.txt");
+        fs::write("z_conflict", b"target conflict file\n").expect("write target z_conflict");
+        let commit2 = commit_all_for_reset_test("commit 2").await;
+
+        let reset_back =
+            ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+        execute_safe(reset_back, &OutputConfig::default())
+            .await
+            .expect("reset back to commit1");
+
+        let untracked_bytes = b"untracked blocker original bytes\n".to_vec();
+        fs::write("a_blocker.txt", &untracked_bytes).expect("write untracked blocker");
+        fs::create_dir("z_conflict").expect("create conflicting directory");
+        fs::write("z_conflict/keep.txt", b"keep\n").expect("write keep.txt inside z_conflict");
+        let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+
+        let reset_forward =
+            ResetArgs::try_parse_from(["reset", "--hard", &commit2.to_string()]).unwrap();
+        let err = execute_safe(reset_forward, &OutputConfig::default()).await;
+        assert!(
+            err.is_err(),
+            "expected reset --hard to fail on z_conflict dir"
+        );
+
+        assert_eq!(Head::current_commit().await, Some(commit1));
+        assert_eq!(fs::read(path::index()).expect("read index"), pre_index);
+        assert_eq!(
+            fs::read("a_blocker.txt").expect("read restored untracked blocker"),
+            untracked_bytes
+        );
+        assert_eq!(
+            fs::read("z_conflict/keep.txt").expect("read preserved z_conflict/keep.txt"),
+            b"keep\n"
+        );
+        assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn hard_snapshot_restores_untracked_blocker_symlink() {
+        #[cfg(not(unix))]
+        {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let temp = tempfile::tempdir().expect("create temp repo");
+            let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+            fs::write("base.txt", b"base\n").expect("write base.txt");
+            let commit1 = commit_all_for_reset_test("commit 1").await;
+
+            fs::write("a_blocker_link", b"target regular file content\n")
+                .expect("write target a_blocker_link");
+            fs::write("z_conflict", b"target conflict file\n").expect("write target z_conflict");
+            let commit2 = commit_all_for_reset_test("commit 2").await;
+
+            let reset_back =
+                ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+            execute_safe(reset_back, &OutputConfig::default())
+                .await
+                .expect("reset back to commit1");
+
+            let original_target = PathBuf::from("dangling/untracked-symlink-target");
+            symlink(&original_target, "a_blocker_link").expect("create untracked blocker symlink");
+            fs::create_dir("z_conflict").expect("create conflicting directory");
+            fs::write("z_conflict/keep.txt", b"keep\n").expect("write keep.txt inside z_conflict");
+            let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+
+            let reset_forward =
+                ResetArgs::try_parse_from(["reset", "--hard", &commit2.to_string()]).unwrap();
+            let err = execute_safe(reset_forward, &OutputConfig::default()).await;
+            assert!(
+                err.is_err(),
+                "expected reset --hard to fail on z_conflict dir"
+            );
+
+            assert_eq!(Head::current_commit().await, Some(commit1));
+            assert_eq!(fs::read(path::index()).expect("read index"), pre_index);
+            let meta = fs::symlink_metadata("a_blocker_link")
+                .expect("inspect restored untracked blocker symlink");
+            assert!(
+                meta.file_type().is_symlink(),
+                "expected a_blocker_link to be restored as a symlink"
+            );
+            assert_eq!(
+                fs::read_link("a_blocker_link").expect("read restored symlink target"),
+                original_target
+            );
+            assert_no_lingering_snapshot_dirs(temp.path());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn hard_snapshot_restores_untracked_blocker_perms() {
+        #[cfg(not(unix))]
+        {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let temp = tempfile::tempdir().expect("create temp repo");
+            let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+            fs::write("base.txt", b"base\n").expect("write base.txt");
+            let commit1 = commit_all_for_reset_test("commit 1").await;
+
+            fs::write("a_blocker_perms.sh", b"target non-exec content\n")
+                .expect("write target a_blocker_perms.sh");
+            fs::write("z_conflict", b"target conflict file\n").expect("write target z_conflict");
+            let commit2 = commit_all_for_reset_test("commit 2").await;
+
+            let reset_back =
+                ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+            execute_safe(reset_back, &OutputConfig::default())
+                .await
+                .expect("reset back to commit1");
+
+            let original_bytes = b"#!/bin/sh\necho untracked\n".to_vec();
+            fs::write("a_blocker_perms.sh", &original_bytes)
+                .expect("write untracked blocker script");
+            fs::set_permissions("a_blocker_perms.sh", fs::Permissions::from_mode(0o750))
+                .expect("set untracked blocker permissions to 0o750");
+            fs::create_dir("z_conflict").expect("create conflicting directory");
+            fs::write("z_conflict/keep.txt", b"keep\n").expect("write keep.txt inside z_conflict");
+            let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+
+            let reset_forward =
+                ResetArgs::try_parse_from(["reset", "--hard", &commit2.to_string()]).unwrap();
+            let err = execute_safe(reset_forward, &OutputConfig::default()).await;
+            assert!(
+                err.is_err(),
+                "expected reset --hard to fail on z_conflict dir"
+            );
+
+            assert_eq!(Head::current_commit().await, Some(commit1));
+            assert_eq!(fs::read(path::index()).expect("read index"), pre_index);
+            assert_eq!(
+                fs::read("a_blocker_perms.sh").expect("read restored blocker bytes"),
+                original_bytes
+            );
+            let restored_mode = fs::symlink_metadata("a_blocker_perms.sh")
+                .expect("inspect restored blocker perms")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                restored_mode, 0o750,
+                "expected untracked blocker Unix perms 0o750 to be restored, got {restored_mode:o}"
+            );
+            assert_no_lingering_snapshot_dirs(temp.path());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn hard_snapshot_restores_removed_empty_dir_and_perms() {
+        #[cfg(not(unix))]
+        {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let temp = tempfile::tempdir().expect("create temp repo");
+            let _guard = setup_reset_snapshot_test_repo(temp.path()).await;
+
+            fs::write("base.txt", b"base\n").expect("write base.txt");
+            fs::create_dir("tracked_dir").expect("create tracked_dir");
+            fs::write("tracked_dir/old.txt", b"old tracked content\n")
+                .expect("write tracked_dir/old.txt");
+            let commit1 = commit_all_for_reset_test("commit 1").await;
+
+            fs::remove_file("tracked_dir/old.txt").expect("remove tracked_dir/old.txt");
+            fs::remove_dir("tracked_dir").expect("remove empty tracked_dir");
+            fs::write("z_conflict", b"target conflict file\n").expect("write target z_conflict");
+            let commit2 = commit_all_for_reset_test("commit 2").await;
+
+            let reset_back =
+                ResetArgs::try_parse_from(["reset", "--hard", &commit1.to_string()]).unwrap();
+            execute_safe(reset_back, &OutputConfig::default())
+                .await
+                .expect("reset back to commit1");
+
+            // Customize Unix perms on tracked_dir (emptied by deletion of old.txt),
+            // a standalone non-ignored empty dir, and a nested non-ignored empty dir.
+            fs::set_permissions("tracked_dir", fs::Permissions::from_mode(0o750))
+                .expect("set tracked_dir perms");
+            fs::create_dir("empty_orphan").expect("create empty_orphan");
+            fs::set_permissions("empty_orphan", fs::Permissions::from_mode(0o700))
+                .expect("set empty_orphan perms");
+            fs::create_dir_all("nested_empty/leaf").expect("create nested_empty/leaf");
+            fs::set_permissions("nested_empty/leaf", fs::Permissions::from_mode(0o700))
+                .expect("set nested_empty/leaf perms");
+            fs::set_permissions("nested_empty", fs::Permissions::from_mode(0o751))
+                .expect("set nested_empty perms");
+            fs::write(".gitignore", b"ignored_empty/\n").expect("write .gitignore");
+            fs::create_dir("ignored_empty").expect("create ignored_empty");
+            fs::set_permissions("ignored_empty", fs::Permissions::from_mode(0o750))
+                .expect("set ignored_empty perms");
+
+            fs::create_dir("z_conflict").expect("create conflicting directory");
+            fs::write("z_conflict/keep.txt", b"keep\n").expect("write keep.txt inside z_conflict");
+            let pre_index = fs::read(path::index()).expect("read pre-mutation index");
+
+            let reset_forward =
+                ResetArgs::try_parse_from(["reset", "--hard", &commit2.to_string()]).unwrap();
+            let err = execute_safe(reset_forward, &OutputConfig::default()).await;
+            assert!(
+                err.is_err(),
+                "expected reset --hard to fail on z_conflict dir"
+            );
+
+            assert_eq!(Head::current_commit().await, Some(commit1));
+            assert_eq!(fs::read(path::index()).expect("read index"), pre_index);
+
+            let tracked_dir_meta =
+                fs::symlink_metadata("tracked_dir").expect("tracked_dir should be restored");
+            assert!(tracked_dir_meta.is_dir());
+            assert_eq!(tracked_dir_meta.permissions().mode() & 0o777, 0o750);
+            assert_eq!(
+                fs::read("tracked_dir/old.txt").expect("tracked_dir/old.txt should be restored"),
+                b"old tracked content\n"
+            );
+
+            let orphan_meta =
+                fs::symlink_metadata("empty_orphan").expect("empty_orphan should be restored");
+            assert!(orphan_meta.is_dir());
+            assert_eq!(orphan_meta.permissions().mode() & 0o777, 0o700);
+
+            let nested_parent_meta =
+                fs::symlink_metadata("nested_empty").expect("nested_empty should be restored");
+            assert!(nested_parent_meta.is_dir());
+            assert_eq!(nested_parent_meta.permissions().mode() & 0o777, 0o751);
+
+            let nested_leaf_meta = fs::symlink_metadata("nested_empty/leaf")
+                .expect("nested_empty/leaf should be restored");
+            assert!(nested_leaf_meta.is_dir());
+            assert_eq!(nested_leaf_meta.permissions().mode() & 0o777, 0o700);
+
+            let ignored_meta =
+                fs::symlink_metadata("ignored_empty").expect("ignored_empty should remain intact");
+            assert!(ignored_meta.is_dir());
+            assert_eq!(ignored_meta.permissions().mode() & 0o777, 0o750);
+
+            assert_no_lingering_snapshot_dirs(temp.path());
+        }
     }
 }

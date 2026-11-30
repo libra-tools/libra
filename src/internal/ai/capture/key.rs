@@ -109,16 +109,7 @@ const PENDING_ENVELOPE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Local identity authentication is not provider-origin evidence. Only the
 /// checkpoint adapter can borrow native bindings; an identity MAC never mints
 /// a NativeProven reasoning carrier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReasoningIdentityMacPurpose {
-    /// Frozen identity-v1 descriptor/turn-slot purpose.
-    Descriptor,
-    /// Frozen identity-v1 record and whole-map purpose.
-    Record,
-    DescriptorV2,
-    RecordV2,
-    SessionMapV2,
-}
+pub(crate) use libra_core::internal::metadata_types::ReasoningIdentityMacPurpose;
 
 pub(crate) struct ReasoningIdentityAuthentication<'a> {
     pub(crate) purpose: ReasoningIdentityMacPurpose,
@@ -130,52 +121,22 @@ pub(crate) struct ReasoningIdentityAuthentication<'a> {
 #[error("private reasoning identity authentication failed; run libra agent doctor")]
 pub(crate) struct ReasoningIdentityMacMismatch;
 
-impl ReasoningIdentityMacPurpose {
-    /// The legacy variants remain the default for every existing v1 caller.
-    /// A caller handling an untrusted version must select a purpose before it
-    /// can borrow the repository key or accept a persisted tag.
-    pub(crate) fn descriptor_for_schema_version(version: i64) -> Result<Self> {
-        match version {
-            1 => Ok(Self::Descriptor),
-            2 => Ok(Self::DescriptorV2),
-            _ => bail!("unsupported private reasoning identity version; run libra agent doctor"),
-        }
-    }
+trait ReasoningIdentityMacPurposeExt {
+    fn private_domain(self) -> PrivateArtifactMacDomain;
+}
 
-    pub(crate) fn record_for_schema_version(version: i64) -> Result<Self> {
-        match version {
-            1 => Ok(Self::Record),
-            2 => Ok(Self::RecordV2),
-            _ => bail!("unsupported private reasoning identity version; run libra agent doctor"),
-        }
-    }
-
-    pub(crate) fn map_for_schema_version(version: i64) -> Result<Self> {
-        match version {
-            // identity-v1 deliberately used the Record purpose for its map.
-            1 => Ok(Self::Record),
-            2 => Ok(Self::SessionMapV2),
-            _ => bail!("unsupported private reasoning identity version; run libra agent doctor"),
-        }
-    }
-
-    pub(crate) fn prefix(self) -> &'static str {
-        match self {
-            Self::Descriptor => "reasoning-identity/hmac-v1/",
-            Self::Record => "reasoning-record/hmac-v1/",
-            Self::DescriptorV2 => "reasoning-identity/hmac-v2/",
-            Self::RecordV2 => "reasoning-record/hmac-v2/",
-            Self::SessionMapV2 => "reasoning-map/hmac-v2/",
-        }
-    }
-
+impl ReasoningIdentityMacPurposeExt for ReasoningIdentityMacPurpose {
     fn private_domain(self) -> PrivateArtifactMacDomain {
         match self {
-            Self::Descriptor => PrivateArtifactMacDomain::ReasoningDescriptor,
-            Self::Record => PrivateArtifactMacDomain::ReasoningRecord,
-            Self::DescriptorV2 => PrivateArtifactMacDomain::ReasoningDescriptorV2,
-            Self::RecordV2 => PrivateArtifactMacDomain::ReasoningRecordV2,
-            Self::SessionMapV2 => PrivateArtifactMacDomain::ReasoningMapV2,
+            ReasoningIdentityMacPurpose::Descriptor => {
+                PrivateArtifactMacDomain::ReasoningDescriptor
+            }
+            ReasoningIdentityMacPurpose::Record => PrivateArtifactMacDomain::ReasoningRecord,
+            ReasoningIdentityMacPurpose::DescriptorV2 => {
+                PrivateArtifactMacDomain::ReasoningDescriptorV2
+            }
+            ReasoningIdentityMacPurpose::RecordV2 => PrivateArtifactMacDomain::ReasoningRecordV2,
+            ReasoningIdentityMacPurpose::SessionMapV2 => PrivateArtifactMacDomain::ReasoningMapV2,
         }
     }
 }

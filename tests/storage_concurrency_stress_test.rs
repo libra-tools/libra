@@ -996,7 +996,7 @@ mod rb29b_ast_audit {
         "src/internal/ai/provider_index_io.rs",
         "src/internal/ai/observed_agents/codex_index.rs",
         "src/internal/ai/observed_agents/builtin/hermes.rs",
-        "src/utils/shared_perm.rs",
+        "crates/libra-core/src/utils/shared_perm.rs",
         "src/command/cloud/managed_restore.rs",
     ];
 
@@ -1106,9 +1106,10 @@ mod rb29b_ast_audit {
 
     fn is_statically_excluded_path(rel: &str) -> bool {
         if rel.starts_with("src/storage/")
-            || rel == "src/internal/db.rs"
-            || rel.starts_with("src/internal/db/")
-            || rel.starts_with("src/internal/model/")
+            || rel.starts_with("crates/libra-core/src/storage/")
+            || rel == "crates/libra-core/src/internal/db.rs"
+            || rel.starts_with("crates/libra-core/src/internal/db/")
+            || rel.starts_with("crates/libra-model/src/")
             || rel.starts_with("src/bin/")
         {
             return true;
@@ -1131,9 +1132,16 @@ mod rb29b_ast_audit {
     }
 
     fn collect_src_files(repo_root: &Path) -> Vec<SourceUnit> {
-        let src_dir = repo_root.join("src");
         let mut paths = Vec::new();
-        let mut stack = vec![src_dir];
+        let mut stack = vec![repo_root.join("src")];
+        if let Ok(entries) = fs::read_dir(repo_root.join("crates")) {
+            for entry in entries.flatten() {
+                let crate_src = entry.path().join("src");
+                if crate_src.is_dir() {
+                    stack.push(crate_src);
+                }
+            }
+        }
         while let Some(dir) = stack.pop() {
             for entry in fs::read_dir(&dir)
                 .unwrap_or_else(|err| panic!("failed to read '{}': {err}", dir.display()))

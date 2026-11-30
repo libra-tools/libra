@@ -27,6 +27,7 @@ mod legacy;
 // `worktree-fuse` feature routed compilation through this file or directly
 // through `worktree.rs`.
 pub use legacy::WORKTREE_EXAMPLES;
+#[allow(unused_imports)]
 pub(crate) use legacy::{
     WorktreeError, WorktreeState, acquire_registry_lock_async, local_gitdir_for_scope,
     registered_fuse_worktree_at, registered_fuse_worktree_paths, registry_knows_linked_worktree,

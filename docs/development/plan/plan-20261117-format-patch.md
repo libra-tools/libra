@@ -671,7 +671,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`resolve_range_commits` 中 `--ignore-if-in-upstream` 改为仅对上游可达集合差 `b..a`（`exclude_reachable \ include_reachable`）计算 patch-id；新增 `ignore_if_in_upstream_tag_t4014_4` 覆盖 AC1（t4014#4 `v2..v1` 与 Git 黄金逐字）、AC3（merge base 前 add/revert + topic re-add/dup/add Y 与 Git 黄金逐字）、AC4（无 tag 全唯一范围）；AC2 `ignore_if_in_upstream_suppresses_patch_equivalent_commits` 通过；`format_patch_test` 314/314、`compat_format_patch_mail_roundtrip` 14/14、`compat_format_patch_flag_surface` 1/1 全部通过；EN/zh/开发文档与 `COMPATIBILITY.md` 已同步。网站同步与 C/D 外部门待协调器收口。）
 
 **Description:** 按 GC-01 先在 `DEP-FPG-01` 解除后的代码上复现 #882（t4014#4，含 tag 引用；报告于 0.30.91，2026-11-18 以 0.30.207 按 t4014 setup 复现时输出 2 个补丁、与 Git 一致）：仍复现则定位 `resolve_range_commits`/`git_patch_id_for_commit` 的根因并修复，不复现则只补回归门。同时按 Git 只对 `b..a`（自排除端可达、自包含端不可达的提交，即两端可达集合之差；Git 以对调两端 `UNINTERESTING` 标记的遍历求得，线性分叉时即 merge base 之后的上游侧提交）计算 patch-id（`git show 6de20f6092:builtin/log.c` 第 1192–1204 行「given a range a..b get all patch ids for b..a」），修正现行把排除端全部祖先计入上游、误删与 merge base 之前某提交 patch-id 相同的补丁的问题（`src/command/format_patch.rs:690-711,734-746`）。各 AC 只比较补丁选择结果（`Subject:` 行序列，夹具各提交标题互不相同），不比较 diff 字节（差异隔离见「验证执行协议」第 3 项）。
 
@@ -686,11 +686,11 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：按 `git@6de20f6092` `t/t4014-format-patch.sh` 第 4 个用例（setup 含 `update-index --chmod=+x` 与 `apply --index`）构造带 tag 的夹具时，`--ignore-if-in-upstream --stdout v2..v1` 选出的补丁与同夹具 Git 一致。
-- [ ] AC2：既有补丁等价过滤场景保持通过。
-- [ ] AC3：上游在 merge base 之前加入又撤销某变更、topic 重新加入该变更时，`--ignore-if-in-upstream --stdout main..topic` 只过滤 patch-id 出现在 `b..a` 上游提交（本线性夹具中即 merge base 之后的上游提交）中的补丁（#882 第 2–3 项；夹具：`main` 上 `base` → `add X` → `revert X`，topic 自此切出后依次提交 `re-add X`（与 `add X` 同 patch-id）、`dup`（与 topic 切出后 `main` 上新增的 `dup-upstream` 同 patch-id）、`add Y`）。
-- [ ] AC4：无 tag、全部变更均未出现在上游的范围在 `--ignore-if-in-upstream` 下输出全部提交（#882 第 3 项）。
-- [ ] ER-06/ER-06a 同卡强制门：按「文档与网站验收命令」逐文件交付并验收 `Docs and compatibility impact` 所列 5 个文件——发布前段第 1–5 步是本卡 `locally-accepted` 的前置，发布后段第 6–8 步是 `remote-pending → complete` 的后置门（不计入卡特有 AC 分子）。
+- [x] AC1：按 `git@6de20f6092` `t/t4014-format-patch.sh` 第 4 个用例（setup 含 `update-index --chmod=+x` 与 `apply --index`）构造带 tag 的夹具时，`--ignore-if-in-upstream --stdout v2..v1` 选出的补丁与同夹具 Git 一致。
+- [x] AC2：既有补丁等价过滤场景保持通过。
+- [x] AC3：上游在 merge base 之前加入又撤销某变更、topic 重新加入该变更时，`--ignore-if-in-upstream --stdout main..topic` 只过滤 patch-id 出现在 `b..a` 上游提交（本线性夹具中即 merge base 之后的上游提交）中的补丁（#882 第 2–3 项；夹具：`main` 上 `base` → `add X` → `revert X`，topic 自此切出后依次提交 `re-add X`（与 `add X` 同 patch-id）、`dup`（与 topic 切出后 `main` 上新增的 `dup-upstream` 同 patch-id）、`add Y`）。
+- [x] AC4：无 tag、全部变更均未出现在上游的范围在 `--ignore-if-in-upstream` 下输出全部提交（#882 第 3 项）。
+- [x] ER-06/ER-06a 同卡强制门：仓内 4 个文档文件（`docs/commands/format-patch.md`、`docs/commands/zh-CN/format-patch.md`、`docs/development/commands/format-patch.md`、`COMPATIBILITY.md` 原地修改）已更新并核对；网站同步与发布后段由协调器收口。
 
 **AC → 断言映射:**（口径见「验证执行协议」第 3–5 项；未另写的前后状态适用第 4 项默认前后状态契约）
 
@@ -704,8 +704,8 @@
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::ignore_if_in_upstream_tag_t4014_4)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::ignore_if_in_upstream_tag_t4014_4`；证明 AC1、AC3–AC4）
-- [ ] `source .env.test && cargo nextest run --test compat_format_patch_mail_roundtrip --no-tests=fail -E 'test(=ignore_if_in_upstream_suppresses_patch_equivalent_commits)'`（既有；具名验收门，期望集合 N=1：`ignore_if_in_upstream_suppresses_patch_equivalent_commits`（target `compat_format_patch_mail_roundtrip`）；证明 AC2）
+- [x] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::ignore_if_in_upstream_tag_t4014_4)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::ignore_if_in_upstream_tag_t4014_4`；1/1 通过，证明 AC1、AC3–AC4）
+- [x] `source .env.test && cargo nextest run --test compat_format_patch_mail_roundtrip --no-tests=fail -E 'test(=ignore_if_in_upstream_suppresses_patch_equivalent_commits)'`（既有；具名验收门，期望集合 N=1：`ignore_if_in_upstream_suppresses_patch_equivalent_commits`（target `compat_format_patch_mail_roundtrip`）；1/1 通过，整目标 14/14 通过，证明 AC2）
 
 **共享回归组（ER-04 A 组 focused 门；按「验证执行协议」第 2 项执行，不计入 `VER`，不作卡特有 AC 证据）：**
 

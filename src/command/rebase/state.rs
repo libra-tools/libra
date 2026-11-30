@@ -634,6 +634,7 @@ impl RebaseState {
     /// projections. Reads only the database — a legacy common directory is
     /// deliberately not adopted here, because §C.4.3 forbids attributing it to
     /// a scope that cannot be proven to own it.
+    #[allow(dead_code)]
     pub(crate) async fn load_for_scope(
         scope: &crate::internal::worktree_scope::WorktreeScope,
     ) -> Result<Option<Self>, String> {

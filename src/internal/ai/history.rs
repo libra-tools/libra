@@ -52,6 +52,17 @@ use git_internal::{
         tree::{Tree, TreeItem, TreeItemMode},
     },
 };
+/// Default Git reference for the AI history orphan branch.
+///
+/// All AI process objects (Intent, Task, Run, Plan, PatchSet, Evidence,
+/// ToolInvocation, Provenance, Decision) live on this single branch,
+/// running in parallel with the normal code branch (`refs/heads/*`).
+///
+/// By keeping AI objects reachable from this ref, they are protected
+/// from `git gc` — the branch acts as a GC root.
+///
+/// In the database, this is stored with kind='Branch' and name='libra/intent'.
+pub use libra_core::internal::metadata_types::AI_REF;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
     EntityTrait, QueryFilter, QueryResult, Set, SqlErr, Statement, TransactionTrait, Value,
@@ -98,17 +109,35 @@ use crate::{
     },
 };
 
-/// Default Git reference for the AI history orphan branch.
-///
-/// All AI process objects (Intent, Task, Run, Plan, PatchSet, Evidence,
-/// ToolInvocation, Provenance, Decision) live on this single branch,
-/// running in parallel with the normal code branch (`refs/heads/*`).
-///
-/// By keeping AI objects reachable from this ref, they are protected
-/// from `git gc` — the branch acts as a GC root.
-///
-/// In the database, this is stored with kind='Branch' and name='libra/intent'.
-pub const AI_REF: &str = "libra/intent";
+/// Extension trait for tracking JSON objects directly on the AI orphan history branch.
+#[async_trait::async_trait]
+pub trait TrackedStorageExt: crate::utils::storage::Storage + Send + Sync {
+    async fn put_tracked<
+        T: serde::Serialize + Send + Sync + crate::utils::storage_ext::Identifiable,
+    >(
+        &self,
+        object: &T,
+        history_manager: &HistoryManager,
+    ) -> anyhow::Result<git_internal::hash::ObjectHash>;
+}
+
+#[async_trait::async_trait]
+impl<S: crate::utils::storage::Storage + Send + Sync + ?Sized> TrackedStorageExt for S {
+    async fn put_tracked<
+        T: serde::Serialize + Send + Sync + crate::utils::storage_ext::Identifiable,
+    >(
+        &self,
+        object: &T,
+        history_manager: &HistoryManager,
+    ) -> anyhow::Result<git_internal::hash::ObjectHash> {
+        use crate::utils::storage_ext::StorageExt as _;
+        let hash = self.put_json(object).await?;
+        history_manager
+            .append(&object.object_type(), &object.object_id(), hash)
+            .await?;
+        Ok(hash)
+    }
+}
 /// Maximum attempts to retry a SQLite operation that returns a transient
 /// "database is locked" error before propagating the failure.
 const SQLITE_BUSY_MAX_RETRIES: usize = 15;

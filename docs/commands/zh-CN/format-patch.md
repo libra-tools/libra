@@ -27,8 +27,9 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `[<revision>...]` | | 一个或多个修订：单个提交等价 `<commit>..HEAD`；`A..B` 排除 `A`；`^<rev>` 排除其可达提交；多个正向修订取并集 | `HEAD` |
 | `-1` | `-1` | 只生成指定 commit；未给 revision 时生成 `HEAD` | false |
 | `--root` | | 包含 root commit 和所有可达的非 merge ancestors | false |
-| `--output-directory <DIR>` | `-o` | 将 patch 文件写入 `DIR` | 当前目录 |
-| `--stdout` | | 将所有 patches 打印到 stdout；不能与 `-o`/`--output-directory` 同用（任意顺序均 `LBR-CLI-002`），且 stderr 不输出 `<stdout>` 或其它进度 | false |
+| `--output-directory <DIR>` | `-o` | 将 patch 文件写入 `DIR`；不能与 `--stdout` 或 `--output` 同用（任意顺序均 `LBR-CLI-002`） | 当前目录 |
+| `--output=<file>` | | 将所有 patches 写入单个文件（字节与 `--stdout` 相同，stdout 与 stderr 均为空）；相对当前目录解析，不自动创建缺失父目录且绕过 `format.outputDirectory`；不能与 `--stdout` 或 `-o`/`--output-directory` 同用（任意顺序均 `LBR-CLI-002`）；`--json` 下所有 `data.patches[].path` 等于 `<file>` | 关闭 |
+| `--stdout` | | 将所有 patches 打印到 stdout；不能与 `-o`/`--output-directory` 或 `--output` 同用（任意顺序均 `LBR-CLI-002`），且 stderr 不输出 `<stdout>` 或其它进度 | false |
 | `--numbered` | `-n` | 在 commit patch 的 Subject 行中加入 `[PATCH n/m]` 计数 | auto（多补丁或封面信） |
 | `--no-numbered` | `-N` | 不在 commit patch 或 cover-letter 的 Subject 行中加入 `[PATCH n/m]` 计数 | 关闭 |
 | `--rfc[=<text>]` | | 在主题前缀中加入 `RFC`（`[RFC PATCH]`）；给出值时用该文本替代（`--rfc=WIP` → `[WIP PATCH]`）。以 `-` 开头的值移到主题前缀之后（`--rfc=-(WIP)` → `[PATCH (WIP)]`），空值不添加标记；重复的 `--rfc` 以最后一个为准。值必须用 `=` 紧跟，避免吞掉版本参数 | 关闭 |
@@ -73,7 +74,7 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `--full-diff` | | 为 Git 兼容而接受；Libra 此处不接受 `-- <path>` pathspec，因此无 pathspec 时输出不变 | false |
 | `--minimal` | | 请求最小 Myers edit script；Libra 默认 Myers backend 已保证最短脚本，因此输出与默认相同 | false |
 | `--histogram` | | 使用 Histogram diff algorithm 生成文本 hunks | false |
-| `--ignore-if-in-upstream` | | 抑制 stable patch-id 已出现在 range 排除侧的 commits | false |
+| `--ignore-if-in-upstream` | | 抑制 stable patch-id 已出现在上游可达集合差 `b..a`（自排除侧可达、自包含侧不可达）中的 commits | false |
 | `--src-prefix <PREFIX>` / `--dst-prefix <PREFIX>` | | 替换默认 `a/` 与 `b/` diff path prefixes | `a/`、`b/` |
 | `-p`, `--no-stat` | | 抑制 diffstat 摘要 | false |
 | `--keep-subject` | `-k` | 逐字保留 commit subject，不添加 `[PATCH]` 前缀或 `n/m` 计数；与显式 `-n`、非空 `--rfc`、`--subject-prefix`（含空前缀）互斥；配置的 `format.subjectPrefix` 不冲突 | false |
@@ -89,7 +90,7 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 
 未给对应 CLI option 时，`format.subjectPrefix`、`format.signOff`、
 `format.outputDirectory`、`format.suffix` 按严格的 local → global → system
-级联读取。CLI 值优先（包括 `--no-signoff`）；`--stdout` 不读取
+级联读取。CLI 值优先（包括 `--no-signoff`）；`--stdout` 与 `--output` 不读取
 `format.outputDirectory`。无效 Git boolean 或配置读取失败会明确报错，不会静默回退。
 
 ## 示例
@@ -180,8 +181,11 @@ unified diff
 | 不在 Libra 仓库中 | `LBR-REPO-001` |
 | 未知 revision | `LBR-CLI-003` |
 | `-k` 与 `-n`、非空 `--rfc` 或显式 `--subject-prefix` 冲突 | `LBR-CLI-002`（退出 129；Git 退出 128），诊断列出冲突参数，不写入补丁 |
+| `--output` 与 `--stdout` 互斥，或 `--output` 与 `-o`/`--output-directory` 互斥 | `LBR-CLI-002`（退出 129；Git 退出 128），在打开或截断任何输出文件前拒绝 |
+| `--stdout` 与 `-o`/`--output-directory` 互斥 | `LBR-CLI-002`（退出 129；Git 退出 128），在写入前拒绝 |
 | `--base` 不是 series 的祖先 | `LBR-CLI-003`（退出 128） |
 | `--base=auto`（不支持） | `LBR-CLI-002`（退出 129） |
+| 无法打开或原子替换 `--output` 目标（父目录缺失或目标为目录） | `LBR-IO-002`（退出 128），保留原目标不变并清理临时文件 |
 | 输出文件写入失败 | `LBR-IO-002` |
 | 输出目录创建失败 | `LBR-IO-002` |
 | 配置读取失败 | `LBR-IO-001` |

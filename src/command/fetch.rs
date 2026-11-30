@@ -7,7 +7,7 @@ mod shallow_response_validation;
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
-    io::{self, Error as IoError, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, Error as IoError, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
@@ -19,6 +19,7 @@ use git_internal::{
     errors::GitError,
     hash::{HashKind, ObjectHash, set_hash_kind},
     internal::object::commit::Commit,
+    utils::HashAlgorithm,
 };
 use indicatif::ProgressBar;
 use sea_orm::{
@@ -2950,13 +2951,13 @@ pub(crate) async fn lazy_fetch_objects(oids: &[ObjectHash]) -> Result<usize, Fet
         progress: crate::utils::output::global_progress(),
         ..Default::default()
     };
-    let data =
+    let mut data =
         read_fetch_stream_for_kind(&mut stream, &lazy_output, "lazy-fetch", hash_kind).await?;
-    if data.pack_data.is_empty() {
+    let Some(spool_path) = data.take_pack_spool_path() else {
         return Ok(0);
-    }
+    };
     let (_keep, lock, pack_file, _pin) =
-        write_pack_and_index(&data.pack_data, hash_kind, &[]).await?;
+        write_pack_and_index_from_file(&spool_path, data.pack_len, hash_kind, &[]).await?;
     if let Some(path) = pack_file {
         set_hash_kind(hash_kind);
         let received = Arc::new(ReceivedObjects::default());
@@ -3313,7 +3314,7 @@ async fn fetch_repository_with_result_reusing(
         })?;
 
     let task = format!("fetch {}", remote_config.name);
-    let fetch_data =
+    let mut fetch_data =
         read_fetch_stream_for_kind(&mut result_stream, output, &task, discovery.hash_kind).await?;
     if matches!(&remote_client, RemoteClient::Http(_)) {
         // Smart HTTP separates discovery (GET) and upload-pack (POST). A source
@@ -3333,10 +3334,20 @@ async fn fetch_repository_with_result_reusing(
             });
         }
     }
-    let objects_fetched = pack_object_count(&fetch_data.pack_data);
-    let bytes_received = fetch_data.pack_data.len();
+    let objects_fetched = fetch_data.object_count;
+    let bytes_received = fetch_data.pack_len;
     let (keep_lock, install_lock, pack_file, pack_pin) =
-        write_pack_and_index(&fetch_data.pack_data, discovery.hash_kind, prior_results).await?;
+        if let Some(spool_path) = fetch_data.take_pack_spool_path() {
+            write_pack_and_index_from_file(
+                &spool_path,
+                fetch_data.pack_len,
+                discovery.hash_kind,
+                prior_results,
+            )
+            .await?
+        } else {
+            (None, None, None, PackPinGuard(None))
+        };
     // Pack::decode still consults git-internal's thread-local hash kind.
     set_hash_kind(discovery.hash_kind);
     // W2 §C.4.3: the `.keep` sentinel was created INSIDE
@@ -3693,61 +3704,337 @@ async fn fetch_deps_notes(remote_client: &RemoteClient) -> Vec<String> {
     }
 }
 
+/// Owns a spooled pack temporary file (`tmp_pack_*`) and removes it on drop
+/// unless explicitly disarmed after atomic promotion to its final pack path.
+#[derive(Debug)]
+struct PackSpoolGuard {
+    path: Option<PathBuf>,
+}
+
+impl PackSpoolGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn take_path(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+
+    #[cfg(test)]
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+impl Drop for PackSpoolGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Lazily created buffered writer for streaming incoming pack bytes to
+/// `.libra/objects/pack/tmp_pack_*` (with `Drop` cleanup on error/cancel).
+///
+/// Field ordering guarantees `writer` closes before `guard` unlinks on drop.
+struct PackSpoolWriter {
+    writer: Option<BufWriter<fs::File>>,
+    guard: Option<PackSpoolGuard>,
+}
+
+impl PackSpoolWriter {
+    fn new() -> Self {
+        Self {
+            writer: None,
+            guard: None,
+        }
+    }
+
+    fn ensure_open(&mut self) -> Result<&mut BufWriter<fs::File>, FetchError> {
+        if self.writer.is_none() {
+            let spool_dir = match path::try_objects() {
+                Ok(objects_dir) => {
+                    let pack_dir = objects_dir.join("pack");
+                    fs::create_dir_all(&pack_dir).map_err(|source| FetchError::PackDirCreate {
+                        path: pack_dir.clone(),
+                        source,
+                    })?;
+                    pack_dir
+                }
+                Err(_) => std::env::temp_dir(),
+            };
+            let temp = tempfile::Builder::new()
+                .prefix("tmp_pack_")
+                .tempfile_in(&spool_dir)
+                .map_err(|source| FetchError::PackWrite {
+                    path: spool_dir.clone(),
+                    source,
+                })?;
+            let (file, path) = temp.keep().map_err(|error| FetchError::PackWrite {
+                path: error.file.path().to_path_buf(),
+                source: error.error,
+            })?;
+            self.guard = Some(PackSpoolGuard::new(path));
+            self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
+        }
+        Ok(self.writer.as_mut().expect("spool writer initialized"))
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), FetchError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let writer = self.ensure_open()?;
+        writer.write_all(chunk).map_err(|source| {
+            let path = self
+                .guard
+                .as_ref()
+                .and_then(|g| g.path.clone())
+                .unwrap_or_default();
+            FetchError::PackWrite { path, source }
+        })
+    }
+
+    fn finish(mut self) -> Result<Option<PackSpoolGuard>, FetchError> {
+        if let Some(mut writer) = self.writer.take() {
+            writer.flush().map_err(|source| {
+                let path = self
+                    .guard
+                    .as_ref()
+                    .and_then(|g| g.path.clone())
+                    .unwrap_or_default();
+                FetchError::PackWrite { path, source }
+            })?;
+        }
+        Ok(self.guard.take())
+    }
+}
+
 #[derive(Debug, Default)]
 struct FetchStreamData {
-    pack_data: Vec<u8>,
+    pack_spool: Option<PackSpoolGuard>,
+    pack_len: usize,
+    object_count: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    max_chunk_buffer_bytes: usize,
     shallow: Vec<String>,
     unshallow: Vec<String>,
+}
+
+impl FetchStreamData {
+    fn take_pack_spool_path(&mut self) -> Option<PathBuf> {
+        self.pack_spool
+            .take()
+            .and_then(|mut guard| guard.take_path())
+    }
+
+    #[cfg(test)]
+    fn read_spooled_pack_bytes(&self) -> Vec<u8> {
+        match self.pack_spool.as_ref().and_then(PackSpoolGuard::path) {
+            Some(path) => fs::read(path).expect("read spooled pack bytes"),
+            None => Vec::new(),
+        }
+    }
 }
 
 const MAX_RESPONSE_SHALLOW_BOUNDARIES: usize = 4096;
 const MAX_RESPONSE_SHALLOW_PACKETS: usize = 8192;
 
-/// Tracks packfile boundaries so fetch can finish once the pack checksum is
-/// present, even if the SSH transport stays open after `git-upload-pack` is done.
-#[derive(Default)]
+/// Tracks packfile boundaries in O(1) memory so fetch can finish once the pack
+/// checksum is present, even if the SSH transport stays open after
+/// `git-upload-pack` is done, without retaining the pack bytes in RAM.
 struct PackCompletionTracker {
     hash_kind: HashKind,
     object_count: Option<usize>,
     objects_seen: usize,
     offset: usize,
-    current_object: Option<PackObjectInflate>,
+    header_buf: [u8; 12],
+    header_len: usize,
+    entry_header_buf: Vec<u8>,
+    current_inflater: Option<flate2::Decompress>,
+    hasher: Option<HashAlgorithm>,
+    trailer_buf: [u8; 32],
+    trailer_len: usize,
+    failed: bool,
     complete: bool,
 }
 
-struct PackObjectInflate {
-    start: usize,
-    inflater: flate2::Decompress,
+impl Default for PackCompletionTracker {
+    fn default() -> Self {
+        Self::new(HashKind::default())
+    }
 }
 
 impl PackCompletionTracker {
     fn new(hash_kind: HashKind) -> Self {
         Self {
             hash_kind,
-            ..Self::default()
+            object_count: None,
+            objects_seen: 0,
+            offset: 0,
+            header_buf: [0_u8; 12],
+            header_len: 0,
+            entry_header_buf: Vec::new(),
+            current_inflater: None,
+            hasher: Some(HashAlgorithm::new_for_kind(hash_kind)),
+            trailer_buf: [0_u8; 32],
+            trailer_len: 0,
+            failed: false,
+            complete: false,
         }
     }
 
-    fn observe(&mut self, pack_data: &[u8]) -> bool {
+    fn observe_chunk(&mut self, mut chunk: &[u8]) -> bool {
         if self.complete {
             return true;
         }
-
-        if self.object_count.is_none() && !self.read_header(pack_data) {
+        if self.failed || chunk.is_empty() {
             return false;
+        }
+
+        // 1. Parse the 12-byte PACK header incrementally.
+        if self.object_count.is_none() {
+            let need = 12 - self.header_len;
+            let take = chunk.len().min(need);
+            self.header_buf[self.header_len..self.header_len + take]
+                .copy_from_slice(&chunk[..take]);
+            self.header_len += take;
+            chunk = &chunk[take..];
+            if self.header_len < 12 {
+                return false;
+            }
+            let header = self.header_buf;
+            if !self.read_header(&header) {
+                self.failed = true;
+                return false;
+            }
+            if let Some(hasher) = self.hasher.as_mut() {
+                hasher.update(&header);
+            }
         }
 
         let Some(object_count) = self.object_count else {
             return false;
         };
 
+        // 2. Advance through all `object_count` objects in streaming fashion.
+        let mut scratch_out = [0_u8; 8192];
         while self.objects_seen < object_count {
-            if !self.advance_object(pack_data) {
+            if self.current_inflater.is_none() {
+                if chunk.is_empty() {
+                    return false;
+                }
+                let mut parsed = false;
+                while !chunk.is_empty() {
+                    let byte = chunk[0];
+                    chunk = &chunk[1..];
+                    self.entry_header_buf.push(byte);
+                    if self.entry_header_buf.len() > 64 {
+                        self.failed = true;
+                        return false;
+                    }
+                    if self.entry_header_buf.len() == 1 {
+                        let object_type = (byte >> 4) & 0b111;
+                        if !matches!(object_type, 1..=4 | 6 | 7) {
+                            self.failed = true;
+                            return false;
+                        }
+                    }
+                    if let Some(hdr_len) = parse_pack_entry_data_offset(
+                        &self.entry_header_buf,
+                        0,
+                        self.hash_kind.size(),
+                    ) {
+                        debug_assert_eq!(hdr_len, self.entry_header_buf.len());
+                        if let Some(hasher) = self.hasher.as_mut() {
+                            hasher.update(&self.entry_header_buf);
+                        }
+                        self.offset = self.offset.saturating_add(hdr_len);
+                        self.entry_header_buf.clear();
+                        self.current_inflater = Some(flate2::Decompress::new(true));
+                        parsed = true;
+                        break;
+                    }
+                }
+                if !parsed {
+                    return false;
+                }
+            }
+
+            let inflater = self
+                .current_inflater
+                .as_mut()
+                .expect("inflater initialized");
+            loop {
+                let before_in = inflater.total_in();
+                let before_out = inflater.total_out();
+                let status = match inflater.decompress(
+                    chunk,
+                    &mut scratch_out,
+                    flate2::FlushDecompress::None,
+                ) {
+                    Ok(status) => status,
+                    Err(_) => {
+                        self.failed = true;
+                        return false;
+                    }
+                };
+                let consumed = (inflater.total_in() - before_in) as usize;
+                if consumed > 0 {
+                    if let Some(hasher) = self.hasher.as_mut() {
+                        hasher.update(&chunk[..consumed]);
+                    }
+                    self.offset = self.offset.saturating_add(consumed);
+                    chunk = &chunk[consumed..];
+                }
+                if matches!(status, flate2::Status::StreamEnd) {
+                    break;
+                }
+                if consumed == 0 && before_out == inflater.total_out() {
+                    return false;
+                }
+            }
+
+            self.current_inflater = None;
+            self.objects_seen += 1;
+        }
+
+        // 3. Accumulate trailing checksum bytes and validate exact pack end.
+        let hash_len = self.hash_kind.size();
+        if !chunk.is_empty() {
+            let need = hash_len - self.trailer_len;
+            let take = chunk.len().min(need);
+            self.trailer_buf[self.trailer_len..self.trailer_len + take]
+                .copy_from_slice(&chunk[..take]);
+            self.trailer_len += take;
+            chunk = &chunk[take..];
+            if !chunk.is_empty() {
+                self.failed = true;
                 return false;
             }
         }
 
-        self.complete = self.has_valid_trailing_checksum(pack_data);
+        if self.trailer_len == hash_len {
+            let Some(hasher) = self.hasher.take() else {
+                self.failed = true;
+                return false;
+            };
+            let expected = hasher.finalize_object_hash();
+            let valid =
+                ObjectHash::from_bytes_for_kind(self.hash_kind, &self.trailer_buf[..hash_len])
+                    .is_ok_and(|actual| actual == expected);
+            if valid {
+                self.complete = true;
+            } else {
+                self.failed = true;
+            }
+        }
+
         self.complete
     }
 
@@ -3767,81 +4054,6 @@ impl PackCompletionTracker {
         self.object_count = Some(object_count as usize);
         self.offset = 12;
         true
-    }
-
-    fn advance_object(&mut self, pack_data: &[u8]) -> bool {
-        if self.current_object.is_none() {
-            let Some(data_offset) =
-                parse_pack_entry_data_offset(pack_data, self.offset, self.hash_kind.size())
-            else {
-                return false;
-            };
-            self.current_object = Some(PackObjectInflate {
-                start: data_offset,
-                inflater: flate2::Decompress::new(true),
-            });
-        }
-
-        let complete_offset = {
-            let Some(current) = self.current_object.as_mut() else {
-                return false;
-            };
-            let mut output = [0_u8; 8192];
-            loop {
-                let consumed = current.inflater.total_in() as usize;
-                let Some(input_offset) = current.start.checked_add(consumed) else {
-                    return false;
-                };
-                let Some(input) = pack_data.get(input_offset..) else {
-                    return false;
-                };
-                if input.is_empty() {
-                    return false;
-                }
-
-                let before_in = current.inflater.total_in();
-                let before_out = current.inflater.total_out();
-                let status = match current.inflater.decompress(
-                    input,
-                    &mut output,
-                    flate2::FlushDecompress::None,
-                ) {
-                    Ok(status) => status,
-                    Err(_) => return false,
-                };
-                if matches!(status, flate2::Status::StreamEnd) {
-                    break current
-                        .start
-                        .checked_add(current.inflater.total_in() as usize);
-                }
-                if before_in == current.inflater.total_in()
-                    && before_out == current.inflater.total_out()
-                {
-                    return false;
-                }
-            }
-        };
-
-        let Some(complete_offset) = complete_offset else {
-            return false;
-        };
-        self.offset = complete_offset;
-        self.current_object = None;
-        self.objects_seen += 1;
-        true
-    }
-
-    fn has_valid_trailing_checksum(&self, pack_data: &[u8]) -> bool {
-        let hash_len = self.hash_kind.size();
-        let Some(end) = self.offset.checked_add(hash_len) else {
-            return false;
-        };
-        if pack_data.len() != end {
-            return false;
-        }
-        let expected = ObjectHash::new_for_kind(self.hash_kind, &pack_data[..self.offset]);
-        ObjectHash::from_bytes_for_kind(self.hash_kind, &pack_data[self.offset..end])
-            .is_ok_and(|actual| actual == expected)
     }
 }
 
@@ -3890,6 +4102,7 @@ async fn read_fetch_stream_for_kind(
 ) -> Result<FetchStreamData, FetchError> {
     let mut reader = StreamReader::new(result_stream);
     let mut data_out = FetchStreamData::default();
+    let mut spool_writer = PackSpoolWriter::new();
     let mut pack_completion = PackCompletionTracker::new(hash_kind);
     let mut ready_tail_bytes = None;
     let mut reach_pack = false;
@@ -3994,11 +4207,13 @@ async fn read_fetch_stream_for_kind(
             }
             if data.starts_with(b"PACK") {
                 reach_pack = true;
-                data_out.pack_data.extend(&data);
+                data_out.max_chunk_buffer_bytes = data_out.max_chunk_buffer_bytes.max(data.len());
+                spool_writer.write_chunk(&data)?;
+                data_out.pack_len += data.len();
                 if let Some(progress) = &progress {
-                    progress.tick(data_out.pack_data.len() as u64);
+                    progress.tick(data_out.pack_len as u64);
                 }
-                let _ = pack_completion.observe(&data_out.pack_data);
+                let _ = pack_completion.observe_chunk(&data);
                 continue;
             }
         }
@@ -4010,19 +4225,21 @@ async fn read_fetch_stream_for_kind(
             if let Some((&code, payload)) = data.split_first() {
                 match code {
                     1 => {
-                        let bytes_per_sec =
-                            data_out.pack_data.len() as f64 / time.elapsed().as_secs_f64();
-                        let total = util::auto_unit_bytes(data_out.pack_data.len() as u64);
+                        let bytes_per_sec = data_out.pack_len as f64 / time.elapsed().as_secs_f64();
+                        let total = util::auto_unit_bytes(data_out.pack_len as u64);
                         let bps = util::auto_unit_bytes(bytes_per_sec as u64);
                         if let Some(bar) = &bar {
                             bar.set_message(format!("Receiving objects: {total:.2} | {bps:.2}/s"));
                             bar.tick();
                         }
-                        data_out.pack_data.extend(payload);
+                        data_out.max_chunk_buffer_bytes =
+                            data_out.max_chunk_buffer_bytes.max(payload.len());
+                        spool_writer.write_chunk(payload)?;
+                        data_out.pack_len += payload.len();
                         if let Some(progress) = &progress {
-                            progress.tick(data_out.pack_data.len() as u64);
+                            progress.tick(data_out.pack_len as u64);
                         }
-                        let _ = pack_completion.observe(&data_out.pack_data);
+                        let _ = pack_completion.observe_chunk(payload);
                     }
                     2 => handle_remote_progress(
                         payload,
@@ -4086,18 +4303,20 @@ async fn read_fetch_stream_for_kind(
     // The pack started but the stream ended before it was complete (a truncated
     // or half-delivered pack). Fail loudly with a clear protocol error rather
     // than handing a partial pack downstream — references are never updated on
-    // this path, so the already-received objects are simply left for `gc`.
+    // this path, and `spool_writer`'s drop guard removes the partial temp file.
     if reach_pack && !pack_completion.complete {
         tracing::warn!(
             "incomplete pack received: {} bytes before the stream ended; \
              discarding — references were not updated",
-            data_out.pack_data.len()
+            data_out.pack_len
         );
         return Err(FetchError::IncompletePack {
-            received: data_out.pack_data.len(),
+            received: data_out.pack_len,
         });
     }
 
+    data_out.pack_spool = spool_writer.finish()?;
+    data_out.object_count = pack_completion.object_count.unwrap_or(0);
     Ok(data_out)
 }
 
@@ -4540,8 +4759,171 @@ pub(crate) async fn install_fetched_pack(
     })
 }
 
-async fn write_pack_and_index(
-    pack_data: &[u8],
+/// Best-effort directory `fsync` so newly published pack/index directory
+/// entries survive a crash, propagating real I/O errors while ignoring
+/// platforms/filesystems that reject directory syncing.
+fn fsync_dir(dir: &Path) -> io::Result<()> {
+    match fs::File::open(dir) {
+        Ok(handle) => match handle.sync_all() {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput
+                        | io::ErrorKind::Unsupported
+                        | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        },
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::Unsupported
+                    | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Stream-hash `spool_path` in 64 KiB chunks and verify its trailing `hash_len`
+/// checksum without loading the entire pack into memory.
+fn verify_spooled_pack_checksum(
+    spool_path: &Path,
+    pack_len: usize,
+    hash_kind: HashKind,
+) -> Result<ObjectHash, FetchError> {
+    let hash_len = hash_kind.size();
+    let payload_len = pack_len
+        .checked_sub(hash_len)
+        .ok_or(FetchError::ChecksumMismatch)?;
+
+    let file = fs::File::open(spool_path).map_err(|source| FetchError::PackWrite {
+        path: spool_path.to_path_buf(),
+        source,
+    })?;
+    let actual_len = file
+        .metadata()
+        .map_err(|source| FetchError::PackWrite {
+            path: spool_path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if actual_len != pack_len as u64 {
+        return Err(FetchError::ChecksumMismatch);
+    }
+
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = HashAlgorithm::new_for_kind(hash_kind);
+    let mut buf = [0_u8; 64 * 1024];
+    let mut remaining = payload_len;
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len());
+        reader
+            .read_exact(&mut buf[..to_read])
+            .map_err(|source| FetchError::PackWrite {
+                path: spool_path.to_path_buf(),
+                source,
+            })?;
+        hasher.update(&buf[..to_read]);
+        remaining -= to_read;
+    }
+
+    let mut trailer = [0_u8; 32];
+    reader
+        .read_exact(&mut trailer[..hash_len])
+        .map_err(|source| FetchError::PackWrite {
+            path: spool_path.to_path_buf(),
+            source,
+        })?;
+    let computed = hasher.finalize_object_hash();
+    let checksum = ObjectHash::from_bytes_for_kind(hash_kind, &trailer[..hash_len])
+        .map_err(|_| FetchError::ChecksumMismatch)?;
+    if computed != checksum {
+        return Err(FetchError::ChecksumMismatch);
+    }
+    Ok(checksum)
+}
+
+/// Stream-copy `src` into a new temp file in `pack_dir`, apply permissions,
+/// `fsync`, and atomically publish at `dst` (fallback when `rename` hits
+/// `EXDEV` across filesystems).
+fn promote_pack_across_devices(
+    src: &Path,
+    dst: &Path,
+    pack_dir: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] install_lock_path: &Path,
+) -> Result<(), FetchError> {
+    let mut reader = BufReader::with_capacity(
+        64 * 1024,
+        fs::File::open(src).map_err(|source| FetchError::PackWrite {
+            path: src.to_path_buf(),
+            source,
+        })?,
+    );
+    let mut temporary_pack =
+        tempfile::NamedTempFile::new_in(pack_dir).map_err(|source| FetchError::PackWrite {
+            path: dst.to_path_buf(),
+            source,
+        })?;
+    io::copy(&mut reader, &mut temporary_pack).map_err(|source| FetchError::PackWrite {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    temporary_pack
+        .flush()
+        .map_err(|source| FetchError::PackWrite {
+            path: dst.to_path_buf(),
+            source,
+        })?;
+    #[cfg(unix)]
+    {
+        let permissions = fs::metadata(install_lock_path)
+            .map_err(|source| FetchError::PackWrite {
+                path: dst.to_path_buf(),
+                source,
+            })?
+            .permissions();
+        fs::set_permissions(temporary_pack.path(), permissions).map_err(|source| {
+            FetchError::PackWrite {
+                path: dst.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    temporary_pack
+        .as_file_mut()
+        .sync_all()
+        .map_err(|source| FetchError::PackWrite {
+            path: dst.to_path_buf(),
+            source,
+        })?;
+    match temporary_pack.persist_noclobber(dst) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(FetchError::PackWrite {
+            path: dst.to_path_buf(),
+            source: error.error,
+        }),
+    }
+}
+
+/// Verify a spooled temporary pack file in streaming fashion, acquire the pack
+/// locks in order (`PackKeepHold` → `PackInstallLock` → `PackPinGuard`), handle
+/// existing `pack-{checksum}.pack` collisions (idempotent reuse or fail-closed
+/// on corruption), and atomically promote `spool_path` to `pack-{checksum}.pack`.
+///
+/// Always cleans up `spool_path` via a `Drop` guard on empty packs, errors,
+/// cancellation, or idempotent reuse of an existing identical pack.
+async fn write_pack_and_index_from_file(
+    spool_path: &Path,
+    pack_len: usize,
     hash_kind: HashKind,
     prior_results: &[FetchRepositoryResult],
 ) -> Result<
@@ -4553,21 +4935,16 @@ async fn write_pack_and_index(
     ),
     FetchError,
 > {
+    let mut spool_guard = PackSpoolGuard::new(spool_path.to_path_buf());
     let hash_len = hash_kind.size();
-    if pack_data.len() < hash_len {
+    if pack_len < hash_len {
         tracing::debug!("No pack data returned from remote");
         return Ok((None, None, None, PackPinGuard(None)));
     }
 
-    let payload_len = pack_data.len() - hash_len;
-    let hash = ObjectHash::new_for_kind(hash_kind, &pack_data[..payload_len]);
-    let checksum = ObjectHash::from_bytes_for_kind(hash_kind, &pack_data[payload_len..])
-        .map_err(|_| FetchError::ChecksumMismatch)?;
-    if hash != checksum {
-        return Err(FetchError::ChecksumMismatch);
-    }
+    let checksum = verify_spooled_pack_checksum(spool_path, pack_len, hash_kind)?;
 
-    if pack_data.len() <= 12 + hash_len {
+    if pack_len <= 12 + hash_len {
         tracing::debug!("Empty pack file");
         return Ok((None, None, None, PackPinGuard(None)));
     }
@@ -4674,20 +5051,28 @@ async fn write_pack_and_index(
             });
         }
     };
-    if !pack_exists {
-        // Publish only a complete, synced pack. A failed write leaves its
-        // private temporary file to RAII cleanup, never a partial final pack.
-        let mut temporary_pack =
-            tempfile::NamedTempFile::new_in(&pack_dir).map_err(|source| FetchError::PackWrite {
-                path: pack_file.clone(),
-                source,
-            })?;
-        temporary_pack
-            .write_all(pack_data)
-            .map_err(|source| FetchError::PackWrite {
-                path: pack_file.clone(),
-                source,
-            })?;
+    if pack_exists {
+        let identical = files_are_identical(spool_path, &pack_file).map_err(|source| {
+            FetchError::LocalState {
+                message: format!(
+                    "failed to compare existing pack '{}': {source}",
+                    pack_file.display()
+                ),
+            }
+        })?;
+        if !identical {
+            return Err(FetchError::LocalState {
+                message: format!(
+                    "existing pack '{}' differs from the received pack; repair the object store before retrying",
+                    pack_file.display()
+                ),
+            });
+        }
+        // Idempotent reuse: drop `spool_guard` to remove the redundant temp file.
+    } else {
+        // Publish only a complete, synced pack with the repository's umask/shared
+        // permissions. A failed promotion leaves `spool_guard` to unlink the
+        // private temporary file, never exposing a partial final pack.
         #[cfg(unix)]
         {
             // tempfile defaults to 0600. The lock was created with the same
@@ -4698,7 +5083,7 @@ async fn write_pack_and_index(
                     source,
                 })?
                 .permissions();
-            fs::set_permissions(temporary_pack.path(), permissions).map_err(|source| {
+            fs::set_permissions(spool_path, permissions).map_err(|source| {
                 FetchError::PackWrite {
                     path: pack_file.clone(),
                     source,
@@ -4707,23 +5092,31 @@ async fn write_pack_and_index(
         }
         // Sync after the permission change so a crash cannot publish a pack
         // whose durable mode is still tempfile's private 0600.
-        temporary_pack
-            .as_file_mut()
-            .sync_all()
+        fs::File::open(spool_path)
+            .and_then(|file| file.sync_all())
             .map_err(|source| FetchError::PackWrite {
                 path: pack_file.clone(),
                 source,
             })?;
-        match temporary_pack.persist_noclobber(&pack_file) {
-            Ok(_) => {}
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
+        match fs::rename(spool_path, &pack_file) {
+            Ok(()) => {
+                spool_guard.disarm();
+            }
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                promote_pack_across_devices(spool_path, &pack_file, &pack_dir, &install_lock_path)?;
+                // `spool_guard` drops and deletes the cross-device source spool file.
+            }
+            Err(source) => {
                 return Err(FetchError::PackWrite {
                     path: pack_file,
-                    source: error.error,
+                    source,
                 });
             }
         }
+        fsync_dir(&pack_dir).map_err(|source| FetchError::PackWrite {
+            path: pack_dir.clone(),
+            source,
+        })?;
     }
     Ok((
         Some(keep_lock),
@@ -4731,6 +5124,54 @@ async fn write_pack_and_index(
         Some(pack_file.to_string_lossy().into_owned()),
         pin,
     ))
+}
+
+async fn write_pack_and_index(
+    pack_data: &[u8],
+    hash_kind: HashKind,
+    prior_results: &[FetchRepositoryResult],
+) -> Result<
+    (
+        Option<PackKeepHold>,
+        Option<PackInstallLock>,
+        Option<String>,
+        PackPinGuard,
+    ),
+    FetchError,
+> {
+    let hash_len = hash_kind.size();
+    if pack_data.len() < hash_len {
+        tracing::debug!("No pack data returned from remote");
+        return Ok((None, None, None, PackPinGuard(None)));
+    }
+    let pack_dir = path::try_objects()
+        .map_err(|source| FetchError::ObjectsDirNotFound { source })?
+        .join("pack");
+    fs::create_dir_all(&pack_dir).map_err(|source| FetchError::PackDirCreate {
+        path: pack_dir.clone(),
+        source,
+    })?;
+    let mut temp = tempfile::Builder::new()
+        .prefix("tmp_pack_")
+        .tempfile_in(&pack_dir)
+        .map_err(|source| FetchError::PackWrite {
+            path: pack_dir.clone(),
+            source,
+        })?;
+    temp.write_all(pack_data)
+        .map_err(|source| FetchError::PackWrite {
+            path: temp.path().to_path_buf(),
+            source,
+        })?;
+    temp.flush().map_err(|source| FetchError::PackWrite {
+        path: temp.path().to_path_buf(),
+        source,
+    })?;
+    let (_, spool_path) = temp.keep().map_err(|error| FetchError::PackWrite {
+        path: error.file.path().to_path_buf(),
+        source: error.error,
+    })?;
+    write_pack_and_index_from_file(&spool_path, pack_data.len(), hash_kind, prior_results).await
 }
 
 async fn record_received_objects(received: &ReceivedObjects) -> Result<(), FetchError> {
@@ -4874,7 +5315,12 @@ fn build_received_index(
             source,
         })?;
     match temporary_index.persist_noclobber(&index_file) {
-        Ok(_) => {}
+        Ok(_) => {
+            fsync_dir(index_dir).map_err(|source| FetchError::PackWrite {
+                path: index_dir.to_path_buf(),
+                source,
+            })?;
+        }
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
             let identical =
                 files_are_identical(error.file.path(), &index_file).map_err(|source| {
@@ -7325,7 +7771,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result.pack_data, pack);
+        assert_eq!(result.read_spooled_pack_bytes(), pack);
     }
 
     #[test]
@@ -8448,7 +8894,7 @@ mod tests {
         pack.extend_from_slice(&1_u32.to_be_bytes());
         pack.push(0x33); // blob, three bytes
         pack.extend_from_slice(&compressed);
-        let checksum = ObjectHash::new_for_kind(HashKind::Sha1, &pack);
+        let checksum = ObjectHash::new_for_kind(git_internal::hash::HashKind::Sha1, &pack);
         pack.extend_from_slice(checksum.as_ref());
 
         let (first_keep_lock, first_install_lock, pack_file, first_pin) =
@@ -8989,7 +9435,7 @@ mod tests {
                 .await
                 .expect("finish a fragmented valid trailer without waiting for EOF")
                 .unwrap();
-                assert_eq!(data.pack_data, pack);
+                assert_eq!(data.read_spooled_pack_bytes(), pack);
             }
 
             let mut valid_tail = BytesMut::new();
@@ -9008,7 +9454,8 @@ mod tests {
             .expect("valid ready trailers must not wait for EOF")
             .unwrap();
             assert_eq!(
-                data.pack_data, pack,
+                data.read_spooled_pack_bytes(),
+                pack,
                 "trailers must not corrupt the completed pack"
             );
 
@@ -9024,7 +9471,7 @@ mod tests {
             .await
             .expect("flush must finish without reading subsequent bytes")
             .unwrap();
-            assert_eq!(data.pack_data, pack);
+            assert_eq!(data.read_spooled_pack_bytes(), pack);
 
             // A peer can keep producing ready valid packets forever. Validate the
             // observed chunk only, rather than delaying completion indefinitely.
@@ -9044,7 +9491,7 @@ mod tests {
             let data = read_fetch_stream(&mut stream, &output, "fetch origin")
                 .await
                 .unwrap();
-            assert_eq!(data.pack_data, pack);
+            assert_eq!(data.read_spooled_pack_bytes(), pack);
             assert_eq!(polls.load(Ordering::Relaxed), 1);
 
             let mut stream: FetchStream = stream::iter([
@@ -9059,7 +9506,8 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                data.pack_data, pack,
+                data.read_spooled_pack_bytes(),
+                pack,
                 "preserve a reset after a complete pack at a frame boundary"
             );
 
@@ -9142,7 +9590,7 @@ mod tests {
             .await
             .expect("EOF after a complete pack should finish the fetch stream");
 
-        assert_eq!(data.pack_data, pack);
+        assert_eq!(data.read_spooled_pack_bytes(), pack);
     }
 
     #[tokio::test]
@@ -9226,7 +9674,7 @@ mod tests {
         .expect("complete pack should not wait for transport EOF or flush")
         .expect("complete pack should finish the fetch stream");
 
-        assert_eq!(data.pack_data, pack);
+        assert_eq!(data.read_spooled_pack_bytes(), pack);
     }
 
     #[tokio::test]
@@ -9255,7 +9703,7 @@ mod tests {
         .expect("complete non-empty pack should not wait for transport EOF or flush")
         .expect("complete non-empty pack should finish the fetch stream");
 
-        assert_eq!(data.pack_data, pack);
+        assert_eq!(data.read_spooled_pack_bytes(), pack);
     }
 
     /// Drive `RemoteProgressBuffer` with `payload` and return
@@ -9554,6 +10002,369 @@ mod tests {
         assert!(
             reason.contains("does not exist"),
             "U2 must report repository does not exist: {reason}"
+        );
+    }
+
+    fn build_valid_sha1_pack(blob_payload: &[u8]) -> (Vec<u8>, ObjectHash) {
+        use std::io::Write as _;
+
+        use flate2::{Compression, write::ZlibEncoder};
+
+        let mut compressed = ZlibEncoder::new(Vec::new(), Compression::default());
+        compressed.write_all(blob_payload).expect("compress blob");
+        let compressed = compressed.finish().expect("finish zlib");
+
+        let mut pack = b"PACK".to_vec();
+        pack.extend_from_slice(&2_u32.to_be_bytes());
+        pack.extend_from_slice(&1_u32.to_be_bytes());
+
+        // Encode blob header (type 3 = 0b011) + variable-length size.
+        let mut size = blob_payload.len();
+        let mut first = (3_u8 << 4) | ((size & 0x0f) as u8);
+        size >>= 4;
+        if size > 0 {
+            first |= 0x80;
+        }
+        pack.push(first);
+        while size > 0 {
+            let mut next = (size & 0x7f) as u8;
+            size >>= 7;
+            if size > 0 {
+                next |= 0x80;
+            }
+            pack.push(next);
+        }
+        pack.extend_from_slice(&compressed);
+        let checksum = ObjectHash::new_for_kind(git_internal::hash::HashKind::Sha1, &pack);
+        pack.extend_from_slice(checksum.as_ref());
+        (pack, checksum)
+    }
+
+    fn list_tmp_pack_files(pack_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(pack_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("tmp_pack_"))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn read_fetch_stream_spools_to_pack_dir_with_bounded_buffer_and_cleans_up() {
+        use git_internal::hash::{HashKind, set_hash_kind};
+
+        use crate::utils::test::{ChangeDirGuard, setup_with_new_libra_in};
+
+        let repo = tempdir().expect("temporary Libra repository");
+        setup_with_new_libra_in(repo.path()).await;
+        let _cwd = ChangeDirGuard::new(repo.path());
+        set_hash_kind(HashKind::Sha1);
+
+        // Build an incompressible-ish ~140 KiB blob so the resulting pack spans
+        // multiple sideband chunks (> 64 KiB total).
+        let mut payload = Vec::with_capacity(140 * 1024);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..(140 * 1024 / 8) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            payload.extend_from_slice(&state.to_le_bytes());
+        }
+        let (pack, _) = build_valid_sha1_pack(&payload);
+        assert!(
+            pack.len() > 100 * 1024,
+            "test pack should span multiple 32 KiB sideband chunks (got {} B)",
+            pack.len()
+        );
+
+        let chunk_size = 32 * 1024;
+        let mut response = BytesMut::new();
+        append_pkt_line(&mut response, b"NAK\n");
+        for chunk in pack.chunks(chunk_size) {
+            let mut frame = Vec::with_capacity(1 + chunk.len());
+            frame.push(1);
+            frame.extend_from_slice(chunk);
+            append_pkt_line(&mut response, &frame);
+        }
+        response.extend_from_slice(b"0000");
+
+        let mut stream: FetchStream = stream::iter([Ok(response.freeze())]).boxed();
+        let data = super::read_fetch_stream_for_kind(
+            &mut stream,
+            &OutputConfig::default(),
+            "fetch origin",
+            HashKind::Sha1,
+        )
+        .await
+        .expect("multi-chunk pack stream should succeed");
+
+        let pack_dir = repo.path().join(".libra").join("objects").join("pack");
+        assert_eq!(data.pack_len, pack.len());
+        assert_eq!(data.object_count, 1);
+        assert!(
+            data.max_chunk_buffer_bytes <= 65_536,
+            "receiver chunk buffer ({}) must stay within 64 KiB sideband ceiling (M-MEM R2)",
+            data.max_chunk_buffer_bytes
+        );
+        let spool_path = data
+            .pack_spool
+            .as_ref()
+            .and_then(super::PackSpoolGuard::path)
+            .expect("spool file path")
+            .to_path_buf();
+        assert!(
+            spool_path.starts_with(&pack_dir),
+            "spool file '{}' must live inside objects/pack",
+            spool_path.display()
+        );
+        assert!(spool_path.exists());
+        assert_eq!(data.read_spooled_pack_bytes(), pack);
+
+        // Dropping FetchStreamData deletes the unpromoted spool file.
+        drop(data);
+        assert!(
+            !spool_path.exists(),
+            "dropping FetchStreamData must clean up tmp_pack_*"
+        );
+        assert!(list_tmp_pack_files(&pack_dir).is_empty());
+
+        // Truncated pack must fail with IncompletePack and leave no tmp_pack_* behind.
+        let mut truncated = BytesMut::new();
+        append_pkt_line(&mut truncated, b"NAK\n");
+        for chunk in pack[..pack.len() - 10].chunks(chunk_size) {
+            let mut partial = Vec::with_capacity(1 + chunk.len());
+            partial.push(1);
+            partial.extend_from_slice(chunk);
+            append_pkt_line(&mut truncated, &partial);
+        }
+        let mut stream: FetchStream = stream::iter([Ok(truncated.freeze())]).boxed();
+        let err = super::read_fetch_stream_for_kind(
+            &mut stream,
+            &OutputConfig::default(),
+            "fetch origin",
+            HashKind::Sha1,
+        )
+        .await
+        .expect_err("truncated pack must fail");
+        assert!(matches!(err, FetchError::IncompletePack { .. }));
+        assert!(
+            list_tmp_pack_files(&pack_dir).is_empty(),
+            "incomplete pack error must not leak tmp_pack_* files"
+        );
+
+        // Sideband channel-3 remote error mid-pack must also clean up tmp_pack_*.
+        let mut remote_err = BytesMut::new();
+        append_pkt_line(&mut remote_err, b"NAK\n");
+        let mut first_half = vec![1_u8];
+        first_half.extend_from_slice(&pack[..32]);
+        append_pkt_line(&mut remote_err, &first_half);
+        append_pkt_line(&mut remote_err, b"\x03ERR upload-pack aborted\n");
+        let mut stream: FetchStream = stream::iter([Ok(remote_err.freeze())]).boxed();
+        let err = super::read_fetch_stream_for_kind(
+            &mut stream,
+            &OutputConfig::default(),
+            "fetch origin",
+            HashKind::Sha1,
+        )
+        .await
+        .expect_err("sideband-3 error must fail");
+        assert!(matches!(err, FetchError::RemoteSideband { .. }));
+        assert!(
+            list_tmp_pack_files(&pack_dir).is_empty(),
+            "sideband-3 error must not leak tmp_pack_* files"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn write_pack_and_index_from_file_verifies_checksum_empty_pack_and_cleans_up() {
+        use git_internal::hash::{HashKind, set_hash_kind};
+
+        use crate::utils::test::{ChangeDirGuard, setup_with_new_libra_in};
+
+        let repo = tempdir().expect("temporary Libra repository");
+        setup_with_new_libra_in(repo.path()).await;
+        let _cwd = ChangeDirGuard::new(repo.path());
+        set_hash_kind(HashKind::Sha1);
+
+        let pack_dir = repo.path().join(".libra").join("objects").join("pack");
+        std::fs::create_dir_all(&pack_dir).expect("create pack dir");
+
+        // 1. Corrupt checksum -> ChecksumMismatch and spool file deleted.
+        let (mut bad_pack, _) = build_valid_sha1_pack(b"checksum-check");
+        *bad_pack.last_mut().unwrap() ^= 0xff;
+        let bad_spool = pack_dir.join("tmp_pack_bad_checksum");
+        std::fs::write(&bad_spool, &bad_pack).expect("write bad spool");
+        let err =
+            super::write_pack_and_index_from_file(&bad_spool, bad_pack.len(), HashKind::Sha1, &[])
+                .await
+                .err()
+                .expect("corrupt trailing checksum must be rejected");
+        assert!(matches!(err, FetchError::ChecksumMismatch));
+        assert!(
+            !bad_spool.exists(),
+            "spool file must be removed after ChecksumMismatch"
+        );
+
+        // 2. Declared pack_len mismatch -> ChecksumMismatch and spool file deleted.
+        let (valid_pack, _) = build_valid_sha1_pack(b"len-mismatch");
+        let len_spool = pack_dir.join("tmp_pack_len_mismatch");
+        std::fs::write(&len_spool, &valid_pack).expect("write len mismatch spool");
+        let err = super::write_pack_and_index_from_file(
+            &len_spool,
+            valid_pack.len() + 1,
+            HashKind::Sha1,
+            &[],
+        )
+        .await
+        .err()
+        .expect("mismatched pack_len must fail");
+        assert!(matches!(err, FetchError::ChecksumMismatch));
+        assert!(
+            !len_spool.exists(),
+            "spool file must be removed after length mismatch"
+        );
+
+        // 3. Empty pack (pack_len == 12 + hash_len) -> Ok(None) and spool file deleted.
+        let empty_pack = empty_pack_bytes();
+        assert_eq!(empty_pack.len(), 12 + HashKind::Sha1.size());
+        let empty_spool = pack_dir.join("tmp_pack_empty");
+        std::fs::write(&empty_spool, &empty_pack).expect("write empty pack spool");
+        let (keep, lock, pack_file, pin) = super::write_pack_and_index_from_file(
+            &empty_spool,
+            empty_pack.len(),
+            HashKind::Sha1,
+            &[],
+        )
+        .await
+        .expect("empty pack should succeed as no-op");
+        assert!(keep.is_none());
+        assert!(lock.is_none());
+        assert!(pack_file.is_none());
+        assert!(pin.0.is_none());
+        assert!(
+            !empty_spool.exists(),
+            "empty pack spool file must be cleaned up"
+        );
+
+        // 4. Too-short pack (< hash_len) -> Ok(None) and spool file deleted.
+        let short_spool = pack_dir.join("tmp_pack_short");
+        std::fs::write(&short_spool, b"short").expect("write short spool");
+        let (keep, lock, pack_file, pin) =
+            super::write_pack_and_index_from_file(&short_spool, 5, HashKind::Sha1, &[])
+                .await
+                .expect("short pack returns None");
+        assert!(keep.is_none() && lock.is_none() && pack_file.is_none() && pin.0.is_none());
+        assert!(
+            !short_spool.exists(),
+            "short pack spool file must be cleaned up"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn write_pack_and_index_from_file_atomic_promotion_lock_order_and_collisions() {
+        use std::path::PathBuf;
+
+        use git_internal::hash::{HashKind, set_hash_kind};
+
+        use crate::utils::test::{ChangeDirGuard, setup_with_new_libra_in};
+
+        let repo = tempdir().expect("temporary Libra repository");
+        setup_with_new_libra_in(repo.path()).await;
+        let _cwd = ChangeDirGuard::new(repo.path());
+        set_hash_kind(HashKind::Sha1);
+
+        let pack_dir = repo.path().join(".libra").join("objects").join("pack");
+        std::fs::create_dir_all(&pack_dir).expect("create pack dir");
+
+        let (pack, checksum) = build_valid_sha1_pack(b"atomic-promotion-and-collision");
+        let expected_pack_path = pack_dir.join(format!("pack-{checksum}.pack"));
+
+        // 1. Atomic promotion from tmp_pack_* -> pack-{checksum}.pack + index build.
+        let spool1 = pack_dir.join("tmp_pack_first");
+        std::fs::write(&spool1, &pack).expect("write first spool");
+        let (keep1, install1, pack_file1, pin1) =
+            super::write_pack_and_index_from_file(&spool1, pack.len(), HashKind::Sha1, &[])
+                .await
+                .expect("atomic promotion should succeed");
+        let pack_file1 = pack_file1.expect("promoted pack path");
+        assert_eq!(PathBuf::from(&pack_file1), expected_pack_path);
+        assert!(
+            !spool1.exists(),
+            "promoted spool path must no longer exist at tmp_pack_*"
+        );
+        assert!(expected_pack_path.is_file());
+        assert_eq!(std::fs::read(&expected_pack_path).unwrap(), pack);
+        assert!(
+            expected_pack_path.with_extension("keep").is_file(),
+            "PackPinGuard must create .keep sentinel"
+        );
+        super::index_received_pack(&pack_file1, HashKind::Sha1, false)
+            .expect("stream-scan index build must succeed");
+        assert!(expected_pack_path.with_extension("idx").is_file());
+
+        // 2. Lock ordering: releasing install_lock while holding keep_lock must
+        // still serialize a competing writer on PackKeepHold first.
+        drop(install1);
+        let spool2 = pack_dir.join("tmp_pack_competing");
+        std::fs::write(&spool2, &pack).expect("write competing spool");
+        let spool2_clone = spool2.clone();
+        let pack_len = pack.len();
+        let competing = tokio::spawn(async move {
+            super::write_pack_and_index_from_file(&spool2_clone, pack_len, HashKind::Sha1, &[])
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !competing.is_finished(),
+            "second installer must wait on PackKeepHold before PackInstallLock"
+        );
+        drop(pin1);
+        drop(keep1);
+
+        // 3. Idempotent collision: competing writer finishes, reuses existing
+        // identical pack, and cleans up its redundant tmp_pack_* spool file.
+        let (keep2, install2, pack_file2, pin2) =
+            tokio::time::timeout(Duration::from_secs(5), competing)
+                .await
+                .expect("competing writer wakes once PackKeepHold drops")
+                .expect("competing join")
+                .expect("idempotent collision succeeds");
+        assert_eq!(pack_file2.as_deref(), Some(pack_file1.as_str()));
+        assert!(
+            !spool2.exists(),
+            "idempotent reuse must clean up redundant tmp_pack_* spool file"
+        );
+        drop(pin2);
+        drop(install2);
+        drop(keep2);
+
+        // 4. Corrupt existing pack collision: reject without overwriting and clean up spool.
+        let corrupt_bytes = b"corrupt-existing-pack-bytes";
+        std::fs::write(&expected_pack_path, corrupt_bytes).expect("corrupt existing pack");
+        let spool3 = pack_dir.join("tmp_pack_corrupt_collision");
+        std::fs::write(&spool3, &pack).expect("write third spool");
+        let err = super::write_pack_and_index_from_file(&spool3, pack.len(), HashKind::Sha1, &[])
+            .await
+            .err()
+            .expect("corrupt existing pack collision must fail closed");
+        assert!(
+            matches!(&err, FetchError::LocalState { message } if message.contains("differs")),
+            "expected LocalState collision error, got: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&expected_pack_path).unwrap(),
+            corrupt_bytes,
+            "corrupt existing pack must not be overwritten"
+        );
+        assert!(
+            !spool3.exists(),
+            "failed collision must still clean up tmp_pack_* spool file"
         );
     }
 }

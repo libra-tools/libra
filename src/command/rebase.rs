@@ -6514,6 +6514,7 @@ async fn collect_commits_to_replay(
 /// `ORIG_HEAD` for an explicitly resolved scope — the pseudo-ref projection
 /// (§C.5). `None` when that worktree has no rebase in progress; an unreadable
 /// row is an ERROR, never "nothing in progress".
+#[allow(dead_code)]
 pub(crate) async fn orig_head_for_scope(
     scope: &crate::internal::worktree_scope::WorktreeScope,
 ) -> Result<Option<String>, String> {
@@ -6525,6 +6526,7 @@ pub(crate) async fn orig_head_for_scope(
 /// `REBASE_HEAD` for an explicitly resolved scope: the commit a STOPPED rebase
 /// is sitting on. A rebase in progress that has not stopped defines no
 /// `REBASE_HEAD`, which is why the column is nullable.
+#[allow(dead_code)]
 pub(crate) async fn stopped_sha_for_scope(
     scope: &crate::internal::worktree_scope::WorktreeScope,
 ) -> Result<Option<String>, String> {

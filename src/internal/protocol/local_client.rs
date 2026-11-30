@@ -4,12 +4,12 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env, fs,
     future::Future,
-    io::Error as IoError,
+    io::{BufReader, BufWriter, Error as IoError, Read, Write},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::stream;
 use git_internal::{
     errors::GitError,
@@ -148,6 +148,132 @@ mod test_support {
                 let _ = sender.send(());
             }
         });
+    }
+
+    pub(super) struct ResidencyProbe {
+        current_resident: std::sync::atomic::AtomicUsize,
+        peak_resident: std::sync::atomic::AtomicUsize,
+        total_decoded: std::sync::atomic::AtomicUsize,
+        spool_paths: Mutex<Vec<PathBuf>>,
+    }
+
+    impl ResidencyProbe {
+        fn new() -> Self {
+            Self {
+                current_resident: std::sync::atomic::AtomicUsize::new(0),
+                peak_resident: std::sync::atomic::AtomicUsize::new(0),
+                total_decoded: std::sync::atomic::AtomicUsize::new(0),
+                spool_paths: Mutex::new(Vec::new()),
+            }
+        }
+
+        pub(super) fn on_entry_decoded(&self) {
+            self.total_decoded.fetch_add(1, Ordering::Relaxed);
+            let now = self.current_resident.fetch_add(1, Ordering::AcqRel) + 1;
+            let mut peak = self.peak_resident.load(Ordering::Acquire);
+            while now > peak {
+                match self.peak_resident.compare_exchange_weak(
+                    peak,
+                    now,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => peak = observed,
+                }
+            }
+        }
+
+        pub(super) fn on_entry_consumed(&self) {
+            let mut cur = self.current_resident.load(Ordering::Acquire);
+            while cur > 0 {
+                match self.current_resident.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => cur = observed,
+                }
+            }
+        }
+
+        pub(super) fn record_spool_path(&self, path: PathBuf) {
+            let mut paths = self
+                .spool_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            paths.push(path);
+        }
+
+        pub(super) fn peak_resident(&self) -> usize {
+            self.peak_resident.load(Ordering::Acquire)
+        }
+
+        pub(super) fn total_decoded(&self) -> usize {
+            self.total_decoded.load(Ordering::Acquire)
+        }
+
+        pub(super) fn spool_paths(&self) -> Vec<PathBuf> {
+            self.spool_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        }
+    }
+
+    struct ArmedResidencyProbe {
+        repo_path: PathBuf,
+        probe: std::sync::Arc<ResidencyProbe>,
+    }
+
+    static ACTIVE_RESIDENCY_PROBE: OnceLock<Mutex<Option<ArmedResidencyProbe>>> = OnceLock::new();
+
+    fn residency_slot() -> &'static Mutex<Option<ArmedResidencyProbe>> {
+        ACTIVE_RESIDENCY_PROBE.get_or_init(|| Mutex::new(None))
+    }
+
+    pub(super) struct ResidencyProbeGuard {
+        probe: std::sync::Arc<ResidencyProbe>,
+    }
+
+    impl ResidencyProbeGuard {
+        pub(super) fn probe(&self) -> &std::sync::Arc<ResidencyProbe> {
+            &self.probe
+        }
+    }
+
+    impl Drop for ResidencyProbeGuard {
+        fn drop(&mut self) {
+            let mut slot = residency_slot()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *slot = None;
+        }
+    }
+
+    pub(super) fn arm_residency_probe(repo_path: &Path) -> ResidencyProbeGuard {
+        let probe = std::sync::Arc::new(ResidencyProbe::new());
+        let mut slot = residency_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *slot = Some(ArmedResidencyProbe {
+            repo_path: repo_path.to_path_buf(),
+            probe: std::sync::Arc::clone(&probe),
+        });
+        ResidencyProbeGuard { probe }
+    }
+
+    pub(super) fn active_residency_probe(
+        repo_path: &Path,
+    ) -> Option<std::sync::Arc<ResidencyProbe>> {
+        residency_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|armed| armed.repo_path == repo_path)
+            .map(|armed| std::sync::Arc::clone(&armed.probe))
     }
 }
 
@@ -628,35 +754,47 @@ impl LocalClient {
     ) -> Result<FetchStream, IoError> {
         match self.source_type {
             RepoType::GitRepo => {
-                // In-process fetch: assemble the pack from the foreign Git
-                // repository's own object store instead of spawning
-                // `git-upload-pack --stateless-rpc`.
+                // In-process fetch: walk reachable OIDs into a temporary spool
+                // file (O(1) entry residency), then decode in bounded batches
+                // into the streaming pack encoder and frame directly into
+                // sideband chunks on `FetchStream` (IG-05).
                 let _ = shallow; // requested-shallow negotiation is not honoured (matches LibraRepo)
                 let hash_kind = git_repo_hash_kind(&self.repo_path).map_err(IoError::other)?;
                 // A strictly local store — never route a foreign repo's reads
                 // through cloud storage or write objects back into it.
                 let storage = ClientStorage::try_init_local(self.repo_path.join("objects"))?;
-                // Collect synchronously with the foreign hash kind active, then
-                // drop the (thread-local) guard before the async encode so it is
-                // never held across an `.await`.
+                // Collect reachable OIDs synchronously with the foreign hash
+                // kind active, then drop the (thread-local) guard before
+                // spawning the async streaming pipeline so it is never held
+                // across an `.await`.
                 // `want` is already scoped by fetch's single-branch / refspec
                 // plan (CL-05); this walk only truncates those tips by `--depth`.
-                let (entries, shallow) = {
+                let (spool, shallow) = {
                     let _hash_guard = HashKindRestoreGuard::switch_to(hash_kind);
-                    collect_git_repo_entries(&storage, &self.repo_path, want, have, depth).map_err(
-                        |error| {
-                            IoError::other(format!(
-                                "failed to assemble pack for '{}': {error}",
-                                self.repo_path.display()
-                            ))
-                        },
-                    )?
+                    collect_git_repo_object_spool(
+                        &storage,
+                        &self.repo_path,
+                        want,
+                        have,
+                        depth,
+                        filter.as_ref(),
+                        hash_kind,
+                    )
+                    .map_err(|error| {
+                        IoError::other(format!(
+                            "failed to assemble pack for '{}': {error}",
+                            self.repo_path.display()
+                        ))
+                    })?
                 };
-                let entries = match filter {
-                    Some(filter) => apply_object_filter(entries, filter),
-                    None => entries,
-                };
-                encode_entries_to_fetch_response(entries, shallow, hash_kind).await
+                Ok(stream_git_repo_spool_to_fetch_response(
+                    storage,
+                    spool,
+                    shallow,
+                    hash_kind,
+                    #[cfg(test)]
+                    &self.repo_path,
+                )?)
             }
             RepoType::LibraRepo => {
                 self.with_repo_current_dir(|| async {
@@ -1073,42 +1211,201 @@ fn collect_loose_refs(
     Ok(())
 }
 
-/// Walk a foreign Git repository's object store and collect every object the
-/// client needs: the wanted commits and their ancestors (minus `have`, bounded
-/// by `depth`), every tree and blob they reference, and any annotated tag
-/// objects (peeled to their target commit). Reads exclusively from `storage`
-/// (the foreign `.git/objects`), never the current Libra repository.
+/// Bounded channel capacity between the OID spool decoder and `PackEncoder`
+/// (≤ 1 000 per IG-05 / M-MEM R2).
+const GIT_REPO_STREAM_CHANNEL_CAPACITY: usize =
+    crate::internal::pack_writer::STREAM_CHANNEL_CAPACITY;
+
+/// Number of `(ObjectHash, ObjectType)` records read from the OID spool per
+/// batch before decoding and feeding into the bounded channel.
+const GIT_REPO_DECODE_BATCH_SIZE: usize = 64;
+
+/// Maximum sideband channel-1 payload size per pkt-line frame (≤ 65 500 B).
+const SIDEBAND_CHUNK_SIZE: usize = 65_500;
+
+fn encode_object_type_tag(obj_type: ObjectType) -> Result<u8, IoError> {
+    match obj_type {
+        ObjectType::Commit => Ok(1),
+        ObjectType::Tree => Ok(2),
+        ObjectType::Blob => Ok(3),
+        ObjectType::Tag => Ok(4),
+        other => Err(IoError::other(format!(
+            "cannot spool object of unsupported type {other:?}"
+        ))),
+    }
+}
+
+fn decode_object_type_tag(tag: u8) -> Result<ObjectType, IoError> {
+    match tag {
+        1 => Ok(ObjectType::Commit),
+        2 => Ok(ObjectType::Tree),
+        3 => Ok(ObjectType::Blob),
+        4 => Ok(ObjectType::Tag),
+        other => Err(IoError::other(format!(
+            "corrupt OID spool record type tag {other}"
+        ))),
+    }
+}
+
+/// Temporary on-disk spool of `(ObjectHash, ObjectType)` records written during
+/// GitRepo object discovery so we count `total_objects` in O(1) memory without
+/// holding full `Vec<(ObjectHash, ObjectType)>` or `Vec<Entry>`.
+///
+/// Field ordering guarantees `writer` closes before `temp_path` unlinks on drop.
+struct OidSpoolWriter {
+    writer: BufWriter<fs::File>,
+    temp_path: tempfile::TempPath,
+    hash_kind: HashKind,
+    total_objects: usize,
+}
+
+impl OidSpoolWriter {
+    fn new(hash_kind: HashKind, #[cfg(test)] repo_path: &Path) -> Result<Self, IoError> {
+        let tmp = tempfile::Builder::new()
+            .prefix("libra-git-oids-")
+            .tempfile()?;
+        let (file, temp_path) = tmp.into_parts();
+        #[cfg(test)]
+        if let Some(probe) = test_support::active_residency_probe(repo_path) {
+            probe.record_spool_path(temp_path.to_path_buf());
+        }
+        Ok(Self {
+            writer: BufWriter::with_capacity(64 * 1024, file),
+            temp_path,
+            hash_kind,
+            total_objects: 0,
+        })
+    }
+
+    fn push(&mut self, oid: ObjectHash, obj_type: ObjectType) -> Result<(), IoError> {
+        let tag = encode_object_type_tag(obj_type)?;
+        let raw = oid.as_ref();
+        if raw.len() != self.hash_kind.size() {
+            return Err(IoError::other(format!(
+                "object id {oid} length {} does not match expected hash length {}",
+                raw.len(),
+                self.hash_kind.size()
+            )));
+        }
+        self.writer.write_all(&[tag])?;
+        self.writer.write_all(raw)?;
+        self.total_objects += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<OidSpool, IoError> {
+        self.writer.flush()?;
+        drop(self.writer);
+        Ok(OidSpool {
+            temp_path: self.temp_path,
+            hash_kind: self.hash_kind,
+            total_objects: self.total_objects,
+        })
+    }
+}
+
+/// Finalized temporary OID spool file; automatically unlinked on drop.
+struct OidSpool {
+    temp_path: tempfile::TempPath,
+    hash_kind: HashKind,
+    total_objects: usize,
+}
+
+impl OidSpool {
+    fn total_objects(&self) -> usize {
+        self.total_objects
+    }
+
+    fn open_reader(self) -> Result<OidSpoolReader, IoError> {
+        let file = fs::File::open(&self.temp_path)?;
+        Ok(OidSpoolReader {
+            reader: BufReader::with_capacity(64 * 1024, file),
+            _temp_path: self.temp_path,
+            hash_kind: self.hash_kind,
+            remaining: self.total_objects,
+        })
+    }
+}
+
+/// Streaming sequential reader over [`OidSpool`].
+///
+/// Field ordering ensures `reader` closes before `_temp_path` unlinks on drop.
+struct OidSpoolReader {
+    reader: BufReader<fs::File>,
+    _temp_path: tempfile::TempPath,
+    hash_kind: HashKind,
+    remaining: usize,
+}
+
+impl OidSpoolReader {
+    fn read_batch(
+        &mut self,
+        max_batch: usize,
+        out: &mut Vec<(ObjectHash, ObjectType)>,
+    ) -> Result<usize, IoError> {
+        out.clear();
+        let count = self.remaining.min(max_batch);
+        let hash_len = self.hash_kind.size();
+        let mut record = [0_u8; 33]; // 1-byte type tag + up to 32-byte hash
+        let record_slice = &mut record[..1 + hash_len];
+        for _ in 0..count {
+            self.reader.read_exact(record_slice)?;
+            let obj_type = decode_object_type_tag(record_slice[0])?;
+            let oid = ObjectHash::from_bytes_for_kind(self.hash_kind, &record_slice[1..])
+                .map_err(|error| IoError::other(format!("corrupt OID spool hash: {error}")))?;
+            out.push((oid, obj_type));
+            self.remaining -= 1;
+        }
+        Ok(count)
+    }
+}
+
+/// Walk a foreign Git repository's object store and spool every reachable
+/// `(ObjectHash, ObjectType)` the client needs into a temporary file: the
+/// wanted commits and their ancestors (minus `have`, bounded by `depth`),
+/// every tree and blob they reference (respecting `filter`), and any annotated
+/// tag objects (peeled to their target commit). Reads exclusively from
+/// `storage` (the foreign `.git/objects`), never the current Libra repository.
 ///
 /// Depth uses ADR-CL-02: shortest distance from any want, then one boundary
 /// pass after the union. A commit is a shallow boundary when at least one
 /// parent was not sent, or when a root sits exactly on the depth cutoff.
-fn collect_git_repo_entries(
+fn collect_git_repo_object_spool(
     storage: &ClientStorage,
     repo_path: &Path,
     want: &[String],
     have: &[String],
     depth: Option<usize>,
-) -> Result<(Vec<Entry>, Vec<String>), GitError> {
+    filter: Option<&ObjectFilter>,
+    hash_kind: HashKind,
+) -> Result<(OidSpool, Vec<String>), GitError> {
     let have_set: HashSet<String> = have.iter().cloned().collect();
-    let mut seen: HashSet<String> = have_set.clone();
-    let mut entries: Vec<Entry> = Vec::new();
+    let mut seen: HashSet<ObjectHash> = have
+        .iter()
+        .filter_map(|hex| crate::internal::object_format::parse_hex_for_kind(hash_kind, hex).ok())
+        .collect();
+    let mut spool = OidSpoolWriter::new(
+        hash_kind,
+        #[cfg(test)]
+        repo_path,
+    )?;
     let mut commit_seeds: Vec<ObjectHash> = Vec::new();
 
-    // Resolve each want; peel annotated tags (emitting each tag object) down to
-    // the commit they target.
+    // Resolve each want; peel annotated tags (spooling each tag object) down
+    // to the commit they target.
     for spec in want {
-        let Ok(oid) = crate::internal::object_format::parse_repo_oid(spec) else {
+        let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, spec) else {
             continue;
         };
         if matches!(storage.get_object_type(&oid), Ok(ObjectType::Tag)) {
             let mut current = oid;
             for _ in 0..32 {
-                if !seen.insert(current.to_string()) {
+                if !seen.insert(current) {
                     break;
                 }
                 let tag = Tag::from_bytes(&storage.get(&current)?, current)?;
                 let target = tag.object_hash;
-                entries.push(Entry::from(tag));
+                spool.push(current, ObjectType::Tag)?;
                 match storage.get_object_type(&target) {
                     Ok(ObjectType::Tag) => current = target,
                     Ok(ObjectType::Commit) => {
@@ -1131,15 +1428,14 @@ fn collect_git_repo_entries(
     let mut included_oids: Vec<ObjectHash> = included.iter().copied().collect();
     included_oids.sort_by_key(ToString::to_string);
     for oid in &included_oids {
-        seen.insert(oid.to_string());
+        seen.insert(*oid);
     }
     for oid in &included_oids {
         let graph = graphs.get(oid).ok_or_else(|| {
             GitError::CustomError(format!("internal walk missed included commit {oid}"))
         })?;
         tree_roots.push(graph.tree_id);
-        let commit = Commit::from_bytes(&storage.get(oid)?, *oid)?;
-        entries.push(Entry::from(commit));
+        spool.push(*oid, ObjectType::Commit)?;
     }
 
     let shallow = shallow_boundaries_for_depth(
@@ -1150,36 +1446,215 @@ fn collect_git_repo_entries(
         depth,
         &source_shallow,
     );
+    drop(included_oids);
+    drop(included);
+    drop(distances);
+    drop(graphs);
 
-    // Every tree and blob reachable from the collected commits.
-    let mut tree_queue: VecDeque<ObjectHash> = tree_roots.into_iter().collect();
-    while let Some(tree_oid) = tree_queue.pop_front() {
-        if !seen.insert(tree_oid.to_string()) {
-            continue;
-        }
-        let tree = Tree::from_bytes(&storage.get(&tree_oid)?, tree_oid)?;
-        for item in &tree.tree_items {
-            match item.mode {
-                TreeItemMode::Tree => tree_queue.push_back(item.id),
-                // A gitlink points at a commit in another repository.
-                TreeItemMode::Commit => {}
-                _ => {
-                    if seen.insert(item.id.to_string()) {
-                        let blob = Blob::from_bytes(&storage.get(&item.id)?, item.id)?;
-                        entries.push(Entry::from(blob));
+    // Every tree and blob reachable from the collected commits (filtered during
+    // traversal so dropped objects are neither spooled nor decoded).
+    match filter {
+        None => {
+            let mut tree_queue: VecDeque<ObjectHash> = tree_roots.into_iter().collect();
+            while let Some(tree_oid) = tree_queue.pop_front() {
+                if !seen.insert(tree_oid) {
+                    continue;
+                }
+                let tree = Tree::from_bytes(&storage.get(&tree_oid)?, tree_oid)?;
+                for item in &tree.tree_items {
+                    match item.mode {
+                        TreeItemMode::Tree => tree_queue.push_back(item.id),
+                        // A gitlink points at a commit in another repository.
+                        TreeItemMode::Commit => {}
+                        _ => {
+                            if seen.insert(item.id) {
+                                spool.push(item.id, ObjectType::Blob)?;
+                            }
+                        }
                     }
+                }
+                spool.push(tree_oid, ObjectType::Tree)?;
+            }
+        }
+        Some(ObjectFilter::BlobNone) => {
+            let mut tree_queue: VecDeque<ObjectHash> = tree_roots.into_iter().collect();
+            while let Some(tree_oid) = tree_queue.pop_front() {
+                if !seen.insert(tree_oid) {
+                    continue;
+                }
+                let tree = Tree::from_bytes(&storage.get(&tree_oid)?, tree_oid)?;
+                for item in &tree.tree_items {
+                    if matches!(item.mode, TreeItemMode::Tree) {
+                        tree_queue.push_back(item.id);
+                    }
+                }
+                spool.push(tree_oid, ObjectType::Tree)?;
+            }
+        }
+        Some(ObjectFilter::BlobNoneTreeDepth1) => {
+            for tree_oid in tree_roots {
+                if seen.insert(tree_oid) {
+                    spool.push(tree_oid, ObjectType::Tree)?;
                 }
             }
         }
-        entries.push(Entry::from(tree));
+        Some(ObjectFilter::SparseOid { rules, .. }) => {
+            let mut tree_queue: VecDeque<(ObjectHash, String)> = tree_roots
+                .into_iter()
+                .map(|root| (root, String::new()))
+                .collect();
+            let mut seen_tree_paths: HashSet<(ObjectHash, String)> = HashSet::new();
+            while let Some((tree_oid, prefix)) = tree_queue.pop_front() {
+                if !seen_tree_paths.insert((tree_oid, prefix.clone())) {
+                    continue;
+                }
+                let first_visit = seen.insert(tree_oid);
+                let tree = Tree::from_bytes(&storage.get(&tree_oid)?, tree_oid)?;
+                for item in &tree.tree_items {
+                    let path = if prefix.is_empty() {
+                        item.name.clone()
+                    } else {
+                        format!("{prefix}/{}", item.name)
+                    };
+                    if matches!(item.mode, TreeItemMode::Tree) {
+                        tree_queue.push_back((item.id, path));
+                    } else if matches!(item.mode, TreeItemMode::Blob)
+                        && rules.iter().any(|rule| sparse_rule_matches(rule, &path))
+                        && seen.insert(item.id)
+                    {
+                        spool.push(item.id, ObjectType::Blob)?;
+                    }
+                }
+                if first_visit {
+                    spool.push(tree_oid, ObjectType::Tree)?;
+                }
+            }
+        }
     }
 
     // include-tag: like `git-upload-pack`, also send an annotated tag object
     // whose target commit is being sent, so the receiver can create
     // `refs/tags/<name>` for tags it auto-follows.
-    include_reachable_tags(storage, repo_path, &have_set, &mut seen, &mut entries)?;
+    include_reachable_tags_to_spool(
+        storage, repo_path, &have_set, &mut seen, &mut spool, hash_kind,
+    )?;
 
-    Ok((entries, shallow))
+    let spool = spool.finish()?;
+    Ok((spool, shallow))
+}
+
+/// Decode one spooled object from `storage` into a pack [`Entry`].
+fn decode_spooled_object(
+    storage: &ClientStorage,
+    oid: ObjectHash,
+    obj_type: ObjectType,
+) -> Result<Entry, IoError> {
+    let data = storage
+        .get(&oid)
+        .map_err(|error| IoError::other(format!("failed to read object {oid}: {error}")))?;
+    Ok(Entry {
+        obj_type,
+        data,
+        hash: oid,
+        chain_len: 0,
+    })
+}
+
+/// Stream decoded entries from `spool` through a bounded channel into
+/// `pack_writer::encode_pack_stream`, and frame the encoded chunks directly
+/// onto a `FetchStream`.
+fn stream_git_repo_spool_to_fetch_response(
+    storage: ClientStorage,
+    spool: OidSpool,
+    shallow: Vec<String>,
+    hash_kind: HashKind,
+    #[cfg(test)] repo_path: &Path,
+) -> Result<FetchStream, IoError> {
+    let total_objects = spool.total_objects();
+    let (entry_tx, entry_rx) =
+        tokio::sync::mpsc::channel::<Result<Entry, IoError>>(GIT_REPO_STREAM_CHANNEL_CAPACITY);
+
+    #[cfg(test)]
+    let probe = test_support::active_residency_probe(repo_path);
+
+    #[cfg(test)]
+    let encoder_entry_rx = if let Some(probe) = probe.clone() {
+        let (tap_tx, tap_rx) = tokio::sync::mpsc::channel::<Result<Entry, IoError>>(1);
+        let mut upstream = entry_rx;
+        tokio::spawn(async move {
+            while let Some(item) = upstream.recv().await {
+                let is_ok = item.is_ok();
+                if tap_tx.send(item).await.is_err() {
+                    if is_ok {
+                        probe.on_entry_consumed();
+                    }
+                    break;
+                }
+                if is_ok {
+                    probe.on_entry_consumed();
+                }
+            }
+        });
+        tap_rx
+    } else {
+        entry_rx
+    };
+    #[cfg(not(test))]
+    let encoder_entry_rx = entry_rx;
+
+    let pack_rx = crate::internal::pack_writer::encode_pack_stream(
+        encoder_entry_rx,
+        total_objects,
+        hash_kind,
+        0,
+    );
+
+    if total_objects == 0 {
+        drop(spool);
+        drop(entry_tx);
+    } else {
+        let mut reader = spool.open_reader()?;
+        tokio::task::spawn_blocking(move || {
+            let mut batch: Vec<(ObjectHash, ObjectType)> =
+                Vec::with_capacity(GIT_REPO_DECODE_BATCH_SIZE);
+            loop {
+                let read = match reader.read_batch(GIT_REPO_DECODE_BATCH_SIZE, &mut batch) {
+                    Ok(count) => count,
+                    Err(error) => {
+                        let _ = entry_tx.blocking_send(Err(error));
+                        break;
+                    }
+                };
+                if read == 0 {
+                    break;
+                }
+                for (oid, obj_type) in batch.drain(..) {
+                    match decode_spooled_object(&storage, oid, obj_type) {
+                        Ok(entry) => {
+                            #[cfg(test)]
+                            if let Some(probe) = &probe {
+                                probe.on_entry_decoded();
+                            }
+                            if entry_tx.blocking_send(Ok(entry)).is_err() {
+                                #[cfg(test)]
+                                if let Some(probe) = &probe {
+                                    probe.on_entry_consumed();
+                                }
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = entry_tx.blocking_send(Err(error));
+                            return;
+                        }
+                    }
+                }
+            }
+            // `reader` drops here, closing and deleting the temporary OID spool file.
+        });
+    }
+
+    Ok(frame_pack_stream_to_fetch_response(pack_rx, shallow))
 }
 
 /// Graph facts needed after the shortest-distance walk.
@@ -1297,12 +1772,13 @@ fn shallow_boundaries_for_depth(
 }
 
 /// Add annotated tag objects whose peeled target is in the just-sent set.
-fn include_reachable_tags(
+fn include_reachable_tags_to_spool(
     storage: &ClientStorage,
     repo_path: &Path,
     have_set: &HashSet<String>,
-    seen: &mut HashSet<String>,
-    entries: &mut Vec<Entry>,
+    seen: &mut HashSet<ObjectHash>,
+    spool: &mut OidSpoolWriter,
+    hash_kind: HashKind,
 ) -> Result<(), GitError> {
     let Ok(refs) = read_git_repo_refs(repo_path) else {
         return Ok(());
@@ -1324,52 +1800,27 @@ fn include_reachable_tags(
         let Some(target) = peeled.get(&r._ref) else {
             continue; // lightweight tag: no tag object to send
         };
+        let Ok(target_oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, target)
+        else {
+            continue;
+        };
+        let Ok(tag_oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, &r._hash)
+        else {
+            continue;
+        };
         // Send only when the target was just packed (not merely already had) and
         // the tag object itself has not been sent yet.
-        if !seen.contains(target) || have_set.contains(target) || seen.contains(&r._hash) {
+        if !seen.contains(&target_oid) || have_set.contains(target) || seen.contains(&tag_oid) {
             continue;
         }
-        if let Ok(oid) = crate::internal::object_format::parse_repo_oid(&r._hash)
-            && matches!(storage.get_object_type(&oid), Ok(ObjectType::Tag))
-        {
-            let tag = Tag::from_bytes(&storage.get(&oid)?, oid)?;
-            seen.insert(r._hash.clone());
-            entries.push(Entry::from(tag));
+        if matches!(storage.get_object_type(&tag_oid), Ok(ObjectType::Tag)) {
+            // Validate tag object parses cleanly before spooling.
+            let _ = Tag::from_bytes(&storage.get(&tag_oid)?, tag_oid)?;
+            seen.insert(tag_oid);
+            spool.push(tag_oid, ObjectType::Tag)?;
         }
     }
     Ok(())
-}
-
-/// Encode `entries` into a v2 pack and wrap it in the upload-pack wire response
-/// (`NAK`, then the pack over sideband-64k channel 1 with channel-2 progress,
-/// then a flush). Shared by the Libra-native and foreign-Git fetch paths.
-/// A valid empty v2 pack: the 12-byte header followed by its trailer hashed in
-/// the repository's hash kind. Sent when an up-to-date fetch has nothing to give.
-fn empty_pack_bytes(hash_kind: HashKind) -> Vec<u8> {
-    let mut pack = Vec::with_capacity(32);
-    pack.extend_from_slice(b"PACK");
-    pack.extend_from_slice(&2u32.to_be_bytes());
-    pack.extend_from_slice(&0u32.to_be_bytes());
-    match hash_kind {
-        HashKind::Sha1 => {
-            use sha1::Digest;
-            let mut hasher = sha1::Sha1::new();
-            hasher.update(&pack);
-            pack.extend_from_slice(&hasher.finalize());
-        }
-        HashKind::Sha256 => {
-            use sha2::Digest;
-            let mut hasher = sha2::Sha256::new();
-            hasher.update(&pack);
-            pack.extend_from_slice(&hasher.finalize());
-        }
-        HashKind::Blake3 => {
-            let mut hasher = git_internal::utils::HashAlgorithm::new_for_kind(HashKind::Blake3);
-            hasher.update(&pack);
-            pack.extend_from_slice(hasher.finalize_object_hash().as_ref());
-        }
-    }
-    pack
 }
 
 /// Build the pack entry for a blob or tree want, if `oid` is one.
@@ -1493,72 +1944,156 @@ fn apply_object_filter(entries: Vec<Entry>, filter: ObjectFilter) -> Vec<Entry> 
     }
 }
 
+fn append_sideband_frame(out: &mut BytesMut, channel: u8, payload: &[u8]) {
+    let pkt_len = payload.len() + 5; // 4-byte hex length + 1-byte sideband channel + payload
+    let len_hex = format!("{pkt_len:04x}");
+    out.extend_from_slice(len_hex.as_bytes());
+    out.extend_from_slice(&[channel]);
+    out.extend_from_slice(payload);
+}
+
+fn build_response_preamble(shallow: &[String]) -> Bytes {
+    let mut preamble = BytesMut::new();
+    // Shallow boundary section: `shallow <oid>` pkt-lines, then a flush, before
+    // the NAK — so the receiver can persist the shallow metadata.
+    if !shallow.is_empty() {
+        for oid in shallow {
+            let line = format!("shallow {oid}\n");
+            let len_hex = format!("{:04x}", line.len() + 4);
+            preamble.extend_from_slice(len_hex.as_bytes());
+            preamble.extend_from_slice(line.as_bytes());
+        }
+        preamble.extend_from_slice(b"0000");
+    }
+    let nak_line = "NAK\n";
+    let nak_len_hex = format!("{:04x}", nak_line.len() + 4);
+    preamble.extend_from_slice(nak_len_hex.as_bytes());
+    preamble.extend_from_slice(nak_line.as_bytes());
+    preamble.freeze()
+}
+
+struct PackResponseStreamState {
+    preamble: Option<Bytes>,
+    pack_rx: tokio::sync::mpsc::Receiver<Result<Bytes, IoError>>,
+    current_chunk: Bytes,
+    current_offset: usize,
+    pending: Vec<u8>,
+    header_magic: [u8; 4],
+    total_pack_bytes: u64,
+    finished: bool,
+}
+
+/// Frame a streaming pack byte channel into upload-pack pkt-line / sideband-1
+/// chunks (≤ 65 500 B each) yielded directly onto `FetchStream` without
+/// materializing full `pack_data` or `response_data` buffers.
+fn frame_pack_stream_to_fetch_response(
+    pack_rx: tokio::sync::mpsc::Receiver<Result<Bytes, IoError>>,
+    shallow: Vec<String>,
+) -> FetchStream {
+    let state = PackResponseStreamState {
+        preamble: Some(build_response_preamble(&shallow)),
+        pack_rx,
+        current_chunk: Bytes::new(),
+        current_offset: 0,
+        pending: Vec::with_capacity(SIDEBAND_CHUNK_SIZE),
+        header_magic: [0_u8; 4],
+        total_pack_bytes: 0,
+        finished: false,
+    };
+
+    let response_stream = stream::unfold(state, |mut state| async move {
+        if let Some(preamble) = state.preamble.take() {
+            return Some((Ok(preamble), state));
+        }
+        if state.finished {
+            return None;
+        }
+
+        loop {
+            if state.current_offset < state.current_chunk.len() {
+                let remaining = &state.current_chunk[state.current_offset..];
+                let space = SIDEBAND_CHUNK_SIZE - state.pending.len();
+                let take = remaining.len().min(space);
+                let slice = &remaining[..take];
+
+                if state.total_pack_bytes < 4 {
+                    let already = state.total_pack_bytes as usize;
+                    let copy_len = (4 - already).min(slice.len());
+                    state.header_magic[already..already + copy_len]
+                        .copy_from_slice(&slice[..copy_len]);
+                }
+                state.total_pack_bytes += slice.len() as u64;
+                state.pending.extend_from_slice(slice);
+                state.current_offset += take;
+
+                if state.total_pack_bytes >= 4 && &state.header_magic != b"PACK" {
+                    state.finished = true;
+                    return Some((Err(IoError::other("Invalid pack signature")), state));
+                }
+
+                if state.pending.len() == SIDEBAND_CHUNK_SIZE {
+                    let mut frame = BytesMut::with_capacity(SIDEBAND_CHUNK_SIZE + 5);
+                    append_sideband_frame(&mut frame, 1, &state.pending);
+                    state.pending.clear();
+                    return Some((Ok(frame.freeze()), state));
+                }
+                continue;
+            }
+
+            match state.pack_rx.recv().await {
+                Some(Ok(bytes)) => {
+                    if !bytes.is_empty() {
+                        state.current_chunk = bytes;
+                        state.current_offset = 0;
+                    }
+                }
+                Some(Err(error)) => {
+                    state.finished = true;
+                    return Some((Err(error), state));
+                }
+                None => {
+                    state.finished = true;
+                    if state.total_pack_bytes < 12 || &state.header_magic != b"PACK" {
+                        return Some((Err(IoError::other("Invalid pack signature")), state));
+                    }
+                    let mut final_frame = BytesMut::with_capacity(state.pending.len() + 9);
+                    if !state.pending.is_empty() {
+                        append_sideband_frame(&mut final_frame, 1, &state.pending);
+                        state.pending.clear();
+                    }
+                    final_frame.extend_from_slice(b"0000");
+                    return Some((Ok(final_frame.freeze()), state));
+                }
+            }
+        }
+    });
+
+    Box::pin(response_stream) as FetchStream
+}
+
 async fn encode_entries_to_fetch_response(
     entries: Vec<Entry>,
     shallow: Vec<String>,
     hash_kind: HashKind,
 ) -> Result<FetchStream, IoError> {
-    // An up-to-date fetch produces no objects; `PackEncoder` panics on a
-    // zero-object pack, so emit a valid empty pack (header + trailer) instead.
-    // The hash kind is passed explicitly so we never depend on a thread-local
-    // held across this `.await` (Tokio may resume on another worker thread).
-    let pack_data = if entries.is_empty() {
-        empty_pack_bytes(hash_kind)
-    } else {
-        // ADR-CLH-01 / ADR-IG-01: reuse the single fixed pack encoder. The
-        // pre-fix in-house copy fed every entry into a bounded channel before
-        // draining the output, deadlocking the fetch on > ~2 000 objects
-        // (symptom: local-path clone stuck at "Fetching objects", 0% CPU).
-        crate::internal::pack_writer::encode_pack_bytes(entries, hash_kind).await?
-    };
+    // ADR-CLH-01 / ADR-IG-01 / IG-05: reuse the single streaming pack encoder
+    // and frame chunks directly into `FetchStream` without materializing whole
+    // `pack_data` or `response_data` vectors.
+    let total_objects = entries.len();
+    let (entry_tx, entry_rx) =
+        tokio::sync::mpsc::channel::<Result<Entry, IoError>>(GIT_REPO_STREAM_CHANNEL_CAPACITY);
+    let pack_rx =
+        crate::internal::pack_writer::encode_pack_stream(entry_rx, total_objects, hash_kind, 0);
 
-    if pack_data.len() < 12 || &pack_data[0..4] != b"PACK" {
-        return Err(IoError::other("Invalid pack signature"));
-    }
-
-    let mut response_data = Vec::new();
-
-    // Shallow boundary section: `shallow <oid>` pkt-lines, then a flush, before
-    // the NAK — so the receiver can persist the shallow metadata.
-    if !shallow.is_empty() {
-        for oid in &shallow {
-            let line = format!("shallow {oid}\n");
-            let len_hex = format!("{:04x}", line.len() + 4);
-            response_data.extend_from_slice(len_hex.as_bytes());
-            response_data.extend_from_slice(line.as_bytes());
+    tokio::spawn(async move {
+        for entry in entries {
+            if entry_tx.send(Ok(entry)).await.is_err() {
+                break;
+            }
         }
-        response_data.extend_from_slice(b"0000");
-    }
+    });
 
-    let nak_line = "NAK\n";
-    let nak_len_hex = format!("{:04x}", nak_line.len() + 4);
-    response_data.extend_from_slice(nak_len_hex.as_bytes());
-    response_data.extend_from_slice(nak_line.as_bytes());
-
-    let chunk_size = 65500;
-    for chunk in pack_data.chunks(chunk_size) {
-        let mut sideband_data = Vec::with_capacity(1 + chunk.len());
-        sideband_data.push(1);
-        sideband_data.extend_from_slice(chunk);
-        let len_hex = format!("{:04x}", sideband_data.len() + 4);
-        response_data.extend_from_slice(len_hex.as_bytes());
-        response_data.extend_from_slice(&sideband_data);
-
-        const PROGRESS_CHUNK_INTERVAL: usize = 10;
-        if response_data.len() % (chunk_size * PROGRESS_CHUNK_INTERVAL) == 0 {
-            let progress_msg = format!("Pack {}/{}...\n", response_data.len(), pack_data.len());
-            let mut progress_data = Vec::with_capacity(1 + progress_msg.len());
-            progress_data.push(2);
-            progress_data.extend_from_slice(progress_msg.as_bytes());
-            let progress_len_hex = format!("{:04x}", progress_data.len() + 4);
-            response_data.extend_from_slice(progress_len_hex.as_bytes());
-            response_data.extend_from_slice(&progress_data);
-        }
-    }
-    response_data.extend_from_slice(b"0000");
-
-    let response_stream = stream::iter(vec![Ok(Bytes::from(response_data))]);
-    Ok(Box::pin(response_stream) as FetchStream)
+    Ok(frame_pack_stream_to_fetch_response(pack_rx, shallow))
 }
 
 fn tag_object_hash(object: &tag::TagObject) -> String {
@@ -2256,13 +2791,26 @@ mod tests {
         let storage =
             ClientStorage::try_init_local(gdeep.git_dir.join("objects")).expect("storage");
         let wants: Vec<String> = want.iter().map(|oid| (*oid).to_string()).collect();
-        let (entries, shallow) =
-            collect_git_repo_entries(&storage, &gdeep.git_dir, &wants, &[], depth).unwrap();
-        let mut commits: Vec<String> = entries
-            .iter()
-            .filter(|entry| entry.obj_type == ObjectType::Commit)
-            .map(|entry| entry.hash.to_string())
-            .collect();
+        let (spool, shallow) = collect_git_repo_object_spool(
+            &storage,
+            &gdeep.git_dir,
+            &wants,
+            &[],
+            depth,
+            None,
+            hash_kind,
+        )
+        .unwrap();
+        let mut reader = spool.open_reader().unwrap();
+        let mut batch = Vec::new();
+        let mut commits: Vec<String> = Vec::new();
+        while reader.read_batch(64, &mut batch).unwrap() > 0 {
+            for (oid, obj_type) in batch.drain(..) {
+                if obj_type == ObjectType::Commit {
+                    commits.push(oid.to_string());
+                }
+            }
+        }
         commits.sort();
         (commits, shallow)
     }
@@ -2380,6 +2928,183 @@ mod tests {
             shallow,
             vec![gdeep.c2.clone()],
             "source shallow merges into the result"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial(residency)]
+    async fn git_repo_fetch_streams_entries_with_bounded_residency() {
+        use std::{io::Write as _, process::Stdio};
+
+        use futures_util::StreamExt;
+
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("large-git-src.git");
+        assert!(
+            run_git(None, ["init", "--bare", repo.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Build a 2 500-blob commit via `git fast-import` so the fixture
+        // exceeds the bounded channel capacity (256) and 1 000-entry R2 bound
+        // in milliseconds.
+        let blob_count = 2_500_usize;
+        let mut import = run_git(Some(&repo), ["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git fast-import");
+        {
+            let stdin = import.stdin.as_mut().expect("fast-import stdin");
+            writeln!(stdin, "commit refs/heads/main").unwrap();
+            writeln!(
+                stdin,
+                "committer Tester <tester@example.com> 1700000000 +0000"
+            )
+            .unwrap();
+            writeln!(stdin, "data 12").unwrap();
+            writeln!(stdin, "bulk import\n").unwrap();
+            for i in 0..blob_count {
+                let body = format!("file-{i:05}-{}", "a".repeat(256));
+                writeln!(stdin, "M 100644 inline f{i:05}.txt").unwrap();
+                writeln!(stdin, "data {}", body.len()).unwrap();
+                stdin.write_all(body.as_bytes()).unwrap();
+                writeln!(stdin).unwrap();
+            }
+            writeln!(stdin, "done").unwrap();
+        }
+        let import_out = import.wait_with_output().unwrap();
+        assert!(
+            import_out.status.success(),
+            "git fast-import failed: {}",
+            String::from_utf8_lossy(&import_out.stderr)
+        );
+        let head = git_rev_parse(&repo, "refs/heads/main");
+
+        let client = LocalClient::from_path(&repo).unwrap();
+        let probe_guard = test_support::arm_residency_probe(client.repo_path());
+
+        let mut stream = client
+            .fetch_objects(&[], std::slice::from_ref(&head), &[], None, None)
+            .await
+            .expect("fetch_objects should start streaming");
+
+        // Read the first yielded chunk (`NAK\n`), then pause briefly so the
+        // background decoder & encoder hit bounded-channel backpressure.
+        let first = timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("first frame in budget")
+            .expect("stream non-empty")
+            .expect("first frame ok");
+        assert_eq!(first.as_ref(), b"0008NAK\n");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let mut wire_chunks = vec![first];
+        let mut max_frame_len = 0_usize;
+        while let Some(chunk) = timeout(Duration::from_secs(30), stream.next())
+            .await
+            .expect("stream chunk in budget")
+        {
+            let bytes = chunk.expect("stream chunk ok");
+            max_frame_len = max_frame_len.max(bytes.len());
+            wire_chunks.push(bytes);
+        }
+
+        let probe = probe_guard.probe();
+        let total_decoded = probe.total_decoded();
+        let peak_resident = probe.peak_resident();
+        assert!(
+            total_decoded >= blob_count + 2,
+            "expected at least {} decoded entries (blobs + tree + commit), got {total_decoded}",
+            blob_count + 2
+        );
+        assert!(
+            peak_resident <= GIT_REPO_STREAM_CHANNEL_CAPACITY + GIT_REPO_DECODE_BATCH_SIZE,
+            "peak resident decoded entries ({peak_resident}) exceeded bounded ceiling ({})",
+            GIT_REPO_STREAM_CHANNEL_CAPACITY + GIT_REPO_DECODE_BATCH_SIZE
+        );
+        assert!(
+            peak_resident <= 1_000 + GIT_REPO_DECODE_BATCH_SIZE,
+            "peak resident entries ({peak_resident}) must satisfy M-MEM R2 (<= 1000 + batch)"
+        );
+        assert!(
+            max_frame_len <= SIDEBAND_CHUNK_SIZE + 9,
+            "streamed sideband frame ({max_frame_len} B) must stay bounded to one chunk"
+        );
+
+        // Verify OID spool temp file was deleted after completion.
+        let first_spools = probe.spool_paths();
+        assert_eq!(first_spools.len(), 1, "expected one OID spool file");
+        for spool_path in &first_spools {
+            assert!(
+                !spool_path.exists(),
+                "OID spool file '{}' must be cleaned up after completion",
+                spool_path.display()
+            );
+        }
+
+        // Verify the streamed wire response decodes to a valid pack with all objects.
+        let mut wire = Vec::new();
+        for chunk in wire_chunks {
+            wire.extend_from_slice(&chunk);
+        }
+        let mut cursor = wire.as_slice();
+        let mut pack = Vec::new();
+        let mut saw_flush = false;
+        while cursor.len() >= 4 {
+            let len_str = std::str::from_utf8(&cursor[..4]).unwrap();
+            let pkt_len = usize::from_str_radix(len_str, 16).unwrap();
+            if pkt_len == 0 {
+                saw_flush = true;
+                break;
+            }
+            let payload = &cursor[4..pkt_len];
+            cursor = &cursor[pkt_len..];
+            if payload == b"NAK\n" {
+                continue;
+            }
+            assert_eq!(payload[0], 1, "expected sideband channel 1");
+            assert!(
+                payload.len() - 1 <= SIDEBAND_CHUNK_SIZE,
+                "sideband payload {} exceeds {SIDEBAND_CHUNK_SIZE}",
+                payload.len() - 1
+            );
+            pack.extend_from_slice(&payload[1..]);
+        }
+        assert!(saw_flush, "expected trailing flush packet");
+        assert_eq!(&pack[..4], b"PACK");
+        let pack_obj_count = u32::from_be_bytes(pack[8..12].try_into().unwrap()) as usize;
+        assert_eq!(pack_obj_count, total_decoded);
+        let payload_len = pack.len() - HashKind::Sha1.size();
+        let expected_checksum = ObjectHash::new_for_kind(HashKind::Sha1, &pack[..payload_len]);
+        assert_eq!(&pack[payload_len..], expected_checksum.as_ref());
+
+        // Early stream drop must abort the decoder and clean up its OID spool file.
+        let mut dropped_stream = client
+            .fetch_objects(&[], std::slice::from_ref(&head), &[], None, None)
+            .await
+            .expect("second fetch_objects");
+        let _ = dropped_stream.next().await;
+        drop(dropped_stream);
+
+        let all_spools = probe.spool_paths();
+        assert_eq!(all_spools.len(), 2, "expected second OID spool file");
+        let dropped_spool = &all_spools[1];
+        let mut cleaned = false;
+        for _ in 0..50 {
+            if !dropped_spool.exists() {
+                cleaned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            cleaned,
+            "OID spool file '{}' must be cleaned up when FetchStream is dropped early",
+            dropped_spool.display()
         );
     }
 }
