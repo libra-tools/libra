@@ -48,6 +48,10 @@ use crate::{
 #[allow(clippy::items_after_test_module)]
 mod agent_capture;
 mod coverage;
+pub mod managed_delete;
+pub mod managed_restore;
+pub mod managed_snapshot;
+pub mod managed_sync;
 mod metadata;
 mod object_format;
 mod restore;
@@ -94,6 +98,17 @@ EXAMPLES:
     libra cloud restore --repo-id <uuid>          Restore by repository ID
     libra cloud restore --name my-project --metadata-only
                                                   Restore object index only (no blob payloads)
+    libra cloud snapshot --capture-mode lock --external-writes-stopped --verify-only
+                                                  Verify consistent managed snapshot export
+    libra cloud sync --managed --subject <id> --display-name my-repo --capture-mode lock --external-writes-stopped
+                                                  Upload consistent snapshot to managed storage
+    libra cloud sync --managed --abort-upload-id <upload-id>
+                                                  Abort an unfinished managed upload session
+    libra cloud restore --managed --list-subjects Discover authorized managed storage subjects
+    libra cloud restore --managed --subject <id> --repo-id <id> --incarnation 1 --target /path/to/new-dir
+                                                  Restore verified managed snapshot to a new path
+    libra cloud delete --subject <id> --list-deletable
+                                                  List deletable managed repositories (owner)
     libra cloud --json sync                       Structured JSON output for agents
     libra cloud sync --progress=json              NDJSON progress events for automation";
 
@@ -104,50 +119,118 @@ pub struct CloudArgs {
     pub command: CloudCommand,
 }
 
+impl CloudArgs {
+    /// Returns `true` when this invocation targets the managed repository storage path
+    /// rather than self-managed D1/R2 backup.
+    pub fn is_managed(&self) -> bool {
+        match &self.command {
+            CloudCommand::Snapshot(_) | CloudCommand::Delete(_) => true,
+            CloudCommand::Sync(args) => args.managed.managed,
+            CloudCommand::Restore(args) => args.managed.managed,
+            CloudCommand::Status(_) => false,
+        }
+    }
+
+    /// Returns `true` when CLI preflight should resolve a local repository before dispatch.
+    pub fn requires_repo(&self) -> bool {
+        match &self.command {
+            CloudCommand::Snapshot(args) => args.repo.is_none(),
+            CloudCommand::Delete(_) => false,
+            CloudCommand::Restore(args) => !args.managed.managed,
+            CloudCommand::Sync(args) => {
+                !(args.managed.managed
+                    && (args.managed.abort_upload_id.is_some()
+                        || args.managed.resume_upload_id.is_some()))
+            }
+            CloudCommand::Status(_) => true,
+        }
+    }
+
+    /// Returns `true` when self-managed `object_index` repair must complete before dispatch.
+    /// Managed storage commands never read or mutate self-managed `is_synced` state.
+    pub fn requires_complete_object_index(&self) -> bool {
+        !self.is_managed()
+    }
+
+    /// Returns `true` when self-managed global D1/R2 storage configuration is required.
+    pub fn requires_global_storage_config(&self) -> bool {
+        !self.is_managed()
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum CloudCommand {
-    /// Sync local repository to cloud (D1 + R2)
+    /// Sync local repository to cloud (D1 + R2, or managed storage with --managed)
     Sync(SyncArgs),
-    /// Restore repository from cloud
+    /// Restore repository from cloud (D1 + R2, or managed storage with --managed)
     Restore(RestoreArgs),
     /// Show cloud sync status
     Status(StatusArgs),
+    /// Export and verify a consistent local snapshot for managed repository storage
+    Snapshot(managed_snapshot::ManagedSnapshotArgs),
+    /// Explicitly delete a managed storage repository (owner role required)
+    Delete(managed_delete::ManagedDeleteArgs),
 }
+
+/// Default batch size for self-managed D1/R2 object uploads.
+pub const DEFAULT_SELF_MANAGED_BATCH_SIZE: usize = 50;
 
 #[derive(Parser, Debug)]
 pub struct SyncArgs {
-    /// Force sync all objects, not just unsynced ones
+    /// Force sync all objects, not just unsynced ones (self-managed D1/R2 only)
     #[arg(long)]
     pub force: bool,
 
-    /// Number of objects to upload per D1/R2 batch (default: 50)
-    #[arg(long, value_name = "N", default_value = "50")]
-    pub batch_size: usize,
+    /// Number of objects to upload per D1/R2 batch (default: 50, self-managed only)
+    #[arg(long, value_name = "N")]
+    pub batch_size: Option<usize>,
+
+    #[command(flatten)]
+    pub managed: managed_sync::ManagedSyncFlags,
+}
+
+impl SyncArgs {
+    /// Effective self-managed D1/R2 upload batch size (defaults to 50).
+    pub fn effective_batch_size(&self) -> usize {
+        self.batch_size.unwrap_or(DEFAULT_SELF_MANAGED_BATCH_SIZE)
+    }
 }
 
 #[derive(Parser, Debug)]
+#[command(group(
+    clap::ArgGroup::new("restore_mode")
+        .required(true)
+        .multiple(true)
+        .args([
+            "repo_id",
+            "name",
+            "managed",
+            "list_subjects",
+            "list_repos",
+            "subject",
+            "incarnation",
+            "target",
+            "expected_protocol_digest",
+            "expected_profile",
+            "activate_quarantined",
+            "confirm_activate",
+        ])
+))]
 pub struct RestoreArgs {
-    /// Repository ID (UUID) to restore from the cloud (mutually exclusive with --name)
-    #[arg(
-        long,
-        value_name = "UUID",
-        required_unless_present = "name",
-        conflicts_with = "name"
-    )]
+    /// Repository ID to restore from the cloud (UUID for self-managed, opaque ID for --managed)
+    #[arg(long, value_name = "ID", conflicts_with = "name")]
     pub repo_id: Option<String>,
 
-    /// Repository name to restore from the cloud (mutually exclusive with --repo-id)
-    #[arg(
-        long,
-        value_name = "NAME",
-        required_unless_present = "repo_id",
-        conflicts_with = "repo_id"
-    )]
+    /// Repository name to restore from self-managed D1/R2 (mutually exclusive with --repo-id)
+    #[arg(long, value_name = "NAME", conflicts_with = "repo_id")]
     pub name: Option<String>,
 
-    /// Only restore metadata (object index), not objects
+    /// Only restore metadata (object index), not objects (self-managed D1/R2 only)
     #[arg(long)]
     pub metadata_only: bool,
+
+    #[command(flatten)]
+    pub managed: managed_restore::ManagedRestoreFlags,
 }
 
 #[derive(Parser, Debug)]
@@ -710,39 +793,279 @@ struct CloudStatusObjectOutput {
     size: i64,
 }
 
-/// Execute cloud command
-pub async fn execute(args: CloudArgs) -> CliResult<()> {
-    match args.command {
-        CloudCommand::Sync(sync_args) => execute_sync(sync_args)
-            .await
-            .map_err(|e| cloud_cli_error_typed("sync", e))?,
-        CloudCommand::Restore(restore_args) => execute_restore(restore_args)
-            .await
-            .map_err(|e| cloud_cli_error_typed("restore", e))?,
-        CloudCommand::Status(status_args) => execute_status(status_args)
-            .await
-            .map_err(|e| cloud_cli_error_typed("status", e))?,
+fn validate_restore_mode_separation(args: &RestoreArgs, explicit_host: bool) -> CliResult<()> {
+    if args.managed.managed {
+        let mut self_managed_flags = Vec::new();
+        if args.name.is_some() {
+            self_managed_flags.push("--name");
+        }
+        if args.metadata_only {
+            self_managed_flags.push("--metadata-only");
+        }
+        if !self_managed_flags.is_empty() {
+            return Err(CliError::command_usage(format!(
+                "self-managed restore options ({}) apply only to self-managed D1/R2 restore, not `libra cloud restore --managed`",
+                self_managed_flags.join(", ")
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        return Ok(());
     }
 
+    let mut managed_flags = Vec::new();
+    if explicit_host || args.managed.host != managed_sync::DEFAULT_MANAGED_HOST {
+        managed_flags.push("--host");
+    }
+    if args.managed.list_subjects {
+        managed_flags.push("--list-subjects");
+    }
+    if args.managed.list_repos {
+        managed_flags.push("--list-repos");
+    }
+    if args.managed.subject.is_some() {
+        managed_flags.push("--subject");
+    }
+    if args.managed.incarnation.is_some() {
+        managed_flags.push("--incarnation");
+    }
+    if args.managed.target.is_some() {
+        managed_flags.push("--target");
+    }
+    if args.managed.expected_protocol_digest.is_some() {
+        managed_flags.push("--expected-protocol-digest");
+    }
+    if args.managed.expected_profile.is_some() {
+        managed_flags.push("--expected-profile");
+    }
+    if args.managed.activate_quarantined.is_some() {
+        managed_flags.push("--activate-quarantined");
+    }
+    if args.managed.confirm_activate {
+        managed_flags.push("--confirm-activate");
+    }
+    if !managed_flags.is_empty() {
+        return Err(CliError::command_usage(format!(
+            "managed restore options ({}) require `--managed`",
+            managed_flags.join(", ")
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+
+    if args.repo_id.is_none() && args.name.is_none() {
+        return Err(CliError::command_usage(
+            "either --repo-id <ID> or --name <NAME> is required for self-managed `libra cloud restore`",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
     Ok(())
 }
 
+fn validate_sync_mode_separation(args: &SyncArgs) -> CliResult<()> {
+    if args.managed.managed {
+        let mut self_managed_flags = Vec::new();
+        if args.force {
+            self_managed_flags.push("--force");
+        }
+        if args.batch_size.is_some() {
+            self_managed_flags.push("--batch-size");
+        }
+        if args.managed.clear_self_managed_metadata_cache {
+            self_managed_flags.push("--clear-self-managed-metadata-cache");
+        }
+        if !self_managed_flags.is_empty() {
+            return Err(CliError::command_usage(format!(
+                "self-managed sync options ({}) apply only to self-managed D1/R2 sync, not `libra cloud sync --managed`",
+                self_managed_flags.join(", ")
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        if args.managed.abort_upload_id.is_some() {
+            managed_sync::validate_managed_abort_args(&args.managed)
+                .map_err(|e| e.into_cli_error("sync"))?;
+        }
+        return Ok(());
+    }
+
+    let managed_flags = args.managed.explicit_managed_only_flag_names();
+    if !managed_flags.is_empty() {
+        return Err(CliError::command_usage(format!(
+            "managed upload options ({}) require `--managed`",
+            managed_flags.join(", ")
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if args.managed.clear_self_managed_metadata_cache && !args.force {
+        return Err(CliError::command_usage(
+            "--clear-self-managed-metadata-cache requires `--force`",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    Ok(())
+}
+
+/// Validate `libra cloud` CLI flag separation and mode requirements before preflight or dispatch.
+pub fn validate_cli_args(args: &CloudArgs) -> CliResult<()> {
+    validate_cli_args_with_restore_host(args, false)
+}
+
+/// Validate `libra cloud` CLI flags, additionally propagating whether `--host` was explicitly
+/// supplied on the command line for `cloud restore` (even when matching the default value).
+pub fn validate_cli_args_with_restore_host(
+    args: &CloudArgs,
+    restore_explicit_host: bool,
+) -> CliResult<()> {
+    match &args.command {
+        CloudCommand::Sync(sync_args) => validate_sync_mode_separation(sync_args),
+        CloudCommand::Restore(restore_args) => {
+            validate_restore_mode_separation(restore_args, restore_explicit_host)
+        }
+        CloudCommand::Status(_) | CloudCommand::Snapshot(_) | CloudCommand::Delete(_) => Ok(()),
+    }
+}
+
+async fn self_managed_local_capture_kinds() -> CloudResult<Vec<String>> {
+    use sea_orm::Statement;
+
+    let repository = db::get_db_conn_instance().await;
+    let db_conn = agent_capture::local_capture_catalog(&repository).await?;
+    let backend = db_conn.get_database_backend();
+    let present = db_conn
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_session' LIMIT 1"
+                .to_string(),
+        ))
+        .await
+        .map_err(|error| {
+            CloudError::Generic(format!("read agent_session before cloud sync: {error}"))
+        })?;
+    if present.is_none() {
+        return Ok(Vec::new());
+    }
+    let rows = db_conn
+        .query_all_raw(Statement::from_string(
+            backend,
+            "SELECT DISTINCT agent_kind FROM agent_session ORDER BY agent_kind".to_string(),
+        ))
+        .await
+        .map_err(|error| {
+            CloudError::Generic(format!(
+                "read agent_session.agent_kind before cloud sync: {error}"
+            ))
+        })?;
+    rows.into_iter()
+        .map(|row| {
+            row.try_get_by::<String, _>("agent_kind").map_err(|error| {
+                CloudError::Generic(format!(
+                    "decode agent_session.agent_kind before cloud sync: {error}"
+                ))
+            })
+        })
+        .collect()
+}
+
+async fn preflight_self_managed_local_sync(batch_size: usize) -> CloudResult<Vec<String>> {
+    if batch_size < 1 {
+        return Err(CloudError::Generic(
+            "Batch size must be at least 1".to_string(),
+        ));
+    }
+    let local_kinds = self_managed_local_capture_kinds().await?;
+    let rejected: Vec<String> = local_kinds
+        .iter()
+        .filter(|kind| !sync::CLOUD_CAPTURE_KIND_ALLOWLIST.contains(&kind.as_str()))
+        .cloned()
+        .collect();
+    if !rejected.is_empty() {
+        return Err(CloudError::LocalCaptureKindRefused(format!(
+            "cloud sync refused before any remote write: agent_session.agent_kind {} is outside the cloud capture allowlist and was not mirrored",
+            rejected.join(", ")
+        )));
+    }
+    Ok(local_kinds)
+}
+
+async fn preflight_self_managed_sync_before_cache_clear(batch_size: usize) -> CloudResult<()> {
+    let local_kinds = preflight_self_managed_local_sync(batch_size).await?;
+    validate_cloud_backup_env(false).await?;
+    let d1_client = D1Client::from_env()
+        .await
+        .map_err(|error| cloud_d1_failure("initialize cloud client", &error))?;
+    let local_db_path = cloud_local_db_path()?;
+    let _ = create_r2_object_store_for_db_path(&local_db_path).await?;
+    sync::refuse_kinds_rejected_by_remote_check(&d1_client, &local_kinds).await?;
+    Ok(())
+}
+
+async fn clear_self_managed_metadata_cache_after_preflight(batch_size: usize) -> CliResult<()> {
+    preflight_self_managed_sync_before_cache_clear(batch_size)
+        .await
+        .map_err(|e| cloud_cli_error_typed("sync", e))?;
+    ConfigKv::unset("cloud.metadata_hash").await.map_err(|e| {
+        CliError::fatal(format!("failed to clear cloud.metadata_hash: {e}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+async fn clear_self_managed_metadata_cache_after_preflight_with_d1(
+    batch_size: usize,
+    d1_client: &D1Client,
+) -> CliResult<()> {
+    let local_kinds = preflight_self_managed_local_sync(batch_size)
+        .await
+        .map_err(|e| cloud_cli_error_typed("sync", e))?;
+    sync::refuse_kinds_rejected_by_remote_check(d1_client, &local_kinds)
+        .await
+        .map_err(|e| cloud_cli_error_typed("sync", e))?;
+    ConfigKv::unset("cloud.metadata_hash").await.map_err(|e| {
+        CliError::fatal(format!("failed to clear cloud.metadata_hash: {e}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    Ok(())
+}
+
+/// Execute cloud command
+pub async fn execute(args: CloudArgs) -> CliResult<()> {
+    execute_safe(args, &OutputConfig::default()).await
+}
+
 pub async fn execute_safe(args: CloudArgs, output: &OutputConfig) -> CliResult<()> {
-    util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    validate_cli_args(&args)?;
+    if args.requires_repo() {
+        util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    }
     match args.command {
         CloudCommand::Sync(sync_args) => {
-            let ctx = CloudSyncContext {
-                batch_size: sync_args.batch_size,
-                force: sync_args.force,
-            };
-            let progress = sync_progress_for(output);
-            let outcome = run_cloud_sync(ctx, progress).await;
-            if let Some(structured) = conclude_sync(outcome, progress, output)? {
-                emit_json_data("cloud.sync", &structured, output)?;
+            if sync_args.managed.managed {
+                managed_sync::execute_managed_sync(&sync_args.managed, output).await?;
+            } else {
+                let batch_size = sync_args.effective_batch_size();
+                if sync_args.managed.clear_self_managed_metadata_cache {
+                    clear_self_managed_metadata_cache_after_preflight(batch_size).await?;
+                }
+                let ctx = CloudSyncContext {
+                    batch_size,
+                    force: sync_args.force,
+                };
+                let progress = sync_progress_for(output);
+                let outcome = run_cloud_sync(ctx, progress).await;
+                if let Some(structured) = conclude_sync(outcome, progress, output)? {
+                    emit_json_data("cloud.sync", &structured, output)?;
+                }
             }
         }
         CloudCommand::Restore(restore_args) => {
-            if output.is_json() || output.quiet {
+            if restore_args.managed.managed {
+                let _drain_guard = managed_restore::PendingLeaseReleaseDrainGuard;
+                managed_restore::execute_managed_restore(
+                    &restore_args.managed,
+                    restore_args.repo_id.as_deref(),
+                    output,
+                )
+                .await?;
+            } else if output.is_json() || output.quiet {
                 let report = run_cloud_restore(restore_args)
                     .await
                     .map_err(|e| cloud_cli_error_typed("restore", e))?;
@@ -756,6 +1079,12 @@ pub async fn execute_safe(args: CloudArgs, output: &OutputConfig) -> CliResult<(
         CloudCommand::Status(status_args) => {
             let status = run_cloud_status(status_args).await?;
             render_cloud_status_output(&status, output)?;
+        }
+        CloudCommand::Snapshot(snapshot_args) => {
+            managed_snapshot::execute_managed_snapshot(snapshot_args, output).await?;
+        }
+        CloudCommand::Delete(delete_args) => {
+            managed_delete::execute_managed_delete(delete_args, output).await?;
         }
     }
 
@@ -1232,26 +1561,6 @@ fn conclude_sync(
     Ok(structured)
 }
 
-/// Execute sync command - uploads objects to R2, indexes to D1, and registers project name
-async fn execute_sync(args: SyncArgs) -> CloudResult<()> {
-    let ctx = CloudSyncContext {
-        batch_size: args.batch_size,
-        force: args.force,
-    };
-    let report = run_cloud_sync(ctx, &ConsoleCloudSyncProgress).await?;
-
-    // Preserve the pre-Phase-1 exit semantics: per-object failures
-    // surface as a hard error after the human-readable summary has
-    // already been emitted by `ConsoleCloudSyncProgress`.
-    match sync_report_failure(&report) {
-        Some(error) => Err(error),
-        None => {
-            ConsoleCloudSyncProgress.on_sync_succeeded();
-            Ok(())
-        }
-    }
-}
-
 /// The error a finished sync report stands for, if any: object failures,
 /// then a failed agent-capture mirror. A snapshot spool that could not be
 /// removed is named in that error, since no success output is rendered.
@@ -1448,15 +1757,6 @@ fn reject_local_prune_conflicts(
                 .to_string(),
         ));
     }
-    Ok(())
-}
-
-/// Execute status command - shows sync status
-async fn execute_status(args: StatusArgs) -> CloudResult<()> {
-    let status = run_cloud_status(args)
-        .await
-        .map_err(|error| CloudError::Generic(error.to_string()))?;
-    render_cloud_status_human(&status);
     Ok(())
 }
 
@@ -11705,5 +12005,406 @@ mod tests {
                 || message.contains("failed to connect to global config"),
             "unexpected error: {message}"
         );
+    }
+
+    /// CS-11 acceptance gate: switching from a managed snapshot export to a new
+    /// empty self-managed D1+R2 target when stale `cloud.metadata_hash` remains
+    /// locally. Verifies:
+    /// 1. Managed snapshot export never touches `is_synced` or `cloud.metadata_hash`.
+    /// 2. Control: with stale `cloud.metadata_hash` still present and refs unchanged,
+    ///    a self-managed sync against a new empty target skips metadata upload.
+    /// 3. Clearing `cloud.metadata_hash` on the self-managed side and running
+    ///    `run_cloud_sync_with_clients(..., force: true)` uploads and lets us
+    ///    independently read back object_index from new D1, objects from new R2,
+    ///    and refs metadata from new R2.
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn managed_to_new_self_managed_target_restores_refs() {
+        let (_repo, _home, _home_env, _test_home_env, _cwd) = enter_isolated_libra_repo().await;
+        let conn = db::get_db_conn_instance().await;
+        let repo_id = ensure_repo_id().await;
+
+        let blob_hash = index_local_object(b"cs11 switch target payload\n").await;
+        reference::ActiveModel {
+            name: Set(Some("main".to_string())),
+            kind: Set(reference::ConfigKind::Branch),
+            commit: Set(Some(blob_hash.to_string())),
+            remote: Set(None),
+            worktree_id: Set(None),
+            ..Default::default()
+        }
+        .insert(&conn)
+        .await
+        .expect("insert main branch ref");
+
+        // Step 1: Initial self-managed sync against OLD D1 + R2 (sets is_synced=1 and cloud.metadata_hash).
+        let old_d1 = crate::utils::d1_client::test_support::MockD1::spawn().await;
+        let old_r2 = Arc::new(InMemory::new());
+        let first_report = super::sync::run_cloud_sync_with_clients(
+            CloudSyncContext {
+                batch_size: 50,
+                force: false,
+            },
+            &SilentCloudSyncProgress,
+            old_d1.client(),
+            Some(RemoteStorage::new(old_r2.clone())),
+        )
+        .await
+        .expect("initial sync to old self-managed target");
+        assert_eq!(first_report.synced_count, 1);
+        let first_refs = match first_report.metadata {
+            MetadataSyncOutcome::Synced { references } if references >= 1 => references,
+            other => panic!("expected synced metadata on first run, got {other:?}"),
+        };
+        let cached_hash_before = ConfigKv::get("cloud.metadata_hash")
+            .await
+            .expect("read cached hash")
+            .expect("cloud.metadata_hash must be recorded after old sync")
+            .value;
+
+        // Step 2: Run managed snapshot export — must NEVER modify is_synced or cloud.metadata_hash!
+        let staged = super::managed_snapshot::build_staged_managed_snapshot(
+            &super::managed_snapshot::ManagedSnapshotArgs {
+                output: None,
+                capture_mode: super::managed_snapshot::CaptureMode::Lock,
+                external_writes_stopped: true,
+                atomic_source: None,
+                profile: super::managed_snapshot::ManagedProfile::RepositoryV1,
+                chunk_size: 4096,
+                repo: None,
+                verify_only: true,
+                quarantine_local_controls: false,
+            },
+            false,
+        )
+        .await
+        .expect("managed snapshot export");
+        assert!(staged.report.chunk_count >= 1);
+        drop(staged);
+
+        let cached_hash_after_managed = ConfigKv::get("cloud.metadata_hash")
+            .await
+            .expect("read cached hash after managed")
+            .expect("managed export must not remove cloud.metadata_hash")
+            .value;
+        assert_eq!(cached_hash_after_managed, cached_hash_before);
+        let synced_row = object_index::Entity::find()
+            .filter(object_index::Column::OId.eq(blob_hash.to_string()))
+            .one(&conn)
+            .await
+            .expect("query object_index")
+            .expect("indexed row exists");
+        assert_eq!(
+            synced_row.is_synced, 1,
+            "managed export must not alter self-managed is_synced"
+        );
+
+        // Step 3 (Control): Point at a brand-new empty D1 + R2 with stale cloud.metadata_hash intact.
+        let control_d1 = crate::utils::d1_client::test_support::MockD1::spawn().await;
+        let control_r2 = Arc::new(InMemory::new());
+        let control_report = super::sync::run_cloud_sync_with_clients(
+            CloudSyncContext {
+                batch_size: 50,
+                force: true,
+            },
+            &SilentCloudSyncProgress,
+            control_d1.client(),
+            Some(RemoteStorage::new(control_r2.clone())),
+        )
+        .await
+        .expect("control sync with stale metadata hash");
+        assert_eq!(
+            control_report.metadata,
+            MetadataSyncOutcome::Skipped,
+            "stale cloud.metadata_hash causes metadata skip on unchanged refs"
+        );
+        let control_remote = RemoteStorage::new(control_r2.clone());
+        assert!(
+            control_remote.get_metadata().await.is_err(),
+            "new empty control R2 must still lack metadata.json when cache was not cleared"
+        );
+
+        // Step 4: Verify self-managed metadata cache clear refuses failed preflights without mutating
+        // cloud.metadata_hash, then clears cloud.metadata_hash ONLY after all preflights succeed!
+        let new_d1 = crate::utils::d1_client::test_support::MockD1::spawn().await;
+        let bad_batch_err =
+            clear_self_managed_metadata_cache_after_preflight_with_d1(0, &new_d1.client())
+                .await
+                .expect_err("batch_size=0 preflight failure must refuse before clearing cache");
+        assert!(
+            bad_batch_err
+                .to_string()
+                .contains("Batch size must be at least 1")
+        );
+        assert_eq!(
+            ConfigKv::get("cloud.metadata_hash")
+                .await
+                .expect("read cached hash")
+                .expect("hash must stay intact on failed preflight")
+                .value,
+            cached_hash_before
+        );
+
+        clear_self_managed_metadata_cache_after_preflight_with_d1(50, &new_d1.client())
+            .await
+            .expect("passing preflight clears cloud.metadata_hash");
+        assert!(
+            ConfigKv::get("cloud.metadata_hash")
+                .await
+                .expect("read cleared hash")
+                .is_none(),
+            "cloud.metadata_hash must be cleared once all preflights pass"
+        );
+        let new_r2 = Arc::new(InMemory::new());
+        let new_report = super::sync::run_cloud_sync_with_clients(
+            CloudSyncContext {
+                batch_size: 50,
+                force: true,
+            },
+            &SilentCloudSyncProgress,
+            new_d1.client(),
+            Some(RemoteStorage::new(new_r2.clone())),
+        )
+        .await
+        .expect("force sync to new self-managed target after clearing metadata cache");
+        assert_eq!(new_report.synced_count, 1);
+        assert_eq!(
+            new_report.metadata,
+            MetadataSyncOutcome::Synced {
+                references: first_refs
+            }
+        );
+
+        // Step 5: Independently read back object_index from new D1, object from new R2, and refs metadata from new R2!
+        let new_indexes = new_d1
+            .client()
+            .get_object_indexes(&repo_id)
+            .await
+            .expect("read new D1 object_index");
+        assert!(
+            new_indexes
+                .iter()
+                .any(|row| row.o_id == blob_hash.to_string()),
+            "new D1 must contain the backfilled object_index row"
+        );
+        let new_remote = RemoteStorage::new(new_r2.clone());
+        let (obj_bytes, obj_type) = new_remote
+            .get(&blob_hash)
+            .await
+            .expect("read backfilled object from new R2");
+        assert_eq!(obj_type, ObjectType::Blob);
+        assert_eq!(obj_bytes, b"cs11 switch target payload\n");
+        let metadata_bytes = new_remote
+            .get_metadata()
+            .await
+            .expect("read backfilled refs metadata from new R2");
+        let refs_json: serde_json::Value =
+            serde_json::from_slice(&metadata_bytes).expect("parse refs metadata JSON");
+        let refs_arr = refs_json.as_array().expect("refs metadata is array");
+        assert!(
+            refs_arr
+                .iter()
+                .any(|r| r["name"] == "main" && r["commit"] == blob_hash.to_string()),
+            "new R2 metadata must contain the main branch ref: {refs_json}"
+        );
+    }
+
+    #[test]
+    fn cloud_args_requires_repo_and_mode_validation_enforce_strict_separation() {
+        // `--managed --abort-upload-id` runs cleanly outside a repository!
+        let abort_args = CloudArgs::try_parse_from([
+            "cloud",
+            "sync",
+            "--managed",
+            "--abort-upload-id",
+            "upload-test-1",
+        ])
+        .expect("parse managed abort");
+        assert!(abort_args.is_managed());
+        assert!(!abort_args.requires_repo());
+        assert!(!abort_args.requires_complete_object_index());
+        assert!(!abort_args.requires_global_storage_config());
+        validate_cli_args(&abort_args).expect("valid managed abort");
+
+        // `--managed --resume-upload-id` also runs cleanly outside a repository (sealed/published/aborted/expired).
+        let resume_args = CloudArgs::try_parse_from([
+            "cloud",
+            "sync",
+            "--managed",
+            "--resume-upload-id",
+            "upload-test-1",
+        ])
+        .expect("parse managed resume");
+        assert!(resume_args.is_managed());
+        assert!(!resume_args.requires_repo());
+        assert!(!resume_args.requires_complete_object_index());
+        assert!(!resume_args.requires_global_storage_config());
+        validate_cli_args(&resume_args).expect("valid managed resume");
+
+        // Normal managed upload still requires a local repo.
+        let upload_args = CloudArgs::try_parse_from([
+            "cloud",
+            "sync",
+            "--managed",
+            "--subject",
+            "subj-1",
+            "--display-name",
+            "demo",
+        ])
+        .expect("parse managed upload");
+        assert!(upload_args.is_managed());
+        assert!(upload_args.requires_repo());
+        validate_cli_args(&upload_args).expect("valid managed upload");
+
+        // Self-managed `--clear-self-managed-metadata-cache` requires `--force`.
+        let cache_no_force =
+            CloudArgs::try_parse_from(["cloud", "sync", "--clear-self-managed-metadata-cache"])
+                .expect("parse cache clear without force");
+        let err = validate_cli_args(&cache_no_force)
+            .expect_err("--clear-self-managed-metadata-cache without --force must fail");
+        assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert!(err.to_string().contains("--force"), "{err}");
+
+        // Self-managed `--force --clear-self-managed-metadata-cache` passes CLI validation.
+        let cache_with_force = CloudArgs::try_parse_from([
+            "cloud",
+            "sync",
+            "--force",
+            "--clear-self-managed-metadata-cache",
+        ])
+        .expect("parse cache clear with force");
+        validate_cli_args(&cache_with_force).expect("valid cache clear with force");
+
+        // Every managed sync flag without `--managed` must be rejected (never silently self-managed).
+        let managed_sync_cases: &[&[&str]] = &[
+            &["cloud", "sync", "--host", "https://libra.tools"],
+            &["cloud", "sync", "--subject", "subj-1"],
+            &["cloud", "sync", "--repo-id", "r-1"],
+            &["cloud", "sync", "--display-name", "demo"],
+            &["cloud", "sync", "--incarnation", "1"],
+            &["cloud", "sync", "--base-generation", "1"],
+            &["cloud", "sync", "--capture-mode", "atomic"],
+            &["cloud", "sync", "--external-writes-stopped"],
+            &["cloud", "sync", "--atomic-source", "/tmp/snap"],
+            &["cloud", "sync", "--profile", "repository-v1"],
+            &["cloud", "sync", "--protocol-digest", "deadbeef"],
+            &["cloud", "sync", "--policy-revision", "1"],
+            &["cloud", "sync", "--profile-revision", "1"],
+            &["cloud", "sync", "--chunk-size", "67108864"],
+            &["cloud", "sync", "--resume-upload-id", "u-1"],
+            &["cloud", "sync", "--abort-upload-id", "u-1"],
+            &["cloud", "sync", "--idempotency-key", "k-1"],
+        ];
+        for argv in managed_sync_cases {
+            let parsed = CloudArgs::try_parse_from(*argv).expect("parse sync argv");
+            let err =
+                validate_cli_args(&parsed).expect_err(&format!("expected refusal for {argv:?}"));
+            assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+            assert!(err.to_string().contains("--managed"), "{argv:?}: {err}");
+        }
+
+        // Self-managed sync flags with `--managed` must be rejected (including default `--batch-size 50`).
+        for argv in [
+            &["cloud", "sync", "--managed", "--force"][..],
+            &["cloud", "sync", "--managed", "--batch-size", "50"][..],
+            &[
+                "cloud",
+                "sync",
+                "--managed",
+                "--clear-self-managed-metadata-cache",
+            ][..],
+        ] {
+            let parsed = CloudArgs::try_parse_from(argv).expect("parse mixed sync argv");
+            let err =
+                validate_cli_args(&parsed).expect_err(&format!("expected refusal for {argv:?}"));
+            assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+        }
+
+        // Managed restore flags without `--managed` must be rejected (including activate/confirm/expected/host).
+        let managed_restore_cases: &[&[&str]] = &[
+            &[
+                "cloud",
+                "restore",
+                "--host",
+                "https://custom.test",
+                "--name",
+                "demo",
+            ],
+            &["cloud", "restore", "--list-subjects"],
+            &["cloud", "restore", "--list-repos"],
+            &["cloud", "restore", "--subject", "subj-1"],
+            &["cloud", "restore", "--incarnation", "1"],
+            &["cloud", "restore", "--target", "/tmp/out"],
+            &["cloud", "restore", "--expected-protocol-digest", "abc"],
+            &["cloud", "restore", "--expected-profile", "repository-v1"],
+            &["cloud", "restore", "--activate-quarantined", "/tmp/repo"],
+            &["cloud", "restore", "--confirm-activate"],
+        ];
+        for argv in managed_restore_cases {
+            let parsed = CloudArgs::try_parse_from(*argv).expect("parse restore argv");
+            assert!(!parsed.is_managed(), "{argv:?} must not imply --managed");
+            let err =
+                validate_cli_args(&parsed).expect_err(&format!("expected refusal for {argv:?}"));
+            assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+            assert!(err.to_string().contains("--managed"), "{argv:?}: {err}");
+        }
+
+        // Explicit default `--host https://libra.tools` on restore without `--managed` is caught via explicit_host.
+        let restore_default_host = CloudArgs::try_parse_from([
+            "cloud",
+            "restore",
+            "--host",
+            "https://libra.tools",
+            "--name",
+            "demo",
+        ])
+        .expect("parse restore default host");
+        let err = validate_cli_args_with_restore_host(&restore_default_host, true)
+            .expect_err("explicit --host without --managed must fail");
+        assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert!(err.to_string().contains("--host"), "{err}");
+
+        // Self-managed restore flags (`--name`, `--metadata-only`) with `--managed` must be rejected.
+        for argv in [
+            &["cloud", "restore", "--managed", "--name", "demo"][..],
+            &["cloud", "restore", "--managed", "--metadata-only"][..],
+            &[
+                "cloud",
+                "restore",
+                "--managed",
+                "--list-subjects",
+                "--metadata-only",
+            ][..],
+        ] {
+            let parsed = CloudArgs::try_parse_from(argv).expect("parse mixed restore argv");
+            let err =
+                validate_cli_args(&parsed).expect_err(&format!("expected refusal for {argv:?}"));
+            assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_and_execute_safe_share_validation_and_error_propagation() {
+        let cases: &[&[&str]] = &[
+            &["cloud", "sync", "--clear-self-managed-metadata-cache"],
+            &["cloud", "sync", "--managed", "--force"],
+            &["cloud", "sync", "--abort-upload-id", "upload-1"],
+            &["cloud", "restore", "--managed", "--name", "demo"],
+            &["cloud", "restore", "--managed", "--metadata-only"],
+            &["cloud", "restore", "--activate-quarantined", "/tmp/repo"],
+        ];
+        for argv in cases {
+            let a = CloudArgs::try_parse_from(*argv).expect("parse a");
+            let b = CloudArgs::try_parse_from(*argv).expect("parse b");
+            let err_exec = execute(a)
+                .await
+                .expect_err(&format!("execute must fail for {argv:?}"));
+            let err_safe = execute_safe(b, &OutputConfig::default())
+                .await
+                .expect_err(&format!("execute_safe must fail for {argv:?}"));
+            assert_eq!(err_exec.stable_code(), StableErrorCode::CliInvalidArguments);
+            assert_eq!(err_exec.stable_code(), err_safe.stable_code());
+            assert_eq!(err_exec.to_string(), err_safe.to_string());
+        }
     }
 }

@@ -57,6 +57,7 @@ cargo test --features test-live-agent --test agent_live_gate_test -- --test-thre
 | KEEP session / hardening | 已存在 | `tests/ai_session_jsonl_test.rs`、`tests/ai_hardening_contract_test.rs`、`tests/ai_command_safety_test.rs`、`tests/ai_file_undo_test.rs` |
 | 网络层集成测试 | 已存在 | `tests/network_remotes_test.rs`（`test-network`） |
 | Cloud live 集成测试 | 已存在 | `tests/cloud_storage_backup_test.rs`（`test-live-cloud`；`publish_live_test` 随 RC-35 删除） |
+| Managed Cloud 本地隔离 HTTPS 集成测试 | 已存在 | `tests/managed_cloud_snapshot.rs`、`tests/managed_cloud_sync.rs`、`tests/managed_cloud_restore.rs`、`tests/managed_cloud_delete.rs`（默认 Wave 1，无需真实云凭据） |
 | 文档/兼容一致性 Rust 守卫 | 已存在 | `tests/compat/matrix_alignment.rs` |
 | 集成计划一致性 Rust 守卫 | 已存在 | `tests/compat/matrix_alignment.rs` |
 

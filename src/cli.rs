@@ -2194,6 +2194,18 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
                 .map_err(|error| repo_resolution_error(error, graph_args.repo.as_deref()))?;
             Ok(CommandPreflight::repo(storage))
         }
+        // Managed cloud storage operations (`snapshot --repo`, `sync --managed --abort-upload-id`,
+        // `restore --managed`, `delete`) either run outside any existing repository or read the
+        // source repository strictly read-only without auto-migrating schema or mutating
+        // self-managed `object_index`.
+        Commands::Cloud(cloud_args) if !cloud_args.requires_repo() => Ok(CommandPreflight::none()),
+        Commands::Cloud(cloud_args) if cloud_args.is_managed() => {
+            let storage = utils::util::try_get_storage_path(None)
+                .map_err(|error| repo_resolution_error(error, None))?;
+            Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
+                storage,
+            ))
+        }
         _ => {
             let storage =
                 utils::util::try_get_storage_path(None)
@@ -2417,8 +2429,14 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::FastImport(_)
         | Commands::IndexPack(_)
         | Commands::PackObjects(_)
-        | Commands::Bundle(_)
-        | Commands::Cloud(_)
+        | Commands::Bundle(_) => Repository,
+        Commands::Cloud(args) => {
+            if args.is_managed() {
+                ReadOnly
+            } else {
+                Repository
+            }
+        }
         // The agent surface keeps its state in the repository database. The
         // parts that DO edit files go through `code` / task worktrees, which
         // take a workspace lease of their own; `agent`, `review` and
@@ -2553,10 +2571,13 @@ async fn operation_class_for_command(
                 // Wrapping it in Operation Log v2 would write 3 fresh unsynced
                 // snapshot blobs into `object_index` on every run, breaking
                 // repeat-sync idempotency and leaking snapshot objects to R2/D1.
+                // Managed storage subcommands are likewise read-only on the source repo.
                 command: command::cloud::CloudCommand::Status(_)
-                    | command::cloud::CloudCommand::Sync(_),
+                    | command::cloud::CloudCommand::Sync(_)
+                    | command::cloud::CloudCommand::Snapshot(_),
             })
         )
+        || matches!(command, Commands::Cloud(args) if args.is_managed())
         || matches!(
             command,
             Commands::Cache(command::cache::CacheArgs {
@@ -2846,7 +2867,7 @@ fn command_holds_shared_maintenance_lock(command: &Commands) -> bool {
 }
 
 fn command_requires_complete_object_index(command: &Commands) -> bool {
-    matches!(command, Commands::Cloud(_))
+    matches!(command, Commands::Cloud(args) if args.requires_complete_object_index())
         || matches!(
             command,
             Commands::Agent(command::agent::AgentArgs {
@@ -3041,7 +3062,7 @@ async fn enforce_global_config_schema_policy(command: &Commands) -> CliResult<()
 async fn command_may_read_global_config(command: &Commands) -> bool {
     let storage_may_read_global =
         utils::client_storage::storage_config_resolution_may_read_global_config().await;
-    if matches!(command, Commands::Cloud(_)) {
+    if matches!(command, Commands::Cloud(args) if args.requires_global_storage_config()) {
         storage_may_read_global
             || utils::client_storage::env_resolution_may_read_global_config(
                 CLOUD_GLOBAL_CONFIG_KEYS,
@@ -3055,12 +3076,8 @@ async fn command_may_read_global_config(command: &Commands) -> bool {
 fn command_requires_global_storage_config(command: &Commands) -> bool {
     matches!(
         command,
-        Commands::Pull(_)
-            | Commands::Push(_)
-            | Commands::Fetch(_)
-            | Commands::Clone(_)
-            | Commands::Cloud(_)
-    )
+        Commands::Pull(_) | Commands::Push(_) | Commands::Fetch(_) | Commands::Clone(_)
+    ) || matches!(command, Commands::Cloud(args) if args.requires_global_storage_config())
 }
 
 fn command_name(command: &Commands) -> &'static str {
@@ -3829,6 +3846,29 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     } else {
         None
     };
+    let cloud_restore_explicit_host = if matches!(
+        &args.command,
+        Commands::Cloud(command::cloud::CloudArgs {
+            command: command::cloud::CloudCommand::Restore(restore_args),
+        }) if !restore_args.managed.managed
+    ) {
+        let parsed_matches = <Cli as clap::CommandFactory>::command()
+            .try_get_matches_from(argv.clone())
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "failed to inspect `cloud restore` CLI flags after parsing: {error}"
+                ))
+                .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+            })?;
+        parsed_matches
+            .subcommand_matches("cloud")
+            .and_then(|cloud_matches| cloud_matches.subcommand_matches("restore"))
+            .is_some_and(|restore_matches| {
+                restore_matches.value_source("host") == Some(clap::parser::ValueSource::CommandLine)
+            })
+    } else {
+        false
+    };
     // Managed hook callbacks run beneath their provider's short timeout.
     // Establish the dual-clock deadline immediately after argv parsing, then
     // take the deliberately narrow dispatch below before global config,
@@ -3936,6 +3976,12 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     // dispatched above, because the recovery lock lives in the install
     // directory, which may be a read-only mount in hook host sandboxes, and a
     // callback must not pay for or warn about unrelated self-update work.
+    if let Commands::Cloud(cloud_args) = &args.command {
+        command::cloud::validate_cli_args_with_restore_host(
+            cloud_args,
+            cloud_restore_explicit_host,
+        )?;
+    }
     if !schema_doctor {
         crate::internal::upgrade::orchestrator::startup_recovery_gate().await?;
         enforce_global_config_schema_policy(&args.command).await?;

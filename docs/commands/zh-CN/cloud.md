@@ -5,9 +5,14 @@
 ## 概要
 
 ```
-libra cloud sync [--force] [--batch-size <N>]
+libra cloud sync [--force [--clear-self-managed-metadata-cache]] [--batch-size <N>]
+libra cloud sync --managed --subject <SUBJECT_ID> (--display-name <NAME> | --repo-id <REPO_ID> --incarnation <N> [--base-generation <N>]) [--host <ORIGIN>] [--capture-mode atomic|lock] [--external-writes-stopped] [--atomic-source <DIR>] [--profile repository-v1|committed-files-v1] [--protocol-digest <SHA256>] [--policy-revision <REV>] [--profile-revision <REV>] [--chunk-size <BYTES>] [--resume-upload-id <UPLOAD_ID>] [--idempotency-key <UUID7>]
+libra cloud sync --managed --abort-upload-id <UPLOAD_ID> [--host <ORIGIN>]
 libra cloud restore [--repo-id <ID> | --name <NAME>] [--metadata-only]
+libra cloud restore --managed [--host <ORIGIN>] (--list-subjects | --list-repos --subject <SUBJECT_ID> | --subject <SUBJECT_ID> --repo-id <REPO_ID> --incarnation <N> --target <NEW_DIR> | --activate-quarantined <REPO_DIR> --confirm-activate)
 libra cloud status [--verbose]
+libra cloud snapshot [--output <DIR>] [--capture-mode atomic|lock] [--external-writes-stopped] [--atomic-source <DIR>] [--profile repository-v1|committed-files-v1] [--chunk-size <BYTES>] [--repo <DIR>] [--verify-only]
+libra cloud delete [--host <ORIGIN>] (--list-subjects | --list-deletable --subject <SUBJECT_ID> | --subject <SUBJECT_ID> --repo-id <REPO_ID> --incarnation <N> --expected-fencing-epoch <EPOCH> [--expected-generation <GEN>] --confirm-delete [--idempotency-key <KEY>])
 ```
 
 ## 说明
@@ -59,6 +64,7 @@ D1 初始化之后、第一次远端写入之前，`cloud sync` 用只读的 `sq
 |------|------|
 | `--force` | 同步所有已索引的本地对象，不考虑本地/D1 同步状态。适用于有意重新 upsert 每个对象，或在 R2 bucket 侧数据丢失后恢复。 |
 | `--batch-size <N>` | 每批处理的对象数。默认：`50`。必须至少为 1。较小批次会产生更频繁的进度输出；较大批次会减少开销。 |
+| `--clear-self-managed-metadata-cache` | 清除本地 `cloud.metadata_hash` 缓存，使未变更的 refs 重新上传到新的自托管 R2 存储桶。必须搭配 `--force`（缺失时立即以 `LBR-CLI-002` 拒绝），不得与 `--managed` 混用，且仅在全部自托管预检通过后修改本地配置。 |
 
 ```bash
 # 增量修复同步
@@ -505,6 +511,7 @@ Libra 已经通过 `LIBRA_STORAGE_*` 环境变量为分层对象缓存提供通�
 | `LBR-CLI-002` | 缺少必需 Vault/env 凭据键（会列出缺失键） |
 | `LBR-CLI-002` | Batch size 必须至少为 1 |
 | `LBR-CLI-002` | restore 未提供 `--repo-id` 或 `--name` |
+| `LBR-CLI-002` | 未传 `--managed` 却携带托管专属标志、传 `--managed` 却混用自管专属标志（`--force`、`--batch-size`、`--clear-self-managed-metadata-cache`、`--name`、`--metadata-only`）、`--abort-upload-id` 携带冲突参数，或 `--clear-self-managed-metadata-cache` 缺少 `--force` |
 | `LBR-CLI-003` | D1 中未找到给定名称的仓库 |
 | `LBR-CONFLICT-002` | 项目名已被另一个仓库占用 |
 | `LBR-CONFLICT-002` | sync 期间 agent-capture 镜像失败（`agent capture mirror failed: <reason>`） |
@@ -520,3 +527,62 @@ Libra 已经通过 `LIBRA_STORAGE_*` 环境变量为分层对象缓存提供通�
 | `LBR-IO-002` | 保存恢复对象到本地存储失败 |
 | `LBR-IO-002` | 元数据同步/恢复失败 |
 | `LBR-IO-002` | cloud 操作前无法重放耐久的本地 object-index repair marker；若原因为锁超时，错误信息会指出锁持有者（pid 与用途）或说明无法判定持有者——等待该进程结束后重试（锁等待采用 Git 式二次退避，最长 10 秒），且不要删除 `.libra/object-index-repair-locks` 下的锁文件。只读命令在锁忙时静默跳过回放并由下一条命令重试；`cloud sync` 保持阻塞等待并 fail-closed |
+| `LBR-REPO-003` | 托管快照拒绝不受支持的源仓库状态（`SOURCE_UNSUPPORTED`：非空 `.libra/private/capture-spool/ready` 或旧路径 capture spool、未决 `worktree_intent_journal` / `worktree_lifecycle` / remove intent、活跃 `sequence_state` / `rebase_state` / `bisect_state` 或 merge/rebase/bisect 标记、外部 alternates、浅克隆边界、`.libra/*` 内部符号链接、绝对/逃逸工作树符号链接、`committed-files-v1` 下无 `HEAD` 提交或非法树路径/根目录 `catalog.v1` 冲突、特殊文件/权限位、缺失或指向活仓的原子快照边界，或锁模式捕获期间发生并发修改） |
+| `LBR-REPO-002` | 托管快照或托管恢复完整性校验失败（`INTEGRITY_MISMATCH`：seal/manifest_root/object_map_digest/chunk/文件/松散对象 OID 篡改、SQLite 完整性/外键失败、符号链接逃逸或目标文件系统路径冲突）；不交付任何半成品目标目录 |
+| `LBR-CLI-003` | 托管快照 `--output` 或托管恢复 `--target` 路径已存在（即使为空目录也拒绝） |
+| `LBR-AUTH-001` | 托管存储缺少有效的网站 CLI 登录会话（`libra login --host <origin>`）或会话已过期/撤销 |
+| `LBR-AUTH-002` | 托管存储服务端拒绝主体访问或所需角色（`ROLE_REQUIRED`，例如非 owner 尝试 `cloud delete`） |
+| `LBR-NET-001` | 托管存储 TLS 证书校验失败或远端不可达 |
+| `LBR-NET-002` | 托管存储协议、能力或数据库方言不匹配（`PROTOCOL_UNSUPPORTED`、`DIALECT_UNSUPPORTED` 或返回候选/原型能力字段） |
+| `LBR-CONFLICT-002` | 托管存储操作被门控、配额、fencing、幂等或会话状态阻止（`WRITE_CLOSED`、`DRILL_SUBJECT_DENIED`、`QUOTA_EXCEEDED`、`BASE_CHANGED`、`STALE_EPOCH`、`INCARNATION_CHANGED`、`IDEMPOTENCY_CONFLICT`、`RETIREMENT_PENDING`、`SESSION_CLOSED`、`LEASE_EXPIRED`） |
+
+## 托管仓库存储
+
+除自托管 Cloudflare D1/R2 备份外，`libra cloud` 还支持使用网站 CLI 登录会话（`libra login --host <origin>`）接入 Libra 托管仓库存储服务。托管路径绝不读取或修改自托管的 `object_index.is_synced` 与 `cloud.metadata_hash`，也不依赖自托管 D1/R2 凭据。
+
+### 子命令：`snapshot`
+
+将本地仓库一致导出为打包内容块（默认 64 MiB，上限 96 MiB）与规范 ASCII JSON 清单页（`["p1", page_no, rows]`），计算流式 `manifest_root`、`stage_digest` 并输出 CS-00 四分类盘点报告。
+
+- `--capture-mode atomic`（默认，fail-closed）：要求通过 `--atomic-source <DIR>` 或 `LIBRA_MANAGED_ATOMIC_SNAPSHOT_DIR` 提供带有限大小 `.libra-atomic-snapshot.json` 边界标记的独立已核验原子文件系统快照（拒绝将 `--atomic-source` 指向活仓本身）。
+- `--capture-mode lock --external-writes-stopped`：获取 `.libra/managed-snapshot.lock` 与共享维护锁，通过单连接只读 `BEGIN DEFERRED` 事务读取 `libra.db` 与 `.libra/private/capture.db` 并以键集分页流式逻辑导出（绝不复制原始 SQLite/WAL/freelist 字节），对常规文件强制 `O_NOFOLLOW` 与 `dev`/`ino` 核验，并在释放锁前同连接复核 `PRAGMA data_version` 且完整二次枚举工作树、对象树、空目录与符号链接集合。锁模式要求外部写入已停止；若外部改写呈现同内容、同 inode、同时间戳的 A→B→A 形态，须依赖原子文件系统快照。
+- 输出交付：`--output <DIR>`（支持单段相对路径）先写入随机同级私有暂存目录，再通过内核原子不可覆盖重命名（`RENAME_EXCL` / `RENAME_NOREPLACE`）交付，已存在的空目录或非空目录均以 `LBR-CLI-003` 拒绝。
+- 默认排除与执行面隔离：
+  - **全目录深度**（与恢复端共享 Unicode 大小写折叠、HFS+ 忽略码点剥离与精确 NTFS 8.3 短名别名规则）排除：`.env`、`.env.*`、`.envrc`、嵌套 `.git`/`.libra`、`.gitmodules`（在 `repository-v1` 与 `committed-files-v1` 导出时一律直接排除，绝不写入恢复工作区或隔离激活清单；非常规文件/符号链接 `.gitmodules` 以及指向 `.gitmodules` 的符号链接以 `SOURCE_UNSUPPORTED` fail-closed）以及全部外部 agent 配置目录（`.claude`/`.codex`/`.opencode`/`.cursor`/`.pi`/`.gemini`/`.windsurf`）。
+  - 排除配置与内部状态：`.libra/vault*`、`.libra/hooks`、加密配置项、敏感配置键（统一复用 Libra 敏感键规则，覆盖 `http.*.extraheader`、URL 内嵌 userinfo 凭据以及 `token`/`access_token`/`api_key`/`signature`/`x-amz-signature` 等 URL 查询参数凭据）与运行时锁/spool 绝不离机导出。
+  - 静态隔离（不以活跃形式导出，序列化清单上限 4 MiB）：含执行指令的 `.gitattributes` 与 `.libra_attributes`（全深度，读失败 fail-closed；非规范 Unicode/NTFS/HFS 别名直接排除）以及执行面配置键（`core.hooksPath`、`core.fsmonitor`、`core.pager`、`core.editor`、`core.gitproxy`、`sequence.editor`、`filter.*`、`alias.*`、`hooks.*`、`include.*`、`includeif.*`、`gpg.*.program`、`credential.*`、`pager.*`、`url.*.insteadof`、`protocol.*.allow`、`remote.*.{uploadpack,receivepack}`、`submodule.*.update`、`{diff,merge}tool.*.{cmd,path}` 等）。
+- `--profile committed-files-v1`：严格从 `HEAD` 提交树对象读取已提交常规 blob（忽略未提交的工作区脏改与未跟踪文件，并同样执行全深度秘密/agent/VCS/属性/`.gitmodules` 过滤）。无 `HEAD` 提交的空仓/未生分支、非法（`..`/绝对/`:`）树路径或根目录 `catalog.v1` 冲突一律返回稳定 `SOURCE_UNSUPPORTED`（`LBR-REPO-003`）。
+- 拒绝状态（`SOURCE_UNSUPPORTED` / `LBR-REPO-003`）：非空 `.libra/private/capture-spool/ready`（及旧 spool 路径）、`libra.db` 中未决 `worktree_intent_journal` / `worktree_lifecycle` 行或 worktree 删除 intent、活跃 `sequence_state` / `rebase_state` / `bisect_state` 行或 merge/rebase/bisect 文件标记、外部 alternates（`alternates` / `http-alternates`）、浅克隆边界、`.libra/{index,objects,lfs,lfs/objects,hooks,libra.db,private,private/capture.db}` 内部符号链接、绝对或逃逸/循环工作树符号链接，以及特殊文件或特权位。
+
+### 托管上传：`sync --managed`
+
+将一致快照通过 `/api/repository-storage/{sessions,chunks,commit}` 上传并发布，始终启用完整 TLS 证书与主机名校验（仅测试环境可通过 `LIBRA_MANAGED_CA_CERT` 附加隔离 CA）。同主体已存在的分块会被直接 pin 复用而无需重传；`publish` 响应丢失时通过 `op: "result"` 与同幂等键安全恢复。
+
+- 严格标志互斥（`LBR-CLI-002`）：
+  - `--managed` 不得与自托管参数（`--force`、`--batch-size`（含显式 `--batch-size 50`）、`--clear-self-managed-metadata-cache`）混用。
+  - 未传 `--managed` 时携带任意托管专属上传标志（`--host`、`--subject`、`--repo-id`、`--display-name`、`--incarnation`、`--base-generation`、`--capture-mode`、`--external-writes-stopped`、`--atomic-source`、`--profile`、`--protocol-digest`、`--policy-revision`、`--profile-revision`、`--chunk-size`、`--resume-upload-id`、`--abort-upload-id`、`--idempotency-key`）一律以 `LBR-CLI-002` fail-closed，绝不静默回退到自托管 D1/R2 备份。
+- 中止未完成上传会话（`--abort-upload-id <UPLOAD_ID>`）：调用 `POST /api/repository-storage/sessions { "op": "abort", "upload_id": "<UPLOAD_ID>" }` 关闭未完成上传会话并将后台回收标记为待处理（`cleanup: "pending"`），由后台异步清理暂存对象并回收预留配额。完全支持在任意 `.libra` 仓库之外执行，仅接受 `--managed` 与 `--host`，对已中止/已过期会话重复执行幂等，`--json` 输出命令名 `cloud.sync.managed.abort`。
+- 从托管存储切换到全新自托管 D1/R2 目标时，可运行 `libra cloud sync --force --clear-self-managed-metadata-cache` 显式清除旧 `cloud.metadata_hash` 缓存，确保未变 refs 同样上传至新 R2 存储桶。`--clear-self-managed-metadata-cache` 必须搭配 `--force`（缺失时立即以 `LBR-CLI-002` 拒绝），且仅在全部自托管预检通过（批大小、本地采集种类白名单、D1/R2 凭据与客户端初始化、远端 D1 `agent_kind` CHECK 探测以及待处理 `object_index` repair marker）后才执行 `ConfigKv::unset("cloud.metadata_hash")`。
+
+```bash
+# 中止未完成的托管上传会话（仓库外亦可执行）
+libra cloud sync --managed --abort-upload-id upload-0195a...
+```
+
+### 托管恢复：`restore --managed`
+
+完全在任意 `.libra` 仓库之外运行（无需 `libra init`，无需复制任何本地配置）。
+
+- 严格标志互斥（`LBR-CLI-002`）：全部托管恢复标志（`--host`、`--list-subjects`、`--list-repos`、`--subject`、`--incarnation`、`--target`、`--expected-protocol-digest`、`--expected-profile`、`--activate-quarantined`、`--confirm-activate`）均须搭配 `--managed`；传 `--managed` 时严禁混用自管标志（`--name`、`--metadata-only`）。
+
+- 发现：`--list-subjects` 分页列出所有授权主体及角色；`--list-repos --subject <SUBJECT_ID>` 分页列出可恢复的已发布仓库。
+- 目标路径保护：`--target <NEW_DIR>` 必须是现有私有父目录下尚不存在的新路径（即使已存在空目录也会以 `LBR-CLI-003` 拒绝）。恢复先写入同级私有暂存目录，全部核验通过后再通过内核原子不覆盖重命名（`RENAME_EXCL` / `RENAME_NOREPLACE`）交付，任何失败不留半成品目标。
+- 完整核验：校验 16 字段 `seal`、`manifest_root`、绑定 `Libra-Object-Version` 的 `object_map_digest`、逐块与逐文件 SHA-256（支持 HTTP `Range` 续传及 `LEASE_EXPIRED` 安全重申）、按声明 `object_format` 校验松散 Git 对象 OID、符号链接防逃逸、目标文件系统冲突检查，以及 SQLite `PRAGMA integrity_check` / `foreign_key_check`。
+- 执行面隔离：恢复后的仓库绝不自动启用 hooks、含执行指令的 `.gitattributes`、`.gitmodules` 或执行类配置键（如 `core.pager`、`core.editor`、`core.hooksPath`、`filter.*`）。`.gitmodules` 在导出时直接排除（绝不写入恢复工作区或隔离激活清单），归档中若存在任何原始 `.gitmodules` 条目或指向 `.gitmodules` 的符号链接（含 Unicode 大小写折叠、精确 NTFS 8.3/ADS 与 HFS+ 忽略码点别名）都会被无条件以 `INTEGRITY_MISMATCH` 拒绝。隔离副本静态存放于 `.libra/managed-quarantine/entries.v1.json`；在受信任环境中显式执行 `libra cloud restore --managed --activate-quarantined <REPO_DIR> --confirm-activate` 会先校验所有目标路径并在事务+回滚保护下严格按白名单类型（`config`、`hook`、`attributes`）激活，绝不将 `.gitmodules` 激活落盘到工作区。
+
+### 子命令：`delete`
+
+仅主体 `owner` 可执行的显式托管仓库删除，完全在任意 `.libra` 仓库之外运行且绝不触碰自托管 D1/R2。
+
+- `--list-subjects` 列出主体及角色；`--list-deletable --subject <SUBJECT_ID>` 列出全部活跃仓库（包括尚未发布、即 `current_generation: null` 的仓库）及其 `incarnation` 与 `fencing_epoch`。
+- 必须显式提供 `--confirm-delete`（缺失时在发出任何网络写入前以 `CONFIRM_DELETE_REQUIRED` / `LBR-CLI-002` 拒绝）。向 `POST /api/repository-storage/delete` 发送条件 fenced 删除请求并返回 `202 Accepted`（202 响应丢失时使用同一幂等键自动重试）。即使主体配额已满也可删除；进行中的恢复读取会自然排干后再由后台回收释放对象与仓库名额。

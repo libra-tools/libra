@@ -196,8 +196,8 @@ structured report is always present.
 | Stable code | Meaning |
 | --- | --- |
 | `LBR-REPO-001` | Not inside a Libra repository |
-| `LBR-REPO-002` | Repository metadata is corrupt or incompatible. Includes opening a repository whose `schema_versions` tip is newer than this binary (`UnsupportedFuture` — refuse before SeaORM SELECT). **Minimum client for `ai_index_task_run.base_commit_ref` (B3-16):** Libra ≥ 0.27.1. **Minimum client for cloud `object_format` metadata restore (REL-B3-02 / B3-14):** Libra ≥ 0.28.0. |
-| `LBR-REPO-003` | Repository state blocks the operation |
+| `LBR-REPO-002` | Repository metadata is corrupt or incompatible. Includes opening a repository whose `schema_versions` tip is newer than this binary (`UnsupportedFuture` — refuse before SeaORM SELECT), and managed storage snapshot/restore integrity verification failures (`INTEGRITY_MISMATCH`: tampered seal, `manifest_root`, `object_map_digest`, chunk/file/loose-object OID, SQLite integrity/FK check, symlink escape, or path collision). **Minimum client for `ai_index_task_run.base_commit_ref` (B3-16):** Libra ≥ 0.27.1. **Minimum client for cloud `object_format` metadata restore (REL-B3-02 / B3-14):** Libra ≥ 0.28.0. |
+| `LBR-REPO-003` | Repository state blocks the operation (including managed snapshot `SOURCE_UNSUPPORTED` refusals for non-empty capture spool, unresolved worktree remove intent, active merge/rebase/bisect/sequencer, external alternates, shallow boundary, special files/bits, or missing atomic snapshot boundary) |
 | `LBR-WORKTREE-001` | The pagination cursor is malformed or expired; drop it and re-read the first page |
 | `LBR-WORKTREE-002` | A worktree/workspace scope is corrupt or unreadable; repair it before trusting any diagnostic report |
 | `LBR-MEMORY-001` | The memory projection is stale and refuses to answer (ADR-DM-10); run `libra memory rebuild` or pass `--allow-stale` |
@@ -240,7 +240,7 @@ evidence on uncertainty. See [repair recovery](commands/config.md#confirmed-lega
 | Stable code | Meaning |
 | --- | --- |
 | `LBR-CONFLICT-001` | Unresolved conflict is present, or `revert` refused a staged index before writing (a `cherry-pick` empty replay stop exits 1) |
-| `LBR-CONFLICT-002` | Operation blocked to avoid overwriting state |
+| `LBR-CONFLICT-002` | Operation blocked to avoid overwriting state (including managed cloud storage server conflicts and gate/quota blocks: `SESSION_CLOSED`, `STALE_EPOCH`, `INCARNATION_CHANGED`, `BASE_CHANGED`, `RETIREMENT_PENDING`, `IDEMPOTENCY_CONFLICT`, `QUOTA_EXCEEDED`, `LIMIT_EXCEEDED`, `WRITE_CLOSED`, `DRILL_SUBJECT_DENIED`, `CAPACITY_BUSY`, `RESULT_EXPIRED`, `LEASE_EXPIRED`, `LEASE_LIMIT`, `PUT_PENDING`) |
 | `LBR-POLICY-001` | Branch policy (protect/archive metadata) blocked the ref update. |
 | `LBR-CASE-001` | Paths that differ only by case collide on a case-insensitive filesystem. |
 | `LBR-LAYER-001` | A layer overlay path collided with tracked content; a layer may only add untracked paths. |
@@ -491,6 +491,21 @@ Preview errors remain visible in the TUI instead of ending the session:
 missing or oversized wire responses, `LBR-AUTH-002` covers HTTP 401/403, and
 `LBR-UNSUPPORTED-001` covers binary content or text above the 256 KiB preview limit.
 No new non-interactive operation or JSON payload is introduced.
+
+### Managed cloud storage (`cloud sync --managed`, `cloud restore --managed`, `cloud delete`)
+
+Managed repository storage commands attach `details.component = "cloud.managed"`,
+`details.operation`, and (for server/protocol/integrity blocks) `details.managed_code`
+without allocating new `LBR-*` stable codes:
+
+| Stable code | Exit | Managed storage meaning |
+| --- | --- | --- |
+| `LBR-CONFLICT-002` | `128` | Preserves the server's exact `409`/`413`/`422`/`503` wire code in `details.managed_code` (`SESSION_CLOSED`, `STALE_EPOCH`, `INCARNATION_CHANGED`, `BASE_CHANGED`, `RETIREMENT_PENDING`, `IDEMPOTENCY_CONFLICT`, `QUOTA_EXCEEDED`, `LIMIT_EXCEEDED`, `WRITE_CLOSED`, `DRILL_SUBJECT_DENIED`, `CAPACITY_BUSY`, `RESULT_EXPIRED`, `LEASE_EXPIRED`, `LEASE_LIMIT`, `PUT_PENDING`) and forwards sanitized `reason`, `scope`, and quota fields (`limit_bytes`, `used_bytes`, `reserved_bytes`) in the message. |
+| `LBR-NET-002` | `128` | `PROTOCOL_UNSUPPORTED` / `DIALECT_UNSUPPORTED`, unfrozen server capability (`frozen_doc_sha256: null`) on managed write sync, refused HTTP redirects, oversized JSON/error bodies, mismatched negotiate/stage responses, or discovery pagination cursor cycles / >1,024 pages. |
+| `LBR-NET-001` | `128` | Transport, TLS, connect, or streaming idle timeout failures. When bounded retries are exhausted, diagnostics include only opaque `upload_id` and/or `idempotency_key` (never bearer tokens or local secret paths). |
+| `LBR-REPO-002` | `128` | `INTEGRITY_MISMATCH` (including `stage_digest` or `seal` `manifest_root` mismatch, object length change during streaming PUT, or restore verification failure). |
+| `LBR-AUTH-001` / `LBR-AUTH-002` | `128` | Missing, expired, or revoked website CLI login session (`LBR-AUTH-001`) versus subject role or account authorization denial (`ROLE_REQUIRED`, `FORBIDDEN`, `ACCOUNT_DISABLED`; `LBR-AUTH-002`). |
+| `LBR-CLI-002` | `129` | Invalid or missing CLI flags, or missing explicit confirmation (`EXTERNAL_WRITES_NOT_CONFIRMED`, `CONFIRM_DELETE_REQUIRED`, `CONFIRM_ACTIVATE_REQUIRED`). |
 
 ## Architecture
 
