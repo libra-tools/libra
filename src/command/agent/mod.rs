@@ -21,6 +21,7 @@ use crate::{
 };
 
 pub mod bridge;
+pub(crate) mod bridge_adapter;
 mod capture_source;
 pub(crate) mod checkpoint;
 mod clean;
@@ -46,7 +47,9 @@ pub mod review;
 pub mod investigate;
 mod rpc;
 mod session;
+#[allow(unused_imports)]
 pub(crate) use session::CommitAttribution;
+#[allow(unused_imports)]
 #[cfg(feature = "storage-sqlite")]
 pub(crate) use session::{SESSION_PAGE_COLUMNS, commit_attribution_batch};
 mod skill;

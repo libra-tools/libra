@@ -991,11 +991,11 @@ mod rb29b_ast_audit {
     /// 3 external read-only SQLite parsers + 3 forbidden-to-modify files +
     /// managed cloud logical SQLite snapshot materializer (restores SQLite `libra.db`/`capture.db`).
     const EXEMPT_FILES: &[&str] = &[
-        "src/internal/ai/capture/store.rs",
-        "src/internal/ai/capture/detach.rs",
-        "src/internal/ai/provider_index_io.rs",
-        "src/internal/ai/observed_agents/codex_index.rs",
-        "src/internal/ai/observed_agents/builtin/hermes.rs",
+        "crates/libra-ai/src/capture/store.rs",
+        "crates/libra-ai/src/capture/detach.rs",
+        "crates/libra-ai/src/provider_index_io.rs",
+        "crates/libra-ai/src/observed_agents/codex_index.rs",
+        "crates/libra-ai/src/observed_agents/builtin/hermes.rs",
         "crates/libra-core/src/utils/shared_perm.rs",
         "src/command/cloud/managed_restore.rs",
     ];

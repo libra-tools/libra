@@ -1,10 +1,11 @@
 //! Internal layer for the Libra runtime.
 //!
 //! Core repository, database, and metadata modules live in `crates/libra-core`
-//! (with SeaORM entities in `crates/libra-model`) and are transparently
-//! re-exported here alongside the root-owned `ai`, `protocol`, and `repo_hooks`
-//! modules.
+//! (with SeaORM entities in `crates/libra-model`), and AI capture/bridge/review
+//! modules live in `crates/libra-ai`. All are transparently re-exported here
+//! alongside the root-owned `completion`, `protocol`, and `repo_hooks` modules.
 
+pub use libra_ai as ai;
 pub use libra_core::internal::{
     account, alternates, auth, branch, change, config, config_file, config_ownership, db, deps,
     dirty, head, layer, log, maintenance_lock, merge_base, metadata, model,
@@ -13,7 +14,6 @@ pub use libra_core::internal::{
     sparse, tag, tree_plumbing, upgrade, vault, workspace, worktree_io, worktree_scope,
 };
 
-pub mod ai;
 pub mod completion;
 pub mod protocol;
 pub mod repo_hooks;
@@ -22,5 +22,7 @@ pub mod repo_hooks;
 #[path = "../../crates/libra-core/src/internal/source_scan.rs"]
 pub mod source_scan;
 
+#[cfg(test)]
+mod ai_root_tests;
 #[cfg(test)]
 mod metadata_ai_tests;

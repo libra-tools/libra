@@ -108,8 +108,8 @@ jobs:
 
           echo "Building stable (SQLite) and beta (Redb+SQLite) $BINARY_NAME for target ${{ matrix.target.rust }}..."
 
-          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,keyring --bin libra --target ${{ matrix.target.rust }}
-          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra --target ${{ matrix.target.rust }}
+          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,gui,keyring --bin libra --target ${{ matrix.target.rust }}
+          RUSTFLAGS="-C strip=symbols" cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,gui,keyring --bin libra --target ${{ matrix.target.rust }}
 
           # Stage both channels into isolated build directories with sidecars.
           mkdir -p build-stable build-beta
@@ -144,9 +144,9 @@ jobs:
           Write-Output "Building stable (SQLite) and beta (Redb+SQLite) $binaryName for target ${{ matrix.target.rust }}..."
 
           $env:RUSTFLAGS = "-C strip=symbols -C link-args=/STACK:0x1000000"
-          cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,keyring --bin libra --target ${{ matrix.target.rust }}
+          cargo build --locked --release --target-dir target-stable --no-default-features --features storage-sqlite,gui,keyring --bin libra --target ${{ matrix.target.rust }}
           if ($LASTEXITCODE -ne 0) { throw "stable cargo build failed with exit code $LASTEXITCODE" }
-          cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,keyring --bin libra --target ${{ matrix.target.rust }}
+          cargo build --locked --release --target-dir target-beta --no-default-features --features storage-sqlite,storage-redb,storage-queue,gui,keyring --bin libra --target ${{ matrix.target.rust }}
           if ($LASTEXITCODE -ne 0) { throw "beta cargo build failed with exit code $LASTEXITCODE" }
 
           # Stage both channels into isolated build directories with sidecars.

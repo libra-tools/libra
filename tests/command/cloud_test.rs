@@ -845,8 +845,10 @@ fn test_cloud_help_lists_examples_banner() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 const CLOUD_TEST_OBJECT_INDEX_REJECTION_TRIGGER: &str = "test_reject_object_index_write";
 
+#[cfg(feature = "storage-sqlite")]
 async fn set_object_index_write_rejection(repo: &std::path::Path, enabled: bool) {
     use sea_orm::{ConnectionTrait, Database, Statement};
 
@@ -871,6 +873,7 @@ async fn set_object_index_write_rejection(repo: &std::path::Path, enabled: bool)
         .expect("close object-index fixture connection");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn commit_with_index_failure_is_quiet_without_cloud_config() {
     let repo = tempdir().expect("create temp repo");
@@ -926,6 +929,7 @@ async fn commit_with_index_failure_is_quiet_without_cloud_config() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn commit_with_index_failure_warns_when_cloud_configured() {
     let repo = tempdir().expect("create temp repo");

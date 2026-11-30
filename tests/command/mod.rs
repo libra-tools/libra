@@ -1188,6 +1188,7 @@ mod switch_test;
 mod symbolic_ref_test;
 mod t4_port_test;
 mod tag_test;
+#[cfg(feature = "gui")]
 mod ui_test;
 mod update_index_test;
 mod update_ref_test;
@@ -1204,9 +1205,11 @@ mod write_tree_test;
 
 mod util_regression_test;
 
+#[cfg(feature = "storage-sqlite")]
 #[path = "../helpers/snapshot.rs"]
 pub(crate) mod snapshot;
 
+#[cfg(feature = "storage-sqlite")]
 mod snapshot_selftest {
     use std::{
         fs,

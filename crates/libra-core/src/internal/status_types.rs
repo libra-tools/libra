@@ -14,7 +14,10 @@ use git_internal::{
 use crate::utils::util;
 
 /// Flattened HEAD tree snapshot shared between status observation and bridge VCS ports.
-pub type HeadTreeSnapshot = Vec<(PathBuf, ObjectHash, TreeItemMode)>;
+#[derive(Debug, Clone)]
+pub struct HeadTreeSnapshot {
+    pub items: Vec<(PathBuf, ObjectHash, TreeItemMode)>,
+}
 
 /// path: to workdir
 #[derive(Debug, Default, Clone)]

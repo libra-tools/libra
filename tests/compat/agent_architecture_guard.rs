@@ -246,7 +246,7 @@ fn private_capture_identity_has_no_source_opener() {
         .is_empty(),
         "exact cfg(test) fixtures may create files; production stays guarded"
     );
-    let (_, identity) = parse_rust_source("src/internal/ai/capture/pending_identity.rs");
+    let (_, identity) = parse_rust_source("crates/libra-ai/src/capture/pending_identity.rs");
     let mut boundary = PrivateBoundary::default();
     boundary.visit_file(&identity);
     for path in &boundary.paths {
@@ -271,7 +271,7 @@ fn private_capture_identity_has_no_source_opener() {
             .iter()
             .any(|sql| sql.contains("key = ? LIMIT 1"))
     );
-    let (_, catalog) = parse_rust_source("src/internal/ai/capture/catalog.rs");
+    let (_, catalog) = parse_rust_source("crates/libra-ai/src/capture/catalog.rs");
     let context = catalog
         .items
         .iter()
@@ -564,7 +564,7 @@ fn capture_private_key_has_single_owner() {
         "the guard must flag loader methods and filename literals inside macros"
     );
 
-    let (_, key) = parse_rust_source("src/internal/ai/capture/key.rs");
+    let (_, key) = parse_rust_source("crates/libra-ai/src/capture/key.rs");
     let mut owner = KeyOwnerGuard::default();
     owner.visit_file(&key);
     assert_eq!(
@@ -604,20 +604,20 @@ fn capture_private_key_has_single_owner() {
                 && matches!(&meta.value, syn::Expr::Lit(value)
                     if matches!(&value.lit, syn::Lit::Str(path) if path.value() == "key_windows.rs")))
     }));
-    let windows_owner_path = repo_root().join("src/internal/ai/capture/key_windows.rs");
+    let windows_owner_path = repo_root().join("crates/libra-ai/src/capture/key_windows.rs");
 
     // Walk every production source across the workspace, not only the AI subtree:
     // a doctor, import, or cloud command must not grow a second key reader either.
-    let owner_path = repo_root().join("src/internal/ai/capture/key.rs");
+    let owner_path = repo_root().join("crates/libra-ai/src/capture/key.rs");
     let paths: Vec<_> = workspace_sources::collect_workspace_rust_files(repo_root())
         .into_iter()
         .filter(|path| path != &owner_path)
         .collect();
     for expected in [
         "src/command/agent/import.rs",
-        "src/internal/ai/hooks/runtime.rs",
+        "crates/libra-ai/src/hooks/runtime.rs",
         "src/main.rs",
-        "src/internal/ai/capture/key_windows.rs",
+        "crates/libra-ai/src/capture/key_windows.rs",
     ] {
         assert!(
             paths.contains(&repo_root().join(expected)),
@@ -919,7 +919,7 @@ fn observed_agent_modules_do_not_import_runtime_or_checkpoint_layers() {
         }
     }
 
-    let dir = repo_root().join("src/internal/ai/observed_agents");
+    let dir = repo_root().join("crates/libra-ai/src/observed_agents");
     let mut checked = 0usize;
     let mut stack = vec![dir];
     let mut violations = Vec::new();
@@ -938,7 +938,7 @@ fn observed_agent_modules_do_not_import_runtime_or_checkpoint_layers() {
                 .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
             checked += 1;
             let relative = path
-                .strip_prefix(repo_root().join("src/internal/ai/observed_agents"))
+                .strip_prefix(repo_root().join("crates/libra-ai/src/observed_agents"))
                 .expect("scanned file lives under observed_agents");
             let depth = relative.components().count().saturating_sub(1);
             // `mod.rs` IS its directory's module — one super fewer than a
@@ -1101,7 +1101,7 @@ fn capture_modules_do_not_import_hook_entry_layers() {
     }
 
     // Names `hooks/mod.rs` re-exports from the entry layers.
-    let (hooks_mod_path, hooks_mod) = parse_rust_source("src/internal/ai/hooks/mod.rs");
+    let (hooks_mod_path, hooks_mod) = parse_rust_source("crates/libra-ai/src/hooks/mod.rs");
     let mut reexported = BTreeSet::new();
     for item in &hooks_mod.items {
         if let syn::Item::Use(item) = item
@@ -1176,7 +1176,7 @@ fn capture_modules_do_not_import_hook_entry_layers() {
         );
     }
 
-    let capture_root = repo_root().join("src/internal/ai/capture");
+    let capture_root = repo_root().join("crates/libra-ai/src/capture");
     let mut stack = vec![capture_root.clone()];
     let mut scanned = BTreeSet::new();
     let mut found = Vec::new();
@@ -1357,8 +1357,8 @@ fn capture_ingress_has_no_store_dependency() {
         }
     }
 
-    let mut boundary_sources = vec![repo_root().join("src/internal/ai/capture/ingress.rs")];
-    let providers_dir = repo_root().join("src/internal/ai/hooks/providers");
+    let mut boundary_sources = vec![repo_root().join("crates/libra-ai/src/capture/ingress.rs")];
+    let providers_dir = repo_root().join("crates/libra-ai/src/hooks/providers");
     for entry in fs::read_dir(&providers_dir)
         .unwrap_or_else(|error| panic!("read {}: {error}", providers_dir.display()))
     {
@@ -1400,7 +1400,7 @@ fn capture_ingress_has_no_store_dependency() {
         );
     }
 
-    const RUNTIME: &str = "src/internal/ai/hooks/runtime.rs";
+    const RUNTIME: &str = "crates/libra-ai/src/hooks/runtime.rs";
     let runtime_path = repo_root().join(RUNTIME);
     let runtime = fs::read_to_string(&runtime_path).expect("read hook runtime source");
     let stdin_entry = anchored_section(
@@ -1459,7 +1459,7 @@ fn capture_ingress_has_no_store_dependency() {
         .expect("runtime test module delimiter exists");
     // ADR-ACF-10 (ACF-19): the validated persistence handoff moved to the
     // live pipeline; its out-of-line test module is the production end.
-    const LIVE_PIPELINE: &str = "src/internal/ai/capture/live_pipeline.rs";
+    const LIVE_PIPELINE: &str = "crates/libra-ai/src/capture/live_pipeline.rs";
     const LIVE_PIPELINE_TESTS: &str =
         "#[cfg(test)]\n#[path = \"live_pipeline_tests.rs\"]\nmod tests;";
     let live_pipeline =
@@ -1479,7 +1479,7 @@ fn capture_ingress_has_no_store_dependency() {
             "{file}: production capture must never accept or parse a raw hook payload"
         );
     }
-    let test_support_path = repo_root().join("src/internal/ai/capture/test_support.rs");
+    let test_support_path = repo_root().join("crates/libra-ai/src/capture/test_support.rs");
     let test_support =
         fs::read_to_string(&test_support_path).expect("read in-process capture test support");
     assert!(
@@ -1491,7 +1491,7 @@ fn capture_ingress_has_no_store_dependency() {
         test_support.contains("CaptureIngressOutcome"),
         "capture test support must consume the typed ingress outcome"
     );
-    let ingress_path = repo_root().join("src/internal/ai/capture/ingress.rs");
+    let ingress_path = repo_root().join("crates/libra-ai/src/capture/ingress.rs");
     let ingress = fs::read_to_string(&ingress_path).expect("read capture ingress source");
     assert!(
         ingress.contains("#[cfg(any(test, debug_assertions))]\n#[doc(hidden)]\npub fn lower_in_process_capture_frame_for_test(")
@@ -1568,7 +1568,7 @@ fn regular_file_hook_stdin_uses_killable_helper() {
         }
     }
 
-    let ingress_path = repo_root().join("src/internal/ai/capture/ingress.rs");
+    let ingress_path = repo_root().join("crates/libra-ai/src/capture/ingress.rs");
     let ingress = fs::read_to_string(&ingress_path).expect("read capture ingress source");
     let regular_reader = ingress
         .split("async fn read_regular_stdin_until_deadline(")
@@ -1594,7 +1594,7 @@ fn regular_file_hook_stdin_uses_killable_helper() {
             "regular-file stdin reader must retain killable helper behavior: {required}"
         );
     }
-    let (_, ingress_file) = parse_rust_source("src/internal/ai/capture/ingress.rs");
+    let (_, ingress_file) = parse_rust_source("crates/libra-ai/src/capture/ingress.rs");
     let regular_reader_function =
         top_level_function(&ingress_file, "read_regular_stdin_until_deadline");
     let mut blocking_calls = BlockingTaskCallGuard::default();
@@ -1626,7 +1626,7 @@ fn regular_file_hook_stdin_uses_killable_helper() {
 /// JSONL parser after the discovery helper has already classified it.
 #[test]
 fn subagent_content_deadline_helpers_stay_killable_and_memory_bounded() {
-    let path = repo_root().join("src/internal/ai/subagent_content.rs");
+    let path = repo_root().join("crates/libra-ai/src/subagent_content.rs");
     let source = fs::read_to_string(&path).expect("read subagent content source");
     let production = source
         .split("#[cfg(test)]\nmod tests")
@@ -2065,7 +2065,7 @@ fn import_command_helpers_stay_registered_bounded_and_content_free() {
 /// deadline before descriptor handoff.
 #[test]
 fn live_coverage_reservation_propagates_deadline_and_never_acknowledges_late_terminal() {
-    let coverage_path = repo_root().join("src/internal/ai/coverage_gate.rs");
+    let coverage_path = repo_root().join("crates/libra-ai/src/coverage_gate.rs");
     let coverage = fs::read_to_string(&coverage_path).expect("read coverage gate source");
     let live_until = coverage
         .split("pub(crate) async fn reserve_live_turn_claims_until(")
@@ -2097,7 +2097,7 @@ fn live_coverage_reservation_propagates_deadline_and_never_acknowledges_late_ter
     // satisfy (or silently widen) the assertions below.
     use syn::spanned::Spanned;
 
-    const LIVE_CHECKPOINT: &str = "src/internal/ai/capture/live_checkpoint.rs";
+    const LIVE_CHECKPOINT: &str = "crates/libra-ai/src/capture/live_checkpoint.rs";
     let checkpoint_path = repo_root().join(LIVE_CHECKPOINT);
     let live_checkpoint =
         fs::read_to_string(&checkpoint_path).expect("read live checkpoint source");
@@ -2533,7 +2533,7 @@ fn live_capture_port_and_store_boundaries() {
                 continue;
             }
             assert!(
-                relative_path.starts_with("src/internal/ai/observed_agents/"),
+                relative_path.starts_with("crates/libra-ai/src/observed_agents/"),
                 "{relative_path}: `impl {trait_name} for {self_type}` must live in the observed_agents provider layer"
             );
             port_impls.insert(format!("{trait_name} for {self_type}"));
@@ -2572,7 +2572,7 @@ fn live_capture_port_and_store_boundaries() {
     }
     assert_eq!(
         provider_returning,
-        ["src/internal/ai/observed_agents/mod.rs::live_capture_for"],
+        ["crates/libra-ai/src/observed_agents/mod.rs::live_capture_for"],
         "observed_agents::live_capture_for must be the only lookup that returns a LiveCaptureProvider"
     );
     // plan-20261116 CQ-05: the capture queue consumer is the second half of
@@ -2582,9 +2582,9 @@ fn live_capture_port_and_store_boundaries() {
     assert_eq!(
         resolve_calls,
         [
+            "crates/libra-ai/src/capture/test_support.rs::ingest_agent_traces_ingress_outcome_for_test",
+            "crates/libra-ai/src/hooks/runtime.rs::process_hook_event_with_target",
             "src/command/hooks.rs::spool_replay_provider",
-            "src/internal/ai/capture/test_support.rs::ingest_agent_traces_ingress_outcome_for_test",
-            "src/internal/ai/hooks/runtime.rs::process_hook_event_with_target",
         ],
         "LiveCaptureBinding::resolve is the hook entry's provider lookup (realtime hook, queue replay, and the in-process harness)"
     );
@@ -2606,7 +2606,7 @@ fn live_capture_port_and_store_boundaries() {
     .into_iter()
     .map(|self_type| {
         (
-            "src/internal/ai/hooks/providers/mod.rs".to_string(),
+            "crates/libra-ai/src/hooks/providers/mod.rs".to_string(),
             self_type.to_string(),
         )
     })
@@ -2619,7 +2619,7 @@ fn live_capture_port_and_store_boundaries() {
     // The live ports include the pure, untrusted hint extractor. Keep this
     // provider-neutral inventory exact; it grants no source/store authority.
     let (_, live_capture_file) =
-        parse_rust_source("src/internal/ai/observed_agents/live_capture.rs");
+        parse_rust_source("crates/libra-ai/src/observed_agents/live_capture.rs");
     let port_methods: BTreeSet<String> = live_capture_file
         .items
         .iter()
@@ -2654,7 +2654,7 @@ fn live_capture_port_and_store_boundaries() {
 
     // `live_capture_for`: one exhaustive match, no `_` arm, `Some` exactly
     // for the hook-installable kinds.
-    let (_, observed_mod) = parse_rust_source("src/internal/ai/observed_agents/mod.rs");
+    let (_, observed_mod) = parse_rust_source("crates/libra-ai/src/observed_agents/mod.rs");
     let lookup = top_level_function(&observed_mod, "live_capture_for");
     let Some(syn::Stmt::Expr(syn::Expr::Match(lookup_match), None)) = lookup.block.stmts.last()
     else {
@@ -2783,11 +2783,11 @@ fn live_capture_port_and_store_boundaries() {
         BTreeMap::from([
             ("src/command/agent/import.rs::execute_safe".to_string(), 1),
             (
-                "src/internal/ai/agent_import.rs::import_prepared".to_string(),
+                "crates/libra-ai/src/agent_import.rs::import_prepared".to_string(),
                 1
             ),
             (
-                "src/internal/ai/subagent_content.rs::recover_terminal_children".to_string(),
+                "crates/libra-ai/src/subagent_content.rs::recover_terminal_children".to_string(),
                 1
             ),
         ]),
@@ -2913,7 +2913,7 @@ fn live_capture_port_and_store_boundaries() {
         "provider-port ban self-test must accept the three allowed names: {allowed_fixture:?}"
     );
     let live_capture_source =
-        fs::read_to_string(repo_root().join("src/internal/ai/observed_agents/live_capture.rs"))
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/observed_agents/live_capture.rs"))
             .expect("read observed_agents/live_capture.rs");
     let live_capture_violations = port_ban(&live_capture_source);
     assert!(
@@ -3080,16 +3080,16 @@ fn live_capture_port_and_store_boundaries() {
         neutral_mapping_fixture.is_empty(),
         "name-mapping self-test must accept provider-neutral uses: {neutral_mapping_fixture:?}"
     );
-    let mut mapping_scope = rust_sources_under("src/internal/ai/hooks");
+    let mut mapping_scope = rust_sources_under("crates/libra-ai/src/hooks");
     assert!(
         mapping_scope.len() >= 10,
         "the name-mapping scan must cover hooks/**: {mapping_scope:?}"
     );
     mapping_scope.extend(
         [
-            "src/internal/ai/capture/live.rs",
-            "src/internal/ai/capture/live_pipeline.rs",
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live.rs",
+            "crates/libra-ai/src/capture/live_pipeline.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
         ]
         .map(String::from),
     );
@@ -3150,9 +3150,9 @@ fn live_capture_port_and_store_boundaries() {
         negative.hits
     );
     for relative_path in [
-        "src/internal/ai/capture/live.rs",
-        "src/internal/ai/capture/live_pipeline.rs",
-        "src/internal/ai/capture/live_checkpoint.rs",
+        "crates/libra-ai/src/capture/live.rs",
+        "crates/libra-ai/src/capture/live_pipeline.rs",
+        "crates/libra-ai/src/capture/live_checkpoint.rs",
     ] {
         let source = fs::read_to_string(repo_root().join(relative_path))
             .unwrap_or_else(|error| panic!("read {relative_path}: {error}"));
@@ -3174,17 +3174,17 @@ fn live_capture_port_and_store_boundaries() {
     // --- Positive wiring anchors: each provider decision reaches its port.
     for (relative_path, function, required) in [
         (
-            "src/internal/ai/hooks/runtime.rs",
+            "crates/libra-ai/src/hooks/runtime.rs",
             "effective_hook_capture_deadline",
             "effective_capture_deadline(binding.missing_host_capture_budget(), deadline)",
         ),
         (
-            "src/internal/ai/capture/live_pipeline.rs",
+            "crates/libra-ai/src/capture/live_pipeline.rs",
             "ingest_agent_traces_payload_with_scope",
             "effective_capture_deadline(binding.missing_host_capture_budget(), deadline)",
         ),
         (
-            "src/internal/ai/capture/live_pipeline.rs",
+            "crates/libra-ai/src/capture/live_pipeline.rs",
             "ingest_agent_traces_payload_with_scope",
             concat!(
                 "discover_subagents(\n",
@@ -3196,27 +3196,27 @@ fn live_capture_port_and_store_boundaries() {
             ),
         ),
         (
-            "src/internal/ai/capture/live_pipeline.rs",
+            "crates/libra-ai/src/capture/live_pipeline.rs",
             "discover_subagents",
             "binding.subagent_discovery()",
         ),
         (
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
             "write_committed_checkpoint",
             "acquire_live_snapshot(",
         ),
         (
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
             "acquire_live_snapshot",
             "binding.live_transcript_candidate(context)",
         ),
         (
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
             "write_committed_checkpoint",
             "binding.transcript_exporter()",
         ),
         (
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
             "run_export_stage",
             "exporter.export(context, export_deadline.monotonic())",
         ),
@@ -3242,8 +3242,8 @@ fn managed_scope_binding_uses_a_capped_killable_helper_and_absolute_deadline() {
     // ADR-ACF-10 (ACF-17): the helper, phase reader, wire protocol and scope
     // resolver live in `capture/scope_binding.rs`; only target dispatch stays
     // in the hook runtime.
-    const SCOPE_BINDING: &str = "src/internal/ai/capture/scope_binding.rs";
-    const RUNTIME: &str = "src/internal/ai/hooks/runtime.rs";
+    const SCOPE_BINDING: &str = "crates/libra-ai/src/capture/scope_binding.rs";
+    const RUNTIME: &str = "crates/libra-ai/src/hooks/runtime.rs";
     let scope_binding = fs::read_to_string(repo_root().join(SCOPE_BINDING))
         .expect("read capture scope-binding source");
     let runtime = fs::read_to_string(repo_root().join(RUNTIME)).expect("read hook runtime source");
@@ -3393,7 +3393,7 @@ fn managed_scope_binding_uses_a_capped_killable_helper_and_absolute_deadline() {
             && !helper_response_builder.contains("dedup_secret_base64"),
         "the helper must HMAC only fixed preimages in-child without serializing its key"
     );
-    let ingress_path = repo_root().join("src/internal/ai/capture/ingress.rs");
+    let ingress_path = repo_root().join("crates/libra-ai/src/capture/ingress.rs");
     let ingress = fs::read_to_string(&ingress_path).expect("read capture ingress source");
     let opaque_wire_validator = ingress
         .split("pub(crate) fn opaque_event_id_from_wire_parts")
@@ -3553,30 +3553,30 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
         }
     };
     let intent_production = production_of(
-        "src/internal/ai/hooks/intent.rs",
+        "crates/libra-ai/src/hooks/intent.rs",
         Some("#[cfg(test)]\nmod tests"),
     );
     let runtime_production = production_of(
-        "src/internal/ai/hooks/runtime.rs",
+        "crates/libra-ai/src/hooks/runtime.rs",
         Some("#[cfg(test)]\npub(crate) mod tests"),
     );
     let live_pipeline_production = production_of(
-        "src/internal/ai/capture/live_pipeline.rs",
+        "crates/libra-ai/src/capture/live_pipeline.rs",
         Some("#[cfg(test)]\n#[path = \"live_pipeline_tests.rs\"]\nmod tests;"),
     );
     let live_checkpoint_production = production_of(
-        "src/internal/ai/capture/live_checkpoint.rs",
+        "crates/libra-ai/src/capture/live_checkpoint.rs",
         Some("#[cfg(test)]\npub(crate) mod tests"),
     );
     // Positive anchors: each moved live module still carries redacted
     // session telemetry, so the scan below cannot pass by reading nothing.
     for (relative_path, production) in [
         (
-            "src/internal/ai/capture/live_pipeline.rs",
+            "crates/libra-ai/src/capture/live_pipeline.rs",
             &live_pipeline_production,
         ),
         (
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
             &live_checkpoint_production,
         ),
     ] {
@@ -3588,9 +3588,9 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
     let live_surface = [
         runtime_production.clone(),
         intent_production.clone(),
-        production_of("src/internal/ai/capture/live.rs", None),
+        production_of("crates/libra-ai/src/capture/live.rs", None),
         production_of(
-            "src/internal/ai/capture/scope_binding.rs",
+            "crates/libra-ai/src/capture/scope_binding.rs",
             Some("#[cfg(test)]\nmod tests"),
         ),
         live_pipeline_production.clone(),
@@ -3619,7 +3619,7 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
     );
     let legacy_session_recovery = anchored_section(
         &intent_production,
-        "src/internal/ai/hooks/intent.rs",
+        "crates/libra-ai/src/hooks/intent.rs",
         "async fn process_ai_intent_ingress(",
         "fn redact_ai_intent_string(",
     );
@@ -3681,7 +3681,7 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
         "the public hook CLI must not render post-ingress error chains that can contain session paths or provider identities"
     );
 
-    let exporter_path = repo_root().join("src/internal/ai/observed_agents/opencode_export.rs");
+    let exporter_path = repo_root().join("crates/libra-ai/src/observed_agents/opencode_export.rs");
     let exporter = fs::read_to_string(&exporter_path).expect("read opencode export source");
     let exporter_production = exporter
         .split("#[cfg(test)]\nmod tests")
@@ -3747,7 +3747,7 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
             && macos_boundary.contains("server.shutdown(deadline).await?"),
         "macOS must require fork-denying Seatbelt, exact store/loopback bindings, readiness and clean shutdown"
     );
-    let sandbox_runtime_path = repo_root().join("src/internal/ai/sandbox/runtime.rs");
+    let sandbox_runtime_path = repo_root().join("crates/libra-ai/src/sandbox/runtime.rs");
     let sandbox_runtime =
         fs::read_to_string(&sandbox_runtime_path).expect("read bwrap sandbox source");
     let bwrap_args = sandbox_runtime
@@ -3861,7 +3861,7 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
     // ADR-ACF-10 (ACF-20): the bridge call lives in the OpenCode exporter
     // capability; the export stage hands it the capture deadline.
     let live_capture_exporter = production_of(
-        "src/internal/ai/observed_agents/live_capture.rs",
+        "crates/libra-ai/src/observed_agents/live_capture.rs",
         Some("#[cfg(test)]\n#[cfg_attr(not(unix), allow(dead_code))]\npub(crate) mod test_support"),
     );
     assert!(
@@ -3874,7 +3874,7 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
                 .contains("exporter.export(context, export_deadline.monotonic())"),
         "OpenCode capture must carry the hook's original absolute deadline through trust sealing, bwrap probing, and the bounded runner"
     );
-    let trust_path = repo_root().join("src/internal/ai/observed_agents/trust.rs");
+    let trust_path = repo_root().join("crates/libra-ai/src/observed_agents/trust.rs");
     let trust = fs::read_to_string(&trust_path).expect("read external-agent trust source");
     let trust_revalidation = trust
         .split("pub async fn revalidate_trust(")
@@ -3888,7 +3888,7 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
     );
 
     let transcript_source_path =
-        repo_root().join("src/internal/ai/observed_agents/transcript_source.rs");
+        repo_root().join("crates/libra-ai/src/observed_agents/transcript_source.rs");
     let transcript_source =
         fs::read_to_string(&transcript_source_path).expect("read transcript source resolver");
     let transcript_source_production = transcript_source
@@ -3911,7 +3911,8 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
         "transcript preparer telemetry must use a fixed reason, not source-derived error text"
     );
 
-    let claude_path = repo_root().join("src/internal/ai/observed_agents/builtin/claude_code.rs");
+    let claude_path =
+        repo_root().join("crates/libra-ai/src/observed_agents/builtin/claude_code.rs");
     let claude = fs::read_to_string(&claude_path).expect("read Claude adapter source");
     let claude_production = claude
         .split("#[cfg(test)]\nmod tests")
@@ -3929,7 +3930,7 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
         "Claude preparer telemetry must not emit any native session identity"
     );
 
-    let coordinator_path = repo_root().join("src/internal/ai/capture/coordinator.rs");
+    let coordinator_path = repo_root().join("crates/libra-ai/src/capture/coordinator.rs");
     let coordinator =
         fs::read_to_string(&coordinator_path).expect("read capture coordinator source");
     let coordinator_production = coordinator
@@ -3948,7 +3949,7 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
         "pending-cleanup finalizer telemetry must not render an arbitrary error chain"
     );
 
-    let subagent_path = repo_root().join("src/internal/ai/subagent_content.rs");
+    let subagent_path = repo_root().join("crates/libra-ai/src/subagent_content.rs");
     let subagent = fs::read_to_string(&subagent_path).expect("read subagent content source");
     let subagent_production = subagent
         .split("#[cfg(test)]\nmod tests")
@@ -3967,7 +3968,7 @@ fn hook_capture_telemetry_redacts_session_ids_and_omits_exporter_stderr() {
         "subagent marker-cleanup telemetry must retain only a fixed safe reason"
     );
 
-    let history_path = repo_root().join("src/internal/ai/history.rs");
+    let history_path = repo_root().join("crates/libra-ai/src/history.rs");
     let history = fs::read_to_string(&history_path).expect("read history source");
     let rejected_cleanup = history
         .split("async fn cleanup_rejected_checkpoint_objects(")
@@ -4006,7 +4007,7 @@ fn transcript_reads_only_through_snapshot_service() {
         }
     };
     let live_checkpoint = production_of(
-        "src/internal/ai/capture/live_checkpoint.rs",
+        "crates/libra-ai/src/capture/live_checkpoint.rs",
         Some("#[cfg(test)]\npub(crate) mod tests"),
     );
     for service_call in [
@@ -4020,24 +4021,24 @@ fn transcript_reads_only_through_snapshot_service() {
     }
     let live_modules = [
         (
-            "src/internal/ai/hooks/runtime.rs",
+            "crates/libra-ai/src/hooks/runtime.rs",
             Some("#[cfg(test)]\npub(crate) mod tests"),
         ),
         (
-            "src/internal/ai/hooks/intent.rs",
+            "crates/libra-ai/src/hooks/intent.rs",
             Some("#[cfg(test)]\nmod tests"),
         ),
         (
-            "src/internal/ai/capture/scope_binding.rs",
+            "crates/libra-ai/src/capture/scope_binding.rs",
             Some("#[cfg(test)]\nmod tests"),
         ),
-        ("src/internal/ai/capture/live.rs", None),
+        ("crates/libra-ai/src/capture/live.rs", None),
         (
-            "src/internal/ai/capture/live_pipeline.rs",
+            "crates/libra-ai/src/capture/live_pipeline.rs",
             Some("#[cfg(test)]\n#[path = \"live_pipeline_tests.rs\"]\nmod tests;"),
         ),
         (
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
             Some("#[cfg(test)]\npub(crate) mod tests"),
         ),
     ];
@@ -4060,7 +4061,7 @@ fn transcript_reads_only_through_snapshot_service() {
         }
     }
 
-    let authorized_read_path = repo_root().join("src/internal/ai/authorized_read.rs");
+    let authorized_read_path = repo_root().join("crates/libra-ai/src/authorized_read.rs");
     let authorized_read = fs::read_to_string(&authorized_read_path)
         .expect("read authorized descriptor helper source");
     let live_helper = authorized_read
@@ -4209,7 +4210,7 @@ fn capture_reducer_is_pure_and_provider_neutral() {
         }
     }
 
-    let (path, file) = parse_rust_source("src/internal/ai/capture/state.rs");
+    let (path, file) = parse_rust_source("crates/libra-ai/src/capture/state.rs");
     let mut guard = ReducerBoundaryGuard {
         violations: Vec::new(),
         reducer_count: 0,
@@ -4364,11 +4365,11 @@ fn hook_runtime_has_no_catalog_mutation_sql() {
 
     // ADR-ACF-10 ACF-19 AC4: these files hold no SQL-shaped literal at all.
     for relative_path in [
-        "src/internal/ai/hooks/runtime.rs",
-        "src/internal/ai/hooks/intent.rs",
-        "src/internal/ai/capture/scope_binding.rs",
-        "src/internal/ai/capture/live_pipeline.rs",
-        "src/internal/ai/capture/live_checkpoint.rs",
+        "crates/libra-ai/src/hooks/runtime.rs",
+        "crates/libra-ai/src/hooks/intent.rs",
+        "crates/libra-ai/src/capture/scope_binding.rs",
+        "crates/libra-ai/src/capture/live_pipeline.rs",
+        "crates/libra-ai/src/capture/live_checkpoint.rs",
     ] {
         let (path, file) = parse_rust_source(relative_path);
         let mut guard = SqlLiteralGuard::default();
@@ -4384,7 +4385,7 @@ fn hook_runtime_has_no_catalog_mutation_sql() {
 
     // `capture/live.rs` owns the read-only probe inventory: no DML-shaped
     // literal and no catalog mutation.
-    let (live_path, live_file) = parse_rust_source("src/internal/ai/capture/live.rs");
+    let (live_path, live_file) = parse_rust_source("crates/libra-ai/src/capture/live.rs");
     let mut live = SqlLiteralGuard::default();
     live.visit_file(&live_file);
     let dml: Vec<&(&str, String)> = live
@@ -4568,24 +4569,24 @@ fn hook_runtime_has_no_direct_history_manager_append() {
     // every capture live module; each anchor proves the file is the real one.
     for (relative_path, anchor) in [
         (
-            "src/internal/ai/hooks/runtime.rs",
+            "crates/libra-ai/src/hooks/runtime.rs",
             "process_hook_event_with_target",
         ),
         (
-            "src/internal/ai/hooks/intent.rs",
+            "crates/libra-ai/src/hooks/intent.rs",
             "process_ai_intent_ingress",
         ),
-        ("src/internal/ai/capture/live.rs", "new_ingest_span"),
+        ("crates/libra-ai/src/capture/live.rs", "new_ingest_span"),
         (
-            "src/internal/ai/capture/scope_binding.rs",
+            "crates/libra-ai/src/capture/scope_binding.rs",
             "bind_capture_scope_cwd_bounded",
         ),
         (
-            "src/internal/ai/capture/live_pipeline.rs",
+            "crates/libra-ai/src/capture/live_pipeline.rs",
             "ingest_agent_traces_payload_with_scope",
         ),
         (
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
             "write_committed_checkpoint",
         ),
     ] {
@@ -4714,7 +4715,7 @@ fn coordinator_is_provider_neutral_and_runtime_is_thin() {
     }
 
     let (coordinator_path, coordinator_file) =
-        parse_rust_source("src/internal/ai/capture/coordinator.rs");
+        parse_rust_source("crates/libra-ai/src/capture/coordinator.rs");
     let mut coordinator_guard = CoordinatorBoundaryGuard {
         violations: Vec::new(),
         port_traits_seen: BTreeSet::new(),
@@ -4800,10 +4801,10 @@ fn coordinator_is_provider_neutral_and_runtime_is_thin() {
     // reserve_capture_catalog_until" is judged over the five functions
     // together, and the checkpoint stage itself must execute the coordinator.
     let (runtime_path, runtime_file) =
-        parse_rust_source("src/internal/ai/capture/live_pipeline.rs");
-    let (_, checkpoint_file) = parse_rust_source("src/internal/ai/capture/live_checkpoint.rs");
+        parse_rust_source("crates/libra-ai/src/capture/live_pipeline.rs");
+    let (_, checkpoint_file) = parse_rust_source("crates/libra-ai/src/capture/live_checkpoint.rs");
     let checkpoint_source =
-        fs::read_to_string(repo_root().join("src/internal/ai/capture/live_checkpoint.rs"))
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/capture/live_checkpoint.rs"))
             .expect("read checkpoint source for the native identity persistence boundary");
     let checkpoint_stage_start = checkpoint_source
         .find("pub(super) async fn run_checkpoint_stage")
@@ -4883,7 +4884,7 @@ fn coordinator_is_provider_neutral_and_runtime_is_thin() {
     );
 
     // --- ADR-ACF-10 (ACF-20) "Runtime inventory": exact non-test item set.
-    const RUNTIME: &str = "src/internal/ai/hooks/runtime.rs";
+    const RUNTIME: &str = "crates/libra-ai/src/hooks/runtime.rs";
     let runtime_source =
         fs::read_to_string(repo_root().join(RUNTIME)).expect("read hook runtime source");
     let runtime_ast = syn::parse_file(&runtime_source).expect("parse hook runtime source");
@@ -5352,11 +5353,11 @@ fn coordinator_is_provider_neutral_and_runtime_is_thin() {
         scan.visit_file(&file);
         scan.hits
     };
-    let mut export_job_scope = rust_sources_under("src/internal/ai/hooks");
+    let mut export_job_scope = rust_sources_under("crates/libra-ai/src/hooks");
     export_job_scope.extend(
         [
-            "src/internal/ai/capture/live_pipeline.rs",
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_pipeline.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
         ]
         .map(String::from),
     );
@@ -5371,7 +5372,7 @@ fn coordinator_is_provider_neutral_and_runtime_is_thin() {
         "hooks/** and the live pipeline/checkpoint modules must reach the export job only through LiveExportLeasePort:\n{}",
         export_job_violations.join("\n")
     );
-    let live_export_job = export_job_hits("src/internal/ai/capture/live.rs");
+    let live_export_job = export_job_hits("crates/libra-ai/src/capture/live.rs");
     assert!(
         !live_export_job.is_empty()
             && live_export_job
@@ -5782,13 +5783,13 @@ fn live_capture_shared_runtime_is_provider_neutral() {
     );
 
     let scan_set = [
-        "src/internal/ai/hooks/runtime.rs",
-        "src/internal/ai/hooks/intent.rs",
-        "src/internal/ai/capture/coordinator.rs",
-        "src/internal/ai/capture/live.rs",
-        "src/internal/ai/capture/scope_binding.rs",
-        "src/internal/ai/capture/live_pipeline.rs",
-        "src/internal/ai/capture/live_checkpoint.rs",
+        "crates/libra-ai/src/hooks/runtime.rs",
+        "crates/libra-ai/src/hooks/intent.rs",
+        "crates/libra-ai/src/capture/coordinator.rs",
+        "crates/libra-ai/src/capture/live.rs",
+        "crates/libra-ai/src/capture/scope_binding.rs",
+        "crates/libra-ai/src/capture/live_pipeline.rs",
+        "crates/libra-ai/src/capture/live_checkpoint.rs",
     ];
     let mut violations = Vec::new();
     for relative_path in scan_set {
@@ -5813,7 +5814,7 @@ fn live_capture_shared_runtime_is_provider_neutral() {
     // AC3: transcript export reaches the shared runtime only through the
     // exporter capability.
     let live_checkpoint =
-        fs::read_to_string(repo_root().join("src/internal/ai/capture/live_checkpoint.rs"))
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/capture/live_checkpoint.rs"))
             .expect("read live checkpoint source");
     let live_checkpoint_file =
         syn::parse_file(&live_checkpoint).expect("parse live checkpoint source");
@@ -5848,8 +5849,8 @@ fn live_capture_shared_runtime_is_provider_neutral() {
     );
     assert_eq!(ratchet_fixture, 4, "AgentKind ratchet self-test");
     for (relative_path, baseline) in [
-        ("src/internal/ai/capture/snapshot.rs", 1),
-        ("src/internal/ai/capture/extraction.rs", 15),
+        ("crates/libra-ai/src/capture/snapshot.rs", 1),
+        ("crates/libra-ai/src/capture/extraction.rs", 15),
     ] {
         let source = fs::read_to_string(repo_root().join(relative_path))
             .unwrap_or_else(|error| panic!("read {relative_path}: {error}"));
@@ -6282,8 +6283,8 @@ fn capture_export_runner_token_settles_at_two_sites() {
     assert_eq!(
         settle_sites,
         [
-            "src/internal/ai/capture/live_checkpoint.rs::run_checkpoint_stage",
-            "src/internal/ai/capture/live_checkpoint.rs::run_export_stage",
+            "crates/libra-ai/src/capture/live_checkpoint.rs::run_checkpoint_stage",
+            "crates/libra-ai/src/capture/live_checkpoint.rs::run_export_stage",
         ],
         "LiveExportRunner::settle has exactly two non-test call sites"
     );
@@ -6298,14 +6299,14 @@ fn capture_export_runner_token_settles_at_two_sites() {
     );
     for (method, site) in &port_sites {
         assert_eq!(
-            site, "src/internal/ai/capture/live.rs::settle",
+            site, "crates/libra-ai/src/capture/live.rs::settle",
             "the lease port's {method} may be called only by LiveExportRunner::settle"
         );
     }
 
     // `settle` is the token's single terminal method and consumes it.
-    const LIVE: &str = "src/internal/ai/capture/live.rs";
-    const LIVE_CHECKPOINT: &str = "src/internal/ai/capture/live_checkpoint.rs";
+    const LIVE: &str = "crates/libra-ai/src/capture/live.rs";
+    const LIVE_CHECKPOINT: &str = "crates/libra-ai/src/capture/live_checkpoint.rs";
     let live_source = fs::read_to_string(repo_root().join(LIVE)).expect("read capture live source");
     let live_file = syn::parse_file(&live_source).expect("parse capture live source");
     let impl_self = |item: &syn::ItemImpl| match item.self_ty.as_ref() {
@@ -6887,8 +6888,8 @@ fn capture_export_runner_token_settles_at_two_sites() {
     }
 
     // The holder chain is a chain of direct `.await` operands.
-    const RUNTIME: &str = "src/internal/ai/hooks/runtime.rs";
-    const LIVE_PIPELINE: &str = "src/internal/ai/capture/live_pipeline.rs";
+    const RUNTIME: &str = "crates/libra-ai/src/hooks/runtime.rs";
+    const LIVE_PIPELINE: &str = "crates/libra-ai/src/capture/live_pipeline.rs";
     let runtime_source = fs::read_to_string(repo_root().join(RUNTIME)).expect("read hook runtime");
     let runtime_file = syn::parse_file(&runtime_source).expect("parse hook runtime");
     let live_pipeline_source =
@@ -7170,7 +7171,7 @@ fn provider_plans_consume_common_finalizer_policy() {
     }
 
     let (finalizer_path, finalizer_file) =
-        parse_rust_source("src/internal/ai/capture/finalizer.rs");
+        parse_rust_source("crates/libra-ai/src/capture/finalizer.rs");
     let mut finalizer_guard = FinalizerPolicyGuard {
         violations: Vec::new(),
         policy_fields: None,
@@ -7222,9 +7223,9 @@ fn provider_plans_consume_common_finalizer_policy() {
     // ADR-ACF-10 (ACF-19): the live pipeline and checkpoint writers inject
     // the common policy that the hook runtime used to own.
     for relative_path in [
-        "src/internal/ai/capture/coordinator.rs",
-        "src/internal/ai/capture/live_pipeline.rs",
-        "src/internal/ai/capture/live_checkpoint.rs",
+        "crates/libra-ai/src/capture/coordinator.rs",
+        "crates/libra-ai/src/capture/live_pipeline.rs",
+        "crates/libra-ai/src/capture/live_checkpoint.rs",
     ] {
         let (path, file) = parse_rust_source(relative_path);
         let mut guard = PolicyUseGuard { policy_uses: 0 };
@@ -7292,7 +7293,7 @@ fn provider_plans_consume_common_finalizer_policy() {
         }
     }
 
-    let provider_root = repo_root().join("src/internal/ai/hooks/providers");
+    let provider_root = repo_root().join("crates/libra-ai/src/hooks/providers");
     let mut stack = vec![provider_root];
     let mut checked = 0usize;
     let mut provider_violations = Vec::new();
@@ -7375,7 +7376,7 @@ fn capture_foundation_downstream_plan_and_layering_contract() {
         }
     }
 
-    let (capture_mod_path, capture_mod) = parse_rust_source("src/internal/ai/capture/mod.rs");
+    let (capture_mod_path, capture_mod) = parse_rust_source("crates/libra-ai/src/capture/mod.rs");
     let mut module_guard = CaptureModuleGuard {
         modules: BTreeSet::new(),
     };
@@ -7603,7 +7604,7 @@ fn capture_foundation_downstream_plan_and_layering_contract() {
         );
     }
 
-    let (import_path, import_file) = parse_rust_source("src/internal/ai/agent_import.rs");
+    let (import_path, import_file) = parse_rust_source("crates/libra-ai/src/agent_import.rs");
     let mut import_guard = ImportLayerGuard {
         catalog_mutations: Vec::new(),
         coverage_claim_mutations: Vec::new(),
@@ -8018,7 +8019,7 @@ fn capture_foundation_downstream_plan_and_layering_contract() {
         );
     }
 
-    let (coverage_path, coverage_file) = parse_rust_source("src/internal/ai/coverage_gate.rs");
+    let (coverage_path, coverage_file) = parse_rust_source("crates/libra-ai/src/coverage_gate.rs");
     let mut coverage_guard = ImportLayerGuard {
         catalog_mutations: Vec::new(),
         coverage_claim_mutations: Vec::new(),
@@ -8352,7 +8353,7 @@ fn hook_provider_modules_do_not_import_persistence_or_ref_layers() {
         }
     }
 
-    let providers = repo_root().join("src/internal/ai/hooks/providers");
+    let providers = repo_root().join("crates/libra-ai/src/hooks/providers");
     let mut stack = vec![providers];
     let mut checked = 0usize;
     let mut violations = Vec::new();
@@ -8429,7 +8430,7 @@ fn external_agent_info_is_required_for_registration() {
 fn grok_parser_delegates_without_observer_side_effects() {
     use syn::visit::Visit;
 
-    let (_, file) = parse_rust_source("src/internal/ai/hooks/providers/grok/mod.rs");
+    let (_, file) = parse_rust_source("crates/libra-ai/src/hooks/providers/grok/mod.rs");
     let method = file.items.iter().find_map(|item| {
         let syn::Item::Impl(implementation) = item else { return None };
         if !matches!(&implementation.trait_, Some((_, path, _)) if path.is_ident("HookProvider")) {
@@ -8775,7 +8776,9 @@ fn code_web_only_completion_gate() {
             incomplete.join(", ")
         );
         assert!(
-            !repo_root().join("src/internal/ai/runtime/mod.rs").exists(),
+            !repo_root()
+                .join("crates/libra-ai/src/runtime/mod.rs")
+                .exists(),
             "RC-23 deleted the AgentRuntime SCC; runtime/mod.rs must not return"
         );
     }
@@ -8839,7 +8842,7 @@ fn code_runtime_stays_web_owned_without_tui_or_private_plan_state() {
         "RC-23 deleted src/command/code.rs; it must not return"
     );
     assert!(
-        !repo_root().join("src/internal/ai/web").exists(),
+        !repo_root().join("crates/libra-ai/src/web").exists(),
         "RC-23 deleted src/internal/ai/web; it must not return"
     );
 
@@ -8941,7 +8944,7 @@ fn code_session_event_boundary_is_documented() {
         );
     }
 
-    let jsonl = fs::read_to_string(repo_root().join("src/internal/ai/session/jsonl.rs"))
+    let jsonl = fs::read_to_string(repo_root().join("crates/libra-ai/src/session/jsonl.rs"))
         .expect("read session JSONL implementation");
     for required in [
         "CodeWorkflowEventKind",
@@ -8962,7 +8965,7 @@ fn code_session_event_boundary_is_documented() {
 
     assert!(
         !repo_root()
-            .join("src/internal/ai/runtime/durability.rs")
+            .join("crates/libra-ai/src/runtime/durability.rs")
             .exists(),
         "RC-23 deleted runtime durability; the file must not return"
     );
@@ -8970,9 +8973,10 @@ fn code_session_event_boundary_is_documented() {
 
 #[test]
 fn recovery_entry_is_hidden_and_content_free() {
-    let worker_source = fs::read_to_string(repo_root().join("src/internal/ai/capture/worker.rs"))
-        .expect("read capture recovery worker");
-    let (_, worker_ast) = parse_rust_source("src/internal/ai/capture/worker.rs");
+    let worker_source =
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/capture/worker.rs"))
+            .expect("read capture recovery worker");
+    let (_, worker_ast) = parse_rust_source("crates/libra-ai/src/capture/worker.rs");
     let spawn = top_level_function(&worker_ast, "spawn_detached");
     assert_eq!(spawn.sig.ident, "spawn_detached");
     let spawn_start = worker_source
@@ -9351,7 +9355,7 @@ fn capture_runtime_extraction_oracles_are_frozen() {
             "53122bb32bc2436c841586e36680b0a03953c47c9a7e5f97ad29497b5d6661fb",
         ),
         (
-            "src/internal/ai/capture/live_oracle_tests.rs",
+            "crates/libra-ai/src/capture/live_oracle_tests.rs",
             "live_checkpoint_metadata_shape_is_stable",
             &[
                 "OracleEnvGuard::set",
@@ -9419,7 +9423,7 @@ fn capture_runtime_extraction_oracles_are_frozen() {
             "572f573006ef9c9d7b9833ed8143c80d1f56b8feb25b808efb74efa7e4052aae",
         ),
         (
-            "src/internal/ai/capture/live_oracle_tests.rs",
+            "crates/libra-ai/src/capture/live_oracle_tests.rs",
             "live_checkpoint_metadata_shape_claude_codex_ci",
             &[
                 "OracleEnvGuard::set",
@@ -9448,7 +9452,7 @@ fn capture_runtime_extraction_oracles_are_frozen() {
         }
     }
     let harness = public_signature_fingerprint(
-        "src/internal/ai/capture/test_support.rs",
+        "crates/libra-ai/src/capture/test_support.rs",
         "ingest_agent_traces_ingress_outcome_for_test",
     );
     if harness != FROZEN_HARNESS_SIGNATURE {
@@ -9643,7 +9647,7 @@ fn reasoning_scan(source: &str) -> ReasoningPortScan {
 }
 fn sealed_reasoning_types() {
     let ast = syn::parse_file(
-        &fs::read_to_string(repo_root().join("src/internal/ai/observed_agents/reasoning.rs"))
+        &fs::read_to_string(repo_root().join("crates/libra-ai/src/observed_agents/reasoning.rs"))
             .unwrap(),
     )
     .unwrap();
@@ -9761,7 +9765,7 @@ fn reasoning_carrier_rejects_arbitrary_raw_constructor() {
     );
     assert!(test.constructors.is_empty());
     let reasoning =
-        fs::read_to_string(repo_root().join("src/internal/ai/observed_agents/reasoning.rs"))
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/observed_agents/reasoning.rs"))
             .unwrap();
     let scan = reasoning_scan(&reasoning);
     let native_constructors = scan
@@ -9787,7 +9791,7 @@ fn reasoning_carrier_rejects_arbitrary_raw_constructor() {
 fn reasoning_carrier_rejects_native_label_constructor() {
     sealed_reasoning_types();
     let reasoning =
-        fs::read_to_string(repo_root().join("src/internal/ai/observed_agents/reasoning.rs"))
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/observed_agents/reasoning.rs"))
             .unwrap();
     let ast = syn::parse_file(&reasoning).unwrap();
     let issuer = ast
@@ -9878,12 +9882,12 @@ fn og26_sealed_candidate_callers_are_closed() {
             .any(|(path, _)| { path == "OpenCodeCandidatePart::checked" })
     );
     let reasoning = reasoning_scan(
-        &fs::read_to_string(repo_root().join("src/internal/ai/observed_agents/reasoning.rs"))
+        &fs::read_to_string(repo_root().join("crates/libra-ai/src/observed_agents/reasoning.rs"))
             .unwrap(),
     );
     let opencode = reasoning_scan(
         &fs::read_to_string(
-            repo_root().join("src/internal/ai/observed_agents/opencode_reasoning.rs"),
+            repo_root().join("crates/libra-ai/src/observed_agents/opencode_reasoning.rs"),
         )
         .unwrap(),
     );
@@ -9940,8 +9944,8 @@ fn og26_sealed_candidate_callers_are_closed() {
         if matches!(
             relative.to_str(),
             Some(
-                "src/internal/ai/observed_agents/reasoning.rs"
-                    | "src/internal/ai/observed_agents/opencode_reasoning.rs"
+                "crates/libra-ai/src/observed_agents/reasoning.rs"
+                    | "crates/libra-ai/src/observed_agents/opencode_reasoning.rs"
             )
         ) {
             continue;
@@ -10090,7 +10094,7 @@ fn reasoning_bound_identity_accessor_has_closed_adapter_caller() {
     let identity_borrowers = actual
         .get("prepare_reasoning_identity_inputs_from_disposition")
         .expect("the closed identity adapter must have callers");
-    let checkpoint_path = "src/internal/ai/capture/checkpoint.rs".to_owned();
+    let checkpoint_path = "crates/libra-ai/src/capture/checkpoint.rs".to_owned();
     assert_eq!(
         identity_borrowers.len(),
         4,
@@ -10119,10 +10123,10 @@ fn reasoning_bound_identity_accessor_has_closed_adapter_caller() {
         "native identity access must remain inside the closed checkpoint adapter"
     );
     let lower =
-        fs::read_to_string(repo_root().join("src/internal/ai/observed_agents/reasoning.rs"))
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/observed_agents/reasoning.rs"))
             .unwrap();
     let checkpoint =
-        fs::read_to_string(repo_root().join("src/internal/ai/capture/checkpoint.rs")).unwrap();
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/capture/checkpoint.rs")).unwrap();
     let checkpoint_ast = syn::parse_file(&checkpoint).unwrap();
     let test_payload = top_level_function(&checkpoint_ast, "reasoning_coverage_test_payload");
     assert!(
@@ -10160,7 +10164,7 @@ fn reasoning_bound_identity_accessor_has_closed_adapter_caller() {
         ]
     );
     let snapshot =
-        fs::read_to_string(repo_root().join("src/internal/ai/capture/snapshot.rs")).unwrap();
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/capture/snapshot.rs")).unwrap();
     let ast = syn::parse_file(&snapshot).unwrap();
     let policy = ast
         .items
@@ -10176,7 +10180,8 @@ fn reasoning_bound_identity_accessor_has_closed_adapter_caller() {
             .iter()
             .all(|f| !f.ident.as_ref().unwrap().to_string().contains("enabled"))
     );
-    let import = fs::read_to_string(repo_root().join("src/internal/ai/agent_import.rs")).unwrap();
+    let import =
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/agent_import.rs")).unwrap();
     let ast = syn::parse_file(&import).unwrap();
     for (name, owning_method) in [
         ("prepare_import_request", "try_into_ordinary"),
@@ -10417,7 +10422,7 @@ fn import_type_derives_or_implements_deserialize(ast: &syn::File, name: &str) ->
 fn reasoning_import_dto_cannot_mint_opaque() {
     use syn::visit::Visit;
 
-    let (_, lower) = parse_rust_source("src/internal/ai/observed_agents/reasoning.rs");
+    let (_, lower) = parse_rust_source("crates/libra-ai/src/observed_agents/reasoning.rs");
     for name in [
         "ImportTransportDto",
         "ImportTransportItem",
@@ -10483,8 +10488,8 @@ fn reasoning_import_dto_cannot_mint_opaque() {
 fn reasoning_pending_dto_cannot_construct_raw_opaque() {
     use syn::visit::Visit;
 
-    let (_, lower) = parse_rust_source("src/internal/ai/observed_agents/reasoning.rs");
-    let (_, pending) = parse_rust_source("src/internal/ai/capture/pending_payload.rs");
+    let (_, lower) = parse_rust_source("crates/libra-ai/src/observed_agents/reasoning.rs");
+    let (_, pending) = parse_rust_source("crates/libra-ai/src/capture/pending_payload.rs");
     for name in [
         "PendingReasoningSourceDto",
         "ImportTransportItem",
@@ -10646,7 +10651,7 @@ fn reasoning_pending_pre_v2_reader_oracle_is_immutable() {
 
 #[test]
 fn reasoning_pending_opaque_is_not_deserializable() {
-    let (_, lower) = parse_rust_source("src/internal/ai/observed_agents/reasoning.rs");
+    let (_, lower) = parse_rust_source("crates/libra-ai/src/observed_agents/reasoning.rs");
     for name in [
         "NativeReasoningProof",
         "NativeProvenReasoning",
@@ -10665,7 +10670,7 @@ fn reasoning_pending_opaque_is_not_deserializable() {
 
 #[test]
 fn reasoning_import_transport_seal_consumes_native_witness() {
-    let (_, lower) = parse_rust_source("src/internal/ai/observed_agents/reasoning.rs");
+    let (_, lower) = parse_rust_source("crates/libra-ai/src/observed_agents/reasoning.rs");
     let seal = top_level_function(&lower, "seal_import_transport");
     let verify = top_level_function(&lower, "verify_import_transport");
     assert!(import_type_is_owned_arg(seal, 0, "ImportTransportKey"));
@@ -10697,7 +10702,7 @@ fn reasoning_import_transport_seal_consumes_native_witness() {
 fn reasoning_import_transport_has_closed_issuer() {
     use syn::visit::Visit;
 
-    let (_, lower) = parse_rust_source("src/internal/ai/observed_agents/reasoning.rs");
+    let (_, lower) = parse_rust_source("crates/libra-ai/src/observed_agents/reasoning.rs");
     for name in ["NativeReasoningIssuer", "ImportTransportIssuer"] {
         let issuer = lower
             .items
@@ -10753,7 +10758,7 @@ fn reasoning_import_transport_has_closed_callers() {
         ),
         (
             "verify_import_transport",
-            "src/command/agent/import.rs",
+            "crates/libra-ai/src/agent_import.rs",
             "consume_prepared_reasoning_transport",
         ),
         (
@@ -10885,7 +10890,7 @@ fn reasoning_import_transport_has_no_reverse_dependency() {
         .is_empty()
     );
     let source =
-        fs::read_to_string(repo_root().join("src/internal/ai/observed_agents/reasoning.rs"))
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/observed_agents/reasoning.rs"))
             .expect("read lower reasoning source");
     assert!(
         reasoning_reverse_dependencies(&source).is_empty(),
@@ -10898,17 +10903,17 @@ fn reasoning_import_partition_has_closed_ownership_transform_callers() {
     for (name, path, owner) in [
         (
             "partition_import_reasoning",
-            "src/internal/ai/capture/checkpoint.rs",
+            "crates/libra-ai/src/capture/checkpoint.rs",
             "partition_reasoning_for_import",
         ),
         (
             "from_validated_import_mapping",
-            "src/internal/ai/capture/checkpoint.rs",
+            "crates/libra-ai/src/capture/checkpoint.rs",
             "partition_reasoning_for_import",
         ),
         (
             "partition_reasoning_for_import",
-            "src/internal/ai/agent_import.rs",
+            "crates/libra-ai/src/agent_import.rs",
             "import_prepared_with_retention",
         ),
     ] {
@@ -10919,7 +10924,7 @@ fn reasoning_import_partition_has_closed_ownership_transform_callers() {
             "{name} gained an unregistered production caller"
         );
     }
-    let (_, lower) = parse_rust_source("src/internal/ai/observed_agents/reasoning.rs");
+    let (_, lower) = parse_rust_source("crates/libra-ai/src/observed_agents/reasoning.rs");
     let mapping = top_level_struct(&lower, "VerifiedImportTurnMapping");
     assert!(
         mapping
@@ -10963,7 +10968,7 @@ fn reasoning_import_partition_has_closed_ownership_transform_callers() {
 
 #[test]
 fn reasoning_pending_seal_borrows_only_bound_native_witness() {
-    let (_, lower) = parse_rust_source("src/internal/ai/observed_agents/reasoning.rs");
+    let (_, lower) = parse_rust_source("crates/libra-ai/src/observed_agents/reasoning.rs");
     let seal = top_level_function(&lower, "seal_pending");
     assert!(import_type_is_borrowed_arg(
         seal,
@@ -10987,15 +10992,15 @@ fn reasoning_pending_seal_borrows_only_bound_native_witness() {
         import_reasoning_production_references("seal_pending"),
         BTreeSet::from([
             (
-                "src/internal/ai/capture/pending_payload.rs".to_owned(),
+                "crates/libra-ai/src/capture/pending_payload.rs".to_owned(),
                 "with_bound_reasoning".to_owned(),
             ),
             (
-                "src/internal/ai/capture/pending_payload.rs".to_owned(),
+                "crates/libra-ai/src/capture/pending_payload.rs".to_owned(),
                 "seal_bound_versioned_reasoning".to_owned(),
             ),
             (
-                "src/internal/ai/capture/pending_payload.rs".to_owned(),
+                "crates/libra-ai/src/capture/pending_payload.rs".to_owned(),
                 "seal_bound_versioned_reasoning_with_store".to_owned(),
             ),
         ]),
@@ -11004,7 +11009,7 @@ fn reasoning_pending_seal_borrows_only_bound_native_witness() {
 
 #[test]
 fn reasoning_pending_restore_requires_authenticated_witness() {
-    let (_, lower) = parse_rust_source("src/internal/ai/observed_agents/reasoning.rs");
+    let (_, lower) = parse_rust_source("crates/libra-ai/src/observed_agents/reasoning.rs");
     let restore = top_level_function(&lower, "restore_pending");
     assert!(import_type_is_borrowed_arg(
         restore,
@@ -11040,7 +11045,7 @@ fn reasoning_pending_restore_requires_authenticated_witness() {
 fn reasoning_pending_restore_has_closed_issuer() {
     use syn::visit::Visit;
 
-    let (_, lower) = parse_rust_source("src/internal/ai/observed_agents/reasoning.rs");
+    let (_, lower) = parse_rust_source("crates/libra-ai/src/observed_agents/reasoning.rs");
     let mut scan = ReasoningPortScan::default();
     scan.visit_file(&lower);
     assert_eq!(
@@ -11055,19 +11060,19 @@ fn reasoning_pending_restore_has_closed_issuer() {
         import_reasoning_production_references("from_authenticated_members"),
         BTreeSet::from([
             (
-                "src/internal/ai/capture/key.rs".to_owned(),
+                "crates/libra-ai/src/capture/key.rs".to_owned(),
                 "authenticate_pending_reasoning_members_in_scope_until".to_owned(),
             ),
             (
-                "src/internal/ai/capture/key.rs".to_owned(),
+                "crates/libra-ai/src/capture/key.rs".to_owned(),
                 "authenticate_pending_reasoning_members_in_scope_with_store".to_owned(),
             ),
             (
-                "src/internal/ai/capture/key.rs".to_owned(),
+                "crates/libra-ai/src/capture/key.rs".to_owned(),
                 "authenticate_pending_versioned_reasoning_members_in_scope_until".to_owned(),
             ),
             (
-                "src/internal/ai/capture/key.rs".to_owned(),
+                "crates/libra-ai/src/capture/key.rs".to_owned(),
                 "authenticate_pending_versioned_reasoning_members_in_scope_with_store".to_owned(),
             ),
         ]),
@@ -11088,7 +11093,7 @@ fn cov2_v2_pending_original_member_issuer_is_integrity_only() {
         }
     }
 
-    let (_, key) = parse_rust_source("src/internal/ai/capture/key.rs");
+    let (_, key) = parse_rust_source("crates/libra-ai/src/capture/key.rs");
     let issuer = top_level_function(
         &key,
         "authenticate_pending_versioned_reasoning_members_in_scope_until",
@@ -11163,19 +11168,19 @@ fn cov2_v2_pending_original_member_issuer_is_integrity_only() {
         import_reasoning_production_references("from_authenticated_members"),
         BTreeSet::from([
             (
-                "src/internal/ai/capture/key.rs".to_owned(),
+                "crates/libra-ai/src/capture/key.rs".to_owned(),
                 "authenticate_pending_reasoning_members_in_scope_until".to_owned(),
             ),
             (
-                "src/internal/ai/capture/key.rs".to_owned(),
+                "crates/libra-ai/src/capture/key.rs".to_owned(),
                 "authenticate_pending_reasoning_members_in_scope_with_store".to_owned(),
             ),
             (
-                "src/internal/ai/capture/key.rs".to_owned(),
+                "crates/libra-ai/src/capture/key.rs".to_owned(),
                 "authenticate_pending_versioned_reasoning_members_in_scope_until".to_owned(),
             ),
             (
-                "src/internal/ai/capture/key.rs".to_owned(),
+                "crates/libra-ai/src/capture/key.rs".to_owned(),
                 "authenticate_pending_versioned_reasoning_members_in_scope_with_store".to_owned(),
             ),
         ]),
@@ -11187,22 +11192,22 @@ fn reasoning_pending_restore_has_closed_callers() {
     for (name, path, owner) in [
         (
             "restore_pending",
-            "src/internal/ai/capture/checkpoint.rs",
+            "crates/libra-ai/src/capture/checkpoint.rs",
             "restore_pending_reasoning",
         ),
         (
             "seal_bound_reasoning",
-            "src/internal/ai/capture/pending.rs",
+            "crates/libra-ai/src/capture/pending.rs",
             "seal",
         ),
         (
             "from_validated_pending_context",
-            "src/internal/ai/capture/checkpoint.rs",
+            "crates/libra-ai/src/capture/checkpoint.rs",
             "prepare_pending_native_seal",
         ),
         (
             "from_validated_current_context",
-            "src/internal/ai/capture/checkpoint.rs",
+            "crates/libra-ai/src/capture/checkpoint.rs",
             "prepare_current_pending_reasoning_fence",
         ),
     ] {
@@ -11210,7 +11215,7 @@ fn reasoning_pending_restore_has_closed_callers() {
         let mut expected = BTreeSet::from([(path.to_owned(), owner.to_owned())]);
         if name == "from_validated_pending_context" {
             expected.insert((
-                "src/internal/ai/capture/checkpoint.rs".to_owned(),
+                "crates/libra-ai/src/capture/checkpoint.rs".to_owned(),
                 "prepare_pending_native_versioned_seal".to_owned(),
             ));
         }
@@ -11225,7 +11230,7 @@ fn reasoning_pending_restore_has_closed_callers() {
 #[test]
 fn reasoning_pending_restore_has_no_reverse_dependency() {
     let source =
-        fs::read_to_string(repo_root().join("src/internal/ai/observed_agents/reasoning.rs"))
+        fs::read_to_string(repo_root().join("crates/libra-ai/src/observed_agents/reasoning.rs"))
             .expect("read lower reasoning source");
     assert!(reasoning_reverse_dependencies(&source).is_empty());
     assert!(
@@ -11299,38 +11304,38 @@ fn reasoning_pending_signers_and_native_record_fillers_are_closed() {
     for (name, path, owner) in [
         (
             "from_authenticated_members",
-            "src/internal/ai/capture/key.rs",
+            "crates/libra-ai/src/capture/key.rs",
             "authenticate_pending_reasoning_members_in_scope_until",
         ),
         (
             "from_validated_pending_context",
-            "src/internal/ai/capture/checkpoint.rs",
+            "crates/libra-ai/src/capture/checkpoint.rs",
             "prepare_pending_native_seal",
         ),
         (
             "from_validated_current_context",
-            "src/internal/ai/capture/checkpoint.rs",
+            "crates/libra-ai/src/capture/checkpoint.rs",
             "prepare_current_pending_reasoning_fence",
         ),
     ] {
         let mut expected = BTreeSet::from([(path.to_owned(), owner.to_owned())]);
         if name == "from_authenticated_members" {
             expected.insert((
-                "src/internal/ai/capture/key.rs".to_owned(),
+                "crates/libra-ai/src/capture/key.rs".to_owned(),
                 "authenticate_pending_reasoning_members_in_scope_with_store".to_owned(),
             ));
             expected.insert((
-                "src/internal/ai/capture/key.rs".to_owned(),
+                "crates/libra-ai/src/capture/key.rs".to_owned(),
                 "authenticate_pending_versioned_reasoning_members_in_scope_until".to_owned(),
             ));
             expected.insert((
-                "src/internal/ai/capture/key.rs".to_owned(),
+                "crates/libra-ai/src/capture/key.rs".to_owned(),
                 "authenticate_pending_versioned_reasoning_members_in_scope_with_store".to_owned(),
             ));
         }
         if name == "from_validated_pending_context" {
             expected.insert((
-                "src/internal/ai/capture/checkpoint.rs".to_owned(),
+                "crates/libra-ai/src/capture/checkpoint.rs".to_owned(),
                 "prepare_pending_native_versioned_seal".to_owned(),
             ));
         }
@@ -11346,11 +11351,11 @@ fn reasoning_pending_signers_and_native_record_fillers_are_closed() {
         ),
         BTreeSet::from([
             (
-                "src/internal/ai/capture/checkpoint.rs".to_owned(),
+                "crates/libra-ai/src/capture/checkpoint.rs".to_owned(),
                 "restore_pending_reasoning".to_owned()
             ),
             (
-                "src/internal/ai/capture/pending.rs".to_owned(),
+                "crates/libra-ai/src/capture/pending.rs".to_owned(),
                 "load_verified_payload".to_owned()
             ),
         ]),
@@ -11373,11 +11378,11 @@ fn cov2_rg04_contract_snap_sha_is_frozen() {
 fn opencode_verified_partial_live_permit_and_provenance_have_closed_owners() {
     use syn::visit::Visit;
 
-    const REASONING: &str = "src/internal/ai/observed_agents/reasoning.rs";
-    const OPENCODE: &str = "src/internal/ai/observed_agents/opencode_reasoning.rs";
-    const SNAPSHOT: &str = "src/internal/ai/capture/snapshot.rs";
-    const CHECKPOINT: &str = "src/internal/ai/capture/checkpoint.rs";
-    const LIVE: &str = "src/internal/ai/capture/live_checkpoint.rs";
+    const REASONING: &str = "crates/libra-ai/src/observed_agents/reasoning.rs";
+    const OPENCODE: &str = "crates/libra-ai/src/observed_agents/opencode_reasoning.rs";
+    const SNAPSHOT: &str = "crates/libra-ai/src/capture/snapshot.rs";
+    const CHECKPOINT: &str = "crates/libra-ai/src/capture/checkpoint.rs";
+    const LIVE: &str = "crates/libra-ai/src/capture/live_checkpoint.rs";
 
     for (path, name) in [
         (REASONING, "OpenCodeOrdinaryPartialPermit"),
@@ -11710,7 +11715,7 @@ fn cov2_visible_text_cannot_mint_native_or_opaque() {
             syn::visit::visit_expr_call(self, call);
         }
     }
-    let (_, snapshot) = parse_rust_source("src/internal/ai/capture/snapshot.rs");
+    let (_, snapshot) = parse_rust_source("crates/libra-ai/src/capture/snapshot.rs");
     let method = snapshot
         .items
         .iter()
@@ -11752,7 +11757,7 @@ fn cov2_visible_text_cannot_mint_native_or_opaque() {
         &snapshot,
         "prepare_redacted_coverage_preview",
     ));
-    let (_, coverage) = parse_rust_source("src/internal/ai/observed_agents/coverage.rs");
+    let (_, coverage) = parse_rust_source("crates/libra-ai/src/observed_agents/coverage.rs");
     for name in [
         "prepare_coverage_preview",
         "prepare_opencode_redacted_coverage",
@@ -11771,7 +11776,7 @@ fn cov2_visible_text_cannot_mint_native_or_opaque() {
         "readable preparation must not mint native/opaque authority: {:?}",
         guard.violations
     );
-    let (_, reasoning) = parse_rust_source("src/internal/ai/observed_agents/reasoning.rs");
+    let (_, reasoning) = parse_rust_source("crates/libra-ai/src/observed_agents/reasoning.rs");
     let discard = top_level_function(
         &reasoning,
         "discard_prepared_authority_for_coverage_preview",
@@ -11796,7 +11801,7 @@ fn cov2_visible_text_cannot_mint_native_or_opaque() {
         {
             assert_eq!(
                 entry_path,
-                repo_root().join("src/internal/ai/observed_agents/coverage.rs")
+                repo_root().join("crates/libra-ai/src/observed_agents/coverage.rs")
             );
             assert_eq!(owners, &["prepare_coverage_preview".to_owned()]);
         }
@@ -11819,21 +11824,21 @@ fn cov2_runtime_data_transport_has_closed_callers() {
         (
             "attach_reasoning_coverage",
             &[(
-                "src/internal/ai/observed_agents/opencode_reasoning.rs",
+                "crates/libra-ai/src/observed_agents/opencode_reasoning.rs",
                 "prepare_authorized_source",
             )],
         ),
         (
             "take_authorized_reasoning_coverage",
             &[(
-                "src/internal/ai/capture/snapshot.rs",
+                "crates/libra-ai/src/capture/snapshot.rs",
                 "prepare_authorized_reasoning_source",
             )],
         ),
         (
             "prepare_authorized_reasoning_coverage",
             &[(
-                "src/internal/ai/capture/snapshot.rs",
+                "crates/libra-ai/src/capture/snapshot.rs",
                 "capture_authorized_bytes",
             )],
         ),
@@ -11841,11 +11846,11 @@ fn cov2_runtime_data_transport_has_closed_callers() {
             "classify_borrowed_coverage_source",
             &[
                 (
-                    "src/internal/ai/observed_agents/opencode_reasoning.rs",
+                    "crates/libra-ai/src/observed_agents/opencode_reasoning.rs",
                     "prepare_authorized_source",
                 ),
                 (
-                    "src/internal/ai/observed_agents/opencode_reasoning.rs",
+                    "crates/libra-ai/src/observed_agents/opencode_reasoning.rs",
                     "classify_opencode_coverage_source",
                 ),
             ],
@@ -11854,11 +11859,11 @@ fn cov2_runtime_data_transport_has_closed_callers() {
             "prepare_ordinary_authorized_source",
             &[
                 (
-                    "src/internal/ai/observed_agents/opencode_reasoning.rs",
+                    "crates/libra-ai/src/observed_agents/opencode_reasoning.rs",
                     "prepare_authorized_source",
                 ),
                 (
-                    "src/internal/ai/observed_agents/opencode_reasoning.rs",
+                    "crates/libra-ai/src/observed_agents/opencode_reasoning.rs",
                     "classify_opencode_coverage_source",
                 ),
             ],
@@ -11867,11 +11872,11 @@ fn cov2_runtime_data_transport_has_closed_callers() {
             "take_coverage_runtime",
             &[
                 (
-                    "src/internal/ai/capture/live_checkpoint.rs",
+                    "crates/libra-ai/src/capture/live_checkpoint.rs",
                     "prepare_export_snapshot",
                 ),
                 (
-                    "src/internal/ai/agent_import.rs",
+                    "crates/libra-ai/src/agent_import.rs",
                     "prepare_import_projection_with_reasoning",
                 ),
             ],
@@ -11879,7 +11884,7 @@ fn cov2_runtime_data_transport_has_closed_callers() {
         (
             "encode_redacted_import_runtime",
             &[(
-                "src/internal/ai/agent_import.rs",
+                "crates/libra-ai/src/agent_import.rs",
                 "prepare_import_projection_with_reasoning",
             )],
         ),
@@ -11924,11 +11929,11 @@ fn cov2_runtime_data_transport_has_closed_callers() {
     }
     for (path, ty) in [
         (
-            "src/internal/ai/observed_agents/reasoning.rs",
+            "crates/libra-ai/src/observed_agents/reasoning.rs",
             "ReasoningCoverageFragment",
         ),
         (
-            "src/internal/ai/capture/snapshot.rs",
+            "crates/libra-ai/src/capture/snapshot.rs",
             "CaptureCoverageRuntime",
         ),
     ] {
@@ -12016,14 +12021,14 @@ const COV2_MANUAL_SESSION_CASES: &[(&str, &[&str])] = &[
         &["agent_import_confirmation_precedes_opencode_export"],
     ),
     (
-        "src/internal/ai/capture/live_pipeline_tests.rs",
+        "crates/libra-ai/src/capture/live_pipeline_tests.rs",
         &[
             "opencode_extraction_no_consumer_keeps_pending_without_checkpoint",
             "export_stage_releases_runner_lease_on_every_exit",
         ],
     ),
     (
-        "src/internal/ai/capture/live_oracle_tests.rs",
+        "crates/libra-ai/src/capture/live_oracle_tests.rs",
         &["live_checkpoint_metadata_shape_is_stable"],
     ),
     (
@@ -12365,7 +12370,7 @@ fn cov2_opencode_session_e2e_is_manual_only() {
             assert_eq!(functions.len(), names.len(), "inventory every bridge test");
         }
     }
-    let (_, exporter) = parse_rust_source("src/internal/ai/observed_agents/opencode_export.rs");
+    let (_, exporter) = parse_rust_source("crates/libra-ai/src/observed_agents/opencode_export.rs");
     let functions = cov2_test_functions(&exporter);
     for (name, ignored) in COV2_LINUX_SANDBOX_UNITS {
         assert_eq!(
@@ -13005,7 +13010,7 @@ fn cov2_import_candidate_route(function: &syn::ItemFn) -> Option<(usize, usize)>
 
 #[test]
 fn cov2_candidate_import_session_case_is_ignored_and_non_skippable() {
-    let (_, import) = parse_rust_source("src/internal/ai/agent_import.rs");
+    let (_, import) = parse_rust_source("crates/libra-ai/src/agent_import.rs");
     let preparation = top_level_function(&import, "prepare_import_projection_with_reasoning");
     let (reject_at, projection_at) = cov2_import_candidate_route(preparation).expect(
         "private import must reject candidate/partial capture before constructing a projection",

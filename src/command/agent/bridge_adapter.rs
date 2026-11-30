@@ -1,0 +1,268 @@
+//! Root-owned adapter implementing [`libra_ai::agent_bridge::vcs_port::BridgeVcsPort`]
+//! against `src/command::{commit,status,log,diff,restore,agent::checkpoint}`.
+
+use std::path::Path;
+
+use git_internal::{
+    hash::ObjectHash,
+    internal::{index::Index, object::commit::Commit},
+};
+use libra_ai::{
+    agent_bridge::vcs_port::{
+        BridgeBoundedDiffSnapshot, BridgeCommitError, BridgeCommitOutcome, BridgeCommitRequest,
+        BridgeDiffError, BridgeDiffFile, BridgeDiffOutput, BridgeDiffRequest, BridgeRestoreRequest,
+        BridgeRewindPlan, BridgeStatusError, BridgeVcsPort, register_bridge_vcs_port,
+    },
+    checkpoint_input::CheckpointInputSpec,
+};
+use libra_core::internal::status_types::{Changes, HeadTreeSnapshot, WorktreeStamps};
+
+use crate::{
+    command::{
+        agent::checkpoint::{build_rewind_plan, resolve_checkpoint_input_spec},
+        commit::{
+            CommitArgs, CommitError, ensure_bridge_prepared_recovery_has_no_sequences,
+            resume_prepared_bridge_commit, run_commit,
+        },
+        diff::{
+            BoundedDiffSnapshot, DiffArgs, DiffError, DiffOutput, run_diff_for_service,
+            run_diff_for_service_bounded,
+        },
+        log::get_reachable_commits,
+        restore::{RestoreArgs, execute_checked_typed},
+        status,
+    },
+    utils::output::OutputConfig,
+};
+
+struct RootBridgeVcsAdapter;
+
+static ROOT_BRIDGE_VCS_ADAPTER: RootBridgeVcsAdapter = RootBridgeVcsAdapter;
+
+/// Register [`RootBridgeVcsAdapter`] with `libra-ai` (idempotent).
+pub(crate) fn ensure_bridge_vcs_port_registered() {
+    register_bridge_vcs_port(&ROOT_BRIDGE_VCS_ADAPTER);
+}
+
+fn service_output() -> OutputConfig {
+    use crate::utils::output::{ColorChoice, JsonFormat, ProgressMode, ProgressPreference};
+    OutputConfig {
+        json_format: Some(JsonFormat::Compact),
+        color: ColorChoice::Never,
+        pager: false,
+        quiet: true,
+        exit_code_on_warning: false,
+        progress: ProgressMode::None,
+        progress_preference: ProgressPreference::None,
+    }
+}
+
+fn map_commit_error(error: CommitError) -> BridgeCommitError {
+    match error {
+        CommitError::BridgeFenceChanged => BridgeCommitError::BridgeFenceChanged,
+        other => BridgeCommitError::Other(other.to_string()),
+    }
+}
+
+fn map_diff_error(error: DiffError) -> BridgeDiffError {
+    match error {
+        DiffError::NotInRepo => BridgeDiffError::NotInRepo,
+        other => BridgeDiffError::Other(other.to_string()),
+    }
+}
+
+fn map_diff_output(output: DiffOutput) -> BridgeDiffOutput {
+    BridgeDiffOutput {
+        old_ref: output.old_ref,
+        new_ref: output.new_ref,
+        files_changed: output.files_changed,
+        total_insertions: output.total_insertions,
+        total_deletions: output.total_deletions,
+        files: output
+            .files
+            .into_iter()
+            .map(|file| {
+                let raw_patch = file.raw_patch().to_string();
+                BridgeDiffFile {
+                    path: file.path,
+                    status: file.status,
+                    insertions: file.insertions,
+                    deletions: file.deletions,
+                    rename_from: file.rename_from,
+                    binary: file.binary.is_some(),
+                    raw_patch,
+                    patch_omitted: file.patch_omitted,
+                    omitted_reason: file.omitted_reason,
+                }
+            })
+            .collect(),
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl BridgeVcsPort for RootBridgeVcsAdapter {
+    async fn run_commit(
+        &self,
+        req: BridgeCommitRequest,
+    ) -> Result<BridgeCommitOutcome, BridgeCommitError> {
+        let args = CommitArgs {
+            message: Some(req.message),
+            signoff: req.signoff,
+            allow_empty: req.allow_empty,
+            ..CommitArgs::default()
+        };
+        let output = run_commit(args, &service_output())
+            .await
+            .map_err(map_commit_error)?;
+        Ok(BridgeCommitOutcome {
+            commit: output.commit,
+            short_id: output.short_id,
+            subject: output.subject,
+            branch: output.branch,
+            head: output.head,
+            root_commit: output.root_commit,
+            signoff: output.signoff,
+            signed: output.signed,
+        })
+    }
+
+    async fn ensure_prepared_recovery_has_no_sequences(&self) -> Result<(), String> {
+        ensure_bridge_prepared_recovery_has_no_sequences().await
+    }
+
+    async fn resume_prepared_bridge_commit(
+        &self,
+        commit_id: &str,
+        commit_message: &str,
+    ) -> Result<(), BridgeCommitError> {
+        resume_prepared_bridge_commit(commit_id, commit_message)
+            .await
+            .map_err(map_commit_error)
+    }
+
+    fn load_head_tree_snapshot(
+        &self,
+        head_oid: &ObjectHash,
+    ) -> Result<HeadTreeSnapshot, BridgeStatusError> {
+        status::load_head_tree_snapshot(head_oid)
+            .map_err(|error| BridgeStatusError::new(error.to_string()))
+    }
+
+    fn changes_to_be_committed_with_head(
+        &self,
+        index: &Index,
+        head_tree: Option<&HeadTreeSnapshot>,
+    ) -> Changes {
+        status::changes_to_be_committed_with_head(index, head_tree)
+    }
+
+    async fn changes_to_be_committed_safe(&self) -> Result<Changes, BridgeStatusError> {
+        status::changes_to_be_committed_safe()
+            .await
+            .map_err(|error| BridgeStatusError::new(error.to_string()))
+    }
+
+    fn changes_to_be_staged(&self) -> Result<Changes, BridgeStatusError> {
+        status::changes_to_be_staged().map_err(|error| BridgeStatusError::new(error.to_string()))
+    }
+
+    fn changes_to_be_staged_split_with_index_observation(
+        &self,
+        workdir: &Path,
+        index: &Index,
+        ignore_case: bool,
+        file_mode: bool,
+        staged: &Changes,
+    ) -> Result<(Changes, Changes, Option<WorktreeStamps>), BridgeStatusError> {
+        let workdir_buf = workdir.to_path_buf();
+        status::changes_to_be_staged_split_with_index_observation(
+            &workdir_buf,
+            index,
+            ignore_case,
+            file_mode,
+            staged,
+        )
+        .map_err(|error| BridgeStatusError::new(error.to_string()))
+    }
+
+    fn effective_ignore_case_for_workdir(&self, workdir: &Path) -> Result<bool, BridgeStatusError> {
+        status::effective_ignore_case_for_workdir(workdir)
+            .map_err(|error| BridgeStatusError::new(error.to_string()))
+    }
+
+    fn default_core_file_mode(&self) -> bool {
+        status::default_core_file_mode()
+    }
+
+    async fn get_reachable_commits(
+        &self,
+        head_oid: String,
+        max_depth: Option<usize>,
+    ) -> anyhow::Result<Vec<Commit>> {
+        get_reachable_commits(head_oid, max_depth)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    async fn run_diff_for_service(
+        &self,
+        req: BridgeDiffRequest,
+    ) -> Result<BridgeDiffOutput, BridgeDiffError> {
+        let mut args = DiffArgs::for_service(req.staged, req.old, req.paths);
+        args.new = req.new;
+        run_diff_for_service(args)
+            .await
+            .map(map_diff_output)
+            .map_err(map_diff_error)
+    }
+
+    async fn run_diff_for_service_bounded(
+        &self,
+        req: BridgeDiffRequest,
+        snapshot: Option<BridgeBoundedDiffSnapshot>,
+    ) -> Result<BridgeDiffOutput, BridgeDiffError> {
+        let mut args = DiffArgs::for_service(req.staged, req.old, req.paths);
+        args.new = req.new;
+        let snapshot = snapshot.map(|s| BoundedDiffSnapshot {
+            old_label: s.old_label,
+            old_blobs: s.old_blobs,
+            old_modes: s.old_modes,
+            new_label: s.new_label,
+            new_blobs: s.new_blobs,
+            new_modes: s.new_modes,
+        });
+        run_diff_for_service_bounded(args, snapshot)
+            .await
+            .map(map_diff_output)
+            .map_err(map_diff_error)
+    }
+
+    async fn run_restore_checked(&self, req: BridgeRestoreRequest) -> anyhow::Result<()> {
+        let args = RestoreArgs {
+            pathspec: req.pathspec,
+            source: req.source,
+            worktree: req.worktree,
+            ..RestoreArgs::default()
+        };
+        execute_checked_typed(args)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    fn build_rewind_plan(&self, target: &ObjectHash) -> anyhow::Result<BridgeRewindPlan> {
+        let plan = build_rewind_plan(target)?;
+        Ok(BridgeRewindPlan {
+            restored_paths: plan.restore.len(),
+            deleted_paths: plan.delete.len(),
+        })
+    }
+
+    async fn resolve_checkpoint_input_spec(
+        &self,
+        spec: &str,
+    ) -> Result<CheckpointInputSpec, String> {
+        resolve_checkpoint_input_spec(spec)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}

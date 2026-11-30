@@ -6255,7 +6255,7 @@ fn hermes_observe_plugin_forwards_only_the_allowlist() {
     let output = Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/src/internal/ai/hooks/providers/hermes/libra_observer.py"
+            "/crates/libra-ai/src/hooks/providers/hermes/libra_observer.py"
         ))
         .arg("--hook")
         .env("LIBRA_BIN", &script)

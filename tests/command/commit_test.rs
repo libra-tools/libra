@@ -4267,6 +4267,7 @@ fn commit_gpg_sign_attached_keyid_e2e() {
 /// vault-generated key (G) and ADR-VG-12 imported key (I) by full fingerprint
 /// or 16-hex lowercase long key id, and fails closed with `LBR-AUTH-001` (and
 /// V-6 SNAP-EQ) on unknown keyid.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn commit_gpg_sign_keyid_selects_key() {
     use pgp::{
@@ -4460,6 +4461,7 @@ async fn commit_gpg_sign_keyid_selects_key() {
 /// Expected concatenated note bytes measured with upstream Git 2.56.0
 /// (`notes.c:combine_notes_concatenate`) via `git notes add -m t1 <new_oid>` +
 /// `git commit --amend -m amended` on a commit bearing note `n1`: `"t1\n\nn1\n"`.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn commit_amend_notes_rewrite() {
     use super::snapshot::{

@@ -12,8 +12,8 @@ use serde::Serialize;
 use crate::{
     internal::ai::sandbox::{
         NetworkAccess, NetworkAccessMode, NetworkProtocol, NetworkProxy, NetworkProxySelection,
-        NetworkService, ProxyEnforcement, SandboxEnforcement, SandboxPolicy,
-        allowlist_proxy_from_policy, load_sandbox_config_network_access, select_network_proxy,
+        NetworkService, SandboxEnforcement, SandboxPolicy, allowlist_proxy_from_policy,
+        load_sandbox_config_network_access, select_network_proxy,
     },
     utils::{
         error::{CliError, CliResult, StableErrorCode},
@@ -541,16 +541,6 @@ fn executable_file_exists(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
-    }
-}
-
-impl From<SandboxEnforcement> for ProxyEnforcement {
-    fn from(value: SandboxEnforcement) -> Self {
-        match value {
-            SandboxEnforcement::Required => ProxyEnforcement::Required,
-            SandboxEnforcement::PreferStrict => ProxyEnforcement::PreferStrict,
-            SandboxEnforcement::BestEffort => ProxyEnforcement::BestEffort,
-        }
     }
 }
 

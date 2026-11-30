@@ -4417,10 +4417,10 @@ fn pi_dispatch_branches(block: &syn::Block) -> Vec<syn::ExprIf> {
 /// constructors and coverage helpers, which are checked the same way.
 /// The files whose production text the Pi guard pins as a whole.
 const PI_PINNED_FILES: &[&str] = &[
-    "src/internal/ai/observed_agents/builtin/pi.rs",
-    "src/internal/ai/capture/snapshot.rs",
-    "src/internal/ai/observed_agents/coverage.rs",
-    "src/internal/ai/observed_agents/reasoning.rs",
+    "crates/libra-ai/src/observed_agents/builtin/pi.rs",
+    "crates/libra-ai/src/capture/snapshot.rs",
+    "crates/libra-ai/src/observed_agents/coverage.rs",
+    "crates/libra-ai/src/observed_agents/reasoning.rs",
 ];
 
 /// Every `.rs` file under `src/` and `crates/*/src/`, as (path relative to the root, text).
@@ -4493,17 +4493,22 @@ fn pi_pinned_files_are_closed(root: &std::path::Path) {
         !cargo.lines().any(|line| line.trim() == "[lib]"),
         "Cargo.toml moves the library root"
     );
+    let internal_mod =
+        std::fs::read_to_string(root.join("src/internal/mod.rs")).expect("src/internal/mod.rs");
+    assert!(
+        internal_mod.contains("pub use libra_ai as ai;"),
+        "src/internal/mod.rs must re-export libra_ai as ai"
+    );
     for (parent, child) in [
         ("src/lib.rs", "internal"),
-        ("src/internal/mod.rs", "ai"),
-        ("src/internal/ai/mod.rs", "capture"),
-        ("src/internal/ai/mod.rs", "observed_agents"),
-        ("src/internal/ai/capture/mod.rs", "snapshot"),
-        ("src/internal/ai/observed_agents/mod.rs", "builtin"),
-        ("src/internal/ai/observed_agents/mod.rs", "coverage"),
-        ("src/internal/ai/observed_agents/mod.rs", "reasoning"),
-        ("src/internal/ai/observed_agents/mod.rs", "redaction"),
-        ("src/internal/ai/observed_agents/builtin/mod.rs", "pi"),
+        ("crates/libra-ai/src/lib.rs", "capture"),
+        ("crates/libra-ai/src/lib.rs", "observed_agents"),
+        ("crates/libra-ai/src/capture/mod.rs", "snapshot"),
+        ("crates/libra-ai/src/observed_agents/mod.rs", "builtin"),
+        ("crates/libra-ai/src/observed_agents/mod.rs", "coverage"),
+        ("crates/libra-ai/src/observed_agents/mod.rs", "reasoning"),
+        ("crates/libra-ai/src/observed_agents/mod.rs", "redaction"),
+        ("crates/libra-ai/src/observed_agents/builtin/mod.rs", "pi"),
     ] {
         let text = std::fs::read_to_string(root.join(parent)).expect(parent);
         let file = syn::parse_file(&text).expect("parse module file");
@@ -4828,7 +4833,7 @@ fn pi_pinned_files_are_closed(root: &std::path::Path) {
     // redaction.rs shadows one, the serde derives come from serde, and no
     // glob import or item macro there can add a declaration. (Their impls,
     // such as `RedactedBytes::bytes`, are frozen above.)
-    let relative = "src/internal/ai/observed_agents/redaction.rs";
+    let relative = "crates/libra-ai/src/observed_agents/redaction.rs";
     let source = std::fs::read_to_string(root.join(relative)).expect(relative);
     let items = pi_production_items(&source);
     let mut pins = std::collections::BTreeMap::new();
@@ -4920,16 +4925,16 @@ fn pi_pinned_files_are_closed(root: &std::path::Path) {
 const PI_EXPRESSION_MACROS: &[&str] = &["anyhow::ensure", "assert_eq", "ensure", "matches", "vec"];
 
 const PI_OUTSIDE_EXPECTED: &[&str] = &[
-    "src/internal/ai/agent_import.rs: impl ImportCaptureServices<CaptureSnapshotService> #a9dc3b3daaeade4be0cd87a9612d7f380754299ccc8e2ab7565bb447ff29ac08",
-    "src/internal/ai/agent_import.rs: impl ImportSnapshotPort for CaptureSnapshotService #8a9ce307f2f82b612d1852c2efb2e07c7bd5030bdc8440d1165032e14f418d9c",
-    "src/internal/ai/observed_agents/adapter.rs: type OrdinarySourcePreprocessor #242cf3132d1b4a08ecc28f186ef026e6e1aeb3c3b09e69e0b9f7bbcb55e350f0",
-    "src/internal/ai/observed_agents/builtin/stable_promoted.rs: impl crate::internal::ai::observed_agents::reasoning::ReasoningSourcePreprocessor for StablePromotedAgent #b39e67fc1b47ac44a73de7c25f1584e15979770d1fbdca727f969cc863264fb0",
-    "src/internal/ai/observed_agents/live_capture.rs: type LiveCoverageNormalizer #0a0e4029a86256bc2bf287d1316d1d67144d4bd0a07f6e19fd7a4c9ca97e45ef",
-    "src/internal/ai/observed_agents/opencode_reasoning.rs: impl Zeroize for CanonValue #416c7e355037856d1e31f3c27673db55c4180494f9ed3304931e4c7a612bc2c8",
-    "src/internal/ai/observed_agents/opencode_reasoning.rs: type CoverageMessageView #0de8d51fd1ad3a0af2241d06487da4df2cd7bd69423c555170676a21b96ee30d",
-    "src/internal/ai/observed_agents/redaction.rs: impl AsRef for RedactedBytes #83efe3bbfdf512c9def982845f006b299dd3e0bc782e6bcd59336aaf27f658b7",
-    "src/internal/ai/observed_agents/redaction.rs: impl RedactedBytes #1a5c803a3876874f3e4f01e210b84ed39f3c76dd69b6486a86964111735bfbf1",
-    "src/internal/ai/observed_agents/redaction.rs: impl RedactionReport #1b38d4a9f3521e2663bf3e5907880b64999035623e788ea4f36775d2a571cdd0",
+    "crates/libra-ai/src/agent_import.rs: impl ImportCaptureServices<CaptureSnapshotService> #a9dc3b3daaeade4be0cd87a9612d7f380754299ccc8e2ab7565bb447ff29ac08",
+    "crates/libra-ai/src/agent_import.rs: impl ImportSnapshotPort for CaptureSnapshotService #8a9ce307f2f82b612d1852c2efb2e07c7bd5030bdc8440d1165032e14f418d9c",
+    "crates/libra-ai/src/observed_agents/adapter.rs: type OrdinarySourcePreprocessor #242cf3132d1b4a08ecc28f186ef026e6e1aeb3c3b09e69e0b9f7bbcb55e350f0",
+    "crates/libra-ai/src/observed_agents/builtin/stable_promoted.rs: impl crate::internal::ai::observed_agents::reasoning::ReasoningSourcePreprocessor for StablePromotedAgent #b39e67fc1b47ac44a73de7c25f1584e15979770d1fbdca727f969cc863264fb0",
+    "crates/libra-ai/src/observed_agents/live_capture.rs: type LiveCoverageNormalizer #0a0e4029a86256bc2bf287d1316d1d67144d4bd0a07f6e19fd7a4c9ca97e45ef",
+    "crates/libra-ai/src/observed_agents/opencode_reasoning.rs: impl Zeroize for CanonValue #416c7e355037856d1e31f3c27673db55c4180494f9ed3304931e4c7a612bc2c8",
+    "crates/libra-ai/src/observed_agents/opencode_reasoning.rs: type CoverageMessageView #0de8d51fd1ad3a0af2241d06487da4df2cd7bd69423c555170676a21b96ee30d",
+    "crates/libra-ai/src/observed_agents/redaction.rs: impl AsRef for RedactedBytes #83efe3bbfdf512c9def982845f006b299dd3e0bc782e6bcd59336aaf27f658b7",
+    "crates/libra-ai/src/observed_agents/redaction.rs: impl RedactedBytes #1a5c803a3876874f3e4f01e210b84ed39f3c76dd69b6486a86964111735bfbf1",
+    "crates/libra-ai/src/observed_agents/redaction.rs: impl RedactionReport #1b38d4a9f3521e2663bf3e5907880b64999035623e788ea4f36775d2a571cdd0",
 ];
 
 /// The redaction values the Pi frame itself reads (`RedactedBytes::bytes`),
@@ -4939,7 +4944,7 @@ const PI_REDACTION_TYPES: &[&str] = &["RedactedBytes", "RedactionMatch", "Redact
 const PI_REDACTION_PINS: &[(&str, &str)] = &[
     (
         "RedactedBytes",
-        "982e416d70dd81a65425e08d83f030d748c38e9b45dca722427a659382da1de1",
+        "b79e9401b5f3cfd3ab32aee86d8e7687e479c27c4396be2694a572c1eed21ab7",
     ),
     (
         "RedactionMatch",
@@ -5142,7 +5147,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let read = |relative: &str| std::fs::read_to_string(root.join(relative)).expect(relative);
-    let snapshot_source = read("src/internal/ai/capture/snapshot.rs");
+    let snapshot_source = read("crates/libra-ai/src/capture/snapshot.rs");
     let snapshot_items = pi_production_items(&snapshot_source);
     let snapshot = pi_functions(&snapshot_items);
 
@@ -5543,9 +5548,9 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
         assert_eq!(
             impls,
             set(&[
-                "src/internal/ai/capture/snapshot.rs: <CaptureSnapshot as fmt::Debug>",
-                "src/internal/ai/capture/snapshot.rs: CaptureSnapshot",
-                "src/internal/ai/capture/snapshot.rs: CaptureSnapshotProjection",
+                "crates/libra-ai/src/capture/snapshot.rs: <CaptureSnapshot as fmt::Debug>",
+                "crates/libra-ai/src/capture/snapshot.rs: CaptureSnapshot",
+                "crates/libra-ai/src/capture/snapshot.rs: CaptureSnapshotProjection",
             ]),
             "the impls of the Pi snapshot types changed: review their callable methods, then update this list"
         );
@@ -5590,9 +5595,9 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
         assert_eq!(
             headers,
             set(&[
-                "src/internal/ai/capture/snapshot.rs: impl CaptureSnapshot",
-                "src/internal/ai/capture/snapshot.rs: impl CaptureSnapshotProjection",
-                "src/internal/ai/capture/snapshot.rs: impl fmt::Debug for CaptureSnapshot",
+                "crates/libra-ai/src/capture/snapshot.rs: impl CaptureSnapshot",
+                "crates/libra-ai/src/capture/snapshot.rs: impl CaptureSnapshotProjection",
+                "crates/libra-ai/src/capture/snapshot.rs: impl fmt::Debug for CaptureSnapshot",
             ]),
             "the impls of the Pi snapshot types changed: review their callable methods, then update this list"
         );
@@ -5658,7 +5663,8 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
         let invoked: BTreeSet<String> = snapshot_items
             .iter()
             .chain(
-                pi_production_items(&read("src/internal/ai/observed_agents/builtin/pi.rs")).iter(),
+                pi_production_items(&read("crates/libra-ai/src/observed_agents/builtin/pi.rs"))
+                    .iter(),
             )
             .flat_map(|item| {
                 PiWiringNames::of(|names| names.visit_item(item))
@@ -5702,8 +5708,8 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             }
         }
         for relative in [
-            "src/internal/ai/capture/snapshot.rs",
-            "src/internal/ai/observed_agents/builtin/pi.rs",
+            "crates/libra-ai/src/capture/snapshot.rs",
+            "crates/libra-ai/src/observed_agents/builtin/pi.rs",
         ] {
             struct Imported(BTreeSet<String>);
             impl<'ast> syn::visit::Visit<'ast> for Imported {
@@ -5736,11 +5742,11 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
 
             for (relative, pin) in [
                 (
-                    "src/internal/ai/observed_agents/builtin/pi.rs",
+                    "crates/libra-ai/src/observed_agents/builtin/pi.rs",
                     "825797ace9f306ef917d0106e2c6d5f475ff2ffb427085e8d56fdce8c9d180d7",
                 ),
                 (
-                    "src/internal/ai/capture/snapshot.rs",
+                    "crates/libra-ai/src/capture/snapshot.rs",
                     "73edd6af9c9cae65e16958f41756df9d1aeb55c6371e10bd452c2e45a6cee87c",
                 ),
             ] {
@@ -5754,11 +5760,11 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             }
             for (relative, renames) in [
                 (
-                    "src/internal/ai/observed_agents/coverage.rs",
+                    "crates/libra-ai/src/observed_agents/coverage.rs",
                     vec!["Error", "Error"],
                 ),
                 (
-                    "src/internal/ai/observed_agents/reasoning.rs",
+                    "crates/libra-ai/src/observed_agents/reasoning.rs",
                     vec!["_", "BASE64_STANDARD"],
                 ),
             ] {
@@ -5824,20 +5830,20 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             };
             for (relative, pin) in [
                 (
-                    "src/internal/ai/observed_agents/builtin/pi.rs",
+                    "crates/libra-ai/src/observed_agents/builtin/pi.rs",
                     "99f759a9214352e512ff12f86c2cb4ffb1c95f1029a52eddf6c6b10aebc74d34",
                 ),
                 (
-                    "src/internal/ai/capture/snapshot.rs",
-                    "54e83c9e0bcaf511b6d7030a82b38e023c1c25e00c15001929ec83f1d85f84ee",
+                    "crates/libra-ai/src/capture/snapshot.rs",
+                    "2c4e085d118485710aee11807ae78eebeadf8950c1d7ce8595c003dc418d9fce",
                 ),
                 (
-                    "src/internal/ai/observed_agents/coverage.rs",
-                    "ed7364061ba42355a8814199e010875bdf0862045f295e9a14cc92ecdd9737a0",
+                    "crates/libra-ai/src/observed_agents/coverage.rs",
+                    "0bdc7a19a2d2893e70d3322d20d91d8fccee7247894c42668de752c349a1388f",
                 ),
                 (
-                    "src/internal/ai/observed_agents/reasoning.rs",
-                    "d404c12860b47aca7cf1ae6840c37f7f2e6d240e13dfd746d17ea67a79d16fa4",
+                    "crates/libra-ai/src/observed_agents/reasoning.rs",
+                    "c07c5623abb7d4453f6bd4339b6bf44d39a47792c70ef2afe47d8d0365d5ca7e",
                 ),
             ] {
                 let source = read(relative);
@@ -5879,12 +5885,12 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             let mut helper_pins = std::collections::BTreeMap::new();
             for (relative, helpers, definitions) in [
                 (
-                    "src/internal/ai/observed_agents/coverage.rs",
+                    "crates/libra-ai/src/observed_agents/coverage.rs",
                     &["ordinal_key", "parse_canon_value", "valid_provider_turn_id"][..],
                     &["CanonValue"][..],
                 ),
                 (
-                    "src/internal/ai/observed_agents/reasoning.rs",
+                    "crates/libra-ai/src/observed_agents/reasoning.rs",
                     &["classify_provider_visible_reasoning", "from_classification"][..],
                     &[
                         "ProviderVisibleText",
@@ -6181,7 +6187,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             ),
             (
                 "CaptureSnapshotProjection::bind_source_commitment",
-                "e6a8adcd1eb10469097ad36602619fdaddaef432dac7714003b95971d310d78f",
+                "abd96f56d080a03715c7864ac6d4a880d0a337af0de870c942bbfc3eac6f014e",
             ),
             (
                 "CaptureSnapshotProjection::has_durable_source_commitment",
@@ -6189,7 +6195,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             ),
             (
                 "CaptureSnapshotProjection::redacted_digest_preimage",
-                "e9ce5df187cc541615d583864cf67b2424b2d1e023dd48d6398550c169a449ad",
+                "7607de09c5b4c76871d5ad950edff635b00405d7f7c73ee77b72a35a610f6267",
             ),
             (
                 "CaptureSnapshotProjection::source_commitment_is_durable_or_absent",
@@ -6281,7 +6287,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
             ),
             (
                 "impl block CaptureSnapshotProjection",
-                "73b9cb620fd2a0d1da084aa4c9fa1ac0b4c1ca0848f851e9b4722066c677b263",
+                "37aaf498331cfd6e0fa6d3756e117054f134ddff64b9143550fa30a5306a889c",
             ),
             (
                 "is_durable_source_commitment",
@@ -6398,7 +6404,7 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
     assert!(names.forbidden().is_empty() && names.forbidden_types().is_empty());
 
     // Every pi.rs function and impl the wiring reaches.
-    let pi_items = pi_production_items(&read("src/internal/ai/observed_agents/builtin/pi.rs"));
+    let pi_items = pi_production_items(&read("crates/libra-ai/src/observed_agents/builtin/pi.rs"));
     let pi = PiItems::of(&pi_items);
     let start: BTreeSet<String> = snapshot
         .iter()
@@ -6511,12 +6517,12 @@ fn pi_bounded_capture_wiring_reads_no_file_sql_or_lease() {
     // The coverage and reasoning helpers it calls, checked the same way.
     for (relative, helper_names, helper_calls) in [
         (
-            "src/internal/ai/observed_agents/coverage.rs",
+            "crates/libra-ai/src/observed_agents/coverage.rs",
             &["ordinal_key", "parse_canon_value", "valid_provider_turn_id"][..],
             set(&["format!", "serde_json::from_slice"]),
         ),
         (
-            "src/internal/ai/observed_agents/reasoning.rs",
+            "crates/libra-ai/src/observed_agents/reasoning.rs",
             &["classify_provider_visible_reasoning", "from_classification"][..],
             set(&["ProviderVisibleText::from_classification", "unreachable!"]),
         ),

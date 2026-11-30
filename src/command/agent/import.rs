@@ -42,21 +42,21 @@ use crate::internal::ai::{
         CaptureSourceCommitmentDomain, derive_capture_source_commitment_in_scope_until,
         derive_snapshot_content_commitment_in_scope_until,
     },
-    observed_agents::{
-        coverage::decode_redacted_import_runtime,
-        reasoning::{ImportTransportKey, verify_import_transport},
-    },
+    observed_agents::{coverage::decode_redacted_import_runtime, reasoning::ImportTransportKey},
 };
 use crate::{
     internal::{
         ai::{
             agent_import::{
-                DetailedImportSummary, IMPORT_INDEX_REPAIR_MARKER_KEY,
-                IMPORT_INDEX_REPAIR_MARKER_SCHEMA_V2, ImportError, ImportIndexRepairMarker,
-                ImportProgressError, ImportRequest, ImportSummary, PreparedImportProjection,
-                identity_id as import_identity_id, import_prepared_with_retention,
+                DecodedImportCoverageRuntime, DetailedImportSummary,
+                IMPORT_INDEX_REPAIR_MARKER_KEY, IMPORT_INDEX_REPAIR_MARKER_SCHEMA_V2, ImportError,
+                ImportIndexRepairMarker, ImportProgressError, ImportRequest, ImportSummary,
+                PreparationImportTransportBinding, PreparedImportProjection,
+                consume_prepared_reasoning_transport, identity_id as import_identity_id,
+                import_prepared_with_retention, import_transport_digest,
                 is_import_source_commitment_v2, prepare_import_projection_with_reasoning,
                 restore_tombstone, session_is_tombstoned, validate_import_index_repair_marker,
+                validate_prepared_runtime_response,
             },
             authorized_read::{
                 RegisteredHelperOutput, StrictBoundedRead, read_strictly_bounded,
@@ -73,7 +73,7 @@ use crate::{
                 claude_session_id_is_safe_path_component,
                 codex_index::{self, ImportIndexOutcome, ImportSourceState, RecentScopeStatus},
                 compliance::{MAX_TRANSCRIPT_READ_BYTES_KEY, max_transcript_read_bytes_setting},
-                coverage::{encode_bounded_json, import_runtime_has_typed_turns},
+                coverage::encode_bounded_json,
                 find_codex_rollout_for_import,
                 live_capture::{
                     LiveCaptureBinding, LiveCaptureContext, StoredSubagentSelection,
@@ -82,8 +82,8 @@ use crate::{
                 open_provider_directory_for_discovery,
                 opencode_export::{ExportLimits, authorized_trusted_sandboxed_export_until},
                 reasoning::{
-                    EncodedTransportKey, ImportTransportContext, ImportTransportDto,
-                    NativeProvenReasoning, ReasoningProvider, seal_import_transport,
+                    EncodedTransportKey, ImportTransportDto, NativeProvenReasoning,
+                    seal_import_transport,
                 },
                 resolve_import_transcript_source_until, resolve_session_file,
             },
@@ -130,14 +130,10 @@ pub const IMPORT_DISCOVERY_HELPER_ARG: &str = "--libra-internal-agent-import-dis
 /// Compact base64 path frames keep a full public 100-result page (including
 /// near-`PATH_MAX` Unix paths) below this deliberately derived 2 MiB ceiling.
 pub const IMPORT_DISCOVERY_HELPER_FRAME_CAP: u64 = 2 * 1024 * 1024;
-pub const IMPORT_PREPARATION_HELPER_OUTPUT_CAP: u64 = 128 * 1024 * 1024;
-/// Descriptor-capability preparation protocol. Its stdin is the already
-/// authorized transcript descriptor (or an anonymous bounded export file),
-/// never a JSON envelope containing a provider locator or session id.
-pub const IMPORT_PREPARATION_DESCRIPTOR_HELPER_ARG: &str =
-    "--libra-internal-agent-import-preparation-descriptor-helper";
-pub const IMPORT_PREPARATION_DESCRIPTOR_CONTROL_ENV: &str =
-    "LIBRA_INTERNAL_IMPORT_PREPARATION_DESCRIPTOR_CONTROL";
+pub use crate::internal::ai::agent_import::{
+    IMPORT_PREPARATION_DESCRIPTOR_CONTROL_ENV, IMPORT_PREPARATION_DESCRIPTOR_HELPER_ARG,
+    IMPORT_PREPARATION_HELPER_OUTPUT_CAP,
+};
 pub const IMPORT_INDEX_REPAIR_HELPER_ARG: &str =
     "--libra-internal-agent-import-index-repair-helper";
 pub const IMPORT_INDEX_REPAIR_HELPER_FRAME_CAP: u64 = 64 * 1024;
@@ -649,25 +645,6 @@ impl std::fmt::Debug for PreparationImportTransportControl {
     }
 }
 
-/// Expected request bindings retained only in the parent process after the
-/// control frame has moved into the descriptor helper. None is a secret key.
-struct PreparationImportTransportBinding {
-    challenge: [u8; 32],
-    request_digest: [u8; 32],
-    source_preimage_commitment: [u8; 32],
-    scope_digest: [u8; 32],
-}
-
-fn import_transport_digest(domain: &[u8], fields: &[&[u8]]) -> [u8; 32] {
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(domain);
-    for field in fields {
-        hasher.update((field.len() as u64).to_le_bytes());
-        hasher.update(field);
-    }
-    hasher.finalize().into()
-}
-
 #[cfg(any(unix, windows))]
 fn import_transport_source_preimage_commitment(preimage: &[u8; 32]) -> [u8; 32] {
     import_transport_digest(b"libra/import-transport-source-preimage/v1\0", &[preimage])
@@ -682,128 +659,24 @@ fn import_transport_scope_digest(scope: &CaptureScope) -> Result<[u8; 32]> {
     ))
 }
 
-impl PreparationImportTransportBinding {
-    fn from_control(control: &PreparationDescriptorControl) -> Result<Option<Self>> {
-        let Some(transport) = control.transport.as_ref() else {
-            return Ok(None);
-        };
-        if transport.version != 1 {
-            return Err(ImportError::AuthorizedReaderFailed.into());
-        }
-        let request_digest = import_transport_digest(
-            b"libra/import-transport-request/v1\0",
-            &[
-                control.agent_kind.as_bytes(),
-                control.source_kind.as_bytes(),
-                &control.provider_commitment,
-                &control.read_cap.to_le_bytes(),
-                &control.remaining_ms.to_le_bytes(),
-                &[transport.version],
-                &transport.challenge,
-                &transport.source_preimage_commitment,
-                &transport.scope_digest,
-            ],
-        );
-        Ok(Some(Self {
-            challenge: transport.challenge,
-            request_digest,
-            source_preimage_commitment: transport.source_preimage_commitment,
-            scope_digest: transport.scope_digest,
-        }))
-    }
-
-    fn context(
-        &self,
-        agent_kind: AgentKind,
-        source_session: &str,
-        projection: &PreparedImportProjection,
-    ) -> Result<ImportTransportContext> {
-        let snapshot_preimage = projection
-            .transcript_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.redacted_digest_preimage())
-            .ok_or(ImportError::AuthorizedReaderFailed)?;
-        let source_digest = import_transport_digest(
-            b"libra/import-transport-authorized-source/v1\0",
-            &[&self.source_preimage_commitment, &snapshot_preimage],
-        );
-        let encoded_projection =
-            serde_json::to_vec(projection).map_err(|_| ImportError::AuthorizedReaderFailed)?;
-        let projection_digest = import_transport_digest(
-            b"libra/import-transport-projection/v1\0",
-            &[&encoded_projection],
-        );
-        let provider = match agent_kind {
-            AgentKind::ClaudeCode => ReasoningProvider::ClaudeCode,
-            AgentKind::Codex => ReasoningProvider::Codex,
-            AgentKind::OpenCode => ReasoningProvider::OpenCode,
-            _ => return Err(ImportError::AuthorizedReaderFailed.into()),
-        };
-        let capture_session = crate::internal::ai::hooks::runtime::build_ai_session_id(
-            provider_name(agent_kind),
-            source_session,
-        );
-        ImportTransportContext::new(
-            self.challenge,
-            self.request_digest,
-            source_digest,
-            self.scope_digest,
-            projection_digest,
-            provider,
-            capture_session,
-            source_session.to_owned(),
-        )
-        .map_err(|_| ImportError::AuthorizedReaderFailed.into())
-    }
-}
-
-/// The single production parent consumer for a helper's untrusted optional
-/// typed response. The caller must invoke it before any scoped key derivation
-/// or legacy ownership migration.
-#[cfg(any(unix, windows))]
-fn consume_prepared_reasoning_transport(
-    key: ImportTransportKey,
-    binding: &PreparationImportTransportBinding,
-    agent_kind: AgentKind,
-    source_session: &str,
-    projection: &PreparedImportProjection,
-    transport_required: Option<bool>,
-    transport: Option<ImportTransportDto>,
-) -> Result<Option<NativeProvenReasoning>> {
-    let transport = match (transport_required, transport) {
-        (None, None) => return Ok(None),
-        (Some(true), Some(transport)) => transport,
-        _ => return Err(ImportError::AuthorizedReaderFailed.into()),
+fn preparation_transport_binding_from_control(
+    control: &PreparationDescriptorControl,
+) -> Result<Option<PreparationImportTransportBinding>> {
+    let Some(transport) = control.transport.as_ref() else {
+        return Ok(None);
     };
-    let context = binding.context(agent_kind, source_session, projection)?;
-    verify_import_transport(key, context, transport)
-        .map(Some)
-        .context(ImportError::AuthorizedReaderFailed)
-}
-
-/// Shape validation only: source/native authentication remains the caller's
-/// prerequisite. Missing runtime data cannot choose a legacy OpenCode path.
-#[cfg_attr(windows, allow(dead_code))]
-fn validate_prepared_runtime_response(
-    kind: AgentKind,
-    projection: &PreparedImportProjection,
-    native_present: bool,
-) -> Result<()> {
-    if projection.codex_retention.is_some() && (kind != AgentKind::Codex || native_present) {
-        return Err(ImportError::AuthorizedReaderFailed.into());
-    }
-    if kind == AgentKind::Codex && projection.codex_retention.is_none() {
-        return Err(ImportError::AuthorizedReaderFailed.into());
-    }
-    match (kind, projection.coverage_runtime.as_ref()) {
-        (AgentKind::OpenCode, Some(dto))
-            if !native_present || !import_runtime_has_typed_turns(dto) =>
-        {
-            Ok(())
-        }
-        (AgentKind::OpenCode, _) | (_, Some(_)) => Err(ImportError::AuthorizedReaderFailed.into()),
-        (_, None) => Ok(()),
-    }
+    PreparationImportTransportBinding::from_control_parts(
+        &control.agent_kind,
+        &control.source_kind,
+        &control.provider_commitment,
+        control.read_cap,
+        control.remaining_ms,
+        transport.version,
+        transport.challenge,
+        transport.source_preimage_commitment,
+        transport.scope_digest,
+    )
+    .map(Some)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -872,7 +745,7 @@ struct ImportIdentityFence {
 struct PreparedCandidate {
     request: ImportRequest,
     native_reasoning: Option<NativeProvenReasoning>,
-    coverage_runtime: Option<crate::internal::ai::capture::snapshot::CaptureCoverageRuntime>,
+    coverage_runtime: Option<DecodedImportCoverageRuntime>,
     codex_retention: Option<crate::internal::ai::observed_agents::codex_reasoning::CodexRetention>,
 }
 
@@ -2728,7 +2601,7 @@ pub fn run_import_preparation_descriptor_helper_from_stdin() -> Result<Vec<u8>> 
         Ok((projection, native)) => {
             let transport_required = native.as_ref().map(|_| true);
             let transport = if let Some(native) = native {
-                let binding = PreparationImportTransportBinding::from_control(&control)?
+                let binding = preparation_transport_binding_from_control(&control)?
                     .ok_or(ImportError::AuthorizedReaderFailed)?;
                 let context =
                     binding.context(kind, native.transport_source_session(), &projection)?;
@@ -3820,7 +3693,7 @@ async fn prepare_candidate_bounded(
                 key: transport_key.encode_for_helper(),
             }),
         };
-        let transport_binding = PreparationImportTransportBinding::from_control(&control)?
+        let transport_binding = preparation_transport_binding_from_control(&control)?
             .ok_or(ImportError::AuthorizedReaderFailed)?;
         let command = require_registered_import_helper_command(registered_helper_command(
             IMPORT_PREPARATION_DESCRIPTOR_HELPER_ARG,
@@ -3889,13 +3762,11 @@ async fn prepare_candidate_bounded(
                                 monotonic_deadline,
                             )
                             .map_err(|_| ImportError::AuthorizedReaderFailed)?;
-                        Some(
-                            crate::internal::ai::capture::snapshot::CaptureCoverageRuntime {
-                                turns,
-                                classifier_rejected,
-                                source_partial,
-                            },
-                        )
+                        Some(DecodedImportCoverageRuntime::from_decoded(
+                            turns,
+                            classifier_rejected,
+                            source_partial,
+                        ))
                     }
                     (AgentKind::OpenCode, None) | (_, Some(_)) => {
                         return Err(ImportError::AuthorizedReaderFailed.into());
@@ -3903,139 +3774,163 @@ async fn prepare_candidate_bounded(
                     (_, None) => None,
                 };
                 let codex_retention = consume_codex_retention(&mut projection, monotonic_deadline);
-                let Some(conn) = conn else {
-                    let mut request = import_request_from_projection(
-                        candidate.kind,
-                        candidate.provider_session_id.clone(),
-                        source_kind,
-                        String::new(),
-                        repo_root.to_path_buf(),
-                        projection,
-                    );
-                    request.capture_scope = Some(capture_scope.clone());
-                    return Ok(PreparedCandidateOutcome {
-                        request: Ok(PreparedCandidate {
-                            request,
-                            native_reasoning,
-                            coverage_runtime,
-                            codex_retention,
-                        }),
-                        raw_bytes,
-                    });
+                let backend_kind = if conn.is_some() {
+                    crate::storage::StorageBackendKind::Sqlite
+                } else {
+                    crate::storage::StorageBackendKind::Redb
                 };
-                await_import_precommit_read_until(
-                    monotonic_deadline,
-                    capture_scope.assert_workspace_fence_live(conn),
-                )
-                .await
-                .context("verify capture workspace lease before deriving import source identity")?;
-                let source_commitment = derive_capture_source_commitment_in_scope_until(
-                    conn,
-                    capture_scope,
-                    storage_root,
-                    repo_root,
-                    CaptureSourceCommitmentDomain::ImportSourceV2,
-                    &source_preimage,
-                    monotonic_deadline,
-                )
-                .await
-                .map_err(|error| import_commitment_failure(error, monotonic_deadline))?;
-                let snapshot_commitment = derive_snapshot_content_commitment_in_scope_until(
-                    conn,
-                    capture_scope,
-                    storage_root,
-                    repo_root,
-                    &snapshot_preimage,
-                    monotonic_deadline,
-                )
-                .await
-                .map_err(|error| import_commitment_failure(error, monotonic_deadline))?;
-                if !projection
-                    .transcript_snapshot
-                    .as_mut()
-                    .is_some_and(|snapshot| snapshot.bind_source_commitment(snapshot_commitment))
-                {
-                    return Err(ImportError::AuthorizedReaderFailed.into());
-                }
-                // History-only preflight permits a fresh session with no row.
-                // Reservation rechecks rejected history under its first writer lock.
-                if let Some(runtime) = &coverage_runtime {
-                    await_import_precommit_read_until(
-                        monotonic_deadline,
-                        capture_scope.assert_provider_session_compatible(
-                            conn,
-                            &candidate.provider_session_id,
-                        ),
-                    )
-                    .await
-                    .context("verify scoped provider session before import history preflight")?;
-                    crate::internal::ai::coverage_gate::ensure_runtime_import_source_history_until(
-                        conn,
-                        capture_scope,
-                        &provisional_session_id,
-                        deadline,
-                        runtime.classifier_rejected,
-                    )
-                    .await?;
-                }
-                // A historical V1 row may still retain the exact raw locator
-                // used to authorize this held descriptor. Move it only after
-                // proving that legacy identity/catalog/(expired) barrier in
-                // one scoped writer transaction; active or partial recovery
-                // state remains V1 and blocks creation of a divergent V2 row.
-                if let Err(error) = migrate_legacy_import_ownership_in_scope_until(
-                    conn,
-                    LegacyImportMigrationRequest {
-                        scope: capture_scope,
-                        storage_root,
-                        authorized_root: repo_root,
-                        agent_kind: candidate.kind,
-                        provider_session_id: &candidate.provider_session_id,
-                        source_kind: &source_kind,
-                        legacy_source_id: &source_id,
-                        v2_source_commitment: &source_commitment,
-                        deadline,
-                    },
-                )
-                .await
-                {
-                    // Keep the migration's stable failure contract. In
-                    // particular, a tombstone or a competing lease must not
-                    // be flattened into a misleading repository conflict.
-                    if let Some(import_error) = error.downcast_ref::<ImportError>() {
-                        return Err((*import_error).into());
+                match backend_kind {
+                    crate::storage::StorageBackendKind::Redb => {
+                        let mut request = import_request_from_projection(
+                            candidate.kind,
+                            candidate.provider_session_id.clone(),
+                            source_kind,
+                            String::new(),
+                            repo_root.to_path_buf(),
+                            projection,
+                        );
+                        request.capture_scope = Some(capture_scope.clone());
+                        Ok(PreparedCandidateOutcome {
+                            request: Ok(PreparedCandidate {
+                                request,
+                                native_reasoning,
+                                coverage_runtime,
+                                codex_retention,
+                            }),
+                            raw_bytes,
+                        })
                     }
-                    return Err(ImportError::RepositoryConflict.into());
+                    crate::storage::StorageBackendKind::Sqlite => {
+                        let Some(conn) = conn else {
+                            return Err(ImportError::RepositoryConflict.into());
+                        };
+                        await_import_precommit_read_until(
+                            monotonic_deadline,
+                            capture_scope.assert_workspace_fence_live(conn),
+                        )
+                        .await
+                        .context(
+                            "verify capture workspace lease before deriving import source identity",
+                        )?;
+                        let source_commitment = derive_capture_source_commitment_in_scope_until(
+                            conn,
+                            capture_scope,
+                            storage_root,
+                            repo_root,
+                            CaptureSourceCommitmentDomain::ImportSourceV2,
+                            &source_preimage,
+                            monotonic_deadline,
+                        )
+                        .await
+                        .map_err(|error| import_commitment_failure(error, monotonic_deadline))?;
+                        let snapshot_commitment =
+                            derive_snapshot_content_commitment_in_scope_until(
+                                conn,
+                                capture_scope,
+                                storage_root,
+                                repo_root,
+                                &snapshot_preimage,
+                                monotonic_deadline,
+                            )
+                            .await
+                            .map_err(|error| {
+                                import_commitment_failure(error, monotonic_deadline)
+                            })?;
+                        if !projection
+                            .transcript_snapshot
+                            .as_mut()
+                            .is_some_and(|snapshot| {
+                                snapshot.bind_source_commitment(snapshot_commitment)
+                            })
+                        {
+                            return Err(ImportError::AuthorizedReaderFailed.into());
+                        }
+                        // History-only preflight permits a fresh session with no row.
+                        // Reservation rechecks rejected history under its first writer lock.
+                        if let Some(runtime) = &coverage_runtime {
+                            await_import_precommit_read_until(
+                                monotonic_deadline,
+                                capture_scope.assert_provider_session_compatible(
+                                    conn,
+                                    &candidate.provider_session_id,
+                                ),
+                            )
+                            .await
+                            .context(
+                                "verify scoped provider session before import history preflight",
+                            )?;
+                            crate::internal::ai::coverage_gate::ensure_runtime_import_source_history_until(
+                                conn,
+                                capture_scope,
+                                &provisional_session_id,
+                                deadline,
+                                runtime.classifier_rejected(),
+                            )
+                            .await?;
+                        }
+                        // A historical V1 row may still retain the exact raw locator
+                        // used to authorize this held descriptor. Move it only after
+                        // proving that legacy identity/catalog/(expired) barrier in
+                        // one scoped writer transaction; active or partial recovery
+                        // state remains V1 and blocks creation of a divergent V2 row.
+                        if let Err(error) = migrate_legacy_import_ownership_in_scope_until(
+                            conn,
+                            LegacyImportMigrationRequest {
+                                scope: capture_scope,
+                                storage_root,
+                                authorized_root: repo_root,
+                                agent_kind: candidate.kind,
+                                provider_session_id: &candidate.provider_session_id,
+                                source_kind: &source_kind,
+                                legacy_source_id: &source_id,
+                                v2_source_commitment: &source_commitment,
+                                deadline,
+                            },
+                        )
+                        .await
+                        {
+                            // Keep the migration's stable failure contract. In
+                            // particular, a tombstone or a competing lease must not
+                            // be flattened into a misleading repository conflict.
+                            if let Some(import_error) = error.downcast_ref::<ImportError>() {
+                                return Err((*import_error).into());
+                            }
+                            return Err(ImportError::RepositoryConflict.into());
+                        }
+                        let mut request = import_request_from_projection(
+                            candidate.kind,
+                            candidate.provider_session_id.clone(),
+                            source_kind,
+                            source_commitment,
+                            repo_root.to_path_buf(),
+                            projection,
+                        );
+                        request.capture_scope = Some(capture_scope.clone());
+                        let existing_session = await_import_precommit_read_until(
+                            monotonic_deadline,
+                            load_existing_session_ownership_in_scope(
+                                conn,
+                                candidate.kind,
+                                &candidate.provider_session_id,
+                                capture_scope,
+                            ),
+                        )
+                        .await?;
+                        validate_scoped_prepared_existing_session(
+                            &mut request,
+                            existing_session.as_ref(),
+                        )?;
+                        Ok(PreparedCandidateOutcome {
+                            request: Ok(PreparedCandidate {
+                                request,
+                                native_reasoning,
+                                coverage_runtime,
+                                codex_retention,
+                            }),
+                            raw_bytes,
+                        })
+                    }
                 }
-                let mut request = import_request_from_projection(
-                    candidate.kind,
-                    candidate.provider_session_id.clone(),
-                    source_kind,
-                    source_commitment,
-                    repo_root.to_path_buf(),
-                    projection,
-                );
-                request.capture_scope = Some(capture_scope.clone());
-                let existing_session = await_import_precommit_read_until(
-                    monotonic_deadline,
-                    load_existing_session_ownership_in_scope(
-                        conn,
-                        candidate.kind,
-                        &candidate.provider_session_id,
-                        capture_scope,
-                    ),
-                )
-                .await?;
-                validate_scoped_prepared_existing_session(&mut request, existing_session.as_ref())?;
-                Ok(PreparedCandidateOutcome {
-                    request: Ok(PreparedCandidate {
-                        request,
-                        native_reasoning,
-                        coverage_runtime,
-                        codex_retention,
-                    }),
-                    raw_bytes,
-                })
             }
             PreparationDescriptorHelperResponse::Error {
                 error_kind,
@@ -4775,9 +4670,9 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
         },
     }
 
-    let backend = match crate::storage::runtime::detect_repo_backend(&storage_root)
-        .map_err(CliError::from)?
-    {
+    let backend_kind =
+        crate::storage::runtime::detect_repo_backend(&storage_root).map_err(CliError::from)?;
+    let backend = match backend_kind {
         crate::storage::StorageBackendKind::Redb => {
             #[cfg(feature = "storage-redb")]
             {
@@ -4887,12 +4782,14 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
                 })?
         }
     };
-    let selected = match (&backend, index_batch.as_ref()) {
-        #[cfg(feature = "storage-sqlite")]
-        (ImportBackend::Sqlite { conn, .. }, Some(batch)) => {
-            select_index_missing(batch, conn, &capture_scope, deadline).await?
-        }
-        _ => IndexSelection::default(),
+    let selected = match backend_kind {
+        crate::storage::StorageBackendKind::Redb => IndexSelection::default(),
+        crate::storage::StorageBackendKind::Sqlite => match (sqlite_conn, index_batch.as_ref()) {
+            (Some(conn), Some(batch)) => {
+                select_index_missing(batch, conn, &capture_scope, deadline).await?
+            }
+            _ => IndexSelection::default(),
+        },
     };
     if index_mode {
         candidates = selected.candidates;
@@ -5020,14 +4917,19 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
             }
         };
         if tombstoned && args.restore_erased {
-            if let Some(conn) = sqlite_conn {
-                restore_tombstone(conn, candidate.kind, &candidate.provider_session_id)
-                    .await
-                    .map_err(|error| {
-                        CliError::fatal(format!(
-                            "failed to restore erased provider session: {error}"
-                        ))
-                    })?;
+            match backend_kind {
+                crate::storage::StorageBackendKind::Redb => {}
+                crate::storage::StorageBackendKind::Sqlite => {
+                    if let Some(conn) = sqlite_conn {
+                        restore_tombstone(conn, candidate.kind, &candidate.provider_session_id)
+                            .await
+                            .map_err(|error| {
+                                CliError::fatal(format!(
+                                    "failed to restore erased provider session: {error}"
+                                ))
+                            })?;
+                    }
+                }
             }
         } else if tombstoned {
             let error = anyhow::Error::from(ImportError::Erased);
@@ -5199,83 +5101,94 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
         let index_drained = ClientStorage::wait_for_background_tasks_until(deadline).await;
         let index_failed = ClientStorage::background_index_failure_count() != index_failures_before;
         let mut index_incomplete = !index_drained || index_failed;
-        if let (Some(conn), Some(barrier)) = (sqlite_conn, index_barrier.as_ref()) {
-            let identity = import_identity_fence(&result);
-            let result_is_erased = matches!(
-                result
-                    .as_ref()
-                    .err()
-                    .and_then(|error| error.downcast_ref::<ImportError>()),
-                Some(ImportError::Erased)
-            );
-            // A tombstone-confirmed erasure owns marker/index cleanup. Do not
-            // turn its actionable LBR-AGENT-019 result into a generic index
-            // partial merely because the erasure transaction removed our
-            // barrier generation before this process could retire it.
-            match import_index_barrier_erasure_won(conn, barrier).await {
-                Ok(true) => {
-                    index_incomplete = false;
-                    result = Err(ImportError::Erased.into());
-                }
-                Ok(false) if result_is_erased => {
-                    // The writer already observed the tombstone in a fenced
-                    // transaction. Preserve that result even if a concurrent
-                    // cleanup/restore makes this advisory recheck return false.
-                    index_incomplete = false;
-                }
-                Err(error) if result_is_erased => {
-                    // A diagnostic recheck must never hide the stronger,
-                    // already-established erasure result.
-                    tracing::error!(
-                        error = %error,
-                        "failed to recheck import tombstone after the writer was already fenced by erasure"
+        match backend_kind {
+            crate::storage::StorageBackendKind::Redb => {}
+            crate::storage::StorageBackendKind::Sqlite => {
+                if let (Some(conn), Some(barrier)) = (sqlite_conn, index_barrier.as_ref()) {
+                    let identity = import_identity_fence(&result);
+                    let result_is_erased = matches!(
+                        result
+                            .as_ref()
+                            .err()
+                            .and_then(|error| error.downcast_ref::<ImportError>()),
+                        Some(ImportError::Erased)
                     );
-                    index_incomplete = false;
-                }
-                Err(error) => {
-                    tracing::error!(
-                        error = %error,
-                        "failed to determine whether erasure owns import object-index barrier cleanup"
-                    );
-                    // Fail closed: a successful writer cannot be advertised as
-                    // complete until the marker is safely retired. If the
-                    // candidate already has a distinct failure, preserve that
-                    // failure instead of replacing it with the advisory lookup
-                    // error; the durable marker still drives replay repair.
-                    index_incomplete = result.is_ok();
-                    if let Err(mark_error) =
-                        set_import_index_barrier_pending(conn, barrier, identity.as_ref()).await
-                    {
-                        tracing::error!(
-                            error = %mark_error,
-                            "failed to preserve import object-index repair ownership after tombstone lookup failure"
-                        );
-                    }
-                }
-                Ok(false) if index_incomplete => {
-                    if let Err(error) =
-                        set_import_index_barrier_pending(conn, barrier, identity.as_ref()).await
-                    {
-                        tracing::error!(
-                            error = %error,
-                            "failed to preserve import object-index repair ownership after barrier failure"
-                        );
-                    }
-                }
-                Ok(false) => {
-                    if let Err(error) = clear_import_index_barrier(conn, barrier).await {
-                        tracing::error!(
-                            error = %error,
-                            "failed to retire completed import object-index barrier"
-                        );
-                        index_incomplete = true;
-                        if let Err(mark_error) =
-                            set_import_index_barrier_pending(conn, barrier, identity.as_ref()).await
-                        {
+                    // A tombstone-confirmed erasure owns marker/index cleanup. Do not
+                    // turn its actionable LBR-AGENT-019 result into a generic index
+                    // partial merely because the erasure transaction removed our
+                    // barrier generation before this process could retire it.
+                    match import_index_barrier_erasure_won(conn, barrier).await {
+                        Ok(true) => {
+                            index_incomplete = false;
+                            result = Err(ImportError::Erased.into());
+                        }
+                        Ok(false) if result_is_erased => {
+                            // The writer already observed the tombstone in a fenced
+                            // transaction. Preserve that result even if a concurrent
+                            // cleanup/restore makes this advisory recheck return false.
+                            index_incomplete = false;
+                        }
+                        Err(error) if result_is_erased => {
+                            // A diagnostic recheck must never hide the stronger,
+                            // already-established erasure result.
                             tracing::error!(
-                                error = %mark_error,
-                                "failed to preserve import object-index repair ownership after retirement failure"
+                                error = %error,
+                                "failed to recheck import tombstone after the writer was already fenced by erasure"
                             );
+                            index_incomplete = false;
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                error = %error,
+                                "failed to determine whether erasure owns import object-index barrier cleanup"
+                            );
+                            // Fail closed: a successful writer cannot be advertised as
+                            // complete until the marker is safely retired. If the
+                            // candidate already has a distinct failure, preserve that
+                            // failure instead of replacing it with the advisory lookup
+                            // error; the durable marker still drives replay repair.
+                            index_incomplete = result.is_ok();
+                            if let Err(mark_error) =
+                                set_import_index_barrier_pending(conn, barrier, identity.as_ref())
+                                    .await
+                            {
+                                tracing::error!(
+                                    error = %mark_error,
+                                    "failed to preserve import object-index repair ownership after tombstone lookup failure"
+                                );
+                            }
+                        }
+                        Ok(false) if index_incomplete => {
+                            if let Err(error) =
+                                set_import_index_barrier_pending(conn, barrier, identity.as_ref())
+                                    .await
+                            {
+                                tracing::error!(
+                                    error = %error,
+                                    "failed to preserve import object-index repair ownership after barrier failure"
+                                );
+                            }
+                        }
+                        Ok(false) => {
+                            if let Err(error) = clear_import_index_barrier(conn, barrier).await {
+                                tracing::error!(
+                                    error = %error,
+                                    "failed to retire completed import object-index barrier"
+                                );
+                                index_incomplete = true;
+                                if let Err(mark_error) = set_import_index_barrier_pending(
+                                    conn,
+                                    barrier,
+                                    identity.as_ref(),
+                                )
+                                .await
+                                {
+                                    tracing::error!(
+                                        error = %mark_error,
+                                        "failed to preserve import object-index repair ownership after retirement failure"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -5422,17 +5335,6 @@ pub async fn execute_safe(args: ImportArgs, output: &OutputConfig) -> CliResult<
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use crate::internal::ai::{
-        capture::snapshot::{
-            CaptureSnapshotCompleteness, CaptureSnapshotProjection, CaptureSnapshotSource,
-            CaptureSnapshotSourceKind,
-        },
-        observed_agents::reasoning::{
-            ReasoningSourceDisposition, ReasoningTransportError,
-            invalidate_import_transport_native_proof_for_test, synthetic_native_preparation,
-        },
-    };
     use crate::utils::error::CliErrorKind;
 
     /// PI-29: `agent import --agent` accepts exactly the prepared-import kind
@@ -6106,55 +6008,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn cov2_runtime_response_required_and_native_projection_binding() {
-        let (mut projection, binding, key, native_dto) =
-            authenticated_reasoning_transport_test_fixture();
-        assert!(projection.coverage_runtime.is_none());
-        let old = serde_json::to_value(&projection).unwrap();
-        assert!(
-            old.get("coverage_runtime").is_none(),
-            "None retains old native wire shape"
-        );
-        assert!(
-            validate_prepared_runtime_response(AgentKind::ClaudeCode, &projection, true).is_ok()
-        );
-        assert!(
-            validate_prepared_runtime_response(AgentKind::OpenCode, &projection, false).is_err()
-        );
-        projection.coverage_runtime = Some(
-            serde_json::from_str(
-                r#"{"version":1,"classifier_rejected":true,"source_partial":false,"turns":null}"#,
-            )
-            .unwrap(),
-        );
-        assert!(
-            validate_prepared_runtime_response(AgentKind::OpenCode, &projection, false).is_ok()
-        );
-        assert!(
-            validate_prepared_runtime_response(AgentKind::ClaudeCode, &projection, false).is_err()
-        );
-        let error = consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            Some(true),
-            Some(native_dto),
-        )
-        .err()
-        .unwrap();
-        assert_transport_rejected_before_native_proof(&error);
-        projection.coverage_runtime = Some(serde_json::from_str(
-            r#"{"version":1,"classifier_rejected":false,"source_partial":false,"turns":[{"schema_version":2,"agent_kind":"opencode","logical_turn_key":"u","ordinal":0,"completeness":"complete","records":[{"type":"reasoning","provider":"opencode","source_kind":"reasoning","text":"visible"}]}]}"#).unwrap());
-        assert!(
-            validate_prepared_runtime_response(AgentKind::OpenCode, &projection, true).is_err(),
-            "typed runtime cannot ride a native transport"
-        );
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
     async fn cov2_descriptor_helper_carries_closed_runtime() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6212,435 +6065,10 @@ mod tests {
         };
         assert!(transport.is_none() && transport_required.is_none());
         validate_prepared_runtime_response(AgentKind::OpenCode, &projection, false).unwrap();
-        assert!(import_runtime_has_typed_turns(
-            projection.coverage_runtime.as_ref().unwrap()
-        ));
-    }
-
-    #[cfg(unix)]
-    fn reasoning_transport_test_projection() -> PreparedImportProjection {
-        use crate::internal::ai::observed_agents::{Completeness, NormalizedTurn, SemanticRecord};
-
-        let turn = NormalizedTurn {
-            logical_turn_key: "synthetic-turn-0".to_owned(),
-            ordinal: 0,
-            completeness: Completeness::Complete,
-            started_at: Some(1),
-            ended_at: Some(2),
-            records: vec![SemanticRecord::User {
-                text: "ordinary synthetic import source".to_owned(),
-            }],
-        };
-        let mut content = sha2::Sha256::new();
-        content.update(turn.logical_turn_key.as_bytes());
-        content.update([0]);
-        content.update(turn.digest_hex().as_bytes());
-        content.update([0xff]);
-        PreparedImportProjection {
-            content_digest: hex::encode(content.finalize()),
-            started_at: 1,
-            ended_at: 2,
-            session_state: "stopped".to_owned(),
-            stopped_at: Some(2),
-            storage_commitment: [0x11; 32],
-            redaction_report: serde_json::json!({
-                "pipeline": "typed_allowlist",
-                "raw_persisted": false,
-                "matches": [],
-                "bytes_scanned": 0,
-                "bytes_redacted": 0
-            }),
-            transcript_snapshot: Some(CaptureSnapshotProjection {
-                completeness: CaptureSnapshotCompleteness::Complete,
-                partial_reason: None,
-                source: Some(CaptureSnapshotSource {
-                    kind: CaptureSnapshotSourceKind::TrustedExport,
-                    identity: "not_retained:v1".to_owned(),
-                    digest_sha256: Some(format!("sha256:{}", hex::encode([0x55; 32]))),
-                    byte_len: Some(8),
-                }),
-                transcript_redacted_bytes: 8,
-                redaction_match_count: 0,
-                redaction_bytes_scanned: 8,
-                redaction_bytes_redacted: 0,
-            }),
-            turn_boundaries: std::collections::BTreeMap::from([(
-                turn.logical_turn_key.clone(),
-                crate::internal::ai::agent_import::TurnBoundary {
-                    started_at: 1,
-                    ended_at: 2,
-                },
-            )]),
-            turns: vec![turn],
-            coverage_runtime: None,
-            codex_retention: None,
-        }
-    }
-
-    #[cfg(unix)]
-    fn authenticated_reasoning_transport_test_fixture() -> (
-        PreparedImportProjection,
-        PreparationImportTransportBinding,
-        ImportTransportKey,
-        ImportTransportDto,
-    ) {
-        const SOURCE: &str = "og16-native-source";
-        const CAPTURE: &str = "claude__og16-native-source";
-        let key = ImportTransportKey::random().expect("fresh test transport key");
-        let mut control = test_descriptor_control();
-        control.transport = Some(PreparationImportTransportControl {
-            version: 1,
-            challenge: [0x44; 32],
-            source_preimage_commitment: [0x22; 32],
-            scope_digest: [0x33; 32],
-            key: key.encode_for_helper(),
-        });
-        let binding = PreparationImportTransportBinding::from_control(&control)
-            .expect("closed control")
-            .expect("transport extension");
-        let helper_key = control
-            .transport
-            .expect("helper key")
-            .key
-            .into_key()
-            .expect("decode helper key");
-        let projection = reasoning_transport_test_projection();
-        let context = binding
-            .context(AgentKind::ClaudeCode, SOURCE, &projection)
-            .expect("bound context");
-        let prepared = synthetic_native_preparation(
-            Vec::new(),
-            CAPTURE,
-            SOURCE,
-            vec![b"opaque-test-artifact".to_vec()],
-        );
-        let (_, disposition) = ReasoningSourceDisposition::from_prepared_authorized_source(
-            prepared,
-            true,
-            1024,
-            "claude_code",
-            CAPTURE,
-            Some(SOURCE),
-        )
-        .expect("synthetic native fixture is source bound");
-        let ReasoningSourceDisposition::NativeProven(native) = disposition else {
-            panic!("synthetic fixture must own native reasoning");
-        };
-        let dto = seal_import_transport(helper_key, &context, native)
-            .expect("production transport sealer accepts the test-only witness");
-        let parent_projection = serde_json::from_slice(
-            &serde_json::to_vec(&projection).expect("encode helper projection"),
-        )
-        .expect("decode helper projection in the parent");
-        (parent_projection, binding, key, dto)
-    }
-
-    #[cfg(all(unix, feature = "storage-sqlite"))]
-    async fn authenticated_reasoning_transport_real_store_evidence()
-    -> crate::internal::ai::agent_import::tests::NativeImportStoreEvidence {
-        let (projection, binding, key, dto) = authenticated_reasoning_transport_test_fixture();
-        let restored = consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            Some(true),
-            Some(dto),
-        )
-        .expect("production parent authenticates the closed helper response")
-        .expect("helper response contains an owned native batch");
-        crate::internal::ai::agent_import::tests::import_verified_native_real_store_for_command_test(
-            restored,
-            b"opaque-test-artifact",
-        )
-        .await
-        .expect("parent-restored witness reaches the real import reservation and shared store")
-    }
-
-    #[cfg(all(unix, feature = "storage-sqlite"))]
-    #[tokio::test]
-    #[serial_test::serial(cwd, env)]
-    async fn reasoning_transport_production_consumer_accepts_authenticated_fixture() {
-        let evidence = authenticated_reasoning_transport_real_store_evidence().await;
-        assert_eq!(evidence.artifact_bytes, b"opaque-test-artifact");
-        assert!(!evidence.artifact_oid.is_empty());
-        assert_eq!(evidence.checkpoints_written, 1);
-        assert_eq!(evidence.committed_claims, 1);
-    }
-
-    #[cfg(all(unix, feature = "storage-sqlite"))]
-    #[tokio::test]
-    #[serial_test::serial(cwd, env)]
-    async fn reasoning_transport_identity_reaches_real_import_reservation() {
-        let evidence = authenticated_reasoning_transport_real_store_evidence().await;
-        assert_eq!(
-            evidence.identity_kind,
-            crate::internal::metadata::ReasoningIdentityKind::Nonempty
-        );
-        assert!(!evidence.identity_slot.is_empty());
-        assert_eq!(
-            evidence.identity_descriptor_mac,
-            evidence.expected_descriptor_mac
-        );
-        assert_eq!(evidence.committed_claims, 1);
-    }
-
-    #[cfg(all(unix, feature = "storage-sqlite"))]
-    #[tokio::test]
-    #[serial_test::serial(cwd, env)]
-    async fn reasoning_transport_preserves_bound_native_proof() {
-        let evidence = authenticated_reasoning_transport_real_store_evidence().await;
-        assert_eq!(evidence.issuer_tag, "synthetic-test-only-v1");
-        assert_eq!(evidence.logical_turn, "synthetic-turn-0");
-        assert_eq!(
-            evidence.artifact_locator,
-            "claude_code:msg=0/part=0/metadata=signature"
-        );
-        let expected_wire_sha256: [u8; 32] = sha2::Sha256::digest(b"opaque-test-artifact").into();
-        assert_eq!(evidence.original_wire_sha256, expected_wire_sha256);
-        assert_ne!(evidence.source_binding_sha256, [0; 32]);
-    }
-
-    #[cfg(unix)]
-    fn tamper_encoded_transport_context_sha256(
-        dto: ImportTransportDto,
-        index: usize,
-    ) -> ImportTransportDto {
-        let mut encoded = serde_json::to_value(dto).expect("encode production transport DTO");
-        let context = encoded["context_sha256"]
-            .as_array_mut()
-            .expect("production encoder emits a context digest");
-        let original = context[index]
-            .as_u64()
-            .expect("context digest byte is numeric");
-        context[index] = serde_json::json!((original as u8) ^ 1);
-        serde_json::from_value(encoded).expect("decode changed closed transport DTO")
-    }
-
-    #[cfg(unix)]
-    fn assert_transport_rejected_before_native_proof(error: &anyhow::Error) {
         assert!(
-            matches!(
-                error.downcast_ref::<ImportError>(),
-                Some(ImportError::AuthorizedReaderFailed)
-            ),
-            "the command must retain its stable authorized-reader error"
-        );
-        assert!(
-            matches!(
-                error.downcast_ref::<ReasoningTransportError>(),
-                Some(ReasoningTransportError::Rejected)
-            ),
-            "context or request tamper must fail before native proof validation"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reasoning_transport_parent_rejects_request_mutation() {
-        let (projection, binding, key, dto) = authenticated_reasoning_transport_test_fixture();
-        let changed_dto = tamper_encoded_transport_context_sha256(dto, 0);
-        let error = match consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            Some(true),
-            Some(changed_dto),
-        ) {
-            Ok(_) => panic!("changed encoder-produced request context must be rejected"),
-            Err(error) => error,
-        };
-        assert_transport_rejected_before_native_proof(&error);
-
-        let (projection, mut binding, key, dto) = authenticated_reasoning_transport_test_fixture();
-        binding.request_digest[0] ^= 1;
-        let error = match consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            Some(true),
-            Some(dto),
-        ) {
-            Ok(_) => panic!("changed parent request digest must be rejected"),
-            Err(error) => error,
-        };
-        assert_transport_rejected_before_native_proof(&error);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reasoning_transport_parent_rejects_source_mutation() {
-        let (projection, binding, key, dto) = authenticated_reasoning_transport_test_fixture();
-        let changed_dto = tamper_encoded_transport_context_sha256(dto, 1);
-        let error = match consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            Some(true),
-            Some(changed_dto),
-        ) {
-            Ok(_) => panic!("changed encoder-produced source context must be rejected"),
-            Err(error) => error,
-        };
-        assert_transport_rejected_before_native_proof(&error);
-
-        let (projection, mut binding, key, dto) = authenticated_reasoning_transport_test_fixture();
-        binding.source_preimage_commitment[0] ^= 1;
-        let error = match consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            Some(true),
-            Some(dto),
-        ) {
-            Ok(_) => panic!("changed parent source commitment must be rejected"),
-            Err(error) => error,
-        };
-        assert_transport_rejected_before_native_proof(&error);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reasoning_transport_parent_rejects_payload_mutation() {
-        let (projection, binding, key, dto) = authenticated_reasoning_transport_test_fixture();
-        let mut value = serde_json::to_value(dto).expect("serialize closed transport DTO");
-        let encoded = value["items"][0]["bytes_base64"]
-            .as_str()
-            .expect("one nonempty encoded artifact");
-        value["items"][0]["bytes_base64"] = serde_json::Value::String(format!("A{encoded}"));
-        let altered = serde_json::from_value(value).expect("still a closed DTO shape");
-        assert!(
-            consume_prepared_reasoning_transport(
-                key,
-                &binding,
-                AgentKind::ClaudeCode,
-                "og16-native-source",
-                &projection,
-                Some(true),
-                Some(altered),
+            crate::internal::ai::observed_agents::coverage::import_runtime_has_typed_turns(
+                projection.coverage_runtime.as_ref().unwrap()
             )
-            .is_err()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reasoning_transport_nonempty_missing_proof_reaches_parent_rejection() {
-        let (projection, binding, key, dto) = authenticated_reasoning_transport_test_fixture();
-        let helper_key = key
-            .encode_for_helper()
-            .into_key()
-            .expect("one test-only helper key copy");
-        let context = binding
-            .context(AgentKind::ClaudeCode, "og16-native-source", &projection)
-            .expect("bound parent context");
-        let invalid = invalidate_import_transport_native_proof_for_test(dto, helper_key, &context)
-            .expect("valid-MAC test fixture with one invalid native proof");
-        let encoded = serde_json::to_value(&invalid).expect("encode transport fixture");
-        assert_eq!(
-            encoded["items"].as_array().map(Vec::len),
-            Some(1),
-            "the proof rejection must not be vacuous on an empty collection"
-        );
-        let error = match consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            Some(true),
-            Some(invalid),
-        ) {
-            Ok(_) => panic!("authenticated but unproven native item must be rejected"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(
-                error.downcast_ref::<ImportError>(),
-                Some(ImportError::AuthorizedReaderFailed)
-            ),
-            "the command must retain its stable authorized-reader error"
-        );
-        assert!(
-            matches!(
-                error.downcast_ref::<ReasoningTransportError>(),
-                Some(ReasoningTransportError::NativeProofRejected)
-            ),
-            "authenticated nonempty transport must reach native proof rejection"
-        );
-
-        let (projection, mut binding, key, dto) = authenticated_reasoning_transport_test_fixture();
-        binding.request_digest[0] ^= 1;
-        let request_error = match consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            Some(true),
-            Some(dto),
-        ) {
-            Ok(_) => panic!("changed request must fail before native proof validation"),
-            Err(error) => error,
-        };
-        assert_transport_rejected_before_native_proof(&request_error);
-
-        let (projection, binding, key, dto) = authenticated_reasoning_transport_test_fixture();
-        let changed_context = tamper_encoded_transport_context_sha256(dto, 2);
-        let context_error = match consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            Some(true),
-            Some(changed_context),
-        ) {
-            Ok(_) => panic!("changed DTO context must fail before native proof validation"),
-            Err(error) => error,
-        };
-        assert_transport_rejected_before_native_proof(&context_error);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reasoning_transport_parent_rejects_missing_required_transport() {
-        let (projection, binding, key, dto) = authenticated_reasoning_transport_test_fixture();
-        let missing = consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            Some(true),
-            None,
-        );
-        assert!(
-            missing.is_err(),
-            "a native-marked response cannot omit its DTO"
-        );
-        let key = ImportTransportKey::random().expect("fresh parent key");
-        let unsolicited = consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            None,
-            Some(dto),
-        );
-        assert!(
-            unsolicited.is_err(),
-            "an unmarked response cannot inject a native DTO"
         );
     }
 
@@ -6657,7 +6085,7 @@ mod tests {
             key: key.encode_for_helper(),
         });
         assert!(
-            PreparationImportTransportBinding::from_control(&control)
+            preparation_transport_binding_from_control(&control)
                 .expect("v1 is supported")
                 .is_some()
         );
@@ -6665,53 +6093,9 @@ mod tests {
         value["transport"]["version"] = serde_json::json!(2);
         let old = serde_json::from_value::<PreparationDescriptorControl>(value.clone())
             .expect("closed shape with an unsupported version");
-        assert!(PreparationImportTransportBinding::from_control(&old).is_err());
+        assert!(preparation_transport_binding_from_control(&old).is_err());
         value["transport"]["unexpected"] = serde_json::json!(true);
         assert!(serde_json::from_value::<PreparationDescriptorControl>(value).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reasoning_transport_wire_key_is_redacted_from_debug_errors_and_stdout() {
-        let (projection, mut binding, key, dto) = authenticated_reasoning_transport_test_fixture();
-        let encoded_key = key.encode_for_helper();
-        let key_canary = serde_json::to_string(&encoded_key).expect("encode wire key");
-        let debug_key = format!("{encoded_key:?}");
-        assert!(!debug_key.contains(&key_canary));
-        let challenge_canary = serde_json::to_string(&[0x44_u8; 32]).expect("encode challenge");
-        let response = PreparationDescriptorHelperResponse::Ok {
-            projection: Box::new(projection),
-            raw_bytes: 8,
-            transport_required: Some(true),
-            transport: Some(dto),
-        };
-        let stdout = serde_json::to_string(&response).expect("encode helper response");
-        assert!(!stdout.contains(&key_canary));
-        assert!(!stdout.contains(&challenge_canary));
-        let PreparationDescriptorHelperResponse::Ok {
-            projection,
-            transport: Some(dto),
-            ..
-        } = response
-        else {
-            panic!("fixture response must carry its sealed transport");
-        };
-        binding.request_digest[0] ^= 1;
-        let error = match consume_prepared_reasoning_transport(
-            key,
-            &binding,
-            AgentKind::ClaudeCode,
-            "og16-native-source",
-            &projection,
-            Some(true),
-            Some(dto),
-        ) {
-            Ok(_) => panic!("mutated request must fail closed"),
-            Err(error) => error,
-        };
-        let diagnostic = format!("{error:#}");
-        assert!(!diagnostic.contains(&key_canary));
-        assert!(!diagnostic.contains(&challenge_canary));
     }
 
     #[test]

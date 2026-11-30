@@ -27,7 +27,8 @@ pub mod cli;
 pub mod command;
 pub mod common_utils;
 pub mod git_protocol;
-pub mod gui;
+#[cfg(feature = "gui")]
+pub use libra_gui as gui;
 pub mod internal;
 pub mod lfs_structs;
 pub mod storage;

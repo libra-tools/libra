@@ -32,12 +32,12 @@ const WIDTH_OR_THREAD_LOCAL_ALLOWLIST: &[(&str, &str, &str)] = &[
         "transition: owner B3-14 (cloud length-inference removal)",
     ),
     (
-        "src/internal/ai/util.rs",
+        "crates/libra-ai/src/util.rs",
         "oid_width_branch",
         "transition: owner B3-10 (AI IntegrityHash / tagged repo-OID)",
     ),
     (
-        "src/internal/ai/history.rs",
+        "crates/libra-ai/src/history.rs",
         "digest_width_check",
         "application-layer digest; not a repository OID (GC-B3-02 allowlist)",
     ),
@@ -57,7 +57,7 @@ const WIDTH_OR_THREAD_LOCAL_ALLOWLIST: &[(&str, &str, &str)] = &[
         "application-layer digest; not a repository OID (GC-B3-02 allowlist)",
     ),
     (
-        "src/internal/ai/session/jsonl.rs",
+        "crates/libra-ai/src/session/jsonl.rs",
         "digest_width_check",
         "application-layer digest; not a repository OID (GC-B3-02 allowlist)",
     ),

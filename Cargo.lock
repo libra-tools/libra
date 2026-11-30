@@ -6525,7 +6525,6 @@ dependencies = [
  "diffs",
  "diffy",
  "dirs 6.0.0",
- "ely-gpui-component",
  "errno",
  "fancy-regex 0.16.2",
  "fastcdc",
@@ -6536,8 +6535,6 @@ dependencies = [
  "futures-util",
  "gag",
  "git-internal",
- "gpui-pre",
- "gpui-pre-platform",
  "hex",
  "http",
  "ignore",
@@ -6547,7 +6544,9 @@ dependencies = [
  "lazy_static",
  "libc",
  "libfuse-fs",
+ "libra-ai",
  "libra-core",
+ "libra-gui",
  "libra-model",
  "libvault",
  "lru-mem",
@@ -6607,6 +6606,56 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "libra-ai"
+version = "0.30.805"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "dirs 6.0.0",
+ "errno",
+ "fastrand",
+ "flate2",
+ "futures",
+ "git-internal",
+ "hex",
+ "ignore",
+ "libc",
+ "libra-core",
+ "libra-model",
+ "once_cell",
+ "portable-pty",
+ "redb",
+ "regex",
+ "reqwest 0.13.5",
+ "ring",
+ "sea-orm",
+ "seccompiler",
+ "semver",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "sha2 0.10.9",
+ "shlex",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "unicode-normalization",
+ "url",
+ "uuid",
+ "walkdir",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -6688,6 +6737,29 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "libra-gui"
+version = "0.30.805"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "ely-gpui-component",
+ "git-internal",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "libc",
+ "libra-ai",
+ "libra-core",
+ "libra-model",
+ "redb",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

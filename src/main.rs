@@ -518,7 +518,7 @@ fn run_capture_scope_binding_helper_if_requested() -> Option<i32> {
 ///
 /// GPUI needs Wayland or X11 on Linux. macOS and Windows always have a window
 /// server, so the check is a no-op there.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "gui", target_os = "linux"))]
 fn desktop_display_available() -> bool {
     let non_empty = |name: &str| {
         std::env::var_os(name)
@@ -528,7 +528,7 @@ fn desktop_display_available() -> bool {
     non_empty("WAYLAND_DISPLAY") || non_empty("DISPLAY")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(feature = "gui", not(target_os = "linux")))]
 fn desktop_display_available() -> bool {
     true
 }
@@ -538,6 +538,7 @@ fn desktop_display_available() -> bool {
 /// GPUI owns the main thread, so this runs before the CLI worker thread
 /// starts. A window failure exits with code `128` and the standard
 /// internal-error report hint.
+#[cfg(feature = "gui")]
 fn run_desktop_ui() -> i32 {
     if !desktop_display_available() {
         let err = libra::command::ui::display_unavailable_error();
@@ -557,6 +558,26 @@ fn run_desktop_ui() -> i32 {
             128
         }
     }
+}
+
+/// Refusal when `libra` was compiled without the `gui` feature enabled.
+#[cfg(not(feature = "gui"))]
+fn run_desktop_ui() -> i32 {
+    let err = libra::utils::error::CliError::fatal(
+        "`libra ui` requires building Libra with the `gui` feature enabled.",
+    )
+    .with_stable_code(libra::utils::error::StableErrorCode::Unsupported)
+    .with_hint(
+        "rebuild with default features or `--features gui`, or use the CLI commands directly",
+    );
+    let argv: Vec<String> = cli::error_render_argv().unwrap_or_else(|| {
+        std::env::args_os()
+            .filter_map(|arg| arg.into_string().ok())
+            .collect()
+    });
+    let output = OutputConfig::resolve_from_argv(&argv);
+    err.print_for_output(&output);
+    err.exit_code()
 }
 
 /// Process entry point.

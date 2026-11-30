@@ -4554,6 +4554,7 @@ pub async fn parse_async(args: Option<&[&str]>) -> CliResult<()> {
     // repair, and the auto-upgrade check. It only reads one server-built
     // request and writes one result.
     if crate::internal::ai::mcp_server::exec::is_read_worker_argv(&argv) {
+        command::agent::bridge_adapter::ensure_bridge_vcs_port_registered();
         return crate::internal::ai::mcp_server::exec::run_read_worker().await;
     }
     let _invocation_guard = CLI_INVOCATION_LOCK.lock().await;

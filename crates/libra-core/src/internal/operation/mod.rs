@@ -3,6 +3,8 @@
 pub mod doctor;
 pub mod facet;
 pub mod facets;
+#[doc(hidden)]
+pub mod history;
 pub mod middleware;
 pub mod reconcile;
 pub mod restore;
@@ -18,6 +20,11 @@ pub use facet::{
     FacetRestoreCtx, RestorePolicy, StateFacet,
 };
 pub use facets::{RawIndexFacet, SequencerFacet, SparseFacet, registry_for_scope};
+#[doc(hidden)]
+pub use history::{
+    OPERATION_HISTORY_CTE, OPERATION_HISTORY_FIELDS, OPERATION_SNAPSHOT_CAP, OperationHistoryEntry,
+    operation_history_entry_from_row, operation_snapshot_rows,
+};
 pub use middleware::{
     ClassificationError, MutationClass, OperationError, OperationFuture, OperationResult,
     OperationTxn, classify_command, current_operation_id, run_with_operation,

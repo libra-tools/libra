@@ -980,10 +980,7 @@ pub async fn changes_to_be_committed() -> Changes {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct HeadTreeSnapshot {
-    pub(crate) items: Vec<(PathBuf, ObjectHash, TreeItemMode)>,
-}
+pub(crate) use libra_core::internal::status_types::HeadTreeSnapshot;
 
 pub(crate) fn load_head_tree_snapshot(
     head_oid: &ObjectHash,

@@ -280,6 +280,7 @@ static ROOT_LAZY_FETCH_PORT: RootLazyFetchPort = RootLazyFetchPort;
 
 pub(crate) fn ensure_lazy_fetch_port_registered() {
     libra_core::internal::object_io::register_lazy_fetch_port(&ROOT_LAZY_FETCH_PORT);
+    crate::command::agent::bridge_adapter::ensure_bridge_vcs_port_registered();
 }
 
 pub fn load_object<T>(hash: &ObjectHash) -> Result<T, GitError>

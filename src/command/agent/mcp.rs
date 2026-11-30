@@ -30,6 +30,7 @@ pub struct McpArgs {
 }
 
 pub async fn execute_safe(args: McpArgs, _output: &OutputConfig) -> CliResult<()> {
+    super::bridge_adapter::ensure_bridge_vcs_port_registered();
     match selected_transport(&args)? {
         Transport::Stdio => {
             let reader = BufReader::new(stdin());

@@ -1586,7 +1586,7 @@ mod bounded_read_tests {
         }
         calls.sort();
         let history = root
-            .join("src/internal/ai/history.rs")
+            .join("crates/libra-ai/src/history.rs")
             .to_string_lossy()
             .into_owned();
         assert_eq!(

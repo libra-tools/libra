@@ -86,30 +86,6 @@ use crate::internal::ai::checkpoint_reader::{
     reasoning_artifact_tree_oids, reject_artifact_alias, subtree, tree_entry,
 };
 
-impl From<crate::internal::ai::checkpoint_reader::CheckpointReaderError> for CliError {
-    fn from(error: crate::internal::ai::checkpoint_reader::CheckpointReaderError) -> Self {
-        match error {
-            crate::internal::ai::checkpoint_reader::CheckpointReaderError::RoleProof
-            | crate::internal::ai::checkpoint_reader::CheckpointReaderError::Budget => {
-                checkpoint_show_store_inconsistent()
-            }
-            crate::internal::ai::checkpoint_reader::CheckpointReaderError::InvalidSavedSpec(
-                message,
-            ) => Self::fatal(message),
-            crate::internal::ai::checkpoint_reader::CheckpointReaderError::CatalogUnavailable => {
-                Self::fatal(
-                    "checkpoint catalog is unavailable; retry after the repository writer finishes, or run `libra agent doctor`",
-                )
-            }
-            crate::internal::ai::checkpoint_reader::CheckpointReaderError::CatalogBusy => {
-                Self::fatal("checkpoint catalog is busy; retry shortly")
-            }
-            error => Self::fatal(error.to_string())
-                .with_stable_code(StableErrorCode::AgentCheckpointStoreInconsistent),
-        }
-    }
-}
-
 fn checkpoint_scoped_reader_error(
     checkpoint_id: &str,
     error: crate::internal::ai::checkpoint_reader::CheckpointReaderError,

@@ -105,8 +105,8 @@ fn cov2_production_typed_path_uses_v2_api() {
         );
     }
     for path in [
-        "src/internal/ai/capture/live_checkpoint.rs",
-        "src/internal/ai/agent_import.rs",
+        "crates/libra-ai/src/capture/live_checkpoint.rs",
+        "crates/libra-ai/src/agent_import.rs",
     ] {
         let code = std::fs::read_to_string(path).expect("read actual production source");
         assert!(
@@ -114,8 +114,8 @@ fn cov2_production_typed_path_uses_v2_api() {
             "COV2-11 owns production activation: {path}"
         );
     }
-    let snapshot =
-        std::fs::read_to_string("src/internal/ai/capture/snapshot.rs").expect("snapshot source");
+    let snapshot = std::fs::read_to_string("crates/libra-ai/src/capture/snapshot.rs")
+        .expect("snapshot source");
     let legacy = snapshot
         .split("pub fn capture_authorized(")
         .nth(1)
@@ -129,8 +129,8 @@ fn cov2_production_typed_path_uses_v2_api() {
             && !legacy.contains("prepare_redacted_coverage_preview")
             && !legacy.contains("classify_opencode_coverage_source")
     );
-    let live =
-        std::fs::read_to_string("src/internal/ai/capture/live_checkpoint.rs").expect("live source");
+    let live = std::fs::read_to_string("crates/libra-ai/src/capture/live_checkpoint.rs")
+        .expect("live source");
     let live = live
         .split("#[cfg(test)]\npub(crate) mod tests")
         .next()
@@ -138,7 +138,8 @@ fn cov2_production_typed_path_uses_v2_api() {
     assert!(
         !live.contains("encode_coverage_turn") && !live.contains("safe_turn_projection_for_schema")
     );
-    let import = std::fs::read_to_string("src/internal/ai/agent_import.rs").expect("import source");
+    let import =
+        std::fs::read_to_string("crates/libra-ai/src/agent_import.rs").expect("import source");
     assert_eq!(import.matches("AgentKind::OpenCode => normalize_opencode_export_until(transcript.bytes(), deadline)").count(), 2,
                "the two legacy ordinary preparation projections stay frozen");
 
@@ -163,12 +164,12 @@ fn cov2_production_typed_path_uses_v2_api() {
     }
     for (path, function, required) in [
         (
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
             "run_export_stage",
             &["prepare_export_snapshot"][..],
         ),
         (
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
             "prepare_export_snapshot",
             &[
                 "take_coverage_runtime",
@@ -176,7 +177,7 @@ fn cov2_production_typed_path_uses_v2_api() {
             ][..],
         ),
         (
-            "src/internal/ai/agent_import.rs",
+            "crates/libra-ai/src/agent_import.rs",
             "prepare_import_projection_with_reasoning",
             &["take_coverage_runtime", "encode_redacted_import_runtime"][..],
         ),
@@ -189,12 +190,12 @@ fn cov2_production_typed_path_uses_v2_api() {
             ][..],
         ),
         (
-            "src/internal/ai/agent_import.rs",
+            "crates/libra-ai/src/agent_import.rs",
             "import_prepared_with_subagent_discovery_and_runtime",
             &["import_prepared_with_retention"][..],
         ),
         (
-            "src/internal/ai/agent_import.rs",
+            "crates/libra-ai/src/agent_import.rs",
             "import_prepared_with_retention",
             &["partition_reasoning_for_import"][..],
         ),

@@ -761,12 +761,7 @@ fn capture_worktree(repo_root: &Path) -> Result<BTreeMap<String, WorktreeEntrySn
     for entry in WalkDir::new(repo_root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 1 && e.file_name() == ".libra" {
-                return false;
-            }
-            true
-        })
+        .filter_entry(|e| !(e.depth() == 1 && e.file_name() == ".libra"))
     {
         let entry = entry.context("failed to walk worktree")?;
         if entry.depth() == 0 {

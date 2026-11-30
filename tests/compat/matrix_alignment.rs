@@ -250,6 +250,12 @@ fn w203_revision_receipt_and_network_boundary_stay_aligned() {
         "src/internal/ai/web/web_admission.rs",
         "src/internal/ai/web/code_ui.rs",
         "src/internal/ai/web/headless.rs",
+        "crates/libra-ai/src/runtime/phase1.rs",
+        "crates/libra-ai/src/workspace_snapshot.rs",
+        "crates/libra-ai/src/web/sse_wire.rs",
+        "crates/libra-ai/src/web/web_admission.rs",
+        "crates/libra-ai/src/web/code_ui.rs",
+        "crates/libra-ai/src/web/headless.rs",
         "tests/ai_code_ui_wire_test.rs",
         "tests/ai_code_ui_headless_test.rs",
         "tests/code_ui_scenarios.rs",
@@ -263,7 +269,7 @@ fn w203_revision_receipt_and_network_boundary_stay_aligned() {
     let code_doc = read_repo_file("docs/commands/code.md");
     let zh_code_doc = read_repo_file("docs/commands/zh-CN/code.md");
     let error_codes = read_repo_file("docs/error-codes.md");
-    let jsonl = read_repo_file("src/internal/ai/session/jsonl.rs");
+    let jsonl = read_repo_file("crates/libra-ai/src/session/jsonl.rs");
     let compatibility = read_repo_file("COMPATIBILITY.md");
 
     for (path, body) in [

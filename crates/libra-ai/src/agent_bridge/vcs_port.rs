@@ -1,0 +1,254 @@
+//! Inverted cross-crate VCS port implemented by root `libra` (`RootBridgeVcsAdapter`)
+//! so `libra-ai`'s bridge and MCP VCS services never depend back on `src/command/**`.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+
+use git_internal::{
+    hash::ObjectHash,
+    internal::{index::Index, object::commit::Commit},
+};
+use libra_core::internal::status_types::{Changes, HeadTreeSnapshot, WorktreeStamps};
+
+use crate::checkpoint_input::CheckpointInputSpec;
+
+/// Narrow request DTO for `commit.create` / `vcs.commit`.
+#[derive(Debug, Clone)]
+pub struct BridgeCommitRequest {
+    pub message: String,
+    pub signoff: bool,
+    pub allow_empty: bool,
+}
+
+/// Outcome DTO returned by [`BridgeVcsPort::run_commit`].
+#[derive(Debug, Clone)]
+pub struct BridgeCommitOutcome {
+    pub commit: String,
+    pub short_id: String,
+    pub subject: String,
+    pub branch: Option<String>,
+    pub head: String,
+    pub root_commit: bool,
+    pub signoff: bool,
+    pub signed: bool,
+}
+
+/// Error DTO returned by commit / prepared-commit recovery operations.
+#[derive(Debug, Clone)]
+pub enum BridgeCommitError {
+    BridgeFenceChanged,
+    Other(String),
+}
+
+impl fmt::Display for BridgeCommitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BridgeFenceChanged => write!(f, "bridge commit fence changed"),
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BridgeCommitError {}
+
+/// Error DTO returned by status observation queries.
+#[derive(Debug, Clone)]
+pub struct BridgeStatusError {
+    pub message: String,
+}
+
+impl BridgeStatusError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for BridgeStatusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for BridgeStatusError {}
+
+/// Request DTO for service-mode diff queries.
+#[derive(Debug, Clone)]
+pub struct BridgeDiffRequest {
+    pub staged: bool,
+    pub old: Option<String>,
+    pub new: Option<String>,
+    pub paths: Vec<String>,
+}
+
+/// Pre-captured diff sides for bounded MCP diffs.
+#[derive(Debug, Clone)]
+pub struct BridgeBoundedDiffSnapshot {
+    pub old_label: String,
+    pub old_blobs: Vec<(PathBuf, ObjectHash)>,
+    pub old_modes: HashMap<PathBuf, u32>,
+    pub new_label: String,
+    pub new_blobs: Vec<(PathBuf, ObjectHash)>,
+    pub new_modes: HashMap<PathBuf, u32>,
+}
+
+/// Per-file diff entry returned by [`BridgeVcsPort::run_diff_for_service`] and
+/// [`BridgeVcsPort::run_diff_for_service_bounded`].
+#[derive(Debug, Clone)]
+pub struct BridgeDiffFile {
+    pub path: String,
+    pub status: String,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub rename_from: Option<String>,
+    pub binary: bool,
+    pub raw_patch: String,
+    pub patch_omitted: bool,
+    pub omitted_reason: Option<&'static str>,
+}
+
+impl BridgeDiffFile {
+    pub fn raw_patch(&self) -> &str {
+        &self.raw_patch
+    }
+}
+
+/// Diff output DTO returned by service diff methods.
+#[derive(Debug, Clone)]
+pub struct BridgeDiffOutput {
+    pub old_ref: String,
+    pub new_ref: String,
+    pub files_changed: usize,
+    pub total_insertions: usize,
+    pub total_deletions: usize,
+    pub files: Vec<BridgeDiffFile>,
+}
+
+/// Diff error DTO returned by service diff methods.
+#[derive(Debug, Clone)]
+pub enum BridgeDiffError {
+    NotInRepo,
+    Other(String),
+}
+
+impl fmt::Display for BridgeDiffError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotInRepo => write!(f, "not in a libra repository"),
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BridgeDiffError {}
+
+/// Request DTO for typed worktree restore.
+#[derive(Debug, Clone)]
+pub struct BridgeRestoreRequest {
+    pub pathspec: Vec<String>,
+    pub source: Option<String>,
+    pub worktree: bool,
+}
+
+/// Rewind plan summary DTO for `checkpoint.restore`.
+#[derive(Debug, Clone)]
+pub struct BridgeRewindPlan {
+    pub restored_paths: usize,
+    pub deleted_paths: usize,
+}
+
+/// Cross-crate port implemented by root `libra` (`src/command/agent/bridge_adapter.rs`).
+#[doc(hidden)]
+#[async_trait::async_trait(?Send)]
+pub trait BridgeVcsPort: Send + Sync {
+    async fn run_commit(
+        &self,
+        req: BridgeCommitRequest,
+    ) -> Result<BridgeCommitOutcome, BridgeCommitError>;
+
+    async fn ensure_prepared_recovery_has_no_sequences(&self) -> Result<(), String>;
+
+    async fn resume_prepared_bridge_commit(
+        &self,
+        commit_id: &str,
+        commit_message: &str,
+    ) -> Result<(), BridgeCommitError>;
+
+    fn load_head_tree_snapshot(
+        &self,
+        head_oid: &ObjectHash,
+    ) -> Result<HeadTreeSnapshot, BridgeStatusError>;
+
+    fn changes_to_be_committed_with_head(
+        &self,
+        index: &Index,
+        head_tree: Option<&HeadTreeSnapshot>,
+    ) -> Changes;
+
+    async fn changes_to_be_committed_safe(&self) -> Result<Changes, BridgeStatusError>;
+
+    fn changes_to_be_staged(&self) -> Result<Changes, BridgeStatusError>;
+
+    fn changes_to_be_staged_split_with_index_observation(
+        &self,
+        workdir: &Path,
+        index: &Index,
+        ignore_case: bool,
+        file_mode: bool,
+        staged: &Changes,
+    ) -> Result<(Changes, Changes, Option<WorktreeStamps>), BridgeStatusError>;
+
+    fn effective_ignore_case_for_workdir(&self, workdir: &Path) -> Result<bool, BridgeStatusError>;
+
+    fn default_core_file_mode(&self) -> bool;
+
+    async fn get_reachable_commits(
+        &self,
+        head_oid: String,
+        max_depth: Option<usize>,
+    ) -> anyhow::Result<Vec<Commit>>;
+
+    async fn run_diff_for_service(
+        &self,
+        req: BridgeDiffRequest,
+    ) -> Result<BridgeDiffOutput, BridgeDiffError>;
+
+    async fn run_diff_for_service_bounded(
+        &self,
+        req: BridgeDiffRequest,
+        snapshot: Option<BridgeBoundedDiffSnapshot>,
+    ) -> Result<BridgeDiffOutput, BridgeDiffError>;
+
+    async fn run_restore_checked(&self, req: BridgeRestoreRequest) -> anyhow::Result<()>;
+
+    fn build_rewind_plan(&self, target: &ObjectHash) -> anyhow::Result<BridgeRewindPlan>;
+
+    async fn resolve_checkpoint_input_spec(
+        &self,
+        spec: &str,
+    ) -> Result<CheckpointInputSpec, String>;
+}
+
+static BRIDGE_VCS_PORT: OnceLock<&'static dyn BridgeVcsPort> = OnceLock::new();
+
+/// Register the root-provided [`BridgeVcsPort`] implementation.
+///
+/// Idempotent: subsequent calls after the first registration are no-ops.
+#[doc(hidden)]
+pub fn register_bridge_vcs_port(port: &'static dyn BridgeVcsPort) {
+    let _ = BRIDGE_VCS_PORT.set(port);
+}
+
+/// Access the registered [`BridgeVcsPort`], or return a structured error if
+/// root `libra` has not registered the adapter yet.
+pub(crate) fn bridge_vcs_port() -> Result<&'static dyn BridgeVcsPort, String> {
+    BRIDGE_VCS_PORT
+        .get()
+        .copied()
+        .ok_or_else(|| "bridge VCS port is not registered in this process".to_string())
+}

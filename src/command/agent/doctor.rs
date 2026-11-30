@@ -9920,10 +9920,7 @@ mod tests {
         use crate::{
             internal::ai::{
                 capture::{
-                    ingress::{
-                        CaptureIngressBinding, CaptureIngressCommand, CaptureIngressOutcome,
-                        CaptureRuntimeScope,
-                    },
+                    ingress::{CaptureIngressCommand, CaptureIngressOutcome, CaptureRuntimeScope},
                     live::new_ingest_span,
                     live_pipeline::ingest_agent_traces,
                     spool::{
@@ -9976,19 +9973,15 @@ mod tests {
                 "cwd": worktree,
             }))
             .expect("serialize hook payload");
-            match CaptureIngressCommand::from_payload(
+            match CaptureIngressCommand::from_payload_with_test_scope(
                 &payload,
                 verb,
                 kind,
                 claude_provider(),
                 None,
-                |_| {
-                    Ok(CaptureIngressBinding::new(
-                        worktree.clone(),
-                        [0xC3; 32],
-                        CaptureRuntimeScope::new(dot_libra.clone(), repo.path().to_path_buf()),
-                    ))
-                },
+                worktree.clone(),
+                [0xC3; 32],
+                CaptureRuntimeScope::new(dot_libra.clone(), repo.path().to_path_buf()),
             )
             .expect("lower hook payload")
             {

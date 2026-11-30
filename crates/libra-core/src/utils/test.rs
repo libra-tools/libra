@@ -412,6 +412,15 @@ fn mark_test_process_non_interactive() {
 
 /// Pure low-level repository bootstrap for `libra-core` unit tests (no CLI `init` dependency).
 pub async fn setup_with_new_libra_in(temp_path: impl AsRef<Path>) {
+    setup_with_new_libra_in_with_object_format(temp_path, git_internal::hash::HashKind::Sha1).await;
+}
+
+/// Pure low-level repository bootstrap with an explicit object format (`sha1`, `sha256`, `blake3`).
+#[doc(hidden)]
+pub async fn setup_with_new_libra_in_with_object_format(
+    temp_path: impl AsRef<Path>,
+    object_format: git_internal::hash::HashKind,
+) {
     setup_clean_testing_env_in(temp_path.as_ref());
     let repo_dir = temp_path.as_ref();
     let root_dir = repo_dir.join(util::ROOT_DIR);
@@ -452,6 +461,7 @@ pub async fn setup_with_new_libra_in(temp_path: impl AsRef<Path>) {
         ("core.ignorecase", ignorecase_text),
     ];
     let repo_id = uuid::Uuid::new_v4().to_string();
+    let object_format_str = crate::internal::object_format::as_str(object_format);
 
     let target_backend = crate::storage::runtime::select_init_backend(&root_dir)
         .expect("select storage backend for test repo");
@@ -471,9 +481,14 @@ pub async fn setup_with_new_libra_in(temp_path: impl AsRef<Path>) {
                         .await
                         .expect("seed core config");
                 }
-                ConfigKv::set_with_store(&*config_store, "core.objectformat", "sha1", false)
-                    .await
-                    .expect("seed objectformat");
+                ConfigKv::set_with_store(
+                    &*config_store,
+                    "core.objectformat",
+                    object_format_str,
+                    false,
+                )
+                .await
+                .expect("seed objectformat");
                 ConfigKv::set_with_store(&*config_store, "core.initrefformat", "files", false)
                     .await
                     .expect("seed initrefformat");
@@ -510,7 +525,7 @@ pub async fn setup_with_new_libra_in(temp_path: impl AsRef<Path>) {
                     .await
                     .expect("seed core config");
             }
-            ConfigKv::set_with_conn(&conn, "core.objectformat", "sha1", false)
+            ConfigKv::set_with_conn(&conn, "core.objectformat", object_format_str, false)
                 .await
                 .expect("seed objectformat");
             ConfigKv::set_with_conn(&conn, "core.initrefformat", "files", false)

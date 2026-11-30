@@ -201,6 +201,8 @@ fn agent_doc_keeps_claudecode_marked_removed_not_active() {
     for removed_path in [
         "src/internal/ai/claudecode",
         "src/internal/ai/claudecode.rs",
+        "crates/libra-ai/src/claudecode",
+        "crates/libra-ai/src/claudecode.rs",
     ] {
         let removed_provider = Path::new(env!("CARGO_MANIFEST_DIR")).join(removed_path);
         assert!(

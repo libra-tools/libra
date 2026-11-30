@@ -1027,7 +1027,10 @@ fn test_shortlog_merges_and_no_merges() {
 
     // --merges keeps only the merge commit.
     let m = body(&["shortlog", "--merges"]);
-    assert!(m.contains("Merge feat"), "--merges shows the merge: {m:?}");
+    assert!(
+        m.contains("Merge branch 'feat'"),
+        "--merges shows the merge: {m:?}"
+    );
     assert!(
         !m.contains("main-c2"),
         "--merges excludes a non-merge: {m:?}"
@@ -1036,7 +1039,7 @@ fn test_shortlog_merges_and_no_merges() {
     // --no-merges drops the merge commit.
     let nm = body(&["shortlog", "--no-merges"]);
     assert!(
-        !nm.contains("Merge feat"),
+        !nm.contains("Merge branch 'feat'"),
         "--no-merges drops the merge: {nm:?}"
     );
     assert!(

@@ -331,56 +331,56 @@ pub const CODE_AGENT_TABLE_OWNERSHIP: &[(&str, ConfigOwner)] = &[
 /// missing here.
 pub const CODE_AGENT_PROCESS_CACHES: &[ProcessCacheSurface] = &[
     ProcessCacheSurface {
-        source_path: "src/internal/ai/capture/drain.rs",
+        source_path: "crates/libra-ai/src/capture/drain.rs",
         static_name: "SPOOL_READS",
         discipline: "test-only record of (storage, ready file) consumer reads keyed by spool root; \
                      compiled only under cfg(test) and holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/capture/spool.rs",
+        source_path: "crates/libra-ai/src/capture/spool.rs",
         static_name: "FAIL_BEFORE_RENAME",
         discipline: "test-only fault list keyed by spool root; compiled only under cfg(test)",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/capture/spool.rs",
+        source_path: "crates/libra-ai/src/capture/spool.rs",
         static_name: "PAUSE_AFTER_TMP",
         discipline: "test-only fault list keyed by spool root; compiled only under cfg(test)",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/capture/ingress.rs",
+        source_path: "crates/libra-ai/src/capture/ingress.rs",
         static_name: "COUNTS",
         discipline: "process-local MessageDisplay admission counters keyed by provider session id; \
                      bounds only transient hook batches and carries no persisted repository authority",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/history.rs",
+        source_path: "crates/libra-ai/src/history.rs",
         static_name: "CLEANUP_HELPER_REAPER",
         discipline: "process-lifetime reaper thread handle; holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/mcp_server/exec.rs",
+        source_path: "crates/libra-ai/src/mcp_server/exec.rs",
         static_name: "SLOTS",
         discipline: "process-local count of free MCP read-worker slots; holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/authorized_read.rs",
+        source_path: "crates/libra-ai/src/authorized_read.rs",
         static_name: "RUNNING_LIBRA_PROGRAM",
         discipline: "process-lifetime executable path registered only by Libra's main entrypoint; \
                      identifies the fixed-argument authorized-read helper and holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/observed_agents/redaction.rs",
+        source_path: "crates/libra-ai/src/observed_agents/redaction.rs",
         static_name: "DEFAULT_RULES",
         discipline: "compiled built-in redaction rule set; input-independent constant",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/session/jsonl.rs",
+        source_path: "crates/libra-ai/src/session/jsonl.rs",
         static_name: "CURRENT_PROCESS_OWNER_IDENTITY",
         discipline: "process-lifetime own pid/starttime/boot_id identity for the session \
                      writer-lease liveness probe; holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs.rs",
         static_name: "BRIDGE_LIVE_REVIEW_RUNS",
         discipline: "not a cache: the live-run registry `libra agent bridge --stdio` uses to \
                      cancel and drain the review runs it started when the stdio loop ends \
@@ -388,119 +388,119 @@ pub const CODE_AGENT_PROCESS_CACHES: &[ProcessCacheSurface] = &[
                      process's own runs, and is emptied by the shutdown drain",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "WRITE_GATE",
         discipline: "process-local async mutex serializing this process's fenced VCS \
                      writes so a fence check and its index/commit write cannot interleave \
                      with another bridge write; holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "FENCE_OBSERVATION_REWRITE",
         discipline: "test-only fault list keyed by the worktree path a status observation \
                      rewrites; compiled only under the test-bridge-hooks feature and holds \
                      no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "FENCE_RECHECK_REWRITE",
         discipline: "test-only fault list keyed by the worktree path a fenced write rewrites \
                      between its two fence checks; compiled only under the test-bridge-hooks \
                      feature and holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "STAGE_REWRITE",
         discipline: "test-only fault list keyed by the worktree path a stage preparation \
                      rewrites; compiled only under the test-bridge-hooks feature and holds no \
                      repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "MODE_CHMOD_BETWEEN_READS",
         discipline: "test-only fault list keyed by the worktree path whose mode a stage \
                      preparation changes between two reads; compiled only under the \
                      test-bridge-hooks feature and holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "MODE_STAT_REWRITE",
         discipline: "test-only fault list keyed by the worktree path whose mode a stage \
                      preparation changes while it stats the file; compiled only under the \
                      test-bridge-hooks feature and holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "BREAK_SECOND_STAGE",
         discipline: "test-only fault list keyed by the worktree path whose second staging pass \
                      is interrupted; compiled only under the test-bridge-hooks feature and \
                      holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "BREAK_AT_PUBLISH",
         discipline: "test-only fault list keyed by the worktree path whose publication is \
                      interrupted; compiled only under the test-bridge-hooks feature and holds \
                      no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "BREAK_ON_FIRST_PUBLISH",
         discipline: "test-only fault list keyed by the worktree path whose first publication is \
                      interrupted; compiled only under the test-bridge-hooks feature and holds \
                      no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "PUBLISH_REWRITE",
         discipline: "test-only fault list keyed by the worktree path a publication rewrites; \
                      compiled only under the test-bridge-hooks feature and holds no repository \
                      state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "PUBLISH_REMOVE",
         discipline: "test-only fault list keyed by the worktree path a publication removes; \
                      compiled only under the test-bridge-hooks feature and holds no repository \
                      state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "PRE_PUBLISH_REWRITE",
         discipline: "test-only fault list keyed by the worktree path a write rewrites just \
                      before it publishes the index; compiled only under the test-bridge-hooks \
                      feature and holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "INDEX_OBSERVATION_REWRITE",
         discipline: "test-only fault list keyed by the prepared index a status observation \
                      installs; compiled only under the test-bridge-hooks feature and holds \
                      no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "STAGE_CONFIRMED_REWRITE",
         discipline: "test-only fault list keyed by the worktree path a stage preparation changes \
                      after it confirmed the path; compiled only under the test-bridge-hooks \
                      feature and holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/vcs_write.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_write.rs",
         static_name: "STAGE_CAPTURE_REWRITE",
         discipline: "test-only fault list keyed by the worktree path a stage preparation rewrites \
                      before its plan is captured; compiled only under the test-bridge-hooks \
                      feature and holds no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/mutations.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/mutations.rs",
         static_name: "PAUSE_BEFORE_CLAIM",
         discipline: "test-only pause gate that stops the next VCS write before it claims its \
                      operation; compiled only under the test-bridge-hooks feature and holds \
                      no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/agent_bridge/mutations.rs",
+        source_path: "crates/libra-ai/src/agent_bridge/mutations.rs",
         static_name: "PAUSE_BEFORE_RECONCILIATION",
         discipline: "test-only pause gate that stops the next replay before it reconciles its \
                      operation; compiled only under the test-bridge-hooks feature and holds \
@@ -519,14 +519,14 @@ pub const CODE_AGENT_PROCESS_CACHES: &[ProcessCacheSurface] = &[
                      ControlsReset",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/capture/spool.rs",
+        source_path: "crates/libra-ai/src/capture/spool.rs",
         static_name: "QUEUE_CONSUMER_SPAWNS",
         discipline: "test-only detached queue-consumer spawn log keyed by canonical storage path; \
                      compiled only under #[cfg(all(test, feature = \"storage-queue\"))] and holds \
                      no repository state",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/capture/test_support.rs",
+        source_path: "crates/libra-ai/src/capture/test_support.rs",
         static_name: "DELETE_RESERVED_SESSIONS",
         discipline: "test-only capture reservation-erase fault control; keyed by full session id and \
                      consumed by the matching in-process capture test",
@@ -538,34 +538,40 @@ pub const CODE_AGENT_PROCESS_CACHES: &[ProcessCacheSurface] = &[
                      or restored by its test guard",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/observed_agents/builtin/stable_promoted.rs",
+        source_path: "crates/libra-ai/src/observed_agents/builtin/stable_promoted.rs",
         static_name: "PAUSE",
         discipline: "test-only observed-agent discovery rendezvous; process-local and consumed \
                      or restored by its test guard",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/observed_agents/transcript_source.rs",
+        source_path: "crates/libra-ai/src/observed_agents/transcript_source.rs",
         static_name: "PAUSE",
         discipline: "test-only secure transcript-open rendezvous; process-local and consumed \
                      or restored by its test guard",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/capture/checkpoint.rs",
+        source_path: "crates/libra-ai/src/capture/checkpoint.rs",
         static_name: "PRE_REGISTRATION_PAUSE",
         discipline: "test-only pre-registration checkpoint rendezvous; process-local and \
                      consumed by the scoped pause guard",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/capture/checkpoint.rs",
+        source_path: "crates/libra-ai/src/capture/checkpoint.rs",
         static_name: "REGISTRATION_PAUSE",
         discipline: "test-only checkpoint-registration rendezvous; process-local and \
                      consumed by the scoped pause guard",
     },
     ProcessCacheSurface {
-        source_path: "src/internal/ai/subagent_content.rs",
+        source_path: "crates/libra-ai/src/subagent_content.rs",
         static_name: "TEST_SUBAGENT_FINAL_APPEND_DEADLINE",
         discipline: "test-only task-local observation mutex for the final subagent history append deadline; \
                      scoped to one regression test and holds no repository state",
+    },
+    ProcessCacheSurface {
+        source_path: "crates/libra-ai/src/agent_bridge/vcs_port.rs",
+        static_name: "BRIDGE_VCS_PORT",
+        discipline: "process-wide OnceLock holding the root-registered BridgeVcsPort trait object \
+                     (stateless dispatch table; holds no repository or user state)",
     },
 ];
 
@@ -675,7 +681,7 @@ mod tests {
     /// its config reads died with it). `src/main.rs` owns private helper test
     /// controls and must remain in the cache inventory scan.
     const SCANNED_NAMESPACES: &[&str] = &[
-        "src/internal/ai",
+        "crates/libra-ai/src",
         "src/command/agent",
         "src/command/automation.rs",
         "src/main.rs",
@@ -1028,7 +1034,7 @@ mod tests {
         // or broken scan must fail here, not silently pass the inventory.
         assert!(
             statics.contains(&ProcessCacheKey::new(
-                "src/internal/ai/history.rs",
+                "crates/libra-ai/src/history.rs",
                 "CLEANUP_HELPER_REAPER",
             )),
             "static scanner self-check failed: the known CLEANUP_HELPER_REAPER \
@@ -1076,11 +1082,11 @@ mod tests {
             ("src/command/agent/import.rs", "CONTROLS"),
             ("src/command/agent/doctor.rs", "PAUSE"),
             (
-                "src/internal/ai/observed_agents/builtin/stable_promoted.rs",
+                "crates/libra-ai/src/observed_agents/builtin/stable_promoted.rs",
                 "PAUSE",
             ),
             (
-                "src/internal/ai/observed_agents/transcript_source.rs",
+                "crates/libra-ai/src/observed_agents/transcript_source.rs",
                 "PAUSE",
             ),
         ];

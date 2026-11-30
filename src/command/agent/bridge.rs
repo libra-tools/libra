@@ -60,6 +60,7 @@ impl IngressBridgeHandler {
     /// Build a handler over a trusted scope. The caller (the command or a
     /// test) supplies the repository context; the request body never does.
     pub fn new(ctx: BridgeContext) -> Self {
+        super::bridge_adapter::ensure_bridge_vcs_port_registered();
         Self { ctx }
     }
 }
@@ -123,6 +124,7 @@ pub struct RedbIngressBridgeHandler {
 impl RedbIngressBridgeHandler {
     /// Build a store-backed handler over a trusted repository scope.
     pub fn new(ctx: StoreBridgeContext) -> Self {
+        super::bridge_adapter::ensure_bridge_vcs_port_registered();
         Self { ctx }
     }
 }
@@ -165,6 +167,7 @@ impl BridgeHandler for RedbIngressBridgeHandler {
 /// Returns a CLI error only on a fatal I/O failure; protocol-level failures
 /// are answered as JSON-RPC error frames (ER-LB-09).
 pub async fn execute_safe(args: BridgeArgs, _output: &OutputConfig) -> CliResult<()> {
+    super::bridge_adapter::ensure_bridge_vcs_port_registered();
     if !args.stdio {
         return Err(CliError::command_usage(
             "libra agent bridge requires --stdio (the bridge has no other transport)",

@@ -1,0 +1,60 @@
+[package]
+name = "libra-gui"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+publish = false
+
+[features]
+default = ["storage-sqlite"]
+storage-sqlite = ["libra-core/storage-sqlite", "libra-ai/storage-sqlite"]
+storage-redb = [
+    "storage-queue",
+    "dep:redb",
+    "libra-core/storage-redb",
+    "libra-ai/storage-redb",
+]
+storage-queue = ["libra-core/storage-queue", "libra-ai/storage-queue"]
+
+[dependencies]
+libra-model = { path = "../libra-model" }
+libra-core = { path = "../libra-core", default-features = false }
+libra-ai = { path = "../libra-ai", default-features = false }
+anyhow = "1.0.102"
+chrono = { version = "0.4.44", features = ["serde"] }
+ely-gpui-component = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components", rev = "dd727f4dc3ff26c5aa0b233ac23cac7b5f41d6f6" }
+git-internal = "=0.10.4"
+gpui = { package = "gpui-pre", version = "=0.3.10" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features = [
+    "font-kit",
+    "wayland",
+    "x11",
+] }
+redb = { version = "5.0.0", optional = true }
+sea-orm = { version = "2.0.0", features = [
+    "sqlx-sqlite",
+    "runtime-tokio-rustls",
+    "macros",
+] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.149", features = ["raw_value"] }
+tokio = { version = "1.52.1", features = [
+    "io-std",
+    "io-util",
+    "net",
+    "rt-multi-thread",
+    "rt",
+    "macros",
+    "process",
+    "signal",
+    "sync",
+    "time",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+libra-core = { path = "../libra-core", default-features = false, features = ["test-support"] }
+serial_test = { version = "3.4.0", default-features = false, features = ["async"] }
+tempfile = "3.27.0"

@@ -872,7 +872,8 @@ fn grok_hook_does_not_spawn_grok() {
             }
         }
     }
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/internal/ai/hooks/providers/grok");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/libra-ai/src/hooks/providers/grok");
     for name in ["mod.rs", "parser.rs", "session_files.rs", "settings.rs"] {
         let text = fs::read_to_string(source.join(name)).expect("source");
         assert!(
