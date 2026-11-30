@@ -42,7 +42,7 @@ body, and series metadata.
 | `-1` | `-1` | Generate only the named commit, or `HEAD` when no revision is given | false |
 | `--root` | | Include the root commit and all reachable non-merge ancestors | false |
 | `--output-directory <DIR>` | `-o` | Write patch files into `DIR` | current directory |
-| `--stdout` | | Print all patches to stdout | false |
+| `--stdout` | | Print all patches to stdout. Cannot be combined with `-o`/`--output-directory` (either order is `LBR-CLI-002`); emits no `<stdout>` or other progress on stderr | false |
 | `--numbered` | `-n` | Add the `[PATCH n/m]` counter to commit patch Subject lines | auto (multi-patch or cover letter) |
 | `--no-numbered` | `-N` | Do not add `[PATCH n/m]` counters to commit patch or cover-letter Subject lines | off |
 | `--rfc[=<text>]` | | Prefix the subject with `RFC` (`[RFC PATCH]`); with a value, that text is used instead (`--rfc=WIP` → `[WIP PATCH]`). A value starting with `-` is moved after the subject prefix (`--rfc=-(WIP)` → `[PATCH (WIP)]`), and an empty value adds no marker. Repeated `--rfc` options use the last value. The value must be attached with `=` so a revision argument is never swallowed | off |

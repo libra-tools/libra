@@ -556,6 +556,13 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
         );
     }
 
+    if args.stdout && args.output_directory.is_some() {
+        return Err(CliError::fatal(
+            "options '--stdout' and '--output-directory' cannot be used together",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+
     // Check CLI-only conflicts before config fills subject_prefix. A configured
     // prefix is harmless under -k; an explicit (even empty) CLI prefix is not.
     if args.keep_subject {

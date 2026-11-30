@@ -28,7 +28,7 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `-1` | `-1` | 只生成指定 commit；未给 revision 时生成 `HEAD` | false |
 | `--root` | | 包含 root commit 和所有可达的非 merge ancestors | false |
 | `--output-directory <DIR>` | `-o` | 将 patch 文件写入 `DIR` | 当前目录 |
-| `--stdout` | | 将所有 patches 打印到 stdout | false |
+| `--stdout` | | 将所有 patches 打印到 stdout；不能与 `-o`/`--output-directory` 同用（任意顺序均 `LBR-CLI-002`），且 stderr 不输出 `<stdout>` 或其它进度 | false |
 | `--numbered` | `-n` | 在 commit patch 的 Subject 行中加入 `[PATCH n/m]` 计数 | auto（多补丁或封面信） |
 | `--no-numbered` | `-N` | 不在 commit patch 或 cover-letter 的 Subject 行中加入 `[PATCH n/m]` 计数 | 关闭 |
 | `--rfc[=<text>]` | | 在主题前缀中加入 `RFC`（`[RFC PATCH]`）；给出值时用该文本替代（`--rfc=WIP` → `[WIP PATCH]`）。以 `-` 开头的值移到主题前缀之后（`--rfc=-(WIP)` → `[PATCH (WIP)]`），空值不添加标记；重复的 `--rfc` 以最后一个为准。值必须用 `=` 紧跟，避免吞掉版本参数 | 关闭 |

@@ -9101,3 +9101,123 @@ fn fp13_cover_flag_after_no() {
         "{body}"
     );
 }
+
+// issues/529 FP-09: --stdout and -o are mutually exclusive; --stdout is silent.
+fn assert_fp09_refusal(argv: &[&str], sentinel: bool, gate: RefusalGate, message: &str) {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    if sentinel {
+        fs::create_dir_all(repo.path().join("d")).unwrap();
+        fs::write(repo.path().join("d/keep"), "keep\n").unwrap();
+    }
+    let before = matches!(gate, RefusalGate::Files).then(|| format_patch_snapshot(repo.path()));
+    let mut args = argv.to_vec();
+    match gate {
+        RefusalGate::Json => args.push("--json"),
+        RefusalGate::Machine => args.push("--machine"),
+        _ => {}
+    }
+    let output = run_libra_command(&args, repo.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match gate {
+        RefusalGate::Message => assert_eq!(
+            stderr.lines().next(),
+            Some(format!("fatal: {message}").as_str())
+        ),
+        RefusalGate::Code => assert_eq!(stderr.lines().nth(1), Some("Error-Code: LBR-CLI-002")),
+        RefusalGate::Exit => assert_eq!(output.status.code(), Some(129), "{stderr}"),
+        RefusalGate::Stdout => assert!(output.stdout.is_empty()),
+        RefusalGate::Files => {
+            let before = before.expect("snapshot");
+            let after = format_patch_snapshot(repo.path());
+            let changed: std::collections::BTreeSet<_> = before
+                .keys()
+                .chain(after.keys())
+                .filter(|path| before.get(*path) != after.get(*path))
+                .collect();
+            assert!(changed.is_empty(), "refusal changed paths: {changed:?}");
+        }
+        RefusalGate::Json | RefusalGate::Machine => {
+            if matches!(gate, RefusalGate::Machine) {
+                assert_eq!(stderr.lines().count(), 1);
+            }
+            let actual: serde_json::Value =
+                serde_json::from_slice(&output.stderr).expect("structured error");
+            assert_eq!(
+                actual,
+                serde_json::json!({
+                    "ok": false, "error_code": "LBR-CLI-002", "category": "cli",
+                    "exit_code": 129, "severity": "fatal", "message": message,
+                })
+            );
+        }
+    }
+}
+
+macro_rules! fp09_refusal_gates {
+    ($sentinel:expr, $args:expr, $message:expr; $($name:ident => $gate:ident),+ $(,)?) => {
+        $(
+            #[test]
+            #[allow(non_snake_case)]
+            fn $name() {
+                assert_fp09_refusal($args, $sentinel, RefusalGate::$gate, $message);
+            }
+        )+
+    };
+}
+
+fp09_refusal_gates!(
+    false,
+    &["format-patch", "--stdout", "-o", "d", "-1"],
+    "options '--stdout' and '--output-directory' cannot be used together";
+    fp09_stdout_then_dir_absent__msg => Message,
+    fp09_stdout_then_dir_absent__code => Code,
+    fp09_stdout_then_dir_absent__exit => Exit,
+    fp09_stdout_then_dir_absent__stdout => Stdout,
+    fp09_stdout_then_dir_absent__fs => Files,
+    fp09_stdout_then_dir_absent__json => Json,
+    fp09_stdout_then_dir_absent__machine => Machine,
+);
+fp09_refusal_gates!(
+    true,
+    &["format-patch", "--stdout", "-o", "d", "-1"],
+    "options '--stdout' and '--output-directory' cannot be used together";
+    fp09_stdout_then_dir_sentinel__msg => Message,
+    fp09_stdout_then_dir_sentinel__code => Code,
+    fp09_stdout_then_dir_sentinel__exit => Exit,
+    fp09_stdout_then_dir_sentinel__stdout => Stdout,
+    fp09_stdout_then_dir_sentinel__fs => Files,
+    fp09_stdout_then_dir_sentinel__json => Json,
+    fp09_stdout_then_dir_sentinel__machine => Machine,
+);
+fp09_refusal_gates!(
+    false,
+    &["format-patch", "-o", "d", "--stdout", "-1"],
+    "options '--stdout' and '--output-directory' cannot be used together";
+    fp09_dir_then_stdout_absent__msg => Message,
+    fp09_dir_then_stdout_absent__code => Code,
+    fp09_dir_then_stdout_absent__exit => Exit,
+    fp09_dir_then_stdout_absent__stdout => Stdout,
+    fp09_dir_then_stdout_absent__fs => Files,
+    fp09_dir_then_stdout_absent__json => Json,
+    fp09_dir_then_stdout_absent__machine => Machine,
+);
+fp09_refusal_gates!(
+    true,
+    &["format-patch", "-o", "d", "--stdout", "-1"],
+    "options '--stdout' and '--output-directory' cannot be used together";
+    fp09_dir_then_stdout_sentinel__msg => Message,
+    fp09_dir_then_stdout_sentinel__code => Code,
+    fp09_dir_then_stdout_sentinel__exit => Exit,
+    fp09_dir_then_stdout_sentinel__stdout => Stdout,
+    fp09_dir_then_stdout_sentinel__fs => Files,
+    fp09_dir_then_stdout_sentinel__json => Json,
+    fp09_dir_then_stdout_sentinel__machine => Machine,
+);
+
+#[test]
+fn fp09_stdout_stderr_empty() {
+    let repo = repo_with_patch_subjects(&["3", "4", "rename"]);
+    let out = run_libra_command(&["format-patch", "--stdout", "-1"], repo.path());
+    assert_cli_success(&out, "--stdout");
+    assert!(out.stderr.is_empty(), "stderr: {:?}", out.stderr);
+}
