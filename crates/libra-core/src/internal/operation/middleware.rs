@@ -1049,6 +1049,9 @@ async fn hold_test_operation_claim() {
     else {
         return;
     };
+    if let Some(ready) = std::env::var_os("LIBRA_TEST_HOLD_CLAIM_READY_PATH") {
+        let _ = std::fs::write(ready, std::process::id().to_string());
+    }
     if !milliseconds.is_zero() {
         tokio::time::sleep(milliseconds).await;
     }

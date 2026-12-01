@@ -2661,6 +2661,73 @@ fn test_add_batch_with_stale_lock_files() {
     );
 }
 
+/// Concurrent index writers are mutually exclusive and the loser reports a
+/// retryable conflict instead of the generic internal-invariant code.
+#[test]
+fn concurrent_add_reports_retryable_scope_lease_conflict() {
+    let repo = tempdir().unwrap();
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    fs::write(
+        p.join("concurrent-a.txt"),
+        "a
+",
+    )
+    .unwrap();
+    fs::write(
+        p.join("concurrent-b.txt"),
+        "b
+",
+    )
+    .unwrap();
+
+    let ready = p.join("operation-lease-ready");
+    let ready_text = ready.to_string_lossy().into_owned();
+    let holder = spawn_libra_command_with_env(
+        &["add", "concurrent-a.txt"],
+        p,
+        &[
+            ("LIBRA_TEST_HOLD_CLAIM_MS", "3000"),
+            ("LIBRA_TEST_HOLD_CLAIM_READY_PATH", &ready_text),
+        ],
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first writer never acquired the operation lease"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let contender = run_libra_command(&["add", "concurrent-b.txt"], p);
+    let holder = holder
+        .wait_with_output()
+        .expect("wait for the first index writer");
+
+    assert_cli_success(&holder, "first concurrent add");
+    assert!(
+        !contender.status.success(),
+        "the second concurrent add must be rejected"
+    );
+    let stderr = String::from_utf8_lossy(&contender.stderr);
+    assert!(stderr.contains("Error-Code: LBR-CONFLICT-002"), "{stderr}");
+    assert!(stderr.contains("operation-v2.lock"), "{stderr}");
+    assert!(stderr.contains("wait for the other operation"), "{stderr}");
+    assert!(!stderr.contains("LBR-INTERNAL-001"), "{stderr}");
+
+    let staged = run_libra_command(&["diff", "--cached", "--name-only"], p);
+    assert_cli_success(&staged, "read the final staged snapshot");
+    assert_eq!(
+        String::from_utf8_lossy(&staged.stdout).trim(),
+        "concurrent-a.txt"
+    );
+    let status = run_libra_command(&["status", "--short"], p);
+    assert_cli_success(&status, "read the final worktree status");
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(status.contains("?? concurrent-b.txt"), "{status}");
+}
+
 /// M-DIAG D1 (R2' shape): when another live process holds the generation
 /// lock, `add` times out with a diagnostic that names the holder (pid and
 /// purpose) and explains that lock files must not be deleted.
