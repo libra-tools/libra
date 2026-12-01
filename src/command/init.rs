@@ -147,6 +147,43 @@ pub enum InitError {
     Database(#[from] DbErr),
 }
 
+impl InitError {
+    fn stable_code(&self) -> StableErrorCode {
+        match self {
+            Self::ConversionRetryRefused { code, .. } => *code,
+            Self::InvalidArgument { .. } | Self::ConvertObjectFormatForbidden { .. } => {
+                StableErrorCode::CliInvalidArguments
+            }
+            Self::ConfigRead { .. }
+            | Self::SourcePathNotFound { .. }
+            | Self::TemplateNotFound { .. }
+            | Self::InvalidUtf8Path { .. } => StableErrorCode::IoReadFailed,
+            Self::InvalidGitRepository { .. } => StableErrorCode::CliInvalidTarget,
+            Self::ConversionFailed { .. } | Self::ReinitObjectFormatMismatch { .. } => {
+                StableErrorCode::RepoStateInvalid
+            }
+            Self::StoragePathNotDirectory { .. } | Self::UnknownObjectFormat { .. } => {
+                StableErrorCode::RepoCorrupt
+            }
+            Self::VaultInitializationFailed { .. } | Self::Database(_) => {
+                StableErrorCode::InternalInvariant
+            }
+            Self::IgnoreFile(error) => {
+                if error.is_write() {
+                    StableErrorCode::IoWriteFailed
+                } else {
+                    StableErrorCode::IoReadFailed
+                }
+            }
+            Self::Io(error) => match error.kind() {
+                io::ErrorKind::InvalidInput => StableErrorCode::CliInvalidArguments,
+                io::ErrorKind::NotADirectory => StableErrorCode::RepoCorrupt,
+                _ => StableErrorCode::IoReadFailed,
+            },
+        }
+    }
+}
+
 impl From<InitError> for CliError {
     fn from(error: InitError) -> Self {
         match error {
@@ -638,6 +675,43 @@ async fn resolve_initial_branch_name(
     }
 }
 
+static PREFLIGHT_MOVED_ASIDE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
+> = std::sync::OnceLock::new();
+
+fn record_preflight_aside(root_dir: &Path, aside: PathBuf) {
+    let map = PREFLIGHT_MOVED_ASIDE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(root_dir.to_path_buf(), aside);
+    }
+}
+
+fn take_preflight_aside(root_dir: &Path) -> Option<PathBuf> {
+    let map = PREFLIGHT_MOVED_ASIDE.get()?;
+    map.lock().ok().and_then(|mut guard| guard.remove(root_dir))
+}
+
+fn refuse_bare_symlink_conversion_marker(
+    current_dir: &Path,
+    repo_directory: &str,
+    bare: bool,
+) -> Result<(), InitError> {
+    if !bare {
+        return Ok(());
+    }
+    let raw_target = resolve_cli_path(current_dir, repo_directory);
+    if fs::symlink_metadata(&raw_target).is_ok_and(|meta| meta.file_type().is_symlink())
+        && init_conversion::read_marker(&raw_target).is_some()
+    {
+        return Err(InitError::ConversionRetryRefused {
+            code: StableErrorCode::RepoStateInvalid,
+            message: init_conversion::MarkerError::Symlink.message(&raw_target),
+            hint: init_conversion::manual_recovery_hint(&raw_target),
+        });
+    }
+    Ok(())
+}
+
 /// Resolve the conversion retry BEFORE the central operation boundary runs.
 ///
 /// A half-converted repository has no `libra.repoid`, so the operation-log
@@ -650,6 +724,7 @@ pub fn preflight_conversion_retry(args: &InitArgs) -> Result<Option<PathBuf>, In
         return Ok(None);
     };
     let current_dir = cur_dir();
+    refuse_bare_symlink_conversion_marker(&current_dir, &args.repo_directory, args.bare)?;
     let target_dir = resolve_init_target(&current_dir, &args.repo_directory)?;
     let root_dir = storage_root(&target_dir, args.bare);
     if init_conversion::read_marker(&root_dir).is_none() {
@@ -661,14 +736,16 @@ pub fn preflight_conversion_retry(args: &InitArgs) -> Result<Option<PathBuf>, In
     let canonical_source = convert::resolve_git_source_dir(&source)?;
     match init_conversion::decide_retry(&root_dir, &canonical_source) {
         init_conversion::RetryDecision::Proceed => Ok(None),
-        init_conversion::RetryDecision::MoveAside(aside) => init_conversion::move_aside(&root_dir)
-            .map_err(|error| {
+        init_conversion::RetryDecision::MoveAside(aside) => {
+            let moved = init_conversion::move_aside(&root_dir).map_err(|error| {
                 InitError::Io(std::io::Error::other(format!(
                     "cannot move the interrupted conversion aside to '{}': {error}",
                     aside.display()
                 )))
-            })
-            .map(Some),
+            })?;
+            record_preflight_aside(&root_dir, moved.clone());
+            Ok(Some(moved))
+        }
         init_conversion::RetryDecision::Refuse {
             code,
             message,
@@ -804,6 +881,10 @@ async fn run_init_internal(
         ));
     }
 
+    if args.from_git_repository.is_some() {
+        refuse_bare_symlink_conversion_marker(&current_dir, &args.repo_directory, args.bare)?;
+    }
+
     // Storage path type preflight (ADR-IN-02 IN-03): a pre-existing FILE where
     // a storage directory is required must fail before the reinit check and any
     // write, with LBR-REPO-002/128 rather than a misleading "Reinitializing".
@@ -835,21 +916,21 @@ async fn run_init_internal(
         .transpose()?;
     // ADR-IG-03 item 2: a previous conversion that was hard-killed leaves a
     // marker. Decide BEFORE any write whether this run may adopt that target.
-    let mut conversion_residue: Option<PathBuf> = None;
-    if let Some(source) = from_git.as_deref() {
-        let canonical_source = convert::resolve_git_source_dir(source)?;
-        match init_conversion::decide_retry(&root_dir, &canonical_source) {
+    let mut conversion_residue: Option<PathBuf> = take_preflight_aside(&root_dir);
+    let canonical_source = if let Some(source) = from_git.as_deref() {
+        let canonical = convert::resolve_git_source_dir(source)?;
+        match init_conversion::decide_retry(&root_dir, &canonical) {
             init_conversion::RetryDecision::Proceed => {}
             init_conversion::RetryDecision::MoveAside(aside) => {
                 // Never delete the residue: it may hold user-owned data. Moving
                 // it aside makes the target retryable and reports where it went.
-                init_conversion::move_aside(&root_dir).map_err(|error| {
+                let moved = init_conversion::move_aside(&root_dir).map_err(|error| {
                     InitError::Io(std::io::Error::other(format!(
                         "cannot move the interrupted conversion aside to '{}': {error}",
                         aside.display()
                     )))
                 })?;
-                conversion_residue = Some(aside);
+                conversion_residue = Some(moved);
             }
             init_conversion::RetryDecision::Refuse {
                 code,
@@ -863,7 +944,10 @@ async fn run_init_internal(
                 });
             }
         }
-    }
+        Some(canonical)
+    } else {
+        None
+    };
     if let Some(source) = from_git.as_deref() {
         // Conversion validation must precede every target write. Keep the same
         // validation inside the converter as defense in depth for direct callers.
@@ -1002,15 +1086,48 @@ async fn run_init_internal(
             ),
         )));
     }
+    // ADR-IG-02 item 1: install `CONVERSION_IN_PROGRESS` right after the minimal
+    // `root_dir` exists and BEFORE `prepare_repository_layout` writes any file or
+    // subdirectory. If `begin` or initial recording fails, immediately clean up
+    // the newly created `root_dir` / `target_dir` so no unmarked residue remains.
+    let mut conversion_guard = match canonical_source.as_deref() {
+        Some(source_dir) => {
+            let guard = begin_conversion_guard_with_cleanup(
+                &root_dir,
+                &target_guard_path,
+                target_dir_existed,
+                root_created,
+                source_dir,
+                bare_snapshot.is_some(),
+            )?;
+            init_conversion::install_signal_rollback(root_dir.clone());
+            Some(guard)
+        }
+        None => None,
+    };
+
     if let Err(error) = prepare_repository_layout(
         &root_dir,
         &target_dir,
         template_dir.as_deref(),
         builtin_template_defaults(args.template.as_deref(), template_dir.as_deref()),
     ) {
-        // ADR-IN-03 item 6: a fresh-repo template/layout failure rolls back the
-        // storage directory this run created, restoring the pre-run snapshot.
-        if root_created {
+        // ADR-IN-03 item 6 / ADR-IG-02: a fresh-repo template/layout failure
+        // rolls back the storage directory or bare layout entries this run
+        // created, and clears any conversion marker we wrote before layout.
+        if let Some(mut guard) = conversion_guard.take() {
+            if let Some(snapshot) = bare_snapshot.as_ref() {
+                if let Err(cleanup) = rollback_bare_layout(&root_dir, snapshot) {
+                    return Err(InitError::Io(io::Error::other(format!(
+                        "failed to initialize bare repository '{}': {error}; could not clean up this run's layout: {cleanup}",
+                        root_dir.display()
+                    ))));
+                }
+                let _ = guard.finish();
+            } else {
+                let _ = guard.rollback();
+            }
+        } else if root_created {
             let _ = fs::remove_dir_all(&root_dir);
         } else if let Some(snapshot) = bare_snapshot.as_ref()
             && let Err(cleanup) = rollback_bare_layout(&root_dir, snapshot)
@@ -1023,68 +1140,52 @@ async fn run_init_internal(
         return Err(InitError::Io(error));
     }
 
-    // ADR-IG-02: the marker lands before any further target write and is
-    // removed as the final write of a successful conversion. Everything from
-    // here to the end of this function is rollback-protected: an ordinary
-    // error, and (via the listener below) SIGINT/SIGTERM, undo exactly what
-    // this run created.
-    let mut conversion_guard = match from_git.as_deref() {
-        Some(source) => {
-            let canonical_source = convert::resolve_git_source_dir(source)?;
-            let mut guard = init_conversion::ConversionGuard::begin(&root_dir, &canonical_source)
-                .map_err(|error| {
-                InitError::Io(std::io::Error::other(format!(
-                    "cannot record the Git conversion marker in '{}': {error}",
-                    root_dir.display()
-                )))
-            })?;
-            if let Some(snapshot) = bare_snapshot.as_ref() {
-                // Layout ran before the marker was installed. Record every
-                // new top-level entry and the database files that later stages
-                // may create; never record the pre-existing directory itself.
-                for (path, directory) in new_bare_layout_entries(&root_dir, snapshot)? {
-                    guard.record_created(&path, directory)?;
-                }
+    if let Some(guard) = conversion_guard.as_mut()
+        && let Some(snapshot) = bare_snapshot.as_ref()
+    {
+        // Bare conversion into a pre-existing directory: record every new
+        // top-level layout entry and the database/metadata files later stages
+        // create, without ever recording the pre-existing directory itself.
+        let record_result = (|| -> Result<(), InitError> {
+            for (path, directory) in new_bare_layout_entries(&root_dir, snapshot)? {
+                guard.record_created(&path, directory)?;
+            }
+            for name in [
+                DATABASE.to_string(),
+                format!("{DATABASE}-wal"),
+                format!("{DATABASE}-shm"),
+                format!("{DATABASE}-journal"),
+            ] {
+                guard.record_created(&root_dir.join(name), false)?;
+            }
+            guard.record_created(
+                &root_dir.join(crate::storage::STORAGE_FORMAT_MANIFEST_FILE),
+                false,
+            )?;
+            guard.record_created(&root_dir.join(crate::storage::REDB_SUBDIR), true)?;
+            if is_redb_init {
+                guard.record_created(&root_dir.join(crate::storage::PRIVATE_SUBDIR), true)?;
+            }
+            if args.vault {
                 for name in [
-                    DATABASE.to_string(),
-                    format!("{DATABASE}-wal"),
-                    format!("{DATABASE}-shm"),
-                    format!("{DATABASE}-journal"),
+                    "vault.db",
+                    "vault.db-wal",
+                    "vault.db-shm",
+                    "vault.db-journal",
                 ] {
                     guard.record_created(&root_dir.join(name), false)?;
                 }
-                guard.record_created(
-                    &root_dir.join(crate::storage::STORAGE_FORMAT_MANIFEST_FILE),
-                    false,
-                )?;
-                guard.record_created(&root_dir.join(crate::storage::REDB_SUBDIR), true)?;
-                if is_redb_init {
-                    guard.record_created(&root_dir.join(crate::storage::PRIVATE_SUBDIR), true)?;
-                }
-                if args.vault {
-                    for name in [
-                        "vault.db",
-                        "vault.db-wal",
-                        "vault.db-shm",
-                        "vault.db-journal",
-                    ] {
-                        guard.record_created(&root_dir.join(name), false)?;
-                    }
-                }
-            } else if target_dir_existed && root_created {
-                guard.record_created(&root_dir, true)?;
-                let root_ignore = target_guard_path.join(".libraignore");
-                if !root_ignore.exists() {
-                    guard.record_created(&root_ignore, false)?;
-                }
-            } else if !target_dir_existed && root_created {
-                guard.record_created(&target_guard_path, true)?;
             }
-            init_conversion::install_signal_rollback(root_dir.clone());
-            Some(guard)
+            Ok(())
+        })();
+        if let Err(error) = record_result {
+            if let Some(guard) = conversion_guard.take() {
+                let _ = rollback_bare_layout(&root_dir, snapshot);
+                let _ = guard.finish();
+            }
+            return Err(error);
         }
-        None => None,
-    };
+    }
 
     // Everything below runs under the conversion guard: an ordinary error (or a
     // signal, via `install_signal_rollback`) rolls this run's target state back
@@ -1093,7 +1194,11 @@ async fn run_init_internal(
     // the connection alone can leave SQLite files open during Windows rollback.
     #[cfg(windows)]
     let mut conversion_db_for_rollback: Option<DbConn> = None;
+    let mut vault_initialized = false;
     let init_result: Result<InitOutput, InitError> = async {
+        if let Some(source_dir) = canonical_source.as_deref() {
+            run_conversion_gate(init_conversion::ConversionStage::AfterLayout, source_dir)?;
+        }
         progress.emit("Initializing database ...");
         let database_path = root_dir.join(DATABASE);
         let target_backend = crate::storage::runtime::select_init_backend(&root_dir)
@@ -1116,7 +1221,12 @@ async fn run_init_internal(
                     let _paths = crate::storage::runtime::init_redb_repository_storage(&root_dir)
                         .await
                         .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
-                    conversion_gate(init_conversion::ConversionStage::AfterDatabase)?;
+                    if let Some(source_dir) = canonical_source.as_deref() {
+                        run_conversion_gate(
+                            init_conversion::ConversionStage::AfterDatabase,
+                            source_dir,
+                        )?;
+                    }
                     let config_store =
                         crate::storage::runtime::open_repo_config_store_read_write(&root_dir)
                             .await
@@ -1160,7 +1270,12 @@ async fn run_init_internal(
                 if is_git_conversion {
                     conversion_db_for_rollback = Some(conn.clone());
                 }
-                conversion_gate(init_conversion::ConversionStage::AfterDatabase)?;
+                if let Some(source_dir) = canonical_source.as_deref() {
+                    run_conversion_gate(
+                        init_conversion::ConversionStage::AfterDatabase,
+                        source_dir,
+                    )?;
+                }
                 let repo_id = init_config(
                     &conn,
                     args.bare,
@@ -1197,7 +1312,12 @@ async fn run_init_internal(
         // call is intentionally gone so `libra init` matches Git's post-init UX.
 
         let converted_from = if let Some(source) = from_git {
-            let source_git_dir = convert::resolve_git_source_dir(&source)?;
+            let source_git_dir =
+                canonical_source
+                    .clone()
+                    .ok_or_else(|| InitError::InvalidGitRepository {
+                        path: source.clone(),
+                    })?;
             progress.emit(format!(
                 "Converting from Git repository at {} ...",
                 source_git_dir.display()
@@ -1206,8 +1326,13 @@ async fn run_init_internal(
             // worktree, so the temporary cwd switch must be active for the full
             // conversion call and must be dropped before later stages continue.
             let _guard = CurrentDirGuard::change_to(&target_guard_path)?;
-            let report = convert::convert_from_git_repository(&source, args.bare).await?;
-            conversion_gate(init_conversion::ConversionStage::AfterSetup)?;
+            let report =
+                convert::convert_from_git_repository(&source, args.bare, conversion_guard.as_mut())
+                    .await?;
+            run_conversion_gate(
+                init_conversion::ConversionStage::AfterSetup,
+                &source_git_dir,
+            )?;
             warnings.extend(report.warnings);
             Some(report.source_git_dir)
         } else {
@@ -1235,8 +1360,12 @@ async fn run_init_internal(
             // own vault files if credential or key generation fails.
             let _guard = CurrentDirGuard::change_to(&target_guard_path)?;
             init_vault_for_repo(&root_dir, &database_path).await?;
+            vault_initialized = true;
         } else {
             set_vault_signing_value(&root_dir, &database_path, false).await?;
+        }
+        if let Some(source_dir) = canonical_source.as_deref() {
+            run_conversion_gate(init_conversion::ConversionStage::AfterVault, source_dir)?;
         }
 
         set_hash_kind(
@@ -1288,6 +1417,10 @@ async fn run_init_internal(
             Ok(output)
         }
         Err(error) => {
+            if vault_initialized {
+                let _cwd = CurrentDirGuard::change_to(&target_guard_path).ok();
+                rollback_failed_vault_init(&root_dir).await;
+            }
             #[cfg(windows)]
             if let Some(conn) = conversion_db_for_rollback.take() {
                 let database_path = root_dir.join(DATABASE);
@@ -1314,7 +1447,7 @@ async fn run_init_internal(
                 };
                 if let Some(detail) = close_error {
                     return Err(InitError::ConversionRetryRefused {
-                        code: StableErrorCode::RepoStateInvalid,
+                        code: error.stable_code(),
                         message: format!(
                             "{error}; cannot close repository database '{}' before conversion rollback: {detail}",
                             database_path.display()
@@ -1332,9 +1465,9 @@ async fn run_init_internal(
                         .collect::<Vec<_>>()
                         .join("; ");
                     return Err(InitError::ConversionRetryRefused {
-                        code: StableErrorCode::RepoStateInvalid,
+                        code: error.stable_code(),
                         message: format!(
-                            "{error}; rolling back the partially converted repository failed ({detail})"
+                            "{error}; warning: rolling back the partially converted repository failed ({detail})"
                         ),
                         hint: init_conversion::manual_recovery_hint(&root_dir),
                     });
@@ -1345,13 +1478,76 @@ async fn run_init_internal(
     }
 }
 
+fn cleanup_failed_conversion_begin(
+    root_dir: &Path,
+    target_guard_path: &Path,
+    target_dir_existed: bool,
+    root_created: bool,
+) {
+    if !target_dir_existed && root_created {
+        let _ = fs::remove_dir_all(target_guard_path);
+    } else if root_created {
+        let _ = fs::remove_dir_all(root_dir);
+    }
+}
+
+fn begin_conversion_guard_with_cleanup(
+    root_dir: &Path,
+    target_guard_path: &Path,
+    target_dir_existed: bool,
+    root_created: bool,
+    canonical_source: &Path,
+    has_bare_snapshot: bool,
+) -> Result<init_conversion::ConversionGuard, InitError> {
+    let mut guard = match init_conversion::ConversionGuard::begin(root_dir, canonical_source) {
+        Ok(guard) => guard,
+        Err(error) => {
+            cleanup_failed_conversion_begin(
+                root_dir,
+                target_guard_path,
+                target_dir_existed,
+                root_created,
+            );
+            return Err(InitError::Io(std::io::Error::other(format!(
+                "cannot record the Git conversion marker in '{}': {error}",
+                root_dir.display()
+            ))));
+        }
+    };
+    if !has_bare_snapshot && root_created {
+        let recorded = if target_dir_existed {
+            guard.record_created(root_dir, true)
+        } else {
+            guard.record_created(target_guard_path, true)
+        };
+        if let Err(error) = recorded {
+            cleanup_failed_conversion_begin(
+                root_dir,
+                target_guard_path,
+                target_dir_existed,
+                root_created,
+            );
+            return Err(InitError::Io(std::io::Error::other(format!(
+                "cannot record the Git conversion marker in '{}': {error}",
+                root_dir.display()
+            ))));
+        }
+    }
+    Ok(guard)
+}
+
 /// Test-only conversion gate (ADR-IG-05). Inert unless `LIBRA_TEST=1`.
-fn conversion_gate(stage: init_conversion::ConversionStage) -> Result<(), InitError> {
+pub(crate) fn run_conversion_gate(
+    stage: init_conversion::ConversionStage,
+    source_repo: &Path,
+) -> Result<(), InitError> {
     match init_conversion::conversion_failpoint(stage) {
         init_conversion::ConversionFailpoint::Proceed => Ok(()),
-        init_conversion::ConversionFailpoint::Fail => Err(InitError::Io(std::io::Error::other(
-            format!("injected Git conversion failure at '{}'", stage.key()),
-        ))),
+        init_conversion::ConversionFailpoint::Fail => Err(InitError::ConversionFailed {
+            repo: source_repo.to_path_buf(),
+            stage: stage.key(),
+            message: format!("injected Git conversion failure at '{}'", stage.key()),
+        }),
         // Simulates a hard kill: the marker must let the next run recover.
         init_conversion::ConversionFailpoint::Abort => std::process::abort(),
         init_conversion::ConversionFailpoint::Pause => {
@@ -3278,5 +3474,84 @@ mod tests {
                 "clone must create 0400 capture-spool/{lane} tombstone"
             );
         }
+    }
+
+    #[test]
+    fn begin_conversion_guard_failure_cleans_up_new_root_and_preserves_existing_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("existing");
+        std::fs::create_dir_all(&target).expect("mkdir target");
+        let keep = target.join("keep.txt");
+        std::fs::write(&keep, "keep\n").expect("write keep");
+        let root_dir = target.join(".libra");
+        std::fs::create_dir_all(&root_dir).expect("mkdir .libra");
+        let marker_collision = root_dir.join(super::init_conversion::CONVERSION_MARKER);
+        std::fs::create_dir_all(&marker_collision).expect("create colliding dir for marker");
+
+        let err = super::begin_conversion_guard_with_cleanup(
+            &root_dir,
+            &target,
+            true,
+            true,
+            std::path::Path::new("/src/.git"),
+            false,
+        );
+        assert!(err.is_err(), "begin must fail when marker path is a dir");
+        assert!(
+            !root_dir.exists(),
+            "failed begin must remove newly created .libra"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&keep).expect("keep intact"),
+            "keep\n",
+            "existing target contents must remain untouched"
+        );
+    }
+
+    #[test]
+    fn begin_conversion_guard_failure_cleans_up_new_target_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("brand-new-target");
+        let root_dir = target.join(".libra");
+        std::fs::create_dir_all(&root_dir).expect("mkdir target/.libra");
+        let marker_collision = root_dir.join(super::init_conversion::CONVERSION_MARKER);
+        std::fs::create_dir_all(&marker_collision).expect("create colliding dir for marker");
+
+        let err = super::begin_conversion_guard_with_cleanup(
+            &root_dir,
+            &target,
+            false,
+            true,
+            std::path::Path::new("/src/.git"),
+            false,
+        );
+        assert!(err.is_err(), "begin must fail when marker path is a dir");
+        assert!(
+            !target.exists(),
+            "failed begin must remove newly created target directory"
+        );
+    }
+
+    #[test]
+    fn begin_conversion_guard_failure_preserves_existing_bare_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bare = tmp.path().join("existing-bare");
+        std::fs::create_dir_all(&bare).expect("mkdir bare");
+        let keep = bare.join("keep.txt");
+        std::fs::write(&keep, "keep\n").expect("write keep");
+        let marker_collision = bare.join(super::init_conversion::CONVERSION_MARKER);
+        std::fs::create_dir_all(&marker_collision).expect("create colliding dir for marker");
+
+        let err = super::begin_conversion_guard_with_cleanup(
+            &bare,
+            &bare,
+            true,
+            false,
+            std::path::Path::new("/src/.git"),
+            true,
+        );
+        assert!(err.is_err(), "begin must fail when marker path is a dir");
+        assert!(bare.exists(), "existing bare target must not be removed");
+        assert_eq!(std::fs::read_to_string(&keep).expect("read keep"), "keep\n");
     }
 }

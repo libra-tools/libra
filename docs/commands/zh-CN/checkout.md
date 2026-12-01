@@ -328,3 +328,9 @@ unborn orphan 上的 checkout 只有在 index 与已跟踪工作树已经等于�
 `checkout -b <branch> A...B`（或右侧省略的 `A...`，以 `HEAD` 补全）以唯一最佳 merge-base 为起点；零个或多个最佳 merge-base 时以 `LBR-CLI-003` 失败，且不创建分支、不改变 HEAD。
 
 operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。
+
+## 同名 unborn orphan 重建
+
+同名 unborn orphan 使用 -f 时清空索引。当前位于 unborn 分支 `<same>` 时，`checkout -f --orphan <same>` 退出 0，通过 `write_atomic` 原子清空索引（index 为符号链接时 fail-closed 拒绝），保持 `HEAD` unborn 且分支名不变，工作树文件字节完整保留并变为未跟踪。
+
+同名 unborn orphan 不使用 -f 时清空索引。当前位于 unborn 分支 `<same>` 时，`checkout --orphan <same>` 复用同一重建路径：退出 0、原子清空索引、保持 `HEAD` unborn 与原分支名、保留工作树文件。已提交同名分支仍以 `LBR-CONFLICT-002`（退出 128）拒绝，普通新名称 `checkout --orphan <new-name>` 继续保留原索引。

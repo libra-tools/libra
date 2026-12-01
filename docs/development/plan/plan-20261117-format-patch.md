@@ -985,7 +985,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 05:07:17 UTC：`src/command/format_patch.rs` 在 `resolve_format_config` 与 `resolve_extra_and_recipient_headers` 中读取多值 `format.to`/`format.cc`（经 `sanitize_header_value` 清洗防 CRLF 注入）并按命令行实际出现顺序求值 `--to`/`--no-to`/`--cc`/`--no-cc`；`tests/command/format_patch_test.rs` 新增 `format_to_cc_and_no_to_ordering`（AC1–AC8 全对齐 Git 黄金规范头区）。双后端全过：SQLite 与 Redb 均为 `format_to_cc_and_no_to_ordering` 1/1、完整 `format_patch_test` 391/391、`compat_format_patch_mail_roundtrip` 14/14、`compat_format_patch_flag_surface` 1/1、`libra --lib` 57/57；`cargo +nightly fmt` 通过。仓库侧 EN/zh-CN/开发文档已同步；`COMPATIBILITY.md:224`、`../libra-backend` 网站页与 `plan-status.md` 交由协调者统一合入。）
 
 **Description:** 自 `FPG-04` 拆出的独立轴：读取多值 `format.to`/`format.cc` 输出 `To:`/`Cc:`，并按命令行实际出现顺序求值 `--to`/`--no-to`、`--cc`/`--no-cc`（`--no-to` 清空此前的配置与命令行地址，其后的 `--to` 仍生效；`--to=… --no-to` 不输出 `To:`）；取值经 `sanitize_header_value` 防止头注入（控制字符替换为空格并折叠连续空白；与 Git 原样输出的有意差异同 `FPG-04`，须在 `COMPATIBILITY.md:224` 与命令文档注明）。 多值读取复用 `FPG-04` 新增的级联多值 helper。 本卡命令夹具均为两补丁系列（`-2 --stdout`），#883 要求每封邮件都带这些头，映射中的规范头区比较均按「验证执行协议」第 3 项对各封补丁邮件拼接后比较。
 
@@ -1063,7 +1063,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 05:07:17 UTC：`crates/libra-core/src/internal/config.rs` 新增 `read_cascaded_config_entries_strict`（`system → global → local`、同层按行 id 保留跨键写入顺序），并补充 `cascaded_entries_strict_preserves_multi_key_write_and_layer_order` / `cascaded_entries_strict_reports_read_failure` 单测；`src/command/format_patch.rs` 统一合并 `format.headers`（不区分大小写匹配 `to: `/`cc: `）、`format.to`/`format.cc` 与命令行 `--add-header`/`--no-add-header`/`--to`/`--no-to`/`--cc`/`--no-cc`，非收件人附加头先于折叠后的 `To:`/`Cc:` 输出至每封补丁与封面信；`tests/command/format_patch_test.rs` 新增 `recipient_lists_unify_like_git`（AC1–AC8 全对齐 Git 黄金头区）。双后端全过：SQLite 与 Redb 均为 `libra-core --lib` 4/4、`recipient_lists_unify_like_git` 1/1、完整 `format_patch_test` 391/391、`compat_format_patch_mail_roundtrip` 14/14、`compat_format_patch_flag_surface` 1/1、`libra --lib` 57/57；`cargo +nightly fmt` 通过。仓库侧 EN/zh-CN/开发文档已同步；`COMPATIBILITY.md:224`、`../libra-backend` 网站页与 `plan-status.md` 交由协调者统一合入。）
 
 **Description:** 自 `FPG-37` 拆出的独立轴：按 Git 把 `format.headers` 中的 `To:`/`Cc:` 值（不区分大小写匹配 `to: `/`cc: `，`git show 6de20f6092:builtin/log.c` 第 958–975 行）、`format.to`/`format.cc`、`--add-header` 中的 `To:`/`Cc:` 与 `--to`/`--cc` 放入同一累积列表：配置侧跨键按条目出现顺序合并（在 `src/internal/config.rs` 为 `FPG-04` 的级联多值 helper 增加按多个键返回 `(键, 值)` 条目的变体，层序同 `FPG-04`，同层按写入顺序即配置表自增 id），`--no-to`/`--no-cc`/`--no-add-header` 清空对应列表（第 1649–1660、2060–2061 行）；非 `To:`/`Cc:` 附加头先于合并后的 `To:`、`Cc:` 输出（第 2166–2191 行）；封面信同样输出这些头。各值仍按其来源卡的清洗规则（与 Git 原样输出的差异见 `FPG-04`、`FPG-37`）。本卡命令夹具除 AC8 外均为两补丁系列（`-2 --stdout`）。
 

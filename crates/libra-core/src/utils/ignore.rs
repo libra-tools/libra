@@ -16,7 +16,7 @@ pub(crate) use bounded::BoundedIgnoreWalk;
 
 const LIBRAIGNORE_FILE: &str = ".libraignore";
 const GITIGNORE_FILE: &str = ".gitignore";
-const DEFAULT_LIBRAIGNORE_CONTENT: &[u8] = b"# Libra ignore file
+pub const DEFAULT_LIBRAIGNORE_CONTENT: &[u8] = b"# Libra ignore file
 # Uses gitignore-compatible patterns.
 # Add generated files and local-only paths below.
 ";
@@ -92,6 +92,15 @@ pub struct IgnoreConversionSummary {
 
 /// Copies every `.gitignore` under `source_root` to a sibling `.libraignore` under `target_root`.
 ///
+/// Kind of mutation performed on a `.libraignore` target during `.gitignore` conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IgnoreMutationKind {
+    /// A brand-new `.libraignore` file was exclusively created by this conversion.
+    Created,
+    /// A pre-existing generated default `.libraignore` stub was atomically replaced.
+    ReplacedDefaultStub,
+}
+
 /// Existing generated default `.libraignore` files are replaced; existing user-owned
 /// `.libraignore` files are preserved and reported as non-fatal warnings.
 /// Returns an [`IgnoreConversionSummary`] with the paths of newly written files and any warnings.
@@ -99,8 +108,24 @@ pub fn convert_gitignore_files_to_libraignore(
     source_root: &Path,
     target_root: &Path,
 ) -> Result<IgnoreConversionSummary, IgnoreFileError> {
+    convert_gitignore_files_to_libraignore_with_hook(source_root, target_root, |_, _| Ok(()))
+}
+
+/// Like [`convert_gitignore_files_to_libraignore`], invoking `on_mutated`
+/// immediately after exclusive creation (before writing bytes) or before
+/// atomically replacing a default `.libraignore` stub, so callers can track
+/// rollback ownership cleanly without pre-recording races.
+pub fn convert_gitignore_files_to_libraignore_with_hook<F>(
+    source_root: &Path,
+    target_root: &Path,
+    mut on_mutated: F,
+) -> Result<IgnoreConversionSummary, IgnoreFileError>
+where
+    F: FnMut(&Path, IgnoreMutationKind) -> Result<(), IgnoreFileError>,
+{
     let mut converted = Vec::new();
     let mut warnings = Vec::new();
+    let mut pinned_target_root: Option<fs::File> = None;
     for entry in WalkDir::new(source_root)
         .follow_links(false)
         .into_iter()
@@ -118,8 +143,37 @@ pub fn convert_gitignore_files_to_libraignore(
                 message: error.to_string(),
             }
         })?;
-        let target = target_root.join(relative).with_file_name(LIBRAIGNORE_FILE);
-        if copy_gitignore_to_libraignore(entry.path(), &target, &mut warnings)? {
+        let target_rel = relative.with_file_name(LIBRAIGNORE_FILE);
+        let target = target_root.join(&target_rel);
+        let root_handle = match pinned_target_root.as_ref() {
+            Some(handle) => handle,
+            None => {
+                let opened = crate::utils::beneath::open_root(target_root).map_err(|source| {
+                    IgnoreFileError::CreateDirectory {
+                        path: target_root.to_path_buf(),
+                        target: target.clone(),
+                        source,
+                    }
+                })?;
+                pinned_target_root = Some(opened);
+                pinned_target_root
+                    .as_ref()
+                    .ok_or_else(|| IgnoreFileError::CreateDirectory {
+                        path: target_root.to_path_buf(),
+                        target: target.clone(),
+                        source: std::io::Error::other("failed to pin target root"),
+                    })?
+            }
+        };
+        if copy_gitignore_to_libraignore_beneath(
+            entry.path(),
+            root_handle,
+            target_root,
+            &target_rel,
+            &target,
+            &mut warnings,
+            &mut on_mutated,
+        )? {
             // Record the path relative to the target root for display purposes.
             let display_path = target
                 .strip_prefix(target_root)
@@ -134,57 +188,391 @@ pub fn convert_gitignore_files_to_libraignore(
     })
 }
 
-/// Copy one `.gitignore` to a sibling `.libraignore`.
+/// Descend from `target_root_handle` through `rel_parent` without following any
+/// symlinks, creating missing directories along the way.
+#[cfg(unix)]
+fn open_or_create_parent_dir_beneath(
+    target_root_handle: &fs::File,
+    target_root: &Path,
+    rel_parent: &Path,
+    target: &Path,
+) -> Result<fs::File, IgnoreFileError> {
+    use std::{
+        ffi::CString,
+        os::unix::{
+            ffi::OsStrExt,
+            io::{AsRawFd, FromRawFd},
+        },
+        path::Component,
+    };
+
+    let dup_fd = unsafe { libc::fcntl(target_root_handle.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(IgnoreFileError::CreateDirectory {
+            path: target_root.to_path_buf(),
+            target: target.to_path_buf(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: `dup_fd` is newly duplicated and uniquely owned here.
+    let mut cur_dir = unsafe { fs::File::from_raw_fd(dup_fd) };
+    let mut walked = target_root.to_path_buf();
+
+    for comp in rel_parent.components() {
+        let name = match comp {
+            Component::CurDir => continue,
+            Component::Normal(n) => n,
+            _ => {
+                return Err(IgnoreFileError::CreateDirectory {
+                    path: walked,
+                    target: target.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing non-relative path component during .libraignore conversion",
+                    ),
+                });
+            }
+        };
+        walked.push(name);
+        let c_name =
+            CString::new(name.as_bytes()).map_err(|_| IgnoreFileError::CreateDirectory {
+                path: walked.clone(),
+                target: target.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid path component",
+                ),
+            })?;
+        // SAFETY: `cur_dir` is a valid open directory fd; `O_NOFOLLOW | O_DIRECTORY` refuses symlinks.
+        let mut next_fd = unsafe {
+            libc::openat(
+                cur_dir.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                // SAFETY: `cur_dir` and `c_name` are valid.
+                let mk_rc = unsafe { libc::mkdirat(cur_dir.as_raw_fd(), c_name.as_ptr(), 0o777) };
+                if mk_rc != 0 {
+                    let mk_err = std::io::Error::last_os_error();
+                    if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(IgnoreFileError::CreateDirectory {
+                            path: walked,
+                            target: target.to_path_buf(),
+                            source: mk_err,
+                        });
+                    }
+                }
+                // SAFETY: reopen newly created directory with `O_NOFOLLOW | O_DIRECTORY`.
+                next_fd = unsafe {
+                    libc::openat(
+                        cur_dir.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_fd < 0 {
+                    return Err(IgnoreFileError::CreateDirectory {
+                        path: walked,
+                        target: target.to_path_buf(),
+                        source: std::io::Error::last_os_error(),
+                    });
+                }
+            } else {
+                return Err(IgnoreFileError::CreateDirectory {
+                    path: walked,
+                    target: target.to_path_buf(),
+                    source: err,
+                });
+            }
+        }
+        // SAFETY: `next_fd` was just returned by `openat` and is uniquely owned here.
+        cur_dir = unsafe { fs::File::from_raw_fd(next_fd) };
+    }
+    Ok(cur_dir)
+}
+
+#[cfg(not(unix))]
+fn ensure_parent_dir_beneath(
+    target_root_handle: &fs::File,
+    target_root: &Path,
+    rel_parent: &Path,
+    target: &Path,
+) -> Result<(), IgnoreFileError> {
+    use std::path::Component;
+    let mut walked_rel = PathBuf::new();
+    let mut walked_abs = target_root.to_path_buf();
+    for comp in rel_parent.components() {
+        let name = match comp {
+            Component::CurDir => continue,
+            Component::Normal(n) => n,
+            _ => {
+                return Err(IgnoreFileError::CreateDirectory {
+                    path: walked_abs,
+                    target: target.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing non-relative path component during .libraignore conversion",
+                    ),
+                });
+            }
+        };
+        walked_rel.push(name);
+        walked_abs.push(name);
+        match crate::utils::beneath::open_beneath(target_root_handle, &walked_rel) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&walked_abs).map_err(|source| IgnoreFileError::CreateDirectory {
+                    path: walked_abs.clone(),
+                    target: target.to_path_buf(),
+                    source,
+                })?;
+                // Re-verify the newly created directory is genuinely beneath the pinned root
+                // and not a reparse point / symlink swapped in concurrently.
+                crate::utils::beneath::open_beneath(target_root_handle, &walked_rel).map_err(
+                    |source| IgnoreFileError::CreateDirectory {
+                        path: walked_abs.clone(),
+                        target: target.to_path_buf(),
+                        source,
+                    },
+                )?;
+            }
+            Err(source) => {
+                return Err(IgnoreFileError::CreateDirectory {
+                    path: walked_abs,
+                    target: target.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copy one `.gitignore` to a sibling `.libraignore` beneath a pinned `target_root`.
 ///
-/// Returns `true` when the `.libraignore` was written (created or updated from the
-/// default stub) and `false` when an existing user-owned file was preserved.
-fn copy_gitignore_to_libraignore(
+/// Refuses symlinked ancestor directories and symlink targets (including dangling
+/// symlinks), creates absent targets exclusively without following symlinks, and
+/// invokes `on_mutated` **immediately after exclusive creation and before writing
+/// bytes** (or before atomically replacing a default stub) so rollback ownership
+/// is always recorded.
+fn copy_gitignore_to_libraignore_beneath<F>(
     source: &Path,
+    target_root_handle: &fs::File,
+    target_root: &Path,
+    target_rel: &Path,
     target: &Path,
     warnings: &mut Vec<String>,
-) -> Result<bool, IgnoreFileError> {
+    on_mutated: &mut F,
+) -> Result<bool, IgnoreFileError>
+where
+    F: FnMut(&Path, IgnoreMutationKind) -> Result<(), IgnoreFileError>,
+{
     let source_content = fs::read(source).map_err(|read_error| IgnoreFileError::Read {
         path: source.to_path_buf(),
         source: read_error,
     })?;
 
-    if !target.exists() {
-        write_libraignore(target, &source_content)?;
-        return Ok(true);
-    }
+    let rel_parent = target_rel.parent().unwrap_or_else(|| Path::new(""));
 
-    let existing = fs::read(target).map_err(|read_error| IgnoreFileError::Read {
-        path: target.to_path_buf(),
-        source: read_error,
-    })?;
-    if existing == DEFAULT_LIBRAIGNORE_CONTENT || existing == source_content {
-        if existing != source_content {
-            write_libraignore(target, &source_content)?;
+    #[cfg(unix)]
+    {
+        use std::{
+            ffi::CString,
+            io::Write,
+            os::unix::io::{AsRawFd, FromRawFd},
+        };
+        let parent_dir =
+            open_or_create_parent_dir_beneath(target_root_handle, target_root, rel_parent, target)?;
+        let c_leaf = CString::new(LIBRAIGNORE_FILE).map_err(|_| IgnoreFileError::Write {
+            path: target.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid filename"),
+        })?;
+
+        // Attempt exclusive, no-follow creation directly inside the pinned parent fd.
+        // SAFETY: `parent_dir` is a valid open directory fd and `c_leaf` is a single component.
+        let create_fd = unsafe {
+            libc::openat(
+                parent_dir.as_raw_fd(),
+                c_leaf.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o666,
+            )
+        };
+        if create_fd >= 0 {
+            // SAFETY: `create_fd` was just returned by `openat` and is uniquely owned here.
+            let mut file = unsafe { fs::File::from_raw_fd(create_fd) };
+            // Record rollback ownership IMMEDIATELY after exclusive creation, BEFORE writing bytes.
+            on_mutated(target, IgnoreMutationKind::Created)?;
+            file.write_all(&source_content)
+                .map_err(|source| IgnoreFileError::Write {
+                    path: target.to_path_buf(),
+                    source,
+                })?;
             return Ok(true);
         }
-        return Ok(false);
+        let create_err = std::io::Error::last_os_error();
+        if create_err.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(IgnoreFileError::Write {
+                path: target.to_path_buf(),
+                source: create_err,
+            });
+        }
+
+        // Target already exists: atomically verify and conditionally replace
+        // only if it is a single-link regular file whose contents still equal
+        // `DEFAULT_LIBRAIGNORE_CONTENT` at commit time under an exclusive lock.
+        let mut replace_hook_err: Option<IgnoreFileError> = None;
+        let replace_res = crate::utils::beneath::replace_regular_file_if_matches_beneath(
+            target_root_handle,
+            target_rel,
+            DEFAULT_LIBRAIGNORE_CONTENT,
+            &source_content,
+            || {
+                if source_content != DEFAULT_LIBRAIGNORE_CONTENT
+                    && let Err(err) = on_mutated(target, IgnoreMutationKind::ReplacedDefaultStub)
+                {
+                    replace_hook_err = Some(err);
+                    return Err(std::io::Error::other("ignore mutation hook failed"));
+                }
+                Ok(())
+            },
+        );
+        if let Some(err) = replace_hook_err {
+            return Err(err);
+        }
+        match replace_res {
+            Ok(None) => Ok(source_content != DEFAULT_LIBRAIGNORE_CONTENT),
+            Ok(Some(existing)) => {
+                if existing == source_content {
+                    Ok(false)
+                } else {
+                    warnings.push(format!(
+                        "kept existing .libraignore at '{}'; skipped converting '{}'",
+                        target.display(),
+                        source.display()
+                    ));
+                    Ok(false)
+                }
+            }
+            Err(source) => Err(if source.raw_os_error() == Some(libc::ELOOP) {
+                IgnoreFileError::Write {
+                    path: target.to_path_buf(),
+                    source: std::io::Error::other(format!(
+                        "refusing to read or overwrite symlink .libraignore '{}'",
+                        target.display()
+                    )),
+                }
+            } else {
+                IgnoreFileError::Read {
+                    path: target.to_path_buf(),
+                    source,
+                }
+            }),
+        }
     }
 
-    warnings.push(format!(
-        "kept existing .libraignore at '{}'; skipped converting '{}'",
-        target.display(),
-        source.display()
-    ));
-    Ok(false)
+    #[cfg(not(unix))]
+    {
+        ensure_parent_dir_beneath(target_root_handle, target_root, rel_parent, target)?;
+        let mut hook_err: Option<IgnoreFileError> = None;
+        let create_res = crate::utils::beneath::create_new_regular_file_beneath(
+            target_root_handle,
+            target_rel,
+            &source_content,
+            || {
+                if let Err(err) = on_mutated(target, IgnoreMutationKind::Created) {
+                    hook_err = Some(err);
+                    return Err(std::io::Error::other("ignore mutation hook failed"));
+                }
+                Ok(())
+            },
+        );
+        if let Some(err) = hook_err {
+            return Err(err);
+        }
+        match create_res {
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(source) => {
+                return Err(IgnoreFileError::Write {
+                    path: target.to_path_buf(),
+                    source,
+                });
+            }
+        }
+
+        // Target already exists: atomically verify content and conditionally replace
+        // only if it still equals `DEFAULT_LIBRAIGNORE_CONTENT` on the exact verified handle.
+        let mut replace_hook_err: Option<IgnoreFileError> = None;
+        let replace_res = crate::utils::beneath::replace_regular_file_if_matches_beneath(
+            target_root_handle,
+            target_rel,
+            DEFAULT_LIBRAIGNORE_CONTENT,
+            &source_content,
+            || {
+                if source_content != DEFAULT_LIBRAIGNORE_CONTENT
+                    && let Err(err) = on_mutated(target, IgnoreMutationKind::ReplacedDefaultStub)
+                {
+                    replace_hook_err = Some(err);
+                    return Err(std::io::Error::other("ignore mutation hook failed"));
+                }
+                Ok(())
+            },
+        );
+        if let Some(err) = replace_hook_err {
+            return Err(err);
+        }
+        match replace_res {
+            Ok(None) => Ok(source_content != DEFAULT_LIBRAIGNORE_CONTENT),
+            Ok(Some(existing)) => {
+                if existing == source_content {
+                    Ok(false)
+                } else {
+                    warnings.push(format!(
+                        "kept existing .libraignore at '{}'; skipped converting '{}'",
+                        target.display(),
+                        source.display()
+                    ));
+                    Ok(false)
+                }
+            }
+            Err(source) => Err(IgnoreFileError::Read {
+                path: target.to_path_buf(),
+                source,
+            }),
+        }
+    }
 }
 
-fn write_libraignore(target: &Path, content: &[u8]) -> Result<(), IgnoreFileError> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|source| IgnoreFileError::CreateDirectory {
-            path: parent.to_path_buf(),
+#[cfg(test)]
+fn create_new_libraignore_nofollow(target: &Path, content: &[u8]) -> Result<(), IgnoreFileError> {
+    let target_root = target.parent().and_then(Path::parent).unwrap_or(target);
+    let rel = target.strip_prefix(target_root).unwrap_or(target);
+    let root_handle = crate::utils::beneath::open_root(target_root).map_err(|source| {
+        IgnoreFileError::CreateDirectory {
+            path: target_root.to_path_buf(),
             target: target.to_path_buf(),
             source,
-        })?;
+        }
+    })?;
+    let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    #[cfg(unix)]
+    {
+        let _parent =
+            open_or_create_parent_dir_beneath(&root_handle, target_root, rel_parent, target)?;
+        let _ = content;
+        Ok(())
     }
-    fs::write(target, content).map_err(|source| IgnoreFileError::Write {
-        path: target.to_path_buf(),
-        source,
-    })
+    #[cfg(not(unix))]
+    {
+        ensure_parent_dir_beneath(&root_handle, target_root, rel_parent, target)?;
+        let _ = content;
+        Ok(())
+    }
 }
 
 fn should_visit_ignore_entry(path: &Path, root: &Path) -> bool {
@@ -406,7 +794,7 @@ mod tests {
         fs::write(&parent, "file").unwrap();
         let target = parent.join(".libraignore");
 
-        let error = write_libraignore(&target, b"ignored\n").unwrap_err();
+        let error = create_new_libraignore_nofollow(&target, b"ignored\n").unwrap_err();
 
         match error {
             IgnoreFileError::CreateDirectory {

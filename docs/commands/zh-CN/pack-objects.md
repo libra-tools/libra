@@ -7,20 +7,24 @@
 ## 概要
 
 ```
-libra pack-objects [--stdout] < object-ids
+libra pack-objects [--stdout] [--index-version=<version>[,<offset>]] [<base>] < object-ids
 ```
 
 ## 说明
 
+pack-objects accepts --index-version and writes a pack index
+
 `pack-objects` 从标准输入读取 object ids — 每行一个，并容忍 `libra rev-list --objects` 打印的 `<id> <path>` 形式（只使用开头 id）— 然后通过共享 pack writer 把这些对象编码成单个 pack。
 
-默认情况下，pack 写入 `.libra/objects/pack/`，并把新的 `pack-<checksum>` stem 打印到 stdout。带 `--stdout` 时，原始 pack 字节会流式写到标准输出，方便管道传给 `libra index-pack`。
+提供 `<base>`（相对或绝对前缀）时，命令写出 `<base>-<checksum>.pack` 与 `<base>-<checksum>.idx`，并向 stdout 仅打印单行 `<checksum>`。未提供 `<base>` 时，pack 写入 `.libra/objects/pack/` 并打印 `pack-<checksum>` stem。带 `--stdout` 时，原始 pack 字节会流式写到标准输出，且不创建 `.idx`，方便管道传给 `libra index-pack`。
 
 ## 选项
 
 | 选项 | 说明 |
 |------|------|
-| `--stdout` | 将原始 pack 字节写到 stdout，而不是写入 `objects/pack`。 |
+| `--stdout` | 将原始 pack 字节写到 stdout，而不是写入 `objects/pack`（不创建 `.idx`）。 |
+| `--index-version=<version>[,<offset>]` | 指定 pack 索引版本：`1`、`2` 或 `2,<offset>`（偏移量 `>= <offset>` 的条目写入 64 位偏移表；v1 同时支持 SHA-1 与 SHA-256 仓库）。 |
+| `<base>` | 输出路径前缀（写出 `<base>-<checksum>.{pack,idx}`）。 |
 
 ## 退出状态
 

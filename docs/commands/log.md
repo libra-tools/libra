@@ -32,6 +32,18 @@ still come from the stored commit object.
 
 ## Options
 
+### `-g, --walk-reflogs`
+
+log -g lists reflog entries newest first
+
+Instead of walking commit parent links, `-g` / `--walk-reflogs` walks the reflog entries of the selected ref (default `HEAD`; a bare branch name such as `B` resolves to `refs/heads/B`) from newest to oldest (`timestamp DESC`, breaking ties by `id DESC`), truncated by `-n` / `-<N>`. In custom `--format` / `--pretty` templates, `%gs` expands to the reflog subject `<action>: <message>`. In the default format, two headers are inserted immediately after the `commit <hash>` line: `Reflog: <selector>@{<n>} (<committer name> <<committer email>>)` and `Reflog message: <action>: <message>`. Combining `-g` with `--graph`, `--reverse`, a negative revision range (`A..B`, `A...B`, `^X`), `--json`, `--machine`, or `--oneline` fails closed before emitting any reflog output.
+
+```bash
+libra log -g -2
+libra log -g --format=%gs -2
+libra log -g --format=%gs -1 B
+```
+
 ### `-n, --number <N>`
 
 Limit the number of commits shown.

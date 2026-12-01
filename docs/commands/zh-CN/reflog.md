@@ -317,4 +317,10 @@ Git 将 reflog 存储为 `.git/logs/` 下的追加文本文件。这很简单，
 | `LBR-IO-001` | 无法从数据库读取 reflog 条目 |
 | `LBR-IO-002` | 无法从数据库删除 reflog 条目 |
 
+## 裸命令日志参数与 `exists` 退出状态
+
+裸命令 `libra reflog [<options>] [<ref>]` 等价于 `libra reflog show`，支持 `-n` / `--number` / `--max-count`、`-<n>`、`--date=<mode>`（将选择器渲染为 `HEAD@{<date>}`）、`--grep` / `--grep-reflog` 与 `--pretty` / `--format`（支持自定义占位符 `%gd`、`%gD`、`%gs`、`%gn`、`%ge`、`%h`、`%H`、`%s`、`%n`）。
+
+`libra reflog exists <ref>` 在存在 reflog 时以 `0` 退出且无输出，不存在时在普通/脚本模式下静默以 `1` 退出（stdout 与 stderr 均为空；`--json` 模式保持 `LBR-CLI-003` 结构化错误）。
+
 reflog oneline output has no trailing blank line.

@@ -907,33 +907,75 @@ pub(crate) async fn execute_to_output(args: RestoreArgs) -> CliResult<RestoreOut
 
 /// Read pathspecs from a file for `--pathspec-from-file`. Entries are separated
 /// by newlines, or by NUL when `--pathspec-file-nul` is set; `-` reads stdin.
-/// Empty entries are dropped (and a trailing `\r` is stripped in newline mode).
+/// In newline mode, a single trailing `\r` before `\n` is stripped and C-style
+/// quoted lines are decoded via [`crate::utils::text::decode_c_quoted`]; empty
+/// entries (including empty quoted strings `""`) are dropped, and any malformed
+/// quote fails the whole batch before any path is restored. NUL mode splits on
+/// raw NUL bytes and never unquotes entries.
 fn read_restore_pathspec_file(path: &str, nul: bool) -> Result<Vec<String>, RestoreError> {
     let raw = if path == "-" {
         use std::io::Read;
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         std::io::stdin()
-            .read_to_string(&mut buf)
+            .read_to_end(&mut buf)
             .map_err(|error| RestoreError::PathspecFileRead(error.to_string()))?;
         buf
     } else {
-        std::fs::read_to_string(path)
+        std::fs::read(path)
             .map_err(|error| RestoreError::PathspecFileRead(format!("{path}: {error}")))?
     };
 
-    let separator = if nul { '\0' } else { '\n' };
-    Ok(raw
-        .split(separator)
-        .map(|entry| {
-            if nul {
-                entry
-            } else {
-                entry.strip_suffix('\r').unwrap_or(entry)
+    parse_restore_pathspec_bytes(&raw, nul)
+}
+
+fn parse_restore_pathspec_bytes(data: &[u8], nul: bool) -> Result<Vec<String>, RestoreError> {
+    let mut pathspecs = Vec::new();
+    if nul {
+        for entry in data.split(|byte| *byte == 0) {
+            if let Some(text) = parse_restore_pathspec_entry(entry, false)? {
+                pathspecs.push(text);
             }
-        })
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_string)
-        .collect())
+        }
+    } else {
+        for raw in data.split_inclusive(|byte| *byte == b'\n') {
+            let entry = match raw.strip_suffix(b"\n") {
+                Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+                None => raw,
+            };
+            if let Some(text) = parse_restore_pathspec_entry(entry, true)? {
+                pathspecs.push(text);
+            }
+        }
+    }
+    Ok(pathspecs)
+}
+
+fn parse_restore_pathspec_entry(
+    entry: &[u8],
+    decode_quotes: bool,
+) -> Result<Option<String>, RestoreError> {
+    if entry.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(entry).map_err(|_| {
+        RestoreError::PathspecFileRead("pathspec list contains a non-UTF-8 entry".to_string())
+    })?;
+    if !decode_quotes {
+        return Ok(Some(text.to_string()));
+    }
+    match crate::utils::text::decode_c_quoted(text) {
+        Ok(Some(decoded)) => {
+            if decoded.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(decoded))
+            }
+        }
+        Ok(None) => Ok(Some(text.to_string())),
+        Err(reason) => Err(RestoreError::PathspecFileRead(format!(
+            "line is badly quoted in --pathspec-from-file: {reason}: {text}"
+        ))),
+    }
 }
 
 async fn compile_restore_pathspecs(raw: &[String]) -> Result<PathspecSet, RestoreError> {

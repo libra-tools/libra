@@ -56,6 +56,7 @@ flowchart TD
 - 副作用边界：凡是写入索引、对象库、refs/HEAD、reflog、SQLite/D1、工作树或远端的路径，都必须先完成参数校验和 dry-run/预检分支，再执行持久化，避免部分写入后静默成功。
 
 ## 实现历史
+- 2026-12-01（issues/659 I659-02，ADR-I659-02）：`render_add_output` 新增 `refresh: bool` 参数并将汇总门控收敛为 `emit_body = verbose || (!refresh && (dry_run || stdout_is_tty_for_add()))`：纯 `add --refresh`（含 no-op 与 `--dry-run`）在管道和 TTY 下均静默且成功路径 stderr 为空，仅显式 `--verbose` 输出汇总；普通（非 `--refresh`）`add` 保留 TTY 与 `--dry-run` 摘要。回归：`test_add_refresh_with_pathspec_tc0021`、`refresh_success_stderr_empty`、`refresh_tty_without_verbose_is_silent`、`refresh_verbose_prints_summary`、`refresh_noop_tty_is_silent`、`refresh_dry_run_suppressed`、`plain_dry_run_still_reports`、`plain_add_tty_summary_unchanged`。
 - 2026-12-01（issues/662 I662-01，ADR-EMPTY-01/02）：`PathspecSet` 新增 `is_plain_repo_root_positive` 与 `all_plain_repo_root_positive_or_empty`（放行解析至仓库根且不含 `:(...)` 长 magic 的正向 pathspec，如 `.`、`:/` 与子目录 `..`）；`run_add` 在首个 `.await` 前经 `util::try_get_request_paths` 捕获 `AddInvocation` 并通过 `GitStore` + `WorktreeScope::for_workdir` 做 fail-closed 的 unborn + 空索引判定（仅普通 `add` 且 `!refresh && !update && !ignore_missing && !renormalize && !sparse`、候选为空时触发），在仅含空集合或纯根正向 pathspec 且无诊断时跳过 `save_index` 直接返回 `AddOutput::empty`，排除型 `:(exclude).` 仍走既有 `save_index`。回归：`command::add::tests::*`（11 项单测）与 `add_test::i662_*`。
 - 2026-09-20（plan-20260918 SW-06）：`add` 支持 skip-worktree 稀疏条目：`--sparse` 放行更新并保留位；未指定时稀疏诊断 + exit 1；候选集在 `validate_pathspecs` 中剔除稀疏条目（`--sparse` 且工作树文件存在时纳入）。
 

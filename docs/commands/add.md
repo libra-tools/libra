@@ -134,8 +134,10 @@ adding new files or removing entries. Mutually exclusive with `-A` and `-u`.
 libra add --refresh
 ```
 
-Like Git, a successful `--refresh` prints nothing when stdout is redirected or
-piped; the `refreshed N file(s)` summary appears only on a terminal or with `-v`.
+Like Git, `add --refresh` stays silent for both pipes and terminals (including
+`--dry-run` and no-op refreshes) unless `--verbose` (`-v`) is explicitly given;
+stderr also stays empty on clean success. Plain (non-refresh) `add` keeps its
+terminal and `--dry-run` summaries.
 Ordinary staging also re-records stat data: `add <pathspec>`, `add -u`, `add -A`
 and `commit -a` refresh the stat of every matched tracked file whose content is
 unchanged, so a timestamp-only change no longer leaves `diff-files`/`diff-index`
@@ -383,10 +385,10 @@ modified, not as new files.
 
 ## Human Output
 
-When stdout is a terminal, default human mode writes the staging summary.
+When stdout is a terminal, default human mode for a plain `add` writes the staging summary.
 When stdout is redirected or piped, default mode is silent (matching Git).
-`-v` and `--dry-run` always print. `--quiet` still suppresses stdout.
-Stderr warnings are unchanged.
+`add --refresh` stays silent for both pipes and terminals (including `--dry-run`) unless `--verbose` is given; a plain `add` keeps its terminal and `--dry-run` summaries.
+`--quiet` still suppresses stdout. Stderr warnings are unchanged (and clean success leaves stderr empty).
 
 Single file:
 

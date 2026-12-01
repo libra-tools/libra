@@ -97,6 +97,11 @@ pub enum WorktreeSubcommand {
         privileged: bool,
         #[clap(long, help = "Allow other users to access the mounted worktree")]
         allow_other: bool,
+        #[clap(
+            long = "git-compat",
+            help = "Accept a filesystem PATH as the first positional argument and derive the worktree NAME from its final component"
+        )]
+        git_compat: bool,
     },
     List {
         /// Emit a stable, machine-readable porcelain format (one attribute per
@@ -482,8 +487,34 @@ fn repair_invocation_refused_without_confirmation(command: &WorktreeSubcommand) 
 ///
 /// Returns [`CliResult<()>`] so callers can decide whether to bubble up,
 /// map, or render failures.
+/// Pre-open validation hook called from `cli::command_preflight` and
+/// `worktree-fuse::execute_safe` before any repository database is opened or
+/// FUSE mount is attempted (ADR-I1049-01 / I1049-02).
+pub(crate) fn validate_add_before_open(command: &WorktreeSubcommand) -> CliResult<()> {
+    if let WorktreeSubcommand::Add {
+        name,
+        path,
+        target,
+        fuse,
+        git_compat,
+        ..
+    } = command
+    {
+        if *git_compat && *fuse {
+            return Err(
+                CliError::command_usage("`--git-compat` cannot be combined with `--fuse`")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(129),
+            );
+        }
+        legacy::resolve_add_before_open(name, path.as_deref(), target.as_deref(), *git_compat)?;
+    }
+    Ok(())
+}
+
 pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResult<()> {
     let command = args.command;
+    validate_add_before_open(&command)?;
     if !matches!(&command, WorktreeSubcommand::Umount { .. }) {
         util::require_repo().map_err(|_| CliError::repo_not_found())?;
     }
@@ -563,6 +594,7 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             from,
             privileged,
             allow_other,
+            git_compat,
         } => {
             if !fuse {
                 // --branch/--from stay FUSE-only; the canonical surface uses
@@ -579,6 +611,7 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
                             detach,
                             new_branch: create_branch,
                             force: false,
+                            git_compat,
                         },
                     },
                     output,

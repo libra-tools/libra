@@ -60,11 +60,11 @@ pub struct ReflogArgs {
     /// Bare-command form: ref to show (default `HEAD`).
     #[clap(value_name = "REF")]
     ref_name: Option<String>,
-    /// Bare-command form of `show --number`.
-    #[clap(short = 'n', long = "number")]
+    /// Bare-command form of `show --number` / `--max-count`.
+    #[clap(short = 'n', long = "number", alias = "max-count")]
     number: Option<usize>,
-    /// Bare-command form of `show --grep`.
-    #[clap(long)]
+    /// Bare-command form of `show --grep` / `--grep-reflog`.
+    #[clap(long, alias = "grep-reflog")]
     grep: Option<String>,
     /// Bare-command form of `show --since`.
     #[clap(long)]
@@ -78,8 +78,8 @@ pub struct ReflogArgs {
     /// Bare-command form of `show --date`.
     #[clap(long = "date", value_name = "MODE")]
     date: Option<String>,
-    /// Bare-command form of `show --pretty`.
-    #[clap(long = "pretty")]
+    /// Bare-command form of `show --pretty` / `--format`.
+    #[clap(long = "pretty", alias = "format", value_name = "FORMAT")]
     pretty: Option<FormatterKind>,
     /// Bare-command form of `show --patch`.
     #[clap(short = 'p', long = "patch")]
@@ -154,9 +154,11 @@ fn resolve_reflog_command(args: ReflogArgs) -> Subcommands {
 enum Subcommands {
     /// show reflog records.
     Show {
+        /// Reference whose reflog entries to display
         #[clap(default_value = "HEAD")]
         ref_name: String,
-        #[arg(long = "pretty")]
+        /// Pretty-print format (`oneline`, `short`, `medium`, `full`, or custom format string)
+        #[arg(long = "pretty", alias = "format", value_name = "FORMAT")]
         #[clap(default_value_t = FormatterKind::default())]
         pretty: FormatterKind,
         /// Show reflog entries newer than date
@@ -166,13 +168,13 @@ enum Subcommands {
         #[arg(long)]
         until: Option<String>,
         /// Filter reflog entries by message pattern
-        #[arg(long)]
+        #[arg(long, alias = "grep-reflog")]
         grep: Option<String>,
         /// Filter reflog entries by author (matches reflog committer name or email)
         #[arg(long)]
         author: Option<String>,
         /// Limit the number of output entries
-        #[clap(short, long)]
+        #[clap(short, long, alias = "max-count")]
         number: Option<usize>,
         /// Show diffs for each reflog entry
         #[clap(short = 'p', long = "patch")]
@@ -468,16 +470,19 @@ async fn handle_show(
 
     let formatter = ReflogFormatter {
         logs: limited_logs,
-        kind: options.pretty,
+        kind: &options.pretty,
         patch: options.patch,
         stat: options.stat,
         date: options.date.clone(),
         no_abbrev: options.no_abbrev,
     };
 
-    let mut pager = Pager::with_config(output)?;
-    pager.write_line(&formatter.to_string())?;
-    pager.finish()?;
+    let rendered = formatter.to_string();
+    if !rendered.is_empty() {
+        let mut pager = Pager::with_config(output)?;
+        pager.write_line(&rendered)?;
+        pager.finish()?;
+    }
 
     Ok(())
 }
@@ -546,8 +551,15 @@ fn build_reflog_entry(
     } else {
         &log.ref_name
     };
+    let selector = format_reflog_selector(
+        selector_ref,
+        idx,
+        log.timestamp,
+        options.date.as_deref(),
+        true,
+    );
     Ok(ReflogEntryOutput {
-        selector: format!("{selector_ref}@{{{idx}}}"),
+        selector,
         index: idx,
         ref_name: log.ref_name.clone(),
         old_oid: log.old_oid.clone(),
@@ -630,10 +642,13 @@ async fn handle_exists(ref_name: &str, output: &OutputConfig) -> CliResult<()> {
         }
     };
     if log.is_none() {
-        return Err(
-            CliError::failure(format!("reflog entry for '{}' not found", ref_name))
-                .with_stable_code(StableErrorCode::CliInvalidTarget),
-        );
+        if output.is_json() {
+            return Err(
+                CliError::failure(format!("reflog entry for '{}' not found", ref_name))
+                    .with_stable_code(StableErrorCode::CliInvalidTarget),
+            );
+        }
+        return Err(CliError::silent_exit(1));
     }
     if output.is_json() {
         let result = ReflogExistsOutput {
@@ -1334,13 +1349,14 @@ impl ReflogFilter {
     }
 }
 
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 enum FormatterKind {
     #[default]
     Oneline,
     Short,
     Medium,
     Full,
+    Custom(String),
 }
 
 impl Display for FormatterKind {
@@ -1350,6 +1366,7 @@ impl Display for FormatterKind {
             Self::Short => f.write_str("short"),
             Self::Medium => f.write_str("medium"),
             Self::Full => f.write_str("full"),
+            Self::Custom(template) => f.write_str(template),
         }
     }
 }
@@ -1361,14 +1378,119 @@ impl From<String> for FormatterKind {
             "short" => FormatterKind::Short,
             "medium" => FormatterKind::Medium,
             "full" => FormatterKind::Full,
-            _ => FormatterKind::Oneline,
+            _ => {
+                let template = value
+                    .strip_prefix("tformat:")
+                    .or_else(|| value.strip_prefix("format:"))
+                    .unwrap_or(value.as_str())
+                    .to_string();
+                FormatterKind::Custom(template)
+            }
         }
     }
 }
 
+fn short_ref_display_name(ref_name: &str) -> &str {
+    if ref_name.is_empty() || ref_name == HEAD {
+        return HEAD;
+    }
+    ref_name
+        .strip_prefix("refs/heads/")
+        .or_else(|| ref_name.strip_prefix("refs/remotes/"))
+        .or_else(|| ref_name.strip_prefix("refs/tags/"))
+        .unwrap_or(ref_name)
+}
+
+fn format_reflog_selector(
+    ref_name: &str,
+    idx: usize,
+    timestamp: i64,
+    date_mode: Option<&str>,
+    full: bool,
+) -> String {
+    let display_ref = if full {
+        if ref_name.is_empty() { HEAD } else { ref_name }
+    } else {
+        short_ref_display_name(ref_name)
+    };
+    match date_mode {
+        Some(mode) => {
+            let formatted = crate::internal::log::formatter::format_timestamp_with(timestamp, mode);
+            format!("{display_ref}@{{{formatted}}}")
+        }
+        None => format!("{display_ref}@{{{idx}}}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_custom_reflog_format(
+    template: &str,
+    short_selector: &str,
+    full_selector: &str,
+    reflog_subject: &str,
+    log: &Model,
+    commit: &Commit,
+    abbrev_oid: &str,
+) -> String {
+    let commit_subject = commit.message.trim().lines().next().unwrap_or_default();
+    let commit_body = commit.message.trim();
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('n') => out.push('\n'),
+            Some('H') => out.push_str(&log.new_oid),
+            Some('h') => out.push_str(abbrev_oid),
+            Some('s') => out.push_str(commit_subject),
+            Some('B') => out.push_str(commit_body),
+            Some('g') => match chars.next() {
+                Some('d') => out.push_str(short_selector),
+                Some('D') => out.push_str(full_selector),
+                Some('s') => out.push_str(reflog_subject),
+                Some('n') => out.push_str(&log.committer_name),
+                Some('e') => out.push_str(&log.committer_email),
+                Some(other) => {
+                    out.push_str("%g");
+                    out.push(other);
+                }
+                None => out.push_str("%g"),
+            },
+            Some('a') => match chars.next() {
+                Some('n') => out.push_str(&commit.author.name),
+                Some('e') => out.push_str(&commit.author.email),
+                Some(other) => {
+                    out.push_str("%a");
+                    out.push(other);
+                }
+                None => out.push_str("%a"),
+            },
+            Some('c') => match chars.next() {
+                Some('n') => out.push_str(&commit.committer.name),
+                Some('e') => out.push_str(&commit.committer.email),
+                Some(other) => {
+                    out.push_str("%c");
+                    out.push(other);
+                }
+                None => out.push_str("%c"),
+            },
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
 struct ReflogFormatter<'a> {
     logs: &'a [(usize, Model)],
-    kind: FormatterKind,
+    kind: &'a FormatterKind,
     patch: bool,
     stat: bool,
     /// `--date=<mode>`: timestamp rendering mode (empty = default).
@@ -1382,7 +1504,20 @@ impl Display for ReflogFormatter<'_> {
         let all = self.logs
             .iter()
             .map(|(idx, log)| {
-                let head = format!("HEAD@{{{idx}}}");
+                let short_selector = format_reflog_selector(
+                    &log.ref_name,
+                    *idx,
+                    log.timestamp,
+                    self.date.as_deref(),
+                    false,
+                );
+                let full_selector = format_reflog_selector(
+                    &log.ref_name,
+                    *idx,
+                    log.timestamp,
+                    self.date.as_deref(),
+                    true,
+                );
                 let new_oid = if self.no_abbrev {
                     log.new_oid.as_str()
                 } else {
@@ -1407,20 +1542,29 @@ impl Display for ReflogFormatter<'_> {
 
                 let mut output = match self.kind {
                     FormatterKind::Oneline => format!(
-                        "{} {head}: {full_msg}",
+                        "{} {short_selector}: {full_msg}",
                         new_oid.to_string().bright_magenta(),
                     ),
                     FormatterKind::Short => format!(
-                        "{}\nReflog: {head} ({author})\nReflog message: {full_msg}\nAuthor: {author}\n\n  {commit_msg}\n",
+                        "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\n\n  {commit_msg}\n",
                         format!("commit {new_oid}").bright_magenta(),
                     ),
                     FormatterKind::Medium => format!(
-                        "{}\nReflog: {head} ({author})\nReflog message: {full_msg}\nAuthor: {author}\nDate:   {datetime}\n\n  {commit_msg}\n",
+                        "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\nDate:   {datetime}\n\n  {commit_msg}\n",
                         format!("commit {new_oid}").bright_magenta(),
                     ),
                     FormatterKind::Full => format!(
-                        "{}\nReflog: {head} ({author})\nReflog message: {full_msg}\nAuthor: {author}\nCommit: {committer}\n\n  {commit_msg}\n",
+                        "{}\nReflog: {short_selector} ({author})\nReflog message: {full_msg}\nAuthor: {author}\nCommit: {committer}\n\n  {commit_msg}\n",
                         format!("commit {new_oid}").bright_magenta(),
+                    ),
+                    FormatterKind::Custom(template) => expand_custom_reflog_format(
+                        template,
+                        &short_selector,
+                        &full_selector,
+                        &full_msg,
+                        log,
+                        &commit,
+                        new_oid,
                     ),
                 };
 

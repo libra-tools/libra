@@ -8,7 +8,7 @@
 libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f]
 libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]] [<pattern>...]
 libra tag -v <name>
-libra tag -d <name>
+libra tag -d [<name>...]
 ```
 
 ## 说明
@@ -28,7 +28,7 @@ libra tag -d <name>
 | | `<name>` / `<pattern>...` | 位置参数（可选） | 创建、删除或验证时的标签名；列表模式下为一个或多个 glob 模式（给出多个模式时取并集，命中任一模式即列出） |
 | | `<commit>` | 位置参数（可选） | 新标签指向的对象（默认 HEAD）：任意 commit-ish，不 peel 地记录——给出附注标签名时新标签指向该标签对象（要其提交用 `<tag>^{}`）；解析到 tree / blob 的目标被拒绝。只在创建标签时有效；创建模式超过两个位置参数时报错 `too many arguments` |
 | `-l` | `--list` | | 列出匹配可选 `<pattern>...` 的标签（可重复给出；多个模式取并集） |
-| `-d` | `--delete` | | 删除具名标签 |
+| `-d` | `--delete` | | 删除零个或多个具名标签（在单次原子批处理中删除全部已找到的标签；零个名字时成功且无输出；缺失名字逐个报 `error: tag '<name>' not found.` 并退出 1，不阻止其余已找到标签的删除；重复的已有标签名会以退出 1 拒绝整批且一个都不删） |
 | `-a` | `--annotate` | | 创建附注标签。单独使用时打开编辑器（清理后为空则中止且不写 ref）。与 `-m`/`-F`/`-e` 组合时创建附注标签；与 `-d`/`-l`/`-v` 组合为用法错误。 |
 | `-m` | `--message` | `<msg>` | 使用给定消息创建附注标签 |
 | `-F` | `--file` | `<file>` | 创建附注标签，从文件读取消息（`-` 表示 stdin）。与 `-m` 互斥。 |
@@ -176,12 +176,15 @@ libra tag --json v1.0                 # 面向代理的结构化 JSON 输出
   "data": {
     "action": "delete",
     "name": "v1.0",
-    "hash": "abc123..."
+    "hash": "abc123...",
+    "tags": [
+      { "name": "v1.0", "hash": "abc123..." }
+    ]
   }
 }
 ```
 
-`action=list` 返回 `tags` 数组；`action=delete` 返回 `name` 和 `hash`。对于格式异常标签引用的恢复性删除，当存储目标缺失时，`hash` 可以为 `null`。
+`action=list` 返回 `tags` 数组；`action=delete` 始终返回 `tags` 数组（零个名字时为 `[]`），并在恰好删除一个标签时作为兼容窗口继续保留顶层 `name` 和 `hash` 字段。对于格式异常标签引用的恢复性删除，当存储目标缺失时，`hash` 可以为 `null`。
 
 ## 设计理由
 
@@ -231,15 +234,16 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | HEAD 没有可打标签的提交 | `LBR-REPO-003` | "create a commit first before tagging HEAD." |
 | `<commit>` 无法解析（名字不存在、短 id 有歧义，或完整 id 对应的对象不存在）："Failed to resolve '<commit>' as a valid ref." | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits."（退出码 129；Git 退出 128——名字不存在时文案相同，短 id 歧义时先列出候选再给同一行，完整 id 对应的对象不存在时则在之后以 `cannot update ref … nonexistent object` 或 `bad object type.` 失败） |
 | `<commit>` 解析到 tree 或 blob："cannot tag '<commit>': it resolves to a tree object, not a commit"（或 `blob`） | `LBR-CLI-003` | "only a commit, or a tag that peels to a commit, can be tagged"（退出码 129） |
-| `<commit>` 与 `-d`/`-v` 同用："the <commit> argument '<x>' is only valid when creating a tag" | `LBR-CLI-002` | "list, delete and verify take a single tag name or pattern."（退出码 129，在打开仓库之前检查） |
+| `<commit>` 与 `-v` 同用："the <commit> argument '<x>' is only valid when creating a tag" | `LBR-CLI-002` | "list, delete and verify take a single tag name or pattern."（退出码 129，在打开仓库之前检查） |
 | 创建模式超过两个位置参数（`libra tag a b c`）："too many arguments" | `LBR-CLI-002` | --（`fatal: too many arguments`，退出码 129；Git 退出码 128） |
 | `<commit>` 经由未诞生的 HEAD（`HEAD`、`@`、`HEAD~1`）："Cannot create tag: HEAD does not point to a commit" | `LBR-REPO-003` | "create a commit first before tagging HEAD."（退出码 128，与 Git 相同） |
 | `<commit>` 无法读取："failed to resolve '<commit>': the object store could not be read" | `LBR-IO-001` | "check that the repository is readable and retry."（退出码 128） |
 | `<commit>` 的对象图损坏（如标签的目标缺失）："failed to resolve '<commit>': its object graph is corrupt or incomplete" | `LBR-REPO-002` | "run 'libra fsck' to inspect missing objects."（退出码 128） |
-| 标签未找到（delete/show） | `LBR-CLI-003` | "use 'libra tag -l' to list available tags." |
+| 删除时标签未找到（`error: tag '<name>' not found.`） | `LBR-CLI-003` | --（退出码 1，与 Git 相同；缺失名字不阻止其余已有标签删除，`details.deleted` 列出已删除项，`details.not_found` 列出缺失项） |
+| 删除时重复的已有标签名（`error: could not delete references: multiple updates for ref 'refs/tags/<name>' not allowed`） | `LBR-CLI-002` | --（退出码 1；整批拒绝且一个都不删，`details.duplicates` 列出重复项） |
 | 无法解析的 `--points-at` 对象（`error: malformed object name '<x>'`） | `LBR-CLI-003` | --（退出码 129，与 Git 一致） |
 | 无法解析的 `--contains`/`--no-contains`/`--merged`/`--no-merged` 对象（`fatal: not a valid object name: '<x>'`） | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." |
-| --delete/--message/--file/--edit/--force 缺少标签名 | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag"（`--edit` 为 "tag name is required when using --edit"） |
+| --message/--file/--edit/--force 缺少标签名 | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag"（`--edit` 为 "tag name is required when using --edit"） |
 | `-m`/`-F`/`-e` 与非创建模式（list/delete/verify/过滤）组合 | `LBR-CLI-002` | "-m/--message, -F/--file, and -e/--edit are only valid when creating a tag" |
 | `-n`/`--contains`/`--no-contains`/`--points-at`/`--merged`/`--no-merged` 与 `-d`/`-v` 同用："the '<opt>' option is only allowed in list mode" | `LBR-CLI-002` | --（退出码 129，Git 为 128；在打开仓库前的预检中按 Git 选项顺序检查，因此 `-d --points-at nosuch <tag>` 先报 `only allowed in list mode` 而非 `malformed object name`） |
 | 非法 `--sort` 键（任意模式：创建、删除、验证或列表） | `LBR-CLI-002` | "supported sort keys: refname, -refname, creatordate, -creatordate"（在任何写入前校验） |

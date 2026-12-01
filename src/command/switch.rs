@@ -2181,6 +2181,65 @@ where
     Ok(())
 }
 
+fn clear_index_atomically_for_checkout(index_path: &std::path::Path) -> Result<(), SwitchError> {
+    match std::fs::symlink_metadata(index_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(SwitchError::DelegatedCli(
+                CliError::fatal("refusing to overwrite symbolic link index")
+                    .with_stable_code(StableErrorCode::IoWriteFailed),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(SwitchError::DelegatedCli(
+                CliError::fatal(format!("failed to inspect index metadata: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            ));
+        }
+    }
+
+    let parent = index_path.parent().ok_or_else(|| {
+        SwitchError::DelegatedCli(
+            CliError::fatal("index path has no parent directory")
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        )
+    })?;
+    let tmp_file = tempfile::Builder::new()
+        .prefix(".index.orphan.")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(|err| {
+            SwitchError::DelegatedCli(
+                CliError::fatal(format!("failed to create temporary index file: {err}"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed),
+            )
+        })?;
+    let tmp_path = tmp_file.path().to_path_buf();
+    let empty = Index::new();
+    empty.save(&tmp_path).map_err(|err| {
+        SwitchError::DelegatedCli(
+            CliError::fatal(format!("failed to serialize empty index: {err}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        )
+    })?;
+    let bytes = std::fs::read(&tmp_path).map_err(|err| {
+        SwitchError::DelegatedCli(
+            CliError::fatal(format!("failed to read temporary empty index: {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+    drop(tmp_file);
+
+    crate::utils::atomic_write::write_atomic(index_path, &bytes, true).map_err(|err| {
+        SwitchError::DelegatedCli(
+            CliError::fatal(format!("failed to clear index atomically: {err}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        )
+    })?;
+    Ok(())
+}
+
 pub(crate) async fn switch_to_orphan_branch(
     new_branch_name: String,
     previous_branch: Option<String>,
@@ -2190,7 +2249,11 @@ pub(crate) async fn switch_to_orphan_branch(
     output: &OutputConfig,
 ) -> Result<SwitchOutput, SwitchError> {
     validate_new_branch_request(&new_branch_name, None, false).await?;
-    if previous_branch.as_deref() == Some(new_branch_name.as_str()) {
+    let is_same_name_unborn_checkout = matches!(navigation_command, NavigationCommand::Checkout)
+        && previous_branch.as_deref() == Some(new_branch_name.as_str())
+        && previous_commit.is_none();
+    if previous_branch.as_deref() == Some(new_branch_name.as_str()) && !is_same_name_unborn_checkout
+    {
         return Err(SwitchError::DelegatedCli(
             CliError::fatal(format!(
                 "cannot create orphan from the currently checked-out branch '{}'",
@@ -2221,7 +2284,14 @@ pub(crate) async fn switch_to_orphan_branch(
     }
 
     if matches!(navigation_command, NavigationCommand::Checkout) {
-        // `checkout --orphan` preserves the index and working tree untouched.
+        if is_same_name_unborn_checkout {
+            // Issue #671 (I671-01 / I671-02): rebuilding the currently checked-out
+            // unborn orphan branch via `checkout [--force] --orphan <same>` clears
+            // the index atomically while leaving HEAD unborn and worktree files intact.
+            let index_path = path::index();
+            clear_index_atomically_for_checkout(&index_path)?;
+        }
+        // Normal `checkout --orphan <new>` preserves the index and working tree untouched.
         switch_head_to_unborn_branch(&new_branch_name, navigation_command).await?;
     } else {
         // `switch --orphan` clears the index and removes tracked worktree files

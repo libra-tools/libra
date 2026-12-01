@@ -7,7 +7,7 @@
 ## 对比 Git 与兼容性
 
 - 兼容级别：`partial`。
-- 已支持：`diff-files [-- <path>...]`（= 裸 `diff`，index 对工作树）、`-p`/`--patch`、`-s`/`--no-patch`、`--raw`（默认）、`--patch-with-raw`、`--stat`、`--numstat`、`--shortstat`、`--summary`、`--compact-summary`、`-X`/`--dirstat`、`--cumulative`、`--dirstat-by-file`、`--name-only`、`--name-status`、`--exit-code`、`--quiet`，所有 `diff` 全局标志与 `--json`；工作树一侧为 stat-based（issues/479 DF-01：stat 漂移条目按 `M` + 全零 worktree sha 报告，不哈希；`read-tree` 零 stat 的 racy 条目同理）。状态字母按条目存在性判定：空 blob 的 stat-invalid 条目是 `M` 不是 `A`，工作树截断为空是 `M` 不是 `D`（TC-0044）。ADR-PL-09 退出契约：默认有差异也 0，`--exit-code`/`--quiet` 才转 1。
+- 已支持：`diff-files [[--] <path>...]`（= 裸 `diff`，index 对工作树，支持裸位置路径与 `-- <path>...` 两种形式）、`-p`/`--patch`、`-s`/`--no-patch`、`--raw`（默认，可重复）、`--patch-with-raw`、`--patch-with-stat`、`--stat`、`--numstat`、`--shortstat`、`--summary`、`--compact-summary`、`-X`/`--dirstat`、`--cumulative`、`--dirstat-by-file`、`--name-only`、`--name-status`、`--exit-code`、`--quiet`，所有 `diff` 全局标志与 `--json`；工作树一侧为 stat-based（issues/479 DF-01：stat 漂移条目按 `M` + 全零 worktree sha 报告，不哈希；`read-tree` 零 stat 的 racy 条目同理）。状态字母按条目存在性判定：空 blob 的 stat-invalid 条目是 `M` 不是 `A`，工作树截断为空是 `M` 不是 `D`（TC-0044）。ADR-PL-09 退出契约：默认有差异也 0，`--exit-code`/`--quiet` 才转 1。
 - 未公开（延后）：`-1`/`-2`/`-3` 阶段选择。
 
 ## 设计方案
@@ -25,6 +25,7 @@
 
 ## 实现历史
 
+- 2026-12-01（DIFF-05C / #806；DFF-01 / DFF-02 / #544）：`DiffFilesArgs.paths` 移除 `last = true` 接受裸位置 pathspec（合成 argv 仍补 `--`）；`--raw` 改为可重复 `ArgAction::Count` 并与 `-s`/`--no-patch`、`-p`/`--patch`、`--patch-with-raw`、`--patch-with-stat` 统一纳入 `overrides_with_all` 命令行后出现优先状态机（同时保留 `-p --raw`/`--raw -p`/`-s -p --raw` 组合与 `--name-only`/`--name-status`/统计类标志基线）；在共享引擎 `src/command/diff.rs` 新增隐藏 `--plumbing-stat-with-patch` 并在 `src/command/diff/render.rs` 支持 diffstat + 空行 + unified patch 组合渲染（`patch_body_is_shown` 允许 stat/raw+patch 组合计算真实 worktree blob hash，同时 plumbing 显式注入 `--no-ext-diff`）。回归：`diff_plumbing_test::dff01_*`（7 门）、`diff_plumbing_test::dff02_*`（16 门）、`diff_plumbing_test::diff_files_patch_with_stat_repeated_raw_and_no_patch`。
 - 2026-12-01（DIFF-05B / #806）：`DiffFilesArgs` 新增 `--shortstat`、`-X`/`--dirstat`、`--cumulative`、`--dirstat-by-file` 四项标志并经 `push_output_mode` 透传至共享 diff 引擎，同时保持与 `--no-patch`（含 `--no-patch --$format` 顺序，`t4000` #9-#19）输出一致。回归：`diff_plumbing_test::diff_files_shortstat_dirstat_and_no_patch`。
 - 2026-12-01（DIFF-05 / #806）：`DiffFilesArgs` 新增 `--stat`、`--numstat`、`--summary`、`--compact-summary` 四项统计/摘要标志并透传至共享 diff 引擎；修复 `push_output_mode`，使 `--no-patch` 仅抑制补丁/raw 体而不抑制统计/摘要输出（含 `--no-patch --$format` 顺序，对齐 `t4000` #9-#19）。回归：`diff_plumbing_test::diff_files_stat_summary_and_no_patch`。
 - 2026-12-01（DIFF-04 / #805）：`DiffFilesArgs` 新增 `--patch-with-raw`（与 `-s`/`--no-patch` 双向 `overrides_with_all`），同时启用 raw 记录与 unified 补丁输出（`--plumbing-raw` + `--plumbing-raw-with-patch`），支持 pathspec 过滤与命令行 last-wins 覆盖（`--patch-with-raw --no-patch` 抑制输出、`--no-patch --patch-with-raw` 输出 raw + 补丁）。回归：`diff_plumbing_test::diff_files_patch_with_raw`。

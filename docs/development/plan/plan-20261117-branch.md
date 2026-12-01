@@ -665,7 +665,7 @@
 ### Task BR-32: 支持 `@{u}` 短写与 `@{UPSTREAM}`/`@{U}` 大小写变体（#684 部分 2/9）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 05:22:05 UTC：Wave-H `H1` 在 `crates/libra-core/src/utils/util.rs` 新增大小写不敏感的 `is_upstream_selector` 与 `strip_upstream_suffix`，使 `resolve_upstream_spec` 与 `resolve_revision_expression_typed` 均支持 `@{u}`、`@{UPSTREAM}`、`@{U}` 及 `<branch>@{u}`；`src/command/branch.rs` 的 `interpret_local_branch_name` 接入同一解析并同步更新 `branch`/`rev-parse` 中英与开发文档。验证：SQLite `command_test` 1140/1140（含 `rev_parse_test::upstream_short_and_case_variants`、`branch_test::branch_upstream_short_and_case_name`）、`libra --lib` 100/100、`libra-core --lib` 65/65；Redb `command_test` 1134/1134、`libra --lib` 101/101、`libra-core --lib` 66/66；`cargo +nightly fmt --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md`/`rev-parse.en.md` 由协调者统一收口。）
 **Description:** 解决 Issue #684 中 `@{u}` 短写与大小写不敏感变体轴（自 `BR-06` 拆出）：在 `src/utils/util.rs` 与 `src/command/branch.rs` 补齐 `@{u}`、`<branch>@{u}` 及大小写变体 `@{UPSTREAM}`、`@{U}` 的修订解析与分支名参数解释（按 Git `object-name.c` 规则）。
 **Out of scope:** `@{upstream}` 基础解析（已在 `BR-06` 交付）；detached HEAD 规则（拆出 `BR-31`）。
 **Current evidence:**
@@ -709,7 +709,7 @@
 ### Task BR-31: 完善 `@{upstream}` / `@{u}` detached HEAD 规则（#684 部分 3/9）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 05:22:05 UTC：Wave-H `H1` 在 `crates/libra-core/src/utils/util.rs` 与 `src/command/branch.rs` 的 `interpret_local_branch_name` 明确区分分离 HEAD 下的隐式 `@{upstream}`/`@{u}`（fail-closed 返回 `HEAD does not point to a branch` / exit 128）与显式 `<branch>@{upstream}`/`<branch>@{u}`（按指定分支配置解析并支持 `branch -f main@{upstream} two`），并同步更新 `branch`/`rev-parse` 中英与开发文档。验证：SQLite `command_test` 1140/1140（含 `rev_parse_test::upstream_detached_head`、`branch_test::branch_upstream_detached_explicit`）、`libra --lib` 100/100、`libra-core --lib` 65/65；Redb `command_test` 1134/1134、`libra --lib` 101/101、`libra-core --lib` 66/66；`cargo +nightly fmt --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md`/`rev-parse.en.md` 由协调者统一收口。）
 **Description:** 解决 Issue #684 中 `@{upstream}`/`@{u}` detached HEAD 规则轴（自 `BR-06` 拆出）：区分从 `HEAD` 推断分支的隐式 `@{upstream}`/`@{u}`（detached HEAD 下 fail-closed 报错）与显式 `<branch>@{upstream}`/`<branch>@{u}`（detached HEAD 下仍按 `<branch>` 配置解析并可用于 `branch -f`）。
 **Out of scope:** `@{upstream}` 基础解析与本地/远程 `branch -f`（已在 `BR-06` 交付）。
 **Current evidence:**

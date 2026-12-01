@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "platform": "harbor",
+  "harbor_ref": "f6cf2e2e86a102a9d2980ce8888f4bda251aa998",
+  "job_name": "bm04-arm-m1-libra-memory",
+  "task_config": "harbor_task_config.json",
+  "concurrency": 1,
+  "telemetry": {
+    "enabled": false,
+    "hub_registration": false,
+    "third_party_tracking": false
+  },
+  "viewer": {
+    "bind_host": "127.0.0.1",
+    "public_bind": false
+  },
+  "agent": {
+    "base_class": "BaseAgent",
+    "adapter": "model_free_empty_patch_stub",
+    "model": null,
+    "model_requests_budget": 0,
+    "arm": "M1",
+    "arm_inputs": {
+      "arm_label": "M1",
+      "history_access": "sealed_ancestor_git",
+      "retrieval_mode": "libra_memory_label_only",
+      "memory_consumer_mode": "config_label_only_no_recall",
+      "mount_history_git": true,
+      "label_only_spike": true
+    }
+  },
+  "verifier": {
+    "mode": "separate",
+    "shared_fallback_allowed": false,
+    "use_patch_controls": true
+  },
+  "resource_limits": {
+    "max_run_disk_bytes": 10737418240,
+    "max_stage_disk_bytes": 21474836480,
+    "stage_timeout_sec": 1800
+  }
+}

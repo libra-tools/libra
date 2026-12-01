@@ -356,3 +356,7 @@ hint.
 > `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
 > listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
 > `completions` run in that layout.
+
+## Same-Name Unborn Orphan Boundary
+
+switch --orphan refuses the currently checked-out unborn branch with `LBR-CONFLICT-002` (exit 128) and leaves `refs/heads` unchanged. Use `libra checkout [--force] --orphan <same>` to rebuild the currently checked-out unborn branch.

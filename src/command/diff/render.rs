@@ -277,7 +277,7 @@ pub(super) fn render_diff_output(
         )
     } else if args.numstat {
         format_numstat_output(result, args.null)
-    } else if args.stat || args.compact_summary {
+    } else if (args.stat || args.compact_summary) && !args.plumbing_stat_with_patch {
         format_diff_stat_output_with_compact(result, args.compact_summary)
     } else if args.shortstat {
         format_diff_shortstat_output(result)
@@ -303,7 +303,9 @@ pub(super) fn render_diff_output(
     };
 
     // Git's `diff -p --raw` prints the raw records, a blank line, then the
-    // patch. Plumbing `-p --raw` requests the same combination.
+    // patch; `--patch-with-stat` prints the diffstat, a blank line, then the
+    // patch. Plumbing wrappers request the same combinations through the
+    // shared renderer.
     let rendered = if args.raw && args.plumbing_raw_with_patch {
         let raw = format_diff_raw(result, args.null, args.plumbing_raw);
         if raw.is_empty() {
@@ -312,6 +314,15 @@ pub(super) fn render_diff_output(
             raw
         } else {
             format!("{raw}\n\n{rendered}")
+        }
+    } else if args.stat && args.plumbing_stat_with_patch {
+        let stat = format_diff_stat_output_with_compact(result, args.compact_summary);
+        if stat.is_empty() {
+            rendered
+        } else if rendered.is_empty() {
+            stat
+        } else {
+            format!("{stat}\n\n{rendered}")
         }
     } else {
         rendered
@@ -607,12 +618,46 @@ pub(super) fn patch_has_no_content_change(file: &DiffFileStat) -> bool {
     !new_id.is_empty() && new_id.chars().all(|c| c == '0')
 }
 
+/// When a plumbing stat-only diff sees a mode-only worktree change (same blob
+/// content, different mode), the raw diff carries an identical-oid `index h..h`
+/// plus empty `---`/`+++` headers with no hunks. Trim those empty body headers
+/// so the rendered patch matches `append_mode_only_changes` and `git diff-files`.
+fn normalize_mode_only_patch(file: &DiffFileStat) -> &str {
+    let trimmed = file.raw_diff.trim_end_matches('\n');
+    if !file.hunks.is_empty()
+        || file.binary.is_some()
+        || trimmed.contains("\n@@ ")
+        || trimmed.contains("Binary files ")
+        || trimmed.contains("GIT binary patch")
+        || trimmed.contains("\nrename from ")
+        || !trimmed.contains("\nold mode ")
+        || !trimmed.contains("\nnew mode ")
+    {
+        return trimmed;
+    }
+    let Some(idx_pos) = trimmed.find("\nindex ") else {
+        return trimmed;
+    };
+    let rest = &trimmed[idx_pos + 1..];
+    let index_line = rest.lines().next().unwrap_or_default();
+    let ids = index_line.trim_start_matches("index ");
+    let Some((old_id, new_part)) = ids.split_once("..") else {
+        return trimmed;
+    };
+    let new_id = new_part.split_whitespace().next().unwrap_or_default();
+    if !old_id.is_empty() && old_id == new_id {
+        &trimmed[..idx_pos]
+    } else {
+        trimmed
+    }
+}
+
 pub(crate) fn format_unified_diff(result: &DiffOutput) -> String {
     result
         .files
         .iter()
         .filter(|file| !patch_has_no_content_change(file))
-        .map(|file| file.raw_diff.trim_end_matches('\n'))
+        .map(normalize_mode_only_patch)
         .collect::<Vec<_>>()
         .join("\n")
 }

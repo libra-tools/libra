@@ -2573,6 +2573,117 @@ pub async fn read_cascaded_config_values_strict(
     Ok(values)
 }
 
+/// Read all Git-compatible `(key, value)` entries matching any key in `keys`
+/// across all config scopes in Git's evaluation order: system → global → local,
+/// preserving intra-layer write order across keys (by auto-increment row id).
+///
+/// Each returned pair carries the matched key from `keys` (section and variable
+/// names matched case-insensitively; subsection matched case-sensitively) and
+/// its decrypted value. Within a layer, any key with no matches in `config_kv`
+/// falls back to the legacy `config` table. System-scope read or decryption
+/// failures are skipped (matching [`read_cascaded_config_values_strict`]);
+/// global and local read failures return an `Err` without returning partial
+/// entries.
+pub async fn read_cascaded_config_entries_strict(
+    local_target: LocalIdentityTarget<'_>,
+    keys: &[&str],
+) -> Result<Vec<(String, String)>> {
+    let system_path = system_config_path();
+    let global_path = global_config_path_for_read().await;
+    read_cascaded_config_entries_strict_from_sources(
+        local_target,
+        global_path.as_deref(),
+        system_path.as_deref(),
+        keys,
+    )
+    .await
+}
+
+async fn read_cascaded_config_entries_strict_from_sources(
+    local_target: LocalIdentityTarget<'_>,
+    global_path: Option<&Path>,
+    system_path: Option<&Path>,
+    keys: &[&str],
+) -> Result<Vec<(String, String)>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys_label = keys.join(", ");
+    let mut result = Vec::new();
+
+    if let Some(path) = system_path {
+        match read_config_entries_for_keys_from_db_path_case_insensitive(
+            path,
+            keys,
+            DatabaseRole::SystemConfig,
+        )
+        .await
+        {
+            Ok(entries) => {
+                for (matched_key, entry) in entries {
+                    match decrypt_strict_config_entry(entry, StrictConfigScope::System).await {
+                        Ok(value) => result.push((matched_key, value)),
+                        Err(error) => {
+                            tracing::debug!(
+                                key = %matched_key,
+                                path = %path.display(),
+                                error = %format!("{error:#}"),
+                                "skipping unsupported system config value"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(
+                    keys = %keys_label,
+                    path = %path.display(),
+                    error = %format!("{error:#}"),
+                    "skipping unreadable system config scope"
+                );
+            }
+        }
+    }
+
+    if let Some(path) = global_path {
+        match read_config_entries_for_keys_from_db_path_case_insensitive(
+            path,
+            keys,
+            DatabaseRole::GlobalConfig,
+        )
+        .await
+        {
+            Ok(entries) => {
+                for (matched_key, entry) in entries {
+                    let value =
+                        decrypt_strict_config_entry(entry, StrictConfigScope::Global).await?;
+                    result.push((matched_key, value));
+                }
+            }
+            Err(error) => {
+                skip_global_scope_if_schema_future(path, error)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to read global config keys '{keys_label}' from '{}'",
+                            path.display()
+                        )
+                    })?;
+            }
+        }
+    }
+
+    let local_entries =
+        local_config_entries_for_keys_for_target_case_insensitive(local_target, keys).await?;
+    for (matched_key, entry) in local_entries {
+        let value =
+            decrypt_strict_config_entry(entry, StrictConfigScope::Local(local_target)).await?;
+        result.push((matched_key, value));
+    }
+
+    Ok(result)
+}
+
 /// Read the names of all configuration keys under `prefix` through the strict
 /// local → global → system cascade, without exposing their values.
 ///
@@ -3218,6 +3329,41 @@ async fn local_config_entries_for_target_case_insensitive(
             read_config_entries_from_db_path_case_insensitive(
                 db_path,
                 key,
+                DatabaseRole::Repository,
+            )
+            .await
+        }
+        LocalIdentityTarget::None => Ok(Vec::new()),
+    }
+}
+
+async fn local_config_entries_for_keys_for_target_case_insensitive(
+    local_target: LocalIdentityTarget<'_>,
+    keys: &[&str],
+) -> Result<Vec<(String, ConfigKvEntry)>> {
+    match local_target {
+        LocalIdentityTarget::CurrentRepo => {
+            let storage = match crate::utils::util::try_get_storage_path(None) {
+                Ok(storage) => storage,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Vec::new());
+                }
+                Err(error) => {
+                    return Err(error).context("failed to resolve current repository storage");
+                }
+            };
+            let db_path = storage.join(crate::utils::util::DATABASE);
+            read_config_entries_for_keys_from_db_path_case_insensitive(
+                &db_path,
+                keys,
+                DatabaseRole::Repository,
+            )
+            .await
+        }
+        LocalIdentityTarget::ExplicitDb(db_path) => {
+            read_config_entries_for_keys_from_db_path_case_insensitive(
+                db_path,
+                keys,
                 DatabaseRole::Repository,
             )
             .await
@@ -3997,6 +4143,181 @@ async fn read_config_entries_from_db_path_case_insensitive(
                     encrypted: false,
                 })
                 .collect())
+        }
+    }
+}
+
+async fn read_config_entries_for_keys_from_db_path_case_insensitive(
+    db_path: &Path,
+    keys: &[&str],
+    role: DatabaseRole,
+) -> Result<Vec<(String, ConfigKvEntry)>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys_label = keys.join(", ");
+    let parsed_keys: Vec<(&str, &str, Option<&str>, &str)> = keys
+        .iter()
+        .filter_map(|&k| split_git_config_key(k).map(|(s, sub, v)| (k, s, sub, v)))
+        .collect();
+
+    match detect_config_backend_for_db_path(db_path, role) {
+        crate::storage::StorageBackendKind::Redb => {
+            let Some(store) = open_redb_config_store_for_db_path(db_path, role)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to open redb config store '{}' for '{keys_label}'",
+                        db_path.display()
+                    )
+                })?
+            else {
+                return Ok(Vec::new());
+            };
+            let entries = ConfigKv::list_all_with_store(store.as_ref())
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to query '{keys_label}' from redb config store '{}'",
+                        db_path.display()
+                    )
+                })?;
+            let mut matched = Vec::new();
+            let mut seen_keys = std::collections::HashSet::new();
+            for entry in entries {
+                if let Some(&requested) = keys
+                    .iter()
+                    .find(|&&k| git_config_key_matches(&entry.key, k))
+                {
+                    seen_keys.insert(requested);
+                    matched.push((requested.to_string(), entry));
+                }
+            }
+            let unmatched: Vec<_> = parsed_keys
+                .iter()
+                .copied()
+                .filter(|(k, _, _, _)| !seen_keys.contains(k))
+                .collect();
+            if !unmatched.is_empty() {
+                let legacy_entries = store.list_legacy_entries().await.with_context(|| {
+                    format!(
+                        "failed to query legacy config for '{keys_label}' from redb config store '{}'",
+                        db_path.display()
+                    )
+                })?;
+                for entry in legacy_entries {
+                    if let Some((requested, _, _, _)) =
+                        unmatched.iter().find(|(_, section, subsection, variable)| {
+                            entry.configuration.eq_ignore_ascii_case(section)
+                                && entry.name.as_deref() == *subsection
+                                && entry.key.eq_ignore_ascii_case(variable)
+                        })
+                    {
+                        matched.push((
+                            (*requested).to_string(),
+                            ConfigKvEntry {
+                                key: (*requested).to_string(),
+                                value: entry.value,
+                                encrypted: false,
+                            },
+                        ));
+                    }
+                }
+            }
+            Ok(matched)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let exists = db_path.try_exists().with_context(|| {
+                format!(
+                    "failed to inspect config database '{}' for '{keys_label}'",
+                    db_path.display()
+                )
+            })?;
+            if !exists {
+                return Ok(Vec::new());
+            }
+
+            let conn = open_scoped_config_reader(db_path, role)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to open config database '{}' for '{keys_label}'",
+                        db_path.display()
+                    )
+                })?;
+
+            let entries = if scoped_config_has_kv(&conn, role).await? {
+                config_kv::Entity::find()
+                    .order_by_asc(config_kv::Column::Id)
+                    .all(&conn)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to query '{keys_label}' from config database '{}'",
+                            db_path.display()
+                        )
+                    })?
+            } else {
+                Vec::new()
+            };
+            let mut matched = Vec::new();
+            let mut seen_keys = std::collections::HashSet::new();
+            for entry in &entries {
+                if let Some(&requested) = keys
+                    .iter()
+                    .find(|&&k| git_config_key_matches(&entry.key, k))
+                {
+                    seen_keys.insert(requested);
+                    matched.push((requested.to_string(), ConfigKvEntry::from_model(entry)));
+                }
+            }
+            let unmatched: Vec<_> = parsed_keys
+                .iter()
+                .copied()
+                .filter(|(k, _, _, _)| !seen_keys.contains(k))
+                .collect();
+            if !unmatched.is_empty() {
+                let has_legacy_table =
+                    crate::internal::db::sqlite_schema_contains(&conn, "table", "config")
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to inspect legacy config schema in database '{}' for '{keys_label}'",
+                                db_path.display()
+                            )
+                        })?;
+                if has_legacy_table {
+                    let legacy_entries = config::Entity::find()
+                        .order_by_asc(config::Column::Id)
+                        .all(&conn)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to query legacy config for '{keys_label}' from database '{}'",
+                                db_path.display()
+                            )
+                        })?;
+                    for entry in &legacy_entries {
+                        if let Some((requested, _, _, _)) =
+                            unmatched.iter().find(|(_, section, subsection, variable)| {
+                                entry.configuration.eq_ignore_ascii_case(section)
+                                    && entry.name.as_deref() == *subsection
+                                    && entry.key.eq_ignore_ascii_case(variable)
+                            })
+                        {
+                            matched.push((
+                                (*requested).to_string(),
+                                ConfigKvEntry {
+                                    key: (*requested).to_string(),
+                                    value: entry.value.clone(),
+                                    encrypted: false,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(matched)
         }
     }
 }
@@ -6147,6 +6468,105 @@ mod tests {
         assert!(
             rendered.contains("format.headers"),
             "error must name the unreadable config key: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cascaded_entries_strict_preserves_multi_key_write_and_layer_order() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let sys_path = tmp.path().join("system.db");
+        let glb_path = tmp.path().join("global.db");
+        let loc_path = tmp.path().join("local.db");
+
+        let sys_db = create_database(sys_path.to_str().expect("sys utf8"))
+            .await
+            .expect("create sys db");
+        ConfigKv::add_with_conn(&sys_db, "format.cc", "sys-cc", false)
+            .await
+            .expect("add sys-cc");
+        sys_db.close().await.expect("close sys db");
+
+        let glb_db = create_database(glb_path.to_str().expect("glb utf8"))
+            .await
+            .expect("create glb db");
+        ConfigKv::add_with_conn(&glb_db, "format.headers", "X-Glb: 1", false)
+            .await
+            .expect("add glb hdr");
+        ConfigKv::add_with_conn(&glb_db, "format.to", "glb-to", false)
+            .await
+            .expect("add glb to");
+        glb_db.close().await.expect("close glb db");
+
+        let loc_db = create_database(loc_path.to_str().expect("loc utf8"))
+            .await
+            .expect("create loc db");
+        ConfigKv::add_with_conn(&loc_db, "format.to", "T1 <t1@example.com>", false)
+            .await
+            .expect("add T1");
+        ConfigKv::add_with_conn(&loc_db, "Format.Headers", "To: H <h@example.com>", false)
+            .await
+            .expect("add H");
+        ConfigKv::add_with_conn(&loc_db, "format.TO", "T2 <t2@example.com>", false)
+            .await
+            .expect("add T2");
+        loc_db.close().await.expect("close loc db");
+
+        let entries = read_cascaded_config_entries_strict_from_sources(
+            LocalIdentityTarget::ExplicitDb(&loc_path),
+            Some(&glb_path),
+            Some(&sys_path),
+            &["format.headers", "format.to", "format.cc"],
+        )
+        .await
+        .expect("read cascaded entries");
+
+        assert_eq!(
+            entries,
+            vec![
+                ("format.cc".to_string(), "sys-cc".to_string()),
+                ("format.headers".to_string(), "X-Glb: 1".to_string()),
+                ("format.to".to_string(), "glb-to".to_string()),
+                ("format.to".to_string(), "T1 <t1@example.com>".to_string()),
+                (
+                    "format.headers".to_string(),
+                    "To: H <h@example.com>".to_string()
+                ),
+                ("format.to".to_string(), "T2 <t2@example.com>".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cascaded_entries_strict_reports_read_failure() {
+        use crate::internal::db::create_database;
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let glb_dir = tmp.path().join("global-is-a-dir");
+        let loc_path = tmp.path().join("local.db");
+        std::fs::create_dir_all(&glb_dir).expect("mkdir global dir");
+
+        let loc_db = create_database(loc_path.to_str().expect("loc utf8"))
+            .await
+            .expect("create loc db");
+        ConfigKv::add_with_conn(&loc_db, "format.to", "l1", false)
+            .await
+            .expect("add l1");
+        loc_db.close().await.expect("close loc db");
+
+        let err = read_cascaded_config_entries_strict_from_sources(
+            LocalIdentityTarget::ExplicitDb(&loc_path),
+            Some(&glb_dir),
+            None,
+            &["format.headers", "format.to", "format.cc"],
+        )
+        .await
+        .expect_err("unreadable global db must return Err");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("format.to"),
+            "error must name the unreadable config keys: {rendered}"
         );
     }
 }

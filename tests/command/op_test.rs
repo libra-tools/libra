@@ -1712,13 +1712,14 @@ fn repository_query_tag_no_column_records_no_operation() {
 
 #[test]
 fn repository_query_tag_no_column_with_pattern_records_no_operation() {
-    // An existing tag makes a mistaken create fail. Success plus the tag name
-    // in stdout is list mode (`--no-column` was missing from the old condition).
+    // Under TG-05 (Git `builtin/tag.c` parity), `--no-column` alone does not
+    // imply list mode when a positional argument is present; `-l --no-column <pattern>`
+    // is the read-only list form and must not record an operation.
     let repo = create_committed_repo_via_cli();
     assert_cli_success(&run_libra_command(&["tag", "v1"], repo.path()), "create v1");
     let before = repository_op_total(repo.path(), "tag");
-    let output = run_libra_command(&["tag", "--no-column", "v1"], repo.path());
-    assert_cli_success(&output, "tag --no-column v1");
+    let output = run_libra_command(&["tag", "-l", "--no-column", "v1"], repo.path());
+    assert_cli_success(&output, "tag -l --no-column v1");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout
@@ -1733,7 +1734,7 @@ fn repository_query_tag_no_column_with_pattern_records_no_operation() {
     assert_eq!(
         repository_op_total(repo.path(), "tag"),
         before,
-        "tag --no-column v1 must not record an operation"
+        "tag -l --no-column v1 must not record an operation"
     );
 }
 

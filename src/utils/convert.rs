@@ -14,7 +14,11 @@ use std::{
 };
 
 use crate::{
-    command::{clone, fetch, init::InitError},
+    command::{
+        clone, fetch,
+        init::{self, InitError},
+        init_conversion::{ConversionGuard, ConversionStage},
+    },
     internal::{branch::Branch, config::RemoteConfig},
     utils::{
         ignore,
@@ -127,6 +131,7 @@ fn git_ref_exists(git_dir: &Path, ref_name: &str) -> Result<bool, InitError> {
 pub async fn convert_from_git_repository(
     git_repo: &Path,
     is_bare: bool,
+    conversion_guard: Option<&mut ConversionGuard>,
 ) -> Result<ConversionReport, InitError> {
     let git_dir = resolve_git_source_dir(git_repo)?;
     validate_source_head(git_repo)?;
@@ -157,6 +162,7 @@ pub async fn convert_from_git_repository(
             stage: "fetch",
             message: error.to_string(),
         })?;
+    init::run_conversion_gate(ConversionStage::AfterFetch, &git_dir)?;
 
     let remote_branches = Branch::list_branches_result(Some(&remote.name))
         .await
@@ -186,7 +192,34 @@ pub async fn convert_from_git_repository(
     if !is_bare {
         let target_root = env::current_dir()?;
         let source_root = source_worktree.as_deref().unwrap_or(target_root.as_path());
-        let summary = ignore::convert_gitignore_files_to_libraignore(source_root, &target_root)?;
+        let mut guard_opt = conversion_guard;
+        let summary = ignore::convert_gitignore_files_to_libraignore_with_hook(
+            source_root,
+            &target_root,
+            |mutated_path, kind| {
+                if let Some(guard) = guard_opt.as_deref_mut() {
+                    match kind {
+                        ignore::IgnoreMutationKind::Created => {
+                            guard
+                                .record_created(mutated_path, false)
+                                .map_err(|source| ignore::IgnoreFileError::Write {
+                                    path: mutated_path.to_path_buf(),
+                                    source,
+                                })?;
+                        }
+                        ignore::IgnoreMutationKind::ReplacedDefaultStub => {
+                            guard.record_replaced_default_ignore(mutated_path).map_err(
+                                |source| ignore::IgnoreFileError::Write {
+                                    path: mutated_path.to_path_buf(),
+                                    source,
+                                },
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
         warnings.extend(summary.warnings);
     }
 

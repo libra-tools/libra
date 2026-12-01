@@ -371,4 +371,10 @@ Note: jj does not have a reflog. Instead, it maintains an operation log (`jj op 
 | `LBR-IO-001` | Failed to read reflog entries from database |
 | `LBR-IO-002` | Failed to delete reflog entries from database |
 
+## Bare-Command Log Options & `exists` Exit Status
+
+Bare `libra reflog [<options>] [<ref>]` behaves like `libra reflog show` and accepts `-n` / `--number` / `--max-count`, `-<n>`, `--date=<mode>` (rendering selectors as `HEAD@{<date>}`), `--grep` / `--grep-reflog`, and `--pretty` / `--format` (supporting custom format placeholders including `%gd`, `%gD`, `%gs`, `%gn`, `%ge`, `%h`, `%H`, `%s`, `%n`).
+
+`libra reflog exists <ref>` exits `0` with no output when a reflog exists, and exits `1` silently (no stdout or stderr) when no reflog exists in human/script mode (`--json` mode continues to emit a structured `LBR-CLI-003` error).
+
 reflog oneline output has no trailing blank line.

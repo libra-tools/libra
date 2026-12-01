@@ -931,6 +931,16 @@ pub trait GitStore: Send + Sync + fmt::Debug {
         publication: &BridgePublicationRecord,
     ) -> StorageResult<RefCasOutcome>;
 
+    /// Atomically delete all references in `keys` inside a single database write
+    /// transaction. If any key does not exist (or `fail_after_first_for_test`
+    /// injects a mid-batch failure in debug tests), the entire transaction is
+    /// aborted with zero deletions persisted.
+    async fn delete_refs_batch_atomic(
+        &self,
+        keys: &[RefKey],
+        fail_after_first_for_test: bool,
+    ) -> StorageResult<()>;
+
     /// List reflog entries for `(ref_name, worktree_id)` ordered newest-first
     /// (`id DESC`, matching `HEAD@{0}` at index 0).
     ///

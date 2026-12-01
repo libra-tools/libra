@@ -5692,3 +5692,192 @@ fn i677_ac24_unreadable_config_code_lbr_io_001() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("LBR-IO-001"), "stderr={stderr}");
 }
+
+// ---------------------------------------------------------------------------
+// BR-32 & BR-31 (plan-20261117-branch.md / #684): @{u}, @{UPSTREAM}, @{U},
+// and detached HEAD explicit <branch>@{upstream} branch-name interpretation
+// ---------------------------------------------------------------------------
+
+fn br_upstream_branch_fixture_fu() -> (tempfile::TempDir, String, String) {
+    let repo = tempdir().expect("create FU repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["branch", "up"], root), "create up");
+
+    fs::write(root.join("f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["branch", "two"], root), "create two");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "."], root),
+        "set branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/up"], root),
+        "set branch.main.merge",
+    );
+
+    (repo, c1, c2)
+}
+
+#[test]
+fn branch_upstream_short_and_case_name() {
+    let (repo, c1, c2) = br_upstream_branch_fixture_fu();
+    let root = repo.path();
+
+    // Additional setup for AC8: `side` at c1, `two` tracks `side`, `three` at c3.
+    assert_cli_success(
+        &run_libra_command(&["branch", "side", &c1], root),
+        "create side at c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.two.remote", "."], root),
+        "set branch.two.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.two.merge", "refs/heads/side"], root),
+        "set branch.two.merge",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "three"], root),
+        "create branch three",
+    );
+    fs::write(root.join("f.txt"), "c3\n").expect("write c3");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], root),
+        "commit c3",
+    );
+    let c3 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+
+    let reset_up = |root: &Path, c1: &str| {
+        assert_cli_success(
+            &run_libra_command(&["branch", "-f", "up", c1], root),
+            "reset up to c1",
+        );
+        let cur = run_libra_command(&["rev-parse", "up"], root);
+        assert_cli_success(&cur, "rev-parse up precondition");
+        assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), c1);
+    };
+
+    // AC5: `branch -f @{u} two` moves `up` to `c2`.
+    reset_up(root, &c1);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "@{u}", "two"], root),
+        "AC5 branch -f @{u} two",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c2
+    );
+
+    // AC6: `branch -f @{UPSTREAM} two` moves `up` to `c2`.
+    reset_up(root, &c1);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "@{UPSTREAM}", "two"], root),
+        "AC6 branch -f @{UPSTREAM} two",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c2
+    );
+
+    // AC7: `branch -f @{U} two` moves `up` to `c2`.
+    reset_up(root, &c1);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "@{U}", "two"], root),
+        "AC7 branch -f @{U} two",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c2
+    );
+
+    // AC8: on `two` (whose upstream is `side`), `branch -f main@{u} three` moves `up` to `c3`.
+    reset_up(root, &c1);
+    assert_cli_success(&run_libra_command(&["switch", "two"], root), "switch two");
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "main@{u}", "three"], root),
+        "AC8 branch -f main@{u} three",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c3
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "side"], root).stdout).trim(),
+        c1
+    );
+}
+
+#[test]
+fn branch_upstream_detached_explicit() {
+    let (repo, c1, c2) = br_upstream_branch_fixture_fu();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "up", &c1], root),
+        "reset up to c1",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c1
+    );
+
+    // Enter detached HEAD and check precondition.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "main"], root),
+        "detach HEAD",
+    );
+    let abbrev = run_libra_command(&["rev-parse", "--abbrev-ref", "HEAD"], root);
+    assert_cli_success(&abbrev, "rev-parse --abbrev-ref HEAD");
+    assert_eq!(String::from_utf8_lossy(&abbrev.stdout).trim(), "HEAD");
+
+    // AC5: explicit `main@{upstream}` works in detached HEAD.
+    let ac5 = run_libra_command(&["branch", "-f", "main@{upstream}", "two"], root);
+    assert_cli_success(&ac5, "AC5 branch -f main@{upstream} two");
+    let up_after = run_libra_command(&["rev-parse", "up"], root);
+    assert_cli_success(&up_after, "rev-parse up after AC5");
+    assert_eq!(String::from_utf8_lossy(&up_after.stdout).trim(), c2);
+
+    // Implicit `@{u}` on detached HEAD fails closed without mutating `up`.
+    let implicit = run_libra_command(&["branch", "-f", "@{u}", &c1], root);
+    assert!(!implicit.status.success());
+    assert!(
+        String::from_utf8_lossy(&implicit.stderr).contains("HEAD does not point to a branch"),
+        "stderr={}",
+        String::from_utf8_lossy(&implicit.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c2
+    );
+}

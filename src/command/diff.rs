@@ -341,6 +341,10 @@ pub struct DiffArgs {
     #[clap(long = "plumbing-raw-with-patch", hide = true)]
     pub plumbing_raw_with_patch: bool,
 
+    /// Plumbing `--patch-with-stat`: print the diffstat before the unified patch.
+    #[clap(long = "plumbing-stat-with-patch", hide = true)]
+    pub plumbing_stat_with_patch: bool,
+
     /// Output only the last line of `--stat`: the files-changed / insertions /
     /// deletions summary.
     #[clap(long)]
@@ -3319,6 +3323,14 @@ fn line_count(text: &str) -> usize {
 /// `-s`/`--check` modes render from the internal diff and bypass external
 /// drivers (matching Git, which never runs `diff.external` for those modes).
 fn patch_body_is_shown(args: &DiffArgs) -> bool {
+    if (args.plumbing_stat_with_patch || args.plumbing_raw_with_patch)
+        && !args.no_patch
+        && !args.name_only
+        && !args.name_status
+        && !args.check
+    {
+        return true;
+    }
     !(args.stat
         || args.compact_summary
         || args.numstat
@@ -5536,6 +5548,7 @@ async fn diff_text(
         cumulative: false,
         plumbing_raw: false,
         plumbing_raw_with_patch: false,
+        plumbing_stat_with_patch: false,
         stat_name_width: None,
         inter_hunk_context: None,
         ignore_matching_lines: None,

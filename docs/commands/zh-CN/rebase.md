@@ -47,7 +47,7 @@ Rebase 状态（剩余和已完成提交列表、原始 HEAD 和目标 base）�
 
 ## 提交签名
 
-重放提交（涵盖 `pick`/`reword`/`edit`/`fixup`/`squash`/`amend`/`fixup -C`/`fixup -c` 全部 8 个动作，以及 `--signoff` 尾注、交互式消息编辑与 `edit` 停止后 `--continue` 吸收暂存改动等重放后改写）都会先剥离旧 `gpgsig` 并完成消息/树改写，再经单一签名出口沿用 `libra commit` 的签名策略：显式 `commit.gpgSign` 优先（`true` 强制签名，`false` 保持不签名），未设置时按 `vault.signing=true` 签名，两者都未配置时不签名。签名格式同时支持默认 vault OpenPGP（`gpg.format=openpgp`）与 SSH（`gpg.format=ssh`，配合 `user.signingkey` 及可选 `gpg.ssh.program`，默认 `ssh-keygen`）。签名失败会在写入任何对象前中止。`--signoff` 尾注在签名前追加，因此最终签名覆盖包含 `Signed-off-by:` 的完整提交内容。
+重放提交（涵盖 `pick`/`reword`/`edit`/`fixup`/`squash`/`amend`/`fixup -C`/`fixup -c` 全部 8 个动作，以及 `--signoff` 尾注、交互式消息编辑与 `edit` 停止后 `--continue` 吸收暂存改动等重放后改写）都会先剥离旧 `gpgsig` 并完成消息/树改写，再经单一签名出口沿用 `libra commit` 的签名策略：显式 `commit.gpgSign` 优先（`true` 强制签名，`false` 保持不签名），未设置时按 `vault.signing=true` 签名，两者都未配置时不签名。签名格式同时支持默认 vault OpenPGP（`gpg.format=openpgp`）与 SSH（`gpg.format=ssh`，配合 `user.signingkey` 及可选 `gpg.ssh.program`，默认 `ssh-keygen`）。重放步发生签名失败时，不写任何提交对象且不移动分支/标签引用：Libra 会先将该步合并树写入索引与工作区，记录 `stopped_sha` 并以 `LBR-AUTH-001`（退出码 128）按冲突同构停止；签名仍不可用时重试 `libra rebase --continue` 保持停止态不变（不消费 todo），修复或关闭签名后执行 `libra rebase --continue` 即可继续完成重放且不丢失补丁，或执行 `libra rebase --abort` 完整复原到 rebase 前状态。`--signoff` 尾注在签名前追加，因此最终签名覆盖包含 `Signed-off-by:` 的完整提交内容。
 
 ## 选项
 

@@ -27,7 +27,7 @@ libra branch --show-current
 
 删除有两种形式：`-d` 执行安全删除，移除前会检查该分支是否已完全合并到当前分支；`-D` 无论合并状态如何都会强制删除。两者都拒绝删除你当前所在的分支。
 
-`branch -f <名称> [<起点>]` 可创建新分支或重置已有分支（当上游为本地分支时，支持将 `@{upstream}` / `<branch>@{upstream}` 解释为该本地分支名；上游为远程跟踪分支时 fail-closed 拒绝且不改写任何引用）。已有分支若在当前或其他 worktree 中检出，则拒绝重置；protect/archive 元数据也会以 `LBR-POLICY-001` 拒绝，`--force` 不会绕过策略。请先将相关 worktree 切到其他分支，或显式解除策略后再重试。重置会输出 `Reset branch`（`--json` 为 `data.action = "reset"`），并在分支 reflog 中记录旧、新指针。
+`branch -f <名称> [<起点>]` 可创建新分支或重置已有分支（当上游为本地分支时，支持将大小写不敏感的 `@{upstream}` / `@{u}` / `<branch>@{upstream}` / `<branch>@{u}` 解释为该本地分支名——分离 HEAD 下显式 `<branch>@{upstream}`/`<branch>@{u}` 仍可按指定分支解析，而隐式 `@{upstream}`/`@{u}` 报 `HEAD does not point to a branch` 失败；上游为远程跟踪分支时 fail-closed 拒绝且不改写任何引用）。已有分支若在当前或其他 worktree 中检出，则拒绝重置；protect/archive 元数据也会以 `LBR-POLICY-001` 拒绝，`--force` 不会绕过策略。请先将相关 worktree 切到其他分支，或显式解除策略后再重试。重置会输出 `Reset branch`（`--json` 为 `data.action = "reset"`），并在分支 reflog 中记录旧、新指针。
 
 强制重命名（`libra branch -M [<old>] <new>` 或 `libra branch -m -f [<old>] <new>`）可覆盖已有的非锁定目标分支，或将非锁定分支改名为尚未存在的 `main`；重命名当前分支时 HEAD 随之更新，若源分支或将被覆盖的目标分支在其它 worktree 中检出则在任何写入前拒绝。既有 `main` 与 AI 管理分支始终受保护，不能作为强制重命名的源或目标覆盖对象。强制删除请用 `-D`。
 

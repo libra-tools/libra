@@ -368,8 +368,10 @@ See the user-facing command page for capability-first discovery, `object-format=
 
 - 2026-11-25（issues/480 HP-26）：本地 Git 目标拒绝更新非裸仓库当前检出分支；`<ref>.lock` 已存在时 `create_new` 失败且不写 ref；非快进默认拒绝、`--force` 前滚；推送结果可由 `ls-remote`/`fetch` 回读。回归 `push_test::test_push_local_git_reject_and_reread`。
 
-## Issue #1048 `ext::` 传输拒绝合同（I1048-02）
+## Issue #1048 `ext::` 传输拒绝合同（I1048-02 / I1048-04）
 
 ext:: transport follows the configured policy
 
-`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `push` 经 `PushError::InvalidRemoteUrl` 映射为 `LBR-CLI-002` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `push` 经 `PushError::InvalidRemoteUrl` 映射为 `LBR-CLI-002` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略允许时，`ext::` 子进程接收 `GIT_EXT_SERVICE`、`GIT_EXT_SERVICE_NOPREFIX`、`GIT_NAMESPACE` 以及当前工作目录；完整 TC-2198 还依赖 I1048-05、I1048-06、I1048-08。

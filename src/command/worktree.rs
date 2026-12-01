@@ -127,6 +127,12 @@ pub enum WorktreeSubcommand {
         /// Without it a non-empty destination is refused.
         #[arg(short = 'f', long = "force")]
         force: bool,
+        /// Accept a filesystem PATH as the first positional argument (Git-style
+        /// `worktree add --git-compat PATH [TARGET]`), deriving the worktree
+        /// NAME from the normalized final path component. Cannot be combined
+        /// with `--path`.
+        #[arg(long = "git-compat")]
+        git_compat: bool,
     },
     /// List all known worktrees and their state.
     List {
@@ -613,8 +619,115 @@ fn reject_bare_repository_impl(
     Ok(())
 }
 
+/// Normalized `worktree add` positional/path inputs produced before opening
+/// the repository database or acquiring the registry lock (ADR-I1049-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedAddArgs {
+    pub(crate) name: String,
+    pub(crate) path: Option<String>,
+    pub(crate) target: Option<String>,
+}
+
+/// Extract a candidate worktree name from the final normal component of `raw_path`
+/// after stripping trailing path separators.
+fn derive_name_from_path(raw_path: &str) -> Option<&str> {
+    let trimmed = raw_path.trim_end_matches(|c| c == '/' || (cfg!(windows) && c == '\\'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    match Path::new(trimmed).components().next_back() {
+        Some(std::path::Component::Normal(component)) => component.to_str(),
+        _ => None,
+    }
+}
+
+/// Format the replacement invocation suggested when a path-shaped positional
+/// argument is passed without `--git-compat`.
+fn format_path_add_replacement(raw_name: &str, target: Option<&str>) -> String {
+    let suggested_name = derive_name_from_path(raw_name)
+        .filter(|candidate| crate::utils::worktree_layout::validate_name(candidate).is_ok())
+        .unwrap_or("<name>");
+    match target {
+        Some(target) => format!("libra worktree add {suggested_name} {target} --path {raw_name}"),
+        None => format!("libra worktree add {suggested_name} --path {raw_name}"),
+    }
+}
+
+/// Validate and normalize `worktree add` arguments before opening any
+/// repository database, running migrations, or creating `worktrees.lock`
+/// (ADR-I1049-01 / I1049-02).
+pub(crate) fn resolve_add_before_open(
+    raw_name: &str,
+    path: Option<&str>,
+    target: Option<&str>,
+    git_compat: bool,
+) -> CliResult<ResolvedAddArgs> {
+    use crate::utils::worktree_layout;
+
+    if git_compat {
+        if path.is_some() {
+            return Err(
+                CliError::command_usage("`--git-compat` cannot be combined with `--path`")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(129),
+            );
+        }
+        let derived = derive_name_from_path(raw_name).ok_or_else(|| {
+            CliError::command_usage(format!(
+                "invalid worktree path '{raw_name}' for `--git-compat`: cannot derive a valid worktree name from the final path component"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_exit_code(129)
+        })?;
+        worktree_layout::validate_name(derived).map_err(|error| {
+            CliError::command_usage(format!(
+                "invalid derived worktree name '{derived}' from path '{raw_name}': {error}"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_exit_code(129)
+        })?;
+        return Ok(ResolvedAddArgs {
+            name: derived.to_string(),
+            path: Some(raw_name.to_string()),
+            target: target.map(ToOwned::to_owned),
+        });
+    }
+
+    worktree_layout::validate_name(raw_name).map_err(|error| {
+        let replacement = format_path_add_replacement(raw_name, target);
+        CliError::command_usage(format!(
+            "invalid worktree name '{raw_name}': {error}; use `{replacement}` with a valid name to specify a filesystem destination"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidTarget)
+        .with_exit_code(129)
+    })?;
+
+    Ok(ResolvedAddArgs {
+        name: raw_name.to_string(),
+        path: path.map(ToOwned::to_owned),
+        target: target.map(ToOwned::to_owned),
+    })
+}
+
+/// Pre-open validation hook called from `cli::command_preflight` and
+/// `worktree::execute_safe` before any repository database is opened.
+pub(crate) fn validate_add_before_open(command: &WorktreeSubcommand) -> CliResult<()> {
+    if let WorktreeSubcommand::Add {
+        name,
+        path,
+        target,
+        git_compat,
+        ..
+    } = command
+    {
+        resolve_add_before_open(name, path.as_deref(), target.as_deref(), *git_compat)?;
+    }
+    Ok(())
+}
+
 pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResult<()> {
     let command = args.command;
+    validate_add_before_open(&command)?;
     #[cfg(unix)]
     let needs_repo = !matches!(&command, WorktreeSubcommand::Umount { .. });
     #[cfg(not(unix))]
@@ -693,13 +806,23 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             detach,
             new_branch,
             force,
+            git_compat,
         } => {
+            let resolved =
+                resolve_add_before_open(&name, path.as_deref(), target.as_deref(), git_compat)?;
             let _registry_lock = acquire_registry_lock_async()
                 .await
                 .map_err(WorktreeError::into_cli_error)?;
-            let result = add_worktree_locked(name, path, target, detach, new_branch, force)
-                .await
-                .map_err(WorktreeError::into_cli_error)?;
+            let result = add_worktree_locked(
+                resolved.name,
+                resolved.path,
+                resolved.target,
+                detach,
+                new_branch,
+                force,
+            )
+            .await
+            .map_err(WorktreeError::into_cli_error)?;
             render_add_worktree(&result, output)
         }
         WorktreeSubcommand::List {

@@ -110,6 +110,7 @@ Every Libra command accepts the following global flags:
 |---------|-------|-------------|-----|
 | `libra reset` | | Move HEAD and optionally reset index or working directory | [reset.md](reset.md) |
 | `libra merge` | | Fast-forward merge a branch into the current branch | [merge.md](merge.md) |
+| `libra fmt-merge-msg` | | Produce a merge commit message from `FETCH_HEAD` or stdin | [fmt-merge-msg.md](fmt-merge-msg.md) |
 | `libra mergetool` | | Resolve ordinary content conflicts using a configured external tool | [mergetool.md](mergetool.md) |
 | `libra merge-file` | | Three-way merge of three files (git merge-file) | [merge-file.md](merge-file.md) |
 | `libra merge-base` | | Find the best common ancestor(s) of two commits | [merge-base.md](merge-base.md) |
@@ -212,6 +213,7 @@ These entries complete the current CLI index. `media` requires a build with the 
 | `libra notes` | public | Manage commit notes | [notes.md](notes.md) |
 | `libra op` | public | Inspect and restore command-level operation history | [op.md](op.md) |
 | `libra pack-objects` | hidden plumbing | Create a pack from object IDs on stdin | [pack-objects.md](pack-objects.md) |
+| `libra multi-pack-index` | hidden plumbing | Write a multi-pack index (`objects/pack/multi-pack-index`) | [multi-pack-index.md](multi-pack-index.md) |
 | `libra repack` | public | Combine repository objects into a pack | [repack.md](repack.md) |
 | `libra review` | public | Run read-only external-agent code reviews | [review.md](review.md) |
 | `libra sparse-view` | public | Manage read-only sparse view filters | [sparse-view.md](sparse-view.md) |

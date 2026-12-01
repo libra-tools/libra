@@ -27,8 +27,8 @@ use tempfile::tempdir;
 use tokio::sync::mpsc;
 
 use super::{
-    assert_cli_success, init_repo_via_cli, parse_cli_error_stderr, parse_json_stdout,
-    run_libra_command,
+    assert_cli_success, configure_identity_via_cli, init_repo_via_cli, parse_cli_error_stderr,
+    parse_json_stdout, run_libra_command, run_libra_command_with_stdin,
 };
 
 /// Expected pack contents for validation
@@ -690,4 +690,571 @@ fn index_pack_blake3_v2() -> Result<(), GitError> {
         HashKind::Blake3,
         "encode-blake3-small",
     )
+}
+
+// ── Issue #1046 (I1046-02 & I1046-03): pack-objects --index-version & multi-pack-index write ──
+
+fn system_git_for_pack_verify() -> String {
+    std::env::var("LIBRA_FIXED_GIT").unwrap_or_else(|_| "git".to_string())
+}
+
+fn run_git_verify_pack(idx_path: &std::path::Path, object_format: &str) -> std::process::Output {
+    let git = system_git_for_pack_verify();
+    let scratch = tempdir().expect("tempdir for git verify-pack");
+    // Run `git verify-pack` inside a matching-format scratch repo so Git knows
+    // the hash algorithm (SHA-1 vs SHA-256) when reading v1/v2 `.idx` files.
+    let init = std::process::Command::new(&git)
+        .args(["init", "-q", &format!("--object-format={object_format}")])
+        .current_dir(scratch.path())
+        .output()
+        .expect("git init scratch repo");
+    assert!(
+        init.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    std::process::Command::new(&git)
+        .args(["verify-pack", "-v", idx_path.to_str().expect("utf8 path")])
+        .current_dir(scratch.path())
+        .output()
+        .expect("git verify-pack")
+}
+
+fn create_pack_objects_fixture_repo(sha256: bool) -> tempfile::TempDir {
+    let repo = tempdir().expect("pack-objects fixture tempdir");
+    let p = repo.path();
+    let init_args: &[&str] = if sha256 {
+        &["init", "--object-format=sha256"]
+    } else {
+        &["init"]
+    };
+    assert_cli_success(&run_libra_command(init_args, p), "libra init");
+    configure_identity_via_cli(p);
+    fs::write(p.join("a.txt"), "a".repeat(256)).expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "first", "--no-verify"], p),
+        "commit first",
+    );
+    fs::write(p.join("b.txt"), "b".repeat(512)).expect("write b.txt");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add b.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit second",
+    );
+    repo
+}
+
+fn all_object_ids(repo: &std::path::Path) -> String {
+    let out = run_libra_command(&["rev-list", "--objects", "--all"], repo);
+    assert_cli_success(&out, "rev-list --objects --all");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn pack_objects_issue1046_index_v2_writes_pack_and_idx() {
+    let repo = create_pack_objects_fixture_repo(false);
+    let p = repo.path();
+    let ids = all_object_ids(p);
+    let base = ".libra/objects/pack/test-v2";
+    let out = run_libra_command_with_stdin(&["pack-objects", "--index-version=2", base], p, &ids);
+    assert_cli_success(&out, "pack-objects --index-version=2");
+    let checksum = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let pack_path = p.join(format!("{base}-{checksum}.pack"));
+    let idx_path = p.join(format!("{base}-{checksum}.idx"));
+    assert!(pack_path.is_file(), "expected {}", pack_path.display());
+    let idx_bytes = fs::read(&idx_path).expect("read v2 idx");
+    assert!(!idx_bytes.is_empty());
+    assert_eq!(&idx_bytes[0..4], &[0xff, b't', b'O', b'c']);
+    assert_eq!(u32::from_be_bytes(idx_bytes[4..8].try_into().unwrap()), 2);
+}
+
+#[test]
+fn pack_objects_issue1046_index_v1_git_verify() {
+    let repo = create_pack_objects_fixture_repo(false);
+    let p = repo.path();
+    let ids = all_object_ids(p);
+    let base = ".libra/objects/pack/test-v1";
+    let out = run_libra_command_with_stdin(&["pack-objects", "--index-version=1", base], p, &ids);
+    assert_cli_success(&out, "pack-objects --index-version=1");
+    let checksum = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let idx_path = p.join(format!("{base}-{checksum}.idx"));
+    let idx_bytes = fs::read(&idx_path).expect("read v1 idx");
+    assert_ne!(
+        &idx_bytes[0..4],
+        &[0xff, b't', b'O', b'c'],
+        "must be v1 idx"
+    );
+    let verify = run_git_verify_pack(&idx_path, "sha1");
+    assert!(
+        verify.status.success(),
+        "git verify-pack v1 failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+#[test]
+fn pack_objects_issue1046_index_v2_threshold_64bit_git_verify() {
+    let repo = create_pack_objects_fixture_repo(false);
+    let p = repo.path();
+    let ids = all_object_ids(p);
+    let base = ".libra/objects/pack/test-v2-64";
+    let out =
+        run_libra_command_with_stdin(&["pack-objects", "--index-version=2,0x40", base], p, &ids);
+    assert_cli_success(&out, "pack-objects --index-version=2,0x40");
+    let checksum = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let idx_path = p.join(format!("{base}-{checksum}.idx"));
+    let idx_bytes = fs::read(&idx_path).expect("read v2 idx");
+    assert_eq!(&idx_bytes[0..4], &[0xff, b't', b'O', b'c']);
+
+    let obj_count =
+        u32::from_be_bytes(idx_bytes[8 + 255 * 4..8 + 256 * 4].try_into().unwrap()) as usize;
+    let off32_start = 8 + 256 * 4 + obj_count * 20 + obj_count * 4;
+    let off64_start = off32_start + obj_count * 4;
+    let trailer_start = idx_bytes.len() - 40;
+    assert!(
+        trailer_start > off64_start,
+        "expected non-empty 64-bit offset table when threshold=0x40"
+    );
+    let mut found_gt_0x40 = false;
+    for &chunk in idx_bytes[off64_start..trailer_start].as_chunks::<8>().0 {
+        let off = u64::from_be_bytes(chunk);
+        if off > 0x40 {
+            found_gt_0x40 = true;
+        }
+    }
+    assert!(
+        found_gt_0x40,
+        "expected at least one 64-bit offset > 0x40 in large offset table"
+    );
+
+    let verify = run_git_verify_pack(&idx_path, "sha1");
+    assert!(
+        verify.status.success(),
+        "git verify-pack v2,0x40 failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+#[test]
+fn pack_objects_issue1046_index_v2_git_verify() {
+    let repo = create_pack_objects_fixture_repo(false);
+    let p = repo.path();
+    let ids = all_object_ids(p);
+    let base = ".libra/objects/pack/test-v2-default";
+    let out = run_libra_command_with_stdin(&["pack-objects", "--index-version=2", base], p, &ids);
+    assert_cli_success(&out, "pack-objects --index-version=2");
+    let checksum = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let idx_path = p.join(format!("{base}-{checksum}.idx"));
+    let verify = run_git_verify_pack(&idx_path, "sha1");
+    assert!(
+        verify.status.success(),
+        "git verify-pack v2 failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+#[test]
+fn pack_objects_issue1046_index_v1_sha256_git_verify() {
+    let repo = create_pack_objects_fixture_repo(true);
+    let p = repo.path();
+    let ids = all_object_ids(p);
+    let base = ".libra/objects/pack/test-v1-sha256";
+    let out = run_libra_command_with_stdin(&["pack-objects", "--index-version=1", base], p, &ids);
+    assert_cli_success(&out, "pack-objects --index-version=1 sha256");
+    let checksum = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(checksum.len(), 64, "sha256 checksum should be 64 hex chars");
+    let idx_path = p.join(format!("{base}-{checksum}.idx"));
+    let idx_bytes = fs::read(&idx_path).expect("read sha256 v1 idx");
+    assert_ne!(
+        &idx_bytes[0..4],
+        &[0xff, b't', b'O', b'c'],
+        "must be v1 idx"
+    );
+    let verify = run_git_verify_pack(&idx_path, "sha256");
+    assert!(
+        verify.status.success(),
+        "git verify-pack v1 sha256 failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+#[test]
+fn pack_objects_issue1046_stdout_writes_no_idx() {
+    let repo = create_pack_objects_fixture_repo(false);
+    let p = repo.path();
+    let ids = all_object_ids(p);
+    let out = run_libra_command_with_stdin(&["pack-objects", "--stdout"], p, &ids);
+    assert_cli_success(&out, "pack-objects --stdout");
+    assert!(out.stdout.starts_with(b"PACK"), "expected PACK stream");
+    let pack_dir = p.join(".libra/objects/pack");
+    if pack_dir.is_dir() {
+        let idx_count = fs::read_dir(&pack_dir)
+            .expect("read pack dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".idx"))
+            .count();
+        assert_eq!(idx_count, 0, "--stdout must not create any .idx file");
+    }
+}
+
+#[test]
+fn pack_objects_issue1046_stdout_single_checksum() {
+    let repo = create_pack_objects_fixture_repo(false);
+    let p = repo.path();
+    let ids = all_object_ids(p);
+    let base = ".libra/objects/pack/test-ck";
+    let out = run_libra_command_with_stdin(&["pack-objects", "--index-version=2", base], p, &ids);
+    assert_cli_success(&out, "pack-objects single checksum");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "expected exactly 1 line: {stdout:?}");
+    assert_eq!(
+        lines[0].len(),
+        40,
+        "expected 40-char sha1 hex: {:?}",
+        lines[0]
+    );
+    assert!(lines[0].chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+#[test]
+fn pack_objects_issue1046_absolute_prefix_writes_pack() {
+    let repo = create_pack_objects_fixture_repo(false);
+    let p = repo.path();
+    let ids = all_object_ids(p);
+    let out_dir = tempdir().expect("external dir");
+    let abs_prefix = out_dir.path().join("prefix");
+    let out = run_libra_command_with_stdin(
+        &[
+            "pack-objects",
+            "--index-version=2",
+            abs_prefix.to_str().expect("utf8"),
+        ],
+        p,
+        &ids,
+    );
+    assert_cli_success(&out, "pack-objects absolute prefix");
+    let checksum = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let pack_path = out_dir.path().join(format!("prefix-{checksum}.pack"));
+    let idx_path = out_dir.path().join(format!("prefix-{checksum}.idx"));
+    assert!(pack_path.is_file(), "expected {}", pack_path.display());
+    assert!(idx_path.is_file(), "expected {}", idx_path.display());
+}
+
+// ── Issue #1046 (I1046-03): multi-pack-index write ──
+
+struct TwoPackMidxFixture {
+    repo: tempfile::TempDir,
+    idx1_name: String,
+    idx2_name: String,
+    idx1_entries: std::collections::BTreeMap<String, u64>,
+    idx2_entries: std::collections::BTreeMap<String, u64>,
+}
+
+fn parse_verify_pack_entries(
+    idx_path: &std::path::Path,
+) -> std::collections::BTreeMap<String, u64> {
+    let verify = run_git_verify_pack(idx_path, "sha1");
+    assert!(
+        verify.status.success(),
+        "git verify-pack failed on {}: {}",
+        idx_path.display(),
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    let mut map = std::collections::BTreeMap::new();
+    for line in stdout.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5 && cols[0].len() == 40 && cols[0].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            let offset: u64 = cols[4].parse().expect("offset col");
+            map.insert(cols[0].to_string(), offset);
+        }
+    }
+    map
+}
+
+fn create_two_pack_midx_fixture() -> TwoPackMidxFixture {
+    let repo = tempdir().expect("midx fixture tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+    configure_identity_via_cli(p);
+
+    // Commit 1 -> pack1 with v1 idx
+    fs::write(p.join("one.txt"), "pack-one-data\n").expect("write one.txt");
+    assert_cli_success(&run_libra_command(&["add", "one.txt"], p), "add one");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], p),
+        "commit one",
+    );
+    let ids1 = all_object_ids(p);
+    let out1 = run_libra_command_with_stdin(
+        &[
+            "pack-objects",
+            "--index-version=1",
+            ".libra/objects/pack/pack1",
+        ],
+        p,
+        &ids1,
+    );
+    assert_cli_success(&out1, "pack1 v1");
+    let ck1 = String::from_utf8_lossy(&out1.stdout).trim().to_string();
+    let idx1_name = format!("pack1-{ck1}.idx");
+
+    // Commit 2 -> pack2 with ONLY commit2's new objects (disjoint from pack1), v2 idx
+    fs::write(p.join("two.txt"), "pack-two-data\n").expect("write two.txt");
+    assert_cli_success(&run_libra_command(&["add", "two.txt"], p), "add two");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two", "--no-verify"], p),
+        "commit two",
+    );
+    let rev2 = run_libra_command(&["rev-list", "--objects", "HEAD", "^HEAD~1"], p);
+    assert_cli_success(&rev2, "rev-list commit2");
+    let ids2 = String::from_utf8_lossy(&rev2.stdout).into_owned();
+    let out2 = run_libra_command_with_stdin(
+        &[
+            "pack-objects",
+            "--index-version=2",
+            ".libra/objects/pack/pack2",
+        ],
+        p,
+        &ids2,
+    );
+    assert_cli_success(&out2, "pack2 v2");
+    let ck2 = String::from_utf8_lossy(&out2.stdout).trim().to_string();
+    let idx2_name = format!("pack2-{ck2}.idx");
+
+    let pack_dir = p.join(".libra/objects/pack");
+    let idx1_entries = parse_verify_pack_entries(&pack_dir.join(&idx1_name));
+    let idx2_entries = parse_verify_pack_entries(&pack_dir.join(&idx2_name));
+    assert!(!idx1_entries.is_empty());
+    assert!(!idx2_entries.is_empty());
+    // Ensure disjoint fixtures.
+    for oid in idx1_entries.keys() {
+        assert!(!idx2_entries.contains_key(oid), "fixtures must be disjoint");
+    }
+
+    TwoPackMidxFixture {
+        repo,
+        idx1_name,
+        idx2_name,
+        idx1_entries,
+        idx2_entries,
+    }
+}
+
+/// Parse a MIDX v1 file into `(pack_names, Vec<(oid_hex, pack_name, offset)>)`.
+fn parse_midx_v1(midx_path: &std::path::Path) -> (Vec<String>, Vec<(String, String, u64)>) {
+    let d = fs::read(midx_path).expect("read midx");
+    assert_eq!(&d[0..4], b"MIDX");
+    assert_eq!(d[4], 1, "MIDX v1");
+    assert_eq!(d[5], 1, "SHA-1");
+    let nchunks = d[6] as usize;
+    let npacks = u32::from_be_bytes(d[8..12].try_into().unwrap()) as usize;
+
+    let mut chunks = std::collections::HashMap::new();
+    for i in 0..nchunks {
+        let base = 12 + i * 12;
+        let id: [u8; 4] = d[base..base + 4].try_into().unwrap();
+        let off = u64::from_be_bytes(d[base + 4..base + 12].try_into().unwrap()) as usize;
+        let next_off = u64::from_be_bytes(d[base + 16..base + 24].try_into().unwrap()) as usize;
+        chunks.insert(id, &d[off..next_off]);
+    }
+    let pnam = chunks[b"PNAM"];
+    let mut pack_names: Vec<String> = pnam
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8(s.to_vec()).expect("utf8 pack name"))
+        .collect();
+    assert_eq!(pack_names.len(), npacks);
+
+    let oidf = chunks[b"OIDF"];
+    let total = u32::from_be_bytes(oidf[255 * 4..256 * 4].try_into().unwrap()) as usize;
+    let oidl = chunks[b"OIDL"];
+    let ooff = chunks[b"OOFF"];
+    let loff = chunks.get(b"LOFF").copied();
+
+    let mut objs = Vec::with_capacity(total);
+    for i in 0..total {
+        let oid = hex::encode(&oidl[i * 20..(i + 1) * 20]);
+        let pack_id = u32::from_be_bytes(ooff[i * 8..i * 8 + 4].try_into().unwrap()) as usize;
+        let raw_off = u32::from_be_bytes(ooff[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+        let off = if (raw_off & 0x8000_0000) != 0 {
+            let lidx = (raw_off & 0x7fff_ffff) as usize;
+            let lbytes = loff.expect("LOFF chunk");
+            u64::from_be_bytes(lbytes[lidx * 8..lidx * 8 + 8].try_into().unwrap())
+        } else {
+            u64::from(raw_off)
+        };
+        objs.push((oid, pack_names[pack_id].clone(), off));
+    }
+    pack_names.sort();
+    (pack_names, objs)
+}
+
+#[test]
+fn midx_write_two_packs_creates_file() {
+    let fx = create_two_pack_midx_fixture();
+    let p = fx.repo.path();
+    let out = run_libra_command(&["multi-pack-index", "write"], p);
+    assert_cli_success(&out, "multi-pack-index write");
+    let midx = p.join(".libra/objects/pack/multi-pack-index");
+    assert!(midx.is_file(), "expected {}", midx.display());
+    let bytes = fs::read(&midx).expect("read midx");
+    assert_eq!(&bytes[0..4], b"MIDX");
+}
+
+#[test]
+fn midx_write_without_idx_exits_nonzero() {
+    let repo = tempdir().expect("empty repo");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+    let out = run_libra_command(&["multi-pack-index", "write"], p);
+    assert!(
+        !out.status.success(),
+        "multi-pack-index write without any idx must exit non-zero"
+    );
+    assert!(!p.join(".libra/objects/pack/multi-pack-index").exists());
+}
+
+#[test]
+fn midx_write_read_midx_object_count() {
+    let fx = create_two_pack_midx_fixture();
+    let p = fx.repo.path();
+    assert_cli_success(
+        &run_libra_command(&["multi-pack-index", "write"], p),
+        "multi-pack-index write",
+    );
+    let (_packs, objs) = parse_midx_v1(&p.join(".libra/objects/pack/multi-pack-index"));
+    assert_eq!(
+        objs.len(),
+        fx.idx1_entries.len() + fx.idx2_entries.len(),
+        "MIDX object count must equal sum of both disjoint packs"
+    );
+}
+
+#[test]
+fn midx_write_read_midx_object_mapping() {
+    let fx = create_two_pack_midx_fixture();
+    let p = fx.repo.path();
+    assert_cli_success(
+        &run_libra_command(&["multi-pack-index", "write"], p),
+        "multi-pack-index write",
+    );
+    let (_packs, objs) = parse_midx_v1(&p.join(".libra/objects/pack/multi-pack-index"));
+    for (oid, pack_name, off) in objs {
+        if pack_name == fx.idx1_name {
+            assert_eq!(fx.idx1_entries.get(&oid), Some(&off));
+        } else if pack_name == fx.idx2_name {
+            assert_eq!(fx.idx2_entries.get(&oid), Some(&off));
+        } else {
+            panic!("unexpected pack name in MIDX: {pack_name}");
+        }
+    }
+}
+
+#[test]
+fn midx_write_verify_pack_offsets() {
+    let fx = create_two_pack_midx_fixture();
+    let p = fx.repo.path();
+    assert_cli_success(
+        &run_libra_command(&["multi-pack-index", "write"], p),
+        "multi-pack-index write",
+    );
+    let (_packs, objs) = parse_midx_v1(&p.join(".libra/objects/pack/multi-pack-index"));
+    let pack_dir = p.join(".libra/objects/pack");
+    let vp1 = parse_verify_pack_entries(&pack_dir.join(&fx.idx1_name));
+    let vp2 = parse_verify_pack_entries(&pack_dir.join(&fx.idx2_name));
+    for (oid, pack_name, off) in objs {
+        let expected = if pack_name == fx.idx1_name {
+            vp1.get(&oid)
+        } else {
+            vp2.get(&oid)
+        };
+        assert_eq!(
+            expected,
+            Some(&off),
+            "MIDX offset for {oid} in {pack_name} must match git verify-pack -v"
+        );
+    }
+}
+
+#[test]
+fn midx_write_read_midx_exits_zero() {
+    let fx = create_two_pack_midx_fixture();
+    let p = fx.repo.path();
+    assert_cli_success(
+        &run_libra_command(&["multi-pack-index", "write"], p),
+        "multi-pack-index write",
+    );
+    let git = system_git_for_pack_verify();
+    let scratch = tempdir().expect("scratch git repo for midx verify");
+    let init = std::process::Command::new(&git)
+        .args(["init", "-q"])
+        .current_dir(scratch.path())
+        .output()
+        .expect("git init scratch");
+    assert!(
+        init.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let verify = std::process::Command::new(&git)
+        .args([
+            "multi-pack-index",
+            &format!("--object-dir={}", p.join(".libra/objects").display()),
+            "verify",
+        ])
+        .env("GIT_OBJECT_DIRECTORY", p.join(".libra/objects"))
+        .current_dir(scratch.path())
+        .output()
+        .expect("git multi-pack-index verify");
+    assert!(
+        verify.status.success(),
+        "git multi-pack-index verify failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+#[test]
+fn midx_write_sha256_repo_fails_closed() {
+    let repo = create_pack_objects_fixture_repo(true);
+    let p = repo.path();
+    let ids = all_object_ids(p);
+    assert_cli_success(
+        &run_libra_command_with_stdin(
+            &[
+                "pack-objects",
+                "--index-version=2",
+                ".libra/objects/pack/p256",
+            ],
+            p,
+            &ids,
+        ),
+        "pack-objects sha256",
+    );
+    let out = run_libra_command(&["multi-pack-index", "write"], p);
+    assert!(
+        !out.status.success(),
+        "multi-pack-index write on SHA-256 repo must fail closed"
+    );
+    assert!(!p.join(".libra/objects/pack/multi-pack-index").exists());
+}
+
+#[test]
+fn midx_write_truncated_idx_fails_closed() {
+    let fx = create_two_pack_midx_fixture();
+    let p = fx.repo.path();
+    let idx_path = p.join(".libra/objects/pack").join(&fx.idx1_name);
+    let mut bytes = fs::read(&idx_path).expect("read idx");
+    bytes.truncate(bytes.len() / 2);
+    fs::write(&idx_path, bytes).expect("write truncated idx");
+
+    let out = run_libra_command(&["multi-pack-index", "write"], p);
+    assert!(
+        !out.status.success(),
+        "multi-pack-index write with truncated idx must fail closed"
+    );
+    assert!(!p.join(".libra/objects/pack/multi-pack-index").exists());
 }

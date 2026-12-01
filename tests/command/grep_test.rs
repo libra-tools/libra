@@ -4812,3 +4812,803 @@ grep_refusal_gates!(
     env = &[],
     setup = gp04_setup_bad_funcname
 );
+
+// ── GP-06: Color output (ADR-GP-08) ──────────────────────────────────
+
+fn gp06_cfg(repo: &Path, key: &str, value: &str) {
+    assert_cli_success(
+        &run_libra_command(&["config", key, value], repo),
+        &format!("config {key}={value}"),
+    );
+}
+
+fn gp06_setup_bad_slot_value(repo: &Path) {
+    gp06_cfg(repo, "color.grep.match", "bogus");
+}
+
+fn gp06_setup_bad_color_bool(repo: &Path) {
+    gp06_cfg(repo, "color.grep", "bogus");
+}
+
+#[test]
+fn gp06_line_column() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-n",
+            "--column",
+            "-e",
+            "mmap",
+            "--",
+            "file",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_line_column");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    assert_eq!(
+        first,
+        "\x1b[35mfile\x1b[m\x1b[36m:\x1b[m\x1b[32m1\x1b[m\x1b[36m:\x1b[m\x1b[32m5\x1b[m\x1b[36m:\x1b[mfoo \x1b[1;31mmmap\x1b[m bar"
+    );
+}
+
+#[test]
+fn gp06_context() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-C1",
+            "-e",
+            "only",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_context");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mand.txt\x1b[m\x1b[36m-\x1b[mfoo bar baz\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[mfoo \x1b[1;31monly\x1b[m\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[mbar \x1b[1;31monly\x1b[m\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_invert_match_context() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-v",
+            "-C1",
+            "-e",
+            "only",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_invert_match_context");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[mfoo bar baz\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m-\x1b[mfoo \x1b[1;31monly\x1b[m\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_function() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["--color=always", "grep", "-n", "-p", "return", "hello.c"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_function");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mhello.c\x1b[m\x1b[36m=\x1b[m\x1b[32m3\x1b[m\x1b[36m=\x1b[mint main(int argc, const char **argv)\n",
+            "\x1b[35mhello.c\x1b[m\x1b[36m:\x1b[m\x1b[32m6\x1b[m\x1b[36m:\x1b[m\t\x1b[1;31mreturn\x1b[m 0;\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_null() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-z",
+            "-n",
+            "-e",
+            "foo",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_null");
+    assert_eq!(
+        out.stdout,
+        b"\x1b[35mand.txt\x1b[m\0\x1b[32m1\x1b[m\0\x1b[1;31mfoo\x1b[m bar baz\n\x1b[35mand.txt\x1b[m\0\x1b[32m2\x1b[m\0\x1b[1;31mfoo\x1b[m only\n"
+    );
+}
+
+#[test]
+fn gp06_count() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["--color=always", "grep", "-c", "-e", "foo", "--", "and.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_count");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[m2\n"
+    );
+}
+
+#[test]
+fn gp06_files() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["--color=always", "grep", "-l", "-e", "foo"], &repo);
+    assert_cli_success(&out, "gp06_files");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "\x1b[35mand.txt\x1b[m\n\x1b[35mfile\x1b[m\n"
+    );
+}
+
+#[test]
+fn gp06_rev_prefix() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["--color=always", "grep", "-e", "vvv", "HEAD", "--", "v"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_rev_prefix");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "\x1b[35mHEAD:v\x1b[m\x1b[36m:\x1b[m\x1b[1;31mvvv\x1b[m\n"
+    );
+}
+
+#[test]
+fn gp06_heading_break() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "--heading",
+            "--break",
+            "-e",
+            "vvv",
+            "--",
+            "v",
+            "t/v",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_heading_break");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "\x1b[35mt/v\x1b[m\n\x1b[1;31mvvv\x1b[m\n\n\x1b[35mv\x1b[m\n\x1b[1;31mvvv\x1b[m\n"
+    );
+}
+
+#[test]
+fn gp06_slot_config() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep.filename", "yellow");
+    gp06_cfg(&repo, "color.grep.linenumber", "blue");
+    gp06_cfg(&repo, "color.grep.selected", "green");
+    gp06_cfg(&repo, "color.grep.context", "red");
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-n",
+            "-C1",
+            "-e",
+            "only",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_slot_config");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[33mand.txt\x1b[m\x1b[36m-\x1b[m\x1b[34m1\x1b[m\x1b[36m-\x1b[m\x1b[31mfoo bar baz\x1b[m\n",
+            "\x1b[33mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[34m2\x1b[m\x1b[36m:\x1b[m\x1b[32mfoo \x1b[m\x1b[1;31monly\x1b[m\x1b[32m\x1b[m\n",
+            "\x1b[33mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[34m3\x1b[m\x1b[36m:\x1b[m\x1b[32mbar \x1b[m\x1b[1;31monly\x1b[m\x1b[32m\x1b[m\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_rgb_and_attribute() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep.matchSelected", "#ff0000");
+    gp06_cfg(&repo, "color.grep.filename", "bold");
+    let out = run_libra_command(
+        &["--color=always", "grep", "-e", "foo", "--", "and.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_rgb_and_attribute");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    assert_eq!(
+        first,
+        "\x1b[1mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[38;2;255;0;0mfoo\x1b[m bar baz"
+    );
+}
+
+#[test]
+fn gp06_config_always() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep", "always");
+    let out = run_libra_command(&["grep", "-e", "foo", "--", "and.txt"], &repo);
+    assert_cli_success(&out, "gp06_config_always");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    assert_eq!(
+        first,
+        "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m bar baz"
+    );
+}
+
+#[test]
+fn gp06_ui_always() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.ui", "always");
+    let out = run_libra_command(&["grep", "-e", "foo", "--", "and.txt"], &repo);
+    assert_cli_success(&out, "gp06_ui_always");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    assert_eq!(
+        first,
+        "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m bar baz"
+    );
+}
+
+#[test]
+fn gp06_no_color_wins() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep", "always");
+    let out = run_libra_command(&["--no-color", "grep", "-e", "foo", "--", "and.txt"], &repo);
+    assert_cli_success(&out, "gp06_no_color_wins");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "and.txt:foo bar baz\nand.txt:foo only\n"
+    );
+}
+
+#[test]
+fn gp06_color_flag_wins() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep", "never");
+    let out = run_libra_command(&["--color", "grep", "-e", "foo", "--", "and.txt"], &repo);
+    assert_cli_success(&out, "gp06_color_flag_wins");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    assert_eq!(
+        first,
+        "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m bar baz"
+    );
+}
+
+#[test]
+fn gp06_auto_piped_plain() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-e", "foo", "--", "and.txt"], &repo);
+    assert_cli_success(&out, "gp06_auto_piped_plain");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "and.txt:foo bar baz\nand.txt:foo only\n"
+    );
+}
+
+#[test]
+fn gp06_separator_config() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep.separator", "red");
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-C1",
+            "-e",
+            "^foo mmap bar$",
+            "-e",
+            "baz$",
+            "--",
+            "file",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_separator_config");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mfile\x1b[m\x1b[31m:\x1b[m\x1b[1;31mfoo mmap bar\x1b[m\n",
+            "\x1b[35mfile\x1b[m\x1b[31m-\x1b[mfoo_mmap bar\n",
+            "\x1b[31m--\x1b[m\n",
+            "\x1b[35mfile\x1b[m\x1b[31m-\x1b[mfoo mmap bar_mmap\n",
+            "\x1b[35mfile\x1b[m\x1b[31m:\x1b[mfoo_mmap bar mmap \x1b[1;31mbaz\x1b[m\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_match_alias() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep.match", "yellow");
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-C1",
+            "-e",
+            "only",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_match_alias");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mand.txt\x1b[m\x1b[36m-\x1b[mfoo bar baz\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[mfoo \x1b[33monly\x1b[m\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[mbar \x1b[33monly\x1b[m\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_and_not_context() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep.matchSelected", "green");
+    gp06_cfg(&repo, "color.grep.matchContext", "blue");
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-C1",
+            "-e",
+            "foo",
+            "--and",
+            "--not",
+            "-e",
+            "bar",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_and_not_context");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mand.txt\x1b[m\x1b[36m-\x1b[m\x1b[34mfoo\x1b[m \x1b[34mbar\x1b[m baz\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[32mfoo\x1b[m only\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m-\x1b[m\x1b[34mbar\x1b[m only\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_overlap_longest() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-e",
+            "foo",
+            "-e",
+            "foo mmap",
+            "--",
+            "file",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_overlap_longest");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    assert_eq!(
+        first,
+        "\x1b[35mfile\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo mmap\x1b[m bar"
+    );
+}
+
+#[test]
+fn gp06_zero_width_first_no_highlight() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-e",
+            "",
+            "-e",
+            "only",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_zero_width_first_no_highlight");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[mfoo bar baz\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[mfoo only\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[mbar only\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_zero_width_after_longer() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-e",
+            "",
+            "-e",
+            "foo",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_zero_width_after_longer");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m bar baz\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m only\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[mbar only\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_invert_and_highlight() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-v",
+            "-e",
+            "foo",
+            "--and",
+            "-e",
+            "bar",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_invert_and_highlight");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m only\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[1;31mbar\x1b[m only\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_invert_not_highlight() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-v",
+            "--not",
+            "-e",
+            "only",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_invert_not_highlight");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[mfoo \x1b[1;31monly\x1b[m\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[mbar \x1b[1;31monly\x1b[m\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_function_slot_context() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep.function", "yellow");
+    gp06_cfg(&repo, "color.grep.matchSelected", "green");
+    gp06_cfg(&repo, "color.grep.matchContext", "blue");
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-p",
+            "-C3",
+            "-e",
+            "int",
+            "--and",
+            "-e",
+            "Hello",
+            "hello.c",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_function_slot_context");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mhello.c\x1b[m\x1b[36m-\x1b[m\n",
+            "\x1b[35mhello.c\x1b[m\x1b[36m=\x1b[m\x1b[33m\x1b[m\x1b[34mint\x1b[m\x1b[33m main(\x1b[m\x1b[34mint\x1b[m\x1b[33m argc, const char **argv)\x1b[m\n",
+            "\x1b[35mhello.c\x1b[m\x1b[36m-\x1b[m{\n",
+            "\x1b[35mhello.c\x1b[m\x1b[36m:\x1b[m\tpr\x1b[32mint\x1b[mf(\"\x1b[32mHello\x1b[m world.\\n\");\n",
+            "\x1b[35mhello.c\x1b[m\x1b[36m-\x1b[m\treturn 0;\n",
+            "\x1b[35mhello.c\x1b[m\x1b[36m-\x1b[m\t/* char ?? */\n",
+            "\x1b[35mhello.c\x1b[m\x1b[36m-\x1b[m}\n",
+        )
+    );
+}
+
+#[test]
+fn gp06_function_slot_plain() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep.function", "yellow");
+    let out = run_libra_command(
+        &["--color=always", "grep", "-p", "return", "hello.c"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_function_slot_plain");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    assert_eq!(
+        first,
+        "\x1b[35mhello.c\x1b[m\x1b[36m=\x1b[m\x1b[33mint main(int argc, const char **argv)\x1b[m"
+    );
+}
+
+#[test]
+fn gp06_bool_yes_accepted() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep", "yes");
+    let out = run_libra_command(&["grep", "-e", "foo", "--", "and.txt"], &repo);
+    assert_cli_success(&out, "gp06_bool_yes_accepted");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "and.txt:foo bar baz\nand.txt:foo only\n"
+    );
+}
+
+#[test]
+fn gp06_bool_numeric_accepted() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep", "2");
+    let out = run_libra_command(&["grep", "-e", "foo", "--", "and.txt"], &repo);
+    assert_cli_success(&out, "gp06_bool_numeric_accepted");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "and.txt:foo bar baz\nand.txt:foo only\n"
+    );
+}
+
+#[test]
+fn gp06_bool_off_accepted() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.ui", "off");
+    let out = run_libra_command(&["grep", "-e", "foo", "--", "and.txt"], &repo);
+    assert_cli_success(&out, "gp06_bool_off_accepted");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "and.txt:foo bar baz\nand.txt:foo only\n"
+    );
+}
+
+#[test]
+fn gp06_and_context() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp06_cfg(&repo, "color.grep.matchSelected", "green");
+    gp06_cfg(&repo, "color.grep.matchContext", "blue");
+    let out = run_libra_command(
+        &[
+            "--color=always",
+            "grep",
+            "-C1",
+            "-e",
+            "foo",
+            "--and",
+            "-e",
+            "bar",
+            "--",
+            "and.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp06_and_context");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "\x1b[35mand.txt\x1b[m\x1b[36m:\x1b[m\x1b[32mfoo\x1b[m \x1b[32mbar\x1b[m baz\n",
+            "\x1b[35mand.txt\x1b[m\x1b[36m-\x1b[m\x1b[34mfoo\x1b[m only\n",
+        )
+    );
+}
+
+grep_refusal_gates!(
+    U gp06_bad_slot_value__msg,
+    gp06_bad_slot_value__code,
+    gp06_bad_slot_value__exit,
+    gp06_bad_slot_value__stdout,
+    gp06_bad_slot_value__json,
+    gp06_bad_slot_value__machine_lines,
+    gp06_bad_slot_value__machine_json;
+    code = "LBR-CLI-002",
+    category = "cli",
+    msg = "invalid color value 'bogus' for 'color.grep.match'",
+    argv = &["grep", "-e", "foo", "--", "and.txt"],
+    env = &[],
+    setup = gp06_setup_bad_slot_value
+);
+
+grep_refusal_gates!(
+    U gp06_bad_color_bool__msg,
+    gp06_bad_color_bool__code,
+    gp06_bad_color_bool__exit,
+    gp06_bad_color_bool__stdout,
+    gp06_bad_color_bool__json,
+    gp06_bad_color_bool__machine_lines,
+    gp06_bad_color_bool__machine_json;
+    code = "LBR-CLI-002",
+    category = "cli",
+    msg = "bad boolean config value 'bogus' for 'color.grep'",
+    argv = &["grep", "-e", "foo", "--", "and.txt"],
+    env = &[],
+    setup = gp06_setup_bad_color_bool
+);
+
+#[test]
+fn grep_config_invalid_extended_regexp_bool_fails_closed() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("a.txt"), "hello world\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(&run_libra_command(&["commit", "-m", "init"], p), "commit");
+    assert_cli_success(
+        &run_libra_command(&["config", "grep.extendedRegexp", "notabool"], p),
+        "set bad bool",
+    );
+
+    let out = run_libra_command(&["grep", "hello"], p);
+    assert!(
+        !out.status.success(),
+        "malformed grep.extendedRegexp must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("bad boolean config value 'notabool' for 'grep.extendedRegexp'"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("LBR-CLI-002"),
+        "expected LBR-CLI-002 in stderr: {stderr}"
+    );
+}
+
+#[test]
+fn grep_config_corrupt_store_propagates_read_error() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("a.txt"), "hello world\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(&run_libra_command(&["commit", "-m", "init"], p), "commit");
+
+    // First initialize a valid global config store via CLI so `config-format.json`
+    // and the active backend's authoritative database file are created cleanly.
+    let bad_home = tempfile::tempdir().unwrap();
+    let cfg_dir = bad_home.path().join(".libra");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let global_db_path = cfg_dir.join("config.db");
+    let env = [
+        ("HOME", bad_home.path().to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db_path.to_str().unwrap()),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "--global", "user.testkey", "ok"], p, &env),
+        "init valid global config store",
+    );
+
+    // Corrupt ONLY the authoritative config database file (leaving
+    // `config-format.json` intact) so the failure occurs inside the active
+    // backend's config read for `grep.patternType` rather than format-file JSON parsing.
+    let redb_path = cfg_dir.join("config.redb");
+    if redb_path.exists() {
+        std::fs::write(&redb_path, b"not-a-valid-redb-db").unwrap();
+    } else {
+        assert!(
+            global_db_path.exists(),
+            "expected global config store DB at {} or {}",
+            redb_path.display(),
+            global_db_path.display()
+        );
+        std::fs::write(&global_db_path, b"not-a-valid-sqlite-db").unwrap();
+    }
+
+    let out = run_libra_command_with_env(&["grep", "hello"], p, &env);
+    assert!(
+        !out.status.success(),
+        "corrupt global config store must propagate error instead of falling back; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to read config 'grep.patternType'"),
+        "expected grep.patternType read failure in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("LBR-IO-001"),
+        "expected LBR-IO-001 in stderr: {stderr}"
+    );
+}

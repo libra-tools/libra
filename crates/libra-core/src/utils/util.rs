@@ -2998,13 +2998,24 @@ async fn resolve_current_head_branch_name(display_name: &str) -> Result<String, 
     }
 }
 
-/// Resolve an `@{upstream}` or `<branch>@{upstream}` expression to its
-/// configured [`UpstreamRef`] for branch-name interpretation (e.g.
+fn is_upstream_selector(selector: &str) -> bool {
+    selector.eq_ignore_ascii_case("upstream") || selector.eq_ignore_ascii_case("u")
+}
+
+fn strip_upstream_suffix(spec: &str) -> Option<&str> {
+    let body = spec.strip_suffix('}')?;
+    let (prefix, selector) = body.rsplit_once("@{")?;
+    is_upstream_selector(selector).then_some(prefix)
+}
+
+/// Resolve an `@{upstream}` / `@{u}` (case-insensitive) or
+/// `<branch>@{upstream}` / `<branch>@{u}` expression to its configured
+/// [`UpstreamRef`] for branch-name interpretation (e.g.
 /// `libra branch -f @{upstream} <start-point>`).
 ///
-/// Returns `Ok(None)` when `spec` does not use the `@{upstream}` suffix.
+/// Returns `Ok(None)` when `spec` does not use an upstream suffix.
 pub async fn resolve_upstream_spec(spec: &str) -> Result<Option<UpstreamRef>, CommitBaseError> {
-    let Some(prefix) = spec.strip_suffix("@{upstream}") else {
+    let Some(prefix) = strip_upstream_suffix(spec) else {
         return Ok(None);
     };
     let branch_name = if prefix.is_empty() || prefix == "HEAD" || prefix == "@" {
@@ -3096,7 +3107,7 @@ async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, Com
         if let Some(selector) = rest.strip_prefix("@{") {
             let close = selector.find('}').ok_or_else(|| invalid_reference(spec))?;
             let index_text = &selector[..close];
-            if index_text == "upstream" {
+            if is_upstream_selector(index_text) {
                 let branch_name = if atom.is_none() && atom_text.is_empty() {
                     resolve_current_head_branch_name(spec).await?
                 } else {

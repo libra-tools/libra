@@ -108,6 +108,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra merge` | | 将分支快进合并到当前分支 | [merge.md](merge.md) |
 | `libra mergetool` | | 使用已配置的外部工具解决普通内容冲突 | [mergetool.md](mergetool.md) |
 | `libra merge-file` | | 对三个文件做三路合并（git merge-file） | [merge-file.md](merge-file.md) |
+| `libra fmt-merge-msg` | | 从 `FETCH_HEAD` 或 stdin 生成合并提交消息 | [fmt-merge-msg.md](fmt-merge-msg.md) |
 | `libra merge-base` | | 查找两个提交的最佳共同祖先 | [merge-base.md](merge-base.md) |
 | `libra rebase` | `rb` | 在另一个基底 tip 上重新应用提交，并支持冲突解决 | [rebase.md](rebase.md) |
 | `libra cherry-pick` | `cp` | 将已有提交的更改应用到当前分支 | [cherry-pick.md](cherry-pick.md) |
@@ -206,6 +207,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra notes` | 公开命令 | 管理提交附注 | [notes.md](notes.md) |
 | `libra op` | 公开命令 | 查看与恢复命令级操作历史 | [op.md](op.md) |
 | `libra pack-objects` | 隐藏 plumbing | 从 stdin 对象 ID 创建 pack | [pack-objects.md](pack-objects.md) |
+| `libra multi-pack-index` | 隐藏 plumbing | 写入多包索引（`objects/pack/multi-pack-index`） | [multi-pack-index.md](multi-pack-index.md) |
 | `libra repack` | 公开命令 | 把仓库对象组合成 pack | [repack.md](repack.md) |
 | `libra review` | 公开命令 | 运行只读外部 agent 代码评审 | [review.md](review.md) |
 | `libra sparse-view` | 公开命令 | 管理只读稀疏视图筛选器 | [sparse-view.md](sparse-view.md) |

@@ -966,6 +966,9 @@ pub struct SshClient {
     /// Set once the SSH-over-443 repair has been offered, so one command asks
     /// at most once whatever the answer was.
     github_port_443_offered: std::sync::atomic::AtomicBool,
+    /// When `Some`, spawn the expanded `ext::` command vector directly instead
+    /// of invoking `ssh` (issues/1048, ADR-I1048-03).
+    ext_spec: Option<String>,
 }
 
 impl SshClient {
@@ -976,6 +979,29 @@ impl SshClient {
         } else {
             Self::from_scp_style(spec)
         }
+    }
+
+    /// Construct an `ext::` transport client backed by a `git-remote-ext`
+    /// command template (ADR-I1048-03). Validates the template upfront without
+    /// spawning any child process or invoking a shell.
+    pub fn from_ext_spec(spec: &str) -> Result<Self, String> {
+        super::ext_template::parse_ext_template(spec, ServiceType::UploadPack)
+            .map_err(|err| err.to_string())?;
+        super::ext_template::parse_ext_template(spec, ServiceType::ReceivePack)
+            .map_err(|err| err.to_string())?;
+        Ok(Self {
+            user: String::new(),
+            host: String::new(),
+            port: DEFAULT_SSH_PORT,
+            repo_path: String::new(),
+            key_path: None,
+            temp_key_file: None,
+            strict_host_key_checking: "ask".to_string(),
+            idle_timeout: default_ssh_idle_timeout(),
+            host_key_confirmation: None,
+            github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
+            ext_spec: Some(spec.to_string()),
+        })
     }
 
     /// Set the path to the SSH private key for authentication.
@@ -1038,7 +1064,9 @@ impl SshClient {
     /// Whether the interactive host-key path may run. Confirmation requires an
     /// `ask` policy and an explicitly enabled confirmation.
     fn host_key_confirmation_enabled(&self) -> bool {
-        self.strict_host_key_checking == "ask" && self.host_key_confirmation.is_some()
+        self.ext_spec.is_none()
+            && self.strict_host_key_checking == "ask"
+            && self.host_key_confirmation.is_some()
     }
 
     fn from_ssh_url(spec: &str) -> Result<Self, String> {
@@ -1068,6 +1096,7 @@ impl SshClient {
             idle_timeout: default_ssh_idle_timeout(),
             host_key_confirmation: None,
             github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
+            ext_spec: None,
         })
     }
 
@@ -1093,6 +1122,7 @@ impl SshClient {
             idle_timeout: default_ssh_idle_timeout(),
             host_key_confirmation: None,
             github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
+            ext_spec: None,
         })
     }
 
@@ -1100,6 +1130,25 @@ impl SshClient {
     /// Default host-key policy still follows ssh_config, but new trust decisions
     /// and passphrase prompts must be handled separately by the user.
     async fn spawn_service(&self, service: ServiceType) -> Result<SshProcess, IoError> {
+        if let Some(ref ext_spec) = self.ext_spec {
+            let parsed = super::ext_template::parse_ext_template(ext_spec, service)
+                .map_err(|err| IoError::new(ErrorKind::InvalidInput, err.to_string()))?;
+            let (short_service, full_service) = match service {
+                ServiceType::UploadPack => ("upload-pack", "git-upload-pack"),
+                ServiceType::ReceivePack => ("receive-pack", "git-receive-pack"),
+            };
+            let mut cmd = tokio::process::Command::new(&parsed.program);
+            cmd.args(&parsed.args);
+            // Inherit environment (including GIT_NAMESPACE) and working directory,
+            // and export git-remote-ext service variables (ADR-I1048-03).
+            cmd.env("GIT_EXT_SERVICE", full_service);
+            cmd.env("GIT_EXT_SERVICE_NOPREFIX", short_service);
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            return SshProcess::new(cmd.kill_on_drop(true).spawn()?);
+        }
+
         let service_cmd = match service {
             ServiceType::UploadPack => "git-upload-pack",
             ServiceType::ReceivePack => "git-receive-pack",

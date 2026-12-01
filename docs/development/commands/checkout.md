@@ -92,3 +92,10 @@ flowchart TD
 `checkout -b` 的单一起点解析支持 `A...B`/`A...`：取唯一最佳 merge-base，0 或多个则 fail-closed。
 
 Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+
+## Issue #671（I671-01 / I671-02）：同名 unborn orphan 重建
+
+same-name unborn orphan with -f clears the index.
+same-name unborn orphan without -f clears the index.
+
+在 `src/command/switch.rs::switch_to_orphan_branch` 中，当调用方为 `NavigationCommand::Checkout` 且 `previous_branch == Some(new_branch_name)`、`previous_commit.is_none()` 时，允许同名 unborn orphan 重建（无论是否传 `-f`）：先通过 `symlink_metadata` 拒绝符号链接 index（不跟随、不替换），再将空 `Index::new()` 经同目录唯一临时文件读入字节并调用 `crate::utils::atomic_write::write_atomic(&index_path, &bytes, true)` 原子替换索引，成功后调用 `switch_head_to_unborn_branch`。`src/utils/atomic_write.rs` 在 debug 构建且 `LIBRA_TEST=1` 时提供 `LIBRA_TEST_ATOMIC_WRITE_FAIL=pre-replace|post-replace` 故障注入缝；`switch --orphan <same>` 与已提交同名分支继续返回 `LBR-CONFLICT-002`（exit 128）；普通新名称 `checkout --orphan <new-name>` 继续保留原索引。

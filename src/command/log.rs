@@ -40,7 +40,7 @@ use crate::{
         error::{CliError, CliResult, StableErrorCode},
         grep_pattern::{GrepPatternType, compile_grep_patterns, resolve_pattern_type},
         object_ext::TreeExt,
-        output::{ColorChoice, OutputConfig, emit_json_data},
+        output::{ColorChoice, JsonFormat, OutputConfig, emit_json_data},
         pager::Pager,
         pathspec::PathspecSet,
         util,
@@ -536,6 +536,11 @@ pub struct LogArgs {
     /// Show commits in reverse order (oldest first).
     #[clap(long)]
     pub reverse: bool,
+
+    /// Walk reflog entries from most recent to oldest instead of following
+    /// commit parent links (Git's `-g` / `--walk-reflogs`).
+    #[clap(short = 'g', long = "walk-reflogs")]
+    pub walk_reflogs: bool,
 
     /// Order commits by author date instead of committer date (newest first).
     /// This keeps the full-history global author-date sort and does not use the
@@ -3114,6 +3119,347 @@ fn resolved_diff_formats(
     Ok(resolved)
 }
 
+/// Fail-closed validation for `log -g` / `--walk-reflogs` (ADR-I1040-01).
+///
+/// Rejects unsupported / mutually exclusive option combinations before any
+/// reflog traversal or output occurs. 128-class mutual exclusions are checked
+/// before 129-class unsupported format guards so `--json --graph -g` exits 128.
+fn validate_walk_reflogs_args(args: &LogArgs, output: &OutputConfig) -> CliResult<()> {
+    if args.graph {
+        return Err(CliError::fatal(
+            "options '--graph' and '--walk-reflogs' cannot be used together",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if args.reverse {
+        return Err(CliError::fatal(
+            "options '--reverse' and '--walk-reflogs' cannot be used together",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    let has_negative_range = args
+        .ranges
+        .iter()
+        .chain(args.pathspec.iter())
+        .any(|token| token.contains("..") || token.starts_with('^'));
+    if has_negative_range {
+        return Err(
+            CliError::fatal("cannot combine --walk-reflogs with history-limiting options")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+    if output.is_json() {
+        let message = if matches!(output.json_format, Some(JsonFormat::Ndjson)) {
+            "--walk-reflogs is not supported with --machine"
+        } else {
+            "--walk-reflogs is not supported with --json"
+        };
+        return Err(CliError::command_usage(message));
+    }
+    if args.oneline {
+        return Err(CliError::command_usage(
+            "--walk-reflogs is not supported with --oneline",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve a user-provided reflog selector (default `HEAD`) to `(display_name, storage_ref_name)`.
+async fn resolve_reflog_selector(raw: Option<&str>) -> (String, String) {
+    let raw = match raw {
+        None | Some("") | Some("HEAD") | Some("@") => {
+            return ("HEAD".to_string(), "HEAD".to_string());
+        }
+        Some(other) => other,
+    };
+    if raw.starts_with("refs/") {
+        let display = raw.strip_prefix("refs/heads/").unwrap_or(raw).to_string();
+        return (display, raw.to_string());
+    }
+    if let Some((remote, _)) = raw.split_once('/')
+        && ConfigKv::get(&format!("remote.{remote}.url"))
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return (raw.to_string(), format!("refs/remotes/{raw}"));
+    }
+    (raw.to_string(), format!("refs/heads/{raw}"))
+}
+
+/// Expand `%gs` (reflog subject) inside a custom pretty-format template before
+/// handing the template to [`CommitFormatter`], preserving literal `%%` escapes
+/// and escaping any `%` inside the reflog subject itself so `CommitFormatter`
+/// renders it verbatim (ADR-I1040-01).
+fn expand_reflog_subject_placeholder(template: &str, reflog_subject: &str) -> String {
+    let escaped_subject = reflog_subject.replace('%', "%%");
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("%%") {
+            out.push_str("%%");
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("%gs") {
+            out.push_str(&escaped_subject);
+            rest = after;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Insert `Reflog:` and `Reflog message:` lines immediately after the leading
+/// `commit <hash>` line in default / preset log output (matching Git's
+/// `log-tree.c` header placement).
+fn insert_reflog_header_lines(
+    rendered: &str,
+    selector: &str,
+    index: usize,
+    committer_name: &str,
+    committer_email: &str,
+    summary: &str,
+) -> String {
+    let header = format!(
+        "Reflog: {selector}@{{{index}}} ({committer_name} <{committer_email}>)\nReflog message: {summary}\n"
+    );
+    if let Some((first_line, rest)) = rendered.split_once('\n') {
+        format!("{first_line}\n{header}{rest}")
+    } else {
+        format!("{rendered}\n{header}")
+    }
+}
+
+async fn execute_walk_reflogs(
+    args: &LogArgs,
+    output: &OutputConfig,
+    log_config: &ResolvedLogConfig,
+    identity_filters: &LogIdentityFilters,
+) -> CliResult<()> {
+    util::require_repo().map_err(|_| CliError::repo_not_found())?;
+
+    let raw_selector = args
+        .ranges
+        .first()
+        .or_else(|| args.pathspec.first())
+        .map(String::as_str);
+    let (display_selector, ref_name) = resolve_reflog_selector(raw_selector).await;
+
+    let mut logs = match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+        CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|e| {
+                    CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            crate::internal::reflog::Reflog::find_all_with_store(&*store, &ref_name)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!("failed to get reflog entries: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::db::get_db_conn_instance().await;
+            crate::internal::reflog::Reflog::find_all(&db, &ref_name)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!("failed to get reflog entries: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+        }
+    };
+    // Enforce newest-first ordering across both backends: timestamp DESC, then id DESC.
+    logs.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
+
+    if output.quiet {
+        return Ok(());
+    }
+
+    let base_format_type = if let Some(pretty) = args.pretty.clone() {
+        parse_pretty_format(pretty)
+    } else if let Some(format) = args.format.clone() {
+        parse_pretty_format(format)
+    } else if let Some(pretty) = log_config.pretty.clone() {
+        parse_pretty_format(pretty)
+    } else {
+        FormatType::Full
+    };
+
+    let color_enabled = match output.color {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => std::io::stdout().is_terminal(),
+    };
+    let blank_line_between = matches!(
+        &base_format_type,
+        FormatType::Full
+            | FormatType::Preset(LogPreset::Short)
+            | FormatType::Preset(LogPreset::Full)
+            | FormatType::Preset(LogPreset::Fuller)
+            | FormatType::Preset(LogPreset::Raw)
+    );
+    let custom_no_terminator = matches!(
+        &base_format_type,
+        FormatType::Custom {
+            terminator: Terminator::None,
+            ..
+        }
+    );
+
+    let since = args.since.as_deref().map(parse_date_arg).transpose()?;
+    let until = args.until.as_deref().map(parse_date_arg).transpose()?;
+    let (min_parents, max_parents) = resolve_parent_bounds(
+        args.merges,
+        args.no_merges,
+        args.min_parents,
+        args.max_parents,
+    );
+    let pickaxe = build_pickaxe(args)?;
+    let grep_dialect = resolve_grep_dialect(args).await?;
+    let filter = CommitFilter::new(
+        identity_filters.authors.clone(),
+        identity_filters.committers.clone(),
+        since,
+        until,
+        Vec::new(),
+        args.grep.clone(),
+        min_parents,
+        max_parents,
+        pickaxe,
+    )
+    .with_grep_options(args.ignore_case, args.invert_grep, grep_dialect)?
+    .with_all_match(args.all_match)
+    .with_trailer_filters(parse_trailer_filters(&args.trailers)?);
+
+    let skip_count = args.skip.unwrap_or(0);
+    let max_count = args.number.unwrap_or(usize::MAX);
+    let mut selected: Vec<(usize, crate::internal::model::reflog::Model, Commit)> = Vec::new();
+    let mut matched_seen: usize = 0;
+
+    if max_count > 0 {
+        for (reflog_idx, entry) in logs.into_iter().enumerate() {
+            let oid =
+                crate::internal::object_format::parse_repo_oid(&entry.new_oid).map_err(|e| {
+                    CliError::fatal(format!(
+                        "reflog entry '{display_selector}@{{{reflog_idx}}}' has invalid object id '{}': {e}",
+                        entry.new_oid
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+            let commit: Commit = load_object(&oid).map_err(|e| {
+                CliError::fatal(format!("failed to load commit '{oid}': {e}"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            if !filter.matches(&commit, None).await? {
+                continue;
+            }
+            if matched_seen < skip_count {
+                matched_seen += 1;
+                continue;
+            }
+            matched_seen += 1;
+            selected.push((reflog_idx, entry, commit));
+            if selected.len() >= max_count {
+                break;
+            }
+        }
+    }
+
+    let mut sink = LogSink::open(args, output).await?;
+    let total = selected.len();
+
+    for (pos, (reflog_idx, entry, commit)) in selected.into_iter().enumerate() {
+        let summary = format!("{}: {}", entry.action, entry.message.trim_end());
+        let full_hash_len = commit.id.to_string().len();
+        let abbrev_len = if args.no_abbrev_commit || args.no_abbrev {
+            full_hash_len
+        } else if args.abbrev_commit || args.abbrev.is_some() {
+            args.abbrev.unwrap_or(7).min(full_hash_len)
+        } else {
+            full_hash_len
+        };
+
+        let entry_format = match &base_format_type {
+            FormatType::Custom {
+                template,
+                terminator,
+            } => FormatType::Custom {
+                template: expand_reflog_subject_placeholder(template, &summary),
+                terminator: *terminator,
+            },
+            other => other.clone(),
+        };
+        let formatter = CommitFormatter::new(entry_format.clone())
+            .with_date_mode(log_config.date.clone().unwrap_or_default())
+            .with_color_enabled(color_enabled);
+        let ctx = FormatContext {
+            graph_prefix: "",
+            decoration: "",
+            decoration_wrapped: "",
+            commit_color: None,
+            abbrev_len,
+            extra_hashes: "",
+            notes: "",
+        };
+        let mut rendered = formatter.format(&commit, &ctx);
+        if matches!(
+            &entry_format,
+            FormatType::Full
+                | FormatType::Preset(LogPreset::Short | LogPreset::Full | LogPreset::Fuller)
+        ) {
+            rendered = insert_reflog_header_lines(
+                &rendered,
+                &display_selector,
+                reflog_idx,
+                &entry.committer_name,
+                &entry.committer_email,
+                &summary,
+            );
+        }
+        if matches!(
+            entry_format,
+            FormatType::Custom {
+                terminator: Terminator::Newline,
+                ..
+            }
+        ) && !rendered.ends_with('\n')
+        {
+            rendered.push('\n');
+        }
+
+        let is_last = pos + 1 == total;
+        if args.null {
+            sink.write_str(&rendered)?;
+            sink.write_str("\0")?;
+        } else if custom_no_terminator {
+            sink.write_str(&rendered)?;
+            if !is_last {
+                sink.write_str("\n")?;
+            }
+        } else {
+            sink.write_str(&rendered)?;
+            if !rendered.ends_with('\n') {
+                sink.write_str("\n")?;
+            }
+            if blank_line_between && !is_last {
+                sink.write_str("\n")?;
+            }
+        }
+    }
+
+    sink.finish()
+}
+
 /// Safe entry point that returns structured [`CliResult`] instead of printing
 /// errors and exiting. Walks commit history applying filters (date range,
 /// author, path) and renders formatted log output.
@@ -3154,8 +3500,16 @@ async fn execute_safe_with_diff_formats(
             format!("files,{param}")
         });
     }
+    if args.walk_reflogs {
+        validate_walk_reflogs_args(&args, output)?;
+    }
+
     let log_config = resolve_log_config(&args, !output.is_json()).await?;
     let decorate_option = resolve_decorate_option(&args).await?;
+
+    if args.walk_reflogs {
+        return execute_walk_reflogs(&args, output, &log_config, &identity_filters).await;
+    }
 
     if output.is_json() {
         let result = run_log(&args, &log_config, &identity_filters).await?;
@@ -3691,13 +4045,15 @@ async fn execute_safe_with_diff_formats(
             notes: &note_text,
         };
         let mut message = formatter.format(&commit, &ctx);
-        if matches!(
-            format_type,
-            FormatType::Custom {
-                terminator: Terminator::Newline,
-                ..
-            }
-        ) && !message.ends_with('\n')
+        if !(args.null && (name_only || name_status))
+            && matches!(
+                format_type,
+                FormatType::Custom {
+                    terminator: Terminator::Newline,
+                    ..
+                }
+            )
+            && !message.ends_with('\n')
         {
             message.push('\n');
         }

@@ -17196,3 +17196,430 @@ fn no_squash_overrides_merge_options_squash() {
     );
     assert!(!p.join(".libra/SQUASH_MSG").exists());
 }
+
+// ── Issue #975 (I975-01): `libra fmt-merge-msg` integration tests ───────────
+
+mod fmt_merge_msg_test {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn run_libra_env_stdin(
+        args: &[&str],
+        cwd: &std::path::Path,
+        envs: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> std::process::Output {
+        match stdin {
+            Some(body) => run_libra_command_with_stdin_and_env(args, cwd, body, envs),
+            None => run_libra_command_with_env(args, cwd, envs),
+        }
+    }
+
+    fn setup_left_branch_repo(commit_count: usize) -> (tempfile::TempDir, String) {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "A U Thor"], p),
+            "config user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "a@x"], p),
+            "config user.email",
+        );
+        fs::write(p.join("f"), "base\n").expect("write f");
+        assert_cli_success(&run_libra_command(&["add", "f"], p), "add f");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+            "commit init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "left"], p),
+            "switch left",
+        );
+        for i in 1..=commit_count {
+            fs::write(p.join("f"), format!("l{i}\n")).expect("write f");
+            assert_cli_success(&run_libra_command(&["add", "f"], p), "add f");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", &format!("Left #{i}"), "--no-verify"], p),
+                "commit left",
+            );
+        }
+        let tip = stdout_trimmed(&run_libra_command(&["rev-parse", "HEAD"], p));
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        (repo, tip)
+    }
+
+    fn setup_multi_author_repo() -> (tempfile::TempDir, String) {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "A U Thor"], p),
+            "config user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "a@x"], p),
+            "config user.email",
+        );
+        fs::write(p.join("f"), "base\n").expect("write f");
+        assert_cli_success(&run_libra_command(&["add", "f"], p), "add f");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+            "commit init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "left"], p),
+            "switch left",
+        );
+        for i in 1..=2 {
+            fs::write(p.join("f"), format!("l{i}\n")).expect("write f");
+            assert_cli_success(&run_libra_command(&["add", "f"], p), "add f");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", &format!("Left #{i}"), "--no-verify"], p),
+                "commit default author",
+            );
+        }
+        let other_env = [
+            ("GIT_AUTHOR_NAME", "Another Author"),
+            ("GIT_AUTHOR_EMAIL", "b@x"),
+            ("GIT_COMMITTER_NAME", "Another Committer"),
+            ("GIT_COMMITTER_EMAIL", "c@x"),
+        ];
+        for i in 3..=5 {
+            fs::write(p.join("f"), format!("l{i}\n")).expect("write f");
+            assert_cli_success(&run_libra_command(&["add", "f"], p), "add f");
+            let c = run_libra_env_stdin(
+                &["commit", "-m", &format!("Left #{i}"), "--no-verify"],
+                p,
+                &other_env,
+                None,
+            );
+            assert_cli_success(&c, "commit other author/committer");
+        }
+        let tip = stdout_trimmed(&run_libra_command(&["rev-parse", "HEAD"], p));
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        (repo, tip)
+    }
+
+    #[test]
+    fn help_describes_merge_message_and_examples() {
+        let dir = tempdir().expect("tempdir");
+        let out = run_libra_command(&["fmt-merge-msg", "--help"], dir.path());
+        assert_cli_success(&out, "fmt-merge-msg --help");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.to_ascii_lowercase().contains("merge message"),
+            "{text}"
+        );
+        assert!(text.contains("--into-name"), "{text}");
+        assert!(text.contains("EXAMPLES:"), "{text}");
+    }
+
+    #[test]
+    fn accepts_minimal_fetch_head() {
+        let (repo, tip) = setup_left_branch_repo(1);
+        let input = format!("{tip}\t\tbranch 'left' of .\n");
+        let out = run_libra_command_with_stdin(&["fmt-merge-msg"], repo.path(), &input);
+        assert_cli_success(&out, "fmt-merge-msg minimal");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "Merge branch 'left'\n"
+        );
+    }
+
+    #[test]
+    fn explicit_log_and_truncation_modes() {
+        // 5 commits: --log=1, --log=3 (truncated), --log=5 (untruncated)
+        let (repo, tip) = setup_left_branch_repo(5);
+        let input = format!("{tip}\t\tbranch 'left' of .\n");
+
+        let log1 = run_libra_command_with_stdin(&["fmt-merge-msg", "--log=1"], repo.path(), &input);
+        assert_cli_success(&log1, "--log=1");
+        assert_eq!(
+            String::from_utf8_lossy(&log1.stdout),
+            "Merge branch 'left'\n\n* left: (5 commits)\n  Left #5\n  ...\n"
+        );
+
+        let log3 = run_libra_command_with_stdin(&["fmt-merge-msg", "--log=3"], repo.path(), &input);
+        assert_cli_success(&log3, "--log=3");
+        assert_eq!(
+            String::from_utf8_lossy(&log3.stdout),
+            "Merge branch 'left'\n\n* left: (5 commits)\n  Left #5\n  Left #4\n  Left #3\n  ...\n"
+        );
+
+        let log5 = run_libra_command_with_stdin(&["fmt-merge-msg", "--log=5"], repo.path(), &input);
+        assert_cli_success(&log5, "--log=5");
+        assert_eq!(
+            String::from_utf8_lossy(&log5.stdout),
+            "Merge branch 'left'\n\n* left:\n  Left #5\n  Left #4\n  Left #3\n  Left #2\n  Left #1\n"
+        );
+    }
+
+    #[test]
+    fn bare_log_defaults_to_twenty_subjects() {
+        let (repo, tip) = setup_left_branch_repo(25);
+        let input = format!("{tip}\t\tbranch 'left' of .\n");
+        let out = run_libra_command_with_stdin(&["fmt-merge-msg", "--log"], repo.path(), &input);
+        assert_cli_success(&out, "fmt-merge-msg --log (25 commits)");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let subject_lines = text.lines().filter(|l| l.starts_with("  Left #")).count();
+        assert_eq!(subject_lines, 20, "{text}");
+        assert!(text.lines().any(|l| l == "* left: (25 commits)"), "{text}");
+        assert_eq!(text.lines().last(), Some("  ..."), "{text}");
+    }
+
+    #[test]
+    fn no_log_and_log_zero_suppress_shortlog_and_statistics() {
+        let (repo, tip) = setup_multi_author_repo();
+        let input = format!("{tip}\t\tbranch 'left' of .\n");
+
+        let no_log =
+            run_libra_command_with_stdin(&["fmt-merge-msg", "--no-log"], repo.path(), &input);
+        let log0 = run_libra_command_with_stdin(&["fmt-merge-msg", "--log=0"], repo.path(), &input);
+        assert_cli_success(&no_log, "--no-log");
+        assert_cli_success(&log0, "--log=0");
+        assert_eq!(no_log.stdout, log0.stdout);
+        assert_eq!(
+            String::from_utf8_lossy(&no_log.stdout),
+            "Merge branch 'left'\n"
+        );
+    }
+
+    #[test]
+    fn into_name_and_file_options() {
+        let (repo, tip) = setup_left_branch_repo(1);
+        let input = format!("{tip}\t\tbranch 'left' of .\n");
+        let fh_path = repo.path().join("FH");
+        fs::write(&fh_path, &input).expect("write FH");
+
+        let into = run_libra_command_with_stdin(
+            &["fmt-merge-msg", "--into-name=topic"],
+            repo.path(),
+            &input,
+        );
+        assert_cli_success(&into, "--into-name=topic");
+        assert_eq!(
+            String::from_utf8_lossy(&into.stdout),
+            "Merge branch 'left' into topic\n"
+        );
+
+        let stdin_out =
+            run_libra_command_with_stdin(&["fmt-merge-msg", "--log"], repo.path(), &input);
+        let short_f = run_libra_command(&["fmt-merge-msg", "--log", "-F", "FH"], repo.path());
+        let long_f = run_libra_command(&["fmt-merge-msg", "--log", "--file=FH"], repo.path());
+        assert_cli_success(&stdin_out, "stdin");
+        assert_cli_success(&short_f, "-F");
+        assert_cli_success(&long_f, "--file=");
+        assert_eq!(short_f.stdout, stdin_out.stdout);
+        assert_eq!(long_f.stdout, short_f.stdout);
+    }
+
+    #[test]
+    fn multi_author_statistics_and_comment_char() {
+        let (repo, tip) = setup_multi_author_repo();
+        let input = format!("{tip}\t\tbranch 'left' of .\n");
+
+        // Exact byte-for-byte match with V11 / TC-1800.
+        let out = run_libra_command_with_stdin(&["fmt-merge-msg", "--log=5"], repo.path(), &input);
+        assert_cli_success(&out, "multi-author --log=5");
+        let expected = "\
+Merge branch 'left'
+
+# By Another Author (3) and A U Thor (2)
+# Via Another Committer
+* left:
+  Left #5
+  Left #4
+  Left #3
+  Left #2
+  Left #1
+";
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+
+        // core.commentChar='x' replaces By/Via prefix while preserving `* left:` (TC-1798).
+        assert_cli_success(
+            &run_libra_command(&["config", "core.commentChar", "x"], repo.path()),
+            "set core.commentChar",
+        );
+        let custom =
+            run_libra_command_with_stdin(&["fmt-merge-msg", "--log=5"], repo.path(), &input);
+        assert_cli_success(&custom, "commentChar=x");
+        let custom_text = String::from_utf8_lossy(&custom.stdout);
+        assert!(
+            custom_text.contains("\nx By Another Author (3) and A U Thor (2)\n"),
+            "{custom_text}"
+        );
+        assert!(
+            custom_text.contains("\nx Via Another Committer\n"),
+            "{custom_text}"
+        );
+        assert!(custom_text.contains("\n* left:\n"), "{custom_text}");
+    }
+
+    #[test]
+    fn author_grouping_sorted_by_commit_count_desc_even_when_latest_has_fewer() {
+        let repo = tempdir().expect("tempdir");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "A U Thor"], p),
+            "name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "a@x"], p),
+            "email",
+        );
+        fs::write(p.join("f"), "base\n").expect("write");
+        assert_cli_success(&run_libra_command(&["add", "f"], p), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+            "init",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "-c", "left"], p), "switch");
+        let author_b = [
+            ("GIT_AUTHOR_NAME", "Another Author"),
+            ("GIT_AUTHOR_EMAIL", "b@x"),
+        ];
+        for i in 1..=2 {
+            fs::write(p.join("f"), format!("b{i}\n")).expect("write");
+            assert_cli_success(&run_libra_command(&["add", "f"], p), "add");
+            assert_cli_success(
+                &run_libra_env_stdin(
+                    &["commit", "-m", &format!("Left #{i}"), "--no-verify"],
+                    p,
+                    &author_b,
+                    None,
+                ),
+                "commit B",
+            );
+        }
+        // Latest commit is by A U Thor (only 1 commit), while Another Author has 2.
+        fs::write(p.join("f"), "a3\n").expect("write");
+        assert_cli_success(&run_libra_command(&["add", "f"], p), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "Left #3", "--no-verify"], p),
+            "commit A",
+        );
+        let tip = stdout_trimmed(&run_libra_command(&["rev-parse", "HEAD"], p));
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+
+        let input = format!("{tip}\t\tbranch 'left' of .\n");
+        let out = run_libra_command_with_stdin(&["fmt-merge-msg", "--log=5"], p, &input);
+        assert_cli_success(&out, "author count sort");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("# By Another Author (2) and A U Thor (1)\n"),
+            "expected count-desc ordering, got:\n{text}"
+        );
+    }
+
+    #[test]
+    fn mixed_and_all_not_for_merge_and_empty_inputs() {
+        let (repo, tip_left) = setup_left_branch_repo(1);
+        let p = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "right", "main"], p),
+            "right",
+        );
+        fs::write(p.join("r"), "r\n").expect("write r");
+        assert_cli_success(&run_libra_command(&["add", "r"], p), "add r");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "Right #1", "--no-verify"], p),
+            "commit r",
+        );
+        let tip_right = stdout_trimmed(&run_libra_command(&["rev-parse", "HEAD"], p));
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "main");
+
+        // Mixed entries: omits not-for-merge right, includes active left.
+        let mixed = format!(
+            "{tip_left}\t\tbranch 'left' of .\n{tip_right}\tnot-for-merge\tbranch 'right' of .\n"
+        );
+        let out = run_libra_command_with_stdin(&["fmt-merge-msg"], p, &mixed);
+        assert_cli_success(&out, "mixed entries");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(text, "Merge branch 'left'\n");
+        assert!(!text.contains("right"));
+
+        // All not-for-merge: exits 0, empty stdout.
+        let all_nfm = format!("{tip_left}\tnot-for-merge\tbranch 'left' of .\n");
+        let out_nfm = run_libra_command_with_stdin(&["fmt-merge-msg"], p, &all_nfm);
+        assert_cli_success(&out_nfm, "all not-for-merge");
+        assert!(out_nfm.stdout.is_empty());
+
+        // Empty input: exits 0, empty stdout.
+        let empty = run_libra_command_with_stdin(&["fmt-merge-msg"], p, "");
+        assert_cli_success(&empty, "empty input");
+        assert!(empty.stdout.is_empty());
+    }
+
+    #[test]
+    fn invalid_inputs_and_synthesizer_errors_fail_closed() {
+        let (repo, _tip) = setup_left_branch_repo(1);
+        let p = repo.path();
+
+        // Missing ref label (raw OID only) -> exit 129, empty stdout, LBR-CLI-002.
+        let missing_ref = run_libra_command_with_stdin(
+            &["fmt-merge-msg"],
+            p,
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904\n",
+        );
+        assert!(!missing_ref.status.success());
+        assert!(missing_ref.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&missing_ref.stderr).contains("LBR-CLI-002"));
+
+        // Invalid 40-char hex OID -> exit 129, empty stdout, LBR-CLI-002.
+        let bad_oid = run_libra_command_with_stdin(
+            &["fmt-merge-msg"],
+            p,
+            "000000000000000000000000000000000000000g\t\tbranch 'left' of .\n",
+        );
+        assert!(!bad_oid.status.success());
+        assert!(bad_oid.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&bad_oid.stderr).contains("LBR-CLI-002"));
+
+        // Missing -F file -> non-zero exit, empty stdout, path reported in stderr.
+        let missing_file = run_libra_command(&["fmt-merge-msg", "-F", "/nonexistent/FH"], p);
+        assert!(!missing_file.status.success());
+        assert!(missing_file.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&missing_file.stderr).contains("/nonexistent/FH"));
+
+        // Synthesizer error (valid 40-hex OID missing from object store) -> fail closed with LBR-CLI-002.
+        let missing_obj = run_libra_command_with_stdin(
+            &["fmt-merge-msg", "--log"],
+            p,
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\t\tbranch 'left' of .\n",
+        );
+        assert!(!missing_obj.status.success());
+        assert!(missing_obj.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&missing_obj.stderr).contains("LBR-CLI-002"));
+    }
+
+    #[test]
+    fn shortlog_matches_merge_log_output() {
+        let (repo, tip) = setup_left_branch_repo(3);
+        let p = repo.path();
+        // Advance main so merge is non-FF.
+        fs::write(p.join("m"), "main\n").expect("write m");
+        assert_cli_success(&run_libra_command(&["add", "m"], p), "add m");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main change", "--no-verify"], p),
+            "commit m",
+        );
+
+        let input = format!("{tip}\t\tbranch 'left' of .\n");
+        let fmt_out = run_libra_command_with_stdin(&["fmt-merge-msg", "--log=2"], p, &input);
+        assert_cli_success(&fmt_out, "fmt-merge-msg --log=2");
+
+        assert_cli_success(
+            &run_libra_command(&["merge", "--log=2", "left"], p),
+            "merge --log=2",
+        );
+        let commit_msg = stdout_trimmed(&run_libra_command(&["log", "-1", "--format=%B"], p));
+        assert_eq!(
+            commit_msg,
+            String::from_utf8_lossy(&fmt_out.stdout).trim_end()
+        );
+    }
+}

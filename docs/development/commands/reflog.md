@@ -65,6 +65,7 @@ flowchart TD
 
 ## 维护要求
 
+- 裸命令 `reflog` 与 `reflog show` 共享参数映射，支持 `--max-count`（`--number` 别名）、`--grep-reflog`（`--grep` 别名）、`--format`（`--pretty` 别名，支持 `%gd`/`%gD`/`%gs` 等占位符）与 `--date=<mode>` 选择器渲染（`HEAD@{<date>}`）；`reflog exists` 在非 JSON 模式下缺失时返回 `CliError::silent_exit(1)`。
 - 改进本命令前，必须先阅读并遵循 [docs/development/commands/_general.md](_general.md)；这是命令设计、实现、测试和文档同步的强制要求。
 - 任何行为变更都要先核对实现源码，再同步 `COMPATIBILITY.md`、`docs/commands/<cmd>.md` 和相关测试。
 - 新增 Git 兼容参数时必须明确 tier、错误码、JSON/机器输出契约和回归测试。

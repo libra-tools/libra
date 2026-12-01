@@ -3727,13 +3727,14 @@ fn rs_run_argv(
 
 macro_rules! reset_refusal_gates {
     (
-        @common
+        @common_prefix
         $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
         $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
         $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
         fixture = $fixture:expr,
         argv = $argv:expr,
         envs = $envs:expr,
+        prefix = $prefix:expr,
         msg = $msg:expr,
         code = $code:expr,
         exit = $exit:expr
@@ -3745,7 +3746,11 @@ macro_rules! reset_refusal_gates {
             let out = rs_run_argv(&fx.root, $argv, $envs);
             let stderr = String::from_utf8_lossy(&out.stderr);
             let first_line = stderr.lines().next().unwrap_or("");
-            assert_eq!(first_line, format!("fatal: {}", $msg), "stderr={stderr}");
+            assert_eq!(
+                first_line,
+                format!("{}: {}", $prefix, $msg),
+                "stderr={stderr}"
+            );
         }
 
         #[test]
@@ -3866,6 +3871,32 @@ macro_rules! reset_refusal_gates {
             let after = rs_read_tree(&fx.root, fx.bare);
             assert_eq!(before, after);
         }
+    };
+    (
+        @common
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
+        fixture = $fixture:expr,
+        argv = $argv:expr,
+        envs = $envs:expr,
+        msg = $msg:expr,
+        code = $code:expr,
+        exit = $exit:expr
+    ) => {
+        reset_refusal_gates!(
+            @common_prefix
+            $f_msg, $f_code, $f_exit, $f_stdout,
+            $f_head, $f_refs, $f_reflog, $f_index,
+            $f_merge, $f_revert, $f_seq, $f_tree,
+            fixture = $fixture,
+            argv = $argv,
+            envs = $envs,
+            prefix = "fatal",
+            msg = $msg,
+            code = $code,
+            exit = $exit
+        );
     };
     (
         @structured
@@ -4012,6 +4043,27 @@ macro_rules! reset_refusal_gates {
             msg = $msg,
             code = "LBR-IO-001",
             exit = 128
+        );
+    };
+    (
+        A
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident;
+        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
+    ) => {
+        reset_refusal_gates!(
+            @common_prefix
+            $f_msg, $f_code, $f_exit, $f_stdout,
+            $f_head, $f_refs, $f_reflog, $f_index,
+            $f_merge, $f_revert, $f_seq, $f_tree,
+            fixture = $fixture,
+            argv = $argv,
+            envs = &[],
+            prefix = "error",
+            msg = $msg,
+            code = "LBR-CLI-002",
+            exit = 129
         );
     };
     (
@@ -7255,4 +7307,336 @@ fn reset_recover_list_confirm_and_reject() {
         u2_backups_before,
         "AC3: U2 backups must remain untouched"
     );
+}
+
+// ============================================================================
+// RS-05 (issues/536.md): pathspec reset accepts tree-ish targets + JSON target_kind
+// ============================================================================
+
+fn rs_f_treepath() -> RsFixture {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("HEAD^{tree}"), "literal file\n").expect("write HEAD^{tree} file");
+    fs::write(fx.root.join("file2"), "modified-file2\n").expect("modify file2");
+    assert_cli_success(&run_libra_command(&["add", "file2"], &fx.root), "add file2");
+    fx
+}
+
+fn rs05_ls_files_blob(root: &std::path::Path, path: &str) -> String {
+    let out = libra_stdout(&["ls-files", "-s", path], root);
+    let line = out.lines().next().expect("ls-files -s line");
+    line.split_whitespace()
+        .nth(1)
+        .expect("ls-files -s blob oid")
+        .to_string()
+}
+
+#[test]
+fn rs05_tree_dot_resets_index() {
+    let fx = rs_f_lin();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD^^{tree}", "--", "."], &fx.root),
+        "reset HEAD^^{tree} -- .",
+    );
+    let written_tree = libra_stdout(&["write-tree"], &fx.root).trim().to_string();
+    let expected_tree = libra_stdout(&["rev-parse", "HEAD^^{tree}"], &fx.root)
+        .trim()
+        .to_string();
+    assert_eq!(written_tree, expected_tree);
+}
+
+#[test]
+fn rs05_tree_without_separator() {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("file2"), "staged-edit\n").expect("modify file2");
+    assert_cli_success(&run_libra_command(&["add", "file2"], &fx.root), "add file2");
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD^{tree}", "file2"], &fx.root),
+        "reset HEAD^{tree} file2",
+    );
+    let actual_blob = rs05_ls_files_blob(&fx.root, "file2");
+    let expected_blob = libra_stdout(&["rev-parse", "HEAD:file2"], &fx.root)
+        .trim()
+        .to_string();
+    assert_eq!(actual_blob, expected_blob);
+}
+
+#[test]
+fn rs05_tree_removes_absent_path() {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("file3"), "new-file\n").expect("write file3");
+    assert_cli_success(&run_libra_command(&["add", "file3"], &fx.root), "add file3");
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD^{tree}", "--", "file3"], &fx.root),
+        "reset HEAD^{tree} -- file3",
+    );
+    let listed = libra_stdout(&["ls-files", "file3"], &fx.root);
+    assert!(listed.trim().is_empty(), "file3 must be removed: {listed}");
+}
+
+#[test]
+fn rs05_tree_path_separator_succeeds() {
+    let fx = rs_f_treepath();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD^{tree}", "--", "file2"], &fx.root),
+        "reset HEAD^{tree} -- file2",
+    );
+    let actual_blob = rs05_ls_files_blob(&fx.root, "file2");
+    let expected_blob = libra_stdout(&["rev-parse", "HEAD:file2"], &fx.root)
+        .trim()
+        .to_string();
+    assert_eq!(actual_blob, expected_blob);
+}
+
+#[test]
+fn rs05_json_tree_kind() {
+    let fx = rs_f_lin();
+    let out = run_libra_command(&["--json", "reset", "HEAD^{tree}", "--", "file2"], &fx.root);
+    assert_cli_success(&out, "--json reset HEAD^{tree} -- file2");
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse reset --json output");
+    assert_eq!(json["data"]["target_kind"], "tree");
+}
+
+#[test]
+fn rs05_json_tree_commit_field() {
+    let fx = rs_f_lin();
+    let expected_tree = libra_stdout(&["rev-parse", "HEAD^{tree}"], &fx.root)
+        .trim()
+        .to_string();
+    let out = run_libra_command(&["--json", "reset", "HEAD^{tree}", "--", "file2"], &fx.root);
+    assert_cli_success(&out, "--json reset HEAD^{tree} -- file2");
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse reset --json output");
+    assert_eq!(json["data"]["commit"], expected_tree);
+    assert_eq!(json["data"]["subject"], "");
+    assert!(json["data"]["previous_commit"].is_null());
+}
+
+#[test]
+fn rs05_json_commit_kind() {
+    let fx = rs_f_lin();
+    let out = run_libra_command(&["--json", "reset", "--hard", "HEAD"], &fx.root);
+    assert_cli_success(&out, "--json reset --hard HEAD");
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse reset --json output");
+    assert_eq!(json["data"]["target_kind"], "commit");
+}
+
+#[test]
+fn rs05_whole_tree_target_code() {
+    let fx = rs_f_lin();
+    let out = run_libra_command(&["reset", "--hard", "HEAD^{tree}"], &fx.root);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let second_line = stderr.lines().nth(1).unwrap_or("");
+    assert_eq!(second_line, "Error-Code: LBR-CLI-003", "stderr={stderr}");
+}
+
+#[test]
+fn rs05_whole_tree_target_exit() {
+    let fx = rs_f_lin();
+    let out = run_libra_command(&["reset", "--hard", "HEAD^{tree}"], &fx.root);
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+reset_refusal_gates!(
+    A
+    rs05_tree_path_ambiguous__msg,
+    rs05_tree_path_ambiguous__code,
+    rs05_tree_path_ambiguous__exit,
+    rs05_tree_path_ambiguous__stdout,
+    rs05_tree_path_ambiguous__head,
+    rs05_tree_path_ambiguous__refs,
+    rs05_tree_path_ambiguous__reflog,
+    rs05_tree_path_ambiguous__index,
+    rs05_tree_path_ambiguous__merge_state,
+    rs05_tree_path_ambiguous__revert_state,
+    rs05_tree_path_ambiguous__sequence,
+    rs05_tree_path_ambiguous__tree;
+    fixture = rs_f_treepath,
+    argv = &["reset", "HEAD^{tree}", "file2"],
+    msg = "ambiguous argument 'HEAD^{tree}': both revision and filename"
+);
+
+// ============================================================================
+// I659-01 (issues/659.md): per-mode successful stdout contract
+// ============================================================================
+
+fn i659_single_commit_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    fs::write(root.join("f"), "a\n").expect("write f");
+    assert_cli_success(&run_libra_command(&["add", "f"], root), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    repo
+}
+
+#[test]
+fn mixed_head_without_changes_exits_zero() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--mixed", "HEAD"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn mixed_head_without_changes_stdout_empty() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--mixed", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --mixed HEAD");
+    assert!(
+        out.stdout.is_empty(),
+        "reset --mixed HEAD must be silent, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn soft_head_exits_zero() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--soft", "HEAD"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn soft_head_stdout_empty() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--soft", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --soft HEAD");
+    assert!(
+        out.stdout.is_empty(),
+        "reset --soft HEAD must be silent, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn hard_head_single_line() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--hard", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --hard HEAD");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "stdout={stdout:?}");
+}
+
+#[test]
+fn hard_head_prints_exact_line() {
+    let repo = i659_single_commit_repo();
+    let full = libra_stdout(&["rev-parse", "HEAD"], repo.path())
+        .trim()
+        .to_string();
+    let out = run_libra_command(&["reset", "--hard", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --hard HEAD");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected = format!("HEAD is now at {} one\n", &full[..7]);
+    assert_eq!(stdout, expected);
+}
+
+#[test]
+fn hard_head_exits_zero() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--hard", "HEAD"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn mixed_success_stderr_empty() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--mixed", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --mixed HEAD");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn soft_success_stderr_empty() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--soft", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --soft HEAD");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn hard_success_stderr_empty() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--hard", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --hard HEAD");
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn quiet_mixed_head_stdout_empty() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--quiet", "--mixed", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --quiet --mixed HEAD");
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn json_mixed_head_unchanged() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--json", "--mixed", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --json --mixed HEAD");
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("reset --json --mixed HEAD must be valid JSON");
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["data"]["mode"], "mixed");
+    assert_eq!(json["data"]["target_kind"], "commit");
+}
+
+#[test]
+fn merge_output_unchanged() {
+    let repo = i659_single_commit_repo();
+    let full = libra_stdout(&["rev-parse", "HEAD"], repo.path())
+        .trim()
+        .to_string();
+    let out = run_libra_command(&["reset", "--merge", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --merge HEAD");
+    let expected = format!("HEAD is now at {} one\n", &full[..7]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn keep_output_unchanged() {
+    let repo = i659_single_commit_repo();
+    let full = libra_stdout(&["rev-parse", "HEAD"], repo.path())
+        .trim()
+        .to_string();
+    let out = run_libra_command(&["reset", "--keep", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --keep HEAD");
+    let expected = format!("HEAD is now at {} one\n", &full[..7]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn json_pathspecs_semantics_unchanged() {
+    let repo = i659_single_commit_repo();
+    let out = run_libra_command(&["reset", "--json", "--mixed", "HEAD"], repo.path());
+    assert_cli_success(&out, "reset --json --mixed HEAD");
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse reset --json output");
+    assert_eq!(json["data"]["pathspecs"], serde_json::json!([]));
+    assert_eq!(json["data"]["files_unstaged"], 0);
 }

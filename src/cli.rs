@@ -62,7 +62,7 @@ Command Groups:
   Commit And Branching    commit, branch, switch, checkout, tag, merge, mergetool, rebase, reset, cherry-pick, revert, am, rerere, metadata
   Remote And Cloud        remote, fetch, pull, push, open, cloud, cache, credential, bundle, auth, login, logout, whoami, mega2
   AI And Automation       automation, memory, sandbox, agent, review, investigate, service
-  Maintenance And Plumbing fsck, gc, maintenance, repack, logfile, upgrade, cat-file, hash-object, write-tree, read-tree, update-index, update-ref, merge-file, merge-base, apply, mailinfo, diff-tree, diff-index, diff-files, fast-export, fast-import, replace, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
+  Maintenance And Plumbing fsck, gc, maintenance, repack, logfile, upgrade, cat-file, hash-object, write-tree, read-tree, update-index, update-ref, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, fast-export, fast-import, replace, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
   Desktop                 ui
 
 Help Topics:
@@ -1368,6 +1368,11 @@ enum Commands {
     )]
     MergeBase(command::merge_base::MergeBaseArgs),
     #[command(
+        about = "Produce a merge commit message from FETCH_HEAD input",
+        after_help = command::fmt_merge_msg::FMT_MERGE_MSG_EXAMPLES
+    )]
+    FmtMergeMsg(command::fmt_merge_msg::FmtMergeMsgArgs),
+    #[command(
         about = "Check whether a patch applies (git apply --check)",
         after_help = command::apply::APPLY_EXAMPLES
     )]
@@ -1484,6 +1489,12 @@ enum Commands {
         hide = true
     )]
     PackObjects(command::pack_objects::PackObjectsArgs),
+    #[command(
+        about = "Write and manage multi-pack index files (internal plumbing)",
+        after_help = command::multi_pack_index::MULTI_PACK_INDEX_EXAMPLES,
+        hide = true
+    )]
+    MultiPackIndex(command::multi_pack_index::MultiPackIndexArgs),
     #[command(
         about = "Compatibility entry for hook configurations installed by `libra agent enable`",
         hide = true
@@ -2980,6 +2991,17 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
                 storage,
             ))
         }
+        // ADR-I1049-01 / I1049-02: reject invalid worktree add arguments
+        // (including path-shaped positional names without `--git-compat`)
+        // before opening the repository database or running migrations.
+        Commands::Worktree(args)
+            if matches!(args.command, command::worktree::WorktreeSubcommand::Add { .. }) =>
+        {
+            command::worktree::validate_add_before_open(&args.command)?;
+            let storage =
+                utils::util::try_get_storage_path(None).map_err(|error| repo_resolution_error(error, None))?;
+            Ok(CommandPreflight::repo(storage))
+        }
         // Config global/system scopes don't require a repository.
         Commands::Config(cfg) if cfg.global || cfg.system || command::config::is_schema_doctor_request(cfg) => Ok(CommandPreflight::none()),
         // `agent doctor` opens the repository database itself so a missing
@@ -3265,6 +3287,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::FastImport(_)
         | Commands::IndexPack(_)
         | Commands::PackObjects(_)
+        | Commands::MultiPackIndex(_)
         | Commands::Bundle(_) => Repository,
         Commands::Cloud(args) => {
             if args.is_managed() {
@@ -3301,6 +3324,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::DiffIndex(_)
         | Commands::DiffFiles(_)
         | Commands::MergeBase(_)
+        | Commands::FmtMergeMsg(_)
         | Commands::Grep(_)
         | Commands::Blame(_)
         | Commands::Describe(_)
@@ -3592,6 +3616,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::WriteTree(_)
         | Commands::CommitTree(_)
         | Commands::PackObjects(_)
+        | Commands::MultiPackIndex(_)
         | Commands::Bundle(_)
         | Commands::Lfs(_)
         | Commands::Deps(_)
@@ -3702,6 +3727,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::DiffIndex(_)
         | Commands::DiffFiles(_)
         | Commands::MergeBase(_)
+        | Commands::FmtMergeMsg(_)
         | Commands::Grep(_)
         | Commands::Blame(_)
         | Commands::Describe(_)
@@ -5551,6 +5577,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             Commands::MergeBase(cmd_args) => {
                 command::merge_base::execute_safe(cmd_args, &output).await?
             }
+            Commands::FmtMergeMsg(cmd_args) => {
+                command::fmt_merge_msg::execute_safe(cmd_args, &output).await?
+            }
             Commands::Apply(cmd_args) => command::apply::execute_safe(cmd_args, &output).await?,
             Commands::DiffTree(cmd_args) => {
                 command::diff_plumbing::execute_tree_safe(cmd_args, &output).await?
@@ -5635,6 +5664,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             Commands::IndexPack(cmd_args) => command::index_pack::execute_safe(cmd_args, &output)?,
             Commands::PackObjects(cmd_args) => {
                 command::pack_objects::execute_safe(cmd_args, &output).await?
+            }
+            Commands::MultiPackIndex(cmd_args) => {
+                command::multi_pack_index::execute_safe(cmd_args, &output).await?
             }
             Commands::Fetch(cmd_args) => {
                 // Git runs auto-maintenance after a successful fetch. The
@@ -6240,9 +6272,14 @@ mod tests {
             ),
             (&["libra", "tag", "--no-column"], MutationClass::ReadOnly),
             (
-                &["libra", "tag", "--no-column", "v1.*"],
+                &["libra", "tag", "-l", "--no-column", "v1.*"],
                 MutationClass::ReadOnly,
             ),
+            (
+                &["libra", "tag", "--no-column", "v1.0"],
+                MutationClass::RepoMutation,
+            ),
+            (&["libra", "tag", "-d"], MutationClass::ReadOnly),
             (
                 &["libra", "tag", "--verify", "v1.0"],
                 MutationClass::ReadOnly,
@@ -7593,7 +7630,8 @@ mod tests {
 
         // Curated allowlist of hidden commands (mirrors `hide = true`
         // attributes on `Commands::*` variants in this file).
-        const HIDDEN_COMMANDS: &[&str] = &["index-pack", "hooks", "pack-objects"];
+        const HIDDEN_COMMANDS: &[&str] =
+            &["index-pack", "hooks", "pack-objects", "multi-pack-index"];
 
         let cli = Cli::command();
         for subcommand in cli.get_subcommands() {
@@ -8248,6 +8286,11 @@ mod tests {
                 true,
             ),
             (
+                "multi-pack-index",
+                vec!["libra", "multi-pack-index", "write"],
+                true,
+            ),
+            (
                 "bundle",
                 vec!["libra", "bundle", "create", "a.bundle", "HEAD"],
                 true,
@@ -8426,6 +8469,7 @@ mod tests {
                 vec!["libra", "merge-base", "HEAD", "HEAD"],
                 false,
             ),
+            ("fmt-merge-msg", vec!["libra", "fmt-merge-msg"], false),
             ("grep", vec!["libra", "grep", "pat"], false),
             ("blame", vec!["libra", "blame", "a.txt"], false),
             ("describe", vec!["libra", "describe"], false),

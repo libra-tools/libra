@@ -54,9 +54,6 @@ pub(crate) async fn add_worktree_locked(
     force: bool,
 ) -> WorktreeResult<WorktreeAddOutput> {
     use crate::utils::worktree_layout;
-    worktree_layout::validate_name(&name).map_err(|error| {
-        WorktreeError::InvalidTarget(format!("invalid worktree name '{name}': {error}; use `libra worktree add <name> --path <path>` with a valid name to specify a filesystem destination"))
-    })?;
     let storage = worktree_layout::current_common_storage().map_err(|error| {
         WorktreeError::IoRead(format!("cannot resolve common worktree storage: {error}"))
     })?;
@@ -82,18 +79,16 @@ pub(crate) async fn add_worktree_locked(
         }
         (Some(entry), _) => entry.path.clone(),
         (None, Some(requested)) => requested,
-        (None, None) => worktree_layout::linked_root(&storage, &name).map_err(|error| {
-            WorktreeError::InvalidTarget(format!(
-                "cannot resolve the default worktree destination: {error}"
-            ))
-        })?,
+        (None, None) => worktree_layout::linked_root_reviewed(&storage, &name),
     };
-    worktree_layout::validate_linked_destination(&storage, &name, &target).map_err(|error| {
-        WorktreeError::InvalidTarget(format!(
-            "invalid worktree destination '{}': {error}",
-            target.display()
-        ))
-    })?;
+    worktree_layout::validate_linked_destination_reviewed(&storage, &name, &target).map_err(
+        |error| {
+            WorktreeError::InvalidTarget(format!(
+                "invalid worktree destination '{}': {error}",
+                target.display()
+            ))
+        },
+    )?;
     if let Some(existing) = locations.iter().find(|entry| entry.path == target)
         && (existing.is_fuse
             || existing

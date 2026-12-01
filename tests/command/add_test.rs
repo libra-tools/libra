@@ -6049,3 +6049,165 @@ fn i662_special_modes_and_long_magic_boundaries() {
         );
     }
 }
+
+// ============================================================================
+// I659-02 (issues/659.md): `add --refresh` TTY/pipe silence & stderr contract
+// ============================================================================
+
+fn i659_add_committed_repo(stat_dirty: bool) -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    super::configure_identity_via_cli(root);
+    fs::write(root.join("f"), "a\n").expect("write f");
+    assert_cli_success(&run_libra_command(&["add", "f"], root), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    if stat_dirty {
+        let file = fs::File::options()
+            .write(true)
+            .open(root.join("f"))
+            .expect("open f");
+        file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .expect("backdate f");
+    }
+    repo
+}
+
+#[test]
+fn refresh_success_stderr_empty() {
+    let repo = i659_add_committed_repo(true);
+    let out = run_libra_command(&["add", "--refresh", "f"], repo.path());
+    assert_cli_success(&out, "add --refresh f");
+    assert!(
+        out.stdout.is_empty(),
+        "stdout={:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn refresh_tty_without_verbose_is_silent() {
+    let repo = i659_add_committed_repo(true);
+    let out = run_libra_command_with_env(
+        &["add", "--refresh", "f"],
+        repo.path(),
+        &[("LIBRA_ADD_TTY", "1")],
+    );
+    assert_cli_success(&out, "add --refresh f (TTY)");
+    assert!(
+        out.stdout.is_empty(),
+        "pure refresh on TTY must stay silent, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn refresh_verbose_prints_summary() {
+    let repo = i659_add_committed_repo(true);
+    let out = run_libra_command(&["add", "--refresh", "--verbose", "f"], repo.path());
+    assert_cli_success(&out, "add --refresh --verbose f");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "refreshed: f\nrefreshed 1 file\n"
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn refresh_noop_tty_is_silent() {
+    let repo = i659_add_committed_repo(false);
+    let out = run_libra_command_with_env(
+        &["add", "--refresh", "f"],
+        repo.path(),
+        &[("LIBRA_ADD_TTY", "1")],
+    );
+    assert_cli_success(&out, "add --refresh f no-op (TTY)");
+    assert!(
+        out.stdout.is_empty(),
+        "no-op refresh on TTY must stay silent, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn refresh_dry_run_suppressed() {
+    let repo = i659_add_committed_repo(true);
+    let out = run_libra_command_with_env(
+        &["add", "--refresh", "--dry-run", "f"],
+        repo.path(),
+        &[("LIBRA_ADD_TTY", "1")],
+    );
+    assert_cli_success(&out, "add --refresh --dry-run f (TTY)");
+    assert!(
+        out.stdout.is_empty(),
+        "pure refresh --dry-run on TTY must stay silent, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn plain_dry_run_still_reports() {
+    let repo = i659_add_committed_repo(false);
+    fs::write(repo.path().join("g"), "b\n").expect("write g");
+    let out = run_libra_command_with_env(
+        &["add", "--dry-run", "g"],
+        repo.path(),
+        &[("LIBRA_ADD_TTY", "1")],
+    );
+    assert_cli_success(&out, "add --dry-run g (TTY)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("add: g") && stdout.contains("(dry run, no files were staged)"),
+        "plain add --dry-run must still report preview, got: {stdout:?}"
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn plain_add_tty_summary_unchanged() {
+    let repo = i659_add_committed_repo(false);
+    fs::write(repo.path().join("g"), "b\n").expect("write g");
+    let out = run_libra_command_with_env(&["add", "g"], repo.path(), &[("LIBRA_ADD_TTY", "1")]);
+    assert_cli_success(&out, "add g (TTY)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.trim().is_empty(),
+        "plain add on TTY must keep its summary, got empty stdout"
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

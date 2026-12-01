@@ -352,6 +352,13 @@ fn test_tag_json_delete_output_includes_deleted_hash() {
     assert_eq!(json["data"]["action"], "delete");
     assert_eq!(json["data"]["name"], "v1.0");
     assert!(json["data"]["hash"].as_str().is_some());
+    assert_eq!(
+        json["data"]["tags"],
+        serde_json::json!([{
+            "name": "v1.0",
+            "hash": json["data"]["hash"],
+        }])
+    );
 }
 
 #[cfg(feature = "storage-sqlite")]
@@ -386,7 +393,6 @@ async fn test_tag_json_delete_missing_target_emits_null_hash() {
 fn test_tag_missing_name_action_flags_return_usage_errors() {
     let repo = create_committed_repo_via_cli();
     let cases = [
-        (vec!["tag", "-d"], "tag name is required for --delete"),
         (vec!["tag", "-f"], "tag name is required for --force"),
         (
             vec!["tag", "-m", "annotated release"],
@@ -411,13 +417,13 @@ fn test_tag_missing_name_action_flags_return_usage_errors() {
 fn test_tag_missing_name_usage_outranks_repo_not_found_outside_repo() {
     let cwd = tempdir().expect("failed to create non-repo directory");
 
-    let output = run_libra_command(&["tag", "-d"], cwd.path());
+    let output = run_libra_command(&["tag", "-f"], cwd.path());
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
 
     assert_eq!(output.status.code(), Some(129));
     assert_eq!(report.error_code, "LBR-CLI-002");
     assert!(
-        stderr.contains("tag name is required for --delete"),
+        stderr.contains("tag name is required for --force"),
         "unexpected stderr: {stderr}"
     );
     assert!(
@@ -430,10 +436,6 @@ fn test_tag_missing_name_usage_outranks_repo_not_found_outside_repo() {
 fn test_tag_json_missing_name_action_flags_return_usage_errors() {
     let repo = create_committed_repo_via_cli();
     let cases = [
-        (
-            vec!["--json", "tag", "-d"],
-            "tag name is required for --delete",
-        ),
         (
             vec!["--json", "tag", "-f"],
             "tag name is required for --force",
@@ -3642,52 +3644,8 @@ fn tag_target_tag_of_tree_e2_no_writes() {
 }
 
 // G69–G84: E3 — `<commit>` outside create mode, and a third positional.
-#[test]
-fn tag_target_delete_mode_extra_positional_e3_human() {
-    let dir = tempdir().expect("failed to create a non-repository directory");
-    let p = dir.path();
-    let out = run_libra_command(&["tag", "-d", "a", "b"], p);
-    assert!(error_human(&out.stderr).starts_with("error: the <commit> argument 'b' is only valid when creating a tag\nError-Code: LBR-CLI-002\n"));
-}
-
-#[test]
-fn tag_target_delete_mode_extra_positional_e3_json() {
-    let dir = tempdir().expect("failed to create a non-repository directory");
-    let p = dir.path();
-    let out = run_libra_command(&["--json", "tag", "-d", "a", "b"], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-002".to_string(),
-            129,
-            "the <commit> argument 'b' is only valid when creating a tag".to_string()
-        )
-    );
-}
-
-#[test]
-fn tag_target_delete_mode_extra_positional_e3_machine() {
-    let dir = tempdir().expect("failed to create a non-repository directory");
-    let p = dir.path();
-    let out = run_libra_command(&["--machine", "tag", "-d", "a", "b"], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-002".to_string(),
-            129,
-            "the <commit> argument 'b' is only valid when creating a tag".to_string()
-        )
-    );
-}
-
-#[test]
-fn tag_target_delete_mode_extra_positional_e3_exit_code() {
-    let dir = tempdir().expect("failed to create a non-repository directory");
-    let p = dir.path();
-    let out = run_libra_command(&["tag", "-d", "a", "b"], p);
-    assert_eq!(out.status.code(), Some(129));
-}
-
+// (Delete-mode extra positional tests were removed in TG-06 when `-d` began
+// accepting multiple tag names.)
 #[test]
 fn tag_target_verify_mode_extra_positional_e3_human() {
     let fx = tag_target_fixture();
@@ -3980,16 +3938,6 @@ fn tag_target_read_failure_e5_no_writes() {
     let p = fx.repo.path();
     let before = tag_write_snapshot(p);
     let _out = run_libra_command_with_env(&["tag", "t", "side"], p, TARGET_READ_FAILPOINT);
-    assert_eq!(tag_write_snapshot(p), before);
-}
-
-#[test]
-fn tag_target_delete_mode_extra_positional_e3_no_writes() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    assert_cli_success(&run_libra_command(&["tag", "vdel"], p), "tag vdel");
-    let before = tag_write_snapshot(p);
-    let _out = run_libra_command(&["tag", "-d", "vdel", "b"], p);
     assert_eq!(tag_write_snapshot(p), before);
 }
 
@@ -5365,5 +5313,512 @@ fn tg05_delete_with_column() {
     assert!(
         !String::from_utf8_lossy(&refs.stdout).contains("refs/tags/v4.0"),
         "refs/tags/v4.0 must be deleted"
+    );
+}
+
+// ===========================================================================
+// Issue #533 TG-06: `-d` accepts zero or more names, batch txn delete, P-type
+// ===========================================================================
+
+fn tg06_show_ref_tag_lines(repo: &Path) -> std::collections::BTreeSet<String> {
+    let out = run_libra_command(&["show-ref", "--tags"], repo);
+    assert_cli_success(&out, "show-ref --tags");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn tg06_show_ref_tag_names(repo: &Path) -> std::collections::BTreeSet<String> {
+    tg06_show_ref_tag_lines(repo)
+        .into_iter()
+        .map(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .expect("show-ref line has refname")
+                .strip_prefix("refs/tags/")
+                .expect("tag ref has refs/tags/ prefix")
+                .to_string()
+        })
+        .collect()
+}
+
+fn tg06_errlines_before_code(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .take_while(|line| !line.starts_with("Error-Code:"))
+        .map(str::to_string)
+        .collect()
+}
+
+macro_rules! tg06_p_gates {
+    (
+        $f_stdout:ident, $f_errlines:ident, $f_code:ident, $f_exit:ident,
+        $f_state:ident, $f_json:ident, $f_json_stdout:ident, $f_mlines:ident, $f_mjson:ident;
+        argv = $argv:expr,
+        code = $code:expr,
+        expected_stdout = |$repo_s:ident| $expected_stdout:expr,
+        expected_errlines = $expected_errlines:expr,
+        removed_tags = $removed:expr,
+        expected_json = |$repo_j:ident| $expected_json:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_stdout() {
+            let repo = tag533_f1();
+            let $repo_s = repo.path();
+            let expected: String = $expected_stdout;
+            let out = tag533_run(repo.path(), $argv, &[]);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_errlines() {
+            let repo = tag533_f1();
+            let out = tag533_run(repo.path(), $argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let actual = tg06_errlines_before_code(&stderr);
+            let expected: Vec<String> = $expected_errlines
+                .iter()
+                .map(|s: &&str| (*s).to_string())
+                .collect();
+            assert_eq!(actual, expected, "stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_code() {
+            let repo = tag533_f1();
+            let out = tag533_run(repo.path(), $argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let target = format!("Error-Code: {}", $code);
+            let count = stderr.lines().filter(|line| *line == target).count();
+            assert_eq!(count, 1, "expected exactly 1 '{target}', stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_exit() {
+            let repo = tag533_f1();
+            let out = tag533_run(repo.path(), $argv, &[]);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_state() {
+            let repo = tag533_f1();
+            let mut expected = tg06_show_ref_tag_lines(repo.path());
+            let removed: &[&str] = $removed;
+            expected.retain(|line| {
+                !removed
+                    .iter()
+                    .any(|name| line.ends_with(&format!(" refs/tags/{name}")))
+            });
+            let _ = tag533_run(repo.path(), $argv, &[]);
+            let actual = tg06_show_ref_tag_lines(repo.path());
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_json() {
+            let repo = tag533_f1();
+            let $repo_j = repo.path();
+            let expected: Value = $expected_json;
+            let mut argv = vec!["--json"];
+            argv.extend_from_slice($argv);
+            let out = tag533_run(repo.path(), &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let actual: Value = serde_json::from_str(&stderr)
+                .unwrap_or_else(|e| panic!("parse --json stderr ({e}): {stderr}"));
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_json_stdout() {
+            let repo = tag533_f1();
+            let mut argv = vec!["--json"];
+            argv.extend_from_slice($argv);
+            let out = tag533_run(repo.path(), &argv, &[]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte --json stdout, got: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_mlines() {
+            let repo = tag533_f1();
+            let mut argv = vec!["--machine"];
+            argv.extend_from_slice($argv);
+            let out = tag533_run(repo.path(), &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_mjson() {
+            let repo = tag533_f1();
+            let $repo_j = repo.path();
+            let expected: Value = $expected_json;
+            let mut argv = vec!["--machine"];
+            argv.extend_from_slice($argv);
+            let out = tag533_run(repo.path(), &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let actual: Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("parse --machine stderr ({e}): {stderr}"));
+            assert_eq!(actual, expected);
+        }
+    };
+}
+
+tg06_p_gates!(
+    tg06_partial__stdout, tg06_partial__errlines, tg06_partial__code, tg06_partial__exit,
+    tg06_partial__state, tg06_partial__json, tg06_partial__json_stdout,
+    tg06_partial__machine_lines, tg06_partial__machine_json;
+    argv = &["tag", "-d", "v1.0", "nosuch"],
+    code = "LBR-CLI-003",
+    expected_stdout = |p| {
+        let c1 = tag_rev_parse(p, "v1.0");
+        format!("Deleted tag 'v1.0' (was {})\n", &c1[..7])
+    },
+    expected_errlines = &["error: tag 'nosuch' not found."],
+    removed_tags = &["v1.0"],
+    expected_json = |p| {
+        let c1 = tag_rev_parse(p, "v1.0");
+        serde_json::json!({
+            "ok": false,
+            "error_code": "LBR-CLI-003",
+            "category": "cli",
+            "exit_code": 1,
+            "severity": "error",
+            "message": "tag 'nosuch' not found.",
+            "details": {
+                "deleted": [{"name": "v1.0", "hash": c1}],
+                "not_found": ["nosuch"],
+                "duplicates": []
+            }
+        })
+    }
+);
+
+tg06_p_gates!(
+    tg06_two_missing__stdout, tg06_two_missing__errlines, tg06_two_missing__code,
+    tg06_two_missing__exit, tg06_two_missing__state, tg06_two_missing__json,
+    tg06_two_missing__json_stdout, tg06_two_missing__machine_lines, tg06_two_missing__machine_json;
+    argv = &["tag", "-d", "nosuch1", "nosuch2"],
+    code = "LBR-CLI-003",
+    expected_stdout = |_p| String::new(),
+    expected_errlines = &[
+        "error: tag 'nosuch1' not found.",
+        "error: tag 'nosuch2' not found.",
+    ],
+    removed_tags = &[],
+    expected_json = |_p| {
+        serde_json::json!({
+            "ok": false,
+            "error_code": "LBR-CLI-003",
+            "category": "cli",
+            "exit_code": 1,
+            "severity": "error",
+            "message": "tag 'nosuch2' not found.",
+            "details": {
+                "deleted": [],
+                "not_found": ["nosuch1", "nosuch2"],
+                "duplicates": []
+            }
+        })
+    }
+);
+
+tg06_p_gates!(
+    tg06_one_missing__stdout, tg06_one_missing__errlines, tg06_one_missing__code,
+    tg06_one_missing__exit, tg06_one_missing__state, tg06_one_missing__json,
+    tg06_one_missing__json_stdout, tg06_one_missing__machine_lines, tg06_one_missing__machine_json;
+    argv = &["tag", "-d", "nosuch"],
+    code = "LBR-CLI-003",
+    expected_stdout = |_p| String::new(),
+    expected_errlines = &["error: tag 'nosuch' not found."],
+    removed_tags = &[],
+    expected_json = |_p| {
+        serde_json::json!({
+            "ok": false,
+            "error_code": "LBR-CLI-003",
+            "category": "cli",
+            "exit_code": 1,
+            "severity": "error",
+            "message": "tag 'nosuch' not found.",
+            "details": {
+                "deleted": [],
+                "not_found": ["nosuch"],
+                "duplicates": []
+            }
+        })
+    }
+);
+
+tg06_p_gates!(
+    tg06_repeated_missing__stdout, tg06_repeated_missing__errlines, tg06_repeated_missing__code,
+    tg06_repeated_missing__exit, tg06_repeated_missing__state, tg06_repeated_missing__json,
+    tg06_repeated_missing__json_stdout, tg06_repeated_missing__machine_lines,
+    tg06_repeated_missing__machine_json;
+    argv = &["tag", "-d", "nosuch", "nosuch", "v1.0"],
+    code = "LBR-CLI-003",
+    expected_stdout = |p| {
+        let c1 = tag_rev_parse(p, "v1.0");
+        format!("Deleted tag 'v1.0' (was {})\n", &c1[..7])
+    },
+    expected_errlines = &[
+        "error: tag 'nosuch' not found.",
+        "error: tag 'nosuch' not found.",
+    ],
+    removed_tags = &["v1.0"],
+    expected_json = |p| {
+        let c1 = tag_rev_parse(p, "v1.0");
+        serde_json::json!({
+            "ok": false,
+            "error_code": "LBR-CLI-003",
+            "category": "cli",
+            "exit_code": 1,
+            "severity": "error",
+            "message": "tag 'nosuch' not found.",
+            "details": {
+                "deleted": [{"name": "v1.0", "hash": c1}],
+                "not_found": ["nosuch", "nosuch"],
+                "duplicates": []
+            }
+        })
+    }
+);
+
+tg06_p_gates!(
+    tg06_duplicate__stdout, tg06_duplicate__errlines, tg06_duplicate__code,
+    tg06_duplicate__exit, tg06_duplicate__state, tg06_duplicate__json,
+    tg06_duplicate__json_stdout, tg06_duplicate__machine_lines, tg06_duplicate__machine_json;
+    argv = &["tag", "-d", "v1.0", "v4.0", "v1.0"],
+    code = "LBR-CLI-002",
+    expected_stdout = |_p| String::new(),
+    expected_errlines = &[
+        "error: could not delete references: multiple updates for ref 'refs/tags/v1.0' not allowed",
+    ],
+    removed_tags = &[],
+    expected_json = |_p| {
+        serde_json::json!({
+            "ok": false,
+            "error_code": "LBR-CLI-002",
+            "category": "cli",
+            "exit_code": 1,
+            "severity": "error",
+            "message": "could not delete references: multiple updates for ref 'refs/tags/v1.0' not allowed",
+            "details": {
+                "deleted": [],
+                "not_found": [],
+                "duplicates": ["v1.0"]
+            }
+        })
+    }
+);
+
+const TG06_DELETE_FAILPOINT: &[(&str, &str)] = &[("LIBRA_TEST_TAG_FAIL_DELETE", "1")];
+
+#[test]
+#[allow(non_snake_case)]
+fn tg06_txn_failure__msg() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-d", "v1.0", "v4.0"],
+        TG06_DELETE_FAILPOINT,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first = stderr.lines().next().unwrap_or("");
+    assert!(
+        first.contains("LIBRA_TEST_TAG_FAIL_DELETE failpoint"),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg06_txn_failure__code() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-d", "v1.0", "v4.0"],
+        TG06_DELETE_FAILPOINT,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| *l == "Error-Code: LBR-IO-002")
+            .count(),
+        1,
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg06_txn_failure__exit() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-d", "v1.0", "v4.0"],
+        TG06_DELETE_FAILPOINT,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg06_txn_failure__stdout() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-d", "v1.0", "v4.0"],
+        TG06_DELETE_FAILPOINT,
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected 0-byte stdout on txn failure, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg06_txn_failure__state() {
+    let repo = tag533_f1();
+    let before = tg06_show_ref_tag_lines(repo.path());
+    let _ = tag533_run(
+        repo.path(),
+        &["tag", "-d", "v1.0", "v4.0"],
+        TG06_DELETE_FAILPOINT,
+    );
+    let after = tg06_show_ref_tag_lines(repo.path());
+    assert_eq!(after, before);
+}
+
+#[test]
+fn tg06_none() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "-d"], repo.path());
+    assert_cli_success(&out, "tag -d (no names)");
+    assert!(
+        out.stdout.is_empty(),
+        "expected 0-byte stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn tg06_none_state() {
+    let repo = tag533_f1();
+    let before = tag533_state(repo.path(), &[]);
+    let out = run_libra_command(&["tag", "-d"], repo.path());
+    assert_cli_success(&out, "tag -d (no names)");
+    let after = tag533_state(repo.path(), &[]);
+    assert_eq!(before, after);
+}
+
+#[test]
+fn tg06_two() {
+    let repo = tag533_f1();
+    let c1 = tag_rev_parse(repo.path(), "v1.0");
+    let c4 = tag_rev_parse(repo.path(), "v4.0");
+    let out = run_libra_command(&["tag", "-d", "v1.0", "v4.0"], repo.path());
+    assert_cli_success(&out, "tag -d v1.0 v4.0");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "Deleted tag 'v1.0' (was {})\nDeleted tag 'v4.0' (was {})\n",
+            &c1[..7],
+            &c4[..7]
+        )
+    );
+}
+
+#[test]
+fn tg06_two_state() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "-d", "v1.0", "v4.0"], repo.path());
+    assert_cli_success(&out, "tag -d v1.0 v4.0");
+    let expected: std::collections::BTreeSet<String> = ["lw2", "nested", "v2.0", "v3.0"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(tg06_show_ref_tag_names(repo.path()), expected);
+}
+
+#[test]
+fn tg06_json_two() {
+    let repo = tag533_f1();
+    let c1 = tag_rev_parse(repo.path(), "v1.0");
+    let c4 = tag_rev_parse(repo.path(), "v4.0");
+    let out = run_libra_command(&["--json", "tag", "-d", "v1.0", "v4.0"], repo.path());
+    assert_cli_success(&out, "--json tag -d v1.0 v4.0");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "action": "delete",
+            "tags": [
+                {"name": "v1.0", "hash": c1},
+                {"name": "v4.0", "hash": c4}
+            ]
+        })
+    );
+}
+
+#[test]
+fn tg06_json_one() {
+    let repo = tag533_f1();
+    let c1 = tag_rev_parse(repo.path(), "v1.0");
+    let out = run_libra_command(&["--json", "tag", "-d", "v1.0"], repo.path());
+    assert_cli_success(&out, "--json tag -d v1.0");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "action": "delete",
+            "name": "v1.0",
+            "hash": c1,
+            "tags": [
+                {"name": "v1.0", "hash": c1}
+            ]
+        })
+    );
+}
+
+#[test]
+fn tg06_json_none() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["--json", "tag", "-d"], repo.path());
+    assert_cli_success(&out, "--json tag -d");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "action": "delete",
+            "tags": []
+        })
     );
 }

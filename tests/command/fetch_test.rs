@@ -6423,3 +6423,222 @@ fn fetch_dry_run_writes_no_fetch_head() {
         "--dry-run must not create .libra/FETCH_HEAD"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1048 (I1048-04): End-to-end `ext::git` ls-remote, push, fetch &
+// GIT_NAMESPACE pass-through against system Git bare repository.
+// ---------------------------------------------------------------------------
+
+fn assert_system_git_available() {
+    let status = Command::new("git")
+        .arg("--version")
+        .status()
+        .expect("system git is required for I1048-04 tests (DEP-I1048-GIT)");
+    assert!(
+        status.success(),
+        "system git --version must succeed for I1048-04 tests"
+    );
+}
+
+fn setup_issue1048_ext_git_fixture() -> (tempfile::TempDir, std::path::PathBuf, String) {
+    assert_system_git_available();
+    let root = tempdir().expect("tempdir");
+    let pushee = root.path().join("pushee");
+    let pusher = root.path().join("pusher");
+    fs::create_dir_all(&pusher).expect("create pusher dir");
+
+    let git_init = Command::new("git")
+        .args(["init", "--bare", pushee.to_str().expect("pushee utf-8")])
+        .output()
+        .expect("git init --bare");
+    assert!(
+        git_init.status.success(),
+        "git init --bare failed: {}",
+        String::from_utf8_lossy(&git_init.stderr)
+    );
+
+    assert_cli_success(&run_libra_command(&["init"], &pusher), "libra init pusher");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Libra Tester"], &pusher),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], &pusher),
+        "config user.email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "protocol.ext.allow", "always"], &pusher),
+        "config protocol.ext.allow=always",
+    );
+    fs::write(pusher.join("hello.txt"), "hello ext\n").expect("write hello.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "hello.txt"], &pusher),
+        "add hello.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-gpg-sign"], &pusher),
+        "commit initial",
+    );
+    let head_out = run_libra_command(&["rev-parse", "HEAD"], &pusher);
+    assert_cli_success(&head_out, "rev-parse HEAD");
+    let main_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "extr", "ext::git %s ../pushee"], &pusher),
+        "remote add extr",
+    );
+
+    (root, pusher, main_oid)
+}
+
+#[test]
+fn push_issue1048_ext_git_push_main() {
+    let (_root, pusher, _main_oid) = setup_issue1048_ext_git_fixture();
+    let out = run_libra_command(&["push", "extr", "main"], &pusher);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "push extr main failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn push_issue1048_ext_git_ls_remote_main() {
+    let (_root, pusher, main_oid) = setup_issue1048_ext_git_fixture();
+    assert_cli_success(
+        &run_libra_command(&["push", "extr", "main"], &pusher),
+        "push extr main",
+    );
+    let ls = run_libra_command(&["ls-remote", "extr"], &pusher);
+    assert_cli_success(&ls, "ls-remote extr");
+    let stdout = String::from_utf8_lossy(&ls.stdout);
+    let expected = format!("{main_oid}\trefs/heads/main");
+    assert!(
+        stdout.lines().any(|line| line.trim() == expected),
+        "expected '{expected}' in ls-remote stdout, got: {stdout:?}"
+    );
+}
+
+#[test]
+fn push_issue1048_ext_git_push_tags() {
+    let (_root, pusher, _main_oid) = setup_issue1048_ext_git_fixture();
+    assert_cli_success(
+        &run_libra_command(&["push", "extr", "main"], &pusher),
+        "push extr main",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "1"], &pusher), "tag 1");
+    assert_cli_success(
+        &run_libra_command(&["push", "extr", "--tags"], &pusher),
+        "push extr --tags",
+    );
+    let ls = run_libra_command(&["ls-remote", "extr"], &pusher);
+    assert_cli_success(&ls, "ls-remote extr after push --tags");
+    let stdout = String::from_utf8_lossy(&ls.stdout);
+    assert!(
+        stdout.contains("refs/tags/1"),
+        "expected refs/tags/1 in ls-remote stdout, got: {stdout:?}"
+    );
+}
+
+#[test]
+fn push_issue1048_ext_git_fetch_tracking() {
+    let (root, pusher, main_oid) = setup_issue1048_ext_git_fixture();
+    assert_cli_success(
+        &run_libra_command(&["push", "extr", "main"], &pusher),
+        "push extr main",
+    );
+
+    let fetcher = root.path().join("fetcher");
+    fs::create_dir_all(&fetcher).expect("create fetcher dir");
+    assert_cli_success(&run_libra_command(&["init"], &fetcher), "init fetcher");
+    assert_cli_success(
+        &run_libra_command(&["config", "protocol.ext.allow", "always"], &fetcher),
+        "config protocol.ext.allow=always in fetcher",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "extr", "ext::git %s ../pushee"],
+            &fetcher,
+        ),
+        "remote add extr in fetcher",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "extr"], &fetcher),
+        "fetch extr",
+    );
+    let rp = run_libra_command(&["rev-parse", "extr/main"], &fetcher);
+    assert_cli_success(&rp, "rev-parse extr/main");
+    assert_eq!(String::from_utf8_lossy(&rp.stdout).trim(), main_oid);
+}
+
+#[test]
+fn push_issue1048_ext_git_namespace_env() {
+    let (_root, pusher, _main_oid) = setup_issue1048_ext_git_fixture();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "push",
+                "ext::git --namespace=namespace %s ../pushee",
+                "main",
+            ],
+            &pusher,
+        ),
+        "push namespaced main",
+    );
+    let ls = run_libra_command_with_env(
+        &["ls-remote", "ext::git %s ../pushee"],
+        &pusher,
+        &[("GIT_NAMESPACE", "namespace")],
+    );
+    assert_cli_success(&ls, "ls-remote with GIT_NAMESPACE=namespace");
+    let stdout = String::from_utf8_lossy(&ls.stdout);
+    assert!(
+        stdout.contains("refs/heads/main"),
+        "expected refs/heads/main under GIT_NAMESPACE=namespace, got: {stdout:?}"
+    );
+}
+
+#[test]
+fn push_issue1048_ext_git_empty_namespace_exit_0() {
+    let (_root, pusher, _main_oid) = setup_issue1048_ext_git_fixture();
+    let ls = run_libra_command(
+        &["ls-remote", "ext::git --namespace=garbage %s ../pushee"],
+        &pusher,
+    );
+    assert_eq!(
+        ls.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ls.stderr)
+    );
+}
+
+#[test]
+fn push_issue1048_ext_git_empty_namespace_stdout() {
+    let (_root, pusher, _main_oid) = setup_issue1048_ext_git_fixture();
+    let ls = run_libra_command(
+        &["ls-remote", "ext::git --namespace=garbage %s ../pushee"],
+        &pusher,
+    );
+    assert_cli_success(&ls, "ls-remote empty namespace");
+    assert!(
+        ls.stdout.is_empty(),
+        "expected empty stdout for empty namespace, got: {:?}",
+        String::from_utf8_lossy(&ls.stdout)
+    );
+}
+
+#[test]
+fn push_issue1048_ext_failing_program_exit_128() {
+    let (_root, pusher, _main_oid) = setup_issue1048_ext_git_fixture();
+    let ls = run_libra_command(&["ls-remote", "ext::false %s"], &pusher);
+    assert_eq!(
+        ls.status.code(),
+        Some(128),
+        "expected exit 128 for ext::false, got {:?}; stderr={}",
+        ls.status.code(),
+        String::from_utf8_lossy(&ls.stderr)
+    );
+}

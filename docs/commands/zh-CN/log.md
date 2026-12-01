@@ -22,6 +22,18 @@ libra log [OPTIONS] [<revision-range>] [[--] <path>...]
 
 ## 选项
 
+### `-g, --walk-reflogs`
+
+log -g lists reflog entries newest first
+
+`-g` / `--walk-reflogs` 不再沿提交父指针遍历，而是按从新到旧的顺序（先按 `timestamp` 降序、同秒按 `id` 降序）读取所选引用（默认 `HEAD`，裸分支名如 `B` 解析为 `refs/heads/B`）的 reflog 记录，并支持 `-n` / `-<N>` 截断。在自定义 `--format` / `--pretty` 模板中，`%gs` 展开为 `<action>: <message>`；在默认格式中，`commit <hash>` 行之后紧跟 `Reflog: <selector>@{<n>} (<committer name> <<committer email>>)` 与 `Reflog message: <action>: <message>` 两行。与 `--graph`、`--reverse`、带负端的修订范围（`A..B`、`A...B`、`^X`）、`--json`、`--machine` 或 `--oneline` 组合会在输出任何 reflog 结果前 fail-closed 退出。
+
+```bash
+libra log -g -2
+libra log -g --format=%gs -2
+libra log -g --format=%gs -1 B
+```
+
 ### `-n, --number <N>`
 
 限制显示的提交数量。

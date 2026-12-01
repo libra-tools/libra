@@ -317,4 +317,6 @@ existing command hints and structured error fields retain their behavior.
 
 ext:: transport follows the configured policy
 
-By default, `ext::` remote specs are denied before SSH spec parsing and before any child process is spawned. `ls-remote` rejects denied `ext::` remotes with `LBR-CLI-003` and exit code `129` (message includes `transport 'ext' not allowed`), which is an intentional compatibility difference from Git's `fatal` exit code `128`.
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+By default, `ext::` remote specs are denied before SSH spec parsing and before any child process is spawned. `ls-remote` rejects denied `ext::` remotes with `LBR-CLI-003` and exit code `129` (message includes `transport 'ext' not allowed`), which is an intentional compatibility difference from Git's `fatal` exit code `128`. When allowed by policy (`protocol.ext.allow`, `protocol.allow`, or `GIT_ALLOW_PROTOCOL`), Libra expands the `ext::` command template via `git-remote-ext` rules without a shell, sets `GIT_EXT_SERVICE` and `GIT_EXT_SERVICE_NOPREFIX`, and passes `GIT_NAMESPACE` and the working directory to the spawned command. Full Libra-server TC-2198 parity also depends on I1048-05, I1048-06, and I1048-08.

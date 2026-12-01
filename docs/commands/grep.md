@@ -469,10 +469,29 @@ jj does not have a built-in grep command. Users are expected to use external too
 | Full name | `--full-name` | `--full-name` | N/A |
 | Max depth | `--max-depth <DEPTH>` | `--max-depth <DEPTH>` | Equivalent when a pathspec is given (depth is measured relative to the pathspec). With no pathspec, both measure from the current directory (Libra scopes a no-pathspec repository search to the current directory) — pass `:/` to search the whole tree. |
 | Threads | Not supported | `--threads` | N/A |
-| Color | Automatic (terminal detection) | `--color` | N/A |
+| Color | `--color` / `--no-color`, `color.grep`, `color.ui`, `color.grep.<slot>` | `--color` | Explicit `--color=auto` cannot override `color.grep=always` because `--color` defaults to `auto` |
 | JSON output | Built-in JSON structure | Not supported | N/A |
 
 Note: jj does not have a built-in grep command. Users rely on external tools like `grep`, `rg`, or `ag` for text search.
+
+## Color Output
+
+`libra grep` follows Git color precedence: CLI `--color` / `--no-color` (and `NO_COLOR` / `--machine`) > `color.grep` > `color.ui` > terminal detection. JSON output (`--json` / `--machine`) is never colorized.
+
+- `color.grep` and `color.ui` accept `always`, `never`, `auto`, and Git boolean/numeric values (`true`/`yes`/`on`/non-zero integer behave as `auto`; `false`/`no`/`off`/`0`/empty behave as `never`). Invalid values fail before searching with `LBR-CLI-002` (exit 2).
+- Supported `color.grep.<slot>` keys and defaults:
+  - `color.grep.filename` (default: magenta `\e[35m`)
+  - `color.grep.lineNumber` (default: green `\e[32m`)
+  - `color.grep.column` (default: green `\e[32m`)
+  - `color.grep.separator` (default: cyan `\e[36m`; NUL separators under `-z` are never colorized)
+  - `color.grep.context` (default: none)
+  - `color.grep.selected` (default: none)
+  - `color.grep.function` (default: none)
+  - `color.grep.match` (alias setting both `color.grep.matchSelected` and `color.grep.matchContext`)
+  - `color.grep.matchSelected` (default: bold red `\e[1;31m`)
+  - `color.grep.matchContext` (default: bold red `\e[1;31m`)
+- Color values follow Git's color grammar: attributes (`bold`, `dim`, `italic`, `ul`, `blink`, `reverse`, `strike`, `no-*`) plus optional foreground/background color names, 0–255 ANSI codes, `#rrggbb` / `#rgb`, or `normal`. Escape sequences terminate with `\e[m`.
+- Limitation: because the global `--color` option defaults to `auto`, passing explicit `--color=auto` does not override `color.grep=always`.
 
 ## Error Handling
 
@@ -491,3 +510,5 @@ Note: jj does not have a built-in grep command. Users rely on external tools lik
 | Failed to read pattern file (`-f`) | Error with file path details | 2 |
 | Invalid `diff.<driver>.xfuncname`/`funcname` regex under `-p` (`Invalid regexp to look for hunk header: <pattern>`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
 | Negated last line in `diff.<driver>.xfuncname`/`funcname` under `-p` (`Last expression must not be negated: <line>`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
+| Invalid `color.grep` or `color.ui` boolean/when value (`bad boolean config value '<value>' for '<key>'`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
+| Invalid `color.grep.<slot>` color specification (`invalid color value '<value>' for 'color.grep.<slot>'`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |

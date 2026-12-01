@@ -343,3 +343,9 @@ remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
 `checkout -b <branch> A...B` (or `A...`, defaulting the right side to `HEAD`) uses the single best merge base as the new branch start; zero or multiple best merge bases fail with `LBR-CLI-003` without creating the branch or changing HEAD.
 
 Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+
+## Same-Name Unborn Orphan Rebuild
+
+same-name unborn orphan with -f clears the index. `checkout -f --orphan <same>` on the currently checked-out unborn branch exits 0, clears the index atomically via `write_atomic` (refusing symlink index paths fail-closed), keeps `HEAD` unborn on `<same>`, and preserves worktree files as untracked.
+
+same-name unborn orphan without -f clears the index. `checkout --orphan <same>` on the currently checked-out unborn branch follows the same rebuild path: exits 0, clears the index atomically, leaves `HEAD` unborn on `<same>`, and preserves worktree bytes. Committed same-name branches remain rejected with `LBR-CONFLICT-002` (exit 128), and `checkout --orphan <new-name>` continues to preserve the start-point index.

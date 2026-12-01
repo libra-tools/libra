@@ -2764,3 +2764,339 @@ fn i676_ac30_untracked_overwrite_unborn_keeps_file() {
         "tracked\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #671 (I671-01 & I671-02): Same-name unborn orphan checkout rebuild
+// ---------------------------------------------------------------------------
+
+fn setup_i671_unborn_orphan_fixture() -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "orph"], p),
+        "switch --orphan orph",
+    );
+    fs::write(p.join("f"), b"a").expect("write f");
+    assert_cli_success(&run_libra_command(&["add", "f"], p), "add f");
+    repo
+}
+
+#[test]
+fn same_name_unborn_with_force_exits_zero() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let out = run_libra_command(&["checkout", "-f", "--orphan", "orph"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn same_name_unborn_with_force_clears_index() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command(&["checkout", "-f", "--orphan", "orph"], repo.path());
+    let ls = run_libra_command(&["ls-files"], repo.path());
+    assert!(
+        String::from_utf8_lossy(&ls.stdout).trim().is_empty(),
+        "expected empty ls-files, got {:?}",
+        String::from_utf8_lossy(&ls.stdout)
+    );
+}
+
+#[test]
+fn same_name_unborn_with_force_keeps_branch() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command(&["checkout", "-f", "--orphan", "orph"], repo.path());
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orph");
+}
+
+#[test]
+fn same_name_unborn_with_force_head_unborn_exit() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command(&["checkout", "-f", "--orphan", "orph"], repo.path());
+    let rp = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert!(
+        matches!(rp.status.code(), Some(128 | 129)),
+        "expected unborn HEAD rev-parse failure (128 or Libra 129), got {:?}",
+        rp.status.code()
+    );
+}
+
+#[test]
+fn same_name_unborn_with_force_head_unborn_diagnostic() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command(&["checkout", "-f", "--orphan", "orph"], repo.path());
+    let rp = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    let stderr = String::from_utf8_lossy(&rp.stderr).to_ascii_lowercase();
+    assert!(
+        stderr.contains("unborn")
+            || stderr.contains("no commit")
+            || stderr.contains("does not point to a commit"),
+        "expected unborn/no-commit diagnostic in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn same_name_unborn_with_force_keeps_worktree_bytes() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command(&["checkout", "-f", "--orphan", "orph"], repo.path());
+    assert_eq!(fs::read(repo.path().join("f")).expect("read f"), b"a");
+}
+
+#[test]
+fn same_name_unborn_with_force_file_untracked() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command(&["checkout", "-f", "--orphan", "orph"], repo.path());
+    let st = run_libra_command(&["status", "--short"], repo.path());
+    let stdout = String::from_utf8_lossy(&st.stdout);
+    assert!(
+        stdout.lines().any(|line| line.trim() == "?? f"),
+        "expected '?? f' in status --short, got: {stdout:?}"
+    );
+}
+
+#[test]
+fn checkout_pre_replace_failure_index_unchanged() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let index_path = repo.path().join(".libra/index");
+    let before = fs::read(&index_path).expect("read index before");
+    let _ = run_libra_command_with_env(
+        &["checkout", "-f", "--orphan", "orph"],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_ATOMIC_WRITE_FAIL", "pre-replace"),
+        ],
+    );
+    let after = fs::read(&index_path).expect("read index after");
+    assert_eq!(after, before);
+}
+
+#[test]
+fn checkout_pre_replace_failure_head_unchanged() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command_with_env(
+        &["checkout", "-f", "--orphan", "orph"],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_ATOMIC_WRITE_FAIL", "pre-replace"),
+        ],
+    );
+    let rp = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert!(matches!(rp.status.code(), Some(128 | 129)));
+}
+
+#[test]
+fn checkout_post_replace_failure_command_errors() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let out = run_libra_command_with_env(
+        &["checkout", "-f", "--orphan", "orph"],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_ATOMIC_WRITE_FAIL", "post-replace"),
+        ],
+    );
+    assert_ne!(out.status.code(), Some(0));
+}
+
+#[test]
+fn checkout_post_replace_failure_head_unchanged() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command_with_env(
+        &["checkout", "-f", "--orphan", "orph"],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_ATOMIC_WRITE_FAIL", "post-replace"),
+        ],
+    );
+    let rp = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert!(matches!(rp.status.code(), Some(128 | 129)));
+}
+
+#[test]
+fn checkout_post_replace_rerun_index_empty() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command_with_env(
+        &["checkout", "-f", "--orphan", "orph"],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_ATOMIC_WRITE_FAIL", "post-replace"),
+        ],
+    );
+    let rerun = run_libra_command(&["checkout", "-f", "--orphan", "orph"], repo.path());
+    assert_cli_success(&rerun, "rerun checkout -f --orphan orph");
+    let ls = run_libra_command(&["ls-files"], repo.path());
+    assert!(
+        String::from_utf8_lossy(&ls.stdout).trim().is_empty(),
+        "expected empty ls-files after rerun, got {:?}",
+        String::from_utf8_lossy(&ls.stdout)
+    );
+}
+
+#[test]
+fn checkout_post_replace_rerun_head_unborn() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command_with_env(
+        &["checkout", "-f", "--orphan", "orph"],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_ATOMIC_WRITE_FAIL", "post-replace"),
+        ],
+    );
+    let rerun = run_libra_command(&["checkout", "-f", "--orphan", "orph"], repo.path());
+    assert_cli_success(&rerun, "rerun checkout -f --orphan orph");
+    let rp = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert!(matches!(rp.status.code(), Some(128 | 129)));
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_symlink_index_does_not_follow() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let target = repo.path().join("external_index_target");
+    fs::write(&target, b"sentinel-bytes").expect("write target");
+    let index_path = repo.path().join(".libra/index");
+    let _ = fs::remove_file(&index_path);
+    std::os::unix::fs::symlink(&target, &index_path).expect("symlink index");
+
+    let _ = run_libra_command(&["checkout", "-f", "--orphan", "orph"], repo.path());
+    assert_eq!(fs::read(&target).expect("read target"), b"sentinel-bytes");
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_symlink_index_not_replaced() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let target = repo.path().join("external_index_target");
+    fs::write(&target, b"sentinel-bytes").expect("write target");
+    let index_path = repo.path().join(".libra/index");
+    let _ = fs::remove_file(&index_path);
+    std::os::unix::fs::symlink(&target, &index_path).expect("symlink index");
+
+    let _ = run_libra_command(&["checkout", "-f", "--orphan", "orph"], repo.path());
+    let meta = fs::symlink_metadata(&index_path).expect("symlink metadata");
+    assert!(meta.file_type().is_symlink());
+    assert_eq!(fs::read_link(&index_path).expect("read link"), target);
+}
+
+fn setup_i671_committed_topic_fixture() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic"], repo.path()),
+        "switch -c topic",
+    );
+    repo
+}
+
+#[test]
+fn committed_same_branch_still_rejected_exit() {
+    let repo = setup_i671_committed_topic_fixture();
+    let out = run_libra_command(&["checkout", "--orphan", "topic"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn committed_same_branch_still_rejected_code() {
+    let repo = setup_i671_committed_topic_fixture();
+    let out = run_libra_command(&["checkout", "--orphan", "topic"], repo.path());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("LBR-CONFLICT-002"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn committed_same_branch_refs_unchanged() {
+    let repo = setup_i671_committed_topic_fixture();
+    let before = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/heads/topic"], repo.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    let _ = run_libra_command(&["checkout", "--orphan", "topic"], repo.path());
+    let after = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/heads/topic"], repo.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn new_name_orphan_keeps_index() {
+    let repo = create_committed_repo_via_cli();
+    let before = String::from_utf8_lossy(&run_libra_command(&["ls-files"], repo.path()).stdout)
+        .trim()
+        .to_string();
+    assert!(!before.is_empty(), "fixture should have tracked files");
+    let out = run_libra_command(&["checkout", "--orphan", "brand-new-orphan"], repo.path());
+    assert_cli_success(&out, "checkout --orphan brand-new-orphan");
+    let after = String::from_utf8_lossy(&run_libra_command(&["ls-files"], repo.path()).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn same_name_unborn_without_force_exits_zero() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let out = run_libra_command(&["checkout", "--orphan", "orph"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn same_name_unborn_without_force_clears_index() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command(&["checkout", "--orphan", "orph"], repo.path());
+    let ls = run_libra_command(&["ls-files"], repo.path());
+    assert!(
+        String::from_utf8_lossy(&ls.stdout).trim().is_empty(),
+        "expected empty ls-files, got {:?}",
+        String::from_utf8_lossy(&ls.stdout)
+    );
+}
+
+#[test]
+fn same_name_unborn_without_force_keeps_file() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command(&["checkout", "--orphan", "orph"], repo.path());
+    assert!(repo.path().join("f").exists());
+}
+
+#[test]
+fn same_name_unborn_without_force_keeps_bytes() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command(&["checkout", "--orphan", "orph"], repo.path());
+    assert_eq!(fs::read(repo.path().join("f")).expect("read f"), b"a");
+}
+
+#[test]
+fn same_name_unborn_without_force_keeps_branch() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command(&["checkout", "--orphan", "orph"], repo.path());
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orph");
+}
+
+#[test]
+fn same_name_unborn_without_force_head_unborn() {
+    let repo = setup_i671_unborn_orphan_fixture();
+    let _ = run_libra_command(&["checkout", "--orphan", "orph"], repo.path());
+    let rp = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert!(matches!(rp.status.code(), Some(128 | 129)));
+}

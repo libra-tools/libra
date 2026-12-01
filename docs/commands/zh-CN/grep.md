@@ -462,10 +462,29 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | 显示函数 | `-p` / `--show-function` | `-p` / `--show-function` | N/A |
 | 最大深度 | `--max-depth <DEPTH>` | `--max-depth <DEPTH>` | 给定 pathspec 时等价（深度相对 pathspec 度量）。未给 pathspec 时，Libra 从工作树根度量深度而非当前目录，因为 `libra grep` 始终搜索整个工作树并使用工作树相对路径——若要限定到某目录，请将其作为 pathspec 传入。 |
 | 线程 | 不支持 | `--threads` | N/A |
-| 颜色 | 自动（终端检测） | `--color` | N/A |
+| 颜色 | `--color` / `--no-color`、`color.grep`、`color.ui`、`color.grep.<slot>` | `--color` | 全局 `--color` 默认即 `auto`，显式 `--color=auto` 无法压过 `color.grep=always` |
 | JSON 输出 | 内置 JSON 结构 | 不支持 | N/A |
 
 注意：jj 没有内置 grep 命令。用户依赖 `grep`、`rg` 或 `ag` 等外部工具进行文本搜索。
+
+## 颜色
+
+`libra grep` 按 Git 顺序决定是否着色：命令行 `--color` / `--no-color`（含 `NO_COLOR` / `--machine`）> `color.grep` > `color.ui` > 终端检测；JSON 输出（`--json` / `--machine`）永不着色。
+
+- `color.grep` 与 `color.ui` 接受 `always`、`never`、`auto` 及 Git 布尔/整数值（`true`/`yes`/`on`/非零整数等同 `auto`；`false`/`no`/`off`/`0`/空值等同 `never`）；无效值在搜索前以 `LBR-CLI-002`（退出码 2）拒绝。
+- 支持的 `color.grep.<slot>` 槽位与默认值：
+  - `color.grep.filename`（默认洋红 `\e[35m`）
+  - `color.grep.lineNumber`（默认绿 `\e[32m`）
+  - `color.grep.column`（默认绿 `\e[32m`）
+  - `color.grep.separator`（默认青 `\e[36m`；`-z` 的 NUL 分隔符不着色）
+  - `color.grep.context`（默认无）
+  - `color.grep.selected`（默认无）
+  - `color.grep.function`（默认无）
+  - `color.grep.match`（别名，同时设置 `color.grep.matchSelected` 与 `color.grep.matchContext`）
+  - `color.grep.matchSelected`（默认粗体红 `\e[1;31m`）
+  - `color.grep.matchContext`（默认粗体红 `\e[1;31m`）
+- 颜色值遵循 Git 语法：属性词（`bold`、`dim`、`italic`、`ul`、`blink`、`reverse`、`strike`、`no-*`）加可选前景/背景色（颜色名、0–255、`#rrggbb`/`#rgb`、`normal`），转义序列以 `\e[m` 结束。
+- 限制：全局 `--color` 默认值即为 `auto`，因此显式 `--color=auto` 无法压过 `color.grep=always`。
 
 ## 错误处理
 
@@ -484,3 +503,5 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | 无法读取模式文件（`-f`） | 带文件路径详情的错误 | 2 |
 | `-p` 下 `diff.<driver>.xfuncname`/`funcname` 正则无效（`Invalid regexp to look for hunk header: <pattern>`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
 | `-p` 下 `diff.<driver>.xfuncname`/`funcname` 最后一行以 `!` 否定（`Last expression must not be negated: <line>`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
+| `color.grep` 或 `color.ui` 布尔/模式配置无效（`bad boolean config value '<value>' for '<key>'`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
+| `color.grep.<slot>` 颜色值无效（`invalid color value '<value>' for 'color.grep.<slot>'`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |

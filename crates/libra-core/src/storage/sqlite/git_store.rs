@@ -803,6 +803,54 @@ impl GitStore for SqliteGitStore {
             .await
     }
 
+    async fn delete_refs_batch_atomic(
+        &self,
+        keys: &[RefKey],
+        fail_after_first_for_test: bool,
+    ) -> StorageResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.ensure_writable()?;
+        for key in keys {
+            validate_ref_key(key)?;
+        }
+        let txn = begin_write_transaction(&self.conn).await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "begin git ref batch delete transaction",
+                err,
+            )
+        })?;
+        for (idx, key) in keys.iter().enumerate() {
+            let Some(existing) = find_ref_model_in_conn(&txn, key).await? else {
+                let _ = txn.rollback().await;
+                return Err(StorageBackendError::BackendInternal {
+                    detail: format!("reference '{key:?}' not found"),
+                });
+            };
+            sea_orm::IntoActiveModel::into_active_model(existing)
+                .delete(&txn)
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(DatabaseRole::Repository, "delete git ref in batch", err)
+                })?;
+            if fail_after_first_for_test && idx == 0 {
+                let _ = txn.rollback().await;
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "LIBRA_TEST_TAG_FAIL_DELETE failpoint".to_string(),
+                });
+            }
+        }
+        txn.commit().await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "commit git ref batch delete transaction",
+                err,
+            )
+        })
+    }
+
     async fn list_reflog(
         &self,
         ref_name: &str,

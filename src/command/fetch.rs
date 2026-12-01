@@ -122,10 +122,8 @@ impl RemoteClient {
                     return Err("transport 'ext' not allowed".to_string());
                 }
                 Ok(crate::internal::protocol::allow_policy::ProtocolPolicyDecision::Allow) => {
-                    return Err(
-                        "transport 'ext' is allowed by policy, but ext:: subprocess transport is not yet enabled"
-                            .to_string(),
-                    );
+                    let client = SshClient::from_ext_spec(spec)?;
+                    return Ok(Self::Ssh(client));
                 }
                 Err(err) => return Err(err.to_string()),
             }

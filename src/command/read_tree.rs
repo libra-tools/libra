@@ -91,17 +91,24 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
         .map_err(|e| {
             CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
         })?;
-    let _lease = ScopeLease::acquire(&scope, &repo_id)
-        .await
-        .map_err(|e| match e {
-            OperationError::LeaseBusy { .. }
-            | OperationError::ResetRecoveryPending { .. }
-            | OperationError::WorktreeDetached { .. } => CliError::conflict(e.to_string())
-                .with_stable_code(StableErrorCode::ConflictOperationBlocked),
-            other => {
-                CliError::fatal(other.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
-            }
-        })?;
+    let _lease =
+        if std::env::var(crate::internal::operation::middleware::OPERATION_SCOPE_LEASE_HELD_ENV)
+            .as_deref()
+            == Ok("1")
+        {
+            None
+        } else {
+            Some(ScopeLease::acquire(&scope, &repo_id).await.map_err(|e| {
+                match e {
+                    OperationError::LeaseBusy { .. }
+                    | OperationError::ResetRecoveryPending { .. }
+                    | OperationError::WorktreeDetached { .. } => CliError::conflict(e.to_string())
+                        .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+                    other => CliError::fatal(other.to_string())
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                }
+            })?)
+        };
 
     let tree_id = resolve_tree_ish(&args.tree_ish).await?;
     let index_path = args

@@ -8930,3 +8930,1029 @@ fn rebase_replay_edit_amend_continue_signs() {
     );
     assert_signed_tip(p, &upstream, &env);
 }
+
+// ============================================================================
+// SA-08j (EX-SA-01): replay signing failure -> conflict-isomorphic stop,
+// retry, `--continue`, `--abort`, real missing-key failure, failpoint inertness
+// ============================================================================
+
+struct Sa08jSnap {
+    head: String,
+    show_ref: String,
+    ls_files_stage: String,
+    workdir_paths: std::collections::BTreeSet<String>,
+    workdir_hashes: std::collections::BTreeMap<String, String>,
+    rebase_state: Option<libra::storage::RebaseStateRecord>,
+}
+
+struct Sa08jFixture {
+    repo: tempfile::TempDir,
+    upstream: String,
+    commits: Vec<String>,
+    pre_snap: Sa08jSnap,
+    notes_hash: String,
+}
+
+fn sa08j_read_rebase_state_row(
+    repo: &std::path::Path,
+) -> Option<libra::storage::RebaseStateRecord> {
+    let storage = repo.join(".libra");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime for rebase_state check");
+    rt.block_on(async move {
+        let store = libra::storage::runtime::open_git_state_store_read_only(&storage)
+            .await
+            .expect("open git_state_store");
+        store
+            .get_rebase_state("")
+            .await
+            .expect("read rebase_state row")
+    })
+}
+
+fn sa08j_workdir_map(
+    repo: &std::path::Path,
+    env: &[(String, String)],
+) -> std::collections::BTreeMap<String, String> {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        env: &[(String, String)],
+        out: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        for entry in std::fs::read_dir(dir).expect("read workdir") {
+            let entry = entry.expect("dir entry");
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".libra" || name_str == ".libra-test-home" {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, env, out);
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .expect("rel path")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let h = run_with_env(base, &["hash-object", &rel], env);
+                assert_cli_success(&h, &format!("hash-object {rel}"));
+                out.insert(rel, String::from_utf8_lossy(&h.stdout).trim().to_string());
+            }
+        }
+    }
+    let mut map = std::collections::BTreeMap::new();
+    walk(repo, repo, env, &mut map);
+    map
+}
+
+fn sa08j_capture_snap(repo: &std::path::Path, env: &[(String, String)]) -> Sa08jSnap {
+    let head = run_with_env(repo, &["rev-parse", "HEAD"], env);
+    assert_cli_success(&head, "rev-parse HEAD");
+    let show_ref = run_with_env(repo, &["show-ref"], env);
+    assert_cli_success(&show_ref, "show-ref");
+    let stage = run_with_env(repo, &["ls-files", "--stage"], env);
+    assert_cli_success(&stage, "ls-files --stage");
+    let workdir_hashes = sa08j_workdir_map(repo, env);
+    let workdir_paths = workdir_hashes.keys().cloned().collect();
+    let rebase_state = sa08j_read_rebase_state_row(repo);
+    Sa08jSnap {
+        head: String::from_utf8_lossy(&head.stdout).trim().to_string(),
+        show_ref: String::from_utf8_lossy(&show_ref.stdout).to_string(),
+        ls_files_stage: String::from_utf8_lossy(&stage.stdout).to_string(),
+        workdir_paths,
+        workdir_hashes,
+        rebase_state,
+    }
+}
+
+fn sa08j_ls_tree_entries(
+    repo: &std::path::Path,
+    rev: &str,
+    env: &[(String, String)],
+) -> std::collections::BTreeSet<(String, String, String)> {
+    let out = run_with_env(repo, &["ls-tree", "-r", rev], env);
+    assert_cli_success(&out, &format!("ls-tree -r {rev}"));
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let (meta, path) = line.split_once('\t').expect("ls-tree tab");
+            let parts: Vec<&str> = meta.split_whitespace().collect();
+            (parts[0].to_string(), parts[2].to_string(), path.to_string())
+        })
+        .collect()
+}
+
+fn sa08j_merged_tree(
+    repo: &std::path::Path,
+    commit_oid: &str,
+    upstream_oid: &str,
+    env: &[(String, String)],
+) -> std::collections::BTreeSet<(String, String, String)> {
+    let mut entries = sa08j_ls_tree_entries(repo, commit_oid, env);
+    let up_entries = sa08j_ls_tree_entries(repo, upstream_oid, env);
+    let u_entry = up_entries
+        .into_iter()
+        .find(|(_, _, path)| path == "u.txt")
+        .expect("upstream tree must contain u.txt");
+    entries.insert(u_entry);
+    entries
+}
+
+fn sa08j_assert_index_and_workdir_match(
+    repo: &std::path::Path,
+    expected_tree: &std::collections::BTreeSet<(String, String, String)>,
+    notes_hash: &str,
+    env: &[(String, String)],
+    label: &str,
+) {
+    let stage = run_with_env(repo, &["ls-files", "--stage"], env);
+    assert_cli_success(&stage, &format!("{label}: ls-files --stage"));
+    let actual_stage: std::collections::BTreeSet<(String, String, String, String)> =
+        String::from_utf8_lossy(&stage.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|line| {
+                let (meta, path) = line.split_once('\t').expect("ls-files tab");
+                let parts: Vec<&str> = meta.split_whitespace().collect();
+                (
+                    parts[0].to_string(),
+                    parts[1].to_string(),
+                    parts[2].to_string(),
+                    path.to_string(),
+                )
+            })
+            .collect();
+    let expected_stage: std::collections::BTreeSet<(String, String, String, String)> =
+        expected_tree
+            .iter()
+            .map(|(mode, oid, path)| (mode.clone(), oid.clone(), "0".to_string(), path.clone()))
+            .collect();
+    assert_eq!(
+        actual_stage, expected_stage,
+        "{label}: index must equal M(c)"
+    );
+
+    let workdir_hashes = sa08j_workdir_map(repo, env);
+    let actual_paths: std::collections::BTreeSet<String> = workdir_hashes.keys().cloned().collect();
+    let mut expected_paths: std::collections::BTreeSet<String> =
+        expected_tree.iter().map(|(_, _, p)| p.clone()).collect();
+    expected_paths.insert("notes.txt".to_string());
+    assert_eq!(
+        actual_paths, expected_paths,
+        "{label}: workdir path set must match index + notes.txt"
+    );
+
+    let mut expected_hashes: std::collections::BTreeMap<String, String> = expected_tree
+        .iter()
+        .map(|(_, oid, p)| (p.clone(), oid.clone()))
+        .collect();
+    expected_hashes.insert("notes.txt".to_string(), notes_hash.to_string());
+    assert_eq!(
+        workdir_hashes, expected_hashes,
+        "{label}: workdir content hashes must match index + notes.txt"
+    );
+}
+
+fn sa08j_commit_author_and_message(
+    repo: &std::path::Path,
+    oid: &str,
+    env: &[(String, String)],
+) -> (String, String, Vec<String>) {
+    let cat = run_with_env(repo, &["cat-file", "-p", oid], env);
+    assert_cli_success(&cat, &format!("cat-file -p {oid}"));
+    let raw = String::from_utf8_lossy(&cat.stdout);
+    let (headers, body) = raw.split_once("\n\n").expect("commit header/body split");
+    let author = headers
+        .lines()
+        .find(|l| l.starts_with("author "))
+        .expect("author header")
+        .to_string();
+    let parents: Vec<String> = headers
+        .lines()
+        .filter_map(|l| l.strip_prefix("parent ").map(str::to_string))
+        .collect();
+    let message = body.trim_end_matches('\n').to_string();
+    (author, message, parents)
+}
+
+fn sa08j_verify_replayed_signatures(
+    repo: &std::path::Path,
+    replayed: &[String],
+    upstream: &str,
+    env: &[(String, String)],
+) {
+    let mut parent = upstream.to_string();
+    for (idx, oid) in replayed.iter().enumerate() {
+        let verify_branch = format!("sa08j-verify-{idx}");
+        assert_cli_success(
+            &run_with_env(repo, &["switch", "-c", &verify_branch, &parent], env),
+            &format!("switch -c {verify_branch}"),
+        );
+        assert_cli_success(
+            &run_with_env(
+                repo,
+                &["merge", "--ff-only", "--verify-signatures", oid],
+                env,
+            ),
+            &format!("verify signature of {oid}"),
+        );
+        parent = oid.clone();
+    }
+    assert_cli_success(
+        &run_with_env(repo, &["switch", "topic"], env),
+        "switch back to topic",
+    );
+}
+
+fn sa08j_setup_fixture(vault_enabled: bool, fold: bool, env: &[(String, String)]) -> Sa08jFixture {
+    let repo = tempdir().expect("sa08j repo");
+    let p = repo.path();
+    let init_args: &[&str] = if vault_enabled {
+        &["init"]
+    } else {
+        &["init", "--vault", "false"]
+    };
+    assert_cli_success(&run_with_env(p, init_args, env), "init");
+    assert_cli_success(
+        &run_with_env(p, &["config", "user.name", "Committer"], env),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["config", "user.email", "committer@example.com"], env),
+        "user.email",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "false"], env),
+        "gpgSign=false",
+    );
+
+    // Base commit B on main
+    std::fs::write(p.join("f.txt"), "base-f\n").unwrap();
+    std::fs::write(p.join("g.txt"), "base-g\n").unwrap();
+    std::fs::write(p.join("h.txt"), "base-h\n").unwrap();
+    std::fs::write(p.join("k.txt"), "base-k\n").unwrap();
+    assert_cli_success(
+        &run_with_env(p, &["add", "f.txt", "g.txt", "h.txt", "k.txt"], env),
+        "add base",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["commit", "-m", "base", "--no-verify"], env),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_with_env(p, &["switch", "-c", "topic"], env),
+        "switch -c topic",
+    );
+
+    let mut commits = Vec::new();
+    let make_commit = |file: &str, content: &str, msg: &str, author: &str, date: &str| -> String {
+        std::fs::write(p.join(file), content).unwrap();
+        assert_cli_success(&run_with_env(p, &["add", file], env), "add");
+        assert_cli_success(
+            &run_with_env(
+                p,
+                &[
+                    "commit",
+                    "-m",
+                    msg,
+                    "--author",
+                    author,
+                    "--date",
+                    date,
+                    "--no-verify",
+                ],
+                env,
+            ),
+            &format!("commit {msg}"),
+        );
+        let h = run_with_env(p, &["rev-parse", "HEAD"], env);
+        assert_cli_success(&h, "rev-parse HEAD");
+        String::from_utf8_lossy(&h.stdout).trim().to_string()
+    };
+
+    if !fold {
+        commits.push(make_commit(
+            "f.txt",
+            "t1-f\n",
+            "t1",
+            "One <one@example.com>",
+            "1700000100 +0800",
+        ));
+        commits.push(make_commit(
+            "g.txt",
+            "t2-g\n",
+            "t2",
+            "Two <two@example.com>",
+            "1700000200 +0800",
+        ));
+        commits.push(make_commit(
+            "h.txt",
+            "t3-h\n",
+            "t3",
+            "Three <three@example.com>",
+            "1700000300 +0800",
+        ));
+    } else {
+        commits.push(make_commit(
+            "f.txt",
+            "one-f\n",
+            "one",
+            "One <one@example.com>",
+            "1700000100 +0800",
+        ));
+        commits.push(make_commit(
+            "g.txt",
+            "squash-g\n",
+            "squash! one",
+            "Two <two@example.com>",
+            "1700000200 +0800",
+        ));
+        commits.push(make_commit(
+            "h.txt",
+            "fixup-h\n",
+            "fixup! one",
+            "Three <three@example.com>",
+            "1700000300 +0800",
+        ));
+        commits.push(make_commit(
+            "k.txt",
+            "four-k\n",
+            "four",
+            "Four <four@example.com>",
+            "1700000400 +0800",
+        ));
+    }
+
+    assert_cli_success(&run_with_env(p, &["switch", "main"], env), "switch main");
+    std::fs::write(p.join("u.txt"), "upstream-u\n").unwrap();
+    assert_cli_success(&run_with_env(p, &["add", "u.txt"], env), "add u.txt");
+    assert_cli_success(
+        &run_with_env(p, &["commit", "-m", "upstream", "--no-verify"], env),
+        "commit upstream",
+    );
+    let up_out = run_with_env(p, &["rev-parse", "HEAD"], env);
+    assert_cli_success(&up_out, "rev-parse upstream");
+    let upstream = String::from_utf8_lossy(&up_out.stdout).trim().to_string();
+
+    assert_cli_success(&run_with_env(p, &["switch", "topic"], env), "switch topic");
+    std::fs::write(p.join("notes.txt"), "untracked-user-notes-sa08j\n").unwrap();
+    let notes_h = run_with_env(p, &["hash-object", "notes.txt"], env);
+    assert_cli_success(&notes_h, "hash-object notes.txt");
+    let notes_hash = String::from_utf8_lossy(&notes_h.stdout).trim().to_string();
+
+    let pre_snap = sa08j_capture_snap(p, env);
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "true"], env),
+        "gpgSign=true",
+    );
+
+    Sa08jFixture {
+        repo,
+        upstream,
+        commits,
+        pre_snap,
+        notes_hash,
+    }
+}
+
+fn sa08j_env_with_failpoint(env: &[(String, String)], target_oid: &str) -> Vec<(String, String)> {
+    let mut out = env.to_vec();
+    out.push(("LIBRA_TEST".to_string(), "1".to_string()));
+    out.push((
+        "LIBRA_TEST_REBASE_SIGN_FAIL".to_string(),
+        target_oid.to_string(),
+    ));
+    out
+}
+
+/// SA-08j Gate G1 (AC1–AC28, AC111–AC112): multi-pick mid-replay signing
+/// failure stop, retry failure preserving stop snapshot, successful continue,
+/// plus `--json` and `--machine` representative error envelopes.
+#[test]
+fn rebase_sign_failure_mid_replay_multi_pick_continue() {
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let fx = sa08j_setup_fixture(true, false, &env);
+    let p = fx.repo.path();
+    let (t1, t2, t3) = (&fx.commits[0], &fx.commits[1], &fx.commits[2]);
+    let m_t1 = sa08j_merged_tree(p, t1, &fx.upstream, &env);
+    let m_t2 = sa08j_merged_tree(p, t2, &fx.upstream, &env);
+    let m_t3 = sa08j_merged_tree(p, t3, &fx.upstream, &env);
+    let (t1_author, t1_msg, _) = sa08j_commit_author_and_message(p, t1, &env);
+    let (t2_author, t2_msg, _) = sa08j_commit_author_and_message(p, t2, &env);
+    let (t3_author, t3_msg, _) = sa08j_commit_author_and_message(p, t3, &env);
+
+    // AC1–AC9: inject T2 signing failure during rebase.
+    let fail_t2 = sa08j_env_with_failpoint(&env, t2);
+    let stop_out = run_with_env(p, &["rebase", &fx.upstream], &fail_t2);
+    assert_eq!(stop_out.status.code(), Some(128), "AC1 exit 128");
+    let stop_err = String::from_utf8_lossy(&stop_out.stderr);
+    assert!(
+        stop_err.contains("test-injected rebase signing failure"),
+        "AC2 stderr={stop_err}"
+    );
+    let stop_snap = sa08j_capture_snap(p, &env);
+    assert_eq!(
+        stop_snap.show_ref, fx.pre_snap.show_ref,
+        "AC3 show-ref unchanged"
+    );
+    assert_eq!(
+        stop_snap
+            .rebase_state
+            .as_ref()
+            .and_then(|r| r.stopped_sha.as_deref()),
+        Some(t2.as_str()),
+        "AC4 stopped_sha == T2"
+    );
+    assert_eq!(
+        sa08j_ls_tree_entries(p, "HEAD", &env),
+        m_t1,
+        "AC5 HEAD tree == M(T1)"
+    );
+    sa08j_assert_index_and_workdir_match(p, &m_t2, &fx.notes_hash, &env, "AC6-AC8");
+    let status_out = run_with_env(p, &["status"], &env);
+    assert_cli_success(&status_out, "status during stop");
+    assert!(
+        String::from_utf8_lossy(&status_out.stdout).contains("rebase in progress"),
+        "AC9 status shows rebase in progress"
+    );
+
+    // AC10–AC16: retry `--continue` with failpoint still active -> stop snapshot unchanged.
+    let retry_out = run_with_env(p, &["rebase", "--continue"], &fail_t2);
+    let (_, retry_report) = parse_cli_error_stderr(&retry_out.stderr);
+    assert_eq!(retry_report.error_code, "LBR-AUTH-001", "AC10 LBR-AUTH-001");
+    let after_retry = sa08j_capture_snap(p, &env);
+    assert_eq!(after_retry.head, stop_snap.head, "AC11 HEAD unchanged");
+    assert_eq!(
+        after_retry.show_ref, stop_snap.show_ref,
+        "AC12 show-ref unchanged"
+    );
+    assert_eq!(
+        after_retry.ls_files_stage, stop_snap.ls_files_stage,
+        "AC13 index unchanged"
+    );
+    assert_eq!(
+        after_retry.workdir_paths, stop_snap.workdir_paths,
+        "AC14 workdir paths unchanged"
+    );
+    assert_eq!(
+        after_retry.workdir_hashes, stop_snap.workdir_hashes,
+        "AC15 workdir hashes unchanged"
+    );
+    assert_eq!(
+        after_retry.rebase_state, stop_snap.rebase_state,
+        "AC16 rebase_state row unchanged"
+    );
+
+    // AC17–AC28: remove failpoint and `--continue` completes rebase.
+    let cont_out = run_with_env(p, &["rebase", "--continue"], &env);
+    assert_cli_success(&cont_out, "AC17 rebase --continue");
+    let rev_list = run_with_env(
+        p,
+        &["rev-list", "--reverse", &format!("{}..topic", fx.upstream)],
+        &env,
+    );
+    assert_cli_success(&rev_list, "rev-list replayed");
+    let replayed: Vec<String> = String::from_utf8_lossy(&rev_list.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(replayed.len(), 3, "AC18 3 replayed commits");
+
+    let (a0, m0, p0) = sa08j_commit_author_and_message(p, &replayed[0], &env);
+    let (a1, m1, p1) = sa08j_commit_author_and_message(p, &replayed[1], &env);
+    let (a2, m2, p2) = sa08j_commit_author_and_message(p, &replayed[2], &env);
+    assert_eq!(p0, vec![fx.upstream.clone()], "AC19 parent 0");
+    assert_eq!(p1, vec![replayed[0].clone()], "AC19 parent 1");
+    assert_eq!(p2, vec![replayed[1].clone()], "AC19 parent 2");
+    assert_eq!(
+        vec![
+            sa08j_ls_tree_entries(p, &replayed[0], &env),
+            sa08j_ls_tree_entries(p, &replayed[1], &env),
+            sa08j_ls_tree_entries(p, &replayed[2], &env),
+        ],
+        vec![m_t1, m_t2, m_t3.clone()],
+        "AC20 trees"
+    );
+    assert_eq!(
+        vec![a0, a1, a2],
+        vec![t1_author, t2_author, t3_author],
+        "AC21 authors"
+    );
+    assert_eq!(
+        vec![m0, m1, m2],
+        vec![t1_msg, t2_msg, t3_msg],
+        "AC22 messages"
+    );
+
+    let abbrev = run_with_env(p, &["rev-parse", "--abbrev-ref", "HEAD"], &env);
+    assert_cli_success(&abbrev, "abbrev HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&abbrev.stdout).trim(),
+        "topic",
+        "AC23 on topic"
+    );
+    let status_done = run_with_env(p, &["status"], &env);
+    assert_cli_success(&status_done, "status done");
+    assert!(
+        !String::from_utf8_lossy(&status_done.stdout).contains("rebase in progress"),
+        "AC24 status clean"
+    );
+    sa08j_assert_index_and_workdir_match(p, &m_t3, &fx.notes_hash, &env, "AC26-AC28");
+    sa08j_verify_replayed_signatures(p, &replayed, &fx.upstream, &env);
+
+    // AC111: representative `--json` envelope on independent copy of G1 fixture.
+    let home_json = tempdir().expect("home_json");
+    let env_json = rebase_signing_env(home_json.path());
+    let fx_json = sa08j_setup_fixture(true, false, &env_json);
+    let fail_json = sa08j_env_with_failpoint(&env_json, &fx_json.commits[1]);
+    let out_json = run_with_env(
+        fx_json.repo.path(),
+        &["--json", "rebase", &fx_json.upstream],
+        &fail_json,
+    );
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&out_json.stderr).unwrap_or_else(|e| {
+            panic!(
+                "AC111 --json stderr must parse as single JSON object ({e}): {}",
+                String::from_utf8_lossy(&out_json.stderr)
+            )
+        });
+    assert_eq!(
+        (
+            out_json.status.code(),
+            (
+                json_val["ok"].as_bool(),
+                json_val["error_code"].as_str(),
+                json_val["exit_code"].as_i64(),
+            )
+        ),
+        (Some(128), (Some(false), Some("LBR-AUTH-001"), Some(128))),
+        "AC111 --json tuple"
+    );
+
+    // AC112: representative `--machine` envelope on independent copy of G1 fixture.
+    let home_mach = tempdir().expect("home_mach");
+    let env_mach = rebase_signing_env(home_mach.path());
+    let fx_mach = sa08j_setup_fixture(true, false, &env_mach);
+    let fail_mach = sa08j_env_with_failpoint(&env_mach, &fx_mach.commits[1]);
+    let out_mach = run_with_env(
+        fx_mach.repo.path(),
+        &["--machine", "rebase", &fx_mach.upstream],
+        &fail_mach,
+    );
+    let mach_stderr = String::from_utf8_lossy(&out_mach.stderr);
+    let mach_tuples: Vec<(Option<bool>, Option<String>, Option<i64>)> = mach_stderr
+        .lines()
+        .map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("AC112 --machine line must be JSON ({e}): {line}"));
+            (
+                v["ok"].as_bool(),
+                v["error_code"].as_str().map(str::to_string),
+                v["exit_code"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        (out_mach.status.code(), mach_tuples),
+        (
+            Some(128),
+            vec![(Some(false), Some("LBR-AUTH-001".to_string()), Some(128))]
+        ),
+        "AC112 --machine tuple"
+    );
+}
+
+/// SA-08j Gate G2 (AC29–AC43): multi-pick first-step signing failure stop and `--abort`.
+#[test]
+fn rebase_sign_failure_mid_replay_multi_pick_abort() {
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let fx = sa08j_setup_fixture(true, false, &env);
+    let p = fx.repo.path();
+    let t1 = &fx.commits[0];
+    let m_t1 = sa08j_merged_tree(p, t1, &fx.upstream, &env);
+
+    let fail_t1 = sa08j_env_with_failpoint(&env, t1);
+    let stop_out = run_with_env(p, &["rebase", &fx.upstream], &fail_t1);
+    let (stop_err, report) = parse_cli_error_stderr(&stop_out.stderr);
+    assert_eq!(report.error_code, "LBR-AUTH-001", "AC29 LBR-AUTH-001");
+    assert!(
+        stop_err.contains("test-injected rebase signing failure"),
+        "AC30 stderr={stop_err}"
+    );
+    let stop_snap = sa08j_capture_snap(p, &env);
+    assert_eq!(
+        stop_snap.show_ref, fx.pre_snap.show_ref,
+        "AC31 show-ref unchanged"
+    );
+    assert_eq!(
+        stop_snap
+            .rebase_state
+            .as_ref()
+            .and_then(|r| r.stopped_sha.as_deref()),
+        Some(t1.as_str()),
+        "AC32 stopped_sha == T1"
+    );
+    assert_eq!(stop_snap.head, fx.upstream, "AC33 HEAD == upstream");
+    sa08j_assert_index_and_workdir_match(p, &m_t1, &fx.notes_hash, &env, "AC34-AC36");
+
+    let abort_out = run_with_env(p, &["rebase", "--abort"], &env);
+    assert_cli_success(&abort_out, "AC37 rebase --abort");
+    let abbrev = run_with_env(p, &["rev-parse", "--abbrev-ref", "HEAD"], &env);
+    assert_cli_success(&abbrev, "abbrev HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&abbrev.stdout).trim(),
+        "topic",
+        "AC38 on topic"
+    );
+    let after_abort = sa08j_capture_snap(p, &env);
+    assert_eq!(
+        after_abort.show_ref, fx.pre_snap.show_ref,
+        "AC39 show-ref restored"
+    );
+    assert_eq!(
+        after_abort.ls_files_stage, fx.pre_snap.ls_files_stage,
+        "AC40 index restored"
+    );
+    assert_eq!(
+        after_abort.workdir_paths, fx.pre_snap.workdir_paths,
+        "AC41 workdir paths restored"
+    );
+    assert_eq!(
+        after_abort.workdir_hashes, fx.pre_snap.workdir_hashes,
+        "AC42 workdir hashes restored"
+    );
+    let status_out = run_with_env(p, &["status"], &env);
+    assert_cli_success(&status_out, "status after abort");
+    assert!(
+        !String::from_utf8_lossy(&status_out.stdout).contains("rebase in progress"),
+        "AC43 status clean"
+    );
+}
+
+/// SA-08j Gate G3 (AC44–AC71): fold (`squash`/`fixup`) signing failures twice then `--continue`.
+#[test]
+fn rebase_sign_failure_mid_replay_fold_continue() {
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let fx = sa08j_setup_fixture(true, true, &env);
+    let p = fx.repo.path();
+    let (t1, s, x, t4) = (
+        &fx.commits[0],
+        &fx.commits[1],
+        &fx.commits[2],
+        &fx.commits[3],
+    );
+    let m_t1 = sa08j_merged_tree(p, t1, &fx.upstream, &env);
+    let m_s = sa08j_merged_tree(p, s, &fx.upstream, &env);
+    let m_x = sa08j_merged_tree(p, x, &fx.upstream, &env);
+    let m_t4 = sa08j_merged_tree(p, t4, &fx.upstream, &env);
+    let (t1_author, _, _) = sa08j_commit_author_and_message(p, t1, &env);
+    let (t4_author, t4_msg, _) = sa08j_commit_author_and_message(p, t4, &env);
+
+    // AC44–AC51: squash step S fails signing.
+    let fail_s = sa08j_env_with_failpoint(&env, s);
+    let stop1 = run_with_env(p, &["rebase", "--autosquash", &fx.upstream], &fail_s);
+    let (err1, rep1) = parse_cli_error_stderr(&stop1.stderr);
+    assert_eq!(rep1.error_code, "LBR-AUTH-001", "AC44 LBR-AUTH-001");
+    assert!(
+        err1.contains("test-injected rebase signing failure"),
+        "AC45 stderr={err1}"
+    );
+    let snap1 = sa08j_capture_snap(p, &env);
+    assert_eq!(
+        snap1.show_ref, fx.pre_snap.show_ref,
+        "AC46 show-ref unchanged"
+    );
+    assert_eq!(
+        snap1
+            .rebase_state
+            .as_ref()
+            .and_then(|r| r.stopped_sha.as_deref()),
+        Some(s.as_str()),
+        "AC47 stopped_sha == S"
+    );
+    assert_eq!(
+        sa08j_ls_tree_entries(p, "HEAD", &env),
+        m_t1,
+        "AC48 HEAD tree == M(T1)"
+    );
+    sa08j_assert_index_and_workdir_match(p, &m_s, &fx.notes_hash, &env, "AC49-AC51");
+
+    // AC52–AC59: continue with failpoint on X -> S completes, fixup X stops.
+    let fail_x = sa08j_env_with_failpoint(&env, x);
+    let stop2 = run_with_env(p, &["rebase", "--continue"], &fail_x);
+    let (err2, rep2) = parse_cli_error_stderr(&stop2.stderr);
+    assert_eq!(rep2.error_code, "LBR-AUTH-001", "AC52 LBR-AUTH-001");
+    assert!(
+        err2.contains("test-injected rebase signing failure"),
+        "AC53 stderr={err2}"
+    );
+    let snap2 = sa08j_capture_snap(p, &env);
+    assert_eq!(
+        snap2
+            .rebase_state
+            .as_ref()
+            .and_then(|r| r.stopped_sha.as_deref()),
+        Some(x.as_str()),
+        "AC54 stopped_sha == X"
+    );
+    assert_eq!(
+        sa08j_ls_tree_entries(p, "HEAD", &env),
+        m_s,
+        "AC55 HEAD tree == M(S)"
+    );
+    sa08j_assert_index_and_workdir_match(p, &m_x, &fx.notes_hash, &env, "AC56-AC58");
+    assert_eq!(
+        snap2.show_ref, fx.pre_snap.show_ref,
+        "AC59 show-ref unchanged"
+    );
+
+    // AC60–AC71: remove failpoint and continue completes fold rebase.
+    let done = run_with_env(p, &["rebase", "--continue"], &env);
+    assert_cli_success(&done, "AC60 rebase --continue");
+    let rev_list = run_with_env(
+        p,
+        &["rev-list", "--reverse", &format!("{}..topic", fx.upstream)],
+        &env,
+    );
+    assert_cli_success(&rev_list, "rev-list");
+    let replayed: Vec<String> = String::from_utf8_lossy(&rev_list.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(replayed.len(), 2, "AC61 2 replayed commits");
+
+    let (a0, m0, p0) = sa08j_commit_author_and_message(p, &replayed[0], &env);
+    let (a1, m1, p1) = sa08j_commit_author_and_message(p, &replayed[1], &env);
+    assert_eq!(p0, vec![fx.upstream.clone()], "AC62 parent 0");
+    assert_eq!(p1, vec![replayed[0].clone()], "AC62 parent 1");
+    assert_eq!(
+        vec![
+            sa08j_ls_tree_entries(p, &replayed[0], &env),
+            sa08j_ls_tree_entries(p, &replayed[1], &env),
+        ],
+        vec![m_x, m_t4.clone()],
+        "AC63 trees"
+    );
+    assert_eq!(vec![a0, a1], vec![t1_author, t4_author], "AC64 authors");
+    assert_eq!(
+        vec![m0, m1],
+        vec!["one\n\nsquash! one".to_string(), t4_msg],
+        "AC65 messages"
+    );
+
+    let abbrev = run_with_env(p, &["rev-parse", "--abbrev-ref", "HEAD"], &env);
+    assert_cli_success(&abbrev, "abbrev HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&abbrev.stdout).trim(),
+        "topic",
+        "AC66 on topic"
+    );
+    let status_done = run_with_env(p, &["status"], &env);
+    assert_cli_success(&status_done, "status done");
+    assert!(
+        !String::from_utf8_lossy(&status_done.stdout).contains("rebase in progress"),
+        "AC67 status clean"
+    );
+    sa08j_assert_index_and_workdir_match(p, &m_t4, &fx.notes_hash, &env, "AC69-AC71");
+    sa08j_verify_replayed_signatures(p, &replayed, &fx.upstream, &env);
+}
+
+/// SA-08j Gate G4 (AC72–AC86): fold (`fixup`) signing failure stop and `--abort`.
+#[test]
+fn rebase_sign_failure_mid_replay_fold_abort() {
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let fx = sa08j_setup_fixture(true, true, &env);
+    let p = fx.repo.path();
+    let (s, x) = (&fx.commits[1], &fx.commits[2]);
+    let m_s = sa08j_merged_tree(p, s, &fx.upstream, &env);
+    let m_x = sa08j_merged_tree(p, x, &fx.upstream, &env);
+
+    let fail_x = sa08j_env_with_failpoint(&env, x);
+    let stop_out = run_with_env(p, &["rebase", "--autosquash", &fx.upstream], &fail_x);
+    let (stop_err, rep) = parse_cli_error_stderr(&stop_out.stderr);
+    assert_eq!(rep.error_code, "LBR-AUTH-001", "AC72 LBR-AUTH-001");
+    assert!(
+        stop_err.contains("test-injected rebase signing failure"),
+        "AC73 stderr={stop_err}"
+    );
+    let snap = sa08j_capture_snap(p, &env);
+    assert_eq!(
+        snap.show_ref, fx.pre_snap.show_ref,
+        "AC74 show-ref unchanged"
+    );
+    assert_eq!(
+        snap.rebase_state
+            .as_ref()
+            .and_then(|r| r.stopped_sha.as_deref()),
+        Some(x.as_str()),
+        "AC75 stopped_sha == X"
+    );
+    assert_eq!(
+        sa08j_ls_tree_entries(p, "HEAD", &env),
+        m_s,
+        "AC76 HEAD tree == M(S)"
+    );
+    sa08j_assert_index_and_workdir_match(p, &m_x, &fx.notes_hash, &env, "AC77-AC79");
+
+    let abort_out = run_with_env(p, &["rebase", "--abort"], &env);
+    assert_cli_success(&abort_out, "AC80 rebase --abort");
+    let abbrev = run_with_env(p, &["rev-parse", "--abbrev-ref", "HEAD"], &env);
+    assert_cli_success(&abbrev, "abbrev HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&abbrev.stdout).trim(),
+        "topic",
+        "AC81 on topic"
+    );
+    let after_abort = sa08j_capture_snap(p, &env);
+    assert_eq!(
+        after_abort.show_ref, fx.pre_snap.show_ref,
+        "AC82 show-ref restored"
+    );
+    assert_eq!(
+        after_abort.ls_files_stage, fx.pre_snap.ls_files_stage,
+        "AC83 index restored"
+    );
+    assert_eq!(
+        after_abort.workdir_paths, fx.pre_snap.workdir_paths,
+        "AC84 workdir paths restored"
+    );
+    assert_eq!(
+        after_abort.workdir_hashes, fx.pre_snap.workdir_hashes,
+        "AC85 workdir hashes restored"
+    );
+    let status_out = run_with_env(p, &["status"], &env);
+    assert_cli_success(&status_out, "status after abort");
+    assert!(
+        !String::from_utf8_lossy(&status_out.stdout).contains("rebase in progress"),
+        "AC86 status clean"
+    );
+}
+
+/// SA-08j Gate G5 (AC87–AC102): real signing unavailable (`--vault false` +
+/// `commit.gpgSign=true`, no failpoint) stops at step 1, then `--continue`
+/// succeeds after disabling signing.
+#[test]
+fn rebase_sign_unavailable_stops_then_continue_after_config_fix() {
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let fx = sa08j_setup_fixture(false, false, &env);
+    let p = fx.repo.path();
+    let (t1, t2, t3) = (&fx.commits[0], &fx.commits[1], &fx.commits[2]);
+    let m_t1 = sa08j_merged_tree(p, t1, &fx.upstream, &env);
+    let m_t2 = sa08j_merged_tree(p, t2, &fx.upstream, &env);
+    let m_t3 = sa08j_merged_tree(p, t3, &fx.upstream, &env);
+
+    let stop_out = run_with_env(p, &["rebase", &fx.upstream], &env);
+    let (stop_err, rep) = parse_cli_error_stderr(&stop_out.stderr);
+    assert_eq!(rep.error_code, "LBR-AUTH-001", "AC87 LBR-AUTH-001");
+    assert!(
+        stop_err.contains("vault signing enabled but no unseal key found"),
+        "AC88 stderr={stop_err}"
+    );
+    let snap = sa08j_capture_snap(p, &env);
+    assert_eq!(
+        snap.show_ref, fx.pre_snap.show_ref,
+        "AC89 show-ref unchanged"
+    );
+    assert_eq!(
+        snap.rebase_state
+            .as_ref()
+            .and_then(|r| r.stopped_sha.as_deref()),
+        Some(t1.as_str()),
+        "AC90 stopped_sha == T1"
+    );
+    assert_eq!(snap.head, fx.upstream, "AC91 HEAD == upstream");
+    sa08j_assert_index_and_workdir_match(p, &m_t1, &fx.notes_hash, &env, "AC92-AC94");
+
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "false"], &env),
+        "disable commit.gpgSign",
+    );
+    let cont_out = run_with_env(p, &["rebase", "--continue"], &env);
+    assert_cli_success(&cont_out, "AC95 rebase --continue");
+
+    let rev_list = run_with_env(
+        p,
+        &["rev-list", "--reverse", &format!("{}..topic", fx.upstream)],
+        &env,
+    );
+    assert_cli_success(&rev_list, "rev-list");
+    let replayed: Vec<String> = String::from_utf8_lossy(&rev_list.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        vec![
+            sa08j_ls_tree_entries(p, &replayed[0], &env),
+            sa08j_ls_tree_entries(p, &replayed[1], &env),
+            sa08j_ls_tree_entries(p, &replayed[2], &env),
+        ],
+        vec![m_t1, m_t2, m_t3.clone()],
+        "AC96 trees"
+    );
+    for oid in &replayed {
+        let cat = run_with_env(p, &["cat-file", "-p", oid], &env);
+        assert_cli_success(&cat, "cat-file");
+        assert!(
+            !String::from_utf8_lossy(&cat.stdout)
+                .lines()
+                .any(|l| l.starts_with("gpgsig ")),
+            "AC97 commit {oid} must not carry gpgsig"
+        );
+    }
+
+    let abbrev = run_with_env(p, &["rev-parse", "--abbrev-ref", "HEAD"], &env);
+    assert_cli_success(&abbrev, "abbrev HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&abbrev.stdout).trim(),
+        "topic",
+        "AC98 on topic"
+    );
+    let status_done = run_with_env(p, &["status"], &env);
+    assert_cli_success(&status_done, "status done");
+    assert!(
+        !String::from_utf8_lossy(&status_done.stdout).contains("rebase in progress"),
+        "AC99 status clean"
+    );
+    sa08j_assert_index_and_workdir_match(p, &m_t3, &fx.notes_hash, &env, "AC100-AC102");
+}
+
+/// SA-08j Gate G6 (AC103–AC110): `LIBRA_TEST_REBASE_SIGN_FAIL` is completely
+/// inert when `LIBRA_TEST` is not set in the process environment.
+#[test]
+fn rebase_sign_failpoint_inert_without_libra_test() {
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let fx = sa08j_setup_fixture(true, false, &env);
+    let p = fx.repo.path();
+    let (t1, t2, t3) = (&fx.commits[0], &fx.commits[1], &fx.commits[2]);
+    let m_t1 = sa08j_merged_tree(p, t1, &fx.upstream, &env);
+    let m_t2 = sa08j_merged_tree(p, t2, &fx.upstream, &env);
+    let m_t3 = sa08j_merged_tree(p, t3, &fx.upstream, &env);
+
+    // Spawn libra directly with LIBRA_TEST explicitly absent, setting only the failpoint var.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+    cmd.env_clear();
+    if let Ok(path) = std::env::var("PATH") {
+        cmd.env("PATH", path);
+    }
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    cmd.env_remove("LIBRA_TEST");
+    cmd.env("LIBRA_TEST_REBASE_SIGN_FAIL", t2);
+    cmd.current_dir(p).args(["rebase", &fx.upstream]);
+    let out = cmd.output().expect("run libra rebase without LIBRA_TEST");
+    assert_cli_success(&out, "AC103 failpoint inert without LIBRA_TEST");
+
+    let rev_list = run_with_env(
+        p,
+        &["rev-list", "--reverse", &format!("{}..topic", fx.upstream)],
+        &env,
+    );
+    assert_cli_success(&rev_list, "rev-list");
+    let replayed: Vec<String> = String::from_utf8_lossy(&rev_list.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        vec![
+            sa08j_ls_tree_entries(p, &replayed[0], &env),
+            sa08j_ls_tree_entries(p, &replayed[1], &env),
+            sa08j_ls_tree_entries(p, &replayed[2], &env),
+        ],
+        vec![m_t1, m_t2, m_t3.clone()],
+        "AC104 trees"
+    );
+
+    let abbrev = run_with_env(p, &["rev-parse", "--abbrev-ref", "HEAD"], &env);
+    assert_cli_success(&abbrev, "abbrev HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&abbrev.stdout).trim(),
+        "topic",
+        "AC106 on topic"
+    );
+    let status_done = run_with_env(p, &["status"], &env);
+    assert_cli_success(&status_done, "status done");
+    assert!(
+        !String::from_utf8_lossy(&status_done.stdout).contains("rebase in progress"),
+        "AC107 status clean"
+    );
+    sa08j_assert_index_and_workdir_match(p, &m_t3, &fx.notes_hash, &env, "AC108-AC110");
+    sa08j_verify_replayed_signatures(p, &replayed, &fx.upstream, &env);
+}

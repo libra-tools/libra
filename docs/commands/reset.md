@@ -8,8 +8,8 @@ Move `HEAD` and reset the index or working tree depending on the selected mode.
 libra reset [<target>] [--soft | --mixed | --hard | --merge | --keep]
 libra reset -p/--patch [<tree-ish>] [--] [<pathspec>...]
 libra reset <pathspec>...
-libra reset [<target>] [--] <pathspec>...
-libra reset [<target>] --pathspec-from-file=<file> [--pathspec-file-nul]
+libra reset [<tree-ish>] [--] <pathspec>...
+libra reset [<tree-ish>] --pathspec-from-file=<file> [--pathspec-file-nul]
 libra reset --recover --list
 libra reset --recover <uuid> [--confirm <path>]
 ```
@@ -37,7 +37,7 @@ A path-scoped reset removes an intent-to-add entry (`libra add -N`) from the
 index, leaving the worktree file untracked — Git's `reset <path>` behavior. The
 same applies to `libra restore --staged`.
 
-When pathspecs are provided, the command performs a targeted mixed reset: only the named files are reset in the index to match the target commit, without moving HEAD. This is the primary way to un-stage specific files. Like Git, a bare first positional that is a known path and not a revision is treated as a pathspec with target `HEAD`, so `libra reset src/lib.rs` is equivalent to `libra reset HEAD -- src/lib.rs`. If a token is both a revision and a filename, reset refuses it as ambiguous; use `libra reset <revision> -- <file>` for a target revision or `libra reset -- <file>` for a path. Pathspecs are incompatible with `--soft`, `--hard`, `--merge`, and `--keep`. When a pathspec reset restores a symlink from the target commit, the index entry keeps mode `120000` and the blob remains the link target bytes. Following Git, plain names match files exactly or directories by prefix (`.` matches the current directory, and relative paths resolve from the current subdirectory); wildcard or `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)` specs are expanded through the shared pathspec engine (`--literal-pathspecs` turns them literal). For every selected path across both the target tree and all current index stages (0–3), all conflict stages are cleared and replaced by the target entry (or removed when absent from the target); file/directory transitions also clear conflicting stage-0 ancestors or descendants while preserving unselected stage 1–3 entries.
+When pathspecs are provided, the command performs a targeted mixed reset: only the named files are reset in the index to match the target tree-ish (commit, annotated tag, or tree such as `HEAD^{tree}`), without moving HEAD; whole-tree resets continue to require a commit-ish target. This is the primary way to un-stage specific files. Like Git, a bare first positional that is a known path and not a revision is treated as a pathspec with target `HEAD`, so `libra reset src/lib.rs` is equivalent to `libra reset HEAD -- src/lib.rs`. If a token is both a revision and a filename (including a tree-ish token followed by additional pathspecs without `--`), reset refuses it as ambiguous (`LBR-CLI-002`, exit 129); use `libra reset <revision> -- <file>` for a target revision or `libra reset -- <file>` for a path. Pathspecs are incompatible with `--soft`, `--hard`, `--merge`, and `--keep`. When a pathspec reset restores a symlink from the target commit or tree, the index entry keeps mode `120000` and the blob remains the link target bytes. Following Git, plain names match files exactly or directories by prefix (`.` matches the current directory, and relative paths resolve from the current subdirectory); wildcard or `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)` specs are expanded through the shared pathspec engine (`--literal-pathspecs` turns them literal). For every selected path across both the target tree and all current index stages (0–3), all conflict stages are cleared and replaced by the target entry (or removed when absent from the target); file/directory transitions also clear conflicting stage-0 ancestors or descendants while preserving unselected stage 1–3 entries.
 
 ### Unborn HEAD
 
@@ -172,13 +172,13 @@ libra reset -p                        # Interactively unstage hunks
 
 ## Human Output
 
-Full reset (no pathspecs):
+A successful `--mixed` or `--soft` reset prints nothing (matching Git; a `--mixed` reset with nothing to unstage prints nothing, and the unstaged-path listing is tracked separately). Only `--hard` (as well as `--merge` and `--keep`, kept unchanged) prints `HEAD is now at <short> [<subject>]`:
 
 ```text
 HEAD is now at abc1234 Initial commit
 ```
 
-Pathspec reset (un-stage specific files):
+Pathspec reset (when at least one path is unstaged):
 
 ```text
 Unstaged changes after reset:
@@ -195,6 +195,7 @@ Full reset:
   "command": "reset",
   "data": {
     "mode": "hard",
+    "target_kind": "commit",
     "commit": "abc123def456789012345678901234567890abcd",
     "short_commit": "abc123d",
     "subject": "Initial commit",
@@ -214,6 +215,7 @@ Pathspec reset:
   "command": "reset",
   "data": {
     "mode": "mixed",
+    "target_kind": "commit",
     "commit": "abc123def456789012345678901234567890abcd",
     "short_commit": "abc123d",
     "subject": "Initial commit",
@@ -227,11 +229,12 @@ Pathspec reset:
 
 ### Schema Notes
 
+- `target_kind` is `"commit"` or `"tree"`. When a pathspec reset resolves a tree-ish target that is not a commit (for example `HEAD^{tree}`), `target_kind` is `"tree"`, `commit` and `short_commit` hold the tree OID and its short prefix, `subject` is `""`, and `previous_commit` is `null`.
 - When `pathspecs` is non-empty, the command performs a mixed reset on the specified paths only, without moving HEAD.
 - `previous_commit` is `null` for pathspec-only resets (HEAD does not move).
 - `files_restored` counts tracked files rewritten or removed by `--hard`, `--merge`, or `--keep`; a same-target clean reset can report `0`.
 - `files_unstaged` counts files whose index entries were reset during mixed/pathspec resets.
-- `subject` is the first line of the target commit message.
+- `subject` is the first line of the target commit message (empty string for tree targets).
 
 ## Design Rationale
 

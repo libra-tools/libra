@@ -112,6 +112,10 @@ pub struct ConversionMarker {
     pub owner_boot_session: Option<String>,
     #[serde(default)]
     pub created: Vec<CreatedEntry>,
+    /// Pre-existing default `.libraignore` stub paths replaced during conversion
+    /// so both error rollback and signal rollback restore them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced_default_ignores: Vec<String>,
 }
 
 impl ConversionMarker {
@@ -230,23 +234,40 @@ pub fn read_marker(storage_root: &Path) -> Option<Result<ConversionMarker, Marke
     Some(Ok(marker))
 }
 
+fn fsync_marker_dir(storage_root: &Path) -> std::io::Result<()> {
+    if std::env::var("LIBRA_TEST").as_deref() == Ok("1")
+        && std::env::var("LIBRA_TEST_INIT_CONVERT_FAIL_MARKER_FSYNC").as_deref() == Ok("1")
+    {
+        return Err(std::io::Error::other(
+            "injected marker directory fsync failure",
+        ));
+    }
+    crate::internal::worktree_io::recovery::fsync_dir(storage_root)
+}
+
 /// Write `marker` atomically (temp file + fsync + rename + directory fsync).
 pub fn write_marker(storage_root: &Path, marker: &ConversionMarker) -> std::io::Result<()> {
     let target = storage_root.join(CONVERSION_MARKER);
     let temp = storage_root.join(format!("{CONVERSION_MARKER}.tmp-{}", std::process::id()));
     let body = serde_json::to_vec_pretty(marker)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    {
+    let write_result = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&temp)?;
         file.write_all(&body)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
     }
-    fs::rename(&temp, &target)?;
+    if let Err(error) = fs::rename(&temp, &target) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
     // Durability of the rename itself: a crash must not leave the marker
     // invisible after the conversion has already created target state.
-    if let Ok(dir) = fs::File::open(storage_root) {
-        let _ = dir.sync_all();
-    }
+    fsync_marker_dir(storage_root)?;
     Ok(())
 }
 
@@ -255,9 +276,7 @@ pub fn clear_marker(storage_root: &Path) -> std::io::Result<()> {
     let path = storage_root.join(CONVERSION_MARKER);
     match fs::remove_file(&path) {
         Ok(()) => {
-            if let Ok(dir) = fs::File::open(storage_root) {
-                let _ = dir.sync_all();
-            }
+            fsync_marker_dir(storage_root)?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -286,6 +305,13 @@ pub fn decide_retry(storage_root: &Path, canonical_source: &Path) -> RetryDecisi
     let Some(marker) = read_marker(storage_root) else {
         return RetryDecision::Proceed;
     };
+    if fs::symlink_metadata(storage_root).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return RetryDecision::Refuse {
+            code: StableErrorCode::RepoStateInvalid,
+            message: MarkerError::Symlink.message(storage_root),
+            hint: manual_recovery_hint(storage_root),
+        };
+    }
     let marker = match marker {
         Ok(marker) => marker,
         Err(error) => {
@@ -296,13 +322,6 @@ pub fn decide_retry(storage_root: &Path, canonical_source: &Path) -> RetryDecisi
             };
         }
     };
-    if fs::symlink_metadata(storage_root).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return RetryDecision::Refuse {
-            code: StableErrorCode::RepoStateInvalid,
-            message: MarkerError::Symlink.message(storage_root),
-            hint: manual_recovery_hint(storage_root),
-        };
-    }
     let owner = marker.effective_owner();
     if owner.start_time.is_none() {
         return RetryDecision::Refuse {
@@ -390,6 +409,563 @@ pub fn manual_recovery_hint(storage_root: &Path) -> String {
 /// Deletes the paths a conversion created, in reverse order (ADR-IG-03 item 1).
 /// Returns the paths that could not be removed.
 pub fn rollback_created(entries: &[CreatedEntry], parent: &Path) -> Vec<(PathBuf, String)> {
+    let mut pinned_parent = libra_core::utils::beneath::open_root(parent).ok();
+    let pinned_grandparent = parent
+        .parent()
+        .filter(|gp| !gp.as_os_str().is_empty())
+        .and_then(|gp| {
+            libra_core::utils::beneath::open_root(gp)
+                .ok()
+                .map(|f| (gp.to_path_buf(), f))
+        });
+    rollback_created_with_marker(
+        entries,
+        parent,
+        None,
+        &mut pinned_parent,
+        pinned_grandparent.as_ref().map(|(p, f)| (p.as_path(), f)),
+    )
+}
+
+#[cfg(unix)]
+fn read_marker_bytes_nofollow(
+    dir_fd: libc::c_int,
+    marker_name: &std::ffi::CStr,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::{io::Read, os::unix::io::FromRawFd};
+    // SAFETY: `dir_fd` and `marker_name` are valid; `O_NOFOLLOW | O_NONBLOCK` never follows symlinks or blocks on FIFOs.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            marker_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: `fd` is uniquely owned here.
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other(
+            "refusing non-regular conversion marker during rollback",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(Some(buf))
+}
+
+#[cfg(unix)]
+fn restore_marker_bytes_nofollow(
+    dir_fd: libc::c_int,
+    marker_name: &std::ffi::CStr,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::{io::Write, os::unix::io::FromRawFd};
+    // SAFETY: `dir_fd` and `marker_name` are valid; `O_CREAT | O_EXCL | O_NOFOLLOW` restores cleanly.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            marker_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is uniquely owned here.
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    // SAFETY: fsync directory entry so restored marker is durable.
+    if unsafe { libc::fsync(dir_fd) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_dir_fd_contents_preserving_marker(
+    dir_fd: libc::c_int,
+    preserve_marker_name: Option<&std::ffi::CStr>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::ffi::{CStr, CString};
+
+    // Duplicate `dir_fd` for `fdopendir` so `closedir` does not close the caller's fd.
+    // SAFETY: `dir_fd` is a valid open directory descriptor.
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dup_fd` is a newly duplicated directory descriptor; `fdopendir` takes ownership on success.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed so we still own `dup_fd`.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(err);
+    }
+
+    let mut names: Vec<CString> = Vec::new();
+    let mut read_err: Option<std::io::Error> = None;
+    loop {
+        // Clear errno before each readdir call to distinguish EOF from errors.
+        #[cfg(target_os = "linux")]
+        // SAFETY: accessing thread-local errno pointer.
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        // SAFETY: accessing thread-local errno pointer.
+        unsafe {
+            *libc::__error() = 0;
+        }
+        // SAFETY: `dirp` is a valid open `DIR*`.
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                read_err = Some(err);
+            }
+            break;
+        }
+        // SAFETY: `entry` is non-null and `d_name` is NUL-terminated.
+        let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = c_name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        if preserve_marker_name.is_some_and(|m| m.to_bytes() == bytes) {
+            continue;
+        }
+        names.push(c_name.to_owned());
+    }
+    // SAFETY: `dirp` is a valid open `DIR*`.
+    unsafe {
+        libc::closedir(dirp);
+    }
+
+    let mut first_error = read_err;
+    for name in names {
+        // SAFETY: `dir_fd` and `name` are valid; `AT_SYMLINK_NOFOLLOW` never follows symlinks.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc =
+            unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if stat_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
+                first_error = Some(err);
+            }
+            continue;
+        }
+        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        let res = if !is_dir {
+            // SAFETY: `dir_fd` and `name` are valid; `unlinkat(..., 0)` unlinks non-dirs/symlinks without following.
+            let rc = unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        } else {
+            // Open child directory relative to `dir_fd` with `O_NOFOLLOW | O_DIRECTORY`.
+            // SAFETY: `dir_fd` and `name` are valid.
+            let child_fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if child_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            } else {
+                let inner_res = remove_dir_fd_contents_preserving_marker(child_fd, None);
+                // SAFETY: `child_fd` is owned here.
+                unsafe {
+                    libc::close(child_fd);
+                }
+                match inner_res {
+                    Ok(_) => {
+                        // SAFETY: `dir_fd` and `name` are valid.
+                        let rc =
+                            unsafe { libc::unlinkat(dir_fd, name.as_ptr(), libc::AT_REMOVEDIR) };
+                        if rc == 0 {
+                            Ok(())
+                        } else {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::NotFound {
+                                Ok(())
+                            } else {
+                                Err(err)
+                            }
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        };
+        if let Err(err) = res
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+    }
+
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
+    let saved_marker = if let Some(marker_name) = preserve_marker_name {
+        // Read marker bytes BEFORE unlinking; if reading fails, leave the marker
+        // intact and fail closed rather than deleting an unrecoverable marker.
+        let saved = read_marker_bytes_nofollow(dir_fd, marker_name)?;
+        if saved.is_some() {
+            // Remove the conversion marker last, pinned to `dir_fd`.
+            // SAFETY: `dir_fd` and `marker_name` are valid.
+            let rc = unsafe { libc::unlinkat(dir_fd, marker_name.as_ptr(), 0) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
+        }
+        saved
+    } else {
+        None
+    };
+
+    Ok(saved_marker)
+}
+
+#[cfg(unix)]
+fn open_dir_parent_and_leaf_from_pinned(
+    pinned_root: &fs::File,
+    rel: &Path,
+) -> std::io::Result<Option<(libc::c_int, std::ffi::CString)>> {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, io::AsRawFd},
+        path::Component,
+    };
+    let mut comps: Vec<&std::ffi::OsStr> = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(n) => comps.push(n),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing non-relative path during pinned rollback",
+                ));
+            }
+        }
+    }
+    let Some((leaf, parents)) = comps.split_last() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty relative path during pinned rollback",
+        ));
+    };
+    let c_leaf = CString::new(leaf.as_bytes())
+        .map_err(|_| std::io::Error::other("invalid directory leaf name"))?;
+    // SAFETY: `pinned_root` is a valid open directory fd.
+    let mut cur_fd = unsafe { libc::fcntl(pinned_root.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if cur_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for comp in parents {
+        let c_comp = CString::new(comp.as_bytes())
+            .map_err(|_| std::io::Error::other("invalid parent component"))?;
+        // SAFETY: `cur_fd` is valid; `O_NOFOLLOW | O_DIRECTORY` never follows symlinks.
+        let next_fd = unsafe {
+            libc::openat(
+                cur_fd,
+                c_comp.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        // SAFETY: `cur_fd` is owned here.
+        unsafe {
+            libc::close(cur_fd);
+        }
+        if next_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        cur_fd = next_fd;
+    }
+    Ok(Some((cur_fd, c_leaf)))
+}
+
+#[cfg(unix)]
+fn remove_dir_preserving_marker(
+    dir: &Path,
+    marker_path: Option<&Path>,
+    pinned_roots: &[(&Path, &fs::File)],
+) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let marker_c_name = marker_path.and_then(|m| {
+        if m.parent() == Some(dir) {
+            m.file_name().and_then(|n| CString::new(n.as_bytes()).ok())
+        } else {
+            None
+        }
+    });
+
+    let mut resolved_pinned: Option<(libc::c_int, CString)> = None;
+    for &(root_path, root_file) in pinned_roots {
+        if let Ok(rel) = dir.strip_prefix(root_path)
+            && !rel.as_os_str().is_empty()
+        {
+            match open_dir_parent_and_leaf_from_pinned(root_file, rel)? {
+                Some(pair) => {
+                    resolved_pinned = Some(pair);
+                    break;
+                }
+                None => return Ok(()),
+            }
+        }
+    }
+
+    let Some((parent_fd, c_leaf)) = resolved_pinned else {
+        // Fail closed rather than falling back to unpinned path-based directory deletion.
+        return Err(std::io::Error::other(format!(
+            "refusing unpinned or out-of-root directory rollback for '{}'",
+            dir.display()
+        )));
+    };
+
+    // SAFETY: `parent_fd` and `c_leaf` are valid; `O_NOFOLLOW` fails atomically with `ELOOP` on symlinks.
+    let dir_fd = unsafe {
+        libc::openat(
+            parent_fd,
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `parent_fd` is owned here.
+        unsafe {
+            libc::close(parent_fd);
+        }
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(std::io::Error::other(format!(
+                "refusing to follow symlink '{}' during rollback",
+                dir.display()
+            )));
+        }
+        return Err(err);
+    }
+
+    let inner_res = remove_dir_fd_contents_preserving_marker(dir_fd, marker_c_name.as_deref());
+    let unlink_res = match inner_res {
+        Ok(saved_marker) => {
+            // SAFETY: `parent_fd` and `c_leaf` are valid; removes `dir` relative to pinned `parent_fd`.
+            let rc = unsafe { libc::unlinkat(parent_fd, c_leaf.as_ptr(), libc::AT_REMOVEDIR) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    if let (Some(m_name), Some(m_bytes)) =
+                        (marker_c_name.as_deref(), saved_marker.as_deref())
+                        && let Err(restore_err) =
+                            restore_marker_bytes_nofollow(dir_fd, m_name, m_bytes)
+                    {
+                        Err(std::io::Error::other(format!(
+                            "failed to remove '{}': {err}; also failed to restore conversion marker: {restore_err}",
+                            dir.display()
+                        )))
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
+        Err(err) => Err(err),
+    };
+    // SAFETY: `dir_fd` and `parent_fd` are owned here.
+    unsafe {
+        libc::close(dir_fd);
+        libc::close(parent_fd);
+    }
+    unlink_res
+}
+
+#[cfg(not(unix))]
+fn remove_dir_beneath_preserving_marker(
+    root_handle: &fs::File,
+    rel_dir: &Path,
+    marker_name: Option<&std::ffi::OsStr>,
+) -> std::io::Result<()> {
+    let dir_handle = match libra_core::utils::beneath::open_beneath(root_handle, rel_dir) {
+        Ok(h) => h,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut child_names: Vec<std::ffi::OsString> = Vec::new();
+    let mut first_error: Option<std::io::Error> = None;
+    for entry in libra_core::utils::beneath::read_dir_fd(dir_handle)? {
+        match entry {
+            Ok(name) => {
+                if marker_name.is_some_and(|m| m == name.as_os_str()) {
+                    continue;
+                }
+                child_names.push(name);
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+
+    for name in child_names {
+        let child_rel = rel_dir.join(&name);
+        let lstat = match libra_core::utils::beneath::lstat_beneath(root_handle, &child_rel) {
+            Ok(st) => st,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+        };
+        let result = if lstat.is_symlink {
+            Err(std::io::Error::other(format!(
+                "refusing to follow symlink or reparse point '{}' during rollback",
+                child_rel.display()
+            )))
+        } else if lstat.is_dir {
+            remove_dir_beneath_preserving_marker(root_handle, &child_rel, None)
+        } else {
+            match libra_core::utils::beneath::remove_regular_file_beneath(root_handle, &child_rel) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = result
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+
+    let mut saved_marker: Option<(PathBuf, Vec<u8>)> = None;
+    if let Some(m_name) = marker_name {
+        let marker_rel = rel_dir.join(m_name);
+        match libra_core::utils::beneath::read_file_beneath(root_handle, &marker_rel) {
+            Ok(bytes) => {
+                saved_marker = Some((marker_rel.clone(), bytes));
+                match libra_core::utils::beneath::remove_regular_file_beneath(
+                    root_handle,
+                    &marker_rel,
+                ) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    match libra_core::utils::beneath::remove_empty_dir_beneath(root_handle, rel_dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            if let Some((marker_rel, bytes)) = saved_marker
+                && let Err(restore_err) = libra_core::utils::beneath::write_regular_file_beneath(
+                    root_handle,
+                    &marker_rel,
+                    &bytes,
+                    true,
+                )
+            {
+                return Err(std::io::Error::other(format!(
+                    "failed to remove '{}': {error}; also failed to restore conversion marker: {restore_err}",
+                    rel_dir.display()
+                )));
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_dir_preserving_marker(
+    dir: &Path,
+    marker_path: Option<&Path>,
+    pinned_roots: &[(&Path, &fs::File)],
+) -> std::io::Result<()> {
+    let marker_name = marker_path.and_then(|m| {
+        if m.parent() == Some(dir) {
+            m.file_name()
+        } else {
+            None
+        }
+    });
+    for &(root_path, root_file) in pinned_roots {
+        if let Ok(rel) = dir.strip_prefix(root_path)
+            && !rel.as_os_str().is_empty()
+        {
+            return remove_dir_beneath_preserving_marker(root_file, rel, marker_name);
+        }
+    }
+    // Fail closed rather than falling back to unpinned path-based traversal on Windows.
+    Err(std::io::Error::other(format!(
+        "refusing unpinned directory rollback for '{}'",
+        dir.display()
+    )))
+}
+
+fn rollback_created_with_marker(
+    entries: &[CreatedEntry],
+    parent: &Path,
+    storage_root: Option<&Path>,
+    pinned_parent: &mut Option<fs::File>,
+    pinned_grandparent: Option<(&Path, &fs::File)>,
+) -> Vec<(PathBuf, String)> {
+    let marker_path = storage_root.map(|root| root.join(CONVERSION_MARKER));
     let mut failures = Vec::new();
     for entry in entries.iter().rev() {
         let path = PathBuf::from(&entry.path);
@@ -399,20 +975,74 @@ pub fn rollback_created(entries: &[CreatedEntry], parent: &Path) -> Vec<(PathBuf
             parent.join(path)
         };
         let result = if entry.directory {
-            match fs::remove_dir_all(&path) {
+            let mut roots: Vec<(&Path, &fs::File)> = Vec::new();
+            if path == parent {
+                // If we are about to remove `parent` itself (e.g., a newly created
+                // target directory), release `pinned_parent` first so Windows does
+                // not hold an open handle on the directory being removed, and use
+                // `pinned_grandparent` solely for `parent` itself (never siblings).
+                pinned_parent.take();
+                if let Some(gp) = pinned_grandparent {
+                    roots.push(gp);
+                }
+            } else if let Some(handle) = pinned_parent.as_ref() {
+                roots.push((parent, handle));
+            }
+            remove_dir_preserving_marker(&path, marker_path.as_deref(), &roots)
+        } else if let Ok(rel) = path.strip_prefix(parent)
+            && !rel.as_os_str().is_empty()
+            && let Some(root_handle) = pinned_parent.as_ref()
+        {
+            match libra_core::utils::beneath::remove_regular_file_beneath(root_handle, rel) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error),
             }
         } else {
-            match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            }
+            // Fail closed: never delete files outside the pinned conversion root
+            // (defends against forged or corrupted persisted rollback markers).
+            Err(std::io::Error::other(format!(
+                "refusing to remove out-of-root or unpinned path '{}' during rollback",
+                path.display()
+            )))
         };
         if let Err(error) = result {
             failures.push((path, error.to_string()));
+        }
+    }
+    failures
+}
+
+fn restore_replaced_default_ignores(
+    replaced: &[String],
+    parent: &Path,
+    pinned_parent: Option<&fs::File>,
+) -> Vec<(PathBuf, String)> {
+    let mut failures = Vec::new();
+    for entry in replaced.iter().rev() {
+        let path = PathBuf::from(entry);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            parent.join(path)
+        };
+        let restore_res = if let Ok(rel) = path.strip_prefix(parent)
+            && !rel.as_os_str().is_empty()
+            && let Some(root_handle) = pinned_parent
+        {
+            libra_core::utils::beneath::write_regular_file_beneath(
+                root_handle,
+                rel,
+                libra_core::utils::ignore::DEFAULT_LIBRAIGNORE_CONTENT,
+                false,
+            )
+        } else {
+            Err(std::io::Error::other(
+                "cannot restore replaced default .libraignore outside pinned root",
+            ))
+        };
+        if let Err(err) = restore_res {
+            failures.push((path, err.to_string()));
         }
     }
     failures
@@ -424,6 +1054,8 @@ pub fn rollback_created(entries: &[CreatedEntry], parent: &Path) -> Vec<(PathBuf
 /// creation, so a hard kill at any point still describes what must be undone.
 pub struct ConversionGuard {
     storage_root: PathBuf,
+    pinned_parent: Option<fs::File>,
+    pinned_grandparent: Option<(PathBuf, fs::File)>,
     marker: ConversionMarker,
     /// `Some(())` once the marker has been written for this run.
     active: bool,
@@ -435,8 +1067,23 @@ impl ConversionGuard {
         #[cfg(target_os = "macos")]
         let macos_identity =
             crate::command::control_lock::current_pid_starttime().zip(current_boot_session());
+        let parent_dir = storage_root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| storage_root.to_path_buf());
+        let pinned_parent = Some(libra_core::utils::beneath::open_root(&parent_dir)?);
+        let pinned_grandparent = parent_dir
+            .parent()
+            .filter(|gp| !gp.as_os_str().is_empty())
+            .and_then(|gp| {
+                libra_core::utils::beneath::open_root(gp)
+                    .ok()
+                    .map(|f| (gp.to_path_buf(), f))
+            });
         let mut guard = Self {
             storage_root: storage_root.to_path_buf(),
+            pinned_parent,
+            pinned_grandparent,
             marker: ConversionMarker {
                 version: MARKER_VERSION,
                 source: canonical_source.display().to_string(),
@@ -466,6 +1113,7 @@ impl ConversionGuard {
                     }
                 },
                 created: Vec::new(),
+                replaced_default_ignores: Vec::new(),
             },
             active: false,
         };
@@ -489,10 +1137,35 @@ impl ConversionGuard {
                 .map(|relative| relative.display().to_string())
                 .unwrap_or_else(|_| path.display().to_string())
         };
+        if self
+            .marker
+            .created
+            .iter()
+            .any(|existing| existing.path == recorded && existing.directory == directory)
+        {
+            return Ok(());
+        }
         self.marker.created.push(CreatedEntry {
             path: recorded,
             directory,
         });
+        write_marker(&self.storage_root, &self.marker)
+    }
+
+    /// Record a pre-existing default `.libraignore` stub that conversion is about
+    /// to replace, persisting it in the on-disk marker so both normal rollback and
+    /// signal rollback restore the default stub bytes.
+    pub fn record_replaced_default_ignore(&mut self, path: &Path) -> std::io::Result<()> {
+        let recorded = path.display().to_string();
+        if self
+            .marker
+            .replaced_default_ignores
+            .iter()
+            .any(|existing| existing == &recorded)
+        {
+            return Ok(());
+        }
+        self.marker.replaced_default_ignores.push(recorded);
         write_marker(&self.storage_root, &self.marker)
     }
 
@@ -516,9 +1189,31 @@ impl ConversionGuard {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.storage_root.clone());
-        let failures = rollback_created(&self.marker.created, &parent);
+        let mut failures = restore_replaced_default_ignores(
+            &self.marker.replaced_default_ignores,
+            &parent,
+            self.pinned_parent.as_ref(),
+        );
+        failures.extend(rollback_created_with_marker(
+            &self.marker.created,
+            &parent,
+            Some(&self.storage_root),
+            &mut self.pinned_parent,
+            self.pinned_grandparent
+                .as_ref()
+                .map(|(p, f)| (p.as_path(), f)),
+        ));
         if failures.is_empty() {
-            let _ = clear_marker(&self.storage_root);
+            if let Some(ref root_handle) = self.pinned_parent
+                && let Ok(storage_rel) = self.storage_root.strip_prefix(&parent)
+            {
+                let marker_rel = storage_rel.join(CONVERSION_MARKER);
+                let _ = libra_core::utils::beneath::remove_regular_file_beneath(
+                    root_handle,
+                    &marker_rel,
+                );
+            }
+            self.pinned_parent.take();
             self.active = false;
         }
         failures
@@ -548,38 +1243,125 @@ pub const SIGNAL_EXIT_TERM: i32 = 143;
 pub fn install_signal_rollback(storage_root: PathBuf) {
     use tokio::signal::unix::{SignalKind, signal};
 
-    let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
+    let parent_dir = storage_root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| storage_root.clone());
+    // Pin the parent directory BEFORE registering any OS signal handlers so a
+    // pinning failure never leaves Tokio's process-wide signal handlers installed
+    // with no consumer task.
+    let Ok(pinned_parent) = libra_core::utils::beneath::open_root(&parent_dir) else {
         return;
     };
-    let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+    let pinned_grandparent = parent_dir
+        .parent()
+        .filter(|gp| !gp.as_os_str().is_empty())
+        .and_then(|gp| {
+            libra_core::utils::beneath::open_root(gp)
+                .ok()
+                .map(|f| (gp.to_path_buf(), f))
+        });
+
+    let interrupt = signal(SignalKind::interrupt()).ok();
+    let terminate = signal(SignalKind::terminate()).ok();
+    if interrupt.is_none() && terminate.is_none() {
         return;
-    };
+    }
     let own_pid = std::process::id();
     tokio::spawn(async move {
-        let code = tokio::select! {
-            _ = interrupt.recv() => SIGNAL_EXIT_INT,
-            _ = terminate.recv() => SIGNAL_EXIT_TERM,
+        let code = match (interrupt, terminate) {
+            (Some(mut int_sig), Some(mut term_sig)) => tokio::select! {
+                _ = int_sig.recv() => SIGNAL_EXIT_INT,
+                _ = term_sig.recv() => SIGNAL_EXIT_TERM,
+            },
+            (Some(mut int_sig), None) => {
+                let _ = int_sig.recv().await;
+                SIGNAL_EXIT_INT
+            }
+            (None, Some(mut term_sig)) => {
+                let _ = term_sig.recv().await;
+                SIGNAL_EXIT_TERM
+            }
+            (None, None) => return,
         };
-        roll_back_own_conversion(&storage_root, own_pid);
+        roll_back_own_conversion_with_pinned(
+            &storage_root,
+            own_pid,
+            Some(pinned_parent),
+            pinned_grandparent.as_ref().map(|(p, f)| (p.as_path(), f)),
+        );
         std::process::exit(code);
     });
 }
 
 /// Roll back the marker owned by `pid`, if it is ours. Best effort: an
-/// unreadable marker is left in place rather than guessed at.
+/// unreadable marker or unpinnable parent is left in place rather than guessed at.
 pub fn roll_back_own_conversion(storage_root: &Path, pid: u32) {
-    let Some(Ok(marker)) = read_marker(storage_root) else {
-        return;
-    };
-    if marker.owner.pid != pid {
-        return;
-    }
     let parent = storage_root
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| storage_root.to_path_buf());
-    if rollback_created(&marker.created, &parent).is_empty() {
-        let _ = clear_marker(storage_root);
+    let Ok(pinned_parent) = libra_core::utils::beneath::open_root(&parent) else {
+        return;
+    };
+    let pinned_grandparent = parent
+        .parent()
+        .filter(|gp| !gp.as_os_str().is_empty())
+        .and_then(|gp| {
+            libra_core::utils::beneath::open_root(gp)
+                .ok()
+                .map(|f| (gp.to_path_buf(), f))
+        });
+    roll_back_own_conversion_with_pinned(
+        storage_root,
+        pid,
+        Some(pinned_parent),
+        pinned_grandparent.as_ref().map(|(p, f)| (p.as_path(), f)),
+    );
+}
+
+fn roll_back_own_conversion_with_pinned(
+    storage_root: &Path,
+    pid: u32,
+    mut pinned_parent: Option<fs::File>,
+    pinned_grandparent: Option<(&Path, &fs::File)>,
+) {
+    let parent = storage_root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| storage_root.to_path_buf());
+    let Some(ref root_handle) = pinned_parent else {
+        return;
+    };
+    let Ok(storage_rel) = storage_root.strip_prefix(&parent) else {
+        return;
+    };
+    let marker_rel = storage_rel.join(CONVERSION_MARKER);
+    let Ok(bytes) = libra_core::utils::beneath::read_file_beneath(root_handle, &marker_rel) else {
+        return;
+    };
+    let Ok(marker) = serde_json::from_slice::<ConversionMarker>(&bytes) else {
+        return;
+    };
+    if marker.version != MARKER_VERSION || marker.owner.pid != pid {
+        return;
+    }
+    let mut failures = restore_replaced_default_ignores(
+        &marker.replaced_default_ignores,
+        &parent,
+        pinned_parent.as_ref(),
+    );
+    failures.extend(rollback_created_with_marker(
+        &marker.created,
+        &parent,
+        Some(storage_root),
+        &mut pinned_parent,
+        pinned_grandparent,
+    ));
+    if failures.is_empty()
+        && let Some(ref root_handle) = pinned_parent
+    {
+        let _ = libra_core::utils::beneath::remove_regular_file_beneath(root_handle, &marker_rel);
     }
 }
 
@@ -669,6 +1451,7 @@ mod tests {
             owner_start_time_v2: None,
             owner_boot_session: None,
             created: Vec::new(),
+            replaced_default_ignores: Vec::new(),
         };
         write_marker(root, &marker).expect("write marker");
         marker.created.push(CreatedEntry {
@@ -983,5 +1766,111 @@ mod tests {
         if std::env::var("LIBRA_TEST").as_deref() != Ok("1") {
             assert_eq!(conversion_failpoint(stage), ConversionFailpoint::Proceed);
         }
+    }
+
+    #[test]
+    fn move_aside_appends_incrementing_suffix_on_multiple_collisions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join(".libra");
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join("sentinel"), "payload").expect("write sentinel");
+
+        let base = aside_path(&root);
+        fs::create_dir_all(&base).expect("mkdir base");
+        let first_suffix = PathBuf::from(format!("{}-1", base.display()));
+        fs::create_dir_all(&first_suffix).expect("mkdir -1");
+
+        let moved = move_aside(&root).expect("move aside");
+        assert_eq!(moved, PathBuf::from(format!("{}-2", base.display())));
+        assert!(!root.exists());
+        assert_eq!(
+            fs::read_to_string(moved.join("sentinel")).expect("read moved"),
+            "payload"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decide_retry_refuses_symlink_storage_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_root = dir.path().join("real-libra");
+        fs::create_dir_all(&real_root).expect("mkdir real");
+        same_host_marker(
+            &real_root,
+            "/src/.git",
+            ConversionOwner {
+                pid: 999_999,
+                start_time: Some(1),
+            },
+        );
+        let link = dir.path().join(".libra");
+        symlink(&real_root, &link).expect("symlink .libra");
+
+        match decide_retry(&link, Path::new("/src/.git")) {
+            RetryDecision::Refuse {
+                code: StableErrorCode::RepoStateInvalid,
+                message,
+                ..
+            } => {
+                assert!(message.contains("symlink"), "message={message}");
+            }
+            other => panic!("symlink storage root must be refused: {other:?}"),
+        }
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("link meta")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(real_root.join(CONVERSION_MARKER).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_preserves_marker_and_unlisted_files_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path();
+        let keep = parent.join("keep.txt");
+        fs::write(&keep, "keep\n").expect("write keep");
+        let root = parent.join(".libra");
+        fs::create_dir_all(&root).expect("mkdir .libra");
+        let mut guard = ConversionGuard::begin(&root, Path::new("/src/.git")).expect("begin");
+        guard.record_created(&root, true).expect("record .libra");
+
+        let locked = root.join("locked");
+        fs::create_dir_all(&locked).expect("mkdir locked");
+        fs::write(locked.join("pinned"), "x").expect("write pinned");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).expect("chmod 500");
+
+        let failures = guard.rollback();
+        // Restore permissions before assertions so TempDir cleanup always succeeds.
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
+
+        assert!(!failures.is_empty(), "read-only subdir must fail rollback");
+        assert!(
+            guard.is_active(),
+            "failed rollback must leave guard active and marker on disk"
+        );
+        assert!(
+            root.join(CONVERSION_MARKER).exists(),
+            "CONVERSION_IN_PROGRESS must remain intact when rollback fails"
+        );
+        assert_eq!(
+            fs::read_to_string(&keep).expect("read keep"),
+            "keep\n",
+            "unlisted user file must remain untouched"
+        );
+    }
+
+    #[test]
+    fn write_marker_fails_when_storage_root_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does-not-exist");
+        let res = ConversionGuard::begin(&missing, Path::new("/src/.git"));
+        assert!(res.is_err(), "begin into missing dir must fail");
     }
 }

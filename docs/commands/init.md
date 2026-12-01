@@ -178,31 +178,38 @@ libra init --from-git-repository ../old-project
 ```
 
 **Interruption and recovery.** The conversion is protected by a marker in the storage
-root (`CONVERSION_IN_PROGRESS`), installed after the initial layout and removed only
-after everything succeeded:
+root (`CONVERSION_IN_PROGRESS`), installed right after the minimal storage root is
+created — **before** `prepare_repository_layout`, database creation, or any other target
+write — with directory `fsync` error propagation (if writing or syncing the marker fails,
+any newly created storage root or target directory is removed immediately). The marker is
+removed only as the last write after conversion and vault setup succeed:
 
-- after the marker is installed, an ordinary conversion error rolls back the
-  metadata created by this run; on Unix, SIGINT/SIGTERM also triggers rollback.
-  The conversion can then be retried immediately. An existing bare target
-  directory and its unrelated user files remain in place; the same protection
-  applies when the target path contains symlinks or `..`. User files and the
-  source `.git` are never touched. On Windows, Libra closes the new repository
-  database pool before deleting its SQLite files. If closing fails or times
-  out after 10 seconds, Libra keeps the marker and reports manual recovery
-  steps instead of attempting a partial rollback. Windows has no signal
-  rollback handler; an interrupted process may leave the marker and requires
-  the recovery steps below;
-- a hard kill (SIGKILL, OOM, power loss) leaves the marker behind. Until it is cleared,
+- on any ordinary conversion error, or on Unix `SIGINT` (exit `130`) / `SIGTERM` (exit `143`),
+  Libra rolls back the paths recorded in the marker's `created` list in reverse order —
+  including the storage root, a newly created target directory, vault credentials/files, and
+  every newly generated root or nested `.libraignore` (each registered before it is written).
+  The conversion can then be retried immediately. Pre-existing user files, pre-existing user
+  `.libraignore` files, an existing bare target directory's unrelated contents, and the
+  source `.git` are never touched (including when the target path contains symlinks or `..`).
+  If rollback deletion fails (for example due to read-only subdirectories), the original
+  error code is preserved, `CONVERSION_IN_PROGRESS` is kept on disk, and a cleanup-failure
+  warning plus manual recovery command (`mv <storage> <storage>.incomplete-<timestamp>`) are
+  reported. On Windows, Libra closes the new repository database pool before deleting its
+  SQLite files (keeping the marker and reporting manual recovery if closing fails or times
+  out after 10 seconds), and has no signal rollback handler;
+- a hard kill (`SIGKILL`, OOM, power loss) leaves the marker behind. Until it is cleared,
   other commands refuse instead of presenting the repository as empty: while the
   recorded owner is still running they return `LBR-CONFLICT-002`, and after the
   hard kill they return `LBR-REPO-003` ("incomplete Git conversion");
 - retrying `libra init --from-git-repository <same-source>` after a hard kill verifies that
-  the recorded owner process is gone and that the source still matches, renames the
-  incomplete storage root to a sibling `<storage>.incomplete-<timestamp>` (**never
-  deletes it**), and converts from scratch. For an existing bare target, that aside
-  contains its pre-existing user files; inspect it before removing anything. The aside
-  path is reported in the warnings;
-- on macOS, conversions started by a v0.30.85 build record enough owner
+  the marker is valid (`version: 1`), the storage root is not a symlink, the recorded owner
+  process is gone, and the canonical source still matches; it then atomically renames the
+  incomplete storage root to a sibling `<storage>.incomplete-<timestamp>` (appending `-1`,
+  `-2`, … on collision so an existing aside directory is never overwritten, and **never
+  deleting it**), converts from scratch, and reports the aside path in output and JSON
+  `warnings` (review the aside directory before deleting it; for an existing bare target,
+  that aside also contains pre-existing user files);
+- on macOS, conversions started by a v0.30.85+ build record enough owner
   identity to recognize an exited process, so the same-source retry can
   recover after a hard kill in the same boot session.
   The earlier published `v0.31.0` binary predates this fix; see the
@@ -212,7 +219,13 @@ after everything succeeded:
   has exited; confirm no conversion is running on any host, then follow the
   `LBR-REPO-003` manual-recovery guidance instead of deleting the storage root;
 - a retry is refused when the conversion owner is still running (`LBR-CONFLICT-002`), and
-  when the recorded source differs from the one being converted (`LBR-REPO-003`).
+  when the marker is corrupt/unknown version, the storage root is a symlink, the owner
+  cannot be verified, or the recorded source differs from the one being converted
+  (`LBR-REPO-003`).
+- **Legacy unmarked partial repositories (pre-marker builds):** if an older binary left an
+  incomplete `.libra` without `CONVERSION_IN_PROGRESS`, recover manually by moving it aside
+  and retrying: `mv .libra .libra.incomplete && libra init --from-git-repository <source>`
+  (then inspect `.libra.incomplete` and remove it once confirmed).
 
 ### `--vault <BOOL>`
 
@@ -473,7 +486,10 @@ Every `InitError` variant maps to an explicit `StableErrorCode`.
 | Empty or invalid `init.defaultBranch` | `LBR-CLI-002` | 129 | fix the local/global value or use `--initial-branch <name>` |
 | Unreadable local/global default config | `LBR-IO-001` | 128 | pass `--initial-branch <name>` to bypass the lookup, or repair the config database named in the error (`libra config --global` cannot repair a repository's local database) |
 | Storage root is the Libra home (`~/.libra`) | `LBR-CLI-002` | 129 | "choose a project subdirectory, e.g. `libra init <project>`" |
-| `--from-git-repository` on an already-initialized repo | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
+| `--from-git-repository` on an ordinary already-initialized repo | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
+| `--from-git-repository` while another Git conversion is in progress | `LBR-CONFLICT-002` | 128 | "let the running conversion finish, or terminate it and retry" |
+| `--from-git-repository` retry refused (corrupt/unknown marker, symlink storage root, unverifiable owner, or source mismatch) | `LBR-REPO-003` | 128 | manual recovery command (`mv <storage> <storage>.incomplete-<ts>`) |
+| Conversion rollback cleanup failed (warning appended) | (primary code) | 128 | warning with failed paths + manual recovery command; `CONVERSION_IN_PROGRESS` preserved |
 | Source Git repository not found | `LBR-IO-001` | 128 | -- |
 | Source is not a valid Git repository | `LBR-CLI-003` | 129 | "a valid Git repository must contain HEAD, config, and objects" |
 | Template directory not found | `LBR-IO-001` | 128 | -- |
@@ -505,6 +521,8 @@ This is intentionally less strict than `libra commit`: missing identity does not
 - the source path must point to a valid local Git repository
 - `converted_from` in JSON output reports the canonical source Git directory
 - empty Git repositories fail with a repo-state error because there are no refs to import
+- failures and Unix `SIGINT`/`SIGTERM` roll back the newly created storage root, target directory (if created by this run), vault artifacts, and generated root/nested `.libraignore` files while keeping user files and the source `.git` intact; rollback failures preserve the original error code, keep `CONVERSION_IN_PROGRESS`, and print a warning with a manual recovery command
+- hard-killed conversions can be safely retried with the same source (moving the incomplete storage root aside to `<storage>.incomplete-<ts>`, or `-1`/`-2`… on collision); for legacy unmarked partial `.libra` directories, run `mv .libra .libra.incomplete && libra init --from-git-repository <source>`
 
 ## Compatibility Notes
 

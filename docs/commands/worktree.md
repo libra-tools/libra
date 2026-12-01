@@ -757,3 +757,11 @@ Note: jj uses the term "workspace" instead of "worktree". Each workspace automat
 | `LBR-WORKTREE-002` | `worktree doctor` cannot read a scope (unparseable registry, unreadable record, missing repository identity) and refuses to report a partial diagnosis |
 
 A build that supports managed worktrees records the `2026101902` worktree-layout capability marker when it first opens a repository. Libra 0.30.66 and older then refuse every command in that repository, including commands unrelated to worktrees. Published binaries first support this marker in v0.30.67 on Linux and v0.30.68 on macOS/Windows, but the marker alone does not make intermediate builds safe for named worktrees. Any registry mutation by v0.30.85 writes schema 4, even without named entries. After such a mutation, use v0.30.85 or a subsequent release containing its registry and identity-safety fixes for worktree commands; v0.31.0 predates those fixes. Existing worktree directories are not moved.
+
+## Conditional Git Path-First Compatibility (`--git-compat`)
+
+without --git-compat, path-shaped worktree add is rejected and hints libra worktree add other-wt other --path ../other-wt
+
+worktree add --git-compat accepts a path before an optional target; without it, add requires a NAME
+
+Invalid `worktree add` names and `--git-compat` conflicts are validated before opening the repository database, running schema migrations, or creating `worktrees.lock`, exiting with status `129`.

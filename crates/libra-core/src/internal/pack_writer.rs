@@ -528,6 +528,16 @@ fn existing_index_is_v1(path: &Path, hash_kind: HashKind) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Explicit pack index format requested by callers such as
+/// `pack-objects --index-version=<version>[,<offset>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackIndexVersion {
+    /// Pack index format v1 (supports both SHA-1 and SHA-256).
+    V1,
+    /// Pack index format v2 with an optional 32-bit offset spill threshold.
+    V2 { off32_limit: Option<u64> },
+}
+
 pub async fn write_pack_with_index(
     storage: &ClientStorage,
     hashes: &[ObjectHash],
@@ -535,6 +545,25 @@ pub async fn write_pack_with_index(
     hash_kind: HashKind,
 ) -> io::Result<Option<PackPublication>> {
     write_pack_with_index_with_window(storage, hashes, pack_dir, hash_kind, 0).await
+}
+
+/// Write a pack and index under `pack_dir` using `<prefix>-<checksum>.{pack,idx}`
+/// and an explicit [`PackIndexVersion`].
+pub async fn write_pack_with_options(
+    storage: &ClientStorage,
+    hashes: &[ObjectHash],
+    pack_dir: &Path,
+    prefix: &str,
+    hash_kind: HashKind,
+    index_version: Option<PackIndexVersion>,
+) -> io::Result<Option<PackPublication>> {
+    let Some(pack_bytes) = encode_hashes_to_pack_with_window(storage, hashes, hash_kind, 0).await?
+    else {
+        return Ok(None);
+    };
+
+    publish_pack_bytes_with_options(&pack_bytes, pack_dir, prefix, hash_kind, index_version)
+        .map(Some)
 }
 
 /// [`write_pack_with_index`] with an explicit delta-compression window
@@ -560,6 +589,16 @@ fn publish_pack_bytes(
     pack_dir: &Path,
     hash_kind: HashKind,
 ) -> io::Result<PackPublication> {
+    publish_pack_bytes_with_options(pack_bytes, pack_dir, "pack", hash_kind, None)
+}
+
+fn publish_pack_bytes_with_options(
+    pack_bytes: &[u8],
+    pack_dir: &Path,
+    prefix: &str,
+    hash_kind: HashKind,
+    index_version: Option<PackIndexVersion>,
+) -> io::Result<PackPublication> {
     // The trailer is the last `hash_kind.size()` bytes of the stream.
     let checksum_len = hash_kind.size();
     if pack_bytes.len() < checksum_len {
@@ -568,7 +607,7 @@ fn publish_pack_bytes(
         ));
     }
     let checksum = &pack_bytes[pack_bytes.len() - checksum_len..];
-    let name = format!("pack-{}", hex::encode(checksum));
+    let name = format!("{prefix}-{}", hex::encode(checksum));
 
     fs::create_dir_all(pack_dir)?;
     let pack_path = pack_dir.join(format!("{name}.pack"));
@@ -630,11 +669,27 @@ fn publish_pack_bytes(
         // The async encoder may resume on a different worker thread. Index
         // decoding also consults thread-local hash state on this thread.
         set_hash_kind(hash_kind);
-        let use_v1 = index_exists && existing_index_is_v1(&index_path, hash_kind)?;
-        if use_v1 {
-            build_index_v1(pack_str, index_str)
-        } else {
-            build_index_v2(pack_str, index_str)
+        match index_version {
+            Some(PackIndexVersion::V1) => {
+                crate::internal::index_pack::v1::build_index_v1_with_hash_kind(
+                    pack_str, index_str, hash_kind,
+                )
+            }
+            Some(PackIndexVersion::V2 { off32_limit }) => {
+                crate::internal::index_pack::v2::build_index_v2_with_off32_limit(
+                    pack_str,
+                    index_str,
+                    off32_limit,
+                )
+            }
+            None => {
+                let use_v1 = index_exists && existing_index_is_v1(&index_path, hash_kind)?;
+                if use_v1 {
+                    build_index_v1(pack_str, index_str)
+                } else {
+                    build_index_v2(pack_str, index_str)
+                }
+            }
         }
         .map_err(|error| io::Error::other(format!("failed to index pack: {error}")))?;
         if index_exists {

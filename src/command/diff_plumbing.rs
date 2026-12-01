@@ -34,7 +34,8 @@ EXAMPLES:
 pub const DIFF_FILES_EXAMPLES: &str = "\
 EXAMPLES:
     libra diff-files                         Diff the index against the working tree
-    libra diff-files -- src/                 Limit the diff to a path";
+    libra diff-files src/                    Limit the diff to a path
+    libra diff-files -- src/                 Limit the diff to a path after --";
 
 /// Diff between two trees (`git diff-tree <a> <b>`), or between a commit and
 /// its first parent (`git diff-tree <commit>`).
@@ -164,11 +165,17 @@ pub struct DiffFilesArgs {
         overrides_with_all = ["patch_with_raw", "no_patch"]
     )]
     pub patch_with_raw: bool,
+    /// Emit both a diffstat and a unified patch (`--patch-with-stat`).
+    #[clap(
+        long = "patch-with-stat",
+        overrides_with_all = ["patch_with_stat", "no_patch"]
+    )]
+    pub patch_with_stat: bool,
     /// Suppress the diff body (raw/patch) entirely.
     #[clap(
         short = 's',
         long = "no-patch",
-        overrides_with_all = ["patch", "patch_with_raw", "no_patch"]
+        overrides_with_all = ["patch", "patch_with_raw", "patch_with_stat", "raw", "no_patch"]
     )]
     pub no_patch: bool,
     /// Generate a diffstat (`--stat`).
@@ -209,9 +216,9 @@ pub struct DiffFilesArgs {
         conflicts_with = "stat"
     )]
     pub dirstat_by_file: Option<String>,
-    /// Force the raw record (the default when no output-mode flag is given).
-    #[clap(long = "raw")]
-    pub raw: bool,
+    /// Force the raw record (the default when no output-mode flag is given; repeatable).
+    #[clap(long = "raw", action = clap::ArgAction::Count, overrides_with = "no_patch")]
+    pub raw: u8,
     /// Show changed file names only.
     #[clap(long = "name-only")]
     pub name_only: bool,
@@ -224,14 +231,15 @@ pub struct DiffFilesArgs {
     /// Suppress all output and exit 1 when there are differences.
     #[clap(long)]
     pub quiet: bool,
-    /// Optional path limiters.
-    #[clap(value_name = "PATH", last = true)]
+    /// Optional path limiters (accepted with or without `--`).
+    #[clap(value_name = "PATH")]
     pub paths: Vec<String>,
 }
 
 #[derive(Default)]
 struct PlumbingOutputMode {
     patch: bool,
+    patch_with_stat: bool,
     stat: bool,
     numstat: bool,
     shortstat: bool,
@@ -269,6 +277,9 @@ fn push_output_mode(argv: &mut Vec<String>, mode: PlumbingOutputMode) {
         argv.push("--numstat".to_string());
     } else if mode.compact_summary {
         argv.push("--compact-summary".to_string());
+    } else if mode.patch_with_stat && !mode.no_patch {
+        argv.push("--stat".to_string());
+        argv.push("--plumbing-stat-with-patch".to_string());
     } else if mode.stat && (!mode.patch || mode.no_patch) {
         argv.push("--stat".to_string());
     } else if mode.shortstat {
@@ -308,6 +319,7 @@ fn push_output_mode(argv: &mut Vec<String>, mode: PlumbingOutputMode) {
         && !mode.name_only
         && !mode.name_status
         && !has_stat_summary
+        && !mode.patch_with_stat
         && !mode.no_patch
     {
         argv.push("--raw".to_string());
@@ -1101,8 +1113,15 @@ pub async fn execute_index_safe(args: DiffIndexArgs, output: &OutputConfig) -> C
         },
     );
     argv.push("--plumbing-raw".to_string());
-    if args.raw && args.patch {
+    if args.raw
+        && args.patch
+        && !args.no_patch
+        && !args.quiet
+        && !args.name_only
+        && !args.name_status
+    {
         argv.push("--plumbing-raw-with-patch".to_string());
+        argv.push("--no-ext-diff".to_string());
     }
     push_paths(&mut argv, &args.paths);
     run_via_diff(
@@ -1169,11 +1188,13 @@ pub async fn execute_files_safe(args: DiffFilesArgs, output: &OutputConfig) -> C
     }
 
     // The default `diff` already compares the index to the working tree.
+    let raw = args.raw > 0;
     let mut argv = vec!["diff".to_string()];
     push_output_mode(
         &mut argv,
         PlumbingOutputMode {
             patch: args.patch,
+            patch_with_stat: args.patch_with_stat,
             stat: args.stat,
             numstat: args.numstat,
             shortstat: args.shortstat,
@@ -1184,14 +1205,19 @@ pub async fn execute_files_safe(args: DiffFilesArgs, output: &OutputConfig) -> C
             dirstat_by_file: args.dirstat_by_file.clone(),
             no_patch: args.no_patch,
             quiet: args.quiet,
-            raw: args.raw,
+            raw,
             name_only: args.name_only,
             name_status: args.name_status,
         },
     );
     argv.push("--plumbing-raw".to_string());
-    if args.raw && args.patch && !args.no_patch && !args.quiet {
+    if args.patch_with_stat && !args.no_patch && !args.quiet && !args.name_only && !args.name_status
+    {
+        argv.push("--no-ext-diff".to_string());
+    }
+    if raw && args.patch && !args.no_patch && !args.quiet && !args.name_only && !args.name_status {
         argv.push("--plumbing-raw-with-patch".to_string());
+        argv.push("--no-ext-diff".to_string());
     }
     push_paths(&mut argv, &args.paths);
     run_via_diff(

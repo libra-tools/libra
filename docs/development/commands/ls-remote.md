@@ -315,8 +315,10 @@ host-key 优先，坏帧保留 `LBR-NET-002`。固定 hint 指向 SSH 设置指�
 迁移窗口从 v0.24.1 发布起至少30天且至少跨过下一次 patch 发布（两者取较晚）；窗口内
 自动化应同时接受该失败的 `LBR-AUTH-002` 与旧 `LBR-NET-002`。
 
-## Issue #1048 `ext::` 传输拒绝合同（I1048-02）
+## Issue #1048 `ext::` 传输拒绝合同（I1048-02 / I1048-04）
 
 ext:: transport follows the configured policy
 
-`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `ls-remote` 经 `LsRemoteError::InvalidRemote` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `ls-remote` 经 `LsRemoteError::InvalidRemote` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略允许时，`ext::` 子进程接收 `GIT_EXT_SERVICE`、`GIT_EXT_SERVICE_NOPREFIX`、`GIT_NAMESPACE` 以及当前工作目录；完整 TC-2198 还依赖 I1048-05、I1048-06、I1048-08。

@@ -6,8 +6,10 @@
 
 ## 对比 Git 与兼容性
 
+pack-objects accepts --index-version and writes a pack index
+
 - 兼容级别：`partial`。hidden plumbing command。
-- 已支持：从 stdin 逐行读取对象 id（容忍 `libra rev-list --objects` 的 `<id> <path>` 形式，只取前导 id）；默认写入 `.libra/objects/pack/` 并向 stdout 打印新包的 `pack-<checksum>` stem；`--stdout` 将裸 pack 字节写到 stdout，便于 pipe 给 `libra index-pack`。
+- 已支持：从 stdin 逐行读取对象 id（容忍 `libra rev-list --objects` 的 `<id> <path>` 形式，只取前导 id）；支持 `--index-version=1`（含 SHA-1 与 SHA-256）、`--index-version=2`、`--index-version=2,<offset>`（64 位大偏移表）与相对/绝对 `<base>` 前缀（写出 `<base>-<checksum>.{pack,idx}` 并仅向 stdout 打印 `<checksum>`）；无 `<base>` 时保持默认写入 `.libra/objects/pack/` 并打印 `pack-<checksum>`；`--stdout` 将裸 pack 字节写到 stdout 且不创建 `.idx`。
 - 有意收窄（未实现）：输入是纯 id 列表（无 `--revs`/`--all` 历史遍历），输出恒为未 deltify pack，不支持 thin-pack / bitmap / reachability 选项。
 - 退出码：`0`（产出 pack）；`128`（stdin 未提供任何 id）；其他非零（仓库外、编码失败）。
 - 隐藏命令已登记于 `src/cli.rs` 的 `HIDDEN_COMMANDS` 白名单（`root_after_help_lists_every_visible_command` 守卫）。

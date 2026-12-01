@@ -460,9 +460,19 @@ pub struct FormatPatchArgs {
     #[arg(long = "numbered-files")]
     pub numbered_files: bool,
 
-    /// Extra mail headers populated from multi-value `format.headers` config.
+    /// Ordered config entries populated across `format.headers`, `format.to`,
+    /// and `format.cc` in cascade and intra-layer write order.
     #[arg(skip)]
-    pub(crate) config_headers: Vec<String>,
+    pub(crate) config_header_entries: Vec<ConfigHeaderEntry>,
+}
+
+/// Config header/recipient entry recorded in exact cascade and intra-layer
+/// write order across `format.headers`, `format.to`, and `format.cc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigHeaderEntry {
+    Header(String),
+    To(String),
+    Cc(String),
 }
 
 /// Command-line header/recipient event recorded in exact appearance order.
@@ -3525,7 +3535,17 @@ async fn resolve_format_config(args: &mut FormatPatchArgs) -> Result<(), FormatP
             args.no_numbered = true;
         }
     }
-    args.config_headers = read_format_config_values("format.headers").await?;
+    let header_entries =
+        read_format_config_entries(&["format.headers", "format.to", "format.cc"]).await?;
+    args.config_header_entries = header_entries
+        .into_iter()
+        .filter_map(|(key, value)| match key.as_str() {
+            "format.headers" => Some(ConfigHeaderEntry::Header(value)),
+            "format.to" => Some(ConfigHeaderEntry::To(value)),
+            "format.cc" => Some(ConfigHeaderEntry::Cc(value)),
+            _ => None,
+        })
+        .collect();
     Ok(())
 }
 
@@ -3553,6 +3573,20 @@ async fn read_format_config_values(key: &'static str) -> Result<Vec<String>, For
     })
 }
 
+async fn read_format_config_entries(
+    keys: &'static [&'static str],
+) -> Result<Vec<(String, String)>, FormatPatchError> {
+    crate::internal::config::read_cascaded_config_entries_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        keys,
+    )
+    .await
+    .map_err(|error| FormatPatchError::ConfigRead {
+        key: keys.first().copied().unwrap_or("format.headers"),
+        detail: format!("{error:#}"),
+    })
+}
+
 /// Remove CR, LF, and all other control characters while preserving ordinary
 /// spaces verbatim (including consecutive spaces). Used for `format.headers`
 /// values so header injection is blocked without collapsing user whitespace.
@@ -3561,7 +3595,8 @@ fn strip_header_control_chars(value: &str) -> String {
 }
 
 /// Classify one sanitized header line from `format.headers` or `--add-header`
-/// into `To:`, `Cc:`, or an arbitrary extra header (matching Git's `add_header`).
+/// into `To:`, `Cc:`, or an arbitrary extra header (matching Git's `add_header`,
+/// which matches `to: ` and `cc: ` case-insensitively).
 fn push_header_entry(
     raw: &str,
     extra_headers: &mut Vec<String>,
@@ -3573,18 +3608,18 @@ fn push_header_entry(
         return;
     }
     if cleaned
-        .get(..3)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("to:"))
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("to: "))
     {
-        let addr = cleaned[3..].trim();
+        let addr = cleaned[4..].trim();
         if !addr.is_empty() {
             to.push(addr.to_string());
         }
     } else if cleaned
-        .get(..3)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cc:"))
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cc: "))
     {
-        let addr = cleaned[3..].trim();
+        let addr = cleaned[4..].trim();
         if !addr.is_empty() {
             cc.push(addr.to_string());
         }
@@ -3593,8 +3628,9 @@ fn push_header_entry(
     }
 }
 
-/// Partition `format.headers` values into non-recipient extra headers plus
-/// folded `To:` / `Cc:` recipient lists, then replay CLI `--add-header` /
+/// Partition `format.headers` / `format.to` / `format.cc` config entries into
+/// non-recipient extra headers plus unified `To:` / `Cc:` recipient lists in
+/// exact configuration appearance order, then replay CLI `--add-header` /
 /// `--no-add-header` / `--to` / `--no-to` / `--cc` / `--no-cc` in exact
 /// command-line appearance order.
 fn resolve_extra_and_recipient_headers(
@@ -3604,8 +3640,24 @@ fn resolve_extra_and_recipient_headers(
     let mut to = Vec::new();
     let mut cc = Vec::new();
 
-    for raw in &args.config_headers {
-        push_header_entry(raw, &mut extra_headers, &mut to, &mut cc);
+    for entry in &args.config_header_entries {
+        match entry {
+            ConfigHeaderEntry::Header(raw) => {
+                push_header_entry(raw, &mut extra_headers, &mut to, &mut cc);
+            }
+            ConfigHeaderEntry::To(raw) => {
+                let addr = sanitize_header_value(raw);
+                if !addr.is_empty() {
+                    to.push(addr);
+                }
+            }
+            ConfigHeaderEntry::Cc(raw) => {
+                let addr = sanitize_header_value(raw);
+                if !addr.is_empty() {
+                    cc.push(addr);
+                }
+            }
+        }
     }
 
     for event in &args.headers_cli.events {
@@ -3619,13 +3671,19 @@ fn resolve_extra_and_recipient_headers(
                 cc.clear();
             }
             HeaderCliEvent::To(addr) => {
-                to.push(addr.clone());
+                let cleaned = sanitize_header_value(addr);
+                if !cleaned.is_empty() {
+                    to.push(cleaned);
+                }
             }
             HeaderCliEvent::NoTo => {
                 to.clear();
             }
             HeaderCliEvent::Cc(addr) => {
-                cc.push(addr.clone());
+                let cleaned = sanitize_header_value(addr);
+                if !cleaned.is_empty() {
+                    cc.push(cleaned);
+                }
             }
             HeaderCliEvent::NoCc => {
                 cc.clear();
@@ -3636,16 +3694,11 @@ fn resolve_extra_and_recipient_headers(
     (extra_headers, to, cc)
 }
 
-/// Fold one or more addresses into a single header value, matching `git
-/// format-patch`: addresses are joined with `,` and a 4-space-indented
-/// continuation line. Control characters are stripped to prevent header
-/// injection while preserving ordinary spaces and non-ASCII bytes verbatim.
+/// Fold one or more pre-sanitized addresses into a single header value,
+/// matching `git format-patch`: addresses are joined with `,` and a
+/// 4-space-indented continuation line.
 fn fold_addresses(addresses: &[String]) -> String {
-    addresses
-        .iter()
-        .map(|addr| strip_header_control_chars(addr.trim()))
-        .collect::<Vec<_>>()
-        .join(",\n    ")
+    addresses.join(",\n    ")
 }
 
 /// Append extra `format.headers` lines followed by `To:`/`Cc:` headers (when

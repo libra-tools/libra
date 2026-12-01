@@ -56,7 +56,14 @@ pub fn validate_name(name: &str) -> io::Result<()> {
 
 pub fn linked_root(common: &Path, name: &str) -> io::Result<PathBuf> {
     validate_name(name)?;
-    Ok(managed_root(common).join("linked").join(name))
+    Ok(linked_root_reviewed(common, name))
+}
+
+/// Construct the managed linked-worktree root for a name that has already been
+/// validated before opening the repository database or acquiring the registry
+/// lock (ADR-I1049-01).
+pub fn linked_root_reviewed(common: &Path, name: &str) -> PathBuf {
+    managed_root(common).join("linked").join(name)
 }
 
 pub fn fuse_root(common: &Path, name: &str) -> io::Result<PathBuf> {
@@ -287,7 +294,18 @@ pub fn validate_linked_destination(
     name: &str,
     destination: &Path,
 ) -> io::Result<()> {
-    let expected = linked_root(common, name)?;
+    validate_name(name)?;
+    validate_linked_destination_reviewed(common, name, destination)
+}
+
+/// Validate a linked worktree destination for a name that has already been
+/// validated before database open and registry locking (ADR-I1049-01).
+pub fn validate_linked_destination_reviewed(
+    common: &Path,
+    name: &str,
+    destination: &Path,
+) -> io::Result<()> {
+    let expected = linked_root_reviewed(common, name);
     let canonical_common = fs::canonicalize(common)
         .map_err(|error| context("resolve common worktree storage", common, error))?;
     let target = util::canonicalize_deepest_existing(destination)?;

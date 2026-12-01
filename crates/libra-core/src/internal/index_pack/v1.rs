@@ -29,6 +29,109 @@ pub fn build_index_v1(pack_file: &str, index_file: &str) -> Result<(), GitError>
     build_index_v1_inner(pack_file, index_file, false, None).map(|_| ())
 }
 
+fn compute_v1_checksum(hash_kind: HashKind, data: &[u8]) -> Vec<u8> {
+    let mut hasher = git_internal::utils::HashAlgorithm::new_for_kind(hash_kind);
+    hasher.update(data);
+    hasher.finalize_object_hash().as_ref().to_vec()
+}
+
+/// Build a Git pack index v1 file supporting both SHA-1 and SHA-256 repositories
+/// (used by `pack-objects --index-version=1`).
+pub fn build_index_v1_with_hash_kind(
+    pack_file: &str,
+    index_file: &str,
+    hash_kind: HashKind,
+) -> Result<(), GitError> {
+    let pack_path = PathBuf::from(pack_file);
+    let tmp_path = pack_path.parent().ok_or_else(|| {
+        GitError::InvalidArgument(format!("invalid pack file path: '{pack_file}'"))
+    })?;
+    let pack_reader_file = std::fs::File::open(pack_file)?;
+    let mut pack_reader = std::io::BufReader::new(pack_reader_file);
+    let obj_map = Arc::new(Mutex::new(BTreeMap::new()));
+    let obj_map_c = obj_map.clone();
+    let err = Arc::new(Mutex::new(None));
+    let err_c = err.clone();
+    let mut pack = Pack::new_with_hash_kind(
+        hash_kind,
+        Some(8),
+        Some(1024 * 1024 * 1024),
+        Some(tmp_path.to_path_buf()),
+        true,
+    );
+    pack.decode(
+        &mut pack_reader,
+        move |meta_entry: MetaAttached<Entry, EntryMeta>| {
+            let hash_key = meta_entry.inner.hash;
+            let Some(offset) = meta_entry.meta.pack_offset else {
+                record_first_pack_error(
+                    &err_c,
+                    GitError::ConversionError(
+                        "missing pack offset while building version 1 index".to_string(),
+                    ),
+                );
+                return;
+            };
+            match obj_map_c.lock() {
+                Ok(mut guard) => {
+                    guard.insert(hash_key, offset);
+                }
+                Err(_) => record_first_pack_error(
+                    &err_c,
+                    GitError::PackEncodeError("index entry map mutex poisoned".to_string()),
+                ),
+            }
+        },
+        None::<fn(ObjectHash)>,
+    )?;
+    if let Some(err) = lock_state(&err, "index-pack error slot")?.take() {
+        return Err(err);
+    }
+
+    let obj_map = take_arc_mutex(obj_map, "index entry map")?;
+    let hash_len = hash_kind.size();
+    let mut payload = Vec::with_capacity(256 * 4 + obj_map.len() * (4 + hash_len) + hash_len);
+
+    let mut i: u8 = 0;
+    let mut cnt: u32 = 0;
+    for hash in obj_map.keys() {
+        let first_byte = hash.as_ref()[0];
+        while first_byte > i {
+            payload.write_u32::<BigEndian>(cnt)?;
+            i += 1;
+        }
+        cnt += 1;
+    }
+    loop {
+        payload.write_u32::<BigEndian>(cnt)?;
+        if i == 255 {
+            break;
+        }
+        i += 1;
+    }
+
+    for (hash, offset) in obj_map {
+        let offset_u32 = u32::try_from(offset).map_err(|_| {
+            GitError::InvalidPackFile(format!(
+                "pack offset {offset} exceeds 32-bit limit for index version 1"
+            ))
+        })?;
+        payload.write_u32::<BigEndian>(offset_u32)?;
+        payload.write_all(hash.as_ref())?;
+    }
+
+    payload.write_all(pack.signature.as_ref())?;
+    let index_checksum = compute_v1_checksum(hash_kind, &payload);
+
+    let mut out = std::fs::File::create(index_file)
+        .map_err(|e| index_write_error("creating output file", e))?;
+    out.write_all(&payload)
+        .map_err(|e| index_write_error("writing v1 index body", e))?;
+    out.write_all(&index_checksum)
+        .map_err(|e| index_write_error("writing index checksum", e))?;
+    Ok(())
+}
+
 pub fn build_index_v1_inner(
     pack_file: &str,
     index_file: &str,

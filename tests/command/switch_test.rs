@@ -1675,3 +1675,53 @@ fn switch_issue1045_discard_changes_missing_ok() {
     assert_cli_success(&ls, "ls-files");
     assert!(ls.stdout.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Issue #671 (I671-01): `switch --orphan <same>` stays rejected
+// ---------------------------------------------------------------------------
+
+fn setup_i671_switch_unborn_orphan_fixture() -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["switch", "--orphan", "orph"], p),
+        "switch --orphan orph",
+    );
+    std::fs::write(p.join("f"), b"a").expect("write f");
+    assert_cli_success(&run_libra_command(&["add", "f"], p), "add f");
+    repo
+}
+
+#[test]
+fn switch_orphan_same_still_rejected_exit() {
+    let repo = setup_i671_switch_unborn_orphan_fixture();
+    let out = run_libra_command(&["switch", "--orphan", "orph"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn switch_orphan_same_still_rejected_code() {
+    let repo = setup_i671_switch_unborn_orphan_fixture();
+    let out = run_libra_command(&["switch", "--orphan", "orph"], repo.path());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("LBR-CONFLICT-002"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn switch_orphan_same_refs_unchanged() {
+    let repo = setup_i671_switch_unborn_orphan_fixture();
+    let before = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        repo.path(),
+    );
+    let _ = run_libra_command(&["switch", "--orphan", "orph"], repo.path());
+    let after = run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        repo.path(),
+    );
+    assert_eq!(after.stdout, before.stdout);
+}

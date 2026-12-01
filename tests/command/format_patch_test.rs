@@ -8953,10 +8953,10 @@ fn fp13_fixture_s() -> tempfile::TempDir {
 
 fn fp13_strip_envelope(output: &str) -> String {
     let mut out = String::new();
-    let mut skip_date = false;
+    let mut skip_headers: u8 = 0;
     for line in output.lines() {
-        if skip_date {
-            skip_date = false;
+        if skip_headers > 0 {
+            skip_headers -= 1;
             continue;
         }
         if line.starts_with("From 0000000000000000000000000000000000000000 ")
@@ -8965,7 +8965,9 @@ fn fp13_strip_envelope(output: &str) -> String {
                     oid.len() == 40 && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
                 }))
         {
-            skip_date = true;
+            // Skip both `From:` and `Date:` envelope headers (cover-letter `Date:`
+            // uses wall-clock time and can cross a 1-second boundary between runs).
+            skip_headers = 2;
             continue;
         }
         out.push_str(line);
@@ -12017,6 +12019,596 @@ fn signoff_git_committer_env_precedence() {
         assert!(
             extract_signoff(&stdout).ends_with("<e@x>"),
             "AC6: expected <e@x> in stdout:\n{stdout}"
+        );
+    }
+}
+
+/// FPG-37 (#883 item 9, #914): `format.to`/`format.cc` multi-value config and
+/// CLI `--to`/`--no-to`/`--cc`/`--no-cc` appearance-order semantics, plus
+/// control-character sanitization against header injection.
+#[test]
+fn format_to_cc_and_no_to_ordering() {
+    fn split_mails(output: &str) -> Vec<&str> {
+        let mut starts = Vec::new();
+        let mut offset = 0usize;
+        for line in output.split_inclusive('\n') {
+            if let Some(rest) = line.strip_prefix("From ") {
+                let first_word = rest.split_whitespace().next().unwrap_or("");
+                if (first_word.len() == 40 || first_word.len() == 64)
+                    && first_word.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    starts.push(offset);
+                }
+            }
+            offset += line.len();
+        }
+        let mut mails = Vec::with_capacity(starts.len());
+        for (i, &start) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).copied().unwrap_or(output.len());
+            mails.push(&output[start..end]);
+        }
+        mails
+    }
+
+    fn canonical_header_block(mail: &str) -> String {
+        let header_section = mail.split_once("\n\n").map_or(mail, |(h, _)| h);
+        let mut out = Vec::new();
+        let mut skip_cont = false;
+        for (idx, line) in header_section.lines().enumerate() {
+            if idx == 0 {
+                continue;
+            }
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if !skip_cont {
+                    out.push(line);
+                }
+                continue;
+            }
+            skip_cont = line.starts_with("Date:")
+                || line.starts_with("MIME-Version:")
+                || line.starts_with("Content-Type:")
+                || line.starts_with("Content-Transfer-Encoding:");
+            if !skip_cont {
+                out.push(line);
+            }
+        }
+        out.join("\n")
+    }
+
+    fn make_paired_two_patch_repos() -> (tempfile::TempDir, tempfile::TempDir) {
+        let libra_repo = tempdir().expect("libra repo");
+        let git_repo = tempdir().expect("git repo");
+
+        assert_cli_success(
+            &run_libra_command(&["init", "--vault", "false"], libra_repo.path()),
+            "libra init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Author"], libra_repo.path()),
+            "libra name",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "user.email", "author@example.com"],
+                libra_repo.path(),
+            ),
+            "libra email",
+        );
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(git_repo.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Author"]);
+        run_git(&["config", "user.email", "author@example.com"]);
+
+        for (i, (content, msg)) in [
+            ("line0\n", "base commit"),
+            ("line1\n", "first patch"),
+            ("line2\n", "second patch"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("f{i}.txt");
+            fs::write(libra_repo.path().join(&name), content).expect("write libra file");
+            assert_cli_success(
+                &run_libra_command(&["add", &name], libra_repo.path()),
+                "libra add",
+            );
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", msg, "--no-verify"], libra_repo.path()),
+                "libra commit",
+            );
+
+            fs::write(git_repo.path().join(&name), content).expect("write git file");
+            run_git(&["add", &name]);
+            run_git(&["commit", "-q", "-m", msg]);
+        }
+
+        (libra_repo, git_repo)
+    }
+
+    fn run_pair(
+        libra_cfg: &[(&str, &str)],
+        git_cfg: &[(&str, &str)],
+        cli_args: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
+        let (libra_repo, git_repo) = make_paired_two_patch_repos();
+        for (k, v) in libra_cfg {
+            assert_cli_success(
+                &run_libra_command(&["config", "set", "--add", k, v], libra_repo.path()),
+                "libra config --add",
+            );
+        }
+        for (k, v) in git_cfg {
+            let out = Command::new("git")
+                .args(["config", "--add", k, v])
+                .current_dir(git_repo.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git config --add");
+            assert!(
+                out.status.success(),
+                "git config --add {k} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let mut args = vec![
+            "format-patch",
+            "-2",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ];
+        args.extend_from_slice(cli_args);
+
+        let libra_out = run_libra_command(&args, libra_repo.path());
+        assert_cli_success(&libra_out, "libra format-patch");
+        let libra_stdout = String::from_utf8_lossy(&libra_out.stdout).into_owned();
+
+        let git_out = Command::new("git")
+            .args(&args)
+            .current_dir(git_repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git format-patch");
+        assert!(
+            git_out.status.success(),
+            "git format-patch failed: {}",
+            String::from_utf8_lossy(&git_out.stderr)
+        );
+        let git_stdout = String::from_utf8_lossy(&git_out.stdout).into_owned();
+
+        let libra_headers: Vec<String> = split_mails(&libra_stdout)
+            .into_iter()
+            .map(canonical_header_block)
+            .collect();
+        let git_headers: Vec<String> = split_mails(&git_stdout)
+            .into_iter()
+            .map(canonical_header_block)
+            .collect();
+        assert_eq!(libra_headers.len(), 2, "expected 2 libra mails");
+        assert_eq!(git_headers.len(), 2, "expected 2 git mails");
+        (libra_headers, git_headers)
+    }
+
+    // AC1: multi-value format.to folds into one To: header across all patches.
+    {
+        let cfg = &[
+            ("format.to", "R E Cipient <rcipient@example.com>"),
+            ("format.to", "S E Cipient <scipient@example.com>"),
+        ];
+        let (l, g) = run_pair(cfg, cfg, &[]);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC1 mismatch");
+    }
+
+    // AC2: multi-value format.cc folds into one Cc: header across all patches.
+    {
+        let cfg = &[
+            ("format.cc", "R E Cipient <rcipient@example.com>"),
+            ("format.cc", "S E Cipient <scipient@example.com>"),
+        ];
+        let (l, g) = run_pair(cfg, cfg, &[]);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC2 mismatch");
+    }
+
+    // AC3: format.to + --no-to --to=... keeps only the later --to address.
+    {
+        let cfg = &[("format.to", "a@example.com")];
+        let cli = &["--no-to", "--to=Someone Else <else@out.there>"];
+        let (l, g) = run_pair(cfg, cfg, cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC3 mismatch");
+    }
+
+    // AC4: --to=... --cc=... --no-to clears To: while keeping Cc:.
+    {
+        let cli = &["--to=a@example.com", "--cc=c@example.com", "--no-to"];
+        let (l, g) = run_pair(&[], &[], cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC4 mismatch");
+        for mail in &l {
+            assert!(!mail.lines().any(|line| line.starts_with("To:")));
+            assert!(mail.lines().any(|line| line == "Cc: c@example.com"));
+        }
+    }
+
+    // AC5: format.cc + --no-cc --cc=... keeps only the later --cc address.
+    {
+        let cfg = &[("format.cc", "a@example.com")];
+        let cli = &["--no-cc", "--cc=b@example.com"];
+        let (l, g) = run_pair(cfg, cfg, cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC5 mismatch");
+    }
+
+    // AC6: --to=... --cc=... --no-cc clears Cc: while keeping To:.
+    {
+        let cli = &["--to=t@example.com", "--cc=a@example.com", "--no-cc"];
+        let (l, g) = run_pair(&[], &[], cli);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC6 mismatch");
+        for mail in &l {
+            assert!(!mail.lines().any(|line| line.starts_with("Cc:")));
+            assert!(mail.lines().any(|line| line == "To: t@example.com"));
+        }
+    }
+
+    // AC7: format.to CRLF injection is sanitized via sanitize_header_value (no separate Bcc:).
+    {
+        let libra_cfg = &[("format.to", "a@example.com\r\nBcc: evil@example.com")];
+        let git_cfg = &[("format.to", "a@example.com Bcc: evil@example.com")];
+        let (l, g) = run_pair(libra_cfg, git_cfg, &[]);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC7 mismatch");
+        for mail in &l {
+            assert!(
+                !mail.lines().any(|line| line.starts_with("Bcc:")),
+                "AC7 must not emit injected Bcc header:\n{mail}"
+            );
+        }
+    }
+
+    // AC8: format.cc CRLF injection is sanitized via sanitize_header_value (no separate Bcc:).
+    {
+        let libra_cfg = &[("format.cc", "a@example.com\r\nBcc: evil@example.com")];
+        let git_cfg = &[("format.cc", "a@example.com Bcc: evil@example.com")];
+        let (l, g) = run_pair(libra_cfg, git_cfg, &[]);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC8 mismatch");
+        for mail in &l {
+            assert!(
+                !mail.lines().any(|line| line.starts_with("Bcc:")),
+                "AC8 must not emit injected Bcc header:\n{mail}"
+            );
+        }
+    }
+}
+
+/// FPG-57 (#883 item 9, #914 item 1): unified `To:`/`Cc:` accumulation across
+/// `format.headers`, `format.to`, `format.cc`, and CLI flags in Git appearance
+/// order, non-recipient extra headers emitted before `To:`/`Cc:`, and cover
+/// letter parity.
+#[test]
+fn recipient_lists_unify_like_git() {
+    fn split_mails(output: &str) -> Vec<&str> {
+        let mut starts = Vec::new();
+        let mut offset = 0usize;
+        for line in output.split_inclusive('\n') {
+            if let Some(rest) = line.strip_prefix("From ") {
+                let first_word = rest.split_whitespace().next().unwrap_or("");
+                if (first_word.len() == 40 || first_word.len() == 64)
+                    && first_word.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    starts.push(offset);
+                }
+            }
+            offset += line.len();
+        }
+        let mut mails = Vec::with_capacity(starts.len());
+        for (i, &start) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).copied().unwrap_or(output.len());
+            mails.push(&output[start..end]);
+        }
+        mails
+    }
+
+    fn canonical_header_block(mail: &str) -> String {
+        let header_section = mail.split_once("\n\n").map_or(mail, |(h, _)| h);
+        let mut out = Vec::new();
+        let mut skip_cont = false;
+        for (idx, line) in header_section.lines().enumerate() {
+            if idx == 0 {
+                continue;
+            }
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if !skip_cont {
+                    out.push(line);
+                }
+                continue;
+            }
+            skip_cont = line.starts_with("Date:")
+                || line.starts_with("MIME-Version:")
+                || line.starts_with("Content-Type:")
+                || line.starts_with("Content-Transfer-Encoding:");
+            if !skip_cont {
+                out.push(line);
+            }
+        }
+        out.join("\n")
+    }
+
+    fn extract_matching_headers(mail: &str, prefixes: &[&str]) -> Vec<String> {
+        let header_section = mail.split_once("\n\n").map_or(mail, |(h, _)| h);
+        let mut out = Vec::new();
+        let mut current: Option<String> = None;
+        for (idx, line) in header_section.lines().enumerate() {
+            if idx == 0 {
+                continue;
+            }
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if let Some(ref mut buf) = current {
+                    buf.push('\n');
+                    buf.push_str(line);
+                }
+            } else {
+                if let Some(buf) = current.take() {
+                    out.push(buf);
+                }
+                if prefixes.iter().any(|p| line.starts_with(p)) {
+                    current = Some(line.to_string());
+                }
+            }
+        }
+        if let Some(buf) = current {
+            out.push(buf);
+        }
+        out
+    }
+
+    fn make_paired_two_patch_repos() -> (tempfile::TempDir, tempfile::TempDir) {
+        let libra_repo = tempdir().expect("libra repo");
+        let git_repo = tempdir().expect("git repo");
+
+        assert_cli_success(
+            &run_libra_command(&["init", "--vault", "false"], libra_repo.path()),
+            "libra init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Author"], libra_repo.path()),
+            "libra name",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "user.email", "author@example.com"],
+                libra_repo.path(),
+            ),
+            "libra email",
+        );
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(git_repo.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Author"]);
+        run_git(&["config", "user.email", "author@example.com"]);
+
+        for (i, (content, msg)) in [
+            ("line0\n", "base commit"),
+            ("line1\n", "first patch"),
+            ("line2\n", "second patch"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("f{i}.txt");
+            fs::write(libra_repo.path().join(&name), content).expect("write libra file");
+            assert_cli_success(
+                &run_libra_command(&["add", &name], libra_repo.path()),
+                "libra add",
+            );
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", msg, "--no-verify"], libra_repo.path()),
+                "libra commit",
+            );
+
+            fs::write(git_repo.path().join(&name), content).expect("write git file");
+            run_git(&["add", &name]);
+            run_git(&["commit", "-q", "-m", msg]);
+        }
+
+        (libra_repo, git_repo)
+    }
+
+    fn run_pair_raw(cfg: &[(&str, &str)], cli_args: &[&str]) -> (String, String) {
+        let (libra_repo, git_repo) = make_paired_two_patch_repos();
+        for (k, v) in cfg {
+            assert_cli_success(
+                &run_libra_command(&["config", "set", "--add", k, v], libra_repo.path()),
+                "libra config --add",
+            );
+            let out = Command::new("git")
+                .args(["config", "--add", k, v])
+                .current_dir(git_repo.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git config --add");
+            assert!(
+                out.status.success(),
+                "git config --add {k} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let mut args = vec![
+            "format-patch",
+            "-2",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ];
+        args.extend_from_slice(cli_args);
+
+        let libra_out = run_libra_command(&args, libra_repo.path());
+        assert_cli_success(&libra_out, "libra format-patch");
+        let libra_stdout = String::from_utf8_lossy(&libra_out.stdout).into_owned();
+
+        let git_out = Command::new("git")
+            .args(&args)
+            .current_dir(git_repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git format-patch");
+        assert!(
+            git_out.status.success(),
+            "git format-patch failed: {}",
+            String::from_utf8_lossy(&git_out.stderr)
+        );
+        let git_stdout = String::from_utf8_lossy(&git_out.stdout).into_owned();
+        (libra_stdout, git_stdout)
+    }
+
+    fn run_pair_canonical(cfg: &[(&str, &str)], cli_args: &[&str]) -> (Vec<String>, Vec<String>) {
+        let (libra_stdout, git_stdout) = run_pair_raw(cfg, cli_args);
+        let l: Vec<String> = split_mails(&libra_stdout)
+            .into_iter()
+            .map(canonical_header_block)
+            .collect();
+        let g: Vec<String> = split_mails(&git_stdout)
+            .into_iter()
+            .map(canonical_header_block)
+            .collect();
+        assert_eq!(l.len(), 2, "expected 2 libra mails");
+        assert_eq!(g.len(), 2, "expected 2 git mails");
+        (l, g)
+    }
+
+    // AC1: interleaved format.to / format.headers(To:) / format.to preserves exact write order (T1, H, T2).
+    {
+        let cfg = &[
+            ("format.to", "T1 <t1@example.com>"),
+            ("format.headers", "To: H <h@example.com>"),
+            ("format.to", "T2 <t2@example.com>"),
+        ];
+        let (l, g) = run_pair_canonical(cfg, &[]);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC1 mismatch");
+    }
+
+    // AC2: --no-to clears all To: addresses (including format.headers To:) while keeping Cc:.
+    {
+        let cfg = &[
+            ("format.to", "T1 <t1@example.com>"),
+            ("format.headers", "To: H <h@example.com>"),
+            ("format.to", "T2 <t2@example.com>"),
+            ("format.cc", "C <c@example.com>"),
+        ];
+        let (l, g) = run_pair_canonical(cfg, &["--no-to"]);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC2 mismatch");
+        for mail in &l {
+            assert!(!mail.lines().any(|line| line.starts_with("To:")));
+            assert!(mail.lines().any(|line| line == "Cc: C <c@example.com>"));
+        }
+    }
+
+    // AC3: --no-cc clears format.headers Cc: while preserving format.to.
+    {
+        let cfg = &[
+            ("format.headers", "Cc: H <h@example.com>"),
+            ("format.to", "T <t@example.com>"),
+        ];
+        let (l, g) = run_pair_canonical(cfg, &["--no-cc"]);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC3 mismatch");
+        for mail in &l {
+            assert!(!mail.lines().any(|line| line.starts_with("Cc:")));
+            assert!(mail.lines().any(|line| line == "To: T <t@example.com>"));
+        }
+    }
+
+    // AC4: --no-add-header clears format.to.
+    {
+        let cfg = &[("format.to", "t@example.com")];
+        let (l, _) = run_pair_canonical(cfg, &["--no-add-header"]);
+        for mail in &l {
+            assert!(
+                !mail.lines().any(|line| line.starts_with("To:")),
+                "AC4 expected no To: header:\n{mail}"
+            );
+        }
+    }
+
+    // AC5: --no-add-header clears format.cc.
+    {
+        let cfg = &[("format.cc", "c@example.com")];
+        let (l, _) = run_pair_canonical(cfg, &["--no-add-header"]);
+        for mail in &l {
+            assert!(
+                !mail.lines().any(|line| line.starts_with("Cc:")),
+                "AC5 expected no Cc: header:\n{mail}"
+            );
+        }
+    }
+
+    // AC6: lowercase `to: ` in format.headers merges into To:, and X-Extra: precedes To:.
+    {
+        let cfg = &[
+            ("format.headers", "to: R E Cipient <rcipient@example.com>"),
+            ("format.headers", "X-Extra: one"),
+        ];
+        let (l, g) = run_pair_canonical(cfg, &[]);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC6 mismatch");
+    }
+
+    // AC7: --no-add-header --to=b@example.com re-enables To: after clearing.
+    {
+        let cfg = &[
+            ("format.headers", "X-Old: old"),
+            ("format.to", "old@example.com"),
+        ];
+        let (l, g) = run_pair_canonical(cfg, &["--no-add-header", "--to=b@example.com"]);
+        assert_eq!(l.join("\n---\n"), g.join("\n---\n"), "AC7 mismatch");
+    }
+
+    // AC8: cover letter also emits X-Foo: and To: in Git order.
+    {
+        let cfg = &[
+            ("format.headers", "X-Foo: bar"),
+            ("format.headers", "To: R E Cipient <rcipient@example.com>"),
+        ];
+        let (libra_stdout, git_stdout) = run_pair_raw(cfg, &["--cover-letter"]);
+        let libra_mails = split_mails(&libra_stdout);
+        let git_mails = split_mails(&git_stdout);
+        assert_eq!(libra_mails.len(), 3, "expected cover + 2 libra patches");
+        assert_eq!(git_mails.len(), 3, "expected cover + 2 git patches");
+        assert_eq!(
+            extract_matching_headers(libra_mails[0], &["X-Foo:", "To:"]),
+            extract_matching_headers(git_mails[0], &["X-Foo:", "To:"]),
+            "AC8 cover letter headers mismatch"
         );
     }
 }

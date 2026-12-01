@@ -81,7 +81,7 @@ libra add -u src/
 libra add --refresh
 ```
 
-与 Git 一致，`--refresh` 成功时若 stdout 被重定向或接入管道则不输出任何内容；`refreshed N file(s)` 摘要只在终端或加 `-v` 时显示。普通暂存同样会重新记录 stat：`add <pathspec>`、`add -u`、`add -A` 与 `commit -a` 会刷新每个命中的、内容未变的已跟踪文件的 stat，因此仅时间戳变化的文件在暂存后不会再被 `diff-files`/`diff-index` 报告为已修改。
+与 Git 一致，`add --refresh` 在管道与终端下（包括 `--dry-run` 与无变化的 no-op）均保持静默，除非显式指定 `--verbose`（`-v`），且成功时 stderr 为空；普通（非 `--refresh`）`add` 仍保留终端与 `--dry-run` 摘要。普通暂存同样会重新记录 stat：`add <pathspec>`、`add -u`、`add -A` 与 `commit -a` 会刷新每个命中的、内容未变的已跟踪文件的 stat，因此仅时间戳变化的文件在暂存后不会再被 `diff-files`/`diff-index` 报告为已修改。
 
 ### `-N, --intent-to-add`
 
@@ -261,7 +261,7 @@ libra add -p
 
 ## 人类可读输出
 
-stdout 是终端时，默认人类模式才写暂存摘要。stdout 被重定向或接到管道时默认静默（与 Git 一致）。`-v` 与 `--dry-run` 总会打印。`--quiet` 仍然抑制 stdout。stderr 警告不受终端判定影响。
+stdout 是终端时，普通（非 `--refresh`）`add` 的默认人类模式写暂存摘要；stdout 被重定向或接到管道时默认静默（与 Git 一致）。`add --refresh` 在管道和终端下（含 `--dry-run`）均静默，仅显式指定 `-v`/`--verbose` 时输出汇总；普通 `add` 仍保留终端与 `--dry-run` 摘要。`--quiet` 仍然抑制 stdout；成功路径 stderr 为空，警告输出不受终端判定影响。
 
 单个文件：
 

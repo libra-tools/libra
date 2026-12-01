@@ -185,6 +185,7 @@ struct ResetExecution {
 #[derive(Debug, Clone, Serialize)]
 pub struct ResetOutput {
     pub mode: String,
+    pub target_kind: String,
     pub commit: String,
     pub short_commit: String,
     pub subject: String,
@@ -1091,11 +1092,17 @@ async fn run_reset(
             return Err(ResetError::PathspecWithPreservingMode(mode.as_str()));
         }
 
-        let target_commit_id = resolve_commit(&request.target).await?;
+        let target = resolve_pathspec_target(&request.target).await?;
         reject_bare_repository_for_mode(mode).await?;
-        let changed_paths = reset_pathspecs(&request.pathspecs, &target_commit_id).await?;
-        let subject = load_commit_summary_or_warn(&target_commit_id);
-        let commit = target_commit_id.to_string();
+        let changed_paths = reset_pathspecs(&request.pathspecs, &target).await?;
+        let (target_kind, commit, subject) = match target {
+            PathspecTarget::Commit(commit_id) => (
+                "commit",
+                commit_id.to_string(),
+                load_commit_summary_or_warn(&commit_id),
+            ),
+            PathspecTarget::Tree(tree_id) => ("tree", tree_id.to_string(), String::new()),
+        };
 
         // Pathspec resets do not move HEAD, so the user-contract JSON schema
         // (docs/commands/reset.md) promises `previous_commit: null` to signal
@@ -1105,6 +1112,7 @@ async fn run_reset(
         return Ok(ResetExecution {
             output: ResetOutput {
                 mode: mode.as_str().to_string(),
+                target_kind: target_kind.to_string(),
                 short_commit: short_display_hash(&commit).to_string(),
                 commit,
                 subject,
@@ -1135,6 +1143,7 @@ async fn run_reset(
             return Ok(ResetExecution {
                 output: ResetOutput {
                     mode: mode.as_str().to_string(),
+                    target_kind: "commit".to_string(),
                     commit: String::new(),
                     short_commit: String::new(),
                     subject: String::new(),
@@ -1230,6 +1239,7 @@ async fn run_reset(
     Ok(ResetExecution {
         output: ResetOutput {
             mode: mode.as_str().to_string(),
+            target_kind: "commit".to_string(),
             short_commit: short_display_hash(&commit).to_string(),
             commit,
             subject,
@@ -1240,6 +1250,31 @@ async fn run_reset(
         },
         warnings: reset_stats.warnings,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathspecTarget {
+    Commit(ObjectHash),
+    Tree(ObjectHash),
+}
+
+async fn resolve_pathspec_target(reference: &str) -> Result<PathspecTarget, ResetError> {
+    match resolve_commit(reference).await {
+        Ok(commit_id) => Ok(PathspecTarget::Commit(commit_id)),
+        Err(commit_err @ ResetError::InvalidRevision(_)) => {
+            match util::resolve_tree_ish_typed(reference).await {
+                Ok(tree_id) => Ok(PathspecTarget::Tree(tree_id)),
+                Err(util::CommitBaseError::ReadFailure(message)) => {
+                    Err(ResetError::RevisionRead(message))
+                }
+                Err(util::CommitBaseError::CorruptReference(message)) => {
+                    Err(ResetError::RevisionCorrupt(message))
+                }
+                Err(_) => Err(commit_err),
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn normalize_reset_request(args: &ResetArgs) -> Result<ResetRequest, ResetError> {
@@ -1270,7 +1305,8 @@ async fn normalize_reset_request(args: &ResetArgs) -> Result<ResetRequest, Reset
             pathspecs,
         });
     };
-    let resolves_as_revision = target_resolves_as_revision(target_arg).await?;
+    let resolves_as_revision =
+        target_resolves_as_revision(target_arg, !pathspecs.is_empty()).await?;
     if resolves_as_revision {
         if pathspec_exists_in_worktree(target_arg) {
             return Err(ResetError::AmbiguousRevisionPath(target_arg.to_string()));
@@ -1298,11 +1334,22 @@ async fn normalize_reset_request(args: &ResetArgs) -> Result<ResetRequest, Reset
     })
 }
 
-async fn target_resolves_as_revision(target: &str) -> Result<bool, ResetError> {
-    match resolve_commit(target).await {
-        Ok(_) => Ok(true),
-        Err(ResetError::InvalidRevision(_)) | Err(ResetError::HeadUnborn) => Ok(false),
-        Err(error) => Err(error),
+async fn target_resolves_as_revision(
+    target: &str,
+    allow_tree_ish: bool,
+) -> Result<bool, ResetError> {
+    if allow_tree_ish {
+        match resolve_pathspec_target(target).await {
+            Ok(_) => Ok(true),
+            Err(ResetError::InvalidRevision(_)) | Err(ResetError::HeadUnborn) => Ok(false),
+            Err(error) => Err(error),
+        }
+    } else {
+        match resolve_commit(target).await {
+            Ok(_) => Ok(true),
+            Err(ResetError::InvalidRevision(_)) | Err(ResetError::HeadUnborn) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1413,18 +1460,21 @@ fn clear_index_for_unborn_head() -> Result<usize, ResetError> {
     Ok(existing_entries)
 }
 
-/// Reset specific files in the index to their state in the target commit.
+/// Reset specific files in the index to their state in the target commit or tree.
 /// This function only affects the index, not the working directory.
 async fn reset_pathspecs(
     pathspecs: &[String],
-    target_commit_id: &ObjectHash,
+    target: &PathspecTarget,
 ) -> Result<Vec<String>, ResetError> {
     // Rebuild the target index before applying pathspecs. Besides providing
     // the exact target entries, this validates every traversed subtree. A
     // corrupt nested tree must be reported as repository corruption rather
     // than being mistaken for a path that should simply be removed from the
     // current index.
-    let target_index = index_for_commit(target_commit_id)?;
+    let target_index = match target {
+        PathspecTarget::Commit(commit_id) => index_for_commit(commit_id)?,
+        PathspecTarget::Tree(tree_id) => index_for_tree(tree_id)?,
+    };
 
     let index_file = path::index();
     let mut index = Index::load(&index_file).map_err(|e| ResetError::IndexLoad(e.to_string()))?;
@@ -5925,7 +5975,7 @@ fn render_reset_output(result: &ResetOutput, output: &OutputConfig) -> CliResult
     }
 
     if result.pathspecs.is_empty() {
-        if result.commit.is_empty() {
+        if result.commit.is_empty() || matches!(result.mode.as_str(), "mixed" | "soft") {
             return Ok(());
         }
         if result.subject.is_empty() {

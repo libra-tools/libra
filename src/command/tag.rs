@@ -35,7 +35,7 @@ EXAMPLES:
     libra tag -e -m \"draft\" v1.1          Open the editor pre-filled with a message to edit
     libra tag -l -n2                      List tags with up to 2 annotation lines
     libra tag -l 'v1*' 'v2*'              List tags matching any of the given patterns
-    libra tag -d v1.0                     Delete a tag
+    libra tag -d v1.0                     Delete one or more tags (zero names is a no-op)
     libra tag --points-at HEAD            List tags pointing at HEAD's commit
     libra tag -l --column                 List tags laid out in columns
     libra tag --json v1.0                 Structured JSON output for agents";
@@ -45,8 +45,8 @@ EXAMPLES:
 #[command(after_help = TAG_EXAMPLES)]
 pub struct TagArgs {
     /// Positional arguments: `<name> [<commit>]` when creating a tag,
-    /// `<pattern>...` when listing tags (union of matches), or `<name>` when
-    /// deleting or verifying.
+    /// `<pattern>...` when listing tags (union of matches), `<name>...` when
+    /// deleting tags (zero or more), or `<name>` when verifying.
     #[clap(value_name = "ARGS")]
     pub args: Vec<String>,
 
@@ -54,7 +54,7 @@ pub struct TagArgs {
     #[clap(short, long, group = "action", action = clap::ArgAction::Count)]
     pub list: u8,
 
-    /// Delete a tag
+    /// Delete zero or more tags
     #[clap(short, long, group = "action")]
     pub delete: bool,
 
@@ -310,6 +310,12 @@ fn rewrite_tag_n_lines_tokens(tokens: &[std::ffi::OsString], out: &mut Vec<std::
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DeletedTagEntry {
+    pub name: String,
+    pub hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "action")]
 pub enum TagOutput {
     #[serde(rename = "list")]
@@ -322,7 +328,13 @@ pub enum TagOutput {
         message: Option<String>,
     },
     #[serde(rename = "delete")]
-    Delete { name: String, hash: Option<String> },
+    Delete {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hash: Option<Option<String>>,
+        tags: Vec<DeletedTagEntry>,
+    },
     #[serde(rename = "verify")]
     Verify { name: String, good: bool },
 }
@@ -347,8 +359,37 @@ pub async fn execute(args: TagArgs) {
 /// errors and exiting. Lists, creates, or deletes tags depending on the
 /// provided arguments.
 pub async fn execute_safe(args: TagArgs, output: &OutputConfig) -> CliResult<()> {
-    let result = run_tag(&args).await.map_err(CliError::from)?;
-    render_tag_output(&result, output, args.column.as_deref())
+    match run_tag(&args).await {
+        Ok(result) => render_tag_output(&result, output, args.column.as_deref()),
+        Err(TagError::DeleteBatchFailure {
+            deleted,
+            not_found,
+            duplicates,
+        }) => {
+            if !output.is_json() {
+                if !output.quiet {
+                    for entry in &deleted {
+                        print_deleted_tag_line(entry);
+                    }
+                }
+                if !duplicates.is_empty() {
+                    for missing in &not_found {
+                        eprintln!("error: tag '{missing}' not found.");
+                    }
+                } else if not_found.len() > 1 {
+                    for missing in &not_found[..not_found.len() - 1] {
+                        eprintln!("error: tag '{missing}' not found.");
+                    }
+                }
+            }
+            Err(delete_batch_failure_cli_error(
+                &deleted,
+                &not_found,
+                &duplicates,
+            ))
+        }
+        Err(err) => Err(CliError::from(err)),
+    }
 }
 
 pub(crate) fn validate_cli_args(args: &TagArgs) -> CliResult<()> {
@@ -449,14 +490,14 @@ fn validate_sort_key(key: &str) -> Result<(), TagError> {
 
 /// Census predicate: verify and list forms must be `MutationClass::ReadOnly`.
 pub(crate) fn tag_is_read_only_query(args: &TagArgs) -> bool {
-    args.verify || tag_is_list_mode(args)
+    args.verify || tag_is_list_mode(args) || (args.delete && args.args.is_empty())
 }
 
 /// The message-source options `-m`/`--message` and `-F`/`--file` only make
 /// sense when creating a tag. Reject them when combined with list-mode,
-/// delete, verify, or any list filter (including `--no-column`) so an invalid
-/// invocation is a usage error rather than silently ignoring the message (or
-/// performing a delete).
+/// delete, verify, or any explicit list filter so an invalid invocation is a
+/// usage error rather than silently ignoring the message (or performing a
+/// delete).
 fn validate_message_source_create_only(args: &TagArgs) -> Result<(), TagError> {
     // `-e`/`--edit` and `-a`/`--annotate` are annotated-tag creation modes, so
     // they are create-only options just like `-m`/`-F`.
@@ -464,7 +505,7 @@ fn validate_message_source_create_only(args: &TagArgs) -> Result<(), TagError> {
         return Ok(());
     }
     // `name.is_none()` is intentionally absent: bare `tag -m` must stay a
-    // missing-name error. `--no-column` is a list flag via `tag_requests_list`.
+    // missing-name error.
     let non_create = args.delete || args.verify || tag_requests_list(args);
     if non_create {
         return Err(TagError::MessageOptionRequiresCreate(
@@ -554,6 +595,13 @@ enum TagError {
         name: String,
         #[source]
         source: anyhow::Error,
+    },
+
+    #[error("failed to delete one or more tags")]
+    DeleteBatchFailure {
+        deleted: Vec<DeletedTagEntry>,
+        not_found: Vec<String>,
+        duplicates: Vec<String>,
     },
 
     #[error("failed to load tag '{name}': {source}")]
@@ -712,6 +760,11 @@ impl From<TagError> for CliError {
             TagError::DeleteFailed { .. } => {
                 CliError::fatal(message).with_stable_code(StableErrorCode::IoWriteFailed)
             }
+            TagError::DeleteBatchFailure {
+                deleted,
+                not_found,
+                duplicates,
+            } => delete_batch_failure_cli_error(&deleted, &not_found, &duplicates),
             TagError::LoadFailed { source, .. } => {
                 CliError::fatal(message).with_stable_code(classify_tag_load_error(&source))
             }
@@ -863,11 +916,15 @@ fn clean_tag_message(raw: &str) -> String {
 
 /// Validate positional argument counts across modes:
 /// - List mode accepts any number of pattern arguments (union semantics).
-/// - Delete (`-d`) and verify (`-v`) currently take a single tag name.
+/// - Delete (`-d`) accepts zero or more tag names.
+/// - Verify (`-v`) currently takes a single tag name.
 /// - Create mode accepts `<name>` and an optional `<commit>`; more than two
 ///   positional arguments fail with `too many arguments`.
 fn validate_target_create_only(args: &TagArgs) -> Result<(), TagError> {
-    if args.delete || args.verify {
+    if args.delete {
+        return Ok(());
+    }
+    if args.verify {
         if let Some(extra) = args.names().get(1) {
             return Err(TagError::TargetRequiresCreate(extra.clone()));
         }
@@ -887,9 +944,7 @@ fn validate_named_tag_action(args: &TagArgs) -> Result<(), TagError> {
         return Ok(());
     }
 
-    let message = if args.delete {
-        Some("tag name is required for --delete")
-    } else if args.message.is_some() || args.file.is_some() {
+    let message = if args.message.is_some() || args.file.is_some() {
         Some("tag name is required when using --message/--file")
     } else if args.edit {
         Some("tag name is required when using --edit")
@@ -1040,8 +1095,7 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
     }
 
     if args.delete {
-        let name = args.names().first().map(String::as_str).unwrap_or_default();
-        return run_delete_tag(name).await;
+        return run_delete_tags(args.names()).await;
     }
 
     let name = args.create_name().unwrap_or_default();
@@ -1192,11 +1246,9 @@ fn render_tag_output(
                 short_display_hash(hash)
             );
         }
-        TagOutput::Delete { name, hash } => {
-            if let Some(hash) = hash {
-                println!("Deleted tag '{name}' (was {})", short_display_hash(hash));
-            } else {
-                println!("Deleted tag '{name}'");
+        TagOutput::Delete { tags, .. } => {
+            for entry in tags {
+                print_deleted_tag_line(entry);
             }
         }
         TagOutput::Verify { name, good } => {
@@ -1216,6 +1268,56 @@ pub async fn render_tags(show_lines: usize) -> Result<String, anyhow::Error> {
     Ok(format_tag_entries(&tags))
 }
 
+fn print_deleted_tag_line(entry: &DeletedTagEntry) {
+    if let Some(hash) = &entry.hash {
+        println!(
+            "Deleted tag '{}' (was {})",
+            entry.name,
+            short_display_hash(hash)
+        );
+    } else {
+        println!("Deleted tag '{}'", entry.name);
+    }
+}
+
+fn delete_batch_failure_cli_error(
+    deleted: &[DeletedTagEntry],
+    not_found: &[String],
+    duplicates: &[String],
+) -> CliError {
+    let deleted_json =
+        serde_json::to_value(deleted).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+    let not_found_json = serde_json::Value::Array(
+        not_found
+            .iter()
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect(),
+    );
+    let duplicates_json = serde_json::Value::Array(
+        duplicates
+            .iter()
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect(),
+    );
+    let base = if let Some(first_dup) = duplicates.first() {
+        CliError::failure(format!(
+            "could not delete references: multiple updates for ref 'refs/tags/{first_dup}' not allowed"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(1)
+    } else {
+        let last_missing = not_found.last().map(String::as_str).unwrap_or_default();
+        CliError::failure(format!("tag '{last_missing}' not found."))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_exit_code(1)
+    };
+    base.with_detail("deleted", deleted_json)
+        .with_detail("not_found", not_found_json)
+        .with_detail("duplicates", duplicates_json)
+}
+
 #[cfg(test)]
 async fn delete_tag(tag_name: &str) {
     if let Err(err) = delete_tag_safe(tag_name, &OutputConfig::default()).await {
@@ -1225,7 +1327,9 @@ async fn delete_tag(tag_name: &str) {
 
 #[cfg(test)]
 async fn delete_tag_safe(tag_name: &str, output: &OutputConfig) -> CliResult<()> {
-    let result = run_delete_tag(tag_name).await.map_err(CliError::from)?;
+    let result = run_delete_tags(&[tag_name.to_string()])
+        .await
+        .map_err(CliError::from)?;
     render_tag_output(&result, output, None)?;
     Ok(())
 }
@@ -1252,17 +1356,83 @@ async fn run_create_tag(
     })
 }
 
-async fn run_delete_tag(tag_name: &str) -> Result<TagOutput, TagError> {
-    let snapshot = resolve_tag_ref_for_delete(tag_name).await?;
-    tag::delete(tag_name)
-        .await
-        .map_err(|source| TagError::DeleteFailed {
-            name: tag_name.to_string(),
-            source,
-        })?;
+async fn run_delete_tags(names: &[String]) -> Result<TagOutput, TagError> {
+    if names.is_empty() {
+        return Ok(TagOutput::Delete {
+            name: None,
+            hash: None,
+            tags: Vec::new(),
+        });
+    }
+
+    // Phase 1: read-only lookup for every requested name in CLI order.
+    let mut found: Vec<DeletedTagEntry> = Vec::new();
+    let mut seen_found: HashSet<String> = HashSet::new();
+    let mut not_found: Vec<String> = Vec::new();
+    let mut duplicates: Vec<String> = Vec::new();
+
+    for name in names {
+        match tag::find_tag_ref(name).await {
+            Ok(Some(reference)) => {
+                if !seen_found.insert(name.clone()) {
+                    duplicates.push(name.clone());
+                } else {
+                    found.push(DeletedTagEntry {
+                        name: name.clone(),
+                        hash: reference.target,
+                    });
+                }
+            }
+            Ok(None) => {
+                not_found.push(name.clone());
+            }
+            Err(source) => {
+                return Err(TagError::LoadFailed {
+                    name: name.clone(),
+                    source: source.into(),
+                });
+            }
+        }
+    }
+
+    // Phase 2: duplicate existing tag names reject the entire batch with zero writes.
+    if !duplicates.is_empty() {
+        return Err(TagError::DeleteBatchFailure {
+            deleted: Vec::new(),
+            not_found,
+            duplicates,
+        });
+    }
+
+    // Phase 3: delete all found tags in a single atomic batch.
+    if !found.is_empty() {
+        let found_names: Vec<String> = found.iter().map(|entry| entry.name.clone()).collect();
+        tag::delete_many(&found_names)
+            .await
+            .map_err(|source| TagError::DeleteFailed {
+                name: found_names.join(", "),
+                source,
+            })?;
+    }
+
+    // Phase 4: if any names were missing, report the deleted tags and P-type error.
+    if !not_found.is_empty() {
+        return Err(TagError::DeleteBatchFailure {
+            deleted: found,
+            not_found,
+            duplicates,
+        });
+    }
+
+    let (name, hash) = if found.len() == 1 {
+        (Some(found[0].name.clone()), Some(found[0].hash.clone()))
+    } else {
+        (None, None)
+    };
     Ok(TagOutput::Delete {
-        name: tag_name.to_string(),
-        hash: snapshot.target,
+        name,
+        hash,
+        tags: found,
     })
 }
 
@@ -1906,17 +2076,6 @@ fn format_tag_entries(tags: &[TagListEntry]) -> String {
     output
 }
 
-async fn resolve_tag_ref_for_delete(tag_name: &str) -> Result<tag::TagReference, TagError> {
-    match tag::find_tag_ref(tag_name).await {
-        Ok(Some(reference)) => Ok(reference),
-        Ok(None) => Err(TagError::NotFound(tag_name.to_string())),
-        Err(source) => Err(TagError::LoadFailed {
-            name: tag_name.to_string(),
-            source: source.into(),
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2179,7 +2338,8 @@ mod tests {
     }
 
     /// G50: every tag action flag shares list/verify classification with `run_tag`.
-    /// `--no-column <pattern>` must be list mode (the old `column.is_some()` gap).
+    /// Under TG-05 (ADR-TG-04), `--sort`, `--column`, and `--no-column` do not
+    /// imply list mode when a positional argument is provided.
     #[test]
     fn tag_read_only_classification_table() {
         // (argv, list_mode, read_only)
@@ -2204,6 +2364,7 @@ mod tests {
             (&["tag", "-v", "v1.0"], false, true),
             (&["tag", "v1.0"], false, false),
             (&["tag", "-d", "v1.0"], false, false),
+            (&["tag", "-d"], false, true),
             (&["tag", "-f", "v1.0"], false, false),
             (&["tag", "-m", "msg", "v1.0"], false, false),
             (&["tag", "-a", "-m", "msg", "v1.0"], false, false),
@@ -2226,8 +2387,8 @@ mod tests {
             );
             assert_eq!(
                 tag_is_read_only_query(&args),
-                args.verify || tag_is_list_mode(&args),
-                "read-only is verify or list for {argv:?}"
+                args.verify || tag_is_list_mode(&args) || (args.delete && args.args.is_empty()),
+                "read-only is verify, list, or zero-arg delete for {argv:?}"
             );
         }
     }

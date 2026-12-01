@@ -76,6 +76,7 @@ const COMMANDS: &[&str] = &[
     "checkout",
     "tag",
     "merge",
+    "fmt-merge-msg",
     "mergetool",
     "rebase",
     "reset",

@@ -8,8 +8,8 @@
 libra reset [<target>] [--soft | --mixed | --hard | --merge | --keep]
 libra reset -p/--patch [<tree-ish>] [--] [<pathspec>...]
 libra reset <pathspec>...
-libra reset [<target>] [--] <pathspec>...
-libra reset [<target>] --pathspec-from-file=<file> [--pathspec-file-nul]
+libra reset [<tree-ish>] [--] <pathspec>...
+libra reset [<tree-ish>] --pathspec-from-file=<file> [--pathspec-file-nul]
 libra reset --recover --list
 libra reset --recover <uuid> [--confirm <path>]
 ```
@@ -26,7 +26,7 @@ libra reset --recover <uuid> [--confirm <path>]
 
 两个保留模式都会先完整预检，并按不跟随符号链接的方式快照原始 index 字节及受影响工作树条目（含冲突文件的普通文件/可执行位/符号链接/缺失状态）；工作树写入或最终 ref 更新失败时精确恢复，避免部分 reset。工作树遍历绝不跟随 symlink ancestor（包括被 ignore 的 symlink）；不安全写入会失败并 rollback，不会触碰链接目标。逃出工作树或指向 `.libra` 元数据的损坏 index/tree 路径也会被拒绝。
 
-提供 pathspec 时，命令执行有针对性的 mixed reset：只将命名文件在索引中重置为匹配目标提交，不移动 HEAD。这是取消暂存特定文件的主要方式。与 Git 一样，如果第一个裸位置参数是已知路径且不是 revision，`libra reset src/lib.rs` 会按 `HEAD` 目标的 pathspec reset 处理，等价于 `libra reset HEAD -- src/lib.rs`。如果同一个 token 既是 revision 又是文件名，reset 会拒绝猜测并报歧义；要把它作为目标 revision，请使用 `libra reset <revision> -- <file>`，要把它作为路径，请使用 `libra reset -- <file>`。Pathspec 与 `--soft`、`--hard`、`--merge`、`--keep` 不兼容。当 pathspec reset 从目标提交恢复符号链接时，索引条目会保留 mode `120000`，blob 仍是链接目标字节。普通名称匹配同名条目及其下所有路径（`.` 为当前目录，子目录内相对路径按当前目录解析）；通配符或 `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)` 规格经共享 pathspec 引擎展开（`--literal-pathspecs` 会将其转为字面）。对目标与当前索引（含全部 stage 0–3）中选中的每个路径，其全部冲突阶段都会被目标条目替换，目标没有的路径从索引删除，与 Git 相同；文件与目录互换时会清理冲突的 stage-0 祖先或后代条目，同时保留未选中路径的 stage 1–3 冲突阶段。
+提供 pathspec 时，命令执行有针对性的 mixed reset：只将命名文件在索引中重置为匹配目标 tree-ish（提交、注释标签或树对象如 `HEAD^{tree}`），不移动 HEAD；整树 reset 仍只接受提交目标。这是取消暂存特定文件的主要方式。与 Git 一样，如果第一个裸位置参数是已知路径且不是 revision，`libra reset src/lib.rs` 会按 `HEAD` 目标的 pathspec reset 处理，等价于 `libra reset HEAD -- src/lib.rs`。如果同一个 token 既是 revision 又是文件名（包括未写 `--` 且其后还有 pathspec 时，tree-ish 与工作树文件同名），reset 会拒绝猜测并报歧义（`LBR-CLI-002`，退出码 129）；要把它作为目标 revision，请使用 `libra reset <revision> -- <file>`，要把它作为路径，请使用 `libra reset -- <file>`。Pathspec 与 `--soft`、`--hard`、`--merge`、`--keep` 不兼容。当 pathspec reset 从目标提交或树恢复符号链接时，索引条目会保留 mode `120000`，blob 仍是链接目标字节。普通名称匹配同名条目及其下所有路径（`.` 为当前目录，子目录内相对路径按当前目录解析）；通配符或 `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)` 规格经共享 pathspec 引擎展开（`--literal-pathspecs` 会将其转为字面）。对目标与当前索引（含全部 stage 0–3）中选中的每个路径，其全部冲突阶段都会被目标条目替换，目标没有的路径从索引删除，与 Git 相同；文件与目录互换时会清理冲突的 stage-0 祖先或后代条目，同时保留未选中路径的 stage 1–3 冲突阶段。
 
 ### 未出生 HEAD（Unborn HEAD）
 
@@ -150,13 +150,13 @@ libra reset -p                        # 交互式逐个选择 hunk 撤销暂存
 
 ## 人类可读输出
 
-完整 reset（无 pathspec）：
+`--mixed` 或 `--soft` 成功时不输出任何内容（与 Git 一致；无差异的 `--mixed` 静默，有差异的路径清单另行追踪）。仅 `--hard`（以及保持现状的 `--merge`/`--keep`）打印 `HEAD is now at <short> [<subject>]`：
 
 ```text
 HEAD is now at abc1234 Initial commit
 ```
 
-Pathspec reset（取消暂存特定文件）：
+Pathspec reset（取消暂存特定文件且至少有一个路径变化时）：
 
 ```text
 Unstaged changes after reset:
@@ -173,6 +173,7 @@ M	path/to/file
   "command": "reset",
   "data": {
     "mode": "hard",
+    "target_kind": "commit",
     "commit": "abc123def456789012345678901234567890abcd",
     "short_commit": "abc123d",
     "subject": "Initial commit",
@@ -192,6 +193,7 @@ Pathspec reset：
   "command": "reset",
   "data": {
     "mode": "mixed",
+    "target_kind": "commit",
     "commit": "abc123def456789012345678901234567890abcd",
     "short_commit": "abc123d",
     "subject": "Initial commit",
@@ -205,11 +207,12 @@ Pathspec reset：
 
 ### Schema 说明
 
+- `target_kind` 取值 `"commit"` 或 `"tree"`。当 pathspec reset 解析到非提交的 tree-ish 目标（例如 `HEAD^{tree}`）时，`target_kind` 为 `"tree"`，`commit` 与 `short_commit` 为 tree OID 及其缩写，`subject` 为空串，`previous_commit` 为 `null`。
 - 当 `pathspecs` 非空时，命令只对指定路径执行 mixed reset，不移动 HEAD。
 - `previous_commit` 对 pathspec-only reset 为 `null`（HEAD 不移动）。
 - `files_restored` 统计由 `--hard`、`--merge` 或 `--keep` 重写/移除的已跟踪文件；same-target clean reset 可报告 `0`。
 - `files_unstaged` 统计 mixed/pathspec reset 期间索引条目被重置的文件数。
-- `subject` 是目标提交消息的第一行。
+- `subject` 是目标提交消息的第一行（tree 目标为空串）。
 
 ## 设计理由
 

@@ -18,7 +18,7 @@ libra rev-parse [OPTIONS] [SPEC]...
 
 它还支持 `--show-toplevel`，用于打印工作树的绝对仓库根目录。在仓库内未提供 `<SPEC>` 且未指定查询模式或 `--default` 时，不输出任何内容并退出 `0`；提供多个 `<SPEC>` 时各自单独成行解析。输出过滤标志（`--flags`/`--no-flags`/`--revs-only`/`--no-revs`）则把每个参数分类为 flag、revision 或 path，并打印过滤后的子集。
 
-共享的严格对象 spec 解析器支持：`@` 作为 `HEAD`、完整 tag ref、`^N`/`~N`、`^{commit|tree|blob|tag|object}` 与递归 `^{}` peel、数字 reflog selector（`main@{1}`、`HEAD@{0}`，以及表示当前分支的 `@{1}`）、上游选择器（`@{upstream}` 与 `<branch>@{upstream}`）和 `<tree-ish>:<path>`。解析必须消费完整输入，非法后缀不会静默退化到另一个对象。reflog 日期 selector、`@{-N}`、`@{push}` 与相对 `./`/`../` tree path 仍不支持，并会明确失败。使用 `--verify` 或 `--short` 时，完整长度对象 ID 不检查对象是否已写入对象库（与 Git 一致）；如需证明对象存在，请使用 `<id>^{object}`。Git 的 `--all`、`--exclude`、`--exclude-hidden` 选项尚未支持，会被当作无法解析的修订拒绝（退出码 129），由 #947 跟踪。
+共享的严格对象 spec 解析器支持：`@` 作为 `HEAD`、完整 tag ref、`^N`/`~N`、`^{commit|tree|blob|tag|object}` 与递归 `^{}` peel、数字 reflog selector（`main@{1}`、`HEAD@{0}`，以及表示当前分支的 `@{1}`）、大小写不敏感的上游选择器（`@{upstream}`、`@{u}`、`@{UPSTREAM}`、`@{U}` 及显式 `<branch>@{upstream}`/`<branch>@{u}`；分离 HEAD 下隐式 `@{upstream}`/`@{u}` 报 `HEAD does not point to a branch` 并 fail-closed，而显式 `<branch>@{upstream}`/`<branch>@{u}` 仍按指定分支解析）和 `<tree-ish>:<path>`。解析必须消费完整输入，非法后缀不会静默退化到另一个对象。reflog 日期 selector、`@{-N}`、`@{push}` 与相对 `./`/`../` tree path 仍不支持，并会明确失败。使用 `--verify` 或 `--short` 时，完整长度对象 ID 不检查对象是否已写入对象库（与 Git 一致）；如需证明对象存在，请使用 `<id>^{object}`。Git 的 `--all`、`--exclude`、`--exclude-hidden` 选项尚未支持，会被当作无法解析的修订拒绝（退出码 129），由 #947 跟踪。
 
 rev-parse git-path queries resolve objects, hooks and index paths to the files Libra actually uses.
 

@@ -2511,3 +2511,530 @@ fn diff_files_shortstat_dirstat_and_no_patch() {
         );
     }
 }
+
+/// Helper: repository with tracked `tracked.txt` and `target`, both modified in worktree.
+fn repo_with_target_and_tracked_modified() -> TempDir {
+    let repo = TempDir::new().expect("tempdir");
+    init_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+    fs::write(repo.path().join("tracked.txt"), "tracked-v1\n").expect("write tracked.txt");
+    fs::write(repo.path().join("target"), "target-v1\n").expect("write target");
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt", "target"], repo.path()),
+        "add tracked.txt target",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], repo.path()),
+        "commit init",
+    );
+    fs::write(repo.path().join("tracked.txt"), "tracked-v2\n").expect("modify tracked.txt");
+    fs::write(repo.path().join("target"), "target-v2\n").expect("modify target");
+    repo
+}
+
+// ---------------------------------------------------------------------------
+// DFF-01 (#544): bare positional pathspec in `libra diff-files`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dff01_bare_path_limits_patch() {
+    let repo = repo_with_target_and_tracked_modified();
+    let with_dashdash = run_libra_command(&["diff-files", "-p", "--", "target"], repo.path());
+    assert_cli_success(&with_dashdash, "diff-files -p -- target");
+    let bare = run_libra_command(&["diff-files", "-p", "target"], repo.path());
+    assert_cli_success(&bare, "diff-files -p target");
+    assert!(bare.stderr.is_empty());
+    let bare_out = out_str(&bare);
+    assert_eq!(bare_out, out_str(&with_dashdash));
+    assert!(bare_out.contains("diff --git a/target b/target"));
+    assert!(!bare_out.contains("tracked.txt"));
+}
+
+#[test]
+fn dff01_bare_path_default_raw() {
+    let repo = repo_with_target_and_tracked_modified();
+    let with_dashdash = run_libra_command(&["diff-files", "--", "target"], repo.path());
+    assert_cli_success(&with_dashdash, "diff-files -- target");
+    let bare = run_libra_command(&["diff-files", "target"], repo.path());
+    assert_cli_success(&bare, "diff-files target");
+    assert!(bare.stderr.is_empty());
+    let bare_out = out_str(&bare);
+    assert_eq!(bare_out, out_str(&with_dashdash));
+    assert!(bare_out.contains("\ttarget\n"));
+    assert!(!bare_out.contains("tracked.txt"));
+}
+
+#[test]
+fn dff01_multiple_bare_paths_follow_git_order() {
+    let repo = repo_with_target_and_tracked_modified();
+    let out = run_libra_command(
+        &["diff-files", "--name-only", "tracked.txt", "target"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "diff-files --name-only tracked.txt target");
+    assert!(out.stderr.is_empty());
+    assert_eq!(out_str(&out), "target\ntracked.txt\n");
+}
+
+#[test]
+fn dff01_option_after_bare_path_matches_prefix() {
+    let repo = repo_with_target_and_tracked_modified();
+    let prefix = run_libra_command(&["diff-files", "-p", "target"], repo.path());
+    assert_cli_success(&prefix, "diff-files -p target");
+    let suffix = run_libra_command(&["diff-files", "target", "-p"], repo.path());
+    assert_cli_success(&suffix, "diff-files target -p");
+    assert!(suffix.stderr.is_empty());
+    assert_eq!(out_str(&suffix), out_str(&prefix));
+}
+
+#[test]
+fn dff01_unknown_option_still_rejected() {
+    let repo = repo_with_target_and_tracked_modified();
+    let out = run_libra_command(&["diff-files", "--definitely-unknown-opt"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn dff01_trailing_unknown_option_rejected() {
+    let repo = repo_with_target_and_tracked_modified();
+    let out = run_libra_command(&["diff-files", "target", "--unknown"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn dff01_json_bare_path_has_no_text_leak() {
+    let repo = repo_with_target_and_tracked_modified();
+    let out = run_libra_command(&["--json", "diff-files", "target"], repo.path());
+    assert_cli_success(&out, "--json diff-files target");
+    assert!(out.stderr.is_empty());
+    let stdout = out_str(&out);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout must be pure JSON with no text leak");
+    assert_eq!(parsed["ok"], serde_json::json!(true));
+    assert_eq!(parsed["command"], serde_json::json!("diff"));
+    let files = parsed["data"]["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"], serde_json::json!("target"));
+    assert!(!stdout.contains("diff --git a/tracked.txt"));
+}
+
+// ---------------------------------------------------------------------------
+// DFF-02 (#544): ordered output-mode selection and preserved raw+patch composition
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dff02_no_patch_synonym_stdout_matches_short_s() {
+    let repo = repo_with_target_and_tracked_modified();
+    let long = run_libra_command(&["diff-files", "--no-patch"], repo.path());
+    let short = run_libra_command(&["diff-files", "-s"], repo.path());
+    assert_cli_success(&long, "diff-files --no-patch");
+    assert_cli_success(&short, "diff-files -s");
+    assert_eq!(long.stdout, short.stdout);
+    assert!(long.stdout.is_empty());
+}
+
+#[test]
+fn dff02_no_patch_synonym_exit_matches_short_s() {
+    let repo = repo_with_target_and_tracked_modified();
+    let long = run_libra_command(&["diff-files", "--no-patch"], repo.path());
+    let short = run_libra_command(&["diff-files", "-s"], repo.path());
+    assert_eq!(long.status.code(), Some(0));
+    assert_eq!(long.status.code(), short.status.code());
+}
+
+#[test]
+fn dff02_no_patch_then_patch_shows_patch() {
+    let repo = repo_with_target_and_tracked_modified();
+    let patch_only = run_libra_command(&["diff-files", "--patch"], repo.path());
+    let ordered = run_libra_command(&["diff-files", "--no-patch", "--patch"], repo.path());
+    assert_cli_success(&patch_only, "diff-files --patch");
+    assert_cli_success(&ordered, "diff-files --no-patch --patch");
+    assert!(ordered.stderr.is_empty());
+    assert_eq!(out_str(&ordered), out_str(&patch_only));
+    assert!(out_str(&ordered).contains("diff --git a/target b/target"));
+}
+
+#[test]
+fn dff02_patch_then_no_patch_is_empty() {
+    let repo = repo_with_target_and_tracked_modified();
+    let out = run_libra_command(&["diff-files", "--patch", "--no-patch"], repo.path());
+    assert_cli_success(&out, "diff-files --patch --no-patch");
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn dff02_short_s_then_p_shows_patch() {
+    let repo = repo_with_target_and_tracked_modified();
+    let patch_only = run_libra_command(&["diff-files", "-p"], repo.path());
+    let ordered = run_libra_command(&["diff-files", "-s", "-p"], repo.path());
+    assert_cli_success(&patch_only, "diff-files -p");
+    assert_cli_success(&ordered, "diff-files -s -p");
+    assert!(ordered.stderr.is_empty());
+    assert_eq!(out_str(&ordered), out_str(&patch_only));
+}
+
+#[test]
+fn dff02_no_patch_then_raw_restores_raw() {
+    let repo = repo_with_target_and_tracked_modified();
+    let raw_only = run_libra_command(&["diff-files", "--raw"], repo.path());
+    let ordered = run_libra_command(&["diff-files", "--no-patch", "--raw"], repo.path());
+    assert_cli_success(&raw_only, "diff-files --raw");
+    assert_cli_success(&ordered, "diff-files --no-patch --raw");
+    assert!(ordered.stderr.is_empty());
+    assert_eq!(out_str(&ordered), out_str(&raw_only));
+    assert!(out_str(&ordered).starts_with(":100644 100644 "));
+}
+
+#[test]
+fn dff02_raw_then_no_patch_is_empty() {
+    let repo = repo_with_target_and_tracked_modified();
+    let out = run_libra_command(&["diff-files", "--raw", "--no-patch"], repo.path());
+    assert_cli_success(&out, "diff-files --raw --no-patch");
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn dff02_raw_s_p_ends_patch() {
+    let repo = repo_with_target_and_tracked_modified();
+    let patch_only = run_libra_command(&["diff-files", "-p"], repo.path());
+    let out = run_libra_command(&["diff-files", "--raw", "-s", "-p"], repo.path());
+    assert_cli_success(&patch_only, "diff-files -p");
+    assert_cli_success(&out, "diff-files --raw -s -p");
+    assert!(out.stderr.is_empty());
+    assert_eq!(out_str(&out), out_str(&patch_only));
+    assert!(!out_str(&out).starts_with(':'));
+}
+
+#[test]
+fn dff02_s_p_raw_preserves_composition() {
+    let repo = repo_with_target_and_tracked_modified();
+    let expected = run_libra_command(&["diff-files", "-p", "--raw"], repo.path());
+    let out = run_libra_command(&["diff-files", "-s", "-p", "--raw"], repo.path());
+    assert_cli_success(&expected, "diff-files -p --raw");
+    assert_cli_success(&out, "diff-files -s -p --raw");
+    assert!(out.stderr.is_empty());
+    let text = out_str(&out);
+    assert_eq!(text, out_str(&expected));
+    assert!(text.starts_with(":100644 100644 "));
+    assert!(text.contains("\n\ndiff --git "));
+}
+
+#[test]
+fn dff02_patch_raw_preserves_composition() {
+    let repo = repo_with_target_and_tracked_modified();
+    let raw_only = run_libra_command(&["diff-files", "--raw"], repo.path());
+    let patch_only = run_libra_command(&["diff-files", "-p"], repo.path());
+    let combined = run_libra_command(&["diff-files", "-p", "--raw"], repo.path());
+    assert_cli_success(&raw_only, "diff-files --raw");
+    assert_cli_success(&patch_only, "diff-files -p");
+    assert_cli_success(&combined, "diff-files -p --raw");
+    assert!(combined.stderr.is_empty());
+    let expected = format!("{}\n{}", out_str(&raw_only), out_str(&patch_only));
+    assert_eq!(out_str(&combined), expected);
+}
+
+#[test]
+fn dff02_raw_patch_preserves_composition() {
+    let repo = repo_with_target_and_tracked_modified();
+    let p_raw = run_libra_command(&["diff-files", "-p", "--raw"], repo.path());
+    let raw_p = run_libra_command(&["diff-files", "--raw", "-p"], repo.path());
+    assert_cli_success(&p_raw, "diff-files -p --raw");
+    assert_cli_success(&raw_p, "diff-files --raw -p");
+    assert!(raw_p.stderr.is_empty());
+    assert_eq!(out_str(&raw_p), out_str(&p_raw));
+}
+
+/// Note (ER-03): `DIFF-04` already delivered `--patch-with-raw` on `main`
+/// before DFF-02 executed. Per ADR-DFF-03, this test verifies the accepted
+/// `--patch-with-raw` contract and its `--no-patch` last-flag-wins ordering.
+#[test]
+fn dff02_patch_with_raw_rejected_until_dff04() {
+    let repo = repo_with_target_and_tracked_modified();
+    let combined = run_libra_command(
+        &["diff-files", "--no-patch", "--patch-with-raw"],
+        repo.path(),
+    );
+    assert_cli_success(&combined, "diff-files --no-patch --patch-with-raw");
+    let text = out_str(&combined);
+    assert!(text.starts_with(":100644 100644 "));
+    assert!(text.contains("\n\ndiff --git "));
+
+    let suppressed = run_libra_command(
+        &["diff-files", "--patch-with-raw", "--no-patch"],
+        repo.path(),
+    );
+    assert_cli_success(&suppressed, "diff-files --patch-with-raw --no-patch");
+    assert!(suppressed.stdout.is_empty());
+}
+
+#[test]
+fn dff02_json_schema_unchanged() {
+    let repo = repo_with_target_and_tracked_modified();
+    let baseline = run_libra_command(&["--json", "diff-files"], repo.path());
+    let ordered = run_libra_command(
+        &["--json", "diff-files", "--no-patch", "--raw"],
+        repo.path(),
+    );
+    assert_cli_success(&baseline, "--json diff-files");
+    assert_cli_success(&ordered, "--json diff-files --no-patch --raw");
+    let base_v: serde_json::Value = serde_json::from_str(&out_str(&baseline)).expect("base json");
+    let ord_v: serde_json::Value = serde_json::from_str(&out_str(&ordered)).expect("ordered json");
+    let base_keys: std::collections::BTreeSet<&String> = base_v["data"]
+        .as_object()
+        .expect("base data object")
+        .keys()
+        .collect();
+    let ord_keys: std::collections::BTreeSet<&String> = ord_v["data"]
+        .as_object()
+        .expect("ord data object")
+        .keys()
+        .collect();
+    assert_eq!(ord_keys, base_keys);
+    assert_eq!(ord_v["data"]["files_changed"], serde_json::json!(2));
+}
+
+#[test]
+fn dff02_json_no_text_leak() {
+    let repo = repo_with_target_and_tracked_modified();
+    let out = run_libra_command(&["--json", "diff-files", "-s", "-p", "--raw"], repo.path());
+    assert_cli_success(&out, "--json diff-files -s -p --raw");
+    assert!(out.stderr.is_empty());
+    let stdout = out_str(&out);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout must be pure JSON without raw/patch text");
+    assert_eq!(parsed["ok"], serde_json::json!(true));
+    assert!(!stdout.starts_with(':'));
+}
+
+#[test]
+fn dff02_name_only_no_patch_baseline() {
+    let repo = repo_with_target_and_tracked_modified();
+    let base = run_libra_command(&["diff-files", "--name-only"], repo.path());
+    let with_s = run_libra_command(&["diff-files", "--name-only", "--no-patch"], repo.path());
+    assert_cli_success(&base, "diff-files --name-only");
+    assert_cli_success(&with_s, "diff-files --name-only --no-patch");
+    assert_eq!(out_str(&with_s), out_str(&base));
+    assert_eq!(out_str(&with_s), "target\ntracked.txt\n");
+}
+
+#[test]
+fn dff02_name_status_patch_raw_baseline() {
+    let repo = repo_with_target_and_tracked_modified();
+    let base = run_libra_command(&["diff-files", "--name-status"], repo.path());
+    let combo = run_libra_command(&["diff-files", "--name-status", "-p", "--raw"], repo.path());
+    assert_cli_success(&base, "diff-files --name-status");
+    assert_cli_success(&combo, "diff-files --name-status -p --raw");
+    assert_eq!(out_str(&combo), out_str(&base));
+    assert_eq!(out_str(&combo), "M\ttarget\nM\ttracked.txt\n");
+}
+
+// ---------------------------------------------------------------------------
+// DIFF-05C (#806): `--patch-with-stat`, repeated `--raw`, and `--no-patch`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn diff_files_patch_with_stat_repeated_raw_and_no_patch() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn run_git(repo: &std::path::Path, args: &[&str]) -> Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    }
+
+    fn write_fixture_f05_committed(root: &std::path::Path) {
+        fs::create_dir_all(root.join("d/e")).expect("create d/e");
+        fs::write(root.join("a.txt"), "1\n2\n").expect("write a.txt");
+        fs::write(root.join("d/b.txt"), "x\n").expect("write d/b.txt");
+        fs::write(root.join("d/e/c.txt"), "c\n").expect("write d/e/c.txt");
+        fs::write(root.join("x.sh"), "echo x\n").expect("write x.sh");
+        #[cfg(unix)]
+        fs::set_permissions(root.join("x.sh"), fs::Permissions::from_mode(0o644))
+            .expect("chmod 644 x.sh");
+    }
+
+    fn apply_fixture_f05_worktree(root: &std::path::Path) {
+        fs::write(root.join("a.txt"), "1\n3\n").expect("modify a.txt");
+        fs::remove_file(root.join("d/b.txt")).expect("delete d/b.txt");
+        fs::write(root.join("d/e/c.txt"), "C\n").expect("modify d/e/c.txt");
+        #[cfg(unix)]
+        fs::set_permissions(root.join("x.sh"), fs::Permissions::from_mode(0o755))
+            .expect("chmod 755 x.sh");
+    }
+
+    fn normalize_patch_with_stat(output: &str) -> (Vec<String>, String) {
+        let (stat_part, patch_part) = output
+            .split_once("\n\ndiff --git ")
+            .expect("expected stat section separated by blank line before patch");
+        let stat_lines = stat_part
+            .lines()
+            .map(|line| {
+                if let Some((lhs, rhs)) = line.split_once('|') {
+                    format!("{} |{rhs}", lhs.trim_end())
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        (stat_lines, format!("diff --git {patch_part}"))
+    }
+
+    let libra_repo = TempDir::new().expect("libra repo");
+    init_repo_via_cli(libra_repo.path());
+    configure_identity_via_cli(libra_repo.path());
+    write_fixture_f05_committed(libra_repo.path());
+    assert_cli_success(
+        &run_libra_command(
+            &["add", "a.txt", "d/b.txt", "d/e/c.txt", "x.sh"],
+            libra_repo.path(),
+        ),
+        "libra add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], libra_repo.path()),
+        "libra commit init",
+    );
+    apply_fixture_f05_worktree(libra_repo.path());
+
+    let git_repo = TempDir::new().expect("git repo");
+    assert!(run_git(git_repo.path(), &["init", "-q"]).status.success());
+    assert!(
+        run_git(git_repo.path(), &["config", "user.name", "Test User"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(
+            git_repo.path(),
+            &["config", "user.email", "test@example.com"]
+        )
+        .status
+        .success()
+    );
+    write_fixture_f05_committed(git_repo.path());
+    assert!(
+        run_git(
+            git_repo.path(),
+            &["add", "a.txt", "d/b.txt", "d/e/c.txt", "x.sh"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_git(git_repo.path(), &["commit", "-q", "-m", "init"])
+            .status
+            .success()
+    );
+    apply_fixture_f05_worktree(git_repo.path());
+
+    // AC1: `--patch-with-stat` emits diffstat + blank line + unified patch matching Git.
+    let g_ac1 = run_git(git_repo.path(), &["diff-files", "--patch-with-stat"]);
+    assert!(g_ac1.status.success());
+    let l_ac1 = run_libra_command(&["diff-files", "--patch-with-stat"], libra_repo.path());
+    assert_cli_success(&l_ac1, "AC1 --patch-with-stat");
+    assert!(l_ac1.stderr.is_empty());
+    let (l_stat, l_patch) = normalize_patch_with_stat(&out_str(&l_ac1));
+    let (g_stat, g_patch) = normalize_patch_with_stat(&out_str(&g_ac1));
+    assert_eq!(l_stat, g_stat, "AC1 stat section mismatch vs git");
+    assert_eq!(l_patch, g_patch, "AC1 patch section mismatch vs git");
+
+    // AC2: `--patch-with-stat --no-patch` outputs empty stdout/stderr.
+    let g_ac2 = run_git(
+        git_repo.path(),
+        &["diff-files", "--patch-with-stat", "--no-patch"],
+    );
+    assert!(g_ac2.status.success());
+    assert!(g_ac2.stdout.is_empty());
+    let l_ac2 = run_libra_command(
+        &["diff-files", "--patch-with-stat", "--no-patch"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_ac2, "AC2 --patch-with-stat --no-patch");
+    assert!(l_ac2.stdout.is_empty());
+    assert!(l_ac2.stderr.is_empty());
+
+    // AC3: `--no-patch --patch-with-stat` emits diffstat + blank line + unified patch.
+    let g_ac3 = run_git(
+        git_repo.path(),
+        &["diff-files", "--no-patch", "--patch-with-stat"],
+    );
+    assert!(g_ac3.status.success());
+    let l_ac3 = run_libra_command(
+        &["diff-files", "--no-patch", "--patch-with-stat"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_ac3, "AC3 --no-patch --patch-with-stat");
+    assert!(l_ac3.stderr.is_empty());
+    assert_eq!(out_str(&l_ac3), out_str(&l_ac1));
+    assert_eq!(
+        normalize_patch_with_stat(&out_str(&l_ac3)),
+        normalize_patch_with_stat(&out_str(&g_ac3)),
+    );
+
+    // AC4: `--raw --raw` succeeds without conflict and matches `--raw` and Git verbatim.
+    let l_raw = run_libra_command(&["diff-files", "--raw"], libra_repo.path());
+    assert_cli_success(&l_raw, "libra diff-files --raw");
+    let g_ac4 = run_git(git_repo.path(), &["diff-files", "--raw", "--raw"]);
+    assert!(g_ac4.status.success());
+    let l_ac4 = run_libra_command(&["diff-files", "--raw", "--raw"], libra_repo.path());
+    assert_cli_success(&l_ac4, "AC4 --raw --raw");
+    assert!(l_ac4.stderr.is_empty());
+    assert_eq!(out_str(&l_ac4), out_str(&l_raw));
+    assert_eq!(out_str(&l_ac4), out_str(&g_ac4));
+
+    // AC5: `--no-patch --raw` emits raw records matching Git verbatim.
+    let g_ac5 = run_git(git_repo.path(), &["diff-files", "--no-patch", "--raw"]);
+    assert!(g_ac5.status.success());
+    let l_ac5 = run_libra_command(&["diff-files", "--no-patch", "--raw"], libra_repo.path());
+    assert_cli_success(&l_ac5, "AC5 --no-patch --raw");
+    assert!(l_ac5.stderr.is_empty());
+    assert_eq!(out_str(&l_ac5), out_str(&g_ac5));
+
+    // AC6: `--raw --no-patch` outputs empty stdout/stderr.
+    let g_ac6 = run_git(git_repo.path(), &["diff-files", "--raw", "--no-patch"]);
+    assert!(g_ac6.status.success());
+    assert!(g_ac6.stdout.is_empty());
+    let l_ac6 = run_libra_command(&["diff-files", "--raw", "--no-patch"], libra_repo.path());
+    assert_cli_success(&l_ac6, "AC6 --raw --no-patch");
+    assert!(l_ac6.stdout.is_empty());
+    assert!(l_ac6.stderr.is_empty());
+
+    // AC7: `--raw --raw --no-patch` outputs empty stdout/stderr (last `--no-patch` wins).
+    let g_ac7 = run_git(
+        git_repo.path(),
+        &["diff-files", "--raw", "--raw", "--no-patch"],
+    );
+    assert!(g_ac7.status.success());
+    assert!(g_ac7.stdout.is_empty());
+    let l_ac7 = run_libra_command(
+        &["diff-files", "--raw", "--raw", "--no-patch"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_ac7, "AC7 --raw --raw --no-patch");
+    assert!(l_ac7.stdout.is_empty());
+    assert!(l_ac7.stderr.is_empty());
+
+    // AC8: `--raw --no-patch --raw` re-enables raw output matching Git verbatim.
+    let g_ac8 = run_git(
+        git_repo.path(),
+        &["diff-files", "--raw", "--no-patch", "--raw"],
+    );
+    assert!(g_ac8.status.success());
+    let l_ac8 = run_libra_command(
+        &["diff-files", "--raw", "--no-patch", "--raw"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_ac8, "AC8 --raw --no-patch --raw");
+    assert!(l_ac8.stderr.is_empty());
+    assert_eq!(out_str(&l_ac8), out_str(&g_ac8));
+}

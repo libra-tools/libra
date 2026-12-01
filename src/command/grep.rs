@@ -12,7 +12,6 @@ use std::{
 };
 
 use clap::Parser;
-use colored::Colorize;
 use flate2::read::ZlibDecoder;
 use git_internal::internal::index::Index;
 use ignore::{
@@ -28,10 +27,14 @@ use crate::{
     utils::{
         attributes::AttributeState,
         error::{CliError, CliResult, StableErrorCode},
+        git_color::{
+            GIT_COLOR_CYAN, GIT_COLOR_GREEN, GIT_COLOR_MAGENTA, GIT_COLOR_RED_BOLD,
+            GIT_COLOR_RESET, GitColorWhen, parse_git_color, parse_git_color_when,
+        },
         grep_pattern::{
             GrepMatcher, GrepPatternType, compile_grep_patterns_with_options, resolve_pattern_type,
         },
-        output::{OutputConfig, emit_json_data, record_warning},
+        output::{ColorChoice, OutputConfig, emit_json_data, record_warning},
         pager::Pager,
         path,
         pathspec::{PathspecDepthRoot, PathspecError, PathspecSet},
@@ -825,11 +828,14 @@ pub(crate) async fn execute_safe_with_resolution(
     }
 
     let dialect = resolve_grep_pattern_type(&args).await?;
+    let color_config = resolve_grep_color_config()
+        .await
+        .map_err(|error| error.with_exit_code(2))?;
     let result = run_grep(&args, resolution)
         .await
         .map_err(|error| error.with_exit_code(2))?;
     let has_selected_results = has_selected_results(&args, &result);
-    render_grep_output(&args, &result, output, dialect)?;
+    render_grep_output(&args, &result, output, dialect, &color_config)?;
 
     if has_selected_results {
         Ok(())
@@ -1815,16 +1821,34 @@ async fn resolve_grep_pattern_type(args: &GrepArgs) -> CliResult<GrepPatternType
             "grep.patternType",
         )
         .await
-        .ok()
-        .flatten();
-        let extended = crate::internal::config::read_cascaded_config_value_strict(
+        .map_err(|err| {
+            CliError::fatal(format!("failed to read config 'grep.patternType': {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let extended_raw = crate::internal::config::read_cascaded_config_value_strict(
             crate::internal::config::LocalIdentityTarget::CurrentRepo,
             "grep.extendedRegexp",
         )
         .await
-        .ok()
-        .flatten()
-        .and_then(|raw| crate::internal::config::parse_git_config_bool(&raw));
+        .map_err(|err| {
+            CliError::fatal(format!(
+                "failed to read config 'grep.extendedRegexp': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let extended = match extended_raw {
+            Some(raw) => {
+                let parsed =
+                    crate::internal::config::parse_git_config_bool(&raw).ok_or_else(|| {
+                        CliError::fatal(format!(
+                            "bad boolean config value '{raw}' for 'grep.extendedRegexp'"
+                        ))
+                        .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
         (pattern_type, extended)
     } else {
         (None, None)
@@ -3041,12 +3065,190 @@ fn format_entry_display(
     }
 }
 
+/// Git `grep` color palette resolved from defaults and `color.grep.<slot>` config.
+#[derive(Debug, Clone)]
+struct GrepColorPalette {
+    filename: String,
+    line_number: String,
+    column: String,
+    separator: String,
+    context: String,
+    selected: String,
+    function: String,
+    match_selected: String,
+    match_context: String,
+}
+
+impl Default for GrepColorPalette {
+    fn default() -> Self {
+        Self {
+            filename: GIT_COLOR_MAGENTA.to_string(),
+            line_number: GIT_COLOR_GREEN.to_string(),
+            column: GIT_COLOR_GREEN.to_string(),
+            separator: GIT_COLOR_CYAN.to_string(),
+            context: String::new(),
+            selected: String::new(),
+            function: String::new(),
+            match_selected: GIT_COLOR_RED_BOLD.to_string(),
+            match_context: GIT_COLOR_RED_BOLD.to_string(),
+        }
+    }
+}
+
+/// Resolved `color.grep` / `color.ui` and slot configuration (ADR-GP-08).
+#[derive(Debug, Clone, Default)]
+struct GrepColorConfig {
+    color_grep: Option<GitColorWhen>,
+    color_ui: Option<GitColorWhen>,
+    palette: GrepColorPalette,
+}
+
+impl GrepColorConfig {
+    fn should_color(&self, output: &OutputConfig) -> bool {
+        if output.is_json() {
+            return false;
+        }
+        match output.color {
+            ColorChoice::Always => true,
+            ColorChoice::Never => false,
+            ColorChoice::Auto => match self.color_grep.or(self.color_ui) {
+                Some(GitColorWhen::Always) => true,
+                Some(GitColorWhen::Never) => false,
+                Some(GitColorWhen::Auto) | None => std::io::stdout().is_terminal(),
+            },
+        }
+    }
+}
+
+async fn read_grep_color_when(
+    local_target: crate::internal::config::LocalIdentityTarget<'_>,
+    key: &str,
+) -> CliResult<Option<GitColorWhen>> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(local_target, key)
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("failed to read config '{key}': {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    parse_git_color_when(&raw).map(Some).ok_or_else(|| {
+        CliError::fatal(format!("bad boolean config value '{raw}' for '{key}'"))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })
+}
+
+async fn read_grep_color_slot(
+    local_target: crate::internal::config::LocalIdentityTarget<'_>,
+    key: &str,
+) -> CliResult<Option<String>> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(local_target, key)
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("failed to read config '{key}': {err}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    parse_git_color(&raw).map(Some).map_err(|err| {
+        CliError::fatal(format!("invalid color value '{}' for '{key}'", err.value()))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })
+}
+
+async fn resolve_grep_color_config() -> CliResult<GrepColorConfig> {
+    let local_target = if util::require_repo().is_ok() {
+        crate::internal::config::LocalIdentityTarget::CurrentRepo
+    } else {
+        crate::internal::config::LocalIdentityTarget::None
+    };
+
+    let color_grep = read_grep_color_when(local_target, "color.grep").await?;
+    let color_ui = read_grep_color_when(local_target, "color.ui").await?;
+    let mut palette = GrepColorPalette::default();
+
+    if let Some(val) = read_grep_color_slot(local_target, "color.grep.filename").await? {
+        palette.filename = val;
+    }
+    if let Some(val) = read_grep_color_slot(local_target, "color.grep.lineNumber").await? {
+        palette.line_number = val;
+    }
+    if let Some(val) = read_grep_color_slot(local_target, "color.grep.column").await? {
+        palette.column = val;
+    }
+    if let Some(val) = read_grep_color_slot(local_target, "color.grep.separator").await? {
+        palette.separator = val;
+    }
+    if let Some(val) = read_grep_color_slot(local_target, "color.grep.context").await? {
+        palette.context = val;
+    }
+    if let Some(val) = read_grep_color_slot(local_target, "color.grep.selected").await? {
+        palette.selected = val;
+    }
+    if let Some(val) = read_grep_color_slot(local_target, "color.grep.function").await? {
+        palette.function = val;
+    }
+    if let Some(val) = read_grep_color_slot(local_target, "color.grep.match").await? {
+        palette.match_selected = val.clone();
+        palette.match_context = val;
+    }
+    if let Some(val) = read_grep_color_slot(local_target, "color.grep.matchSelected").await? {
+        palette.match_selected = val;
+    }
+    if let Some(val) = read_grep_color_slot(local_target, "color.grep.matchContext").await? {
+        palette.match_context = val;
+    }
+
+    Ok(GrepColorConfig {
+        color_grep,
+        color_ui,
+        palette,
+    })
+}
+
+fn append_colored_segment(out: &mut String, text: &str, color: &str) {
+    if color.is_empty() {
+        out.push_str(text);
+    } else {
+        out.push_str(color);
+        out.push_str(text);
+        out.push_str(GIT_COLOR_RESET);
+    }
+}
+
+fn colorize_token(text: &str, color: &str) -> String {
+    let mut out = String::new();
+    append_colored_segment(&mut out, text, color);
+    out
+}
+
+fn format_sep(sep: char, palette: Option<&GrepColorPalette>) -> String {
+    if sep == '\0' {
+        return "\0".to_string();
+    }
+    let sep_str = sep.to_string();
+    match palette {
+        Some(palette) => colorize_token(&sep_str, &palette.separator),
+        None => sep_str,
+    }
+}
+
+fn format_group_sep(palette: Option<&GrepColorPalette>) -> String {
+    match palette {
+        Some(palette) => colorize_token("--", &palette.separator),
+        None => "--".to_string(),
+    }
+}
+
 /// Render grep output to stdout or JSON.
 fn render_grep_output(
     args: &GrepArgs,
     result: &GrepOutput,
     output: &OutputConfig,
     dialect: GrepPatternType,
+    color_config: &GrepColorConfig,
 ) -> CliResult<()> {
     for _warning in &result.warnings {
         record_warning();
@@ -3065,7 +3267,8 @@ fn render_grep_output(
     }
 
     let mut pager = Pager::with_config(output)?;
-    let should_color = std::io::stdout().is_terminal() && !output.is_json();
+    let should_color = color_config.should_color(output);
+    let palette = should_color.then_some(&color_config.palette);
     let matcher = should_color
         .then(|| build_matcher(&result.patterns, args, dialect))
         .transpose()?;
@@ -3078,10 +3281,14 @@ fn render_grep_output(
             } else {
                 display_path(args, file)
             };
+            let rendered_file = match palette {
+                Some(p) => colorize_token(&file, &p.filename),
+                None => file.into_owned(),
+            };
             if args.null {
-                pager.write_str(&format!("{file}\0"))?;
+                pager.write_str(&format!("{rendered_file}\0"))?;
             } else {
-                pager.write_line(&file)?;
+                pager.write_line(&rendered_file)?;
             }
         }
     } else if args.files_without_matches {
@@ -3091,14 +3298,19 @@ fn render_grep_output(
             } else {
                 display_path(args, file)
             };
+            let rendered_file = match palette {
+                Some(p) => colorize_token(&file, &p.filename),
+                None => file.into_owned(),
+            };
             if args.null {
-                pager.write_str(&format!("{file}\0"))?;
+                pager.write_str(&format!("{rendered_file}\0"))?;
             } else {
-                pager.write_line(&file)?;
+                pager.write_line(&rendered_file)?;
             }
         }
     } else if args.count {
         let sep = if args.null { '\0' } else { ':' };
+        let rendered_sep = format_sep(sep, palette);
         for count in result.counts.as_ref().unwrap_or(&Vec::new()) {
             let file = format_entry_display(
                 args,
@@ -3106,7 +3318,11 @@ fn render_grep_output(
                 &count.path,
                 count.apply_cwd_display,
             );
-            pager.write_line(&format!("{file}{sep}{}", count.count))?;
+            let rendered_file = match palette {
+                Some(p) => colorize_token(&file, &p.filename),
+                None => file,
+            };
+            pager.write_line(&format!("{rendered_file}{rendered_sep}{}", count.count))?;
         }
     } else {
         // Regular match output with optional highlighting and -A/-B/-C context.
@@ -3142,7 +3358,7 @@ fn render_grep_output(
                         if do_break {
                             pager.write_line("")?;
                         } else if !heading && context_active {
-                            pager.write_line("--")?;
+                            pager.write_line(&format_group_sep(palette))?;
                         }
                     }
                     pager.write_line(&format!("Binary file {displayed} matches"))?;
@@ -3171,11 +3387,15 @@ fn render_grep_output(
                     if do_break {
                         pager.write_line("")?;
                     } else if !heading && context_active {
-                        pager.write_line("--")?;
+                        pager.write_line(&format_group_sep(palette))?;
                     }
                 }
                 if heading {
-                    pager.write_line(&displayed)?;
+                    let rendered_heading = match palette {
+                        Some(p) => colorize_token(&displayed, &p.filename),
+                        None => displayed.clone(),
+                    };
+                    pager.write_line(&rendered_heading)?;
                 }
             } else if context_active
                 && let Some((_, prev_line, prev_was_function)) = &prev
@@ -3183,7 +3403,7 @@ fn render_grep_output(
                 && match_item.line_number > *prev_line + 1
             {
                 // Non-adjacent context group within the same file.
-                pager.write_line("--")?;
+                pager.write_line(&format_group_sep(palette))?;
             }
 
             // `-z`/`--null` replaces every field separator with NUL; otherwise
@@ -3197,13 +3417,20 @@ fn render_grep_output(
             } else {
                 ':'
             };
-            let rendered = if match_item.is_context || match_item.line_prefix.is_some() {
-                match_item.line.clone()
-            } else if let Some(matcher) = matcher
-                .as_ref()
-                .filter(|_| !args.invert_match && args.not == 0)
-            {
-                colorize_match(&match_item.line, matcher)
+            let rendered_sep = format_sep(sep, palette);
+            let rendered = if let (Some(p), Some(matchers)) = (palette, matcher.as_ref()) {
+                let (line_color, match_color) = if match_item.is_function {
+                    (p.function.as_str(), p.match_context.as_str())
+                } else if match_item.is_context {
+                    (p.context.as_str(), p.match_context.as_str())
+                } else {
+                    (p.selected.as_str(), p.match_selected.as_str())
+                };
+                if args.only_matching {
+                    colorize_token(&match_item.line, match_color)
+                } else {
+                    colorize_line_body(&match_item.line, matchers, line_color, match_color)
+                }
             } else {
                 match_item.line.clone()
             };
@@ -3212,25 +3439,35 @@ fn render_grep_output(
             let prefix = if heading {
                 String::new()
             } else {
-                format!("{displayed}{sep}")
+                let rendered_file = match palette {
+                    Some(p) => colorize_token(&displayed, &p.filename),
+                    None => displayed.clone(),
+                };
+                format!("{rendered_file}{rendered_sep}")
+            };
+            let rendered_line_num = match palette {
+                Some(p) => colorize_token(&match_item.line_number.to_string(), &p.line_number),
+                None => match_item.line_number.to_string(),
             };
             let formatted = if let Some(column) = match_item.column {
+                let rendered_col = match palette {
+                    Some(p) => colorize_token(&column.to_string(), &p.column),
+                    None => column.to_string(),
+                };
                 if args.line_number || args.byte_offset {
                     format!(
-                        "{prefix}{}{sep}{}{sep}{rendered}",
-                        match_item.line_number, column
+                        "{prefix}{rendered_line_num}{rendered_sep}{rendered_col}{rendered_sep}{rendered}"
                     )
                 } else {
-                    format!("{prefix}{}{sep}{rendered}", column)
+                    format!("{prefix}{rendered_col}{rendered_sep}{rendered}")
                 }
             } else if args.byte_offset && !match_item.is_context {
                 format!(
-                    "{prefix}{}{sep}{}{sep}{rendered}",
-                    match_item.line_number,
+                    "{prefix}{rendered_line_num}{rendered_sep}{}{rendered_sep}{rendered}",
                     match_item.byte_offset.unwrap_or(0),
                 )
             } else if args.line_number || args.byte_offset {
-                format!("{prefix}{}{sep}{rendered}", match_item.line_number)
+                format!("{prefix}{rendered_line_num}{rendered_sep}{rendered}")
             } else {
                 format!("{prefix}{rendered}")
             };
@@ -3244,18 +3481,30 @@ fn render_grep_output(
     Ok(())
 }
 
-/// Colorize matching portions of a line using the shared ADR-GP-05 fragment selector.
-fn colorize_match(line: &str, matchers: &[GrepMatcher]) -> String {
+/// Colorize line text using Git's per-segment slot rules (`selected`/`context`/`function`
+/// for non-match segments, `matchSelected`/`matchContext` for match spans).
+fn colorize_line_body(
+    line: &str,
+    matchers: &[GrepMatcher],
+    line_color: &str,
+    match_color: &str,
+) -> String {
     let spans = find_line_match_fragments(line, matchers).unwrap_or_default();
     let mut result = String::new();
     let mut last_end = 0;
     for (start, end) in spans {
-        result.push_str(&line[last_end..start]);
-        result.push_str(&line[start..end].red().bold().to_string());
+        append_colored_segment(&mut result, &line[last_end..start], line_color);
+        append_colored_segment(&mut result, &line[start..end], match_color);
         last_end = end;
     }
-    result.push_str(&line[last_end..]);
+    append_colored_segment(&mut result, &line[last_end..], line_color);
     result
+}
+
+/// Colorize matching portions of a line using the shared ADR-GP-05 fragment selector.
+#[cfg(test)]
+fn colorize_match(line: &str, matchers: &[GrepMatcher]) -> String {
+    colorize_line_body(line, matchers, "", GIT_COLOR_RED_BOLD)
 }
 
 #[cfg(test)]

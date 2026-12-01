@@ -587,7 +587,13 @@ pub async fn execute_safe(mut args: AddArgs, output: &OutputConfig) -> CliResult
         && !args.patch
     {
         if output.is_json() {
-            render_add_output(&AddOutput::empty(dry_run), output, verbose, dry_run)?;
+            render_add_output(
+                &AddOutput::empty(dry_run),
+                output,
+                verbose,
+                dry_run,
+                args.refresh,
+            )?;
         } else {
             eprintln!("Nothing specified, nothing added.");
         }
@@ -645,7 +651,7 @@ pub async fn execute_safe(mut args: AddArgs, output: &OutputConfig) -> CliResult
     }
 
     // --- Render output ---
-    render_add_output(&result, output, verbose, dry_run)?;
+    render_add_output(&result, output, verbose, dry_run, args.refresh)?;
 
     // --- Warning tracking for ignored / partial failures / skipped pathspecs ---
     if !result.ignored.is_empty() || !result.failed.is_empty() || !result.missing.is_empty() {
@@ -2567,6 +2573,7 @@ fn render_add_output(
     output: &OutputConfig,
     verbose: bool,
     dry_run: bool,
+    refresh: bool,
 ) -> CliResult<()> {
     // JSON / machine mode
     if output.is_json() {
@@ -2582,10 +2589,10 @@ fn render_add_output(
     let stdout = io::stdout();
     let mut w = stdout.lock();
 
-    // Like Git, a successful non-verbose add — `--refresh` included — prints
-    // nothing to a pipe; the human summary is TTY-only (#659: a refresh used
-    // to force `refreshed N file` onto non-TTY stdout).
-    let emit_body = dry_run || verbose || stdout_is_tty_for_add();
+    // ADR-I659-02 (#659): `--refresh` stays silent on both pipes and terminals
+    // (including `--dry-run`) unless `--verbose` is explicitly requested;
+    // plain `add` keeps its `--dry-run` and TTY summaries.
+    let emit_body = verbose || (!refresh && (dry_run || stdout_is_tty_for_add()));
     if emit_body {
         if dry_run {
             render_dry_run(&mut w, result)?;

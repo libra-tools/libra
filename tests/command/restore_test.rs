@@ -2830,3 +2830,201 @@ fn restore_patch_source() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// I1041-01 (#1041 / TC-2621): `--pathspec-from-file` C-style quote decoding
+// ---------------------------------------------------------------------------
+
+fn setup_issue1041_restore_repo() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().expect("tempdir");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], repo.path()),
+        "libra init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], repo.path()),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], repo.path()),
+        "config user.email",
+    );
+    std::fs::write(repo.path().join("fileA.t"), "v1-A\n").expect("write fileA.t");
+    std::fs::write(repo.path().join("plain.t"), "v1-plain\n").expect("write plain.t");
+    assert_cli_success(
+        &run_libra_command(&["add", "fileA.t", "plain.t"], repo.path()),
+        "add v1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], repo.path()),
+        "commit v1",
+    );
+
+    std::fs::write(repo.path().join("fileA.t"), "v2-A\n").expect("write fileA.t v2");
+    std::fs::write(repo.path().join("plain.t"), "v2-plain\n").expect("write plain.t v2");
+    assert_cli_success(
+        &run_libra_command(&["add", "fileA.t", "plain.t"], repo.path()),
+        "add v2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v2", "--no-verify"], repo.path()),
+        "commit v2",
+    );
+    repo
+}
+
+#[test]
+fn restore_issue1041_quoted_octal() {
+    let repo = setup_issue1041_restore_repo();
+    let list_file = repo.path().join("paths.txt");
+    std::fs::write(&list_file, "\"file\\101.t\"\n").expect("write paths.txt");
+
+    let out = run_libra_command(
+        &[
+            "restore",
+            "--source=HEAD~1",
+            "--pathspec-from-file=paths.txt",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(
+        &out,
+        "restore --source=HEAD~1 --pathspec-from-file=paths.txt",
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("fileA.t")).expect("read fileA.t"),
+        "v1-A\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("plain.t")).expect("read plain.t"),
+        "v2-plain\n"
+    );
+
+    // Also verify stdin (`-`) with CRLF line ending decodes C-style quotes.
+    std::fs::write(repo.path().join("fileA.t"), "dirty-A\n").expect("dirty fileA.t");
+    let stdin_out = run_libra_command_with_stdin(
+        &["restore", "--source=HEAD~1", "--pathspec-from-file=-"],
+        repo.path(),
+        "\"file\\101.t\"\r\n",
+    );
+    assert_cli_success(&stdin_out, "restore --source=HEAD~1 --pathspec-from-file=-");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("fileA.t")).expect("read fileA.t after stdin"),
+        "v1-A\n"
+    );
+}
+
+#[test]
+fn restore_issue1041_unquoted_line() {
+    let repo = setup_issue1041_restore_repo();
+    let list_file = repo.path().join("paths.txt");
+    std::fs::write(&list_file, "plain.t\n").expect("write paths.txt");
+
+    let out = run_libra_command(
+        &[
+            "restore",
+            "--source=HEAD~1",
+            "--pathspec-from-file=paths.txt",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "restore unquoted pathspec-from-file");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("plain.t")).expect("read plain.t"),
+        "v1-plain\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("fileA.t")).expect("read fileA.t"),
+        "v2-A\n"
+    );
+}
+
+#[test]
+fn restore_issue1041_nul_does_not_unquote() {
+    let repo = setup_issue1041_restore_repo();
+    let list_file = repo.path().join("paths.nul");
+    std::fs::write(&list_file, b"\"file\\101.t\"\0").expect("write paths.nul");
+
+    let out = run_libra_command(
+        &[
+            "restore",
+            "--source=HEAD~1",
+            "--pathspec-from-file=paths.nul",
+            "--pathspec-file-nul",
+        ],
+        repo.path(),
+    );
+    assert!(
+        !out.status.success(),
+        "NUL mode must treat quoted entry literally and fail to match fileA.t"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("fileA.t")).expect("read fileA.t"),
+        "v2-A\n",
+        "fileA.t must remain untouched when NUL mode does not unquote"
+    );
+
+    // Positive NUL check: a file literally named with double quotes is matched verbatim.
+    #[cfg(unix)]
+    {
+        let literal_name = "\"lit.t\"";
+        std::fs::write(repo.path().join(literal_name), "lit-v1\n").expect("write literal file");
+        assert_cli_success(
+            &run_libra_command(&["add", literal_name], repo.path()),
+            "add literal quoted file",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "add literal", "--no-verify"], repo.path()),
+            "commit literal quoted file",
+        );
+        std::fs::write(repo.path().join(literal_name), "lit-dirty\n").expect("modify literal file");
+        let lit_list = repo.path().join("lit.nul");
+        std::fs::write(&lit_list, format!("{literal_name}\0").as_bytes()).expect("write lit.nul");
+        let lit_out = run_libra_command(
+            &[
+                "restore",
+                "--pathspec-from-file=lit.nul",
+                "--pathspec-file-nul",
+            ],
+            repo.path(),
+        );
+        assert_cli_success(&lit_out, "restore literal quoted filename under NUL mode");
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join(literal_name)).expect("read literal file"),
+            "lit-v1\n"
+        );
+    }
+}
+
+#[test]
+fn restore_issue1041_bad_quote_restores_nothing() {
+    let repo = setup_issue1041_restore_repo();
+    std::fs::write(repo.path().join("plain.t"), "dirty-plain\n").expect("dirty plain.t");
+    std::fs::write(repo.path().join("fileA.t"), "dirty-A\n").expect("dirty fileA.t");
+    let list_file = repo.path().join("bad.txt");
+    std::fs::write(&list_file, "plain.t\n\"unterminated\n").expect("write bad.txt");
+
+    let out = run_libra_command(
+        &["restore", "--source=HEAD~1", "--pathspec-from-file=bad.txt"],
+        repo.path(),
+    );
+    assert!(
+        !out.status.success(),
+        "badly quoted line in --pathspec-from-file must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("badly quoted"),
+        "expected quoting diagnostic on stderr, got:\n{stderr}"
+    );
+    // Neither the valid earlier path nor any other path may be restored.
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("plain.t")).expect("read plain.t"),
+        "dirty-plain\n",
+        "valid entry before malformed quote must not be restored"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("fileA.t")).expect("read fileA.t"),
+        "dirty-A\n"
+    );
+}

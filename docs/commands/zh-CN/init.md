@@ -94,19 +94,13 @@ libra init --from-git-repository ../old-project
 
 #### 中断转换与恢复
 
-安装转换标记后发生普通错误时，Libra 会回滚本次创建的仓库元数据；在 Unix 上，收到 SIGINT/SIGTERM 也会触发回滚。
-回滚保留已有 bare 目标目录、其中无关的用户文件与源 `.git`；目标路径含符号链接或 `..` 时亦然，可立即重试。在 Windows 上，删除本次新建的 SQLite 文件前会先关闭仓库数据库连接池；若关闭失败或超过 10 秒，则保留转换标记并给出人工恢复提示，不尝试不完整回滚。Windows 没有信号回滚处理器；进程中断后可能留下标记，需按下述步骤恢复。硬中断（如 SIGKILL 或断电）会留下
-`CONVERSION_IN_PROGRESS` 标记；在处理前，其他命令会拒绝把该仓库当作空仓库：
-原进程仍在运行时返回 `LBR-CONFLICT-002`，进程已中断退出后返回 `LBR-REPO-003`。
-使用相同 Git 源重试时，只有能验证原进程已退出且源路径匹配，才会把不完整的
-存储目录改名为同级 `<storage>.incomplete-<timestamp>` 并重新转换；不会删除残留目录。
-若原目标是已存在的 bare 目录，其原有用户文件也会在改名后的目录中，删除前请检查。
+转换标记（`CONVERSION_IN_PROGRESS`）在创建最小存储根目录之后、**任何**布局写入（`prepare_repository_layout`）与建库之前写入并同步目录（传播目录 `fsync` 错误；若标记写入或同步失败，立即清理本次新建的存储根或目标目录，绝不留下无标记残留），并在转换与 vault 初始化全部成功后作为最后一步写入删除：
 
-在 macOS 上，v0.30.85 构建可在**同一启动会话**内验证硬中断后的
-进程身份；较早发布的 `v0.31.0` 二进制尚无此修复。若已安装该版本，请参阅[签名稳定通道安装说明](upgrade.md)。旧版标记、其他主机或重启后的标记无法在本机证明原进程已退出，
-会以 `LBR-REPO-003` 拒绝自动接管。先确认所有主机均无转换在运行，再按错误提示
-执行人工恢复，不要直接删除存储目录。原进程仍在运行时返回 `LBR-CONFLICT-002`；
-记录的 Git 源与重试源不同也以 `LBR-REPO-003` 拒绝。
+- 转换中发生普通错误，或在 Unix 上收到 `SIGINT`（退出码 `130`）/ `SIGTERM`（退出码 `143`）时，Libra 按 `created` 清单逆序回滚本次创建的存储根、本次新建的目标目录、vault 凭据与文件，以及本次转换生成的根与嵌套 `.libraignore`（写入前即登记），随后可直接重试。已有用户文件、预置的用户 `.libraignore`、已有 bare 目标目录中的无关文件以及源 `.git` 均不受影响（目标路径含符号链接或 `..` 时亦然）。若回滚删除失败（如只读子目录），则保留原始错误码与 `CONVERSION_IN_PROGRESS` 标记，并在错误中输出清理失败 warning 与手工恢复命令（`mv <storage> <storage>.incomplete-<timestamp>`）。在 Windows 上，删除本次新建的 SQLite 文件前会先关闭仓库数据库连接池（关闭失败或超 10 秒则保留标记并提示人工恢复），且无信号回滚处理器。
+- 硬中断（`SIGKILL`、OOM 或断电）会留下 `CONVERSION_IN_PROGRESS` 标记；在处理前，其他命令会拒绝把该仓库当作空仓库：原进程仍在运行时返回 `LBR-CONFLICT-002`，进程已中断退出后返回 `LBR-REPO-003`（“incomplete Git conversion”）。
+- 使用相同 Git 源重试 `libra init --from-git-repository <same-source>` 时，先校验标记有效（`version: 1`）、存储根非符号链接、原进程已退出且规范源路径一致，随后将不完整的存储目录原子改名为同级 `<storage>.incomplete-<timestamp>`（若已存在则递增追加 `-1`、`-2`…，绝不覆盖，且**绝不删除**），再从头转换并在输出与 JSON `warnings` 中报告旁路目录路径（确认无需要保留的数据后再删除；若原目标是已存在的 bare 目录，其原有用户文件也会在旁路目录中）。
+- 在 macOS 上，v0.30.85+ 构建可在**同一启动会话**内验证硬中断后的进程身份；较早发布的 `v0.31.0` 二进制尚无此修复（参阅[签名稳定通道安装说明](upgrade.md)）。旧版标记、其他主机或重启后的标记无法在本机证明原进程已退出，会以 `LBR-REPO-003` 拒绝自动接管；先确认所有主机均无转换在运行，再按提示执行人工恢复。原进程仍在运行时返回 `LBR-CONFLICT-002`；标记损坏/未知版本、存储根为符号链接或记录源与重试源不同均以 `LBR-REPO-003` 拒绝。
+- **无标记遗留半成品仓库（旧版二进制产生）：** 手工移走残留后重试：`mv .libra .libra.incomplete && libra init --from-git-repository <source>`，确认无误后再删除 `.libra.incomplete`。
 
 ### `--vault <BOOL>`
 
@@ -306,7 +300,10 @@ jj（`jj git init`）包装 Git 后端，不创建自己的对象存储；它将
 | `init.defaultBranch` 为空或无效 | `LBR-CLI-002` | 129 | 修复 local/global 值或使用 `--initial-branch <name>` |
 | local/global 默认配置不可读 | `LBR-IO-001` | 128 | 修复错误中列出的数据库，或使用 `--initial-branch <name>`；`libra config --global` 无法修复仓库的本地数据库 |
 | 仓库存储根为用户级 Libra home | `LBR-CLI-002` | 129 | 选择独立项目目录，例如 `libra init <project>` |
-| 在已初始化仓库上使用 `--from-git-repository` | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
+| 在普通已初始化仓库上使用 `--from-git-repository` | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
+| 已有 Git 转换正在进行中时重试 `--from-git-repository` | `LBR-CONFLICT-002` | 128 | "let the running conversion finish, or terminate it and retry" |
+| 中断转换重试被拒（标记损坏/未知版本、存储根为符号链接、owner 无法验证或源不一致） | `LBR-REPO-003` | 128 | 手工恢复命令（`mv <storage> <storage>.incomplete-<ts>`） |
+| 转换回滚清理失败（附加 warning） | （主错误码） | 128 | 输出清理失败 warning 与手工恢复命令，保留 `CONVERSION_IN_PROGRESS` |
 | 找不到源 Git 仓库 | `LBR-IO-001` | 128 | -- |
 | 源不是有效 Git 仓库 | `LBR-CLI-003` | 129 | "a valid Git repository must contain HEAD, config, and objects" |
 | 找不到模板目录 | `LBR-IO-001` | 128 | -- |
@@ -337,6 +334,8 @@ jj（`jj git init`）包装 Git 后端，不创建自己的对象存储；它将
 - 源路径必须指向有效本地 Git 仓库
 - JSON 输出中的 `converted_from` 报告规范源 Git 目录
 - 空 Git 仓库会以 repo-state 错误失败，因为没有 refs 可导入
+- 转换错误与 Unix `SIGINT`（130）/ `SIGTERM`（143）会按 `created` 清单逆序回滚本次创建的存储根、新建目标目录、vault 凭据及生成的根/嵌套 `.libraignore`，不触碰用户文件与源 `.git`；清理失败时保留原始错误码与 `CONVERSION_IN_PROGRESS` 标记并给出手工恢复命令
+- 硬中断后可用相同源安全重试（自动将残留改名为 `<storage>.incomplete-<ts>`，碰撞时递增 `-1`/`-2`…）；无标记的旧版半成品仓库请手工执行 `mv .libra .libra.incomplete && libra init --from-git-repository <source>`
 
 ## 兼容性说明
 

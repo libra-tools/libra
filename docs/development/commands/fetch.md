@@ -451,8 +451,10 @@ See the user-facing `fetch` page for the local-path Git `objectformat=sha256` re
 
 - 2026-11-30（issues/976 I976-01）：`FETCH_HEAD` 可合并候选行（ADR-I976-01/02/03）——`FetchHeadRecord` 新增 `merge_candidate: bool` 并在 `build_fetch_head_records` 依据命令行显式 refspec 赋值（`--all`、配置 refspec 展开与自动跟随 tag 保持 `false`）；`format_fetch_head` 仅按 `record.merge_candidate` 渲染（`true` 输出 `<oid>\t\t<desc>`，`false` 输出 `<oid>\tnot-for-merge\t<desc>`），不再在渲染层从 `result.refspec` 二次推断；原 `format_fetch_head_marks_every_ref_not_for_merge` 改写为 `format_fetch_head_marks_config_refs_not_for_merge` 并补齐 AC1–AC16 单元/集成测试，`pseudo_ref::fetch_head` 保持优先可合并行、无候选时回退首个 advertised head 的双路径。
 
-## Issue #1048 `ext::` 传输拒绝合同（I1048-02）
+## Issue #1048 `ext::` 传输拒绝合同（I1048-02）与端到端传输（I1048-04）
 
 ext:: transport follows the configured policy
 
-`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `fetch` 经 `FetchError::InvalidRemoteSpec` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `fetch` 经 `FetchError::InvalidRemoteSpec` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略放行时构造 `SshClient::from_ext_spec(spec)`，由 `ext_template::parse_ext_template` 按参数向量直启进程（不经 shell），继承当前工作目录与 `GIT_NAMESPACE` 并设置 `GIT_EXT_SERVICE`/`GIT_EXT_SERVICE_NOPREFIX`。完整 Libra 服务端 TC-2198 仍依赖 I1048-05、I1048-06 与 I1048-08。

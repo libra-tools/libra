@@ -2020,6 +2020,43 @@ impl GitStore for RedbGitStore {
             .await
     }
 
+    async fn delete_refs_batch_atomic(
+        &self,
+        keys: &[RefKey],
+        fail_after_first_for_test: bool,
+    ) -> StorageResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        for key in keys {
+            validate_ref_key(key)?;
+        }
+        let keys_owned = keys.to_vec();
+        self.run_write_conditional(move |wtx| {
+            let mut ref_table = wtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table for batch delete"))?;
+            for (idx, key) in keys_owned.iter().enumerate() {
+                let encoded_key = encode_ref_key(key);
+                let removed = ref_table
+                    .remove(encoded_key)
+                    .map_err(|err| map_redb_storage_err(err, "delete reference in batch"))?;
+                if removed.is_none() {
+                    return Err(StorageBackendError::BackendInternal {
+                        detail: format!("reference '{key:?}' not found"),
+                    });
+                }
+                if fail_after_first_for_test && idx == 0 {
+                    return Err(StorageBackendError::BackendInternal {
+                        detail: "LIBRA_TEST_TAG_FAIL_DELETE failpoint".to_string(),
+                    });
+                }
+            }
+            Ok((true, ()))
+        })
+        .await
+    }
+
     async fn list_reflog(
         &self,
         ref_name: &str,

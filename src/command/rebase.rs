@@ -151,6 +151,9 @@ pub enum ReplayErrorKind {
     /// The shared merge tree engine could not prepare or materialize the
     /// replay. The original error detail remains user-visible.
     MergeEngine,
+    /// Replayed commit signing failed; the merged tree is staged in the index
+    /// and worktree so `--continue` or `--abort` can recover (SA-08j).
+    Sign,
 }
 
 impl ReplayErrorKind {
@@ -174,6 +177,7 @@ impl ReplayErrorKind {
             ReplayErrorKind::IdentityMissing => "identity_missing",
             ReplayErrorKind::GitlinkUnsupported => "gitlink_unsupported",
             ReplayErrorKind::MergeEngine => "merge_engine",
+            ReplayErrorKind::Sign => "sign",
         }
     }
 
@@ -195,7 +199,9 @@ impl ReplayErrorKind {
             | ReplayErrorKind::IndexRebuild
             | ReplayErrorKind::IndexSave
             | ReplayErrorKind::WorkdirReset => StableErrorCode::IoWriteFailed,
-            ReplayErrorKind::IdentityMissing => StableErrorCode::AuthMissingCredentials,
+            ReplayErrorKind::IdentityMissing | ReplayErrorKind::Sign => {
+                StableErrorCode::AuthMissingCredentials
+            }
             ReplayErrorKind::GitlinkUnsupported => StableErrorCode::Unsupported,
             ReplayErrorKind::MergeEngine => StableErrorCode::RepoStateInvalid,
         }
@@ -750,6 +756,10 @@ impl From<RebaseError> for CliError {
                 if matches!(kind, ReplayErrorKind::IdentityMissing) {
                     cli = cli.with_priority_hint(
                         "set 'user.name' and 'user.email' with 'libra config', then run 'libra rebase --continue'",
+                    );
+                } else if matches!(kind, ReplayErrorKind::Sign) {
+                    cli = cli.with_priority_hint(
+                        "fix your signing configuration or disable signing, then run 'libra rebase --continue'",
                     );
                 }
                 cli
@@ -1448,6 +1458,7 @@ async fn edit_interactive_commit_message(commit_id: ObjectHash) -> Result<Object
         tree_id: commit.tree_id,
         parents: commit.parent_commit_ids.clone(),
         message: trimmed.to_string(),
+        source_oid: None,
     })
     .await
     .map_err(|error| RebaseError::Finalize(error.into_detail()))?;
@@ -2147,6 +2158,7 @@ async fn amend_head_from_index_if_staged(state: &mut RebaseState) -> Result<(), 
         tree_id: new_tree_id,
         parents: head_commit.parent_commit_ids.clone(),
         message: clean.trim().to_string(),
+        source_oid: None,
     })
     .await
     .map_err(|error| RebaseError::Finalize(error.into_detail()))?;
@@ -4777,7 +4789,12 @@ async fn run_rebase_continue(output: &OutputConfig) -> Result<RebaseOutput, Reba
                 commit: state.current_head.to_string(),
                 detail,
             },
-            ReplayCommitError::Signing(detail) => RebaseError::CommitSave(detail),
+            ReplayCommitError::Signing(detail) => RebaseError::ReplayInternal {
+                commit: stopped_sha.to_string(),
+                subject: subject.clone(),
+                kind: ReplayErrorKind::Sign,
+                detail,
+            },
         })?;
         save_object(&new_commit, &new_commit.id)
             .map_err(|e| RebaseError::CommitSave(e.to_string()))?;
@@ -5562,6 +5579,12 @@ Once you are satisfied with your changes, run\n\
             StableErrorCode::RepoStateInvalid
         );
 
+        assert_eq!(ReplayErrorKind::Sign.as_str(), "sign");
+        assert_eq!(
+            ReplayErrorKind::Sign.stable_code(),
+            StableErrorCode::AuthMissingCredentials
+        );
+
         // Write/save side failures all surface as IO write failed.
         for kind in [
             ReplayErrorKind::ConflictMarker,
@@ -6178,7 +6201,16 @@ async fn replay_commit_with_unified_merge(
             return ReplayResult::internal(ReplayErrorKind::IdentityMissing, detail);
         }
         Err(ReplayCommitError::Signing(detail)) => {
-            return ReplayResult::internal(ReplayErrorKind::CommitSave, detail);
+            // SA-08j: stop isomorphically to a conflict — materialize the
+            // merged tree into the index and worktree before saving
+            // `stopped_sha`, so `--continue` signs this step's patch without
+            // losing changes and `--abort` cleanly restores the pre-rebase tree.
+            if let Err(error) =
+                restore_replay_index_and_workdir(&current_index, &index_file, &new_tree_id)
+            {
+                return error;
+            }
+            return ReplayResult::internal(ReplayErrorKind::Sign, detail);
         }
         Err(error) => {
             return ReplayResult::internal(ReplayErrorKind::CommitLoad, error.into_detail());
@@ -6271,6 +6303,25 @@ struct UnsignedReplayContent {
     tree_id: ObjectHash,
     parents: Vec<ObjectHash>,
     message: String,
+    /// Original commit OID being replayed, used only by the test-only
+    /// `LIBRA_TEST_REBASE_SIGN_FAIL` failpoint (SA-08j).
+    source_oid: Option<ObjectHash>,
+}
+
+/// Test-only failpoint (SA-08j): active ONLY when `LIBRA_TEST` is set in the
+/// process environment and `LIBRA_TEST_REBASE_SIGN_FAIL` equals the original
+/// commit OID being replayed. Completely inert in normal user invocations.
+fn rebase_sign_failpoint_matches(source_oid: Option<&ObjectHash>) -> bool {
+    if std::env::var_os("LIBRA_TEST").is_none() {
+        return false;
+    }
+    let Some(oid) = source_oid else {
+        return false;
+    };
+    let oid_str = oid.to_string();
+    std::env::var("LIBRA_TEST_REBASE_SIGN_FAIL")
+        .ok()
+        .is_some_and(|target| target == oid_str)
 }
 
 /// The single signing exit for replayed commits (ADR-SA-03).
@@ -6290,6 +6341,11 @@ async fn finalize_replayed_commit(
     let force = matches!(policy, CommitSigningPolicy::Force);
     let attempt = !matches!(policy, CommitSigningPolicy::Disable);
     let gpgsig = if attempt {
+        if rebase_sign_failpoint_matches(content.source_oid.as_ref()) {
+            return Err(ReplayCommitError::Signing(
+                "test-injected rebase signing failure".to_string(),
+            ));
+        }
         crate::command::commit::vault_sign_commit(
             &content.tree_id,
             &content.parents,
@@ -6335,6 +6391,7 @@ async fn create_replayed_commit(
     let (committer, _) = crate::command::commit::create_committer_signature()
         .await
         .map_err(|error| ReplayCommitError::Identity(error.to_string()))?;
+    let source_oid = Some(original_commit.id);
     let mut content = match action {
         RebaseTodoAction::Pick | RebaseTodoAction::Reword | RebaseTodoAction::Edit => {
             UnsignedReplayContent {
@@ -6343,6 +6400,7 @@ async fn create_replayed_commit(
                 tree_id,
                 parents: vec![new_parent_id],
                 message: parse_commit_msg(&original_commit.message).0.to_string(),
+                source_oid,
             }
         }
         RebaseTodoAction::Fixup => {
@@ -6354,6 +6412,7 @@ async fn create_replayed_commit(
                 tree_id,
                 parents: target.parent_commit_ids.clone(),
                 message: parse_commit_msg(&target.message).0.to_string(),
+                source_oid,
             }
         }
         RebaseTodoAction::Squash => {
@@ -6368,6 +6427,7 @@ async fn create_replayed_commit(
                 tree_id,
                 parents: target.parent_commit_ids.clone(),
                 message,
+                source_oid,
             }
         }
         RebaseTodoAction::Amend => {
@@ -6382,6 +6442,7 @@ async fn create_replayed_commit(
                 tree_id,
                 parents: target.parent_commit_ids.clone(),
                 message,
+                source_oid,
             }
         }
         RebaseTodoAction::FixupKeep | RebaseTodoAction::FixupKeepEdit => {
@@ -6394,6 +6455,7 @@ async fn create_replayed_commit(
                 tree_id,
                 parents: target.parent_commit_ids.clone(),
                 message: this_clean.trim().to_string(),
+                source_oid,
             }
         }
     };
@@ -6828,6 +6890,7 @@ mod signing_exit_tests {
             tree_id,
             parents: Vec::new(),
             message: "signed replay\n".to_string(),
+            source_oid: None,
         })
         .await
         .expect_err("signing must fail without an unseal key");

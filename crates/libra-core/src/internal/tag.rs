@@ -15,7 +15,9 @@ use git_internal::{
         types::ObjectType,
     },
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, QueryFilter, Set, TransactionTrait,
+};
 
 use crate::{
     internal::{
@@ -620,6 +622,69 @@ pub async fn list() -> Result<Vec<Tag>, ListTagError> {
                 });
             }
             Ok(tags)
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn delete_failpoint_enabled() -> bool {
+    std::env::var("LIBRA_TEST").is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_TAG_FAIL_DELETE").is_ok_and(|value| value == "1")
+}
+
+/// Deletes multiple tag references atomically.
+///
+/// Both SQLite and Redb execute all deletions inside a single database write
+/// transaction so any missing tag or mid-batch failure aborts the entire batch
+/// with zero tags deleted.
+pub async fn delete_many(names: &[String]) -> Result<(), anyhow::Error> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| anyhow::anyhow!(err.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+            let keys: Vec<crate::storage::RefKey> = names
+                .iter()
+                .map(|name| crate::storage::RefKey::Tag {
+                    name: format!("{TAG_REF_PREFIX}{name}"),
+                })
+                .collect();
+            #[cfg(debug_assertions)]
+            let failpoint = delete_failpoint_enabled();
+            #[cfg(not(debug_assertions))]
+            let failpoint = false;
+            store
+                .delete_refs_batch_atomic(&keys, failpoint)
+                .await
+                .map_err(|err| anyhow::anyhow!(err.to_string()))
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_conn = get_db_conn_instance().await;
+            let txn = db_conn.begin().await?;
+            for (_idx, name) in names.iter().enumerate() {
+                let full_ref_name = format!("{TAG_REF_PREFIX}{name}");
+                let result = reference::Entity::delete_many()
+                    .filter(reference::Column::Name.eq(full_ref_name))
+                    .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+                    .exec(&txn)
+                    .await?;
+                if result.rows_affected == 0 {
+                    let _ = txn.rollback().await;
+                    return Err(anyhow::anyhow!("tag '{}' not found", name));
+                }
+                #[cfg(debug_assertions)]
+                if _idx == 0 && delete_failpoint_enabled() {
+                    let _ = txn.rollback().await;
+                    return Err(anyhow::anyhow!("LIBRA_TEST_TAG_FAIL_DELETE failpoint"));
+                }
+            }
+            txn.commit().await?;
+            Ok(())
         }
     }
 }

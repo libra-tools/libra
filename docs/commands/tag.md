@@ -8,7 +8,7 @@ Create, list, or delete tags.
 libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f] [-s]
 libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]] [<pattern>...]
 libra tag -v <name>
-libra tag -d <name>
+libra tag -d [<name>...]
 ```
 
 ## Description
@@ -28,7 +28,7 @@ List forms (`-l`, `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`
 | | `<name>` / `<pattern>...` | positional (optional) | Tag name to create, delete, or verify; in list mode, one or more shell-glob patterns (passing more than one pattern lists tags matching any of them — union semantics) |
 | | `<commit>` | positional (optional) | Object the new tag points at (default: HEAD): any commit-ish, recorded unpeeled — naming an annotated tag points the new tag at that tag object (use `<tag>^{}` for its commit); a target that resolves to a tree or blob is refused. Only valid when creating a tag; more than two positional arguments in create mode fail with `too many arguments` |
 | `-l` | `--list` | | List tags matching optional `<pattern>...` (may be repeated; union across patterns) |
-| `-d` | `--delete` | | Delete the named tag |
+| `-d` | `--delete` | | Delete zero or more tags: deletes each named tag atomically in one batch (zero names succeeds with no output; missing names report `error: tag '<name>' not found.` and exit 1 without preventing remaining found tags from being deleted; duplicate existing names reject the entire batch with exit 1 and delete nothing) |
 | `-a` | `--annotate` | | Create an annotated tag. Alone, opens an editor (empty cleaned message aborts with no ref). Combined with `-m`/`-F`/`-e` it creates an annotated tag; combined with `-d`/`-l`/`-v` it is a usage error. |
 | `-m` | `--message` | `<msg>` | Create an annotated tag with the given message |
 | `-F` | `--file` | `<file>` | Create an annotated tag, reading the message from a file (`-` for stdin). Conflicts with `-m`. |
@@ -180,12 +180,15 @@ Delete a tag:
   "data": {
     "action": "delete",
     "name": "v1.0",
-    "hash": "abc123..."
+    "hash": "abc123...",
+    "tags": [
+      { "name": "v1.0", "hash": "abc123..." }
+    ]
   }
 }
 ```
 
-`action=list` returns a `tags` array; `action=delete` returns `name` and `hash`.
+`action=list` returns a `tags` array; `action=delete` always returns a `tags` array of `{ "name", "hash" }` entries (empty `[]` for `libra tag -d` with zero names) and, as a compatibility window when deleting exactly one tag, also preserves the top-level `name` and `hash` fields.
 For recovery deletes of malformed tag refs, `hash` can be `null` when the stored target is missing.
 
 ## Design Rationale
@@ -237,15 +240,16 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | HEAD has no commit to tag | `LBR-REPO-003` | "create a commit first before tagging HEAD." |
 | `<commit>` cannot be resolved (unknown name, ambiguous short id, or a full id with no such object): "Failed to resolve '<commit>' as a valid ref." | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." (exit 129; Git exits 128 — with the same line for an unknown name, after listing the candidates for an ambiguous id, and later, with `cannot update ref … nonexistent object` or `bad object type.`, for a full id with no such object) |
 | `<commit>` resolves to a tree or blob: "cannot tag '<commit>': it resolves to a tree object, not a commit" (or `blob`) | `LBR-CLI-003` | "only a commit, or a tag that peels to a commit, can be tagged" (exit 129) |
-| `<commit>` combined with `-d`/`-v`: "the <commit> argument '<x>' is only valid when creating a tag" | `LBR-CLI-002` | "list, delete and verify take a single tag name or pattern." (exit 129, checked before the repository is opened) |
+| `<commit>` combined with `-v`: "the <commit> argument '<x>' is only valid when creating a tag" | `LBR-CLI-002` | "list, delete and verify take a single tag name or pattern." (exit 129, checked before the repository is opened) |
 | More than two positional arguments in create mode (`libra tag a b c`): "too many arguments" | `LBR-CLI-002` | -- (`fatal: too many arguments`, exit 129; Git exits 128) |
 | `<commit>` goes through an unborn HEAD (`HEAD`, `@`, `HEAD~1`): "Cannot create tag: HEAD does not point to a commit" | `LBR-REPO-003` | "create a commit first before tagging HEAD." (exit 128, as in Git) |
 | `<commit>` cannot be read: "failed to resolve '<commit>': the object store could not be read" | `LBR-IO-001` | "check that the repository is readable and retry." (exit 128) |
 | `<commit>`'s object graph is corrupt (e.g. a tag whose target is missing): "failed to resolve '<commit>': its object graph is corrupt or incomplete" | `LBR-REPO-002` | "run 'libra fsck' to inspect missing objects." (exit 128) |
-| Tag not found (delete/show) | `LBR-CLI-003` | "use 'libra tag -l' to list available tags." |
+| Tag not found on delete (`error: tag '<name>' not found.`) | `LBR-CLI-003` | -- (exit 1, matches Git; missing names do not prevent deleting remaining existing names, and already-deleted entries are reported in `details.deleted` alongside `details.not_found`) |
+| Duplicate existing tag name on delete (`error: could not delete references: multiple updates for ref 'refs/tags/<name>' not allowed`) | `LBR-CLI-002` | -- (exit 1; entire batch is rejected with zero deletions, `details.duplicates` lists the duplicates) |
 | Unresolvable `--points-at` object (`error: malformed object name '<x>'`) | `LBR-CLI-003` | -- (exit 129, matches Git) |
 | Unresolvable `--contains`/`--no-contains`/`--merged`/`--no-merged` object (`fatal: not a valid object name: '<x>'`) | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." |
-| Missing tag name for --delete/--message/--file/--edit/--annotate/--force | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag" (for `--edit`: "tag name is required when using --edit"; for `--annotate`: "tag name is required when using --annotate") |
+| Missing tag name for --message/--file/--edit/--annotate/--force | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag" (for `--edit`: "tag name is required when using --edit"; for `--annotate`: "tag name is required when using --annotate") |
 | `-m`/`-F`/`-e`/`-a` combined with a non-create mode (list/delete/verify/filters) | `LBR-CLI-002` | "-m/--message, -F/--file, -e/--edit, and -a/--annotate are only valid when creating a tag" |
 | `-n`/`--contains`/`--no-contains`/`--points-at`/`--merged`/`--no-merged` combined with `-d` or `-v`: "the '<opt>' option is only allowed in list mode" | `LBR-CLI-002` | -- (exit 129; Git exits 128. Checked in Git's option order before opening the repository, so `-d --points-at nosuch <tag>` reports the list-only mode error instead of `malformed object name`) |
 | Invalid `--sort` key in any mode (create, delete, verify, or list) | `LBR-CLI-002` | "supported sort keys: refname, -refname, creatordate, -creatordate" (validated before any write) |
@@ -255,7 +259,7 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | Failed to serialize annotated tag | `LBR-REPO-005` | -- |
 | Failed to store object | `LBR-IO-002` | -- |
 | Failed to persist reference | `LBR-IO-002` | -- |
-| Failed to delete tag | `LBR-IO-002` | -- |
+| Failed to delete tag (storage error; entire batch rolled back) | `LBR-IO-002` | -- |
 | Failed to list tags (DB error) | `LBR-IO-001` | -- |
 | Failed to list tags (corrupt object) | `LBR-REPO-002` | -- |
 | A filtered listing (`--points-at`/`--contains`/`--no-contains`/`--merged`/`--no-merged`) meets a tag whose chain cannot be peeled (missing object or tag cycle): "tag '<name>' cannot be peeled to a commit: its tag chain is broken" | `LBR-REPO-002` | "run 'libra fsck' to inspect missing objects." |

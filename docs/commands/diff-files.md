@@ -6,13 +6,15 @@ point that reuses the one `diff` engine (see [`diff`](diff.md)).
 ## Synopsis
 
 ```
-libra diff-files [-p] [-s] [--raw] [--patch-with-raw] [--stat] [--numstat] [--shortstat] [--summary] [--compact-summary] [-X|--dirstat[=<param>,...]] [--cumulative] [--dirstat-by-file[=<param>,...]] [--name-only] [--name-status] [--exit-code] [--quiet] [-- <path>...]
+libra diff-files [-p] [-s] [--raw] [--patch-with-raw] [--patch-with-stat] [--stat] [--numstat] [--shortstat] [--summary] [--compact-summary] [-X|--dirstat[=<param>,...]] [--cumulative] [--dirstat-by-file[=<param>,...]] [--name-only] [--name-status] [--exit-code] [--quiet] [[--] <path>...]
 ```
 
 ## Description
 
 `diff-files` compares the index with the working tree through the shared diff
-engine, retaining Git plumbing stat-based candidate selection. Path limiters go after `--`; as Git plumbing it
+engine, retaining Git plumbing stat-based candidate selection. Path limiters are
+accepted either as bare positional arguments (`libra diff-files -p <path>...`) or
+after `--` (`libra diff-files -p -- <path>...`); as Git plumbing it
 ignores porcelain `diff.renames`. Global output flags such as
 `libra --json diff-files` still apply.
 
@@ -44,9 +46,10 @@ Plumbing raw records use full-width object ids (40-hex SHA-1 / 64-hex SHA-256) a
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| `-p`, `--patch` | Emit a patch instead of raw records. Follows command-line last-wins order with `-s`/`--no-patch` (`--no-patch --patch` emits a patch). | `libra diff-files -p` |
-| `--raw` | Force raw records (the default). | `libra diff-files --raw` |
+| `-p`, `--patch` | Emit a patch instead of raw records. Follows command-line last-wins order with `-s`/`--no-patch` (`--no-patch --patch` and `-s -p` emit a patch; `--patch --no-patch` suppresses output); combines with `--raw` (`-p --raw`, `--raw -p`, `-s -p --raw`) to emit raw records, a blank line, and the patch. | `libra diff-files -p` |
+| `--raw` | Force raw records (the default; repeatable). Follows command-line last-wins order with `-s`/`--no-patch` (`--no-patch --raw` and `--raw --no-patch --raw` emit raw; `--raw --no-patch` and `--raw --raw --no-patch` suppress output). | `libra diff-files --raw` |
 | `--patch-with-raw` | Emit raw records, a blank line, and a unified patch (same as `-p --raw`). Follows command-line last-wins order with `-s`/`--no-patch` (`--patch-with-raw --no-patch` suppresses output; `--no-patch --patch-with-raw` emits raw + patch). | `libra diff-files --patch-with-raw` |
+| `--patch-with-stat` | Emit a diffstat summary, a blank line, and a unified patch from a single diff pass. Follows command-line last-wins order with `-s`/`--no-patch` (`--patch-with-stat --no-patch` suppresses output; `--no-patch --patch-with-stat` emits stat + patch). | `libra diff-files --patch-with-stat` |
 | `--stat` | Generate a diffstat summary. Combining with `-s`/`--no-patch` suppresses only the patch body and preserves the diffstat. | `libra diff-files --stat` |
 | `--numstat` | Generate machine-readable insertion/deletion counts per file. Combining with `-s`/`--no-patch` preserves the numstat output. | `libra diff-files --numstat` |
 | `--shortstat` | Output only the last line of `--stat` (files changed, insertions, deletions). Combining with `-s`/`--no-patch` preserves the shortstat output. | `libra diff-files --shortstat` |
@@ -57,10 +60,10 @@ Plumbing raw records use full-width object ids (40-hex SHA-1 / 64-hex SHA-256) a
 | `--dirstat-by-file[=<param>,...]` | Synonym for `--dirstat=files[,<param>,...]`, counting changed files rather than lines. Combining with `-s`/`--no-patch` preserves the dirstat-by-file output. | `libra diff-files --dirstat-by-file` |
 | `--name-only` | Print changed path names only. | `libra diff-files --name-only` |
 | `--name-status` | Print the status letter for each changed path. | `libra diff-files --name-status` |
-| `-s`, `--no-patch` | Suppress the patch/raw body. Follows command-line last-wins order with `-p`/`--patch` and `--patch-with-raw`, and leaves `--stat`/`--numstat`/`--shortstat`/`--summary`/`--compact-summary`/`--dirstat`/`--cumulative`/`--dirstat-by-file` output active. | `libra diff-files -s` |
+| `-s`, `--no-patch` | Suppress the patch/raw body. Follows command-line last-wins order with `-p`/`--patch`, `--raw`, `--patch-with-raw`, and `--patch-with-stat`, and leaves `--stat`/`--numstat`/`--shortstat`/`--summary`/`--compact-summary`/`--dirstat`/`--cumulative`/`--dirstat-by-file`/`--name-only`/`--name-status` output active. | `libra diff-files -s` |
 | `--exit-code` | Exit 1 when there are differences instead of the default 0. | `libra diff-files --exit-code` |
 | `--quiet` | Print nothing and exit 1 when there are differences. | `libra diff-files --quiet` |
-| `-- <path>...` | Limit the diff to paths. | `libra diff-files -- src/` |
+| `[--] <path>...` | Limit the diff to paths (accepted as bare positional arguments or after `--`). | `libra diff-files -p src/` |
 | `--json` / `--machine` | Structured diff output. | `libra --json diff-files` |
 
 The remaining porcelain flag surface (`-1`/`-2`/`-3` stage selection) is not exposed.
@@ -82,6 +85,12 @@ libra diff-files
 
 # Patch form
 libra diff-files -p
+
+# Patch form limited to a bare path
+libra diff-files -p src/
+
+# Diffstat followed by unified patch
+libra diff-files --patch-with-stat
 
 # Names only
 libra diff-files --name-only

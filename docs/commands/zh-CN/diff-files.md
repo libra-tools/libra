@@ -5,12 +5,12 @@
 ## 用法
 
 ```
-libra diff-files [-p] [-s] [--raw] [--patch-with-raw] [--stat] [--numstat] [--shortstat] [--summary] [--compact-summary] [-X|--dirstat[=<param>,...]] [--cumulative] [--dirstat-by-file[=<param>,...]] [--name-only] [--name-status] [--exit-code] [--quiet] [-- <path>...]
+libra diff-files [-p] [-s] [--raw] [--patch-with-raw] [--patch-with-stat] [--stat] [--numstat] [--shortstat] [--summary] [--compact-summary] [-X|--dirstat[=<param>,...]] [--cumulative] [--dirstat-by-file[=<param>,...]] [--name-only] [--name-status] [--exit-code] [--quiet] [[--] <path>...]
 ```
 
 ## 说明
 
-`diff-files` 通过共享 diff 引擎比较 index 与工作树，保留 Git plumbing 基于 stat 选择候选条目的语义。路径限定写在 `--` 之后。作为 Git plumbing，它忽略 porcelain `diff.renames`；`libra --json diff-files` 等全局输出标志仍可用。
+`diff-files` 通过共享 diff 引擎比较 index 与工作树，保留 Git plumbing 基于 stat 选择候选条目的语义。路径限定既可直接作为裸位置参数传入（`libra diff-files -p <path>...`），也可写在 `--` 之后（`libra diff-files -p -- <path>...`）。作为 Git plumbing，它忽略 porcelain `diff.renames`；`libra --json diff-files` 等全局输出标志仍可用。
 
 `--name-status` 打印 Git 的 `A`/`M`/`D`/`R` 状态字母（例如 intent-to-add 条目为
 `A\tnew.txt`）。工作树一侧是**基于 stat 的**：仅 stat 漂移而内容未变的条目按 `M` 报告、工作树 sha 全零且不哈希——与 `git diff-files` 及 `t3700-add.sh#24` 背后的契约一致。状态字母按**条目是否存在**判定，不按内容是否为空：`read-tree` 使 stat 失效的空 blob 是 `M` 而不是 `A`，工作树被截断为 0 字节是 `M` 而不是 `D`。其余 porcelain 标志面仍有意保持精简；完整补丁与状态选项请使用共享的 `libra diff`。
@@ -26,9 +26,10 @@ plumbing raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），�
 
 | 选项 | 说明 | 示例 |
 |------|------|------|
-| `-p`, `--patch` | 输出补丁而非 raw 记录。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--no-patch --patch` 输出补丁）。 | `libra diff-files -p` |
-| `--raw` | 强制 raw 记录（默认）。 | `libra diff-files --raw` |
+| `-p`, `--patch` | 输出补丁而非 raw 记录。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--no-patch --patch` 与 `-s -p` 输出补丁，`--patch --no-patch` 抑制输出）；与 `--raw` 组合（`-p --raw`、`--raw -p`、`-s -p --raw`）输出 raw 记录、空行与补丁。 | `libra diff-files -p` |
+| `--raw` | 强制 raw 记录（默认，可重复）。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--no-patch --raw` 与 `--raw --no-patch --raw` 输出 raw，`--raw --no-patch` 与 `--raw --raw --no-patch` 抑制输出）。 | `libra diff-files --raw` |
 | `--patch-with-raw` | 同时输出 raw 记录、空行与 unified 补丁（等价于 `-p --raw`）。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--patch-with-raw --no-patch` 抑制输出，`--no-patch --patch-with-raw` 输出 raw + 补丁）。 | `libra diff-files --patch-with-raw` |
+| `--patch-with-stat` | 在单次 diff 中同时输出 diffstat 汇总、空行与 unified 补丁。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--patch-with-stat --no-patch` 抑制输出，`--no-patch --patch-with-stat` 输出 stat + 补丁）。 | `libra diff-files --patch-with-stat` |
 | `--stat` | 生成 diffstat 统计摘要；与 `-s`/`--no-patch` 组合时仅抑制补丁体，保留 diffstat 输出。 | `libra diff-files --stat` |
 | `--numstat` | 输出机器可读的每文件增删行数统计；与 `-s`/`--no-patch` 组合时保留 numstat 输出。 | `libra diff-files --numstat` |
 | `--shortstat` | 仅输出 `--stat` 的末行单行汇总；与 `-s`/`--no-patch` 组合时保留 shortstat 输出。 | `libra diff-files --shortstat` |
@@ -39,10 +40,10 @@ plumbing raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），�
 | `--dirstat-by-file[=<param>,...]` | `--dirstat=files[,<param>,...]` 的同义词，按文件数而非变更行数统计目录分布；与 `-s`/`--no-patch` 组合时保留输出。 | `libra diff-files --dirstat-by-file` |
 | `--name-only` | 只打印变更路径名。 | `libra diff-files --name-only` |
 | `--name-status` | 为每个变更路径打印状态字母。 | `libra diff-files --name-status` |
-| `-s`, `--no-patch` | 抑制补丁/raw 输出体。与 `-p`/`--patch` 及 `--patch-with-raw` 遵循命令行后出现优先语义，与 `--stat`/`--numstat`/`--shortstat`/`--summary`/`--compact-summary`/`--dirstat`/`--cumulative`/`--dirstat-by-file` 组合时保留统计/摘要输出。 | `libra diff-files -s` |
+| `-s`, `--no-patch` | 抑制补丁/raw 输出体。与 `-p`/`--patch`、`--raw`、`--patch-with-raw`、`--patch-with-stat` 遵循命令行后出现优先语义，与 `--stat`/`--numstat`/`--shortstat`/`--summary`/`--compact-summary`/`--dirstat`/`--cumulative`/`--dirstat-by-file`/`--name-only`/`--name-status` 组合时保留对应输出。 | `libra diff-files -s` |
 | `--exit-code` | 有差异时退出 1（默认 0）。 | `libra diff-files --exit-code` |
 | `--quiet` | 不打印任何输出，有差异时退出 1。 | `libra diff-files --quiet` |
-| `-- <path>...` | 将 diff 限定到路径。 | `libra diff-files -- src/` |
+| `[--] <path>...` | 将 diff 限定到路径（支持裸位置参数或 `--` 之后）。 | `libra diff-files -p src/` |
 | `--json` / `--machine` | 结构化 diff 输出。 | `libra --json diff-files` |
 
 ## 退出码

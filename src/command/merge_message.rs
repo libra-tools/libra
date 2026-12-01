@@ -27,6 +27,18 @@ pub(crate) struct SideSubjects {
     pub(crate) total: usize,
 }
 
+/// Result of a single target-side revwalk collecting both shortlog subjects and
+/// author/committer attribution counts for `fmt-merge-msg` (ADR-I975-01/04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SideSubjectsWithStats {
+    pub(crate) side: SideSubjects,
+    /// `(author_name, commit_count)` sorted by count descending, then name ascending.
+    pub(crate) authors: Vec<(String, usize)>,
+    /// `(committer_name, commit_count)` for committers distinct from `current_user`
+    /// and from the commit's author, sorted by count descending, then name ascending.
+    pub(crate) committers: Vec<(String, usize)>,
+}
+
 /// Construct the stable `LBR-MERGE-001` error returned when the target-side
 /// shortlog scan exceeds [`MAX_SIDE_COMMITS_SCAN`].
 pub(crate) fn shortlog_scan_limit_error() -> CliError {
@@ -243,6 +255,168 @@ where
         }
     }
     Ok(SideSubjects { subjects, total })
+}
+
+/// Single-pass revwalk shared by `fmt-merge-msg` to collect both shortlog
+/// subjects and author/committer attribution statistics without a second walk
+/// (ADR-I975-01 / ADR-I975-04).
+pub(crate) fn collect_side_subjects_with_stats(
+    current: Option<ObjectHash>,
+    target_oid: ObjectHash,
+    limit: usize,
+    current_user: Option<&str>,
+) -> Result<SideSubjectsWithStats, String> {
+    let excluded = match current {
+        Some(head_oid) => reachable_ids(head_oid)?,
+        None => HashSet::new(),
+    };
+    collect_side_subjects_with_stats_loader(
+        target_oid,
+        &excluded,
+        limit,
+        MAX_SIDE_COMMITS_SCAN,
+        current_user,
+        load_commit,
+    )
+    .map_err(|err| err.to_string())
+}
+
+/// Format the `fmt-merge-msg` shortlog section reusing [`render_shortlog`]
+/// with optional `# By ...` / `# Via ...` attribution lines prefixed before the
+/// `* <header>:` bullet (ADR-I975-04).
+pub(crate) fn render_fmt_merge_msg_shortlog(
+    mut message: String,
+    section_header: &str,
+    side_with_stats: &SideSubjectsWithStats,
+    current_user: Option<&str>,
+    comment_char: &str,
+) -> String {
+    if side_with_stats.side.total == 0 || side_with_stats.side.subjects.is_empty() {
+        return message;
+    }
+
+    let mut stat_lines: Vec<String> = Vec::new();
+    let me = current_user.unwrap_or_default();
+
+    let authors = &side_with_stats.authors;
+    if !authors.is_empty() && !(authors.len() == 1 && authors[0].0 == me) {
+        let by_line = match authors.len() {
+            1 => format!("{comment_char} By {}", authors[0].0),
+            2 => format!(
+                "{comment_char} By {} ({}) and {} ({})",
+                authors[0].0, authors[0].1, authors[1].0, authors[1].1
+            ),
+            _ => format!(
+                "{comment_char} By {} ({}) and others",
+                authors[0].0, authors[0].1
+            ),
+        };
+        stat_lines.push(by_line);
+    }
+
+    let committers = &side_with_stats.committers;
+    if !committers.is_empty() {
+        let via_line = match committers.len() {
+            1 => format!("{comment_char} Via {}", committers[0].0),
+            2 => format!(
+                "{comment_char} Via {} ({}) and {} ({})",
+                committers[0].0, committers[0].1, committers[1].0, committers[1].1
+            ),
+            _ => format!(
+                "{comment_char} Via {} ({}) and others",
+                committers[0].0, committers[0].1
+            ),
+        };
+        stat_lines.push(via_line);
+    }
+
+    if stat_lines.is_empty() {
+        return render_shortlog(message, section_header, None, &side_with_stats.side);
+    }
+
+    message.push_str("\n\n");
+    for (idx, line) in stat_lines.iter().enumerate() {
+        if idx > 0 {
+            message.push('\n');
+        }
+        message.push_str(line);
+    }
+    let shortlog_only = render_shortlog(String::new(), section_header, None, &side_with_stats.side);
+    // `render_shortlog` starts with `\n\n* ...`; replace the double newline with
+    // a single newline so the `* <header>:` line immediately follows the stats.
+    message.push('\n');
+    message.push_str(shortlog_only.trim_start_matches('\n'));
+    message
+}
+
+fn collect_side_subjects_with_stats_loader<F>(
+    start: ObjectHash,
+    excluded: &HashSet<ObjectHash>,
+    limit: usize,
+    max_scan: usize,
+    current_user: Option<&str>,
+    mut load: F,
+) -> Result<SideSubjectsWithStats, CliError>
+where
+    F: FnMut(ObjectHash) -> Result<Commit, String>,
+{
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([start]);
+    let mut subjects = Vec::with_capacity(limit.min(64));
+    let mut total = 0usize;
+    let mut author_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut committer_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let me = current_user.unwrap_or_default();
+
+    while let Some(commit_id) = queue.pop_front() {
+        if excluded.contains(&commit_id) || !seen.insert(commit_id) {
+            continue;
+        }
+        if total >= max_scan {
+            tracing::warn!(
+                max_scan,
+                "merge shortlog commit scan exceeded limit; refusing to synthesize truncated count"
+            );
+            return Err(shortlog_scan_limit_error());
+        }
+        let commit = load(commit_id)
+            .map_err(|msg| CliError::fatal(msg).with_stable_code(StableErrorCode::RepoCorrupt))?;
+        total += 1;
+        *author_counts.entry(commit.author.name.clone()).or_insert(0) += 1;
+        if commit.committer.name != me && commit.committer.name != commit.author.name {
+            *committer_counts
+                .entry(commit.committer.name.clone())
+                .or_insert(0) += 1;
+        }
+        if subjects.len() < limit {
+            let subject = parse_commit_msg(&commit.message)
+                .0
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            subjects.push(subject);
+        }
+        for parent in commit.parent_commit_ids {
+            if !excluded.contains(&parent) && !seen.contains(&parent) {
+                queue.push_back(parent);
+            }
+        }
+    }
+
+    let mut authors: Vec<(String, usize)> = author_counts.into_iter().collect();
+    authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut committers: Vec<(String, usize)> = committer_counts.into_iter().collect();
+    committers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    Ok(SideSubjectsWithStats {
+        side: SideSubjects { subjects, total },
+        authors,
+        committers,
+    })
 }
 
 fn load_commit(commit_id: ObjectHash) -> Result<Commit, String> {

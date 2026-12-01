@@ -10301,3 +10301,301 @@ fn pretty_format_has_no_trailing_newline() {
     assert_ne!(out.stdout.last().copied(), Some(b'\n'));
     assert_eq!(out.stdout, b"two\none");
 }
+
+// ===========================================================================
+// Issue #1040 I1040-01: `log -g` / `--walk-reflogs` newest-first reflog walk
+// ===========================================================================
+
+fn i1040_setup_two_commit_repo() -> tempfile::TempDir {
+    use super::{assert_cli_success, init_repo_via_cli, run_libra_command};
+
+    let repo = tempfile::tempdir().expect("create i1040 repo");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Reflog Committer"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "reflog@example.com"], p),
+        "config user.email",
+    );
+    std::fs::write(p.join("a.txt"), "first\n").expect("write first");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add first");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "first", "--no-verify"], p),
+        "commit first",
+    );
+    std::fs::write(p.join("a.txt"), "second\n").expect("write second");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add second");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit second",
+    );
+    repo
+}
+
+fn i1040_reflog_summaries(repo: &std::path::Path, ref_arg: Option<&str>) -> Vec<String> {
+    use super::{assert_cli_success, run_libra_command};
+
+    let mut argv = vec!["reflog"];
+    if let Some(r) = ref_arg {
+        argv.push(r);
+    }
+    let out = run_libra_command(&argv, repo);
+    assert_cli_success(&out, &format!("libra {argv:?}"));
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            // `libra reflog` lines have format: `<oid> <ref>@{<n>}: <action>: <message>`
+            line.split_once("}: ")
+                .map(|(_, rest)| rest.to_string())
+                .unwrap_or_else(|| panic!("unexpected reflog line format: {line}"))
+        })
+        .collect()
+}
+
+#[test]
+fn log_issue1040_reflog_subject_newest() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let summaries = i1040_reflog_summaries(repo.path(), None);
+    let out = run_libra_command(&["log", "-g", "--format=%gs", "-1"], repo.path());
+    assert_cli_success(&out, "log -g --format=%gs -1");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end_matches('\n'),
+        summaries[0]
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_order() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let summaries = i1040_reflog_summaries(repo.path(), None);
+    assert!(summaries.len() >= 2, "expected at least 2 reflog entries");
+    let out = run_libra_command(&["log", "-g", "--format=%gs", "-2"], repo.path());
+    assert_cli_success(&out, "log -g --format=%gs -2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let out_lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(out_lines.len(), 2, "expected 2 lines, got: {out_lines:?}");
+    assert_eq!(out_lines[0], summaries[0]);
+    assert_eq!(out_lines[1], summaries[1]);
+    assert_ne!(out_lines[0], out_lines[1]);
+}
+
+#[test]
+fn log_issue1040_reflog_branch_selector() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "-c", "B"], p), "switch -c B");
+    std::fs::write(p.join("b.txt"), "branch-b\n").expect("write b");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add b");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "on-branch-B", "--no-verify"], p),
+        "commit on B",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+
+    let b_summaries = i1040_reflog_summaries(p, Some("refs/heads/B"));
+    assert!(!b_summaries.is_empty(), "refs/heads/B must have reflog");
+    let out = run_libra_command(&["log", "-g", "--format=%gs", "-1", "B"], p);
+    assert_cli_success(&out, "log -g --format=%gs -1 B");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end_matches('\n'),
+        b_summaries[0]
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_header_line() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "-1"], repo.path());
+    assert_cli_success(&out, "log -g -1");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines.len() >= 2 && lines[0].starts_with("commit "),
+        "unexpected log -g output:\n{stdout}"
+    );
+    assert!(
+        lines[1].starts_with("Reflog: HEAD@{0} ("),
+        "expected Reflog header right after commit line, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_message_line() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let summaries = i1040_reflog_summaries(repo.path(), None);
+    let out = run_libra_command(&["log", "-g", "-1"], repo.path());
+    assert_cli_success(&out, "log -g -1");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(lines.len() >= 3, "unexpected log -g output:\n{stdout}");
+    assert_eq!(lines[2], format!("Reflog message: {}", summaries[0]));
+}
+
+#[test]
+fn log_issue1040_reflog_committer_identity() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let p = repo.path();
+    std::fs::write(p.join("a.txt"), "third-diff-author\n").expect("write third");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add third");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-m",
+                "third",
+                "--author",
+                "Different Author <author@example.com>",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit with distinct author",
+    );
+
+    let out = run_libra_command(&["log", "-g", "-1"], p);
+    assert_cli_success(&out, "log -g -1");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let reflog_line = stdout
+        .lines()
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing Reflog line in:\n{stdout}"));
+    assert_eq!(
+        reflog_line, "Reflog: HEAD@{0} (Reflog Committer <reflog@example.com>)",
+        "Reflog header must carry reflog committer identity, not commit author"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_same_timestamp_id_order() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let p = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Insert two reflog entries with the exact same timestamp via GitStore
+    // (works identically on both SQLite and Redb backends without cwd mutation).
+    let storage = p.join(".libra");
+    let same_ts = 1_900_000_000_i64;
+    let oid_clone = head_oid.clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    rt.block_on(async move {
+        let store = libra::storage::runtime::open_git_store_read_write(&storage)
+            .await
+            .expect("open git_store");
+        let key = libra::storage::RefKey::LocalBranch {
+            name: "main".to_string(),
+        };
+        let current = store
+            .get_ref(&key)
+            .await
+            .expect("get main ref")
+            .expect("main ref exists");
+        let older_entry = libra::storage::ReflogWrite {
+            ref_name: "HEAD".to_string(),
+            old_oid: oid_clone.clone(),
+            new_oid: oid_clone.clone(),
+            timestamp: same_ts,
+            committer_name: "Reflog Committer".to_string(),
+            committer_email: "reflog@example.com".to_string(),
+            action: "commit".to_string(),
+            message: "same-ts-smaller-id".to_string(),
+            worktree_id: None,
+        };
+        let newer_entry = libra::storage::ReflogWrite {
+            ref_name: "HEAD".to_string(),
+            old_oid: oid_clone.clone(),
+            new_oid: oid_clone,
+            timestamp: same_ts,
+            committer_name: "Reflog Committer".to_string(),
+            committer_email: "reflog@example.com".to_string(),
+            action: "commit".to_string(),
+            message: "same-ts-larger-id".to_string(),
+            worktree_id: None,
+        };
+        store
+            .update_ref_cas(
+                &key,
+                Some(&current),
+                Some(&current),
+                &[older_entry, newer_entry],
+            )
+            .await
+            .expect("append same-timestamp reflog entries");
+    });
+
+    let out = run_libra_command(&["log", "-g", "--format=%gs", "-2"], p);
+    assert_cli_success(&out, "log -g --format=%gs -2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["commit: same-ts-larger-id", "commit: same-ts-smaller-id"],
+        "larger id must precede smaller id when timestamps match"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_unsupported_guard() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let p = repo.path();
+    let guarded: &[&[&str]] = &[
+        &["log", "-g", "--graph"],
+        &["log", "-g", "--reverse"],
+        &["log", "-g", "HEAD~1..HEAD"],
+        &["--json", "log", "-g"],
+        &["--machine", "log", "-g"],
+        &["log", "-g", "--oneline"],
+    ];
+
+    for argv in guarded {
+        let out = run_libra_command(argv, p);
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for guarded {argv:?}, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "expected empty stdout for guarded {argv:?}, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn log_issue1040_reflog_zero_count_emits_empty() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "-n", "0"], repo.path());
+    assert_cli_success(&out, "log -g -n 0");
+    assert!(
+        out.stdout.is_empty(),
+        "log -g -n 0 must emit empty stdout, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

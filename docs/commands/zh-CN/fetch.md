@@ -531,4 +531,6 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 
 ext:: transport follows the configured policy
 
-默认情况下，`ext::` 远程 spec 会在 SSH spec 解析之前且不启动任何子进程时被拒绝。`fetch` 对被拒绝的 `ext::` 远程返回 `LBR-CLI-003` 与退出码 `129`（消息含 `transport 'ext' not allowed`），这是相对 Git `fatal` 退出码 `128` 的显式兼容差异。
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+默认情况下，`ext::` 远程 spec 会在 SSH spec 解析之前且不启动任何子进程时被拒绝。`fetch` 对被拒绝的 `ext::` 远程返回 `LBR-CLI-003` 与退出码 `129`（消息含 `transport 'ext' not allowed`），这是相对 Git `fatal` 退出码 `128` 的显式兼容差异。策略允许时（`protocol.ext.allow`、`protocol.allow` 或 `GIT_ALLOW_PROTOCOL`），Libra 按 `git-remote-ext` 规则不经 shell 直接以参数向量启动子进程，设置 `GIT_EXT_SERVICE` 与 `GIT_EXT_SERVICE_NOPREFIX`，并经 stdio 完成 pkt-line 发现、fetch 与 push。完整 Libra 服务端 TC-2198 验收仍依赖 I1048-05、I1048-06 与 I1048-08。

@@ -2703,9 +2703,12 @@ async fn plan_create_tracking(
 /// Interpret `@{upstream}` / `<branch>@{upstream}` as a local branch name for
 /// branch-management commands (e.g. `libra branch -f @{upstream} <start-point>`).
 ///
-/// Matches Git's `interpret_branch_name` for `@{upstream}` (BR-06 / #684):
+/// Matches Git's `interpret_branch_name` for `@{upstream}` / `@{u}` (case-insensitive)
+/// and `<branch>@{upstream}` / `<branch>@{u}` (BR-06, BR-32, BR-31 / #684):
 /// - Local upstream (`branch.<name>.remote = .`) resolves to the short local
-///   branch name.
+///   branch name (even on detached HEAD when `<branch>` is specified explicitly).
+/// - Implicit `@{upstream}` / `@{u}` on detached HEAD fails closed with
+///   `HEAD does not point to a branch`.
 /// - Remote-tracking upstream (`refs/remotes/<r>/<b>`) is NOT a local branch
 ///   name and fails closed with [`BranchError::InvalidName`] without updating
 ///   any reference (`t3204#4`).
@@ -2725,6 +2728,13 @@ async fn interpret_local_branch_name(raw: &str) -> Result<String, BranchError> {
         Err(crate::utils::util::CommitBaseError::CorruptReference(detail)) => {
             Err(BranchError::DelegatedCli(
                 CliError::fatal(detail).with_stable_code(StableErrorCode::RepoCorrupt),
+            ))
+        }
+        Err(crate::utils::util::CommitBaseError::InvalidReference(detail))
+            if detail == "HEAD does not point to a branch" =>
+        {
+            Err(BranchError::DelegatedCli(
+                CliError::fatal(detail).with_stable_code(StableErrorCode::RepoStateInvalid),
             ))
         }
         Err(_) => Err(BranchError::InvalidName(raw.to_string())),

@@ -3904,3 +3904,279 @@ fn incomplete_reset_recovery_blocks_fuse_worktree_remove() {
         registry_bytes
     );
 }
+
+#[tokio::test]
+async fn tc2291_worktree_add_path_rejected_does_not_migrate() {
+    use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+    use sha2::{Digest, Sha256};
+
+    let parent = tempdir().expect("parent tempdir");
+    let repo_dir = parent.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    init_repo_via_cli(&repo_dir);
+    configure_identity_via_cli(&repo_dir);
+    std::fs::write(repo_dir.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], &repo_dir), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo_dir),
+        "commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], &repo_dir),
+        "create branch other",
+    );
+
+    let sqlite_db = repo_dir.join(".libra").join("libra.db");
+    let removed_version: Option<i64> = if sqlite_db.exists() {
+        let url = format!("sqlite://{}?mode=rw", sqlite_db.display());
+        let conn = Database::connect(&url).await.expect("open sqlite directly");
+        let max_ver: i64 = conn
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT MAX(version) FROM schema_versions",
+            ))
+            .await
+            .expect("query max version")
+            .expect("max version row")
+            .try_get_by_index(0)
+            .expect("max version i64");
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "DELETE FROM schema_versions WHERE version = ?",
+            [max_ver.into()],
+        ))
+        .await
+        .expect("delete max version");
+        conn.close().await.expect("close sqlite");
+        Some(max_ver)
+    } else {
+        None
+    };
+
+    let db_path = if sqlite_db.exists() {
+        sqlite_db.clone()
+    } else {
+        std::fs::read_dir(repo_dir.join(".libra").join("redb"))
+            .expect("read .libra/redb")
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("git.") && n.ends_with(".redb"))
+            })
+            .expect("find git.*.redb")
+    };
+    let hash_before = Sha256::digest(std::fs::read(&db_path).expect("read db before"));
+
+    let lock_path = repo_dir.join(".libra").join("worktrees.lock");
+    let target_dir = parent.path().join("other-wt");
+    assert!(!lock_path.exists(), "lock must not exist before command");
+    assert!(
+        !target_dir.exists(),
+        "target dir must not exist before command"
+    );
+
+    let out = run_libra_command(&["worktree", "add", "../other-wt", "other"], &repo_dir);
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "expected exit 129, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("libra worktree add other-wt other --path ../other-wt"),
+        "expected replacement hint in stderr, got: {stderr}"
+    );
+
+    if let Some(max_ver) = removed_version {
+        let url = format!("sqlite://{}?mode=ro", sqlite_db.display());
+        let conn = Database::connect(&url)
+            .await
+            .expect("reopen sqlite read-only");
+        let count: i64 = conn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT COUNT(*) FROM schema_versions WHERE version = ?",
+                [max_ver.into()],
+            ))
+            .await
+            .expect("re-query removed version")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count i64");
+        conn.close().await.expect("close sqlite");
+        assert_eq!(
+            count, 0,
+            "removed schema_versions row {max_ver} must still be absent"
+        );
+    }
+
+    let hash_after = Sha256::digest(std::fs::read(&db_path).expect("read db after"));
+    assert_eq!(
+        hash_before, hash_after,
+        "database SHA-256 must not change on rejected path-shaped worktree add"
+    );
+    assert!(
+        !lock_path.exists(),
+        "worktrees.lock must not be created on rejected add"
+    );
+    assert!(
+        !target_dir.exists(),
+        "target directory must not be created on rejected add"
+    );
+}
+
+#[test]
+fn tc2291_worktree_add_path_first_with_git_compat() {
+    let parent = tempdir().expect("parent tempdir");
+    let repo_dir = parent.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    init_repo_via_cli(&repo_dir);
+    configure_identity_via_cli(&repo_dir);
+    std::fs::create_dir_all(repo_dir.join("random/dir")).expect("create random/dir");
+    std::fs::write(repo_dir.join("random/dir/f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo_dir),
+        "commit c1",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "other"], &repo_dir),
+        "switch -c other",
+    );
+    std::fs::write(repo_dir.join("random/dir/f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo_dir),
+        "commit c2",
+    );
+    std::fs::write(repo_dir.join("random/dir/g.txt"), "c3\n").expect("write c3");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], &repo_dir),
+        "commit c3",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &repo_dir),
+        "switch main",
+    );
+
+    let add_out = run_libra_command(
+        &["worktree", "add", "--git-compat", "../other-wt", "other"],
+        &repo_dir,
+    );
+    assert_cli_success(&add_out, "worktree add --git-compat ../other-wt other");
+
+    let wt_dir = parent.path().join("other-wt");
+    assert!(wt_dir.is_dir(), "linked worktree directory must exist");
+
+    // Verify worktree is registered with NAME `other-wt` and attached to branch `other`.
+    let list_out = run_libra_command(&["--json", "worktree", "list"], &repo_dir);
+    assert_cli_success(&list_out, "worktree list --json");
+    let list_json = parse_json_stdout(&list_out);
+    let entries = list_json["data"]["worktrees"]
+        .as_array()
+        .expect("worktrees array");
+    let wt_entry = entries
+        .iter()
+        .find(|e| e["name"] == "other-wt")
+        .expect("worktree entry named other-wt");
+    assert_eq!(wt_entry["is_main"], false);
+
+    let head_branch = run_libra_command(&["branch", "--show-current"], &wt_dir);
+    assert_cli_success(&head_branch, "branch --show-current in other-wt");
+    assert_eq!(String::from_utf8_lossy(&head_branch.stdout).trim(), "other");
+
+    // Run `rebase --onto HEAD^^ HEAD^` from subdirectory `random/dir`.
+    let sub_dir = wt_dir.join("random/dir");
+    assert!(sub_dir.is_dir(), "random/dir must exist in other-wt");
+    let rebase_out = run_libra_command(&["rebase", "--onto", "HEAD^^", "HEAD^"], &sub_dir);
+    assert_cli_success(&rebase_out, "rebase --onto HEAD^^ HEAD^ in random/dir");
+
+    let log_out = run_libra_command(&["log", "--format=%s"], &wt_dir);
+    assert_cli_success(&log_out, "log after rebase");
+    let subjects: Vec<&str> = std::str::from_utf8(&log_out.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(
+        subjects,
+        vec!["c3", "c1"],
+        "rebase should drop c2 and replay c3 onto c1"
+    );
+}
+
+#[test]
+fn tc2291_worktree_add_git_compat_no_target() {
+    let parent = tempdir().expect("parent tempdir");
+    let repo_dir = parent.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    init_repo_via_cli(&repo_dir);
+    configure_identity_via_cli(&repo_dir);
+    std::fs::write(repo_dir.join("f.txt"), "hello\n").expect("write f.txt");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo_dir), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo_dir),
+        "commit",
+    );
+    let source_head =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo_dir).stdout)
+            .trim()
+            .to_string();
+
+    let add_out = run_libra_command(
+        &["worktree", "add", "--git-compat", "../other-wt"],
+        &repo_dir,
+    );
+    assert_cli_success(&add_out, "worktree add --git-compat ../other-wt");
+
+    let wt_dir = parent.path().join("other-wt");
+    assert!(wt_dir.is_dir(), "linked worktree directory must exist");
+
+    // Verify worktree NAME is `other-wt` and HEAD is detached at source commit.
+    let list_out = run_libra_command(&["--json", "worktree", "list"], &repo_dir);
+    assert_cli_success(&list_out, "worktree list --json");
+    let list_json = parse_json_stdout(&list_out);
+    let entries = list_json["data"]["worktrees"]
+        .as_array()
+        .expect("worktrees array");
+    let wt_entry = entries
+        .iter()
+        .find(|e| e["name"] == "other-wt")
+        .expect("worktree entry named other-wt");
+    assert_eq!(wt_entry["is_main"], false);
+
+    let wt_branch_json = run_libra_command(&["--json", "branch", "--show-current"], &wt_dir);
+    assert_cli_success(
+        &wt_branch_json,
+        "--json branch --show-current in detached wt",
+    );
+    let wt_branch_val = parse_json_stdout(&wt_branch_json);
+    assert_eq!(
+        wt_branch_val["data"]["detached"], true,
+        "detached worktree must have detached=true: {wt_branch_val}"
+    );
+    assert!(
+        wt_branch_val["data"]["name"].is_null(),
+        "detached worktree must have no branch name: {wt_branch_val}"
+    );
+    assert_eq!(
+        wt_branch_val["data"]["commit"].as_str(),
+        Some(source_head.as_str()),
+        "detached worktree HEAD must match source commit"
+    );
+
+    let wt_head =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &wt_dir).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        wt_head, source_head,
+        "detached worktree HEAD must match source commit"
+    );
+}
