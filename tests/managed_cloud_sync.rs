@@ -3789,7 +3789,7 @@ fn self_managed_clear_metadata_cache_requires_force_and_preserves_hash_on_prefli
     assert!(!bad_batch.status.success());
     assert_hash_intact("batch-size 0 preflight failure");
 
-    // 3. `--force` + missing D1/R2 credentials -> fails preflight (LBR-AUTH-001) before clearing cache.
+    // 3. `--force` + missing D1/R2 credentials -> fails preflight (LBR-CLOUD-001) before clearing cache.
     let missing_env = run_managed_sync_cli(
         &repo,
         &home,
@@ -3804,7 +3804,7 @@ fn self_managed_clear_metadata_cache_requires_force_and_preserves_hash_on_prefli
     assert!(!missing_env.status.success());
     let missing_env_err = String::from_utf8_lossy(&missing_env.stderr);
     assert!(
-        missing_env_err.contains("LBR-AUTH-001"),
+        missing_env_err.contains("LBR-CLOUD-001"),
         "{missing_env_err}"
     );
     assert_hash_intact("missing D1/R2 env preflight failure");

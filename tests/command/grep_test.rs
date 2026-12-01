@@ -3982,3 +3982,341 @@ fn gp03_json_column() {
         .collect();
     assert_eq!(cols, vec![5, 5, 5, 5, 5]);
 }
+
+// ---------------------------------------------------------------------------
+// GP-05: Binary file detection & reporting (ADR-GP-07)
+// ---------------------------------------------------------------------------
+
+fn grep_fx_with_attr(root: &Path, attr_content: &str) -> PathBuf {
+    let repo = grep_fx(root);
+    fs::write(repo.join(".gitattributes"), attr_content).expect("write .gitattributes");
+    repo
+}
+
+fn grep_fx_with_index_attr(root: &Path) -> PathBuf {
+    let repo = grep_fx_with_attr(root, "text.txt -diff\n");
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes"], &repo),
+        "add .gitattributes",
+    );
+    fs::remove_file(repo.join(".gitattributes")).expect("remove worktree .gitattributes");
+    repo
+}
+
+#[test]
+fn gp05_match_line() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "ina", "bin"], &repo);
+    assert_cli_success(&out, "gp05_match_line");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Binary file bin matches\n"
+    );
+}
+
+#[test]
+fn gp05_match_stderr_empty() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "ina", "bin"], &repo);
+    assert_cli_success(&out, "gp05_match_stderr_empty");
+    assert!(
+        out.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn gp05_files_with_matches() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-l", "ina", "bin"], &repo);
+    assert_cli_success(&out, "gp05_files_with_matches");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "bin\n");
+}
+
+#[test]
+fn gp05_count() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-c", "ina", "bin"], &repo);
+    assert_cli_success(&out, "gp05_count");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "bin:1\n");
+}
+
+#[test]
+fn gp05_quiet_exit() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-q", "ina", "bin"], &repo);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn gp05_ignore_binary_exit() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-I", "ina", "bin"], &repo);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn gp05_ignore_binary_stderr() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-I", "ina", "bin"], &repo);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn gp05_files_without_match_exit() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-L", "ina", "bin"], &repo);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn gp05_invert() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-v", "zzz", "bin"], &repo);
+    assert_cli_success(&out, "gp05_invert");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Binary file bin matches\n"
+    );
+}
+
+#[test]
+fn gp05_rev() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "ina", "HEAD", "--", "bin"], &repo);
+    assert_cli_success(&out, "gp05_rev");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Binary file HEAD:bin matches\n"
+    );
+}
+
+#[test]
+fn gp05_cached() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--cached", "ina", "bin"], &repo);
+    assert_cli_success(&out, "gp05_cached");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Binary file bin matches\n"
+    );
+}
+
+#[test]
+fn gp05_text_flag() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-a", "ina", "bin"], &repo);
+    assert_cli_success(&out, "gp05_text_flag");
+    assert_eq!(out.stdout.as_slice(), b"bin:binary\0file\0m[*]c\0*\0\n");
+}
+
+#[test]
+fn gp05_attr_worktree() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_attr(root.path(), "text.txt -diff\n");
+    let out = run_libra_command(&["grep", "text", "text.txt"], &repo);
+    assert_cli_success(&out, "gp05_attr_worktree");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Binary file text.txt matches\n"
+    );
+}
+
+#[test]
+fn gp05_attr_cached() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_attr(root.path(), "text.txt -diff\n");
+    let out = run_libra_command(&["grep", "--cached", "text", "text.txt"], &repo);
+    assert_cli_success(&out, "gp05_attr_cached");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Binary file text.txt matches\n"
+    );
+}
+
+#[test]
+fn gp05_attr_rev() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_attr(root.path(), "text.txt -diff\n");
+    let out = run_libra_command(&["grep", "text", "HEAD", "--", "text.txt"], &repo);
+    assert_cli_success(&out, "gp05_attr_rev");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Binary file HEAD:text.txt matches\n"
+    );
+}
+
+#[test]
+fn gp05_attr_index_fallback() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_index_attr(root.path());
+    let out = run_libra_command(&["grep", "text", "text.txt"], &repo);
+    assert_cli_success(&out, "gp05_attr_index_fallback");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Binary file text.txt matches\n"
+    );
+}
+
+#[test]
+fn gp05_attr_rev_ignores_index() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_index_attr(root.path());
+    let out = run_libra_command(&["grep", "text", "HEAD", "--", "text.txt"], &repo);
+    assert_cli_success(&out, "gp05_attr_rev_ignores_index");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "HEAD:text.txt:text\n");
+}
+
+#[test]
+fn gp05_attr_binary_macro() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_attr(root.path(), "text.txt binary\n");
+    let out = run_libra_command(&["grep", "text", "text.txt"], &repo);
+    assert_cli_success(&out, "gp05_attr_binary_macro");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Binary file text.txt matches\n"
+    );
+}
+
+#[test]
+fn gp05_attr_diff_forces_text() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_attr(root.path(), "bin diff\n");
+    let out = run_libra_command(&["grep", "ina", "bin"], &repo);
+    assert_cli_success(&out, "gp05_attr_diff_forces_text");
+    assert_eq!(out.stdout.as_slice(), b"bin:binary\0file\0m[*]c\0*\0\n");
+}
+
+#[test]
+fn gp05_json_binary_matches() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["--json", "grep", "ina", "bin"], &repo);
+    assert_cli_success(&out, "gp05_json_binary_matches");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["binary_matches"], serde_json::json!(["bin"]));
+    assert_eq!(json["data"]["total_matches"], 1);
+    assert_eq!(json["data"]["total_files"], 1);
+    assert_eq!(json["data"]["matches"], serde_json::json!([]));
+}
+
+#[test]
+fn gp05_attr_diff_then_binary() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_attr(root.path(), "text.txt diff binary\n");
+    let out = run_libra_command(&["grep", "text", "--", "text.txt"], &repo);
+    assert_cli_success(&out, "gp05_attr_diff_then_binary");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Binary file text.txt matches\n"
+    );
+}
+
+#[test]
+fn gp05_attr_binary_then_diff() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_attr(root.path(), "text.txt binary diff\n");
+    let out = run_libra_command(&["grep", "text", "--", "text.txt"], &repo);
+    assert_cli_success(&out, "gp05_attr_binary_then_diff");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "text.txt:text\n");
+}
+
+#[test]
+fn gp05_attr_binary_then_unset() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_attr(root.path(), "text.txt binary !diff\n");
+    let out = run_libra_command(&["grep", "text", "--", "text.txt"], &repo);
+    assert_cli_success(&out, "gp05_attr_binary_then_unset");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "text.txt:text\n");
+}
+
+#[test]
+fn gp05_attr_tree_object_ignored() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_attr(root.path(), "text.txt -diff\n");
+    let out = run_libra_command(&["grep", "text", "HEAD^{tree}", "--", "text.txt"], &repo);
+    assert_cli_success(&out, "gp05_attr_tree_object_ignored");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "HEAD^{tree}:text.txt:text\n"
+    );
+}
+
+#[test]
+fn gp05_attr_tree_object_ignore_binary_flag() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_attr(root.path(), "text.txt -diff\n");
+    let out = run_libra_command(
+        &["grep", "-I", "text", "HEAD^{tree}", "--", "text.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp05_attr_tree_object_ignore_binary_flag");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "HEAD^{tree}:text.txt:text\n"
+    );
+}
+
+#[test]
+fn gp05_attr_blob_rev() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_attr(root.path(), "text.txt -diff\n");
+    let out = run_libra_command(&["grep", "text", "HEAD:text.txt"], &repo);
+    assert_cli_success(&out, "gp05_attr_blob_rev");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Binary file HEAD:text.txt matches\n"
+    );
+}
+
+#[test]
+fn gp05_ignore_then_text() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-I", "-a", "ina", "bin"], &repo);
+    assert_cli_success(&out, "gp05_ignore_then_text");
+    assert_eq!(out.stdout.as_slice(), b"bin:binary\0file\0m[*]c\0*\0\n");
+}
+
+#[test]
+fn gp05_text_then_ignore_exit() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-a", "-I", "ina", "bin"], &repo);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn gp05_index_loaded_once() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx_with_index_attr(root.path());
+    let out = run_libra_command_with_env(
+        &["grep", "text", "--", "text.txt", "t"],
+        &repo,
+        &[("LIBRA_TEST_GREP_ATTR_STATS", "1")],
+    );
+    assert_cli_success(&out, "gp05_index_loaded_once");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "grep-attr-stats: index-loads=1\n"
+    );
+}

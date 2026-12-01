@@ -56,6 +56,16 @@ upload-pack failures exit 128 and a program path starting with a dash is rejecte
 
 `I1044-03` 失败合同与参数卫生：程序不存在与 helper 非 0 退出映射 `LBR-NET-001`（退出 128），广告超限与坏 pkt-line 映射 `LBR-NET-002`（退出 128），`-` 开头程序路径及网络 URL（含 `ssh://`、`https://`）或 bundle 文件在启动前以 `LBR-CLI-002`（退出 129）拒绝，程序路径中的 shell 元字符按字面量传递给 `Command::new`。与 Git 的有意差异：① Git `connect.c:1484-1485` 仅拒绝 `-` 开头的仓库路径，Libra 额外在启动前拒绝 `-` 开头的 `--upload-pack` 程序路径；② helper 输出完整广告后非 0 退出时，Git `transport.c:1029` 在 `disconnect_git` 丢弃 `finish_connect` 返回值并退出 0，Libra 仍以 128 失败。
 
+`I1044-06` 子进程回收与 5 秒读空闲超时：广告超过 `16777216` 字节、增量 pkt-line 标头校验遇到非十六进制/非法长度，或关闭 stdin 后连续 5 秒没有收到广告字节时，先 `kill` 并 `wait` 回收本命令启动的 helper 再以 `LBR-NET-002`（退出 128）返回。5 秒读空闲超时是与 Git 的有意差异（Git 不设该超时）。
+
+upload-pack kills a helper that hangs or sends a bad advertisement
+
+`I1044-04` 缺失 `.git` 路径别名（ADR-I1044-03）：仅在 `ls_remote.rs` 内、不带 `--upload-pack` 且输入为普通本地路径（排除 `file://` URL 与 SSH 写法）时，若去掉末尾 `/` 后末级恰为 `.git`、`symlink_metadata` 以 `NotFound` 失败（真实 `.git` 与悬空符号链接均不替换）且父目录存在同级 `.libra` 仓库，则在构造客户端前改用父目录；`From <url>`、`--get-url`、`--json` 的 `url` 与错误信息保留原 URL。`fetch`、`pull`、`clone` 与 `push` 不改道，对缺失 `.git` 路径仍失败且不修改目标。
+
+a missing .git path opens the sibling Libra repository
+
+fetch and push still fail on a missing .git path
+
 
 ## 还未实现的功能
 

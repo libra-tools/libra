@@ -7544,6 +7544,23 @@ async fn checkpoint_snapshot_durable_oids_with_catalog<C: ConnectionTrait>(
 /// Verify a supplied checkpoint catalog against an explicitly fenced traces
 /// head. Cloud restore uses the head stored in the completed capture manifest
 /// instead of trusting independently uploaded generic reference metadata.
+static ALLOW_IN_PROCESS_CHECKPOINT_IO_IN_UNIT_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Opt `libra --lib` unit tests into the in-process checkpoint durability
+/// verifier that `history.rs` used under `cfg(test)` prior to the `WSM-04`
+/// crate split (never called by production code or CLI binaries).
+#[doc(hidden)]
+pub fn enable_in_process_checkpoint_io_for_unit_tests() {
+    ALLOW_IN_PROCESS_CHECKPOINT_IO_IN_UNIT_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn use_in_process_checkpoint_io() -> bool {
+    cfg!(test)
+        || ALLOW_IN_PROCESS_CHECKPOINT_IO_IN_UNIT_TEST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[doc(hidden)]
 pub async fn checkpoint_rows_snapshot_durable_oids_from_head(
     repo_path: &Path,
@@ -7559,8 +7576,9 @@ pub async fn checkpoint_rows_snapshot_durable_oids_from_head(
     .and_then(|r| r.to_object_hash())
     .map_err(|error| anyhow!("invalid fenced refs/libra/traces head: {error}"))?;
 
-    #[cfg(not(test))]
-    if let Some(deadline) = deadline {
+    if !use_in_process_checkpoint_io()
+        && let Some(deadline) = deadline
+    {
         let checkpoints = checkpoints
             .iter()
             .map(|checkpoint| CheckpointDurabilityHelperSpec {
@@ -7629,8 +7647,7 @@ pub async fn checkpoint_reasoning_artifact_proofs(
     if checkpoints.is_empty() {
         return Ok(Vec::new());
     }
-    #[cfg(not(test))]
-    {
+    if !use_in_process_checkpoint_io() {
         let object_format =
             CheckpointOpaqueObjectFormat::from_kind(git_internal::hash::get_hash_kind());
         return match invoke_checkpoint_object_helper(
@@ -7648,30 +7665,6 @@ pub async fn checkpoint_reasoning_artifact_proofs(
             CheckpointObjectIoHelperResponse::Error { code } => bail!("{}", code.user_message()),
             _ => bail!("checkpoint object-I/O helper returned unexpected lifecycle evidence"),
         };
-    }
-    #[cfg(test)]
-    verify_reasoning_artifact_checkpoints(repo_path, checkpoints, Some(deadline))
-}
-
-/// In-process counterpart of [`checkpoint_reasoning_artifact_proofs`] for unit
-/// tests in downstream workspace crates (`libra --lib`) where `libra-ai` is
-/// compiled with `cfg(not(test))` and no CLI helper executable is registered.
-#[doc(hidden)]
-pub async fn checkpoint_reasoning_artifact_proofs_in_process(
-    repo_path: &Path,
-    checkpoints: &[ReasoningArtifactCheckpointSpec],
-    deadline: Instant,
-) -> Result<Vec<ReasoningArtifactCheckpointProof>> {
-    if Instant::now() >= deadline
-        || checkpoints.len() > CHECKPOINT_DURABILITY_MAX_REACHABLE_COMMITS
-        || checkpoints
-            .iter()
-            .any(|checkpoint| checkpoint.checkpoint_id.len() > 64 || checkpoint.tree_oid.len() > 64)
-    {
-        bail!("checkpoint lifecycle verification exceeds its deadline or input limits");
-    }
-    if checkpoints.is_empty() {
-        return Ok(Vec::new());
     }
     verify_reasoning_artifact_checkpoints(repo_path, checkpoints, Some(deadline))
 }

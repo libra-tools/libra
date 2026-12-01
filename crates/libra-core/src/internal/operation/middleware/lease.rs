@@ -86,12 +86,111 @@ pub struct ScopeLease {
     _parent: File,
 }
 
+const DETACHED_MARKER: &str = "detached_from_registry";
+
+#[derive(Clone, Copy)]
+struct WorktreeLeaseCheckOptions {
+    allow_detached: bool,
+    bypass_reset_recovery_gate: bool,
+}
+
+fn check_worktree_lease_gates(
+    gitdir: &Path,
+    options: WorktreeLeaseCheckOptions,
+) -> Result<(), OperationError> {
+    if !options.allow_detached {
+        let marker = gitdir.join(DETACHED_MARKER);
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => {
+                return Err(OperationError::WorktreeDetached {
+                    gitdir: gitdir.to_path_buf(),
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(OperationError::Storage(format!(
+                    "cannot inspect worktree lifecycle marker '{}': {err}",
+                    marker.display()
+                )));
+            }
+        }
+    }
+    if !options.bypass_reset_recovery_gate
+        && !crate::internal::worktree_io::recovery::recovery_guard_bypassed_for_test()
+    {
+        match crate::internal::worktree_io::recovery::find_incomplete_reset_recovery(gitdir) {
+            Ok(Some((op_id, manifest_path))) => {
+                return Err(OperationError::ResetRecoveryPending {
+                    op_id,
+                    manifest_path,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(OperationError::Storage(format!(
+                    "failed to inspect reset recovery state in '{}': {err}",
+                    gitdir.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ScopeLease {
-    pub(crate) async fn acquire(
+    pub async fn acquire(
         scope: &PinnedRequestScope,
         repo_id: &str,
     ) -> Result<Self, OperationError> {
         Self::acquire_with_permissions(scope, repo_id, LeaseFilePermissions::Umask).await
+    }
+
+    /// Acquire the worktree [`ScopeLease`] for `reset --recover` / crash
+    /// recovery: non-blocking `try_lock`, skips the incomplete-recovery refusal
+    /// check, and keeps the lock-held `DETACHED_MARKER` check (ADR-WC-02).
+    pub async fn acquire_for_reset_recovery(
+        scope: &PinnedRequestScope,
+        repo_id: &str,
+    ) -> Result<Self, OperationError> {
+        Self::acquire_with_permissions_mode(
+            scope,
+            repo_id,
+            LeaseFilePermissions::Umask,
+            false,
+            WorktreeLeaseCheckOptions {
+                allow_detached: false,
+                bypass_reset_recovery_gate: true,
+            },
+        )
+        .await
+    }
+
+    /// Acquire the target worktree [`ScopeLease`] for `worktree remove` /
+    /// `worktree move` with identity-aware handoff (ADR-WC-02): if the current
+    /// task already holds the lease for the exact canonical `scope.gitdir`,
+    /// re-runs the lock-held gates and returns `Ok(None)` without self-conflict.
+    pub async fn acquire_for_worktree_lifecycle(
+        scope: &PinnedRequestScope,
+        repo_id: &str,
+        allow_detached: bool,
+    ) -> Result<Option<Self>, OperationError> {
+        let options = WorktreeLeaseCheckOptions {
+            allow_detached,
+            bypass_reset_recovery_gate: false,
+        };
+        if super::held_worktree_scope_lease_matches(&scope.gitdir) {
+            check_worktree_lease_gates(&scope.gitdir, options)?;
+            return Ok(None);
+        }
+        Self::acquire_with_permissions_mode(
+            scope,
+            repo_id,
+            LeaseFilePermissions::Umask,
+            false,
+            options,
+        )
+        .await
+        .map(Some)
     }
 
     pub(super) async fn acquire_with_permissions(
@@ -99,15 +198,36 @@ impl ScopeLease {
         repo_id: &str,
         permissions: LeaseFilePermissions,
     ) -> Result<Self, OperationError> {
-        Self::acquire_with_permissions_mode(scope, repo_id, permissions, false).await
+        Self::acquire_with_permissions_mode(
+            scope,
+            repo_id,
+            permissions,
+            false,
+            WorktreeLeaseCheckOptions {
+                allow_detached: false,
+                bypass_reset_recovery_gate: false,
+            },
+        )
+        .await
     }
 
+    #[allow(dead_code)]
     pub(super) async fn acquire_with_permissions_wait(
         scope: &PinnedRequestScope,
         repo_id: &str,
         permissions: LeaseFilePermissions,
     ) -> Result<Self, OperationError> {
-        Self::acquire_with_permissions_mode(scope, repo_id, permissions, true).await
+        Self::acquire_with_permissions_mode(
+            scope,
+            repo_id,
+            permissions,
+            true,
+            WorktreeLeaseCheckOptions {
+                allow_detached: false,
+                bypass_reset_recovery_gate: false,
+            },
+        )
+        .await
     }
 
     async fn acquire_with_permissions_mode(
@@ -115,6 +235,7 @@ impl ScopeLease {
         repo_id: &str,
         permissions: LeaseFilePermissions,
         wait: bool,
+        check_options: WorktreeLeaseCheckOptions,
     ) -> Result<Self, OperationError> {
         let key = format!("{repo_id}:{}", scope.scope.storage_key());
         let gitdir_info = scope.gitdir.join("info");
@@ -152,6 +273,7 @@ impl ScopeLease {
                 .map_err(|error| lock_error(error, &key, &path))?;
         }
         verify_parent(&parent, &gitdir_info)?;
+        check_worktree_lease_gates(&scope.gitdir, check_options)?;
         Ok(Self {
             _file: file,
             _parent: parent,
@@ -160,7 +282,7 @@ impl ScopeLease {
 
     /// Repository-wide lease used by transitions that rewrite shared refs.
     /// Worktree leases intentionally live below this one in the lock order.
-    pub(crate) async fn acquire_repository(
+    pub async fn acquire_repository(
         scope: &PinnedRequestScope,
         repo_id: &str,
         shared_repository: Option<&str>,

@@ -33,7 +33,7 @@ EXAMPLES:
     libra tag -F notes.txt v1.1           Annotated tag with message from a file (- for stdin)
     libra tag -e v1.1                     Compose the annotated-tag message in an editor
     libra tag -e -m \"draft\" v1.1          Open the editor pre-filled with a message to edit
-    libra tag -l -n 2                     List tags with up to 2 annotation lines
+    libra tag -l -n2                      List tags with up to 2 annotation lines
     libra tag -l 'v1*' 'v2*'              List tags matching any of the given patterns
     libra tag -d v1.0                     Delete a tag
     libra tag --points-at HEAD            List tags pointing at HEAD's commit
@@ -85,9 +85,22 @@ pub struct TagArgs {
     #[clap(short, long, group = "action")]
     pub force: bool,
 
-    /// Number of annotation lines to display when listing tags (0 for tag names only)
-    #[clap(short, long)]
+    /// Number of annotation lines to display when listing tags (value must be
+    /// attached, e.g. `-n2` or `--n-lines=2`; bare `-n` defaults to 1; `0` for
+    /// tag names only).
+    #[clap(
+        short = 'n',
+        long = "n-lines",
+        value_name = "num",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "1"
+    )]
     pub n_lines: Option<usize>,
+
+    /// Sorting and filtering tags are case insensitive (ASCII)
+    #[clap(short = 'i', long = "ignore-case")]
+    pub ignore_case: bool,
 
     /// Only list tags pointing at the given object (default: HEAD; may be given
     /// more than once; argument is not peeled). Implies list mode.
@@ -157,6 +170,143 @@ pub struct TagArgs {
     /// Verify the PGP signature of the named annotated tag.
     #[clap(short = 'v', long = "verify", group = "action")]
     pub verify: bool,
+}
+
+/// Rewrite Git's attached `-n<num>` shorthand (e.g. `-n0`, `-n2`, or stacked
+/// `-ln2`) into `-n=<num>` for the `tag` subcommand before clap parses it.
+///
+/// Keeping `require_equals = true` on `TagArgs::n_lines` ensures that bare
+/// `-n 100` treats `100` as a pattern while `-n2` / `--n-lines=2` set the line
+/// count (matching Git's `PARSE_OPT_OPTARG` for `-n[<num>]`, `TG-03`).
+pub(crate) fn rewrite_tag_n_lines_args(argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let Some(command_index) = find_tag_subcommand_index(&argv) else {
+        return argv;
+    };
+    let mut out = Vec::with_capacity(argv.len() + 2);
+    out.extend(argv.iter().take(command_index + 1).cloned());
+    rewrite_tag_n_lines_tokens(&argv[command_index + 1..], &mut out);
+    out
+}
+
+fn find_tag_subcommand_index(args: &[std::ffi::OsString]) -> Option<usize> {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].to_str()?;
+        if arg == "--" {
+            let sub = i + 1;
+            return args
+                .get(sub)
+                .and_then(|value| value.to_str())
+                .is_some_and(|name| name == "tag")
+                .then_some(sub);
+        }
+        if matches!(
+            arg,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--progress" | "--max-connections"
+        ) {
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return (arg == "tag").then_some(i);
+    }
+    None
+}
+
+fn rewrite_tag_n_lines_tokens(tokens: &[std::ffi::OsString], out: &mut Vec<std::ffi::OsString>) {
+    let mut after_double_dash = false;
+    let mut expect_value = false;
+
+    for token in tokens {
+        if after_double_dash {
+            out.push(token.clone());
+            continue;
+        }
+        if expect_value {
+            out.push(token.clone());
+            expect_value = false;
+            continue;
+        }
+        if token == "--" {
+            after_double_dash = true;
+            out.push(token.clone());
+            continue;
+        }
+
+        let Some(text) = token.to_str() else {
+            out.push(token.clone());
+            continue;
+        };
+
+        if text.starts_with("--") {
+            if !text.contains('=')
+                && matches!(
+                    text,
+                    "--message"
+                        | "--file"
+                        | "--points-at"
+                        | "--contains"
+                        | "--no-contains"
+                        | "--merged"
+                        | "--no-merged"
+                        | "--sort"
+                        | "--progress"
+                        | "--max-connections"
+                )
+            {
+                expect_value = true;
+            }
+            out.push(token.clone());
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("-n") {
+            if !rest.is_empty() && !rest.starts_with('=') {
+                out.push(std::ffi::OsString::from(format!("-n={rest}")));
+            } else {
+                out.push(token.clone());
+            }
+            continue;
+        }
+
+        if let Some(short_body) = text.strip_prefix('-')
+            && !short_body.is_empty()
+        {
+            let mut prefix_end = 0;
+            let mut rewritten = false;
+            for (idx, ch) in short_body.char_indices() {
+                if matches!(ch, 'l' | 'd' | 'a' | 'e' | 'f' | 'i' | 's' | 'v') {
+                    prefix_end = idx + ch.len_utf8();
+                    continue;
+                }
+                if ch == 'n' {
+                    let rest = &short_body[idx + ch.len_utf8()..];
+                    if !rest.is_empty() && !rest.starts_with('=') {
+                        out.push(std::ffi::OsString::from(format!(
+                            "-{}",
+                            &short_body[..prefix_end]
+                        )));
+                        out.push(std::ffi::OsString::from(format!("-n={rest}")));
+                        rewritten = true;
+                    }
+                    break;
+                }
+                if matches!(ch, 'm' | 'F') && short_body[idx + ch.len_utf8()..].is_empty() {
+                    expect_value = true;
+                }
+                break;
+            }
+            if !rewritten {
+                out.push(token.clone());
+            }
+            continue;
+        }
+
+        out.push(token.clone());
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -798,10 +948,10 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
             None => None,
         };
         // In list mode all positional arguments act as glob patterns (union).
-        let patterns: Vec<regex::Regex> = args
+        let patterns: Vec<TagGlobMatcher> = args
             .patterns()
             .iter()
-            .map(|p| compile_tag_glob(p))
+            .map(|p| compile_tag_glob(p, args.ignore_case))
             .collect();
         let mut tags = collect_tags(
             args.n_lines.unwrap_or(0),
@@ -824,13 +974,15 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
             None
         };
         match (args.sort.as_deref(), config_sort.as_deref()) {
-            (Some(key), _) => sort_tags(&mut tags, Some(key))?,
+            (Some(key), _) => sort_tags(&mut tags, Some(key), args.ignore_case)?,
             (None, Some(key)) => {
-                sort_tags(&mut tags, Some(key)).map_err(|_| TagError::InvalidSortConfig {
-                    value: key.to_string(),
+                sort_tags(&mut tags, Some(key), args.ignore_case).map_err(|_| {
+                    TagError::InvalidSortConfig {
+                        value: key.to_string(),
+                    }
                 })?
             }
-            (None, None) => sort_tags(&mut tags, Some("refname"))?,
+            (None, None) => sort_tags(&mut tags, Some("refname"), args.ignore_case)?,
         }
         return Ok(TagOutput::List { tags });
     }
@@ -1065,7 +1217,7 @@ async fn run_delete_tag(tag_name: &str) -> Result<TagOutput, TagError> {
 async fn collect_tags(
     show_lines: usize,
     points_at: Option<&HashSet<ObjectHash>>,
-    patterns: &[regex::Regex],
+    patterns: &[TagGlobMatcher],
     contains: Option<&ObjectHash>,
     no_contains: Option<&ObjectHash>,
     merged: Option<&ObjectHash>,
@@ -1160,7 +1312,27 @@ async fn configured_tag_sort() -> Result<Option<String>, TagError> {
     })
 }
 
-fn sort_tags(tags: &mut [TagListEntry], key: Option<&str>) -> Result<(), TagError> {
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+fn cmp_tag_refname(a: &str, b: &str, ignore_case: bool, reverse: bool) -> std::cmp::Ordering {
+    let primary = if ignore_case {
+        cmp_ascii_ignore_case(a, b)
+    } else {
+        a.cmp(b)
+    };
+    let ordered = if reverse { primary.reverse() } else { primary };
+    ordered.then_with(|| a.cmp(b))
+}
+
+fn sort_tags(
+    tags: &mut [TagListEntry],
+    key: Option<&str>,
+    ignore_case: bool,
+) -> Result<(), TagError> {
     let Some(key) = key else {
         return Ok(());
     };
@@ -1171,19 +1343,23 @@ fn sort_tags(tags: &mut [TagListEntry], key: Option<&str>) -> Result<(), TagErro
     };
     match field {
         "refname" => {
-            if reverse {
-                tags.sort_by(|a, b| b.name.cmp(&a.name));
-            } else {
-                tags.sort_by(|a, b| a.name.cmp(&b.name));
-            }
+            tags.sort_by(|a, b| cmp_tag_refname(&a.name, &b.name, ignore_case, reverse));
         }
         "creatordate" => {
             // Tag entries don't carry commit timestamps in the list entry;
             // fall back to hash ordering as a stable approximation.
             if reverse {
-                tags.sort_by(|a, b| b.hash.cmp(&a.hash));
+                tags.sort_by(|a, b| {
+                    b.hash
+                        .cmp(&a.hash)
+                        .then_with(|| cmp_tag_refname(&a.name, &b.name, ignore_case, false))
+                });
             } else {
-                tags.sort_by(|a, b| a.hash.cmp(&b.hash));
+                tags.sort_by(|a, b| {
+                    a.hash
+                        .cmp(&b.hash)
+                        .then_with(|| cmp_tag_refname(&a.name, &b.name, ignore_case, false))
+                });
             }
         }
         other => return Err(TagError::InvalidSortKey(other.to_string())),
@@ -1191,10 +1367,28 @@ fn sort_tags(tags: &mut [TagListEntry], key: Option<&str>) -> Result<(), TagErro
     Ok(())
 }
 
+/// Matcher for a `tag -l <pattern>` shell-glob. Falls back to exact literal
+/// comparison when regex compilation fails, avoiding any panic in production.
+struct TagGlobMatcher {
+    regex: Option<regex::Regex>,
+    literal: String,
+    ignore_case: bool,
+}
+
+impl TagGlobMatcher {
+    fn is_match(&self, text: &str) -> bool {
+        match &self.regex {
+            Some(re) => re.is_match(text),
+            None if self.ignore_case => text.eq_ignore_ascii_case(&self.literal),
+            None => text == self.literal,
+        }
+    }
+}
+
 /// Compile a `tag -l <pattern>` shell-glob into an anchored regex. `*`/`?`
 /// become `.*`/`.`, `[...]` character classes pass through, other regex
 /// metacharacters are escaped. An unparseable glob falls back to a literal match.
-fn compile_tag_glob(glob: &str) -> regex::Regex {
+fn compile_tag_glob(glob: &str, ignore_case: bool) -> TagGlobMatcher {
     let mut pattern = String::from("^");
     for ch in glob.chars() {
         match ch {
@@ -1209,10 +1403,21 @@ fn compile_tag_glob(glob: &str) -> regex::Regex {
         }
     }
     pattern.push('$');
-    regex::Regex::new(&pattern).unwrap_or_else(|_| {
-        regex::Regex::new(&format!("^{}$", regex::escape(glob)))
-            .expect("escaped-literal regex is always valid")
-    })
+    let regex = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(ignore_case)
+        .build()
+        .ok()
+        .or_else(|| {
+            regex::RegexBuilder::new(&format!("^{}$", regex::escape(glob)))
+                .case_insensitive(ignore_case)
+                .build()
+                .ok()
+        });
+    TagGlobMatcher {
+        regex,
+        literal: glob.to_string(),
+        ignore_case,
+    }
 }
 
 /// Resolve `--points-at` arguments without peeling (matching Git's
@@ -1380,14 +1585,27 @@ fn tag_object_to_list_entry(
     let (tag_type, message, display_message) = match &object {
         TagObject::Tag(tag_object) => {
             let message = trim_tag_message(&tag_object.message, show_lines);
-            ("annotated".to_string(), message.clone(), message)
+            let unsigned = tag::tag_message_without_signature(&tag_object.message);
+            let display_message = format_tag_display_message(unsigned, show_lines);
+            ("annotated".to_string(), message, display_message)
         }
-        TagObject::Commit(commit) => (
+        TagObject::Commit(commit) => {
+            let (body, _) = crate::common_utils::parse_commit_msg(&commit.message);
+            (
+                "lightweight".to_string(),
+                None,
+                format_tag_display_message(body, show_lines),
+            )
+        }
+        _ => (
             "lightweight".to_string(),
             None,
-            trim_tag_message(&commit.message, show_lines),
+            if show_lines == 0 {
+                None
+            } else {
+                Some(String::new())
+            },
         ),
-        _ => ("lightweight".to_string(), None, None),
     };
 
     TagListEntry {
@@ -1397,6 +1615,18 @@ fn tag_object_to_list_entry(
         message,
         display_message,
     }
+}
+
+fn format_tag_display_message(raw: &str, show_lines: usize) -> Option<String> {
+    if show_lines == 0 {
+        return None;
+    }
+    let trimmed = raw.trim_start_matches('\n').trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    let lines: Vec<&str> = trimmed.lines().take(show_lines).collect();
+    Some(lines.join("\n"))
 }
 
 fn trim_tag_message(message: &str, show_lines: usize) -> Option<String> {
@@ -1596,19 +1826,29 @@ fn format_tag_columns(tags: &[TagListEntry], width: usize, spec: ColumnSpec) -> 
 }
 
 fn format_tag_entries(tags: &[TagListEntry]) -> String {
+    use unicode_width::UnicodeWidthStr;
     let mut output = String::new();
     for tag in tags {
-        match tag.display_message.as_ref().or(tag.message.as_ref()) {
+        match tag.display_message.as_ref() {
             Some(message) => {
-                for (index, line) in message.lines().enumerate() {
-                    if index == 0 {
-                        output.push_str(&format!("{:<20} {}\n", tag.name, line));
-                    } else {
-                        output.push_str(&format!("{:<20} {}\n", "", line));
-                    }
+                let pad = 15usize.saturating_sub(UnicodeWidthStr::width(tag.name.as_str()));
+                let mut lines = message.split('\n');
+                let first = lines.next().unwrap_or("");
+                output.push_str(&tag.name);
+                output.extend(std::iter::repeat_n(' ', pad));
+                output.push(' ');
+                output.push_str(first);
+                output.push('\n');
+                for line in lines {
+                    output.push_str("    ");
+                    output.push_str(line);
+                    output.push('\n');
                 }
             }
-            None => output.push_str(&format!("{}\n", tag.name)),
+            None => {
+                output.push_str(&tag.name);
+                output.push('\n');
+            }
         }
     }
     output
@@ -1895,8 +2135,8 @@ mod tests {
             (&["tag"], true, true),
             (&["tag", "-l"], true, true),
             (&["tag", "-l", "v*"], true, true),
-            // `-n` requires a line count; bare `tag -n` is a clap usage error.
-            (&["tag", "-n", "1"], true, true),
+            // Bare `-n` defaults to 1 line and implies list mode.
+            (&["tag", "-n"], true, true),
             (&["tag", "--contains", "HEAD"], true, true),
             (&["tag", "--no-contains", "HEAD"], true, true),
             (&["tag", "--points-at", "HEAD"], true, true),

@@ -3494,6 +3494,37 @@ async fn resolve_format_config(args: &mut FormatPatchArgs) -> Result<(), FormatP
             args.from = Some(Some(trimmed.to_string()));
         }
     }
+    // `format.numbered`: Git evaluates every configured value in cascade order
+    // (system -> global -> local, insertion order within each layer) before CLI
+    // flags: `auto` sets `auto_number` without clearing a prior `true`, while a
+    // boolean sets `numbered` and updates `auto_number = auto_number && numbered`.
+    // Invalid values fail even when `-n`/`-N` is passed on the command line.
+    let numbered_values = read_format_config_values("format.numbered").await?;
+    let mut cfg_numbered = false;
+    let mut cfg_auto_number = true;
+    for value in numbered_values {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            cfg_auto_number = true;
+        } else {
+            let enabled = crate::internal::config::parse_git_config_bool(trimmed).ok_or(
+                FormatPatchError::InvalidConfig {
+                    key: "format.numbered",
+                    value,
+                    expected: "true, false, or auto",
+                },
+            )?;
+            cfg_numbered = enabled;
+            cfg_auto_number = cfg_auto_number && cfg_numbered;
+        }
+    }
+    if !args.numbered && !args.no_numbered && !args.keep_subject {
+        if cfg_numbered {
+            args.numbered = true;
+        } else if !cfg_auto_number {
+            args.no_numbered = true;
+        }
+    }
     args.config_headers = read_format_config_values("format.headers").await?;
     Ok(())
 }

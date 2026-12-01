@@ -103,11 +103,19 @@ HTTP(S) 发现也可在本地 Libra 仓库外执行：没有仓库配置时使�
 - `ls-remote` 只执行协议发现（对本地 Git 仓库等价于 `git-upload-pack --advertise-refs`）。
 - 它不会写入对象、远程跟踪引用、配置或工作树文件。
 - `--heads` 和 `--tags` 可以组合使用，以同时显示分支和标签引用，同时排除 `HEAD`。
-- `--upload-pack=<program>` 仅对本地路径或 `file://` 仓库生效（网络 URL 如 `https://`、`ssh://` 与 bundle 文件以 `LBR-CLI-002` 退出 `129`）。Libra 直接以参数向量 `[<program>, <绝对仓库路径>]` 启动程序，不经 shell（shell 元字符按字面量对待；与 Git 经 shell 执行 `<prog> '<path>'` 不同），并先向子进程 stdin 写入 `0000` flush 且关闭 stdin 再读取广告（与 Git 读完广告再写 flush 的顺序不同）；广告上限 16 MiB（`16777216` 字节），超限或坏 pkt-line 以 `LBR-NET-002` 退出 `128`，程序不存在或 helper 非 0 退出以 `LBR-NET-001` 退出 `128`，以 `-` 开头的程序路径在启动前以 `LBR-CLI-002` 退出 `129`。与 Git 的两处有意差异：Git 的 `connect.c` 仅拒绝 `-` 开头的仓库路径而不检查 `--upload-pack` 程序路径；当 helper 输出完整广告后非 0 退出时，Git 在 `disconnect_git` 中丢弃返回值并退出 `0`，而 Libra 退出 `128`。
+- `--upload-pack=<program>` 仅对本地路径或 `file://` 仓库生效（网络 URL 如 `https://`、`ssh://` 与 bundle 文件以 `LBR-CLI-002` 退出 `129`）。Libra 直接以参数向量 `[<program>, <绝对仓库路径>]` 启动程序，不经 shell（shell 元字符按字面量对待；与 Git 经 shell 执行 `<prog> '<path>'` 不同），并先向子进程 stdin 写入 `0000` flush 且关闭 stdin 再读取广告（与 Git 读完广告再写 flush 的顺序不同）；广告上限 16 MiB（`16777216` 字节），超限或坏 pkt-line 以 `LBR-NET-002` 退出 `128`，程序不存在或 helper 非 0 退出以 `LBR-NET-001` 退出 `128`，以 `-` 开头的程序路径在启动前以 `LBR-CLI-002` 退出 `129`。与 Git 的有意差异：Git 的 `connect.c` 仅拒绝 `-` 开头的仓库路径而不检查 `--upload-pack` 程序路径；当 helper 输出完整广告后非 0 退出时，Git 在 `disconnect_git` 中丢弃返回值并退出 `0`，而 Libra 退出 `128`；当广告超限、出现非十六进制坏 pkt-line 标头，或关闭 stdin 后连续 5 秒没有收到广告字节时，Libra 会先 `kill` 并 `wait` 回收 helper 子进程再以 `128`（`LBR-NET-002`）返回（Git 不设该 5 秒读空闲超时）。
 
 upload-pack is a program path plus the resolved repository, not a shell command
 
 upload-pack failures exit 128 and a program path starting with a dash is rejected
+
+upload-pack kills a helper that hangs or sends a bad advertisement
+
+- 仅对 `ls-remote` 且不带 `--upload-pack` 的普通本地路径（不含 `file://` URL 与 SSH 写法），当 `<dir>/.git` 不存在（`symlink_metadata` 返回 `NotFound`）且父目录存在同级 `.libra` 仓库时，打开 `<dir>`；真实 `.git` 目录或符号链接（含悬空符号链接）不会被替换，`From <url>`、`--get-url`、`--json` 的 `url` 与诊断仍保留原路径。`fetch`、`pull`、`clone` 与 `push` 对缺失的 `.git` 路径不改道，仍报错且不改动同级 `.libra` 仓库。
+
+a missing .git path opens the sibling Libra repository
+
+fetch and push still fail on a missing .git path
 
 ## 畸形 HTTP(S) discovery 响应
 

@@ -41,6 +41,8 @@ numeric reflog selectors, and `REV:path` are accepted. The resolver consumes
 the whole input, so a malformed suffix such as `HEAD^{tree}junk` is rejected
 instead of being partially interpreted.
 
+Colons inside a ^{/pattern} search are not path separators.
+
 In batch modes, only an unresolvable or nonexistent name is rendered as
 `<input> missing`. A ref-database read failure or corrupt/unreadable object
 fails the command with a structured error so storage damage is not hidden.

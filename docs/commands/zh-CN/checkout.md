@@ -62,6 +62,8 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 | | `--no-progress` | | 不显示进度条。接受式 no-op：Libra 的 checkout 从不渲染进度条。 |
 | | `--no-overlay` | | 不以 overlay 模式检出路径（source 中缺失的路径仍会被移除）。接受式 no-op：Libra 的 checkout 从不处于 overlay 模式，已是 Git 默认。（Git 的 `--overlay` 未实现。） |
 | `-p` | `--patch` | | 交互式按 hunk 检出（`checkout -p`）。不给 `<tree-ish>` 时仅从索引恢复所选 hunk 到工作树；给出 `<tree-ish>`（含 `HEAD` 或任意提交）时同步更新索引与工作树。与 `-b`、`-B`、`--orphan` 互斥（`LBR-CLI-002`）。 |
+| | `--auto-advance` | | patch 模式下每次决策后自动前进到下一 hunk/文件（默认行为）。与 `--no-auto-advance` 互覆盖（后出现者生效）；未带 `-p` 时按 Git 语义接受。 |
+| | `--no-auto-advance` | | patch 模式下在 `y`/`n` 后停留在当前 hunk 并启用 `>`/`<` 文件导航。与 `--auto-advance` 互覆盖（后出现者生效）；未带 `-p` 时以 `LBR-CLI-002` 拒绝。 |
 | | `[<tree-ish>] [--] <pathspec>...` | 位置参数 | 用共享 pathspec magic 恢复路径。没有 `<tree-ish>` 时，从索引恢复工作树。带 `<tree-ish>` 时，从该来源同时恢复索引和工作树。`--` 分隔符可省略；给出 `--` 时强制按路径解释。 |
 
 ### 标志示例
@@ -290,7 +292,7 @@ Git 肌肉记忆根深蒂固。使用 `git checkout` 多年的开发者会本能
 | 跟踪远程分支 | `git checkout -t`/`--track <remote>/<branch>` | `libra checkout -b <new> --track <start-point>`（远程 start-point 默认跟踪；显式 `--track` 也可跟踪本地分支） | N/A |
 | 结构化输出 | 无 | 分支兼容动作支持 `--json` / `--machine` | `--template` |
 
-其余仍不支持的交互选项以 `LBR-UNSUPPORTED-001` 拒绝（`-p`/`--patch` 与 `--[no-]auto-advance`，D15）。请用 `libra checkout <pathspec>` 或 `libra restore <pathspec>`。
+交互式 patch 模式（`-p`/`--patch`）及其导航选项（`--auto-advance` / `--no-auto-advance`）均已支持；未带 `-p` 时 `--no-auto-advance` 以 `LBR-CLI-002` 拒绝，`--auto-advance` 按 Git 语义接受。
 
 ## 错误处理
 

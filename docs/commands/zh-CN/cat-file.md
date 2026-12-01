@@ -21,6 +21,8 @@ Libra 用 `--ai*` 标志扩展了经典命令，用于检查存储在 `libra/int
 
 Git 对象模式与 batch 输入复用 `rev-parse` 的严格 resolver：支持 ref/唯一 OID 前缀、`@`、parent 导航、typed/递归 peel、数字 reflog selector 与 `REV:path`。resolver 必须消费完整输入，因此 `HEAD^{tree}junk` 这类非法后缀会被拒绝，不会只解析一部分。
 
+Colons inside a ^{/pattern} search are not path separators.
+
 Batch 模式仅把不可解析或不存在的名称输出为 `<input> missing`。ref 数据库读取失败或对象损坏/不可读会让命令以结构化错误失败，避免把存储损坏静默伪装成缺失对象。
 
 Batch 模式逐行读取 stdin，并在读取下一行之前先输出当前行的结果。不带 `--buffer` 时每条结果立即 flush，因此调用方可以保持一个 `cat-file --batch` 进程常驻，通过管道交互式查询。输入按原始字节处理：非 UTF-8 的行无法命名任何对象（ref、对象 id 与 tree 条目名均为 UTF-8），会原样回显字节并输出 `<input> missing`，而不会中止整个 batch。

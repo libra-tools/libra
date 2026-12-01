@@ -200,9 +200,9 @@ pub(crate) async fn run_cloud_sync(
             )));
         }
 
-        progress.on_starting();
-
         validate_cloud_backup_env(false).await?;
+
+        progress.on_starting();
 
         // Initialize D1 client.
         D1Client::from_env()

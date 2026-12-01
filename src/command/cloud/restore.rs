@@ -409,6 +409,128 @@ pub(crate) async fn execute_restore(args: RestoreArgs) -> CloudResult<()> {
     Ok(())
 }
 
+struct CloudRestoreLeases {
+    _repository: crate::internal::operation::ScopeLease,
+    _worktrees: Vec<crate::internal::operation::ScopeLease>,
+}
+
+/// Acquire the repository-wide `ScopeLease` and every active registered
+/// worktree's `ScopeLease` (sorted by canonical `gitdir`) before `cloud restore`
+/// mutates shared refs, database rows, or worktree files (ADR-WC-02 §1.5).
+async fn acquire_cloud_restore_leases(
+    storage: &std::path::Path,
+    fallback_repo_id: &str,
+) -> CloudResult<CloudRestoreLeases> {
+    use std::{collections::BTreeMap, path::Path};
+
+    use libra_core::internal::worktree_registry::{WorktreeEntryState, load_state_readonly_at};
+
+    use crate::internal::{
+        operation::{OperationError, PinnedRequestScope, ScopeLease},
+        worktree_io::recovery,
+        worktree_scope::WorktreeScope,
+    };
+
+    let map_lease_err = |err: OperationError| match err {
+        OperationError::LeaseBusy { .. }
+        | OperationError::ResetRecoveryPending { .. }
+        | OperationError::WorktreeDetached { .. } => CloudError::PartialTransfer(err.to_string()),
+        other => CloudError::StorageIo(format!(
+            "failed to acquire cloud restore operation lease: {other}"
+        )),
+    };
+
+    let workdir = util::try_working_dir().map_err(|err| {
+        CloudError::StorageIo(format!(
+            "resolve working directory for cloud restore lease: {err}"
+        ))
+    })?;
+    let current_scope = PinnedRequestScope::try_resolve(workdir)
+        .map_err(|err| {
+            CloudError::StorageIo(format!(
+                "resolve request scope for cloud restore lease: {err}"
+            ))
+        })?
+        .ok_or_else(|| {
+            CloudError::Generic(format!("not a libra repository at '{}'", storage.display()))
+        })?;
+
+    let lease_repo_id = match recovery::resolve_repo_id_for_scope(&current_scope).await {
+        Ok(id) if !id.is_empty() => id,
+        _ => fallback_repo_id.to_string(),
+    };
+
+    let repository_lease = ScopeLease::acquire_repository(&current_scope, &lease_repo_id, None)
+        .await
+        .map_err(map_lease_err)?;
+
+    let mut targets_by_gitdir: BTreeMap<PathBuf, PinnedRequestScope> = BTreeMap::new();
+    let canonical_current_gitdir = std::fs::canonicalize(&current_scope.gitdir)
+        .unwrap_or_else(|_| current_scope.gitdir.clone());
+    targets_by_gitdir.insert(canonical_current_gitdir, current_scope.clone());
+
+    let main_worktree_root = storage
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| current_scope.worktree_root.clone());
+    let canonical_main_gitdir =
+        std::fs::canonicalize(storage).unwrap_or_else(|_| storage.to_path_buf());
+    targets_by_gitdir
+        .entry(canonical_main_gitdir)
+        .or_insert_with(|| PinnedRequestScope {
+            scope: WorktreeScope::Main,
+            workdir: main_worktree_root.clone(),
+            gitdir: storage.to_path_buf(),
+            storage: storage.to_path_buf(),
+            worktree_root: main_worktree_root,
+        });
+
+    let registry_path = storage.join("worktrees.json");
+    if registry_path.exists() {
+        let state = load_state_readonly_at(&registry_path).map_err(|err| {
+            CloudError::PartialTransfer(format!(
+                "cannot inspect worktree registry '{}' before cloud restore: {err}",
+                registry_path.display()
+            ))
+        })?;
+        for entry in state.entries {
+            if entry.state != WorktreeEntryState::Active {
+                continue;
+            }
+            let wt_path = PathBuf::from(&entry.path);
+            let wt_scope = PinnedRequestScope::try_resolve(wt_path.clone())
+                .map_err(|err| {
+                    CloudError::PartialTransfer(format!(
+                        "cannot resolve active worktree '{}' before cloud restore: {err}",
+                        wt_path.display()
+                    ))
+                })?
+                .ok_or_else(|| {
+                    CloudError::PartialTransfer(format!(
+                        "active registered worktree '{}' has unreadable metadata before cloud restore",
+                        wt_path.display()
+                    ))
+                })?;
+            let key =
+                std::fs::canonicalize(&wt_scope.gitdir).unwrap_or_else(|_| wt_scope.gitdir.clone());
+            targets_by_gitdir.entry(key).or_insert(wt_scope);
+        }
+    }
+
+    let mut worktree_leases = Vec::with_capacity(targets_by_gitdir.len());
+    for (_, wt_scope) in targets_by_gitdir {
+        let lease = ScopeLease::acquire(&wt_scope, &lease_repo_id)
+            .await
+            .map_err(map_lease_err)?;
+        worktree_leases.push(lease);
+    }
+
+    Ok(CloudRestoreLeases {
+        _repository: repository_lease,
+        _worktrees: worktree_leases,
+    })
+}
+
 pub(crate) async fn run_cloud_restore_with_clients(
     args: RestoreArgs,
     d1_client: D1Client,
@@ -478,6 +600,7 @@ pub(crate) async fn run_cloud_restore_with_clients(
             "locate repository storage for cloud restore: {error}"
         ))
     })?;
+    let _cloud_restore_leases = acquire_cloud_restore_leases(&storage, &repo_id).await?;
     match crate::storage::runtime::detect_repo_backend(&storage).map_err(|error| {
         CloudError::StorageIo(format!(
             "detect repository storage backend for cloud restore: {error}"
@@ -4000,6 +4123,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn redb_concurrent_snapshot_restore_manifest_and_gen_parity() {
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         use std::{
             sync::{
                 Arc,

@@ -227,8 +227,8 @@ impl<R: BufRead> Importer<R> {
             match cmd {
                 "blob" => self.cmd_blob()?,
                 "commit" => self.cmd_commit(rest).await?,
-                "tag" => self.cmd_tag(rest)?,
-                "reset" => self.cmd_reset(rest)?,
+                "tag" => self.cmd_tag(rest).await?,
+                "reset" => self.cmd_reset(rest).await?,
                 "checkpoint" => self.flush_refs().await?,
                 "done" => {
                     self.flush_refs().await?;
@@ -321,7 +321,7 @@ impl<R: BufRead> Importer<R> {
             let (kw, rest) = split_first(&text);
             match kw {
                 "from" => {
-                    let parent = self.resolve_commitish(rest)?;
+                    let parent = self.resolve_from_objectish(rest).await?;
                     self.load_tree_state(&parent, &mut state)?;
                     parents.clear();
                     parents.insert(0, parent);
@@ -622,7 +622,7 @@ impl<R: BufRead> Importer<R> {
     // annotated tag
     // ------------------------------------------------------------------
 
-    fn cmd_tag(&mut self, name: &str) -> CliResult<()> {
+    async fn cmd_tag(&mut self, name: &str) -> CliResult<()> {
         let name = name.trim();
         if name.is_empty() {
             return Err(self.fatal("tag is missing its name"));
@@ -638,7 +638,7 @@ impl<R: BufRead> Importer<R> {
         let from = self
             .read_optional_prefixed("from")?
             .ok_or_else(|| self.fatal("tag is missing `from`"))?;
-        let target = self.resolve_dataref(&from)?;
+        let target = self.resolve_from_objectish(&from).await?;
         let tagger_line = self
             .read_optional_prefixed("tagger")?
             .ok_or_else(|| self.fatal("tag is missing a tagger"))?;
@@ -686,7 +686,7 @@ impl<R: BufRead> Importer<R> {
     // reset
     // ------------------------------------------------------------------
 
-    fn cmd_reset(&mut self, refspec: &str) -> CliResult<()> {
+    async fn cmd_reset(&mut self, refspec: &str) -> CliResult<()> {
         let refname = self.validate_ref(refspec)?;
         // An optional `from` sets the target. Without it, reset deletes the ref.
         let mut target = None;
@@ -697,7 +697,7 @@ impl<R: BufRead> Importer<R> {
                 .to_string();
             let (kw, rest) = split_first(&text);
             if kw == "from" {
-                target = Some(self.resolve_dataref(rest)?);
+                target = Some(self.resolve_from_objectish(rest).await?);
             } else if !line.is_empty() {
                 self.pending_line = Some(raw);
             }
@@ -1050,6 +1050,21 @@ impl<R: BufRead> Importer<R> {
         Ok(())
     }
 
+    /// Resolve a `from` target on `commit`, `tag`, or `reset`: accepts `:mark`,
+    /// a full literal object id, or the narrow `<commit-ish>^0` syntax where
+    /// `<commit-ish>` is a full `refs/` name or full hex object id (ADR-I1050-01).
+    async fn resolve_from_objectish(&mut self, spec: &str) -> CliResult<ObjectHash> {
+        let spec = spec.trim();
+        if narrow_from_peel(spec, self.hash_hex_len).is_some() {
+            return util::resolve_object_spec_typed(spec)
+                .await
+                .map_err(|error| {
+                    self.fatal(&format!("cannot resolve `from` target '{spec}': {error}"))
+                });
+        }
+        self.resolve_dataref(spec)
+    }
+
     /// Resolve a `from`/`merge` target: a `:mark` or literal object id.
     fn resolve_commitish(&mut self, spec: &str) -> CliResult<ObjectHash> {
         self.resolve_dataref(spec)
@@ -1276,6 +1291,26 @@ fn message_string(bytes: &[u8]) -> Result<String, String> {
 
 fn is_zero_object_id(spec: &str, hash_hex_len: usize) -> bool {
     spec.len() == hash_hex_len && spec.bytes().all(|byte| byte == b'0')
+}
+
+/// Narrow `from <commit-ish>^0` gate (ADR-I1050-01): returns `Some(prefix)`
+/// only when `spec` ends with `^0` and `prefix` is either a full repository-width
+/// hex object ID or a valid `refs/` name containing no revision operators
+/// (`^`, `~`, `:`, `@{`). Everything else returns `None` and stays on
+/// `resolve_dataref`.
+fn narrow_from_peel(spec: &str, hex_len: usize) -> Option<&str> {
+    let prefix = spec.trim().strip_suffix("^0")?;
+    if prefix.len() == hex_len && prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(prefix);
+    }
+    if prefix.starts_with("refs/")
+        && !prefix.contains(['^', '~', ':'])
+        && !prefix.contains("@{")
+        && util::is_valid_refname(prefix)
+    {
+        return Some(prefix);
+    }
+    None
 }
 
 /// Remove a path and, when it names a directory, every descendant.
@@ -1557,5 +1592,32 @@ mod tests {
     fn non_utf8_commit_metadata_fails_instead_of_being_lossy() {
         assert!(message_string(b"valid UTF-8").is_ok());
         assert!(message_string(&[0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn issue1050_narrow_from_classification() {
+        assert_eq!(narrow_from_peel("refs/heads/main", 40), None);
+        assert_eq!(narrow_from_peel("HEAD^0", 40), None);
+        assert_eq!(narrow_from_peel("refs/heads/main~1^0", 40), None);
+        assert_eq!(
+            narrow_from_peel("0123456789abcdef0123456789abcdef01234567^{commit}^0", 40),
+            None
+        );
+        assert_eq!(
+            narrow_from_peel("0123456789abcdef0123456789abcdef01234567^0^0", 40),
+            None
+        );
+        assert_eq!(narrow_from_peel("0123456^0", 40), None);
+        assert_eq!(narrow_from_peel("refs/heads/main@{0}^0", 40), None);
+        assert_eq!(narrow_from_peel(":/x^0", 40), None);
+        assert_eq!(
+            narrow_from_peel("refs/heads/main^0", 40),
+            Some("refs/heads/main")
+        );
+        assert_eq!(narrow_from_peel("refs/tags/v1^0", 40), Some("refs/tags/v1"));
+        assert_eq!(
+            narrow_from_peel("0123456789abcdef0123456789abcdef01234567^0", 40),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
     }
 }

@@ -46,6 +46,7 @@ branch 的**查询**形态（裸列表、`-l`/`-r`/`-a`、`--show-current`、`-v
 | `-u` | `--set-upstream-to` | `<upstream> [<branch>]` | 为当前分支（或给出的 `<branch>`）设置 upstream。支持远程跟踪引用（`<remote>/<branch>` 或 `refs/remotes/<remote>/<branch>`）、带缓存 HEAD 的裸远程名，以及本地分支（`<branch>` 或 `refs/heads/<branch>`）；本地分支会写入 `branch.<name>.remote=.` 与 `branch.<name>.merge=refs/heads/<upstream>`。把分支设成自己的 upstream（短名或 `refs/heads/<branch>`）会打印 `warning: not setting branch '<name>' as its own upstream` 并以 0 退出、不写配置。 |
 | `-t` | `--track[=direct\|inherit]` | | 创建分支时按起点配置 tracking（`direct` 为默认），或复制起点分支的 upstream（`inherit`）。解析起点或继承 upstream 时的配置/DB 错误会在创建任何内容前 fail-closed。起点是提交哈希时拒绝（`LBR-CLI-003`，退出 129；Git 为 128，属有意差异 ADR-HF-02）且不创建分支。与 `-d` / `-m` / `--list` 组合或单独使用时忽略 `--track`。 |
 | | `--no-track` | | 创建分支时不写 tracking 配置。 |
+| | `--unset-upstream` | `[branch]` | 移除当前分支或指定分支的上游追踪配置（`branch.<name>.remote` 与 `branch.<name>.merge`）；若目标分支未配置这两项则以退出码 128 失败并输出 `fatal: branch '<name>' has no upstream information`（`LBR-REPO-003`）。 |
 | | `--edit-description` | `[branch]` | 在配置的编辑器中编辑分支描述（`branch.<name>.description`）；空/仅注释的缓冲会清除该描述。默认当前分支。 |
 | | `--show-current` | | 打印当前分支名或 detached HEAD 状态 |
 | `-m` | `--move` | `<old> <new>` 或 `<new>` | 重命名分支；一个参数时重命名当前分支 |

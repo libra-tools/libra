@@ -110,6 +110,22 @@ pub struct CheckoutArgs {
     #[clap(short = 'p', long = "patch")]
     patch: bool,
 
+    /// Auto-advance after each hunk decision in patch mode (the default). Last
+    /// one wins against `--no-auto-advance`.
+    #[clap(
+        long = "auto-advance",
+        overrides_with_all = ["auto_advance", "no_auto_advance"]
+    )]
+    auto_advance: bool,
+
+    /// Stay on the current hunk after `y`/`n` in patch mode and enable `>`/`<`
+    /// file navigation. Requires `-p`/`--patch`.
+    #[clap(
+        long = "no-auto-advance",
+        overrides_with_all = ["auto_advance", "no_auto_advance"]
+    )]
+    no_auto_advance: bool,
+
     /// Paths written WITHOUT the `--` separator (`checkout <rev> <path>`),
     /// which Git also accepts. These follow the revision-first grammar, so a
     /// lone token that names a revision keeps its branch meaning; see
@@ -341,6 +357,14 @@ async fn run_checkout(
     mut args: CheckoutArgs,
     output: &OutputConfig,
 ) -> Result<CheckoutOutput, CheckoutError> {
+    if args.no_auto_advance && !args.patch {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::fatal("the option '--no-auto-advance' requires '--patch'")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        ));
+    }
+
     // Git accepts `checkout <path>` and `checkout <rev> <path>` without the
     // `--` separator; a lone token that names no revision but does match the
     // index is a pathspec (issue #522 scenario 3: `checkout file0` used to be
@@ -729,7 +753,7 @@ async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, Ch
     if args.patch {
         let previous_branch = current_branch_result().await?;
         let previous_commit = current_commit_string().await?;
-        run_checkout_patch(args.branch, args.pathspec)
+        run_checkout_patch(args.branch, args.pathspec, !args.no_auto_advance)
             .await
             .map_err(CheckoutError::DelegatedCli)?;
         let was_detached = previous_branch.is_none();
@@ -969,7 +993,11 @@ fn build_checkout_patch_candidate(
     }))
 }
 
-async fn run_checkout_patch(source: Option<String>, pathspec: Vec<String>) -> CliResult<()> {
+async fn run_checkout_patch(
+    source: Option<String>,
+    pathspec: Vec<String>,
+    auto_advance: bool,
+) -> CliResult<()> {
     use std::{
         collections::{BTreeMap, BTreeSet},
         env, fs, io,
@@ -1181,7 +1209,7 @@ async fn run_checkout_patch(source: Option<String>, pathspec: Vec<String>) -> Cl
             &mut input,
             &mut stdout,
             SessionOptions {
-                auto_advance: true,
+                auto_advance,
                 editor,
                 edit_path: Some(edit_path.clone()),
                 index_blobs,

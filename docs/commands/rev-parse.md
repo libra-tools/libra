@@ -16,7 +16,7 @@ libra rev-parse [OPTIONS] [SPEC]...
 - a short object ID with `--short`
 - a symbolic branch name with `--abbrev-ref`
 
-It also supports `--show-toplevel` to print the absolute repository root for a working tree. When no `<SPEC>` is provided, the command defaults to `HEAD`; multiple `<SPEC>` arguments are each resolved on their own line. The output-filter flags (`--flags`/`--no-flags`/`--revs-only`/`--no-revs`) instead classify each argument as a flag, revision, or path and print a filtered subset.
+It also supports `--show-toplevel` to print the absolute repository root for a working tree. Inside a repository, with no `<SPEC>` and no query mode or `--default`, the command prints nothing and exits `0`; multiple `<SPEC>` arguments are each resolved on their own line. The output-filter flags (`--flags`/`--no-flags`/`--revs-only`/`--no-revs`) instead classify each argument as a flag, revision, or path and print a filtered subset.
 
 The shared strict object-spec parser supports `@` as `HEAD`, full tag refs,
 `^N`/`~N`, `^{commit|tree|blob|tag|object}` and recursive `^{}` peeling,
@@ -24,7 +24,15 @@ numeric reflog selectors (`main@{1}`, `HEAD@{0}`, or `@{1}` for the current
 branch), and `<tree-ish>:<path>`. It consumes the entire spec, so malformed
 suffixes cannot silently degrade to a different object. Reflog date selectors,
 `@{-N}`, `@{upstream}`/`@{push}`, and relative `./`/`../` tree paths remain
-unsupported and fail explicitly. The Git options `--all`, `--exclude`, `--exclude-hidden`, and `--git-path` are not supported yet: they are rejected as unresolvable revisions (exit 129). They are tracked in #947 and #1053. Without any `<SPEC>` and without a mode flag, Libra prints the `HEAD` object ID, whereas Git prints nothing (#1054).
+unsupported and fail explicitly. The Git options `--all`, `--exclude`, and `--exclude-hidden` are not supported yet: they are rejected as unresolvable revisions (exit 129). They are tracked in #947.
+
+rev-parse git-path queries resolve objects, hooks and index paths to the files Libra actually uses.
+
+git-path queries reject absolute paths, backslashes, paths with .. components, and names other than objects, hooks and index.
+
+In a linked worktree, git-path queries print a path relative to the current directory, while Git prints an absolute path.
+
+Inside a repository, rev-parse with no arguments prints nothing and exits 0; without a revision, --verify and --short fail with exit code 128, and --abbrev-ref, --symbolic, --symbolic-full-name and --sq print nothing.
 
 Index-path specs resolve the current worktree index: `:<path>` reads the
 stage-0 entry, `:<n>:<path>` (n = 0–3) reads that merge stage (`:0:p` ≡ `:p`),
@@ -35,6 +43,8 @@ escaping the worktree all fail with `LBR-CLI-003` (exit 129).
 
 Message-search specs find a commit by its message body (everything after the
 blank line that ends the commit header): `:/<regex>` starts from HEAD plus
+
+Colons inside a ^{/pattern} search are not path separators.
 every local branch, remote-tracking branch, and tag; `<rev>^{/<regex>}` starts
 from `<rev>`. Both walk ancestors newest-first by committer timestamp and
 return the first match. A leading `!-` negates the match, `!!` keeps a literal
@@ -82,9 +92,9 @@ suffix). The `refs/`-qualified forms (`refs/tags/`, `refs/heads/`,
 
 | Flag | Description |
 |------|-------------|
-| `--verify` | Assert that `<SPEC>` resolves to exactly one object; print it, or exit 128 on failure (silent exit 1 under the global `--quiet` / `-q`). |
+| `--verify` | Assert that `<SPEC>` resolves to exactly one object; print it, or exit 128 on failure (including when no revision is given; silent exit 1 under the global `--quiet` / `-q`). |
 | `--show-object-format[=<mode>]` | Print the repository's object format (`sha1`, `sha256`, or Libra's `blake3`). `storage` (the default), `input`, and `output` all report `core.objectformat`; `compat` prints an empty line because Libra has no compatibility hash. Other modes are `LBR-CLI-002`. Mutually exclusive with a SPEC. |
-| `--short[=<n>]` | Print a non-ambiguous abbreviated object ID: start at `<n>` (default 7, minimum 4) and lengthen digit by digit until no OTHER object shares the prefix. A full-length object ID of the repository's hash kind is accepted even when the object is absent (Git abbreviates it anyway); `--verify --short` keeps that behaviour, while `--verify` without `--short` still requires the object to exist. |
+| `--short[=<n>]` | Print a non-ambiguous abbreviated object ID: start at `<n>` (default 7, minimum 4) and lengthen digit by digit until no OTHER object shares the prefix. Fails with exit 128 when no revision is given. A full-length object ID of the repository's hash kind is accepted even when the object is absent (Git abbreviates it anyway); `--verify --short` keeps that behaviour, while `--verify` without `--short` still requires the object to exist. |
 | `--sq` | Shell-quote the resolved object name (single-quoted) for safe shell consumption. Only affects the resolved-revision output, not query modes like `--show-toplevel`. |
 | `--abbrev-ref` | Print the symbolic branch name instead of a commit hash. |
 | `--symbolic-full-name` | Resolve the spec to its full ref name (`refs/heads/<branch>`, `refs/tags/<tag>`, `refs/remotes/<remote>/<branch>`, or `HEAD` when detached). A valid object that is not a ref prints nothing (exit 0); an unresolvable name fails with exit 128. |
@@ -98,12 +108,13 @@ suffix). The `refs/`-qualified forms (`refs/tags/`, `refs/heads/`,
 | `--is-shallow-repository` | Print `true` when `.libra/shallow` contains at least one shallow boundary, `false` otherwise. |
 | `--git-dir` | Print the path to the `.libra` directory (Libra's `$GIT_DIR`). In Libra this is always absolute. |
 | `--absolute-git-dir` | Like `--git-dir`, but always the canonicalized absolute path. (In Libra `--git-dir` is already absolute, so the two coincide.) |
-| `<SPEC>` | Object/revision spec to resolve. Supports typed peel, numeric reflog selectors, `REV:path`, index paths (`:<path>`, `:<n>:<path>`), and commit-message search (`:/<regex>`, `<rev>^{/<regex>}`); defaults to `HEAD` when omitted. |
+| `--git-path <path>` | Resolve `<path>` (`objects`, `hooks`, or `index`) to the path Libra actually uses, relative to the current directory. Rejects leading `/`, backslashes, `..`, and non-whitelisted names with `LBR-CLI-002` (exit 129). Mutually exclusive with `<SPEC>`. |
+| `<SPEC>` | Object/revision spec to resolve. Supports typed peel, numeric reflog selectors, `REV:path`, index paths (`:<path>`, `:<n>:<path>`), and commit-message search (`:/<regex>`, `<rev>^{/<regex>}`); prints nothing when omitted (with no query flag or `--default`). |
 
 ## Common Commands
 
 ```bash
-libra rev-parse
+libra rev-parse HEAD
 libra rev-parse HEAD~1
 libra rev-parse 'HEAD^{tree}'
 libra rev-parse 'HEAD:src/main.rs'
@@ -161,7 +172,9 @@ With `--show-toplevel`:
 }
 ```
 
-`mode` is one of `resolve`, `short`, `abbrev_ref`, `symbolic_full_name`, `symbolic`, `show_toplevel`, `show_prefix`, `show_cdup`, `is_inside_work_tree`, `is_inside_git_dir`, `is_bare_repository`, `is_shallow_repository`, `git_dir`, or `absolute_git_dir`.
+`mode` is one of `resolve`, `short`, `abbrev_ref`, `symbolic_full_name`, `symbolic`, `show_toplevel`, `show_prefix`, `show_cdup`, `is_inside_work_tree`, `is_inside_git_dir`, `is_bare_repository`, `is_shallow_repository`, `git_dir`, `absolute_git_dir`, `git_path`, or `show_object_format`.
+
+With no arguments, data is an empty array.
 
 With a **single** `<SPEC>`, `data` is one such object (the shape above). With **multiple** `<SPEC>` arguments, `data` is a JSON **array** of those objects, one per spec, in order. In an **output-filter** mode (`--flags`/`--no-flags`/`--revs-only`/`--no-revs`), `data` is a JSON **array of strings** — the filtered tokens (resolved object names for revisions, verbatim for kept flags/paths).
 
@@ -182,6 +195,7 @@ With a **single** `<SPEC>`, `data` is one such object (the shape above). With **
 | Output filters | `--flags`/`--no-flags`/`--revs-only`/`--no-revs` | same | N/A |
 | Shell-quoted output | `--sq` | `--sq` | N/A |
 | Work tree root | `--show-toplevel` | `--show-toplevel` | `jj root` |
+| Path inside the git directory | `rev-parse --git-path <path>` | `git rev-parse --git-path <path>` | N/A |
 | JSON output | `--json` | No | No |
 
 A `--` separator splits revisions from paths in every mode (`rev-parse <rev> -- <path>`): arguments after `--` are paths, never revisions, and the `--` is echoed where path output applies. The single-revision modes `--verify` and `--short` print only the one resolved object (never the paths).
@@ -196,11 +210,13 @@ A short object name that matches multiple **distinct** objects fails with `error
 |----------|-----------------|------|
 | Invalid target ref | `LBR-CLI-003` | 129 |
 | Ambiguous short object name | `LBR-CLI-003` | 129 |
+| `--verify`/`--short` without a revision | `LBR-CLI-003` | 128 |
 | `--verify`/`--short` combined with an output-filter flag | `LBR-CLI-002` | 129 |
+| Invalid or unsupported `--git-path` argument | `LBR-CLI-002` | 129 |
 | Invalid work tree state | `LBR-REPO-003` | 128 |
 | Failed to read repository metadata | `LBR-IO-001` | 128 |
 | Corrupt stored refs/config | `LBR-REPO-002` | 128 |
 
 rev-parse resolves MERGE_AUTOSTASH while held.
 
-Symmetric-difference `A...B` (omitted side defaults to `HEAD`) prints `<B_oid>`, `<A_oid>`, then `^<merge-base>` for every best common ancestor; unrelated histories print only the two commit ids.
+Symmetric-difference `A...B` (an omitted side resolves as `HEAD`) prints `<B_oid>`, `<A_oid>`, then `^<merge-base>` for every best common ancestor; unrelated histories print only the two commit ids.

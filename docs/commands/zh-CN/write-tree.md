@@ -5,7 +5,7 @@
 ## 用法
 
 ```
-libra write-tree [--index-file <path>]
+libra write-tree [--index-file <path>] [--missing-ok] [--prefix=<prefix>]
 ```
 
 ## 说明
@@ -31,16 +31,19 @@ mode。普通文件、可执行文件和符号链接必须指向可加载的 blo
 |------|------|------|
 | `--index-file <path>` | 读取 scratch index 而不是 `.libra/index`；缺失的 scratch index 视为空。 | `libra write-tree --index-file scratch.idx` |
 | `--missing-ok` | 容忍 blob 对象缺失的 index 条目（对齐 Git）：tree 仍按记录的对象 id 写出。错类型对象、不可读对象与缺失的子树对象仍以 `LBR-REPO-002` fail-closed。 | `libra write-tree --missing-ok` |
+| `--prefix=<prefix>` | 写出索引中子目录 `<prefix>` 对应的子树对象（尾斜杠可选；前导 `/` 及 `.`/`..` 分量视为找不到）。带前缀时先检查未合并条目（stage 1–3）并以 `LBR-CONFLICT-001` 拒绝且不写任何树；缺失前缀以 `LBR-REPO-003` 退出 128。 | `libra write-tree --prefix=src/` |
 | `--json` / `--machine` | 结构化输出：`{ tree: "<id>" }`。 | `libra --json write-tree` |
 
-Git 的 `--prefix=<prefix>` 未公开（延后）。`--missing-ok` 逃逸阀仅存在于本 plumbing 命令——`commit`、`merge`、`cherry-pick` 始终执行严格对象预检。
+With a prefix, write-tree validates the whole index and writes all of its trees, then prints the object ID of the subtree at that directory; a missing prefix fails with exit code 128.
+前缀不存在时，为整个索引写出的树对象仍留在对象库中。
+`--missing-ok` 逃逸阀仅存在于本 plumbing 命令——`commit`、`merge`、`cherry-pick` 始终执行严格对象预检。
 
 ## 退出码
 
 | 退出码 | 含义 |
 |--------|------|
 | `0` | tree 已写入，打印其 id。 |
-| `128` | 不在仓库内、无法处理 index/tree，或 index 对象缺失/类型不匹配（`LBR-REPO-002`）。 |
+| `128` | 不在仓库内、带 `--prefix` 时存在未合并条目（`LBR-CONFLICT-001`）、前缀不存在（`LBR-REPO-003`）、无法处理 index/tree，或 index 对象缺失/类型不匹配（`LBR-REPO-002`）。 |
 
 ## 示例
 

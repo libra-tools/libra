@@ -7663,3 +7663,330 @@ fn ps03_upstream_txn_retry_converges() {
         ps03_expected_all_branch_config_lines()
     );
 }
+
+// ---------------------------------------------------------------------------
+// PS-04: Git-syntax `push --progress` & `Writing objects` line (ADR-PS-04)
+// ---------------------------------------------------------------------------
+
+struct Ps04Fixture {
+    _root: TempDir,
+    home: std::path::PathBuf,
+    src: std::path::PathBuf,
+    d: std::path::PathBuf,
+}
+
+impl Ps04Fixture {
+    fn new() -> Self {
+        let root = TempDir::new().expect("ps04 tempdir");
+        let home = root.path().join(".isolated-home");
+        fs::create_dir_all(home.join(".config")).expect("create isolated home");
+
+        let src = root.path().join("src");
+        let d = root.path().join("d");
+        fs::create_dir_all(&src).expect("create src");
+
+        let fx = Self {
+            _root: root,
+            home,
+            src,
+            d,
+        };
+
+        assert_cli_success(
+            &fx.run_libra(&["init", "--vault=false"], &fx.src),
+            "init ps04 src",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["config", "user.name", "Test User"], &fx.src),
+            "config name",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["config", "user.email", "test@example.com"], &fx.src),
+            "config email",
+        );
+        fs::write(fx.src.join("a"), "one\n").expect("write a");
+        assert_cli_success(&fx.run_libra(&["add", "a"], &fx.src), "add a");
+        assert_cli_success(
+            &fx.run_libra(&["commit", "-m", "one", "--no-verify"], &fx.src),
+            "commit one",
+        );
+
+        let init_bare = fx.run_git(&["init", "--bare", fx.d.to_str().unwrap()], fx._root.path());
+        assert!(
+            init_bare.status.success(),
+            "git init --bare d failed: {}",
+            String::from_utf8_lossy(&init_bare.stderr)
+        );
+
+        fx
+    }
+
+    fn run_libra(&self, args: &[&str], cwd: &std::path::Path) -> std::process::Output {
+        let global_db = self.home.join("global.db");
+        let system_db = self.home.join("system.db");
+        let xdg = self.home.join(".config");
+        crate::command::run_libra_command_with_env(
+            args,
+            cwd,
+            &[
+                ("HOME", self.home.to_str().unwrap()),
+                ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+                ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
+                ("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap()),
+            ],
+        )
+    }
+
+    fn run_git(&self, args: &[&str], cwd: &std::path::Path) -> std::process::Output {
+        let xdg = self.home.join(".config");
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("spawn git")
+    }
+}
+
+const PS04_EXPECTED_LINE: &str = "Writing objects: 100% (3/3), done.";
+
+fn ps04_assert_exact_one_writing_line(out: &std::process::Output, context: &str) {
+    assert_cli_success(out, context);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let matches: Vec<&str> = stderr
+        .lines()
+        .filter(|line| *line == PS04_EXPECTED_LINE)
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "{context}: expected exactly one line equal to `{PS04_EXPECTED_LINE}` in stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn ps04_progress_forces_line() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(&["push", "--progress", "../d", "main"], &fx.src);
+    ps04_assert_exact_one_writing_line(&out, "ps04_progress_forces_line");
+}
+
+#[test]
+fn ps04_no_progress_last_wins() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(
+        &["push", "--progress", "--no-progress", "../d", "main"],
+        &fx.src,
+    );
+    assert_cli_success(&out, "ps04_no_progress_last_wins");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Writing objects"),
+        "stderr must not contain Writing objects: {stderr}"
+    );
+}
+
+#[test]
+fn ps04_progress_last_wins() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(
+        &["push", "--no-progress", "--progress", "../d", "main"],
+        &fx.src,
+    );
+    ps04_assert_exact_one_writing_line(&out, "ps04_progress_last_wins");
+}
+
+#[test]
+fn ps04_quiet_keeps_forced_line() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(&["push", "-q", "--progress", "../d", "main"], &fx.src);
+    ps04_assert_exact_one_writing_line(&out, "ps04_quiet_keeps_forced_line");
+}
+
+#[test]
+fn ps04_json_output_no_line() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(&["--json", "push", "--progress", "../d", "main"], &fx.src);
+    assert_cli_success(&out, "ps04_json_output_no_line");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Writing objects"),
+        "json mode stderr must not contain Writing objects: {stderr}"
+    );
+}
+
+#[test]
+fn ps04_ndjson_mode_events() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(
+        &["--progress=json", "push", "--progress", "../d", "main"],
+        &fx.src,
+    );
+    assert_cli_success(&out, "ps04_ndjson_mode_events");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut done_tasks = Vec::new();
+    for line in stderr.lines().filter(|l| !l.trim().is_empty()) {
+        let obj: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|err| {
+            panic!("non-JSON stderr line under --progress=json: {line:?} ({err})")
+        });
+        assert!(obj.is_object(), "expected JSON object line, got: {obj}");
+        if obj.get("event").and_then(|v| v.as_str()) == Some("progress_done") {
+            let task = obj
+                .get("task")
+                .and_then(|v| v.as_str())
+                .expect("progress_done must have string task")
+                .to_string();
+            done_tasks.push(task);
+        }
+    }
+    assert_eq!(done_tasks, vec!["Compressing objects", "Writing objects"]);
+}
+
+#[test]
+fn ps04_auto_no_line() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(&["push", "../d", "main"], &fx.src);
+    assert_cli_success(&out, "ps04_auto_no_line");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Writing objects"),
+        "auto mode on piped stderr must not contain Writing objects: {stderr}"
+    );
+}
+
+#[test]
+fn ps04_global_mode_word_kept() {
+    let fx = Ps04Fixture::new();
+    let src_main = fx.run_libra(&["rev-parse", "main"], &fx.src);
+    assert_cli_success(&src_main, "rev-parse main");
+    let expected_oid = String::from_utf8_lossy(&src_main.stdout).trim().to_string();
+
+    let out = fx.run_libra(&["push", "--progress", "none", "../d", "main"], &fx.src);
+    assert_cli_success(&out, "ps04_global_mode_word_kept");
+
+    let dst_main = fx.run_git(
+        &[
+            &format!("--git-dir={}", fx.d.display()),
+            "rev-parse",
+            "refs/heads/main",
+        ],
+        &fx.src,
+    );
+    assert!(
+        dst_main.status.success(),
+        "git rev-parse refs/heads/main failed: {}",
+        String::from_utf8_lossy(&dst_main.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&dst_main.stdout).trim(),
+        expected_oid
+    );
+}
+
+#[test]
+fn ps04_forced_with_mode_word_remote() {
+    let fx = Ps04Fixture::new();
+    assert_cli_success(
+        &fx.run_libra(&["remote", "add", "text", "../d"], &fx.src),
+        "remote add text ../d",
+    );
+    let out = fx.run_libra(&["push", "--progress", "--", "text", "main"], &fx.src);
+    ps04_assert_exact_one_writing_line(&out, "ps04_forced_with_mode_word_remote");
+}
+
+#[test]
+fn ps04_after_valued_global_option() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(
+        &[
+            "--max-connections",
+            "1",
+            "push",
+            "--progress",
+            "../d",
+            "main",
+        ],
+        &fx.src,
+    );
+    ps04_assert_exact_one_writing_line(&out, "ps04_after_valued_global_option");
+}
+
+#[test]
+fn ps04_after_bare_color() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(&["--color", "push", "--progress", "../d", "main"], &fx.src);
+    ps04_assert_exact_one_writing_line(&out, "ps04_after_bare_color");
+}
+
+#[test]
+fn ps04_thin_forced_line() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(&["push", "--thin", "--progress", "../d", "main"], &fx.src);
+    ps04_assert_exact_one_writing_line(&out, "ps04_thin_forced_line");
+}
+
+#[test]
+fn ps04_thin_no_progress_no_line() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(
+        &[
+            "push",
+            "--thin",
+            "--progress",
+            "--no-progress",
+            "../d",
+            "main",
+        ],
+        &fx.src,
+    );
+    assert_cli_success(&out, "ps04_thin_no_progress_no_line");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Writing objects"),
+        "thin with --no-progress must not contain Writing objects: {stderr}"
+    );
+}
+
+#[test]
+fn ps04_repeated_progress() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(
+        &["push", "--progress", "--progress", "../d", "main"],
+        &fx.src,
+    );
+    ps04_assert_exact_one_writing_line(&out, "ps04_repeated_progress");
+}
+
+#[test]
+fn ps04_repeated_no_progress() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(
+        &["push", "--no-progress", "--no-progress", "../d", "main"],
+        &fx.src,
+    );
+    assert_cli_success(&out, "ps04_repeated_no_progress");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Writing objects"),
+        "repeated --no-progress must not contain Writing objects: {stderr}"
+    );
+}
+
+#[test]
+fn ps04_mixed_sequence() {
+    let fx = Ps04Fixture::new();
+    let out = fx.run_libra(
+        &[
+            "push",
+            "--progress",
+            "--no-progress",
+            "--progress",
+            "../d",
+            "main",
+        ],
+        &fx.src,
+    );
+    ps04_assert_exact_one_writing_line(&out, "ps04_mixed_sequence");
+}

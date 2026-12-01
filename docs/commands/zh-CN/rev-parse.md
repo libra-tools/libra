@@ -16,13 +16,23 @@ libra rev-parse [OPTIONS] [SPEC]...
 - 使用 `--short` 得到的短对象 ID
 - 使用 `--abbrev-ref` 得到的符号分支名
 
-它还支持 `--show-toplevel`，用于打印工作树的绝对仓库根目录。未提供 `<SPEC>` 时默认为 `HEAD`；提供多个 `<SPEC>` 时各自单独成行解析。输出过滤标志（`--flags`/`--no-flags`/`--revs-only`/`--no-revs`）则把每个参数分类为 flag、revision 或 path，并打印过滤后的子集。
+它还支持 `--show-toplevel`，用于打印工作树的绝对仓库根目录。在仓库内未提供 `<SPEC>` 且未指定查询模式或 `--default` 时，不输出任何内容并退出 `0`；提供多个 `<SPEC>` 时各自单独成行解析。输出过滤标志（`--flags`/`--no-flags`/`--revs-only`/`--no-revs`）则把每个参数分类为 flag、revision 或 path，并打印过滤后的子集。
 
-共享的严格对象 spec 解析器支持：`@` 作为 `HEAD`、完整 tag ref、`^N`/`~N`、`^{commit|tree|blob|tag|object}` 与递归 `^{}` peel、数字 reflog selector（`main@{1}`、`HEAD@{0}`，以及表示当前分支的 `@{1}`）和 `<tree-ish>:<path>`。解析必须消费完整输入，非法后缀不会静默退化到另一个对象。reflog 日期 selector、`@{-N}`、`@{upstream}`/`@{push}` 与相对 `./`/`../` tree path 仍不支持，并会明确失败。Git 的 `--all`、`--exclude`、`--exclude-hidden`、`--git-path` 选项尚未支持，会被当作无法解析的修订拒绝（退出码 129），分别由 #947、#1053 跟踪。既未给 `<SPEC>` 也未给模式选项时，Libra 打印 `HEAD` 的对象 ID，Git 则不输出任何内容（#1054）。
+共享的严格对象 spec 解析器支持：`@` 作为 `HEAD`、完整 tag ref、`^N`/`~N`、`^{commit|tree|blob|tag|object}` 与递归 `^{}` peel、数字 reflog selector（`main@{1}`、`HEAD@{0}`，以及表示当前分支的 `@{1}`）和 `<tree-ish>:<path>`。解析必须消费完整输入，非法后缀不会静默退化到另一个对象。reflog 日期 selector、`@{-N}`、`@{upstream}`/`@{push}` 与相对 `./`/`../` tree path 仍不支持，并会明确失败。Git 的 `--all`、`--exclude`、`--exclude-hidden` 选项尚未支持，会被当作无法解析的修订拒绝（退出码 129），由 #947 跟踪。
+
+rev-parse git-path queries resolve objects, hooks and index paths to the files Libra actually uses.
+
+git-path queries reject absolute paths, backslashes, paths with .. components, and names other than objects, hooks and index.
+
+In a linked worktree, git-path queries print a path relative to the current directory, while Git prints an absolute path.
+
+Inside a repository, rev-parse with no arguments prints nothing and exits 0; without a revision, --verify and --short fail with exit code 128, and --abbrev-ref, --symbolic, --symbolic-full-name and --sq print nothing.
 
 Index path spec 解析当前 worktree 的 index：`:<path>` 读取 stage-0 条目，`:<n>:<path>`（n = 0–3）读取对应 merge stage（`:0:p` ≡ `:p`）；以 `./` 或 `../` 开头时相对当前目录解析，其它路径按仓库相对路径处理。路径不在 index、所请求 stage 缺失但其它 stage 存在、以及 `./`/`../` 越出工作树时均以 `LBR-CLI-003`（退出 129）失败。
 
 提交消息搜索 spec 按提交消息正文（头区空行之后的全部内容）查找提交：`:/<regex>` 以 HEAD 加上所有本地分支、远程跟踪分支与 tag 为起点，`<rev>^{/<regex>}` 以 `<rev>` 为起点，均按提交时间从新到旧遍历祖先并返回第一个匹配。前缀 `!-` 取反匹配，`!!` 保留字面 `!`，其它 `!` 开头为错误；无效正则、正则超限或无匹配均为 `LBR-CLI-003`（退出 129）。正则使用 Rust `regex` crate（线性时间引擎，不支持反向引用与 lookaround），部分仅 POSIX ERE 可编译的模式无法使用；匹配区分大小写，遍历期间只读提交对象。
+
+Colons inside a ^{/pattern} search are not path separators.
 
 `AUTO_MERGE` 是本命令唯一接受的伪引用：非 squash 合并因冲突暂停时，它解析为包含冲突标记的自动结果 tree。`merge --continue`、`--abort` 或 `--quit` 后会消失；干净合并和 squash 合并时不可用。六个历史伪引用（`ORIG_HEAD`、`MERGE_HEAD`、`CHERRY_PICK_HEAD`、`REVERT_HEAD`、`REBASE_HEAD`、`FETCH_HEAD`）仍会作为 revision 被拒绝。
 
@@ -40,9 +50,9 @@ libra rev-parse --show-ref-storage-format
 
 | 标志 | 说明 |
 |------|-------------|
-| `--verify` | 断言 `<SPEC>` 恰好解析为一个实际存在的对象；成功时打印对象 ID，失败退出 128（全局 `--quiet` / `-q` 下静默退出 1）。 |
+| `--verify` | 断言 `<SPEC>` 恰好解析为一个实际存在的对象；成功时打印对象 ID，失败（含没有修订参数时）退出 128（全局 `--quiet` / `-q` 下静默退出 1）。 |
 | `--show-object-format[=<mode>]` | 打印仓库的对象格式（`sha1`、`sha256`，或 Libra 的 `blake3`）。`storage`（默认）、`input`、`output` 均报告 `core.objectformat`；`compat` 输出一个空行（Libra 没有兼容哈希）；其它取值以 `LBR-CLI-002` 拒绝。与 SPEC 互斥。 |
-| `--short[=<n>]` | 打印无歧义的缩写对象 ID：从 `<n>`（默认 7，最小 4）开始逐位加长，直到没有**其它**对象共享该前缀。当前哈希长度的全长对象 ID，即使对象不在库中也接受（Git 同样会缩写）；`--verify --short` 保持该行为，而 `--verify` 不带 `--short` 仍要求对象存在。 |
+| `--short[=<n>]` | 打印无歧义的缩写对象 ID：从 `<n>`（默认 7，最小 4）开始逐位加长，直到没有**其它**对象共享该前缀；没有修订参数时以 128 失败。当前哈希长度的全长对象 ID，即使对象不在库中也接受（Git 同样会缩写）；`--verify --short` 保持该行为，而 `--verify` 不带 `--short` 仍要求对象存在。 |
 | `--sq` | 对解析出的对象名做单引号 shell 引用，便于安全地交给 shell 消费。仅影响解析出的修订输出，不影响 `--show-toplevel` 等查询模式。 |
 | `--abbrev-ref` | 打印符号分支名，而不是提交哈希。 |
 | `--symbolic-full-name` | 将 spec 解析为完整 ref 名（`refs/heads/<分支>`、`refs/tags/<标签>`、`refs/remotes/<远程>/<分支>`，分离 HEAD 时为 `HEAD`）。有效但非 ref 的对象不输出（退出码 0）；不可解析名以退出码 128 失败。 |
@@ -56,12 +66,13 @@ libra rev-parse --show-ref-storage-format
 | `--is-shallow-repository` | 当 `.libra/shallow` 至少包含一个 shallow boundary 时打印 `true`，否则打印 `false`。 |
 | `--git-dir` | 打印 `.libra` 目录路径（Libra 的 `$GIT_DIR`）；在 Libra 中始终为绝对路径。 |
 | `--absolute-git-dir` | 同 `--git-dir`，但始终为规范化后的绝对路径。（Libra 中 `--git-dir` 已是绝对路径，故两者一致。） |
-| `<SPEC>...` | 要解析的对象/修订 spec（可多个），支持 typed peel、数字 reflog selector、`REV:path`、index path（`:<path>`、`:<n>:<path>`）与提交消息搜索（`:/<regex>`、`<rev>^{/<regex>}`）。省略时默认为 `HEAD`；多个时各自解析。 |
+| `--git-path <path>` | 将 `<path>`（仅白名单 `objects`、`hooks`、`index`）解析为 Libra 实际使用的相对当前目录路径；拒绝 `/` 开头、反斜杠、`..` 与其它名称（`LBR-CLI-002`，退出 129）。与 `<SPEC>` 互斥。 |
+| `<SPEC>...` | 要解析的对象/修订 spec（可多个），支持 typed peel、数字 reflog selector、`REV:path`、index path（`:<path>`、`:<n>:<path>`）与提交消息搜索（`:/<regex>`、`<rev>^{/<regex>}`）。省略时（且无查询模式或 `--default`）不打印；多个时各自解析。 |
 
 ## 常用命令
 
 ```bash
-libra rev-parse
+libra rev-parse HEAD
 libra rev-parse HEAD~1
 libra rev-parse 'HEAD^{tree}'
 libra rev-parse 'HEAD:src/main.rs'
@@ -118,7 +129,9 @@ main
 }
 ```
 
-`mode` 是 `resolve`、`short`、`abbrev_ref`、`symbolic_full_name`、`symbolic`、`show_toplevel`、`show_prefix`、`show_cdup`、`is_inside_work_tree`、`is_inside_git_dir`、`is_bare_repository`、`is_shallow_repository`、`git_dir` 或 `absolute_git_dir` 之一。
+`mode` 是 `resolve`、`short`、`abbrev_ref`、`symbolic_full_name`、`symbolic`、`show_toplevel`、`show_prefix`、`show_cdup`、`is_inside_work_tree`、`is_inside_git_dir`、`is_bare_repository`、`is_shallow_repository`、`git_dir`、`absolute_git_dir`、`git_path` 或 `show_object_format` 之一。
+
+无参数时 data 为空数组。
 
 单个 `<SPEC>` 时，`data` 是上述单个对象；**多个** `<SPEC>` 时 `data` 是这些对象按顺序组成的 JSON **数组**（每个 spec 一项）。在**输出过滤**模式（`--flags`/`--no-flags`/`--revs-only`/`--no-revs`）下，`data` 是过滤后 token 的 JSON **字符串数组**（revision 为解析出的对象名，保留的 flag/path 原样）。
 
@@ -151,7 +164,9 @@ main
 |----------|-----------------|------|
 | 无效目标引用 | `LBR-CLI-003` | 129 |
 | 歧义短对象名 | `LBR-CLI-003` | 129 |
+| `--verify`/`--short` 未给修订参数 | `LBR-CLI-003` | 128 |
 | `--verify`/`--short` 与输出过滤标志组合 | `LBR-CLI-002` | 129 |
+| 无效或不支持的 `--git-path` 参数 | `LBR-CLI-002` | 129 |
 | 无效工作树状态 | `LBR-REPO-003` | 128 |
 | 无法读取仓库元数据 | `LBR-IO-001` | 128 |
 | 存储的引用/配置损坏 | `LBR-REPO-002` | 128 |

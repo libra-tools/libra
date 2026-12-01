@@ -1267,3 +1267,122 @@ fn ls_tree_issue1057_size_json_missing_blob() {
     issue1057_missing_blob(repo.path());
     assert_issue1057_json_without_size(repo.path());
 }
+
+// ============================================================================
+// Issue #1055 (I1055-03): ls-tree consumer of `split_tree_path_spec`
+// ============================================================================
+
+fn setup_issue1055_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create issue1055 ls-tree repo");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init issue1055 repo");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Issue1055"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "issue1055@example.invalid"], p),
+        "config user.email",
+    );
+
+    std::fs::create_dir_all(p.join("dir")).expect("create dir");
+    std::fs::write(p.join("hello"), "hello\n").expect("write hello");
+    std::fs::write(p.join("dir").join("file"), "nested").expect("write dir/file");
+    std::fs::write(p.join("a}b"), "brace").expect("write a}b");
+
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add fixture files");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "testing: just a bunch of junk",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], p),
+        "create branch other",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "unique-head-sample",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit head",
+    );
+    repo
+}
+
+#[test]
+fn ls_tree_issue1055_colon_tree() {
+    let repo = setup_issue1055_repo();
+    let p = repo.path();
+    let got = run_libra_command(&["ls-tree", "HEAD^{/testing:}:dir"], p);
+    assert_cli_success(&got, "ls-tree HEAD^{/testing:}:dir");
+    let want = run_libra_command(&["ls-tree", "HEAD:dir"], p);
+    assert_cli_success(&want, "ls-tree HEAD:dir");
+    assert_eq!(got.stdout, want.stdout);
+}
+
+#[test]
+fn ls_tree_issue1055_colon_slash_unchanged() {
+    let repo = setup_issue1055_repo();
+    let out = run_libra_command(&["ls-tree", ":/testing:"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "ls-tree :/testing: must keep baseline exit 129, got {:?}; stderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("ambiguous tree-ish: ''"),
+        "expected `ambiguous tree-ish: ''` in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("LBR-CLI-003"),
+        "expected `LBR-CLI-003` in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn ls_tree_issue1055_missing_path() {
+    let repo = setup_issue1055_repo();
+    let out = run_libra_command(&["ls-tree", "HEAD^{/testing:}:missing"], repo.path());
+    assert!(!out.status.success(), "missing path in treeish must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("path 'missing' does not exist in the selected tree"),
+        "expected missing tree path diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn ls_tree_issue1055_no_match_rejected() {
+    let repo = setup_issue1055_repo();
+    let out = run_libra_command(&["ls-tree", "HEAD^{/no-such:}:dir"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "unmatched `^{{/}}` in ls-tree must exit 129 instead of falling back to legacy navigation, got {:?}; stdout: {}, stderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

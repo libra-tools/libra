@@ -11,9 +11,9 @@ Phase 0 编号 0.1）。脚本由 clap 命令树实时生成，始终跟随真�
 
 - 兼容级别：`intentionally-different`。Git 无 `git completions` 子命令（补全脚本
   在 `contrib/completion` 手动 source）；Libra 直接把生成器暴露为一级命令。
-- 已支持：`completions <shell>`，`<shell>` ∈ `bash|zsh|fish|powershell|elvish`
-  （`clap_complete::Shell`）；`--json`/`--machine` 输出 `{ shell, script }`。
-- 未知/缺省 shell → clap usage error（Git 风格退出码 129）。
+- 已支持：`completions [--bin-name <NAME>] <shell>`，`<shell>` ∈ `bash|zsh|fish|powershell|elvish`
+  （`clap_complete::Shell`）；`--bin-name` 默认 `libra`，仅接受 1..=64 位 shell 安全 ASCII 字符（`A-Z`/`a-z`/`0-9`/`_`/`-` 且不以 `-` 开头，支持 `lba` 等二进制别名）；`--json`/`--machine` 仍保持 `{ shell, script }` 输出契约。
+- 未知/缺省 shell 或非法 `--bin-name` → clap usage error（Git 风格退出码 129）。
 
 ## 设计方案
 
@@ -22,8 +22,8 @@ Phase 0 编号 0.1）。脚本由 clap 命令树实时生成，始终跟随真�
   结构体解耦。
 - preflight：列入 `command_preflight` 的 `CommandPreflight::none()` 组——不做
   hash-kind preflight、不需要仓库。
-- 源码分层：`src/internal/completion/mod.rs`（静态生成消费者 `build_static_completion_command` / `generate_static_script`）、`src/internal/completion/static_metadata.rs`（静态元数据边界、`StaticMetadataHint::{Grammar, FixedValues, FilePath, DirPath}`、`SECRET_EXCLUDED_ARG_KEYS` / `CREATION_NAME_ARG_KEYS` / `NON_PATH_EXCLUDED_ARG_KEYS` 排除守卫、`validate_registrations` 未知键/布尔标志/禁止附加 fail-closed 覆盖守卫、`apply_static_metadata` 仅面向补全命令树附加 `PossibleValuesParser` 与 `clap::ValueHint::{FilePath, DirPath}`、`collect_public_command_nodes` 命令树收集器）、`src/command/completions.rs`（`CompletionsArgs`、`CompletionsOutput`、`execute_safe`）、`src/cli.rs::build_cli_command`。
-- 生成：`internal::completion::generate_static_script(args.shell, cmd)` 先校验静态元数据注册键与实时 clap 命令树一致，并在补全命令树副本上附加经消费端 handler 核实的编译期固定候选值与静态文件/目录路径提示（`FilePath` / `DirPath`），再调用 `clap_complete::generate(shell, &mut cmd, "libra", &mut buf)`；bin name 恒为 `libra`（与 crate 名无关）；不改变任何运行时 CLI 参数解析行为，拒绝为密钥或新建名称参数附加固定枚举，拒绝为 revision/自由文本或布尔标志附加路径提示。
+- 源码分层：`src/internal/completion/mod.rs`（静态生成消费者 `validate_bin_name` / `build_static_completion_command` / `generate_static_script` / `generate_static_script_for_bin`）、`src/internal/completion/static_metadata.rs`（静态元数据边界、`StaticMetadataHint::{Grammar, FixedValues, FilePath, DirPath}`、`SECRET_EXCLUDED_ARG_KEYS` / `CREATION_NAME_ARG_KEYS` / `NON_PATH_EXCLUDED_ARG_KEYS` 排除守卫、`validate_registrations` 未知键/布尔标志/禁止附加 fail-closed 覆盖守卫、`apply_static_metadata` 仅面向补全命令树附加 `PossibleValuesParser` 与 `clap::ValueHint::{FilePath, DirPath}`、`collect_public_command_nodes` 命令树收集器）、`src/command/completions.rs`（`CompletionsArgs`、`CompletionsOutput`、`execute_safe`）、`src/cli.rs::build_cli_command`。
+- 生成：`internal::completion::generate_static_script_for_bin(args.shell, cmd, &args.bin_name)` 先通过 `validate_bin_name` 校验二进制名称（1..=64 位 ASCII 字母/数字/`_`/`-`、不以 `-` 开头），再校验静态元数据注册键与实时 clap 命令树一致并在补全命令树副本上附加经消费端 handler 核实的编译期固定候选值与静态文件/目录路径提示（`FilePath` / `DirPath`），最后调用 `clap_complete::generate(shell, &mut cmd, bin_name, &mut buf)`；默认 `bin_name` 恒为 `libra`（与 crate 名无关），指定 `--bin-name lba` 时注册 `lba`；不改变任何运行时 CLI 参数解析行为，拒绝为密钥或新建名称参数附加固定枚举，拒绝为 revision/自由文本或布尔标志附加路径提示。
 - 输出契约：默认把脚本原样写 stdout（不加/删尾换行，便于重定向或 `eval`）；
   `--json`/`--machine` 走 `emit_json_data("completions", { shell, script })`。
 - 底层操作对象：无。不触碰对象库/index/refs/SQLite/网络。

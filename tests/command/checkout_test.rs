@@ -2187,3 +2187,195 @@ fn checkout_patch_rejects_branch_creation() {
         );
     }
 }
+
+fn csr27_ten_lines(override_line_3: Option<&str>) -> String {
+    (1..=10)
+        .map(|i| {
+            if i == 3 {
+                override_line_3
+                    .map(str::to_string)
+                    .unwrap_or_else(|| i.to_string())
+            } else {
+                i.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+fn csr27_setup_fixture(root: &Path) -> (String, String, String) {
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    let base = csr27_ten_lines(None);
+    fs::write(root.join("a.txt"), &base).expect("write a.txt");
+    fs::write(root.join("b.txt"), &base).expect("write b.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt"], root),
+        "add a.txt b.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], root),
+        "commit init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "create branch other",
+    );
+    let dirty_a = csr27_ten_lines(Some("XA"));
+    let dirty_b = csr27_ten_lines(Some("XB"));
+    (base, dirty_a, dirty_b)
+}
+
+#[test]
+fn checkout_patch_auto_advance_behavior() {
+    let repo = tempdir().expect("tempdir csr27");
+    let root = repo.path();
+    let (base, dirty_a, dirty_b) = csr27_setup_fixture(root);
+    let idx_a_before = csr02_stage_blob_oid(root, "a.txt");
+    let idx_b_before = csr02_stage_blob_oid(root, "b.txt");
+    let stdin = "y\n>\ny\nq\n";
+
+    // AC2 + AC6: `--no-auto-advance` stays on hunk after `y`, accepts `>` file navigation,
+    // and applies both selected hunks when the session ends without touching the index.
+    fs::write(root.join("a.txt"), &dirty_a).expect("dirty a.txt");
+    fs::write(root.join("b.txt"), &dirty_b).expect("dirty b.txt");
+    let no_adv = run_libra_command_with_stdin(
+        &[
+            "checkout",
+            "-p",
+            "--no-auto-advance",
+            "--",
+            "a.txt",
+            "b.txt",
+        ],
+        root,
+        stdin,
+    );
+    assert_cli_success(&no_adv, "checkout -p --no-auto-advance");
+    let no_adv_stdout = String::from_utf8_lossy(&no_adv.stdout).into_owned();
+    assert!(
+        no_adv_stdout.contains("(1/1) Discard this hunk from worktree [y,n,q,a,d,e,>,<,p,P,?]? ")
+            && no_adv_stdout.contains(
+                "(1/1) Discard this hunk from worktree (was: y) [y,n,q,a,d,e,>,<,p,P,?]? "
+            )
+            && !no_adv_stdout.contains("Unknown command '>'"),
+        "unexpected --no-auto-advance transcript: {no_adv_stdout:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("a.txt")).expect("read a.txt after --no-auto-advance"),
+        base
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("b.txt")).expect("read b.txt after --no-auto-advance"),
+        base
+    );
+    assert_eq!(csr02_stage_blob_oid(root, "a.txt"), idx_a_before);
+    assert_eq!(csr02_stage_blob_oid(root, "b.txt"), idx_b_before);
+
+    // AC3 + AC7: `--auto-advance` advances immediately after `y` and rejects `>` as unknown.
+    fs::write(root.join("a.txt"), &dirty_a).expect("re-dirty a.txt");
+    fs::write(root.join("b.txt"), &dirty_b).expect("re-dirty b.txt");
+    let adv = run_libra_command_with_stdin(
+        &["checkout", "-p", "--auto-advance", "--", "a.txt", "b.txt"],
+        root,
+        stdin,
+    );
+    assert_cli_success(&adv, "checkout -p --auto-advance");
+    let adv_stdout = String::from_utf8_lossy(&adv.stdout).into_owned();
+    assert!(
+        adv_stdout.contains("(1/1) Discard this hunk from worktree [y,n,q,a,d,e,p,P,?]? ")
+            && adv_stdout.contains("Unknown command '>' (use '?' for help)")
+            && !adv_stdout.contains("(was: y)"),
+        "unexpected --auto-advance transcript: {adv_stdout:?}"
+    );
+    assert_ne!(
+        no_adv_stdout, adv_stdout,
+        "--no-auto-advance and --auto-advance transcripts must differ"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("a.txt")).expect("read a.txt after --auto-advance"),
+        base
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("b.txt")).expect("read b.txt after --auto-advance"),
+        base
+    );
+    assert_eq!(csr02_stage_blob_oid(root, "a.txt"), idx_a_before);
+    assert_eq!(csr02_stage_blob_oid(root, "b.txt"), idx_b_before);
+
+    // AC8: `--no-auto-advance --auto-advance` is last-one-wins (matches `--auto-advance`).
+    fs::write(root.join("a.txt"), &dirty_a).expect("re-dirty a.txt ac8");
+    fs::write(root.join("b.txt"), &dirty_b).expect("re-dirty b.txt ac8");
+    let last_wins = run_libra_command_with_stdin(
+        &[
+            "checkout",
+            "-p",
+            "--no-auto-advance",
+            "--auto-advance",
+            "--",
+            "a.txt",
+            "b.txt",
+        ],
+        root,
+        stdin,
+    );
+    assert_cli_success(&last_wins, "checkout -p --no-auto-advance --auto-advance");
+    let last_wins_stdout = String::from_utf8_lossy(&last_wins.stdout).into_owned();
+    assert_eq!(
+        last_wins_stdout, adv_stdout,
+        "last-one-wins must produce identical transcript to --auto-advance"
+    );
+    assert_ne!(last_wins_stdout, no_adv_stdout);
+    assert_eq!(
+        fs::read_to_string(root.join("a.txt")).expect("read a.txt after ac8"),
+        base
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("b.txt")).expect("read b.txt after ac8"),
+        base
+    );
+}
+
+#[test]
+fn checkout_auto_advance_requires_patch() {
+    let repo = tempdir().expect("tempdir csr27 ac4-5");
+    let root = repo.path();
+    let (base, _, _) = csr27_setup_fixture(root);
+
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_before, "refs/heads/main");
+
+    // AC4: `--no-auto-advance` without `-p` fails with `LBR-CLI-002` and leaves state unchanged.
+    let refused = run_libra_command(&["checkout", "--no-auto-advance", "other"], root);
+    assert!(
+        !refused.status.success(),
+        "checkout --no-auto-advance without -p must fail"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("Error-Code: LBR-CLI-002"),
+        "expected LBR-CLI-002, got stderr: {stderr}"
+    );
+    let head_after_refusal =
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        head_after_refusal, "refs/heads/main",
+        "refused checkout must not switch HEAD"
+    );
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), base);
+
+    // AC5: `--auto-advance` without `-p` is accepted (matches Git) and switches to `other`.
+    let allowed = run_libra_command(&["checkout", "--auto-advance", "other"], root);
+    assert_cli_success(&allowed, "checkout --auto-advance other");
+    let head_after_switch =
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_after_switch, "refs/heads/other");
+}

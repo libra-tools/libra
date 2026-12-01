@@ -1184,6 +1184,9 @@ enum BranchError {
     #[error("branch '{0}' does not exist")]
     UpstreamTargetMissing(String),
 
+    #[error("branch '{0}' has no upstream information")]
+    NoUpstream(String),
+
     #[error("too many arguments to set new upstream")]
     TooManyUpstreamArgs,
 
@@ -1363,6 +1366,13 @@ impl From<BranchError> for CliError {
                 CliError::command_usage(format!("branch '{name}' does not exist"))
                     .with_stable_code(StableErrorCode::CliInvalidTarget)
                     .with_hint("use 'libra branch -l' to list branches")
+            }
+            BranchError::NoUpstream(name) => {
+                CliError::fatal(format!("branch '{name}' has no upstream information"))
+                    .with_stable_code(StableErrorCode::RepoStateInvalid)
+                    .with_hint(format!(
+                        "use 'libra branch --set-upstream-to=<upstream> {name}' to configure an upstream"
+                    ))
             }
             BranchError::TooManyUpstreamArgs => {
                 CliError::command_usage("too many arguments to set new upstream")
@@ -1910,10 +1920,20 @@ pub(crate) async fn set_upstream_is_idempotent(args: &BranchArgs) -> bool {
 
 async fn unset_upstream_impl(branch: &str) -> Result<(), BranchError> {
     require_existing_local_branch(branch).await?;
-    for key in [
-        format!("branch.{branch}.remote"),
-        format!("branch.{branch}.merge"),
-    ] {
+    let remote_key = format!("branch.{branch}.remote");
+    let merge_key = format!("branch.{branch}.merge");
+    let has_remote = ConfigKv::get(&remote_key)
+        .await
+        .map_err(|e| branch_config_read_error(format!("config '{remote_key}'"), e))?
+        .is_some();
+    let has_merge = ConfigKv::get(&merge_key)
+        .await
+        .map_err(|e| branch_config_read_error(format!("config '{merge_key}'"), e))?
+        .is_some();
+    if !has_remote && !has_merge {
+        return Err(BranchError::NoUpstream(branch.to_string()));
+    }
+    for key in [remote_key, merge_key] {
         ConfigKv::unset_all(&key)
             .await
             .map_err(|e| branch_config_write_error(&key, e))?;

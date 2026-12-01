@@ -1400,12 +1400,12 @@ impl CloudError {
                     )
                 };
                 notes.into_iter().fold(
-                    CliError::auth(message)
-                        .with_stable_code(StableErrorCode::AuthMissingCredentials)
+                    CliError::fatal(message)
+                        .with_stable_code(StableErrorCode::CloudNotConfigured)
                         .with_detail("missing_keys", missing_keys)
                         .with_detail("raw_detail", detail)
                         .with_hint(
-                            "set the missing variables in env or vault.env.* before retrying.",
+                            "configure each key interactively with `libra config set --local vault.env.<KEY>` or via stdin with `printf '%s' \"$SECRET\" | libra config set --stdin --local vault.env.<KEY>` (cloud backup is optional; run `libra cloud status` to inspect local pending objects without credentials).",
                         ),
                     |error, note| error.with_hint(note),
                 )
@@ -7156,7 +7156,7 @@ mod tests {
         assert!(error.to_string().contains(&path), "{error}");
         // The CLI error keeps its code and shows the note.
         let cli = cloud_cli_error_typed("sync", error);
-        assert_eq!(cli.stable_code(), StableErrorCode::AuthMissingCredentials);
+        assert_eq!(cli.stable_code(), StableErrorCode::CloudNotConfigured);
         // Parsed, since the envelope escapes a Windows path's backslashes.
         let envelope: serde_json::Value =
             serde_json::from_str(&cli.render_json()).expect("error envelope");
@@ -9919,6 +9919,7 @@ mod tests {
         ScopedEnvVar,
         ChangeDirGuard,
     ) {
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let home_env = ScopedEnvVar::set("HOME", home.path());
@@ -9984,12 +9985,94 @@ mod tests {
     }
 
     #[test]
-    fn cloud_cli_error_maps_missing_env_to_auth_missing_credentials() {
+    fn missing_env_maps_to_cloud_not_configured() {
+        let missing_keys: Vec<String> = CLOUD_BACKUP_REQUIRED_KEYS
+            .iter()
+            .map(|k| (*k).to_string())
+            .collect();
+        let detail = format!(
+            "Cloud backup requires D1 + R2 configuration. Missing: {}",
+            missing_keys.join(", ")
+        );
+        let cli = CloudError::MissingEnv {
+            detail: detail.clone(),
+            missing_keys: missing_keys.clone(),
+            notes: vec!["kept residue note".to_string()],
+        }
+        .into_cli_error("sync");
+
+        assert_eq!(cli.stable_code(), StableErrorCode::CloudNotConfigured);
+        assert_ne!(cli.stable_code(), StableErrorCode::AuthMissingCredentials);
+        assert_eq!(cli.stable_code().as_str(), "LBR-CLOUD-001");
+        assert_eq!(
+            cli.stable_code().category(),
+            crate::utils::error::CliErrorCategory::Config
+        );
+        assert_eq!(cli.exit_code(), 128);
+        assert_eq!(
+            cli.message(),
+            format!(
+                "missing cloud configuration for sync: {}",
+                CLOUD_BACKUP_REQUIRED_KEYS.join(", ")
+            )
+        );
+        assert_eq!(
+            cli.details().get("missing_keys"),
+            Some(&serde_json::json!(missing_keys))
+        );
+        assert_eq!(
+            cli.details().get("raw_detail"),
+            Some(&serde_json::json!(detail))
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_str(&cli.render_json()).expect("error envelope json");
+        assert_eq!(envelope["error_code"], "LBR-CLOUD-001");
+        assert_eq!(envelope["category"], "config");
+        assert_eq!(envelope["exit_code"], 128);
+        let hints = envelope["hints"].as_array().expect("hints array");
+        assert!(
+            hints.iter().any(|h| {
+                h.as_str().is_some_and(|s| {
+                    s.contains(
+                        "printf '%s' \"$SECRET\" | libra config set --stdin --local vault.env.<KEY>",
+                    ) && s.contains("libra config set --local vault.env.<KEY>")
+                        && s.contains("optional")
+                        && s.contains("libra cloud status")
+                })
+            }),
+            "expected actionable non-echoing config hint, got: {hints:?}"
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.as_str() == Some("kept residue note")),
+            "notes must still be preserved as hints: {hints:?}"
+        );
+
+        let restore_cli = CloudError::MissingEnv {
+            detail: "Cloud backup requires D1 configuration. Missing: LIBRA_D1_API_TOKEN"
+                .to_string(),
+            missing_keys: vec!["LIBRA_D1_API_TOKEN".to_string()],
+            notes: Vec::new(),
+        }
+        .into_cli_error("restore");
+        assert_eq!(
+            restore_cli.stable_code(),
+            StableErrorCode::CloudNotConfigured
+        );
+        assert_eq!(
+            restore_cli.message(),
+            "missing cloud configuration for restore: LIBRA_D1_API_TOKEN"
+        );
+    }
+
+    #[test]
+    fn cloud_cli_error_maps_missing_env_to_cloud_not_configured() {
         let err = cloud_cli_error(
             "sync",
             "Cloud backup requires D1 + R2 configuration. Missing: LIBRA_D1_API_TOKEN, LIBRA_STORAGE_BUCKET".to_string(),
         );
-        assert_eq!(err.stable_code(), StableErrorCode::AuthMissingCredentials);
+        assert_eq!(err.stable_code(), StableErrorCode::CloudNotConfigured);
         assert_eq!(
             err.details().get("missing_keys"),
             Some(&serde_json::json!([
@@ -10068,7 +10151,7 @@ mod tests {
             }
             .into_cli_error("sync")
             .stable_code(),
-            StableErrorCode::AuthMissingCredentials
+            StableErrorCode::CloudNotConfigured
         );
         assert_eq!(
             CloudError::NameAlreadyTaken("x".to_string())
@@ -10307,6 +10390,7 @@ mod tests {
     #[serial(cwd, env)]
     fn restore_metadata_updates_existing_null_remote_references() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -10626,6 +10710,7 @@ mod tests {
     #[serial(cwd, env)]
     fn create_r2_storage_reads_values_from_local_config() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11108,6 +11193,7 @@ mod tests {
     #[serial(cwd, env)]
     fn restore_skips_locally_tombstoned_sessions_and_their_checkpoints() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11209,6 +11295,7 @@ mod tests {
     #[serial(cwd, env)]
     fn restore_agent_capture_inserts_fresh_rows() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11268,6 +11355,7 @@ mod tests {
     #[serial(cwd, env)]
     fn restore_agent_capture_rejects_locally_pruned_remote_checkpoint() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11388,6 +11476,7 @@ mod tests {
     #[serial(cwd, env)]
     fn restore_agent_capture_round_trips_subagent_companion_relations() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11481,6 +11570,7 @@ mod tests {
     #[serial(cwd, env)]
     fn restore_subagent_revision_conflict_rolls_back_claim_advance_atomically() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -12109,6 +12199,7 @@ mod tests {
     #[serial(cwd, env)]
     fn agent_capture_snapshot_never_publishes_catalog_beyond_object_generation() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -12207,6 +12298,7 @@ mod tests {
     #[serial(cwd, env)]
     fn restore_agent_capture_upserts_existing_session_on_conflict() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -12275,6 +12367,7 @@ mod tests {
     #[serial(cwd, env)]
     fn restore_agent_capture_rejects_immutable_checkpoint_conflict() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -12326,6 +12419,7 @@ mod tests {
     #[serial(cwd, env)]
     fn restore_agent_capture_applies_newer_checkpoint_prune_rewrite() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -12388,6 +12482,7 @@ mod tests {
     #[serial(cwd, env)]
     fn restore_agent_capture_partial_failure_returns_err() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -12488,6 +12583,7 @@ mod tests {
     #[serial(cwd, env)]
     fn restore_agent_capture_warns_when_checkpoint_table_missing() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());

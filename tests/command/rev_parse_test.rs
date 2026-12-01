@@ -2813,3 +2813,644 @@ fn triple_dot_merge_base() {
     expected_bases.sort();
     assert_eq!(lines, expected_bases);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1053 I1053-01: `rev-parse --git-path <path>`
+// ---------------------------------------------------------------------------
+
+fn normalize_joined_path(base: &Path, rel: &str) -> std::path::PathBuf {
+    use std::path::Component;
+    let joined = base.join(rel);
+    let mut normalized = std::path::PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn assert_git_path_rejected(cwd: &Path, args: &[&str], also_check_json: bool) {
+    let out = run_libra_command(args, cwd);
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "expected exit 129 for {args:?}, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout on rejection for {args:?}, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-CLI-002"),
+        "expected LBR-CLI-002 in stderr for {args:?}, got:\n{stderr}"
+    );
+
+    if also_check_json {
+        let mut json_args = vec!["--json"];
+        json_args.extend_from_slice(args);
+        let json_out = run_libra_command(&json_args, cwd);
+        assert_eq!(
+            json_out.status.code(),
+            Some(129),
+            "expected exit 129 for {json_args:?}, stderr={}",
+            String::from_utf8_lossy(&json_out.stderr)
+        );
+        assert!(
+            json_out.stdout.is_empty(),
+            "expected empty stdout on JSON rejection for {json_args:?}, got: {}",
+            String::from_utf8_lossy(&json_out.stdout)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&json_out.stderr)
+            .expect("stderr must contain a JSON error envelope");
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["error_code"], "LBR-CLI-002");
+    }
+}
+
+#[test]
+fn rev_parse_issue1053_root_exit() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--git-path", "objects/ab/cdef"], repo.path());
+    assert_cli_success(&out, "rev-parse --git-path objects/ab/cdef at root");
+}
+
+#[test]
+fn rev_parse_issue1053_root_absolute() {
+    let repo = create_committed_repo_via_cli();
+    let repo_canon = fs::canonicalize(repo.path()).expect("canonicalize repo");
+    let out = run_libra_command(&["rev-parse", "--git-path", "objects/ab/cdef"], repo.path());
+    assert_cli_success(&out, "rev-parse --git-path objects/ab/cdef");
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let resolved = normalize_joined_path(&repo_canon, &rel);
+    assert_eq!(
+        resolved,
+        repo_canon.join(".libra/objects/ab/cdef"),
+        "absolutized --git-path output must match fixture layout"
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_root_relative() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--git-path", "objects/ab/cdef"], repo.path());
+    assert_cli_success(&out, "rev-parse --git-path objects/ab/cdef");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        ".libra/objects/ab/cdef\n"
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_subdir_path() {
+    let repo = create_committed_repo_via_cli();
+    let sub = repo.path().join("sub");
+    fs::create_dir_all(&sub).expect("create subdir");
+    let out = run_libra_command(&["rev-parse", "--git-path", "objects/ab/cdef"], &sub);
+    assert_cli_success(&out, "rev-parse --git-path objects/ab/cdef from subdir");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "../.libra/objects/ab/cdef\n"
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_no_creation() {
+    let repo = create_committed_repo_via_cli();
+    let target = repo.path().join(".libra/objects/de/adbeef00");
+    assert!(!target.exists());
+    let out = run_libra_command(
+        &["rev-parse", "--git-path", "objects/de/adbeef00"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "rev-parse --git-path nonexistent object");
+    assert!(
+        !target.exists(),
+        "--git-path must not create the queried path"
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_linked_objects() {
+    let repo = create_committed_repo_via_cli();
+    let wt_parent = tempdir().unwrap();
+    let wt_dir = wt_parent.path().join("linked-wt");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "wt-obj",
+                "--path",
+                wt_dir.to_str().unwrap(),
+            ],
+            repo.path(),
+        ),
+        "worktree add wt-obj",
+    );
+
+    let out = run_libra_command(&["rev-parse", "--git-path", "objects/ab/cdef"], &wt_dir);
+    assert_cli_success(&out, "linked worktree --git-path objects/ab/cdef");
+    let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(
+        !printed.starts_with('/'),
+        "linked worktree --git-path output must be relative to cwd, got: {printed}"
+    );
+    let wt_canon = fs::canonicalize(&wt_dir).expect("canonicalize wt");
+    let repo_canon = fs::canonicalize(repo.path()).expect("canonicalize main repo");
+    assert_eq!(
+        normalize_joined_path(&wt_canon, &printed),
+        repo_canon.join(".libra/objects/ab/cdef")
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_linked_index() {
+    let repo = create_committed_repo_via_cli();
+    let wt_parent = tempdir().unwrap();
+    let wt_dir = wt_parent.path().join("linked-wt");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "wt-idx",
+                "--path",
+                wt_dir.to_str().unwrap(),
+            ],
+            repo.path(),
+        ),
+        "worktree add wt-idx",
+    );
+
+    let gd_out = run_libra_command(&["rev-parse", "--absolute-git-dir"], &wt_dir);
+    assert_cli_success(&gd_out, "linked worktree --absolute-git-dir");
+    let linked_gitdir = std::path::PathBuf::from(String::from_utf8_lossy(&gd_out.stdout).trim());
+    let main_gitdir = fs::canonicalize(repo.path().join(".libra")).expect("canonicalize main");
+    assert_ne!(
+        linked_gitdir, main_gitdir,
+        "linked worktree must have its own private gitdir"
+    );
+
+    let out = run_libra_command(&["rev-parse", "--git-path", "index"], &wt_dir);
+    assert_cli_success(&out, "linked worktree --git-path index");
+    let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(
+        !printed.starts_with('/'),
+        "linked worktree --git-path index must be relative to cwd, got: {printed}"
+    );
+    let wt_canon = fs::canonicalize(&wt_dir).expect("canonicalize wt");
+    assert_eq!(
+        normalize_joined_path(&wt_canon, &printed),
+        linked_gitdir.join("index")
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_linked_hooks() {
+    let repo = create_committed_repo_via_cli();
+    let wt_parent = tempdir().unwrap();
+    let wt_dir = wt_parent.path().join("linked-wt");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "wt-hooks",
+                "--path",
+                wt_dir.to_str().unwrap(),
+            ],
+            repo.path(),
+        ),
+        "worktree add wt-hooks",
+    );
+
+    let out = run_libra_command(&["rev-parse", "--git-path", "hooks/pre-commit"], &wt_dir);
+    assert_cli_success(&out, "linked worktree --git-path hooks/pre-commit");
+    let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(
+        !printed.starts_with('/'),
+        "linked worktree --git-path hooks/pre-commit must be relative to cwd, got: {printed}"
+    );
+    let wt_canon = fs::canonicalize(&wt_dir).expect("canonicalize wt");
+    let repo_canon = fs::canonicalize(repo.path()).expect("canonicalize main repo");
+    assert_eq!(
+        normalize_joined_path(&wt_canon, &printed),
+        repo_canon.join(".libra/hooks/pre-commit")
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_index_path() {
+    let repo = create_committed_repo_via_cli();
+    let repo_canon = fs::canonicalize(repo.path()).expect("canonicalize repo");
+    let out = run_libra_command(&["rev-parse", "--git-path", "index"], repo.path());
+    assert_cli_success(&out, "main worktree --git-path index");
+    let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(
+        normalize_joined_path(&repo_canon, &printed),
+        repo_canon.join(".libra/index")
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_index_missing() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let index_file = repo.path().join(".libra/index");
+    let _ = fs::remove_file(&index_file);
+    assert!(!index_file.exists());
+    let out = run_libra_command(&["rev-parse", "--git-path", "index"], repo.path());
+    assert_cli_success(&out, "--git-path index succeeds even when index is absent");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), ".libra/index\n");
+}
+
+#[test]
+fn rev_parse_issue1053_objects_alone() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--git-path", "objects"], repo.path());
+    assert_cli_success(&out, "--git-path objects");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), ".libra/objects\n");
+}
+
+#[test]
+fn rev_parse_issue1053_hooks_alone() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--git-path", "hooks"], repo.path());
+    assert_cli_success(&out, "--git-path hooks");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), ".libra/hooks\n");
+}
+
+#[test]
+fn rev_parse_issue1053_absolute_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(
+        repo.path(),
+        &["rev-parse", "--git-path", "/objects/ab"],
+        true,
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_parent_escape_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(
+        repo.path(),
+        &["rev-parse", "--git-path", "objects/../libra.db"],
+        false,
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_parent_reentry_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(
+        repo.path(),
+        &["rev-parse", "--git-path", "hooks/../objects/x"],
+        false,
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_nested_parent_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(
+        repo.path(),
+        &["rev-parse", "--git-path", "objects/ab/../../HEAD"],
+        false,
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_head_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(repo.path(), &["rev-parse", "--git-path", "HEAD"], true);
+}
+
+#[test]
+fn rev_parse_issue1053_config_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(repo.path(), &["rev-parse", "--git-path", "config"], false);
+}
+
+#[test]
+fn rev_parse_issue1053_refs_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(
+        repo.path(),
+        &["rev-parse", "--git-path", "refs/heads/main"],
+        false,
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_index_child_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(repo.path(), &["rev-parse", "--git-path", "index/x"], false);
+}
+
+#[test]
+fn rev_parse_issue1053_dot_only_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(repo.path(), &["rev-parse", "--git-path", "."], false);
+}
+
+#[test]
+fn rev_parse_issue1053_empty_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(repo.path(), &["rev-parse", "--git-path", ""], false);
+}
+
+#[test]
+fn rev_parse_issue1053_with_spec_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(
+        repo.path(),
+        &["rev-parse", "--git-path", "objects", "HEAD"],
+        true,
+    );
+}
+
+#[test]
+fn rev_parse_issue1053_dot_segment() {
+    let repo = create_committed_repo_via_cli();
+    let base = run_libra_command(&["rev-parse", "--git-path", "objects/ab"], repo.path());
+    let dot = run_libra_command(&["rev-parse", "--git-path", "./objects/ab"], repo.path());
+    assert_cli_success(&base, "--git-path objects/ab");
+    assert_cli_success(&dot, "--git-path ./objects/ab");
+    assert_eq!(dot.stdout, base.stdout);
+}
+
+#[test]
+fn rev_parse_issue1053_double_slash() {
+    let repo = create_committed_repo_via_cli();
+    let base = run_libra_command(&["rev-parse", "--git-path", "objects/ab"], repo.path());
+    let dbl = run_libra_command(&["rev-parse", "--git-path", "objects//ab"], repo.path());
+    let trail = run_libra_command(&["rev-parse", "--git-path", "objects/ab/"], repo.path());
+    assert_cli_success(&base, "--git-path objects/ab");
+    assert_cli_success(&dbl, "--git-path objects//ab");
+    assert_cli_success(&trail, "--git-path objects/ab/");
+    assert_eq!(dbl.stdout, base.stdout);
+    assert_eq!(trail.stdout, base.stdout);
+}
+
+#[test]
+fn rev_parse_issue1053_bare_repo_objects() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.libra");
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", bare.to_str().unwrap()], tmp.path()),
+        "init --bare",
+    );
+    let out = run_libra_command(&["rev-parse", "--git-path", "objects/ab"], &bare);
+    assert_cli_success(&out, "bare repo --git-path objects/ab");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "objects/ab\n");
+}
+
+#[test]
+fn rev_parse_issue1053_head_spec_unchanged() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&out, "rev-parse HEAD");
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(oid.len(), 40);
+    assert!(oid.chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+#[test]
+fn rev_parse_issue1053_git_dir_unchanged() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--git-dir"], repo.path());
+    assert_cli_success(&out, "rev-parse --git-dir");
+    let expected = fs::canonicalize(repo.path().join(".libra")).expect("canonicalize .libra");
+    let got = fs::canonicalize(String::from_utf8_lossy(&out.stdout).trim())
+        .expect("canonicalize --git-dir output");
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn rev_parse_issue1053_json() {
+    let repo = create_committed_repo_via_cli();
+    let text = run_libra_command(&["rev-parse", "--git-path", "objects/ab/cdef"], repo.path());
+    assert_cli_success(&text, "text --git-path");
+    let text_val = String::from_utf8_lossy(&text.stdout).trim().to_string();
+
+    let json_out = run_libra_command(
+        &["--json", "rev-parse", "--git-path", "objects/ab/cdef"],
+        repo.path(),
+    );
+    assert_cli_success(&json_out, "--json --git-path");
+    let json = parse_json_stdout(&json_out);
+    assert_eq!(json["data"]["mode"], "git_path");
+    assert_eq!(json["data"]["input"], "objects/ab/cdef");
+    assert_eq!(json["data"]["value"], text_val);
+
+    let machine_out = run_libra_command(
+        &["--machine", "rev-parse", "--git-path", "objects/ab/cdef"],
+        repo.path(),
+    );
+    assert_cli_success(&machine_out, "--machine --git-path");
+    let machine_str = String::from_utf8_lossy(&machine_out.stdout);
+    let lines: Vec<&str> = machine_str.lines().collect();
+    assert_eq!(lines.len(), 1, "--machine output must be a single line");
+    let parsed: serde_json::Value =
+        serde_json::from_str(lines[0]).expect("--machine line must be valid JSON");
+    assert_eq!(parsed["data"]["mode"], "git_path");
+    assert_eq!(parsed["data"]["value"], text_val);
+}
+
+#[test]
+fn rev_parse_issue1053_backslash_rejected() {
+    let repo = create_committed_repo_via_cli();
+    assert_git_path_rejected(
+        repo.path(),
+        &["rev-parse", "--git-path", r"objects/ab\..\..\libra.db"],
+        false,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1054 I1054-01: bare `rev-parse` prints nothing (no implicit HEAD)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rev_parse_issue1054_bare_stdout() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse"], repo.path());
+    assert_cli_success(&out, "bare rev-parse");
+    assert!(
+        out.stdout.is_empty(),
+        "bare rev-parse must produce empty stdout, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn rev_parse_issue1054_bare_exit() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn rev_parse_issue1054_explicit_head() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&out, "rev-parse HEAD");
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(oid.len(), 40);
+    assert!(oid.chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+#[test]
+fn rev_parse_issue1054_git_dir() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--git-dir"], repo.path());
+    assert_cli_success(&out, "rev-parse --git-dir");
+    let expected = fs::canonicalize(repo.path().join(".libra")).expect("canonicalize .libra");
+    let got = fs::canonicalize(String::from_utf8_lossy(&out.stdout).trim())
+        .expect("canonicalize --git-dir");
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn rev_parse_issue1054_toplevel() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--show-toplevel"], repo.path());
+    assert_cli_success(&out, "rev-parse --show-toplevel");
+    let expected = fs::canonicalize(repo.path()).expect("canonicalize repo");
+    let got = fs::canonicalize(String::from_utf8_lossy(&out.stdout).trim())
+        .expect("canonicalize --show-toplevel");
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn rev_parse_issue1054_inside_worktree() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--is-inside-work-tree"], repo.path());
+    assert_cli_success(&out, "rev-parse --is-inside-work-tree");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "true\n");
+}
+
+#[test]
+fn rev_parse_issue1054_verify_empty() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--verify"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "bare --verify must exit 128, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "bare --verify must produce empty stdout"
+    );
+
+    let json_out = run_libra_command(&["--json", "rev-parse", "--verify"], repo.path());
+    assert_eq!(json_out.status.code(), Some(128));
+    assert!(json_out.stdout.is_empty());
+    let report: serde_json::Value =
+        serde_json::from_slice(&json_out.stderr).expect("JSON error envelope on stderr");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["error_code"], "LBR-CLI-003");
+}
+
+#[test]
+fn rev_parse_issue1054_short_empty() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--short"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "bare --short must exit 128, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "bare --short must produce empty stdout"
+    );
+
+    let json_out = run_libra_command(&["--json", "rev-parse", "--short"], repo.path());
+    assert_eq!(json_out.status.code(), Some(128));
+    assert!(json_out.stdout.is_empty());
+    let report: serde_json::Value =
+        serde_json::from_slice(&json_out.stderr).expect("JSON error envelope on stderr");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["error_code"], "LBR-CLI-003");
+}
+
+#[test]
+fn rev_parse_issue1054_default_head() {
+    let repo = create_committed_repo_via_cli();
+    let head = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    let def = run_libra_command(&["rev-parse", "--default", "HEAD"], repo.path());
+    assert_cli_success(&head, "rev-parse HEAD");
+    assert_cli_success(&def, "rev-parse --default HEAD");
+    assert_eq!(def.stdout, head.stdout);
+}
+
+#[test]
+fn rev_parse_issue1054_dashdash() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--", "path"], repo.path());
+    assert_cli_success(&out, "rev-parse -- path");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "--\npath\n");
+}
+
+#[test]
+fn rev_parse_issue1054_json_empty() {
+    let repo = create_committed_repo_via_cli();
+    let json_out = run_libra_command(&["--json", "rev-parse"], repo.path());
+    assert_cli_success(&json_out, "--json rev-parse");
+    let json = parse_json_stdout(&json_out);
+    assert_eq!(json["data"], serde_json::json!([]));
+
+    let machine_out = run_libra_command(&["--machine", "rev-parse"], repo.path());
+    assert_cli_success(&machine_out, "--machine rev-parse");
+    let machine_str = String::from_utf8_lossy(&machine_out.stdout);
+    let lines: Vec<&str> = machine_str.lines().collect();
+    assert_eq!(lines.len(), 1, "--machine rev-parse must emit one line");
+    let parsed: serde_json::Value =
+        serde_json::from_str(lines[0]).expect("--machine output must be valid JSON");
+    assert_eq!(parsed["data"], serde_json::json!([]));
+}
+
+#[test]
+fn rev_parse_issue1054_abbrev_ref_empty() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--abbrev-ref"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rev_parse_issue1054_symbolic_empty() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--symbolic"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rev_parse_issue1054_sq_empty() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--sq"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn rev_parse_issue1054_symbolic_full_name_empty() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["rev-parse", "--symbolic-full-name"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+}

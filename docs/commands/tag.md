@@ -6,7 +6,7 @@ Create, list, or delete tags.
 
 ```
 libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f] [-s]
-libra tag [-l]... [-n <lines>] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]] [<pattern>...]
+libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]] [<pattern>...]
 libra tag -v <name>
 libra tag -d <name>
 ```
@@ -34,7 +34,8 @@ List forms (`-l`, `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`
 | `-F` | `--file` | `<file>` | Create an annotated tag, reading the message from a file (`-` for stdin). Conflicts with `-m`. |
 | `-e` | `--edit` | | Open an editor to compose or edit the annotated-tag message. With `-m`/`-F` the editor is pre-filled with that message; without them it composes a new one. `-a` alone is the same editor path. Comment lines are stripped; an empty result aborts. |
 | `-f` | `--force` | | Overwrite an existing tag |
-| `-n` | `--n-lines` | `<lines>` | Number of annotation lines to display when listing (0 = names only) |
+| `-n` | `--n-lines` | `[<num>]` | Print up to `<num>` annotation lines per tag when listing (`-n[<num>]` / `--n-lines[=<num>]`; value must be attached, bare `-n` defaults to `1`, `-n0` prints names only). Migration note: `-n 2` now treats `2` as a list pattern — write `-n2` instead. |
+| `-i` | `--ignore-case` | | Match list patterns and sort tag names case-insensitively (ASCII case folding only; takes effect in list mode and is ignored in create mode) |
 | | `--points-at` | `[<object>]` | List only tags pointing at the given object (defaults to `HEAD` when omitted); implies list mode. This option may be given more than once to list tags matching any of the given objects (union). The argument itself is not peeled — naming an annotated tag matches that tag object and any nested tags pointing to it (use `<tag>^{}` to match the peeled commit), and tree or blob objects are accepted as well. Each tag matches if its ref value or any object along its tag peel chain equals one of the target objects. |
 | `-s` | `--sign` | | Sign the annotated tag with a vault PGP key (requires `-m`; not Git GPG-interoperable) |
 | | `--no-sign` | | Do not sign the tag, countermanding an earlier `-s`/`--sign` (last one on the command line wins). Tags are unsigned by default, so on its own this is a no-op. |
@@ -80,7 +81,7 @@ libra tag v1.0-commit 'v1.0^{}'
 libra tag -l
 
 # List tags with annotation preview (2 lines)
-libra tag -l -n 2
+libra tag -l -n2
 
 # List only tags pointing at HEAD's commit
 libra tag --points-at HEAD
@@ -101,7 +102,7 @@ libra tag -m "Release v1.1" v1.1 side  # Annotated tag on the tip of branch side
 libra tag -f v1.0 HEAD~1              # Move an existing tag to another commit
 libra tag -a -m "Release v1.1" v1.1   # Create an annotated tag
 libra tag -m "Release v1.1" v1.1      # Create an annotated tag
-libra tag -l -n 2                     # List tags with up to 2 annotation lines
+libra tag -l -n2                      # List tags with up to 2 annotation lines
 libra tag --points-at HEAD            # List tags pointing at HEAD's commit
 libra tag -d v1.0                     # Delete a tag
 libra tag --json v1.0                 # Structured JSON output for agents
@@ -109,7 +110,7 @@ libra tag --json v1.0                 # Structured JSON output for agents
 
 ## Human Output
 
-- `libra tag -l`: prints the tag list, one per line; with `-n` shows annotation lines indented
+- `libra tag -l`: prints the tag list, one per line; with `-n[<num>]` (for `<num> > 0`) aligns tag names to 15 display columns plus a separating space, indents continuation lines by 4 spaces (preserving blank lines), and strips trailing armored signature blocks and commit `gpgsig` headers (matching Git's `%(align:15)%(refname:lstrip=2)%(end) %(contents:lines=N)`)
 - `libra tag v1.0`: `Created lightweight tag 'v1.0' at abc1234`
 - `libra tag v1.0 HEAD~1`: `Created lightweight tag 'v1.0' at <short id of HEAD~1>`
 - `libra tag -m "msg" v1.0`: `Created annotated tag 'v1.0' at abc1234`

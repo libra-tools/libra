@@ -7,9 +7,12 @@ standard input.
 
 ```bash
 libra hash-object [OPTIONS] <PATH>...
-libra hash-object --stdin [OPTIONS]
+libra hash-object --stdin [OPTIONS] [<PATH>...]
 libra hash-object --stdin-paths [OPTIONS]
 ```
+
+Standard input is hashed first when stdin and paths are combined, followed by each path in argument order.
+With --stdin and paths together, --path labels only the standard-input object, and each path keeps its own path as its source.
 
 It supports the four Git object types — `blob` (default), `commit`, `tree`, and
 `tag` — computing the object id from the `<type> <size>\0<content>` header using the
@@ -29,7 +32,7 @@ repository because it stores the object in the repository object database.
 | Option | Short | Description |
 |--------|-------|-------------|
 | `<PATH>...` | | File paths to hash |
-| `--stdin` | | Read bytes from standard input instead of file paths |
+| `--stdin` | | Read bytes from standard input (hashed before any positional file paths) |
 | `--stdin-paths` | | Read file paths from standard input (one per line) and hash each |
 | `--write` | `-w` | Store the computed object in the repository object database |
 | `--type <TYPE>` | `-t` | Object type to hash: `blob` (default), `commit`, `tree`, or `tag` |

@@ -41,6 +41,10 @@ flowchart TD
 - 2026-06-05 `2f3306e7`（`feat(hash-object): support -t commit/tree/tag with --literally and write`）：该提交曾实现类型化哈希，但在后续 reconcile 中丢失（[[goal_loop_work_vanished]] 模式）。
 - 2026-06-25 (#157)：重新落地 `-t commit/tree/tag` 类型化哈希 + `--literally`。`parse_git_object_type` 限定四种 git 类型；`hash_one_source` 用 `ObjectHash::from_type_and_data` 统一计算 oid（取代仅 blob 的 `Blob::from_content_bytes`）；非 `--literally` 经 `validate_object_content` 用**专门的 safe 字节级解析器**校验（不调用 git-internal `from_bytes` —— 后者含 `unwrap` 与 commit 消息上的 `unsafe String::from_utf8_unchecked`，对任意输入有 panic/UB 风险）；`-w` 经 `ClientStorage::put` 原始写入。`HashObjectOutput.object_type` 由 `&'static str` 改为 `String`。
 - 2026-06-07 `da3f2f99`（`fix(hash-object): close compatibility plan gaps`）：实现修正：close compatibility plan gaps；该节点把边界行为、错误处理或兼容差异纳入当前实现约束。
+- 2026-12-01（I1051-01 / #1051）：移除 `--stdin` 与位置 `<PATH>` 的互斥，文本与 JSON 两条路径均先哈希标准输入，再按参数顺序哈希每个位置文件；`--stdin-paths` 互斥与 `--path`/`--no-filters` 互斥保持不变；文本模式失败时保留已写出的 stdin 行并停止后续路径，JSON 模式失败时不输出部分信封。
+
+Standard input is hashed first when stdin and paths are combined, followed by each path in argument order.
+With --stdin and paths together, --path labels only the standard-input object, and each path keeps its own path as its source.
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
 
 ## 当前状态

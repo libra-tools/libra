@@ -1095,6 +1095,74 @@ impl RedbGitStateStore {
         guard.armed = false;
         result
     }
+
+    /// Open a read-write [`RedbGitStateStore`] for `common_storage` using the
+    /// active repository generation path.
+    pub fn open_for_common_storage_read_write(common_storage: &Path) -> StorageResult<Self> {
+        let path = crate::storage::runtime::resolve_repo_git_redb_path(common_storage)?;
+        Self::open_read_write(&path)
+    }
+
+    /// Atomically execute a `reset --hard` reference CAS, optional reflog
+    /// append, and `operation_journal` authoritative commit receipt inside a
+    /// single `redb::WriteTransaction` (ADR-WC-02 / WC-11a).
+    ///
+    /// When `new_target == expected` (e.g. `reset --hard HEAD`), this still
+    /// verifies the ref CAS and writes the journal receipt atomically. Any
+    /// CAS conflict or injected/storage failure aborts the whole transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_reset_hard_ref_cas_and_journal(
+        &self,
+        key: &crate::storage::git_store::RefKey,
+        expected: Option<&crate::storage::git_store::RefTarget>,
+        new_target: Option<&crate::storage::git_store::RefTarget>,
+        reflogs: &[crate::storage::git_store::ReflogWrite],
+        journal: &OperationJournalRecord,
+        inject_reflog_fail: bool,
+        inject_journal_fail: bool,
+    ) -> StorageResult<crate::storage::git_store::RefCasOutcome> {
+        validate_operation_journal(journal)?;
+        let key_owned = key.clone();
+        let expected_owned = expected.cloned();
+        let new_target_owned = new_target.cloned();
+        let reflogs_owned = reflogs.to_vec();
+        let jrn = journal.clone();
+
+        self.run_write_conditional(move |wtx| {
+            let (applied, outcome) = crate::storage::git_store::RedbGitStore::apply_ref_cas_in_wtx(
+                wtx,
+                &key_owned,
+                expected_owned.as_ref(),
+                new_target_owned.as_ref(),
+                &reflogs_owned,
+                None,
+            )?;
+            if !applied {
+                return Ok((false, outcome));
+            }
+            if inject_reflog_fail {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "test-injected reflog write failure in reset --hard transaction"
+                        .to_string(),
+                });
+            }
+            if inject_journal_fail {
+                return Err(StorageBackendError::BackendInternal {
+                    detail: "test-injected journal write failure in reset --hard transaction"
+                        .to_string(),
+                });
+            }
+            let mut table = wtx
+                .open_table(OPERATION_JOURNAL_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open operation_journal"))?;
+            let bytes = encode_versioned(GIT_STATE_CODEC_VERSION, &jrn)?;
+            table
+                .insert(jrn.journal_id.as_str(), bytes.as_slice())
+                .map_err(|err| map_redb_storage_err(err, "upsert operation_journal"))?;
+            Ok((true, outcome))
+        })
+        .await
+    }
 }
 
 #[async_trait]

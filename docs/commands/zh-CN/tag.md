@@ -6,7 +6,7 @@
 
 ```
 libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f]
-libra tag [-l]... [-n <lines>] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]] [<pattern>...]
+libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]] [<pattern>...]
 libra tag -v <name>
 libra tag -d <name>
 ```
@@ -34,7 +34,8 @@ libra tag -d <name>
 | `-F` | `--file` | `<file>` | 创建附注标签，从文件读取消息（`-` 表示 stdin）。与 `-m` 互斥。 |
 | `-e` | `--edit` | | 打开编辑器撰写或编辑附注标签消息。有 `-m`/`-F` 时编辑器以该消息预填，否则撰写新消息。单独使用 `-a` 走同一编辑器路径。注释行被剥离；结果为空则中止。 |
 | `-f` | `--force` | | 覆盖已有标签 |
-| `-n` | `--n-lines` | `<lines>` | 列出时显示的附注行数（0 = 只显示名称） |
+| `-n` | `--n-lines` | `[<num>]` | 列出时显示的附注行数（`-n[<num>]` / `--n-lines[=<num>]`：值须紧贴，单独 `-n` 默认 1，`-n0` 只显示名称）。迁移提示：`-n 2` 现在把 `2` 当作 pattern，请写 `-n2` |
+| `-i` | `--ignore-case` | | 列表模式下对通配符模式匹配与排序按 ASCII 大小写不敏感处理（仅在列表模式生效，创建模式下忽略） |
 | | `--column` | `[options]` | 以多列布局列出标签。逗号/空格分隔的选项：启用 `always`/`auto`/`never`（缺省 = `always`）、填充顺序 `column`（自上而下，默认）/ `row`（自左而右）/ `plain`（单列）、列宽 `dense`（每列自适应）/ `nodense`（等宽，默认）。与 `git tag --column` 字节一致。不能与 `-n` 同用。 |
 | | `--no-column` | | 不以多列布局列出标签（等价于 `--column=never`），撤销先前的 `--column`（最后出现者生效）。标签默认每行一个，故单独使用时为 no-op。 |
 | | `--points-at` | `[<object>]` | 只列出指向给定对象的标签（省略值时默认为 `HEAD`）；隐含列表模式。可重复给出（取并集）。参数本身不 peel——给出附注标签名时只匹配该标签对象及指向它的嵌套标签（要匹配其提交请写 `<tag>^{}`），并接受树或 blob 对象。只要标签的 ref 值或沿其标签链上的任一对象命中集合，即列出该标签。 |
@@ -80,7 +81,7 @@ libra tag v1.0-commit 'v1.0^{}'
 libra tag -l
 
 # 列出标签并预览附注（2 行）
-libra tag -l -n 2
+libra tag -l -n2
 
 # 删除标签
 libra tag -d v1.0
@@ -98,14 +99,14 @@ libra tag -m "Release v1.1" v1.1 side  # 在分支 side 的顶端创建附注标
 libra tag -f v1.0 HEAD~1              # 把已有标签移到另一个提交
 libra tag -a -m "Release v1.1" v1.1   # 创建附注标签
 libra tag -m "Release v1.1" v1.1      # 创建附注标签
-libra tag -l -n 2                     # 列出标签，最多显示 2 行附注
+libra tag -l -n2                      # 列出标签，最多显示 2 行附注
 libra tag -d v1.0                     # 删除标签
 libra tag --json v1.0                 # 面向代理的结构化 JSON 输出
 ```
 
 ## 人类可读输出
 
-- `libra tag -l`：打印标签列表，每行一个；使用 `-n` 时缩进显示附注行
+- `libra tag -l`：打印标签列表，每行一个；使用 `-n[<num>]`（`<num> > 0`）时名称按显示宽度左填至 15 列加 1 个空格，续行缩进 4 格并保留空行，且去除尾部签名块与提交 `gpgsig` 头（对齐 Git `%(align:15)%(refname:lstrip=2)%(end) %(contents:lines=N)`）
 - `libra tag v1.0`：`Created lightweight tag 'v1.0' at abc1234`
 - `libra tag v1.0 HEAD~1`：`Created lightweight tag 'v1.0' at <HEAD~1 的短 id>`
 - `libra tag -m "msg" v1.0`：`Created annotated tag 'v1.0' at abc1234`

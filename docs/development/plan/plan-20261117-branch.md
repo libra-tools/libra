@@ -579,7 +579,7 @@
 ### Task BR-05: 修复 `--unset-upstream` 在分支无上游配置时报错（#682）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 00:09:30 UTC：Wave F `F1` 交付 `BranchError::NoUpstream` 与 `unset_upstream_impl` 检查；新增 `unset_upstream_without_config`、`unset_upstream_with_config_succeeds`；SQLite `branch_test` 68/68 + `branch::tests` 20/20、Redb `branch_test` 67/67 + `branch::tests` 20/20；clippy `-D warnings` & `rustfmt +nightly --edition 2024 --check` 通过；已同步 `docs/commands/branch.md`、`docs/commands/zh-CN/branch.md`、`docs/development/commands/branch.md`。共享文件 `COMPATIBILITY.md`、`docs/error-codes.md`、`plan-status.md` 与网站 `branch.en.md` / C/D 发布门由协调者统一收口。）
 **Description:** 解决 Issue #682：当目标分支未配置上游时，`libra branch --unset-upstream [<branch>]` 失败退出 128 并输出小写 `branch '<name>' has no upstream information`，与 Git 对齐。
 **Out of scope:** `--set-upstream-to`（由 `BR-04` 承接）。
 **Current evidence:**
@@ -587,23 +587,23 @@
 |---|---|
 | `unset_upstream_impl` 直接调用 `ConfigKv::unset_all_with_conn` 而不检查是否存在 `branch.<b>.remote`/`merge` | `src/command/branch.rs:1675-1687` |
 **Acceptance criteria:**
-- [ ] 当前分支 `main` 无 `branch.main.remote` 与 `branch.main.merge` 时，`libra branch --unset-upstream` 的退出码为 128（`#682` 与 pinned Git 一致）。
-- [ ] 上一条命令的 stderr 含 `branch 'main' has no upstream information`。
-- [ ] 分支 `other` 无上游配置时，`libra branch --unset-upstream other` 的 stderr 含 `branch 'other' has no upstream information`（执行条件：以非零状态退出）。
-- [ ] AC1 命令执行前后 SNAP 相等。
-- [ ] AC3 命令执行前后 SNAP 相等。
-- [ ] `main` 预置 `branch.main.remote=origin`、`branch.main.merge=refs/heads/main`、`branch.main.description=keep` 时，`libra branch --unset-upstream` 后 `config_kv` 中键名属于 `{branch.main.remote, branch.main.merge}` 的行数为 0（执行条件：退出码 0）。
-- [ ] 上一条命令执行前后 SNAP 仅差这两行（`branch.main.description` 等其余行不变）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 当前分支 `main` 无 `branch.main.remote` 与 `branch.main.merge` 时，`libra branch --unset-upstream` 的退出码为 128（`#682` 与 pinned Git 一致）。
+- [x] 上一条命令的 stderr 含 `branch 'main' has no upstream information`。
+- [x] 分支 `other` 无上游配置时，`libra branch --unset-upstream other` 的 stderr 含 `branch 'other' has no upstream information`（执行条件：以非零状态退出）。
+- [x] AC1 命令执行前后 SNAP 相等。
+- [x] AC3 命令执行前后 SNAP 相等。
+- [x] `main` 预置 `branch.main.remote=origin`、`branch.main.merge=refs/heads/main`、`branch.main.description=keep` 时，`libra branch --unset-upstream` 后 `config_kv` 中键名属于 `{branch.main.remote, branch.main.merge}` 的行数为 0（执行条件：退出码 0）。
+- [x] 上一条命令执行前后 SNAP 仅差这两行（`branch.main.description` 等其余行不变）。
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子；命令与开发文档已完成，共享文件与网站交付由协调者收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；分支 `main`（当前）与 `other`；AC6、AC7 另建仓库并按 AC 预置三项配置。
 - AC1–AC5 → `command::branch_test::unset_upstream_without_config`：AC1 判据 `status.code() == Some(128)`；AC2、AC3 判据 stderr 含该文案；AC4、AC5 判据对应命令前后 SNAP 相等。
 - AC6、AC7 → `command::branch_test::unset_upstream_with_config_succeeds`：命令前后各取 SNAP；AC6 判据所述行数为 0；AC7 判据两次 SNAP 删除这两行后逐字段相等。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::unset_upstream_without_config)'`（卡特有用例，new；覆盖 AC1–AC5）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::unset_upstream_with_config_succeeds)'`（卡特有用例，new；覆盖 AC6、AC7）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::unset_upstream_without_config)'`（卡特有用例，new；覆盖 AC1–AC5；SQLite & Redb 均通过）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::unset_upstream_with_config_succeeds)'`（卡特有用例，new；覆盖 AC6、AC7；SQLite & Redb 均通过）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，SQLite & Redb 均通过；不计入 G-03 VER）
 **Full-suite trigger:** T-1: 修改 `docs/error-codes.md`
 **Dependencies:** BR-04, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A

@@ -62,7 +62,8 @@ refspec 可含单个 `*` 通配符：`refs/heads/feature/*` 把每个匹配的�
 | `--mirror` | 将本地 `refs/heads/*` 和 `refs/tags/*` 镜像到远程，删除远程独有分支/标签 refs。配合 `--dry-run` 预览。 | `libra push --mirror --dry-run origin` |
 | `--signed` | 用**仓库签名 key**（生成或导入）构造 GPG 签名的推送证书；远程未宣告 `push-cert` 能力或缺签名 key 时报错。 | `libra push --signed origin main` |
 | `--no-verify` | 绕过 `pre-push` hook。为兼容而接受的 **no-op**：Libra 的 push 不运行客户端 `pre-push` hook，故无可绕过。 | `libra push --no-verify origin main` |
-| `--no-progress` | 在 stderr 抑制进度条（“Compressing objects” / “Writing objects” reporters），对齐 `git push --no-progress`。 | `libra push --no-progress origin main` |
+| `--progress` | 在 stderr 强制输出 Git 风格进度行（编码对象非空时输出 `Writing objects: 100% (<n>/<n>), done.`），即使 stderr 非终端或给定 `-q` 亦然；可重复且与 `--no-progress` 按最后出现者生效；`--json`/`--machine` 与 `--progress=json` 下不输出文本行。若 `--progress` 后紧跟全局模式词（`json`/`text`/`none`/`auto`），仍按全局 `--progress <MODE>` 解析；要对名为这些词的远端强制进度须写 `libra push --progress -- text main`（`--progress=<MODE>` 只选全局模式，不强制进度行）。 | `libra push --progress origin main` |
+| `--no-progress` | 在 stderr 抑制进度条（“Compressing objects” / “Writing objects” reporters）及强制进度行，对齐 `git push --no-progress`；可重复且与 `--progress` 按最后出现者生效。 | `libra push --no-progress origin main` |
 | `--json` | 向 stdout 输出结构化 JSON 信封（全局标志）。 | `libra push --json` |
 | `--machine` | 紧凑单行 JSON；抑制进度（全局标志）。 | `libra push --machine` |
 | `--quiet` | 抑制 stdout 摘要；警告仍写入 stderr。 | `libra push --quiet` |
@@ -364,6 +365,8 @@ Git LFS 需要单独的二进制（`git-lfs`）和 post-push hook 来上传大�
 | 删除远程分支 | `libra push -d origin branch` 或 `libra push origin :branch` | `git push -d origin branch` / `git push origin :branch` | `jj git push --delete branch` |
 | 推送标签 | `libra push --tags origin` | `git push --tags origin` | N/A |
 | 镜像预览 | `libra push --mirror --dry-run origin` | `git push --mirror --dry-run origin` | N/A |
+| 强制进度输出 | `libra push --progress`（在 stderr 输出 `Writing objects: 100% (<n>/<n>), done.`；与 `--no-progress` 后者生效） | `git push --progress` | N/A |
+| 抑制进度输出 | `libra push --no-progress` | `git push --no-progress` | N/A |
 | 结构化输出 | `--json` / `--machine` | 无 | 无 |
 | 远程名称建议 | 模糊匹配 “did you mean?” | 无 | 无 |
 | 错误提示 | 每种错误都有可操作提示 | 最少 | 最少 |

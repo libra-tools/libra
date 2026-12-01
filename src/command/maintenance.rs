@@ -6198,6 +6198,14 @@ mod tests {
                 "scratch directory for commit previews",
             ),
             (
+                "switch-orphan-staging",
+                "ephemeral same-filesystem worktree staging directory used for lossless clean `switch --orphan` rollback; holds raw worktree files and no object ids",
+            ),
+            (
+                "backups",
+                "leaf directory under reset --hard crash-recovery staging (`WC-11a`); holds raw worktree file copies and no object ids",
+            ),
+            (
                 "automations.toml",
                 "automation rules (§C.4.1.1 config surface)",
             ),

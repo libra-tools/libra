@@ -89,6 +89,7 @@ EXAMPLES:
     libra push --force-with-lease origin main
                                         Force push only if the remote still matches your tracking ref
     libra push --porcelain origin main  Machine-readable per-ref status lines
+    libra push --progress origin main   Force progress reporting on stderr
     libra push --dry-run                Preview what would be pushed without sending
     libra push --json                   Structured JSON output for agents";
 
@@ -187,9 +188,21 @@ pub struct PushArgs {
     #[clap(long = "no-verify")]
     pub no_verify: bool,
 
+    /// Internal hidden flag rewritten from Git-style boolean `push --progress`
+    /// by `src/cli.rs::rewrite_push_progress_args` (ADR-PS-04).
+    #[clap(
+        long = "force-progress",
+        hide = true,
+        overrides_with_all = ["force_progress", "no_progress"]
+    )]
+    pub force_progress: bool,
+
     /// Do not show the progress meter (the "Compressing objects" / "Writing
     /// objects" reporters) on stderr, matching `git push --no-progress`.
-    #[clap(long = "no-progress")]
+    #[clap(
+        long = "no-progress",
+        overrides_with_all = ["force_progress", "no_progress"]
+    )]
     pub no_progress: bool,
 }
 
@@ -218,6 +231,7 @@ impl PushArgs {
             tags: false,
             mirror: false,
             no_verify: false,
+            force_progress: false,
             no_progress: false,
         }
     }
@@ -1762,6 +1776,19 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             progress.tick(pack_data.len() as u64);
         }
         progress.finish();
+    }
+
+    let local_progress = if args.force_progress {
+        Some(true)
+    } else if args.no_progress {
+        Some(false)
+    } else {
+        None
+    };
+    if !objs.is_empty()
+        && push_progress_line_enabled(output.is_json(), local_progress, output.progress)
+    {
+        eprintln!("Writing objects: 100% ({obj_count}/{obj_count}), done.");
     }
 
     let bytes_pushed = pack_data.len() as u64;
@@ -3456,6 +3483,18 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
     }
+}
+
+/// Single source of truth for whether `push` writes a Git-style
+/// `Writing objects: 100% (<n>/<n>), done.` line to stderr (ADR-PS-04).
+fn push_progress_line_enabled(json_output: bool, local: Option<bool>, mode: ProgressMode) -> bool {
+    if json_output {
+        return false;
+    }
+    if mode == ProgressMode::Json {
+        return false;
+    }
+    local == Some(true)
 }
 
 fn progress_output_config(output: &OutputConfig, no_progress: bool) -> OutputConfig {
@@ -5872,6 +5911,7 @@ mod test {
             tags: false,
             mirror: false,
             no_verify: false,
+            force_progress: false,
             no_progress: false,
         };
         assert!(matches!(

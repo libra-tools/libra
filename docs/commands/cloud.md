@@ -339,8 +339,11 @@ For `cloud restore --metadata-only`, the payload keeps `metadata_only: true`
 and omits `object_restore`.
 
 `cloud sync --progress=json` emits NDJSON progress events to stderr (no legacy
-human progress text on stdout). Event names cover object, metadata, and
-agent-capture phases, for example:
+human progress text on stdout). When cloud backup configuration is missing,
+`cloud sync` fails with `LBR-CLOUD-001` before emitting `Starting cloud sync...`
+(human stdout) or `{"event":"cloud_sync.start"}` (stderr), so progress
+consumers never see a start signal on unconfigured failures. Event names cover
+object, metadata, and agent-capture phases, for example:
 
 ```json
 {"event":"cloud_sync.start"}
@@ -642,7 +645,7 @@ Note: Neither Git nor jj have a built-in cloud backup command. They rely on push
 | Code | Condition |
 |------|-----------|
 | `LBR-REPO-001` | Not a libra repository |
-| `LBR-CLI-002` | Missing required Vault/env credential keys (lists which ones) |
+| `LBR-CLOUD-001` | Cloud backup is not configured (`config` category, exit 128): required D1/R2 keys are missing in env and `vault.env.*` (`details.missing_keys` lists the missing keys in canonical order; configure interactively via `libra config set --local vault.env.<KEY>` or via stdin with `printf '%s' "$SECRET" \| libra config set --stdin --local vault.env.<KEY>`; cloud backup is optional and `libra cloud status` works without credentials) |
 | `LBR-CLI-002` | Batch size must be at least 1 |
 | `LBR-CLI-002` | Neither `--repo-id` nor `--name` provided for restore |
 | `LBR-CLI-002` | Managed-only flags passed without `--managed`, self-managed flags (`--force`, `--batch-size`, `--clear-self-managed-metadata-cache`, `--name`, `--metadata-only`) mixed with `--managed`, conflicting `--abort-upload-id` flags, or `--clear-self-managed-metadata-cache` passed without `--force` |

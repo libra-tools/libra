@@ -339,6 +339,37 @@ pub async fn create_with_target(
 /// message (see [`create`] with `sign = true`).
 const TAG_SIGNATURE_MARKER: &str = "-----BEGIN PGP SIGNATURE-----";
 
+/// Line-anchored signature headers recognized when stripping trailing armored
+/// signatures from an annotated tag message for display (matches Git's
+/// `gpg-interface.c` line-start matching).
+const TAG_SIGNATURE_LINE_MARKERS: [&str; 4] = [
+    "-----BEGIN PGP SIGNATURE-----",
+    "-----BEGIN PGP MESSAGE-----",
+    "-----BEGIN SSH SIGNATURE-----",
+    "-----BEGIN SIGNED MESSAGE-----",
+];
+
+/// Return the unsigned portion of an annotated tag message by cutting at the
+/// **last** line that begins with a recognized armored signature header.
+/// Markers appearing mid-line inside the message body are preserved.
+pub fn tag_message_without_signature(message: &str) -> &str {
+    let mut cut_at: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in message.split_inclusive('\n') {
+        if TAG_SIGNATURE_LINE_MARKERS
+            .iter()
+            .any(|marker| line.starts_with(marker))
+        {
+            cut_at = Some(offset);
+        }
+        offset += line.len();
+    }
+    match cut_at {
+        Some(pos) => &message[..pos],
+        None => message,
+    }
+}
+
 /// Semantic failures while verifying a signed tag (`tag -v`).
 #[derive(Debug, thiserror::Error)]
 pub enum VerifyTagError {
@@ -775,5 +806,44 @@ mod tests {
                 .starts_with("failed to persist tag reference: "),
             "unexpected: {persist}",
         );
+    }
+
+    #[test]
+    fn tag_message_without_signature_is_line_aware() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "embedded mid-line marker is kept verbatim",
+                "The marker -----BEGIN PGP SIGNATURE----- starts an armored signature.\nKeep this release note.\n",
+                "The marker -----BEGIN PGP SIGNATURE----- starts an armored signature.\nKeep this release note.\n",
+            ),
+            (
+                "line-anchored PGP SIGNATURE block is stripped",
+                "release notes\n-----BEGIN PGP SIGNATURE-----\nAAAA\n-----END PGP SIGNATURE-----\n",
+                "release notes\n",
+            ),
+            (
+                "line-anchored PGP MESSAGE block is stripped",
+                "release notes\n-----BEGIN PGP MESSAGE-----\nBBBB\n-----END PGP MESSAGE-----\n",
+                "release notes\n",
+            ),
+            (
+                "line-anchored SSH SIGNATURE block is stripped",
+                "ssh msg\n-----BEGIN SSH SIGNATURE-----\nCCCC\n-----END SSH SIGNATURE-----\n",
+                "ssh msg\n",
+            ),
+            (
+                "line-anchored SIGNED MESSAGE (X.509) block is stripped",
+                "x509 msg\n-----BEGIN SIGNED MESSAGE-----\nDDDD\n-----END SIGNED MESSAGE-----\n",
+                "x509 msg\n",
+            ),
+        ];
+
+        for (label, input, expected) in cases {
+            assert_eq!(
+                tag_message_without_signature(input),
+                *expected,
+                "case failed: {label}"
+            );
+        }
     }
 }

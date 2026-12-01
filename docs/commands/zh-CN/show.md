@@ -57,6 +57,8 @@ libra show [OPTIONS] [OBJECT] [-- <PATHS>...]
 
 `libra show` 解析单个对象引用并渲染其内容。默认目标是 `HEAD`。它理解 commit-ish 引用（`HEAD~2`、分支名、标签名）、原始 SHA-1 哈希，以及用于从给定修订的树中提取特定 blob 的 `REV:path` 语法。
 
+In show, colons inside a ^{/pattern} search are not path separators, and a :/pattern search names a commit, so format.pretty applies as in Git.
+
 对于提交，输出包含头部（作者、提交者、日期、消息），随后是 unified diff（“patch”）。`--no-patch`、`--stat` 和 `--name-only` 等标志控制显示多少 diff 上下文。对于附注标签，会先打印 tagger 元数据和消息，然后打印目标对象。树会列出其条目，blob 会打印文本内容（或二进制摘要）。
 
 当 stdout 被管道连接且下游命令提前退出时，`libra show` 会静默正常结束，不打印 panic/backtrace 或 `Broken pipe` 诊断。

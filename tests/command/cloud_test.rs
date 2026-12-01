@@ -207,15 +207,14 @@ fn unsupported_capture_kind_future_kind_is_refused() {
 }
 
 /// Count TCP connections to a loopback listener that closes each one at once.
-#[cfg(feature = "storage-sqlite")]
 struct ConnectionCounter {
     url: String,
+    #[cfg_attr(not(feature = "storage-sqlite"), allow(dead_code))]
     count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(feature = "storage-sqlite")]
 impl ConnectionCounter {
     fn start() -> Self {
         use std::sync::{
@@ -254,12 +253,12 @@ impl ConnectionCounter {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     fn connections(&self) -> usize {
         self.count.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
-#[cfg(feature = "storage-sqlite")]
 impl Drop for ConnectionCounter {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -664,16 +663,32 @@ fn test_cloud_sync_json_preflight_failure_has_no_human_progress() {
     );
 }
 
-/// `cloud sync --json --progress=json` should emit NDJSON progress events on
-/// stderr without leaking legacy human progress lines.
+/// `cloud sync --json --progress=json` emits NDJSON progress events on stderr
+/// once cloud configuration validation passes, without leaking legacy human
+/// progress lines.
 #[test]
 fn test_cloud_sync_json_progress_emits_start_event() {
+    let counter = ConnectionCounter::start();
     let repo = tempdir().unwrap();
     init_repo_via_cli(repo.path());
+    let env = [
+        ("LIBRA_D1_ACCOUNT_ID", "i1063-account"),
+        ("LIBRA_D1_API_TOKEN", "i1063-token"),
+        ("LIBRA_D1_DATABASE_ID", "i1063-database"),
+        ("LIBRA_STORAGE_ENDPOINT", counter.url.as_str()),
+        ("LIBRA_STORAGE_ALLOW_HTTP", "true"),
+        ("LIBRA_STORAGE_BUCKET", "i1063-bucket"),
+        ("LIBRA_STORAGE_ACCESS_KEY", "i1063-access"),
+        ("LIBRA_STORAGE_SECRET_KEY", "i1063-secret"),
+        ("HTTPS_PROXY", counter.url.as_str()),
+        ("HTTP_PROXY", counter.url.as_str()),
+        ("ALL_PROXY", counter.url.as_str()),
+    ];
 
-    let output = run_libra_command(
+    let output = run_libra_command_with_env(
         &["--json=compact", "--progress=json", "cloud", "sync"],
         repo.path(),
+        &env,
     );
     assert_ne!(output.status.code(), Some(0));
     assert!(
@@ -685,7 +700,7 @@ fn test_cloud_sync_json_progress_emits_start_event() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("\"event\":\"cloud_sync.start\""),
-        "expected cloud sync progress start event in stderr: {stderr}"
+        "expected cloud sync progress start event in stderr when configured: {stderr}"
     );
     assert!(
         !stderr.contains("Starting cloud sync..."),
@@ -693,14 +708,30 @@ fn test_cloud_sync_json_progress_emits_start_event() {
     );
 }
 
-/// `cloud sync --progress=json` in human mode should switch from legacy stdout
-/// progress lines to structured stderr events.
+/// `cloud sync --progress=json` in human mode switches from legacy stdout
+/// progress lines to structured stderr events once configured; default human
+/// mode still prints `Starting cloud sync...` to stdout once configured.
 #[test]
 fn test_cloud_sync_human_progress_json_emits_event_without_stdout_progress() {
+    let counter = ConnectionCounter::start();
     let repo = tempdir().unwrap();
     init_repo_via_cli(repo.path());
+    let env = [
+        ("LIBRA_D1_ACCOUNT_ID", "i1063-account"),
+        ("LIBRA_D1_API_TOKEN", "i1063-token"),
+        ("LIBRA_D1_DATABASE_ID", "i1063-database"),
+        ("LIBRA_STORAGE_ENDPOINT", counter.url.as_str()),
+        ("LIBRA_STORAGE_ALLOW_HTTP", "true"),
+        ("LIBRA_STORAGE_BUCKET", "i1063-bucket"),
+        ("LIBRA_STORAGE_ACCESS_KEY", "i1063-access"),
+        ("LIBRA_STORAGE_SECRET_KEY", "i1063-secret"),
+        ("HTTPS_PROXY", counter.url.as_str()),
+        ("HTTP_PROXY", counter.url.as_str()),
+        ("ALL_PROXY", counter.url.as_str()),
+    ];
 
-    let output = run_libra_command(&["--progress=json", "cloud", "sync"], repo.path());
+    let output =
+        run_libra_command_with_env(&["--progress=json", "cloud", "sync"], repo.path(), &env);
     assert_ne!(output.status.code(), Some(0));
     assert!(
         output.stdout.is_empty(),
@@ -711,11 +742,20 @@ fn test_cloud_sync_human_progress_json_emits_event_without_stdout_progress() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("\"event\":\"cloud_sync.start\""),
-        "expected cloud sync progress start event in stderr: {stderr}"
+        "expected cloud sync progress start event in stderr when configured: {stderr}"
     );
     assert!(
         !stderr.contains("Starting cloud sync..."),
         "progress=json must not leak legacy start message: {stderr}"
+    );
+
+    // Configured human mode still prints `Starting cloud sync...` to stdout (I1063-04 AC-6).
+    let human_output = run_libra_command_with_env(&["cloud", "sync"], repo.path(), &env);
+    assert_ne!(human_output.status.code(), Some(0));
+    let human_stdout = String::from_utf8_lossy(&human_output.stdout);
+    assert!(
+        human_stdout.contains("Starting cloud sync..."),
+        "configured human sync must still print Starting cloud sync... on stdout: {human_stdout}"
     );
 }
 
@@ -1046,4 +1086,181 @@ fn repair_pending_warning_is_cloud_neutral_without_configured_cloud() {
     let cloud_status =
         run_libra_command_with_stdin_and_env(&["cloud", "status"], p, "", &cleared_cloud_env);
     assert_cli_success(&cloud_status, "cloud status without cloud config");
+}
+
+/// I1063-03 VER-2: missing cloud configuration maps to `LBR-CLOUD-001` (`config` category,
+/// exit 128), preserves the exact message and ordered `missing_keys`, never echoes secret
+/// values in `raw_detail`, and provides an actionable non-echoing hint naming `cloud status`.
+#[test]
+fn cloud_sync_missing_configuration_reports_cloud_not_configured() {
+    let repo = tempdir().expect("create temp repo");
+    init_repo_via_cli(repo.path());
+
+    let cleared = [
+        ("LIBRA_D1_ACCOUNT_ID", ""),
+        ("LIBRA_D1_API_TOKEN", ""),
+        ("LIBRA_D1_DATABASE_ID", ""),
+        ("LIBRA_STORAGE_ENDPOINT", ""),
+        ("LIBRA_STORAGE_BUCKET", ""),
+        ("LIBRA_STORAGE_ACCESS_KEY", ""),
+        ("LIBRA_STORAGE_SECRET_KEY", ""),
+    ];
+    let output = run_libra_command_with_env(&["cloud", "sync"], repo.path(), &cleared);
+    assert_eq!(
+        output.status.code(),
+        Some(128),
+        "missing cloud config must exit 128: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (human, report) = parse_cli_error_stderr(&output.stderr);
+    assert!(
+        human.contains("Error-Code: LBR-CLOUD-001"),
+        "expected Error-Code: LBR-CLOUD-001 in stderr: {human}"
+    );
+    assert!(
+        !human.contains("LBR-AUTH-001"),
+        "missing cloud config must not report LBR-AUTH-001: {human}"
+    );
+    assert_eq!(report.error_code, "LBR-CLOUD-001");
+    assert_eq!(report.category, "config");
+    assert_eq!(report.exit_code, 128);
+
+    let expected_keys = [
+        "LIBRA_D1_ACCOUNT_ID",
+        "LIBRA_D1_API_TOKEN",
+        "LIBRA_D1_DATABASE_ID",
+        "LIBRA_STORAGE_ENDPOINT",
+        "LIBRA_STORAGE_BUCKET",
+        "LIBRA_STORAGE_ACCESS_KEY",
+        "LIBRA_STORAGE_SECRET_KEY",
+    ];
+    let expected_first_line = format!(
+        "fatal: missing cloud configuration for sync: {}",
+        expected_keys.join(", ")
+    );
+    assert_eq!(
+        human.lines().next(),
+        Some(expected_first_line.as_str()),
+        "unexpected stderr message line: {human}"
+    );
+    assert_eq!(
+        report.details.get("missing_keys"),
+        Some(&serde_json::json!(expected_keys))
+    );
+    assert!(
+        report.hints.iter().any(|hint| {
+            hint.contains(
+                "printf '%s' \"$SECRET\" | libra config set --stdin --local vault.env.<KEY>",
+            ) && hint.contains("libra config set --local vault.env.<KEY>")
+                && hint.contains("optional")
+                && hint.contains("libra cloud status")
+        }),
+        "expected actionable non-echoing config hint mentioning optional cloud and cloud status, got: {:?}",
+        report.hints
+    );
+
+    // Partial configuration with injected secret values: `raw_detail` and stderr must not echo secrets.
+    let secret_token = "super-secret-d1-token-i1063";
+    let secret_r2 = "super-secret-r2-key-i1063";
+    let partial = [
+        ("LIBRA_D1_ACCOUNT_ID", ""),
+        ("LIBRA_D1_API_TOKEN", secret_token),
+        ("LIBRA_D1_DATABASE_ID", ""),
+        ("LIBRA_STORAGE_ENDPOINT", ""),
+        ("LIBRA_STORAGE_BUCKET", ""),
+        ("LIBRA_STORAGE_ACCESS_KEY", ""),
+        ("LIBRA_STORAGE_SECRET_KEY", secret_r2),
+    ];
+    let partial_out = run_libra_command_with_env(&["cloud", "sync"], repo.path(), &partial);
+    assert_eq!(partial_out.status.code(), Some(128));
+    let (partial_human, partial_report) = parse_cli_error_stderr(&partial_out.stderr);
+    assert_eq!(partial_report.error_code, "LBR-CLOUD-001");
+    assert_eq!(partial_report.category, "config");
+    assert_eq!(
+        partial_report.details.get("missing_keys"),
+        Some(&serde_json::json!([
+            "LIBRA_D1_ACCOUNT_ID",
+            "LIBRA_D1_DATABASE_ID",
+            "LIBRA_STORAGE_ENDPOINT",
+            "LIBRA_STORAGE_BUCKET",
+            "LIBRA_STORAGE_ACCESS_KEY"
+        ]))
+    );
+    let raw_detail = partial_report
+        .details
+        .get("raw_detail")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    assert!(!raw_detail.contains(secret_token));
+    assert!(!raw_detail.contains(secret_r2));
+    assert!(!partial_human.contains(secret_token));
+    assert!(!partial_human.contains(secret_r2));
+
+    // `cloud restore` shares the same MissingEnv -> LBR-CLOUD-001 contract.
+    let restore_out = run_libra_command_with_env(
+        &["cloud", "restore", "--name", "demo"],
+        repo.path(),
+        &cleared,
+    );
+    assert_eq!(restore_out.status.code(), Some(128));
+    let (restore_human, restore_report) = parse_cli_error_stderr(&restore_out.stderr);
+    assert_eq!(restore_report.error_code, "LBR-CLOUD-001");
+    assert_eq!(restore_report.category, "config");
+    assert!(
+        restore_human.contains("fatal: missing cloud configuration for restore:"),
+        "unexpected restore stderr: {restore_human}"
+    );
+}
+
+/// I1063-04 VER-1: when cloud configuration is missing, `cloud sync` must not
+/// print `Starting cloud sync...` (human mode) or emit `cloud_sync.start`
+/// (`--progress=json` on stderr) before failing.
+#[test]
+fn cloud_sync_missing_configuration_emits_no_starting_progress() {
+    let repo = tempdir().expect("create temp repo");
+    init_repo_via_cli(repo.path());
+
+    let cleared = [
+        ("LIBRA_D1_ACCOUNT_ID", ""),
+        ("LIBRA_D1_API_TOKEN", ""),
+        ("LIBRA_D1_DATABASE_ID", ""),
+        ("LIBRA_STORAGE_ENDPOINT", ""),
+        ("LIBRA_STORAGE_BUCKET", ""),
+        ("LIBRA_STORAGE_ACCESS_KEY", ""),
+        ("LIBRA_STORAGE_SECRET_KEY", ""),
+    ];
+
+    // Human mode: neither stdout nor stderr contains `Starting cloud sync...`.
+    let human_out = run_libra_command_with_env(&["cloud", "sync"], repo.path(), &cleared);
+    assert_eq!(human_out.status.code(), Some(128));
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    let human_stderr = String::from_utf8_lossy(&human_out.stderr);
+    assert!(
+        !human_stdout.contains("Starting cloud sync..."),
+        "missing config must not print Starting cloud sync... to stdout: {human_stdout}"
+    );
+    assert!(
+        !human_stderr.contains("Starting cloud sync..."),
+        "missing config must not print Starting cloud sync... to stderr: {human_stderr}"
+    );
+
+    // `--progress=json`: stdout stays empty and stderr contains no `cloud_sync.start` event.
+    let json_prog_out =
+        run_libra_command_with_env(&["--progress=json", "cloud", "sync"], repo.path(), &cleared);
+    assert_eq!(json_prog_out.status.code(), Some(128));
+    assert!(
+        json_prog_out.stdout.is_empty(),
+        "failed --progress=json sync must keep stdout empty: {}",
+        String::from_utf8_lossy(&json_prog_out.stdout)
+    );
+    let json_prog_stderr = String::from_utf8_lossy(&json_prog_out.stderr);
+    assert!(
+        !json_prog_stderr.contains("\"event\":\"cloud_sync.start\"")
+            && !json_prog_stderr.contains("cloud_sync.start"),
+        "missing config must not emit cloud_sync.start on stderr: {json_prog_stderr}"
+    );
+    assert!(
+        !json_prog_stderr.contains("Starting cloud sync..."),
+        "missing config must not leak Starting cloud sync... on stderr: {json_prog_stderr}"
+    );
 }

@@ -171,6 +171,18 @@ pub struct DiffFilesArgs {
         overrides_with_all = ["patch", "patch_with_raw", "no_patch"]
     )]
     pub no_patch: bool,
+    /// Generate a diffstat (`--stat`).
+    #[clap(long = "stat")]
+    pub stat: bool,
+    /// Generate machine-readable insertion/deletion counts per file (`--numstat`).
+    #[clap(long = "numstat")]
+    pub numstat: bool,
+    /// Output a condensed summary of extended header information (`--summary`).
+    #[clap(long = "summary")]
+    pub summary: bool,
+    /// Output a condensed summary of extended header information in diffstat (`--compact-summary`).
+    #[clap(long = "compact-summary")]
+    pub compact_summary: bool,
     /// Force the raw record (the default when no output-mode flag is given).
     #[clap(long = "raw")]
     pub raw: bool,
@@ -191,27 +203,43 @@ pub struct DiffFilesArgs {
     pub paths: Vec<String>,
 }
 
-/// Append the output-mode flags shared by the diff plumbing wrappers. Git's
-/// plumbing default is raw, so raw is selected unless an explicit mode flag
-/// asks for patch, stat, names, or no output at all.
-fn push_output_mode(
-    argv: &mut Vec<String>,
+#[derive(Default)]
+struct PlumbingOutputMode {
     patch: bool,
     stat: bool,
+    numstat: bool,
+    summary: bool,
+    compact_summary: bool,
     no_patch: bool,
+    quiet: bool,
     raw: bool,
     name_only: bool,
     name_status: bool,
-) {
-    if name_only {
-        argv.push("--name-only".to_string());
-    } else if name_status {
-        argv.push("--name-status".to_string());
-    } else if no_patch {
+}
+
+/// Append the output-mode flags shared by the diff plumbing wrappers. Git's
+/// plumbing default is raw, so raw is selected unless an explicit mode flag
+/// asks for patch, stat, summary, names, or no output at all. `--no-patch`
+/// suppresses only the patch/raw body and leaves stat/summary formats active.
+fn push_output_mode(argv: &mut Vec<String>, mode: PlumbingOutputMode) {
+    let has_stat_summary = mode.numstat || mode.compact_summary || mode.stat || mode.summary;
+    if mode.quiet {
         argv.push("--no-patch".to_string());
-    } else if stat && !patch {
+    } else if mode.name_only {
+        argv.push("--name-only".to_string());
+    } else if mode.name_status {
+        argv.push("--name-status".to_string());
+    } else if mode.numstat {
+        argv.push("--numstat".to_string());
+    } else if mode.compact_summary {
+        argv.push("--compact-summary".to_string());
+    } else if mode.stat && (!mode.patch || mode.no_patch) {
         argv.push("--stat".to_string());
-    } else if patch || raw {
+    } else if mode.summary {
+        argv.push("--summary".to_string());
+    } else if mode.no_patch {
+        argv.push("--no-patch".to_string());
+    } else if mode.patch || mode.raw {
         // Patch is the shared engine's default. An explicit `--raw` is appended
         // once below, including when it is combined with `-p`.
     } else {
@@ -219,7 +247,13 @@ fn push_output_mode(
     }
     // An explicit `--raw` alongside `-p` appends a raw record after the patch.
     // Do not append it again when the default branch already selected raw.
-    if raw && !name_only && !name_status && !no_patch {
+    if mode.raw
+        && !mode.quiet
+        && !mode.name_only
+        && !mode.name_status
+        && !has_stat_summary
+        && !mode.no_patch
+    {
         argv.push("--raw".to_string());
     }
 }
@@ -558,12 +592,16 @@ async fn execute_tree_delegated(
 
     push_output_mode(
         &mut argv,
-        args.patch,
-        args.stat,
-        args.no_patch || args.quiet,
-        args.raw,
-        args.name_only,
-        args.name_status,
+        PlumbingOutputMode {
+            patch: args.patch,
+            stat: args.stat,
+            no_patch: args.no_patch,
+            quiet: args.quiet,
+            raw: args.raw,
+            name_only: args.name_only,
+            name_status: args.name_status,
+            ..Default::default()
+        },
     );
     push_paths(&mut argv, &args.paths);
     if !output.is_json()
@@ -993,12 +1031,15 @@ pub async fn execute_index_safe(args: DiffIndexArgs, output: &OutputConfig) -> C
     }
     push_output_mode(
         &mut argv,
-        args.patch,
-        false,
-        args.no_patch || args.quiet,
-        args.raw,
-        args.name_only,
-        args.name_status,
+        PlumbingOutputMode {
+            patch: args.patch,
+            no_patch: args.no_patch,
+            quiet: args.quiet,
+            raw: args.raw,
+            name_only: args.name_only,
+            name_status: args.name_status,
+            ..Default::default()
+        },
     );
     argv.push("--plumbing-raw".to_string());
     if args.raw && args.patch {
@@ -1072,12 +1113,18 @@ pub async fn execute_files_safe(args: DiffFilesArgs, output: &OutputConfig) -> C
     let mut argv = vec!["diff".to_string()];
     push_output_mode(
         &mut argv,
-        args.patch,
-        false,
-        args.no_patch || args.quiet,
-        args.raw,
-        args.name_only,
-        args.name_status,
+        PlumbingOutputMode {
+            patch: args.patch,
+            stat: args.stat,
+            numstat: args.numstat,
+            summary: args.summary,
+            compact_summary: args.compact_summary,
+            no_patch: args.no_patch,
+            quiet: args.quiet,
+            raw: args.raw,
+            name_only: args.name_only,
+            name_status: args.name_status,
+        },
     );
     argv.push("--plumbing-raw".to_string());
     if args.raw && args.patch && !args.no_patch && !args.quiet {

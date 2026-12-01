@@ -22,6 +22,10 @@ Supported directives include:
 - `reset <ref>` with `from`, or ref deletion when `from` is omitted;
 - `checkpoint`, `done`, and lenient `feature`/`option`/`progress` preambles.
 
+A from line may name a full refs/ path or a full object ID followed by ^0.
+
+This narrow `^0` peel syntax is supported on `commit`, `tag`, and `reset` `from` lines (peeling tags to their target commit); bare ref names, short object IDs, and other revision operators remain rejected.
+
 Paths accept Git C-style quoting and are rejected if they are absolute, empty,
 traversing, or not valid UTF-8 for Libra's tree model. Commit/tag messages must
 also be UTF-8 and fail rather than being lossily changed. `M` validates that the

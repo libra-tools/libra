@@ -627,7 +627,7 @@ PY
 ### Task CSR-27: 解禁并实现 `checkout -p` 的 `--auto-advance`/`--no-auto-advance`（#702 部分 2/4）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** done / locally-accepted
 **Description:** 解决 Issue #702 中 patch 会话导航轴（G-09：自 `CSR-02` 拆出；`REL-CSR-04` 子卡 2/4）：删除 `src/cli.rs:3050-3059`、`:3061-3070` D15 表对 `checkout --no-auto-advance`/`--auto-advance` 的拒绝条目，以新单测取代 `src/cli.rs:5370` 的 `declined_interactive_table_maps_checkout_no_auto_advance`；在 `CheckoutArgs` 注册两选项（后出现者为准）并传入 `patch_mode` 会话的 `auto_advance`（`reset -p` 已有同型接线）；`--no-auto-advance` 未带 `-p` 时按 Git 拒绝，`--auto-advance` 未带 `-p` 时按 Git 接受。
 **Out of scope:** `-U`/`--inter-hunk-context`（`CSR-27a`）；`--overlay`（`CSR-03`）。G-09 拆分登记：本卡拆出 `CSR-27a`。
 **Current evidence:**
@@ -637,15 +637,15 @@ PY
 | `patch_mode` 会话已支持 `auto_advance`（`reset -p` 接线、`add -p --no-auto-advance` 矩阵用例） | `src/command/reset.rs:127-133,224-231,327`、`tests/command/add_patch_test.rs:290` |
 | Git：`--no-auto-advance` 未带 `--patch` 时 die；`--auto-advance` 为默认开启的布尔选项 | `git@6de20f6092:builtin/checkout.c:1927-1928,2127-2128` |
 **Acceptance criteria:**
-- [ ] **AC1** `src/cli.rs` D15 拒绝表不再含 `checkout` 的 `--auto-advance` 与 `--no-auto-advance` 条目。
-- [ ] **AC2** `libra checkout -p --no-auto-advance -- a.txt b.txt` 的交互转写（stdout）等于 Git 期望。
-- [ ] **AC3** `libra checkout -p --auto-advance -- a.txt b.txt` 的交互转写（stdout）等于 Git 期望。
-- [ ] **AC4** `libra checkout --no-auto-advance other`（无 `-p`）以 `LBR-CLI-002` 拒绝。
-- [ ] **AC5** `libra checkout --auto-advance other`（无 `-p`）按普通分支检出切换到 `other`。
-- [ ] **AC6** AC2 的 `--no-auto-advance` 会话结束后，已选 hunk 写入后的 `a.txt` 与 `b.txt` 字节等于 Git 期望。
-- [ ] **AC7** AC3 的 `--auto-advance` 会话结束后，`a.txt` 与 `b.txt` 字节等于 Git 期望。
-- [ ] **AC8** `libra checkout -p --no-auto-advance --auto-advance -- a.txt b.txt` 以后出现者为准，交互转写等于 Git 期望。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-32` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** `src/cli.rs` D15 拒绝表不再含 `checkout` 的 `--auto-advance` 与 `--no-auto-advance` 条目。
+- [x] **AC2** `libra checkout -p --no-auto-advance -- a.txt b.txt` 的交互转写（stdout）等于 Git 期望。
+- [x] **AC3** `libra checkout -p --auto-advance -- a.txt b.txt` 的交互转写（stdout）等于 Git 期望。
+- [x] **AC4** `libra checkout --no-auto-advance other`（无 `-p`）以 `LBR-CLI-002` 拒绝。
+- [x] **AC5** `libra checkout --auto-advance other`（无 `-p`）按普通分支检出切换到 `other`。
+- [x] **AC6** AC2 的 `--no-auto-advance` 会话结束后，已选 hunk 写入后的 `a.txt` 与 `b.txt` 字节等于 Git 期望。
+- [x] **AC7** AC3 的 `--auto-advance` 会话结束后，`a.txt` 与 `b.txt` 字节等于 Git 期望。
+- [x] **AC8** `libra checkout -p --no-auto-advance --auto-advance -- a.txt b.txt` 以后出现者为准，交互转写等于 Git 期望。
+- [ ] ER-06/ER-06a 同卡强制门：`docs/commands/checkout.md`、`docs/commands/zh-CN/checkout.md`、`docs/development/commands/checkout.md` 已更新；共享文件 `docs/development/commands/_compatibility.md`、`tests/compat/README.md`、`COMPATIBILITY.md` 与网站 `checkout.en.md` 交协调者/发布点 `CSR-32` 收口。
 **AC → 断言映射:**（夹具 F27：已提交 `a.txt` 与 `b.txt`（各 10 行 `1`…`10`），工作区分别把第 3 行改为 `XA`、`XB`（各 1 个 hunk）；另有与 `main` 同提交的分支 `other`；AC2/AC3 使用同一 stdin `y\n>\ny\nq\n`（两个文件的 hunk 各答一次 `y`，含一次 `>` 导航）；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具与同一 stdin，快照按第 6 项）
 - AC1 → V1：遍历 D15 表，断言不存在 `command == "checkout"` 且 `flags` 含 `"--auto-advance"` 或 `"--no-auto-advance"` 的条目。
 - AC2 → V2：exit 等于 Git 期望退出码；stdout 逐字等于 Git 期望。
@@ -657,12 +657,12 @@ PY
 - AC8 → V2：同一 stdin；exit 等于 Git 期望退出码；stdout 逐字等于 Git 期望（与 AC3 的 Git 转写相同、与 AC2 不同）。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=cli::tests::declined_interactive_table_omits_checkout_auto_advance)'`（卡特有 `(new)`；覆盖 AC1；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_auto_advance_behavior)'`（卡特有 `(new)`；覆盖 AC2–AC3、AC6–AC8；按「验证执行协议」第 1–4 项）
-- [ ] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_auto_advance_requires_patch)'`（卡特有 `(new)`；覆盖 AC4–AC5；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^cli::tests::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `cli::tests::declined_interactive_table_omits_checkout_auto_advance`（SQLite + Redb passed）
+- [x] V2 `command::checkout_test::checkout_patch_auto_advance_behavior`（SQLite + Redb passed；F27 转写与落盘字节对齐本机 Git）
+- [x] V3 `command::checkout_test::checkout_auto_advance_requires_patch`（SQLite + Redb passed）
+- [x] 共享回归组 `compat_declined_interactive_flags`（4/4 passed，SQLite + Redb）
+- [x] 共享回归组 `command::checkout_test::checkout_patch_*`（3/3 passed，SQLite + Redb）
+- [x] 共享回归组 `cli::tests::declined_interactive_table_*`（6/6 passed，SQLite + Redb）
 **Full-suite trigger:** N/A（family child，由 `CSR-32` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** CSR-02, DEP-CSR-02, DEP-CSR-03, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -2442,6 +2442,7 @@ Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下�
 ## 实施证据汇总
 
 - 计划成稿时间：`2026-11-17 03:03:00 UTC`；最新修订时间：`2026-11-18 18:39:35 UTC`；仓库基线 `main@62abb622f0eb2626934633ada78061963ebf1f44`；`Cargo.toml` 版本 `0.30.207`。
+- **CSR-27（2026-11-30，`done` / `locally-accepted`）：** 从 `src/cli.rs` `DECLINED_INTERACTIVE_FLAGS` 移除 `checkout` 的 `--no-auto-advance`/`--auto-advance` 条目，在 `src/command/checkout.rs` 注册互斥覆盖对 `--auto-advance`/`--no-auto-advance` 并接入 `SessionOptions.auto_advance`（无 `-p` 时 `--no-auto-advance` 报 `LBR-CLI-002` exit 128，`--auto-advance` 保持正常切换），同步 `tests/compat/compat_declined_interactive_flags.rs` 与 `docs/commands/{,zh-CN/}checkout.md`、`docs/development/commands/checkout.md`。验证：SQLite 与 Redb 双后端 `cli::tests::declined_interactive_table_omits_checkout_auto_advance`、`command::checkout_test::checkout_patch_auto_advance_behavior`（F27 实跑对齐本机 Git 转写与落盘字节）、`command::checkout_test::checkout_auto_advance_requires_patch`、`compat_declined_interactive_flags`（4/4）全绿；strict Clippy 与 `rustfmt` 全绿。共享文件 `_compatibility.md`、`tests/compat/README.md`、`COMPATIBILITY.md` 与网站 `checkout.en.md` 交协调者/发布点 `CSR-32` 收口。
 - 后续各卡的 focused 测试计数、nextest 全量摘要、`release.yml` run ID 与 D 组结果将直接登记于本节。
 
 ## 非目标与延后项

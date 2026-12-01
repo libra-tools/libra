@@ -450,7 +450,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01：`src/command/format_patch.rs` 在 `resolve_format_config` 中接入 `format.numbered` 配置读取与校验（`true`/`false`/`auto` 及 Git 布尔别名，非法值返回 `FormatPatchError::InvalidConfig` / `LBR-CLI-003`），CLI `-n`/`-N` 覆盖合法配置，`false` 同时关闭封面信触发的编号；`tests/command/format_patch_test.rs` 新增 `format_numbered_config` 覆盖 AC1–AC8。双后端全过：SQLite 与 Redb 均为 `format_numbered_config` 1/1、完整 `format_patch_test` 388/388、`compat_format_patch_flag_surface` 1/1、`compat_format_patch_mail_roundtrip` 14/14；strict Clippy 与 rustfmt 通过。仓库侧 EN/zh-CN/开发文档已更新；`COMPATIBILITY.md`、`../libra-backend` 网站同步与 `plan-status.md` 交由协调者统一合入。）
 
 **Description:** 自 `FPG-01` 拆出的独立轴：在 `resolve_format_config` 经 `read_format_config`（严格 local → global → system 级联，取首个命中值）读取 `format.numbered`（`true`/`false`/`auto` 及 Git 布尔别名），非法值返回 `FormatPatchError::InvalidConfig`（`LBR-CLI-003`）；CLI `-n`/`-N` 覆盖配置；`false` 同时关闭由封面信触发的编号（Git `auto_number = auto_number && numbered`）。Git 对多层与同层重复取值逐条处理（全局 `true`、本地 `auto` 时单补丁仍编号），该语义需 `FPG-04` 的级联多值 helper，由自本卡拆出的 `FPG-56` 承接；本卡的夹具每个场景只在一层写一个值。
 
@@ -465,15 +465,15 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：`format.numbered=true` 时单补丁编号。
-- [ ] AC2：`format.numbered=false` 时两补丁不编号。
-- [ ] AC3：`format.numbered=auto` 时单补丁不编号。
-- [ ] AC4：`format.numbered=auto` 时两补丁编号。
-- [ ] AC5：`format.numbered=bogus` 时拒绝执行。
-- [ ] AC6：`format.numbered=false` 下 `-n -2 --stdout` 编号（CLI 覆盖配置）。
-- [ ] AC7：`format.numbered=true` 下 `-N -1 --stdout` 不编号（CLI 覆盖配置）。
-- [ ] AC8：`format.numbered=false` 下 `--cover-letter -1 --stdout` 的封面信与补丁均不编号（#896 Expected behavior 第 4 项）。
-- [ ] ER-06/ER-06a 同卡强制门：按「文档与网站验收命令」逐文件交付并验收 `Docs and compatibility impact` 所列 5 个文件——发布前段第 1–5 步是本卡 `locally-accepted` 的前置，发布后段第 6–8 步是 `remote-pending → complete` 的后置门（不计入卡特有 AC 分子）。
+- [x] AC1：`format.numbered=true` 时单补丁编号。
+- [x] AC2：`format.numbered=false` 时两补丁不编号。
+- [x] AC3：`format.numbered=auto` 时单补丁不编号。
+- [x] AC4：`format.numbered=auto` 时两补丁编号。
+- [x] AC5：`format.numbered=bogus` 时拒绝执行。
+- [x] AC6：`format.numbered=false` 下 `-n -2 --stdout` 编号（CLI 覆盖配置）。
+- [x] AC7：`format.numbered=true` 下 `-N -1 --stdout` 不编号（CLI 覆盖配置）。
+- [x] AC8：`format.numbered=false` 下 `--cover-letter -1 --stdout` 的封面信与补丁均不编号（#896 Expected behavior 第 4 项）。
+- [ ] ER-06/ER-06a 同卡强制门：仓库侧 EN/zh-CN/开发文档已交付；`COMPATIBILITY.md` 与 `../libra-backend` 网站同步及发布后段第 6–8 步交由协调者统一验收（不计入卡特有 AC 分子）。
 
 **AC → 断言映射:**（口径见「验证执行协议」第 3–5 项；未另写的前后状态适用第 4 项默认前后状态契约）
 
@@ -491,7 +491,7 @@
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::format_numbered_config)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::format_numbered_config`；证明 AC1–AC8）
+- [x] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::format_numbered_config)'`（2026-12-01：SQLite 1/1 PASS、Redb 1/1 PASS；完整 `format_patch_test` 388/388 PASS；证明 AC1–AC8）
 
 **共享回归组（ER-04 A 组 focused 门；按「验证执行协议」第 2 项执行，不计入 `VER`，不作卡特有 AC 证据）：**
 
@@ -827,7 +827,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01：`src/command/format_patch.rs` 经 `read_format_config_values("format.numbered")` 按 Git 顺序（`system → global → local`，同层写入序）逐条求值：`auto` 仅置 `auto_number` 不清除先前 `true`，布尔值更新 `numbered` 并令 `auto_number = auto_number && numbered`；非法值先于 CLI 覆盖校验并以 `LBR-CLI-003` 拒绝；`-k` 复位仅由配置置位的编号而不冲突；`tests/command/format_patch_test.rs` 新增 `format_numbered_config_layers` 覆盖 AC1–AC8。双后端全过：SQLite 与 Redb 均为 `format_numbered_config_layers` 1/1、完整 `format_patch_test` 388/388、`compat_format_patch_flag_surface` 1/1、`compat_format_patch_mail_roundtrip` 14/14；strict Clippy 与 rustfmt 通过。仓库侧 EN/zh-CN/开发文档已更新；`COMPATIBILITY.md`、`../libra-backend` 网站同步与 `plan-status.md` 交由协调者统一合入。）
 
 **Description:** 自 `FPG-32` 拆出的独立轴：经 `FPG-04` 新增的级联多值 helper，按 Git 配置顺序（system → global → local，同层按写入顺序）逐条处理全部 `format.numbered` 取值：`auto` 只置自动编号、不清除此前由 `true` 置位的编号；布尔值置编号，为假时同时清除自动编号（`git show 6de20f6092:builtin/log.c` 第 1009–1016 行）。Git 先读配置后解析参数（第 2102、2134 行），故非法值在给出 `-n`/`-N` 时同样报错；仅由配置置位的编号遇命令行 `-k` 时复位而非冲突（第 2204–2209 行，t4021#8）。全局层经临时 `LIBRA_CONFIG_GLOBAL_DB` 隔离（GC-13）。
 
@@ -842,15 +842,15 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：隔离的全局层 `format.numbered=true`、本地 `format.numbered=auto` 时 `-1 --stdout` 仍编号（`auto` 不清除先前的 `true`）。
-- [ ] AC2：本地以 `--add` 依次写入 `format.numbered=true`、`format.numbered=auto` 时 `-1 --stdout` 仍编号（只取同层最后一个值的实现不编号）。
-- [ ] AC3：本地以 `--add` 依次写入 `format.numbered=true`、`format.numbered=false` 时 `-1 --stdout` 不编号（只读同层首个值的实现会编号）。
-- [ ] AC4：隔离的全局层 `format.numbered=auto`、本地 `format.numbered=false` 时 `-2 --stdout` 不编号。
-- [ ] AC5：`format.numbered=true` 下 `-k -1 --stdout` 成功且主题不加前缀（仅由配置置位的编号被 `-k` 复位，t4021#8）。
-- [ ] AC6：`format.numbered=bogus` 下给出 `-n -1 --stdout` 时仍拒绝（配置先于参数读取）。
-- [ ] AC7：`format.numbered=yes`（Git 布尔别名）时 `-1 --stdout` 编号。
-- [ ] AC8：`format.numbered=auto` 下 `-N -2 --stdout` 不编号（t4021#10）。
-- [ ] ER-06/ER-06a 同卡强制门：按「文档与网站验收命令」逐文件交付并验收 `Docs and compatibility impact` 所列 5 个文件——发布前段第 1–5 步是本卡 `locally-accepted` 的前置，发布后段第 6–8 步是 `remote-pending → complete` 的后置门（不计入卡特有 AC 分子）。
+- [x] AC1：隔离的全局层 `format.numbered=true`、本地 `format.numbered=auto` 时 `-1 --stdout` 仍编号（`auto` 不清除先前的 `true`）。
+- [x] AC2：本地以 `--add` 依次写入 `format.numbered=true`、`format.numbered=auto` 时 `-1 --stdout` 仍编号（只取同层最后一个值的实现不编号）。
+- [x] AC3：本地以 `--add` 依次写入 `format.numbered=true`、`format.numbered=false` 时 `-1 --stdout` 不编号（只读同层首个值的实现会编号）。
+- [x] AC4：隔离的全局层 `format.numbered=auto`、本地 `format.numbered=false` 时 `-2 --stdout` 不编号。
+- [x] AC5：`format.numbered=true` 下 `-k -1 --stdout` 成功且主题不加前缀（仅由配置置位的编号被 `-k` 复位，t4021#8）。
+- [x] AC6：`format.numbered=bogus` 下给出 `-n -1 --stdout` 时仍拒绝（配置先于参数读取）。
+- [x] AC7：`format.numbered=yes`（Git 布尔别名）时 `-1 --stdout` 编号。
+- [x] AC8：`format.numbered=auto` 下 `-N -2 --stdout` 不编号（t4021#10）。
+- [ ] ER-06/ER-06a 同卡强制门：仓库侧 EN/zh-CN/开发文档已交付；`COMPATIBILITY.md` 与 `../libra-backend` 网站同步及发布后段第 6–8 步交由协调者统一验收（不计入卡特有 AC 分子）。
 
 **AC → 断言映射:**（口径见「验证执行协议」第 3–5 项；未另写的前后状态适用第 4 项默认前后状态契约）
 
@@ -868,7 +868,7 @@
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::format_numbered_config_layers)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::format_numbered_config_layers`；证明 AC1–AC8）
+- [x] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::format_numbered_config_layers)'`（2026-12-01：SQLite 1/1 PASS、Redb 1/1 PASS；完整 `format_patch_test` 388/388 PASS；证明 AC1–AC8）
 
 **共享回归组（ER-04 A 组 focused 门；按「验证执行协议」第 2 项执行，不计入 `VER`，不作卡特有 AC 证据）：**
 

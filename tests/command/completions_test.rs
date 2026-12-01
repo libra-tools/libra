@@ -1251,3 +1251,317 @@ printf 'AFTER_DDASH_ITEMS:%s\n' "${{COMPREPLY[*]}}"
         );
     }
 }
+
+// ============================================================================
+// CP-04: Support static completion for binary aliases (`--bin-name`)
+// ============================================================================
+
+#[test]
+fn completions_static_alias_custom_names_register_requested_executable() {
+    let dir = tempdir().unwrap();
+
+    // Verify `lba` registration across all five supported shells.
+    let expected_markers = [
+        ("bash", ["_lba()", "complete -F _lba", " lba"]),
+        ("zsh", ["#compdef lba", "_lba()", "compdef _lba lba"]),
+        ("fish", ["-c lba ", "__fish_lba_using_subcommand", "-n "]),
+        (
+            "powershell",
+            [
+                "Register-ArgumentCompleter -Native -CommandName 'lba'",
+                "'lba'",
+                "'lba;completions'",
+            ],
+        ),
+        (
+            "elvish",
+            [
+                "edit:completion:arg-completer[lba]",
+                "'lba'",
+                "'lba;completions'",
+            ],
+        ),
+    ];
+
+    for (shell, markers) in expected_markers {
+        let out = run_libra_command(&["completions", shell, "--bin-name", "lba"], dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "`completions {shell} --bin-name lba` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let script = String::from_utf8(out.stdout).expect("UTF-8 completion script");
+        for marker in markers {
+            assert!(
+                script.contains(marker),
+                "{shell} script for `--bin-name lba` missing expected marker `{marker}`"
+            );
+        }
+    }
+
+    // Verify boundary-valid custom names: 1 char, mixed `_`/`-`/digits, and 64 chars.
+    let max_name = "a".repeat(64);
+    for custom in ["a", "libra_dev-2", max_name.as_str()] {
+        let out = run_libra_command(&["completions", "bash", "--bin-name", custom], dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "`--bin-name {custom}` should succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let script = String::from_utf8(out.stdout).expect("UTF-8 bash script");
+        assert!(
+            script.contains(&format!(" {custom}\n")) || script.contains(&format!(" {custom} ")),
+            "bash script must register custom executable `{custom}`"
+        );
+    }
+}
+
+#[test]
+fn completions_static_alias_invalid_binary_names_exit_129() {
+    let dir = tempdir().unwrap();
+    let overlong = "a".repeat(65);
+    let invalid_names = [
+        "",
+        overlong.as_str(),
+        "-lba",
+        "lba;rm",
+        "lba$(id)",
+        "lba foo",
+        "../lba",
+        "lba.exe",
+        "lba'quote",
+        "lba\"quote",
+        "lba\nnewline",
+        "lba/sub",
+        "lbaé",
+    ];
+
+    for bad in invalid_names {
+        let arg = format!("--bin-name={bad}");
+        let out = run_libra_command(&["completions", "bash", &arg], dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "invalid binary name {bad:?} must exit 129, got {:?}; stderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn completions_static_alias_default_invocation_preserves_static_mode() {
+    let dir = tempdir().unwrap();
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        let default_out = run_libra_command(&["completions", shell], dir.path());
+        assert_eq!(default_out.status.code(), Some(0));
+
+        let explicit_default =
+            run_libra_command(&["completions", shell, "--bin-name", "libra"], dir.path());
+        assert_eq!(explicit_default.status.code(), Some(0));
+
+        assert_eq!(
+            default_out.stdout, explicit_default.stdout,
+            "default `completions {shell}` must match `--bin-name libra` byte-for-byte"
+        );
+    }
+}
+
+#[test]
+fn completions_static_alias_json_preserves_shell_and_script_fields() {
+    let dir = tempdir().unwrap();
+
+    let raw_out = run_libra_command(&["completions", "bash", "--bin-name", "lba"], dir.path());
+    assert_eq!(raw_out.status.code(), Some(0));
+    let raw_script = String::from_utf8(raw_out.stdout).expect("UTF-8 bash script");
+
+    let json_out = run_libra_command(
+        &["--json", "completions", "bash", "--bin-name", "lba"],
+        dir.path(),
+    );
+    assert_eq!(json_out.status.code(), Some(0));
+    let json = parse_json_stdout(&json_out);
+
+    let data = json["data"]
+        .as_object()
+        .expect("JSON completions response must have a `data` object");
+    assert_eq!(
+        data.len(),
+        2,
+        "JSON completions `data` must preserve only `shell` and `script` fields, got {data:?}"
+    );
+    assert_eq!(data["shell"].as_str(), Some("bash"));
+    assert_eq!(data["script"].as_str(), Some(raw_script.as_str()));
+}
+
+#[test]
+fn completions_static_alias_lba_invocation_completes_in_shells() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    // Create an actual `lba` executable alias pointing to the built `libra` binary.
+    let libra_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_libra"));
+    let lba_name = if cfg!(windows) { "lba.exe" } else { "lba" };
+    let lba_path = bin_dir.join(lba_name);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&libra_bin, &lba_path).expect("symlink lba -> libra");
+    #[cfg(windows)]
+    std::fs::copy(&libra_bin, &lba_path).expect("copy libra.exe -> lba.exe");
+
+    let path_env = {
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin_dir.clone()];
+        paths.extend(std::env::split_paths(&existing));
+        std::env::join_paths(paths).expect("join PATH")
+    };
+
+    // Actual `lba` invocation generates bash completion script cleanly.
+    let lba_bash = Command::new(&lba_path)
+        .args(["completions", "bash", "--bin-name", "lba"])
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("PATH", &path_env)
+        .output()
+        .expect("invoke lba completions bash");
+    assert_eq!(
+        lba_bash.status.code(),
+        Some(0),
+        "actual `lba completions bash --bin-name lba` failed: {}",
+        String::from_utf8_lossy(&lba_bash.stderr)
+    );
+    let bash_script_path = dir.path().join("lba.bash");
+    std::fs::write(&bash_script_path, &lba_bash.stdout).unwrap();
+
+    // Bash runtime fixture: source `lba` script, verify `complete -p lba`,
+    // and invoke `_lba` completion for subcommand, flag, fixed-value, and `--bin-name`.
+    if Command::new("bash").arg("--version").output().is_ok() {
+        let probe = r#"
+set -eo pipefail
+command -v lba >/dev/null
+eval "$(lba completions bash --bin-name lba)"
+printf 'COMPLETE_REG:%s\n' "$(complete -p lba)"
+
+COMP_WORDS=(lba co)
+COMP_CWORD=1
+_lba lba "co" "lba"
+printf 'SUBCMD:%s\n' "${COMPREPLY[*]}"
+
+COMP_WORDS=(lba restore --pa)
+COMP_CWORD=2
+_lba lba "--pa" "restore"
+printf 'FLAG:%s\n' "${COMPREPLY[*]}"
+
+COMP_WORDS=(lba restore --conflict m)
+COMP_CWORD=3
+_lba lba "m" "--conflict"
+printf 'FIXED:%s\n' "${COMPREPLY[*]}"
+
+COMP_WORDS=(lba completions --bin)
+COMP_CWORD=2
+_lba lba "--bin" "completions"
+printf 'BINFLAG:%s\n' "${COMPREPLY[*]}"
+"#;
+        let res = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", probe])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("PATH", &path_env)
+            .output()
+            .expect("run bash lba completion fixture");
+        assert!(
+            res.status.success(),
+            "bash lba fixture failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains("COMPLETE_REG:") && stdout.contains("_lba") && stdout.contains(" lba"),
+            "bash `complete -p lba` must register `_lba`:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("SUBCMD:") && stdout.contains("count-objects"),
+            "bash `lba co<TAB>` must complete `count-objects`:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("FLAG:") && stdout.contains("--patch"),
+            "bash `lba restore --pa<TAB>` must complete `--patch`:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("FIXED:") && stdout.contains("merge"),
+            "bash `lba restore --conflict m<TAB>` must complete `merge`:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("BINFLAG:") && stdout.contains("--bin-name"),
+            "bash `lba completions --bin<TAB>` must complete `--bin-name`:\n{stdout}"
+        );
+    }
+
+    // PowerShell runtime fixture (isolated -NoProfile -NonInteractive): invoke actual `lba`.
+    if Command::new("pwsh").arg("--version").output().is_ok() {
+        let probe = r#"
+$ErrorActionPreference = 'Stop'
+$script = (& lba completions powershell --bin-name lba) -join "`n"
+Invoke-Expression $script
+$r1 = TabExpansion2 -inputScript 'lba count-' -cursorColumn 10
+Write-Output ("SUBCMD:" + (($r1.CompletionMatches | ForEach-Object { $_.CompletionText }) -join ' '))
+$r2 = TabExpansion2 -inputScript 'lba restore --pa' -cursorColumn 16
+Write-Output ("FLAG:" + (($r2.CompletionMatches | ForEach-Object { $_.CompletionText }) -join ' '))
+$r3 = TabExpansion2 -inputScript 'lba completions --bin' -cursorColumn 21
+Write-Output ("BINFLAG:" + (($r3.CompletionMatches | ForEach-Object { $_.CompletionText }) -join ' '))
+"#;
+        let res = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command", probe])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("PATH", &path_env)
+            .output()
+            .expect("run pwsh lba completion fixture");
+        assert!(
+            res.status.success(),
+            "pwsh lba fixture failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains("SUBCMD:") && stdout.contains("count-objects"),
+            "pwsh `lba count-` must complete `count-objects`:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("FLAG:") && stdout.contains("--patch"),
+            "pwsh `lba restore --pa` must complete `--patch`:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("BINFLAG:") && stdout.contains("--bin-name"),
+            "pwsh `lba completions --bin` must complete `--bin-name`:\n{stdout}"
+        );
+    }
+
+    // Verify actual `lba` invocation succeeds for zsh, fish, and elvish too.
+    for shell in ["zsh", "fish", "elvish"] {
+        let out = Command::new(&lba_path)
+            .args(["completions", shell, "--bin-name", "lba"])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("PATH", &path_env)
+            .output()
+            .expect("invoke lba completions");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "actual `lba completions {shell} --bin-name lba` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let script = String::from_utf8(out.stdout).expect("UTF-8 script");
+        assert!(
+            script.contains("lba"),
+            "{shell} script generated by `lba` must register `lba`"
+        );
+    }
+}

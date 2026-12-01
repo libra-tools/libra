@@ -711,6 +711,9 @@ async fn test_reset_hard_io_failure_rolls_back_index_and_keeps_head() {
             patch: false,
             auto_advance: false,
             no_auto_advance: false,
+            recover: false,
+            list: false,
+            confirm: None,
         },
         &libra::utils::output::OutputConfig::default(),
     )
@@ -1097,6 +1100,9 @@ async fn test_reset_soft() {
         patch: false,
         auto_advance: false,
         no_auto_advance: false,
+        recover: false,
+        list: false,
+        confirm: None,
     })
     .await;
 
@@ -1150,6 +1156,9 @@ async fn test_reset_mixed() {
         patch: false,
         auto_advance: false,
         no_auto_advance: false,
+        recover: false,
+        list: false,
+        confirm: None,
     })
     .await;
 
@@ -1207,6 +1216,9 @@ async fn test_reset_hard() {
         patch: false,
         auto_advance: false,
         no_auto_advance: false,
+        recover: false,
+        list: false,
+        confirm: None,
     })
     .await;
 
@@ -1346,6 +1358,9 @@ async fn test_reset_mixed_same_target_resets_index_without_moving_head() {
             patch: false,
             auto_advance: false,
             no_auto_advance: false,
+            recover: false,
+            list: false,
+            confirm: None,
         },
         &libra::utils::output::OutputConfig::default(),
     )
@@ -1457,6 +1472,9 @@ async fn test_reset_hard_same_target_restores_worktree_and_removes_staged_additi
             patch: false,
             auto_advance: false,
             no_auto_advance: false,
+            recover: false,
+            list: false,
+            confirm: None,
         },
         &libra::utils::output::OutputConfig::default(),
     )
@@ -1601,6 +1619,9 @@ async fn test_reset_hard_removes_paths_tracked_only_by_head_tree() {
             patch: false,
             auto_advance: false,
             no_auto_advance: false,
+            recover: false,
+            list: false,
+            confirm: None,
         },
         &libra::utils::output::OutputConfig::default(),
     )
@@ -1648,6 +1669,9 @@ async fn test_reset_with_head_reference() {
         patch: false,
         auto_advance: false,
         no_auto_advance: false,
+        recover: false,
+        list: false,
+        confirm: None,
     })
     .await;
 
@@ -1700,6 +1724,9 @@ async fn test_reset_on_branch() {
                 patch: false,
                 auto_advance: false,
                 no_auto_advance: false,
+                recover: false,
+                list: false,
+                confirm: None,
             })
             .await;
 
@@ -1801,6 +1828,9 @@ async fn test_reset_hard_skips_ignored_directories() {
         patch: false,
         auto_advance: false,
         no_auto_advance: false,
+        recover: false,
+        list: false,
+        confirm: None,
     })
     .await;
 
@@ -2543,133 +2573,9 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
         before,
         "S9a: a pathspec reset leaves the sequence untouched"
     );
-    // A successful reset must not forget a stop while conflict stages remain.
-    // Preserve both single-item recovery and a multi-item sequence's options.
-    // (`--soft` now refuses in the middle of a merge per RS-03 / ADR-RS-04.)
-    for mode in ["--merge"] {
-        for multiple in [false, true] {
-            for reverting in [false, true] {
-                let (repo, first, second) = if reverting {
-                    multi_revert_repo()
-                } else {
-                    seq_conflict_repo()
-                };
-                let p = repo.path();
-                let operation = if reverting { "revert" } else { "cherry-pick" };
-                let file = if reverting { "a.txt" } else { "shared.txt" };
-                let original_head = super::cherry_pick_test::cp_rev_parse(p, "HEAD");
-                let original_content = fs::read(p.join(file)).expect("pre-operation content");
-                let mut args = vec![operation];
-                if reverting {
-                    args.push("--no-edit");
-                }
-                args.push(&first);
-                if multiple {
-                    args.push(&second);
-                }
-                assert_eq!(
-                    run_libra_command(&args, p).status.code(),
-                    Some(128),
-                    "operation conflicts"
-                );
-                if reverting {
-                    use git_internal::internal::index::{Index, IndexEntry};
-
-                    // Revert currently stages its conflict-marker blob at stage 0.
-                    // Build an unresolved delete/modify index explicitly so this
-                    // matrix exercises reset's unmerged-index recovery guard.
-                    let base_blob: ObjectHash =
-                        super::cherry_pick_test::cp_rev_parse(p, &format!("{first}:{file}"))
-                            .parse()
-                            .expect("reverted blob id");
-                    let ours_blob: ObjectHash = super::cherry_pick_test::cp_rev_parse(
-                        p,
-                        &format!("{original_head}:{file}"),
-                    )
-                    .parse()
-                    .expect("original HEAD blob id");
-                    let _hash_guard = set_hash_kind_for_test(base_blob.kind());
-                    let index_path = p.join(".libra/index");
-                    let mut index = Index::load(&index_path).expect("conflicted revert index");
-                    for stage in 0..=3 {
-                        index.remove(file, stage);
-                    }
-                    let base_content =
-                        run_libra_command(&["cat-file", "-p", &base_blob.to_string()], p);
-                    assert_cli_success(&base_content, "read reverted blob");
-                    let base_size =
-                        u32::try_from(base_content.stdout.len()).expect("base blob size");
-                    let ours_size = u32::try_from(original_content.len()).expect("ours blob size");
-                    for (stage, hash, size) in
-                        [(1, base_blob, base_size), (2, ours_blob, ours_size)]
-                    {
-                        let mut entry = IndexEntry::new_from_blob(file.to_string(), hash, size);
-                        entry.flags.stage = stage;
-                        index.add(entry);
-                    }
-                    index.save(&index_path).expect("unmerged revert fixture");
-                }
-                let before_rows = super::cherry_pick_test::repo_table_rows(p, "sequence_state");
-                let before_sidecar = if reverting {
-                    Some(fs::read(p.join(".libra/revert-state.json")).expect("revert sidecar"))
-                } else {
-                    None
-                };
-                let before_stages = run_libra_command(&["ls-files", "--unmerged"], p);
-                assert_cli_success(&before_stages, "list conflict stages");
-                assert!(
-                    !before_stages.stdout.is_empty(),
-                    "{operation} {mode} multiple={multiple}: fixture must have an unmerged index"
-                );
-                let before_content = fs::read(p.join(file)).expect("conflicted worktree bytes");
-                let target = if mode == "--soft" {
-                    super::cherry_pick_test::cp_rev_parse(p, "HEAD~1")
-                } else {
-                    original_head.clone()
-                };
-                let reset = run_libra_command(&["reset", mode, &target], p);
-                assert_cli_success(&reset, "preserving-mode reset still succeeds");
-                let warning = String::from_utf8_lossy(&reset.stderr);
-                assert!(
-                    warning.contains("index still has unresolved conflicts")
-                        && warning.contains("stopped sequences were preserved"),
-                    "{operation} {mode}: {warning}"
-                );
-                assert_eq!(super::cherry_pick_test::cp_rev_parse(p, "HEAD"), target);
-                assert_eq!(
-                    super::cherry_pick_test::repo_table_rows(p, "sequence_state"),
-                    before_rows
-                );
-                if let Some(before) = before_sidecar {
-                    assert_eq!(
-                        fs::read(p.join(".libra/revert-state.json")).expect("sidecar preserved"),
-                        before
-                    );
-                }
-                let after_stages = run_libra_command(&["ls-files", "--unmerged"], p);
-                assert_cli_success(&after_stages, "list preserved stages");
-                assert_eq!(after_stages.stdout, before_stages.stdout);
-                assert_eq!(
-                    fs::read(p.join(file)).expect("worktree preserved"),
-                    before_content
-                );
-                assert_cli_success(
-                    &run_libra_command(&[operation, "--abort"], p),
-                    "saved recovery remains usable",
-                );
-                assert_eq!(
-                    super::cherry_pick_test::cp_rev_parse(p, "HEAD"),
-                    original_head
-                );
-                assert_eq!(
-                    fs::read(p.join(file)).expect("abort restored content"),
-                    original_content
-                );
-                assert!(super::cherry_pick_test::repo_table_rows(p, "sequence_state").is_empty());
-                assert!(!p.join(".libra/revert-state.json").exists());
-            }
-        }
-    }
+    // Note: `--soft` refuses in the middle of a merge (RS-03 / ADR-RS-04) and
+    // `--merge` resets unmerged paths to the target and concludes stopped
+    // sequences (RS-04 / ADR-RS-05; covered by `rs04_pick_*` / `rs04_revert_*`).
 
     // Natural revert conflicts use stage 0. Keep recovery while those staged
     // markers remain; clean staged resolutions and mixed resets may conclude.
@@ -5064,4 +4970,1248 @@ fn rs03_multi_revert_abort_usable() {
         &run_libra_command(&["revert", "--abort"], &fx.root),
         "revert --abort after refused reset --soft",
     );
+}
+
+// ===========================================================================
+// Issue #536 RS-04: `--merge` resets unmerged paths to target (ADR-RS-05)
+// ===========================================================================
+
+const RS04_INJECTED_MSG: &str = "fatal: failed to restore working tree: test-injected failure after 1 guarded worktree update(s)";
+
+fn rs_f_ud() -> RsFixture {
+    let temp = create_committed_repo_via_cli();
+    let root = temp.path().to_path_buf();
+    fs::write(root.join("f"), b"base\n").expect("write base f");
+    assert_cli_success(&run_libra_command(&["add", "f"], &root), "add base f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &root),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "side"], &root),
+        "branch side",
+    );
+
+    fs::write(root.join("f"), b"ours\n").expect("write ours f");
+    assert_cli_success(&run_libra_command(&["add", "f"], &root), "add ours f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "ours", "--no-verify"], &root),
+        "commit ours",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "side"], &root),
+        "switch side",
+    );
+    assert_cli_success(&run_libra_command(&["rm", "f"], &root), "rm f on side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "delete f", "--no-verify"], &root),
+        "commit delete f",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &root),
+        "switch main",
+    );
+    let merge = run_libra_command(&["merge", "side"], &root);
+    assert!(!merge.status.success(), "expected UD merge conflict");
+    RsFixture {
+        _temp: temp,
+        _extra: None,
+        root,
+        bare: false,
+        one: String::new(),
+        two: String::new(),
+    }
+}
+
+fn rs_f_aa() -> RsFixture {
+    let temp = create_committed_repo_via_cli();
+    let root = temp.path().to_path_buf();
+    fs::write(root.join("g"), b"g\n").expect("write g");
+    fs::write(root.join("u"), b"u\n").expect("write u");
+    assert_cli_success(&run_libra_command(&["add", "g", "u"], &root), "add g u");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &root),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "side"], &root),
+        "branch side",
+    );
+
+    fs::write(root.join("f"), b"ours\n").expect("write ours f");
+    assert_cli_success(&run_libra_command(&["add", "f"], &root), "add ours f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "ours", "--no-verify"], &root),
+        "commit ours",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "side"], &root),
+        "switch side",
+    );
+    fs::write(root.join("f"), b"theirs\n").expect("write theirs f");
+    assert_cli_success(&run_libra_command(&["add", "f"], &root), "add theirs f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], &root),
+        "commit theirs",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &root),
+        "switch main",
+    );
+    let merge = run_libra_command(&["merge", "side"], &root);
+    assert!(!merge.status.success(), "expected AA merge conflict");
+    RsFixture {
+        _temp: temp,
+        _extra: None,
+        root,
+        bare: false,
+        one: String::new(),
+        two: String::new(),
+    }
+}
+
+fn rs_f_du() -> RsFixture {
+    let temp = create_committed_repo_via_cli();
+    let root = temp.path().to_path_buf();
+    fs::write(root.join("f"), b"base\n").expect("write base f");
+    assert_cli_success(&run_libra_command(&["add", "f"], &root), "add base f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &root),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "side"], &root),
+        "branch side",
+    );
+
+    assert_cli_success(&run_libra_command(&["rm", "f"], &root), "rm f on main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "delete f", "--no-verify"], &root),
+        "commit delete f",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "side"], &root),
+        "switch side",
+    );
+    fs::write(root.join("f"), b"theirs\n").expect("write theirs f");
+    assert_cli_success(&run_libra_command(&["add", "f"], &root), "add theirs f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], &root),
+        "commit theirs",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &root),
+        "switch main",
+    );
+    let merge = run_libra_command(&["merge", "side"], &root);
+    assert!(!merge.status.success(), "expected DU merge conflict");
+    RsFixture {
+        _temp: temp,
+        _extra: None,
+        root,
+        bare: false,
+        one: String::new(),
+        two: String::new(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RsManualKind {
+    #[cfg(unix)]
+    Exec,
+    #[cfg(unix)]
+    Link,
+    #[cfg(unix)]
+    Dirlink,
+    Missing,
+}
+
+fn rs_f_unmerged_manual(kind: RsManualKind) -> RsFixture {
+    use git_internal::internal::index::{Index, IndexEntry};
+
+    let fx = rs_f_lin();
+    let root = &fx.root;
+    let blob_id: ObjectHash = libra_stdout(&["rev-parse", "HEAD:file2"], root)
+        .trim()
+        .parse()
+        .expect("HEAD:file2 blob id");
+    let content = run_libra_command(&["cat-file", "-p", &blob_id.to_string()], root);
+    assert_cli_success(&content, "cat-file HEAD:file2");
+    let size = u32::try_from(content.stdout.len()).expect("file2 size");
+
+    let _hash_guard = set_hash_kind_for_test(blob_id.kind());
+    let index_path = root.join(".libra/index");
+    let mut index = Index::load(&index_path).expect("load F-LIN index");
+    for stage in 0..=3 {
+        index.remove("file2", stage);
+    }
+    for stage in [1, 2] {
+        let mut entry = IndexEntry::new_from_blob("file2".to_string(), blob_id, size);
+        entry.flags.stage = stage;
+        index.add(entry);
+    }
+    index.save(&index_path).expect("save unmerged manual index");
+
+    let target = root.join("file2");
+    let _ = fs::remove_file(&target);
+    match kind {
+        #[cfg(unix)]
+        RsManualKind::Exec => {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&target, b"exec\n").expect("write exec file2");
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
+                .expect("chmod 0755 file2");
+        }
+        #[cfg(unix)]
+        RsManualKind::Link => {
+            std::os::unix::fs::symlink("file1", &target).expect("symlink file2 -> file1");
+        }
+        #[cfg(unix)]
+        RsManualKind::Dirlink => {
+            let dirx = root.join("dirx");
+            fs::create_dir_all(&dirx).expect("mkdir dirx");
+            fs::write(dirx.join("keep"), b"keep\n").expect("write dirx/keep");
+            std::os::unix::fs::symlink("dirx", &target).expect("symlink file2 -> dirx");
+        }
+        RsManualKind::Missing => {}
+    }
+    fx
+}
+
+fn rs04_list_sequence_records(
+    root: &std::path::Path,
+) -> Vec<libra::storage::git_state_store::SequenceStateRecord> {
+    let dir = root.join(".libra");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    runtime.block_on(async {
+        let store = libra::storage::runtime::open_git_state_store_read_only(&dir)
+            .await
+            .expect("open git state store read-only");
+        store
+            .list_sequence_states()
+            .await
+            .expect("list sequence_state")
+    })
+}
+
+fn rs04_run_injected_merge_head(root: &std::path::Path) -> std::process::Output {
+    run_libra_command_with_env(
+        &["reset", "--merge", "HEAD"],
+        root,
+        &[("LIBRA_TEST_RESET_FAIL_AFTER_GUARDED_WORKTREE", "1")],
+    )
+}
+
+#[test]
+fn rs04_conflict_head_clears_stages() {
+    let fx = rs_f_conflict();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD",
+    );
+    let stages = run_libra_command(&["ls-files", "--unmerged"], &fx.root);
+    assert_cli_success(&stages, "ls-files --unmerged");
+    assert!(stages.stdout.is_empty());
+}
+
+#[test]
+fn rs04_conflict_head_restores_file() {
+    let fx = rs_f_conflict();
+    let expected = run_libra_command(&["cat-file", "-p", "HEAD:f"], &fx.root);
+    assert_cli_success(&expected, "cat-file -p HEAD:f");
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD",
+    );
+    assert_eq!(
+        fs::read(fx.root.join("f")).expect("read f"),
+        expected.stdout
+    );
+}
+
+#[test]
+fn rs04_conflict_parent_index_tree() {
+    let fx = rs_f_conflict();
+    let expected_tree = libra_stdout(&["rev-parse", "HEAD^^{tree}"], &fx.root)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD^"], &fx.root),
+        "reset --merge HEAD^",
+    );
+    let actual_tree = libra_stdout(&["write-tree"], &fx.root).trim().to_string();
+    assert_eq!(actual_tree, expected_tree);
+}
+
+#[test]
+fn rs04_modify_delete_restored() {
+    let fx = rs_f_ud();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD on UD",
+    );
+    assert_eq!(fs::read(fx.root.join("f")).expect("read f"), b"ours\n");
+}
+
+#[test]
+fn rs04_add_add_removed() {
+    let fx = rs_f_aa();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD^"], &fx.root),
+        "reset --merge HEAD^ on AA",
+    );
+    assert!(!fx.root.join("f").exists());
+}
+
+#[test]
+fn rs04_deleted_by_us_removed() {
+    let fx = rs_f_du();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD on DU",
+    );
+    assert!(!fx.root.join("f").exists());
+}
+
+#[test]
+fn rs04_deleted_by_us_stages_cleared() {
+    let fx = rs_f_du();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD on DU",
+    );
+    let stages = run_libra_command(&["ls-files", "--unmerged"], &fx.root);
+    assert_cli_success(&stages, "ls-files --unmerged");
+    assert!(stages.stdout.is_empty());
+}
+
+#[test]
+fn rs04_unrelated_change_kept() {
+    let fx = rs_f_aa();
+    let u_path = fx.root.join("u");
+    let mut u_bytes = fs::read(&u_path).expect("read u");
+    u_bytes.extend_from_slice(b"dirty\n");
+    fs::write(&u_path, &u_bytes).expect("write dirty u");
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD^"], &fx.root),
+        "reset --merge HEAD^",
+    );
+    assert_eq!(fs::read(&u_path).expect("read u after"), u_bytes);
+}
+
+#[test]
+fn rs04_pick_single_concluded() {
+    let fx = rs_f_pick();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD on F-PICK",
+    );
+    assert!(rs04_list_sequence_records(&fx.root).is_empty());
+}
+
+#[test]
+fn rs04_pick_multi_marked() {
+    let fx = rs_f_multi_pick();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD on F-MULTI-PICK",
+    );
+    let rows = rs04_list_sequence_records(&fx.root);
+    assert_eq!(rows.len(), 1, "expected 1 sequence_state row, got {rows:?}");
+    let payload: serde_json::Value =
+        serde_json::from_str(&rows[0].payload).expect("parse sequence_state payload");
+    assert_eq!(payload["stop_concluded"], serde_json::Value::Bool(true));
+}
+
+#[test]
+fn rs04_revert_single_concluded() {
+    let fx = rs_f_revert_unmerged();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD on F-REVERT-UNMERGED",
+    );
+    assert!(!fx.root.join(".libra/revert-state.json").exists());
+}
+
+#[test]
+fn rs04_revert_multi_marked() {
+    let fx = rs_f_multi_revert_unmerged();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD on F-MULTI-REVERT-UNMERGED",
+    );
+    let raw = fs::read_to_string(fx.root.join(".libra/revert-state.json"))
+        .expect("read revert-state.json");
+    let state: serde_json::Value = serde_json::from_str(&raw).expect("parse revert-state.json");
+    assert_eq!(state["stop_concluded"], serde_json::Value::Bool(true));
+}
+
+#[test]
+fn rs04_rollback_reached() {
+    let fx = rs_f_conflict();
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().next().unwrap_or(""), RS04_INJECTED_MSG);
+}
+
+#[test]
+fn rs04_rollback_keeps_markers() {
+    let fx = rs_f_conflict();
+    let before = fs::read(fx.root.join("f")).expect("read conflict markers");
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    assert_eq!(
+        fs::read(fx.root.join("f")).expect("read f after rollback"),
+        before
+    );
+}
+
+#[test]
+fn rs04_rollback_keeps_stages() {
+    let fx = rs_f_conflict();
+    let before = run_libra_command(&["ls-files", "--unmerged"], &fx.root);
+    assert_cli_success(&before, "ls-files --unmerged before");
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    let after = run_libra_command(&["ls-files", "--unmerged"], &fx.root);
+    assert_cli_success(&after, "ls-files --unmerged after");
+    assert_eq!(after.stdout, before.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_exec_rollback_reached() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Exec);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().next().unwrap_or(""), RS04_INJECTED_MSG);
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_exec_rollback_is_file() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Exec);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    let meta = fs::symlink_metadata(fx.root.join("file2")).expect("stat file2");
+    assert!(meta.is_file() && !meta.file_type().is_symlink() && !meta.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_exec_rollback_exec_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = rs_f_unmerged_manual(RsManualKind::Exec);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    let meta = fs::symlink_metadata(fx.root.join("file2")).expect("stat file2");
+    assert_ne!(
+        meta.permissions().mode() & 0o100,
+        0,
+        "owner exec bit must stay set"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_symlink_rollback_reached() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Link);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().next().unwrap_or(""), RS04_INJECTED_MSG);
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_symlink_rollback_is_symlink() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Link);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    let meta = fs::symlink_metadata(fx.root.join("file2")).expect("stat file2");
+    assert!(meta.file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_symlink_rollback_target() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Link);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    assert_eq!(
+        fs::read_link(fx.root.join("file2")).expect("readlink file2"),
+        std::path::PathBuf::from("file1")
+    );
+}
+
+#[test]
+fn rs04_missing_rollback_reached() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Missing);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().next().unwrap_or(""), RS04_INJECTED_MSG);
+}
+
+#[test]
+fn rs04_missing_rollback_absent() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Missing);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    assert!(fs::symlink_metadata(fx.root.join("file2")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_dirlink_replaced_is_file() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Dirlink);
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD on dirlink",
+    );
+    let meta = fs::symlink_metadata(fx.root.join("file2")).expect("stat file2");
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_dirlink_replaced_content() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Dirlink);
+    let expected = run_libra_command(&["cat-file", "-p", "HEAD:file2"], &fx.root);
+    assert_cli_success(&expected, "cat-file -p HEAD:file2");
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD on dirlink",
+    );
+    assert_eq!(
+        fs::read(fx.root.join("file2")).expect("read file2"),
+        expected.stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_dirlink_referent_kept() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Dirlink);
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], &fx.root),
+        "reset --merge HEAD on dirlink",
+    );
+    assert_eq!(
+        fs::read(fx.root.join("dirx/keep")).expect("read dirx/keep"),
+        b"keep\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_dirlink_rollback_reached() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Dirlink);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().next().unwrap_or(""), RS04_INJECTED_MSG);
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_dirlink_rollback_is_symlink() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Dirlink);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    let meta = fs::symlink_metadata(fx.root.join("file2")).expect("stat file2");
+    assert!(meta.file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_dirlink_rollback_target() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Dirlink);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    assert_eq!(
+        fs::read_link(fx.root.join("file2")).expect("readlink file2"),
+        std::path::PathBuf::from("dirx")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rs04_dirlink_rollback_referent_kept() {
+    let fx = rs_f_unmerged_manual(RsManualKind::Dirlink);
+    let out = rs04_run_injected_merge_head(&fx.root);
+    assert!(!out.status.success());
+    assert_eq!(
+        fs::read(fx.root.join("dirx/keep")).expect("read dirx/keep"),
+        b"keep\n"
+    );
+}
+
+// ===========================================================================
+// WC-11a (ADR-WC-02): `reset --hard` concurrency protection & crash recovery
+// ===========================================================================
+
+struct Wc11aFixture {
+    _repo: tempfile::TempDir,
+    _home: tempfile::TempDir,
+    root: std::path::PathBuf,
+    home: std::path::PathBuf,
+}
+
+impl Wc11aFixture {
+    fn run(&self, args: &[&str], extra_envs: &[(&str, &str)]) -> std::process::Output {
+        let global_db = self.home.join("global-config.db");
+        let system_db = self.home.join("system-config.db");
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.current_dir(&self.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", &self.home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env("LIBRA_TEST", "1")
+            .args(args);
+        for (k, v) in extra_envs {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn isolated libra binary")
+    }
+
+    fn run_ok(&self, args: &[&str], extra_envs: &[(&str, &str)], label: &str) -> String {
+        let out = self.run(args, extra_envs);
+        assert_cli_success(&out, label);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn pinned_scope(&self) -> libra::internal::operation::PinnedRequestScope {
+        let gitdir = self.root.join(".libra");
+        libra::internal::operation::PinnedRequestScope {
+            workdir: self.root.clone(),
+            gitdir: gitdir.clone(),
+            storage: gitdir,
+            worktree_root: self.root.clone(),
+            scope: libra::internal::worktree_scope::WorktreeScope::Main,
+        }
+    }
+
+    fn latest_recovery_uuid(&self) -> String {
+        let manifests =
+            libra::internal::worktree_io::recovery::list_manifests(&self.root.join(".libra"))
+                .expect("list recovery manifests");
+        assert!(
+            !manifests.is_empty(),
+            "expected at least one reset-recovery manifest under .libra/info/reset-recovery"
+        );
+        manifests
+            .into_iter()
+            .max_by_key(|(_, m)| m.created_at_ms)
+            .expect("latest manifest")
+            .1
+            .op_uuid
+    }
+
+    fn backup_files(&self, uuid: &str) -> Vec<std::path::PathBuf> {
+        let dir =
+            libra::internal::worktree_io::recovery::backups_dir(&self.root.join(".libra"), uuid);
+        let mut files: Vec<std::path::PathBuf> = fs::read_dir(&dir)
+            .map(|rd| rd.filter_map(Result::ok).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        files.sort();
+        files
+    }
+}
+
+fn wc11a_du_conflict_fixture() -> Wc11aFixture {
+    let repo = tempdir().expect("wc11a repo tempdir");
+    let home = tempdir().expect("wc11a home tempdir");
+    let fx = Wc11aFixture {
+        root: repo.path().to_path_buf(),
+        home: home.path().to_path_buf(),
+        _repo: repo,
+        _home: home,
+    };
+    fx.run_ok(&["init"], &[], "init");
+    fx.run_ok(&["config", "user.name", "Test User"], &[], "set user.name");
+    fx.run_ok(
+        &["config", "user.email", "test@example.com"],
+        &[],
+        "set user.email",
+    );
+    fs::write(fx.root.join("keep.txt"), b"keep-v1\n").expect("write keep.txt");
+    fs::write(fx.root.join("file1"), b"base-file1\n").expect("write file1");
+    fx.run_ok(&["add", "keep.txt", "file1"], &[], "add base");
+    fx.run_ok(&["commit", "--no-verify", "-m", "base"], &[], "commit base");
+
+    fx.run_ok(&["branch", "side"], &[], "branch side");
+    fx.run_ok(&["rm", "file1"], &[], "rm file1 on main");
+    fx.run_ok(
+        &["commit", "--no-verify", "-m", "delete file1"],
+        &[],
+        "commit delete file1",
+    );
+
+    fx.run_ok(&["switch", "side"], &[], "switch side");
+    fs::write(fx.root.join("file1"), b"theirs-file1\n").expect("write theirs file1");
+    fx.run_ok(&["add", "file1"], &[], "add theirs file1");
+    fx.run_ok(
+        &["commit", "--no-verify", "-m", "modify file1"],
+        &[],
+        "commit modify file1",
+    );
+
+    fx.run_ok(&["switch", "main"], &[], "switch main");
+    let merge = fx.run(&["merge", "side"], &[]);
+    assert!(!merge.status.success(), "expected DU merge conflict");
+    assert!(
+        fx.root.join("file1").exists(),
+        "DU fixture must leave conflicted file1 in worktree"
+    );
+    fx
+}
+
+fn wc11a_two_commit_fixture() -> (Wc11aFixture, String, String) {
+    let repo = tempdir().expect("wc11a two-commit repo");
+    let home = tempdir().expect("wc11a two-commit home");
+    let fx = Wc11aFixture {
+        root: repo.path().to_path_buf(),
+        home: home.path().to_path_buf(),
+        _repo: repo,
+        _home: home,
+    };
+    fx.run_ok(&["init"], &[], "init");
+    fx.run_ok(&["config", "user.name", "Test User"], &[], "set user.name");
+    fx.run_ok(
+        &["config", "user.email", "test@example.com"],
+        &[],
+        "set user.email",
+    );
+    fs::write(fx.root.join("keep.txt"), b"v1\n").expect("write v1");
+    fx.run_ok(&["add", "keep.txt"], &[], "add v1");
+    fx.run_ok(&["commit", "--no-verify", "-m", "c1"], &[], "commit c1");
+    let c1 = fx
+        .run_ok(&["rev-parse", "HEAD"], &[], "rev-parse c1")
+        .trim()
+        .to_string();
+
+    fs::write(fx.root.join("keep.txt"), b"v2\n").expect("write v2");
+    fx.run_ok(&["add", "keep.txt"], &[], "add v2");
+    fx.run_ok(&["commit", "--no-verify", "-m", "c2"], &[], "commit c2");
+    let c2 = fx
+        .run_ok(&["rev-parse", "HEAD"], &[], "rev-parse c2")
+        .trim()
+        .to_string();
+    (fx, c1, c2)
+}
+
+#[test]
+fn reset_hard_io_failure_rolls_back_index_ref_and_worktree() {
+    use libra::internal::worktree_io::recovery::RecoveryOutcomeKind;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+
+    // Pre-commit crash stages: must roll back to pre-reset HEAD/index/worktree
+    // and converge outer_op_id so `op doctor` has no `unfinished-journal`.
+    for stage in ["intent", "backed_up", "installed", "before_txn_commit"] {
+        let fx = wc11a_du_conflict_fixture();
+        let before_head = fx
+            .run_ok(&["rev-parse", "HEAD"], &[], "head before")
+            .trim()
+            .to_string();
+        let before_file1 = fs::read(fx.root.join("file1")).expect("read file1 before");
+        let before_unmerged = fx.run_ok(&["ls-files", "--unmerged"], &[], "unmerged before");
+        assert!(!before_unmerged.is_empty());
+
+        let crash = fx.run(
+            &["reset", "--hard"],
+            &[("LIBRA_TEST_RESET_FAILPOINT", stage)],
+        );
+        assert_eq!(
+            crash.status.code(),
+            Some(137),
+            "stage {stage}: expected simulated kill exit 137, stderr={}",
+            String::from_utf8_lossy(&crash.stderr)
+        );
+        let uuid = fx.latest_recovery_uuid();
+
+        // ScopeLease lock-held secondary check: concurrent write command must
+        // fail closed with LBR-CONFLICT-002 while recovery is incomplete.
+        let blocked = fx.run(&["add", "keep.txt"], &[]);
+        assert_eq!(
+            blocked.status.code(),
+            Some(128),
+            "stage {stage}: expected blocked write exit 128, stderr={}",
+            String::from_utf8_lossy(&blocked.stderr)
+        );
+        let (_, report) = parse_cli_error_stderr(&blocked.stderr);
+        assert_eq!(
+            report.error_code, "LBR-CONFLICT-002",
+            "stage {stage}: expected LBR-CONFLICT-002 from ScopeLease check"
+        );
+
+        let scope = fx.pinned_scope();
+        let rec = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .unwrap_or_else(|e| panic!("recover after {stage} failed: {e}"));
+        assert_eq!(
+            rec.outcome,
+            RecoveryOutcomeKind::RolledBack,
+            "stage {stage}"
+        );
+        assert_eq!(
+            fx.run_ok(&["rev-parse", "HEAD"], &[], "head after").trim(),
+            before_head,
+            "stage {stage}: HEAD must be preserved"
+        );
+        assert_eq!(
+            fs::read(fx.root.join("file1")).expect("file1 restored"),
+            before_file1,
+            "stage {stage}: conflicted file1 must be restored"
+        );
+        assert_eq!(
+            fx.run_ok(&["ls-files", "--unmerged"], &[], "unmerged after"),
+            before_unmerged,
+            "stage {stage}: unmerged index stages must be restored"
+        );
+
+        let doctor = fx.run_ok(&["op", "doctor"], &[], "op doctor after rollback recovery");
+        assert!(
+            !doctor.contains("unfinished-journal"),
+            "stage {stage}: op doctor must not report unfinished-journal, got:\n{doctor}"
+        );
+    }
+
+    // Post-commit crash stages: authoritative journal receipt proves commit,
+    // so reopen must converge to Committed and clear conflicted file/stages.
+    for stage in ["after_txn_commit", "committed"] {
+        let fx = wc11a_du_conflict_fixture();
+        let before_head = fx
+            .run_ok(&["rev-parse", "HEAD"], &[], "head before")
+            .trim()
+            .to_string();
+
+        let crash = fx.run(
+            &["reset", "--hard"],
+            &[("LIBRA_TEST_RESET_FAILPOINT", stage)],
+        );
+        assert_eq!(
+            crash.status.code(),
+            Some(137),
+            "stage {stage}: expected simulated kill exit 137"
+        );
+        let uuid = fx.latest_recovery_uuid();
+
+        if stage == "after_txn_commit" {
+            let blocked = fx.run(&["add", "keep.txt"], &[]);
+            assert_eq!(blocked.status.code(), Some(128));
+            let (_, report) = parse_cli_error_stderr(&blocked.stderr);
+            assert_eq!(report.error_code, "LBR-CONFLICT-002");
+        }
+
+        let scope = fx.pinned_scope();
+        let rec = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .unwrap_or_else(|e| panic!("recover after {stage} failed: {e}"));
+        assert_eq!(rec.outcome, RecoveryOutcomeKind::Committed, "stage {stage}");
+        assert_eq!(
+            fx.run_ok(&["rev-parse", "HEAD"], &[], "head after").trim(),
+            before_head
+        );
+        assert!(
+            !fx.root.join("file1").exists(),
+            "stage {stage}: file1 cleared"
+        );
+        assert!(
+            fx.run_ok(&["ls-files", "--unmerged"], &[], "unmerged after")
+                .is_empty(),
+            "stage {stage}: unmerged stages cleared"
+        );
+
+        let doctor = fx.run_ok(&["op", "doctor"], &[], "op doctor after commit recovery");
+        assert!(
+            !doctor.contains("unfinished-journal"),
+            "stage {stage}: op doctor must not report unfinished-journal, got:\n{doctor}"
+        );
+    }
+
+    // Crash/reopen idempotency on `rolled_back` phase: once rolled back,
+    // re-running recovery is idempotent and preserves backups.
+    {
+        let fx = wc11a_du_conflict_fixture();
+        let crash = fx.run(
+            &["reset", "--hard"],
+            &[("LIBRA_TEST_RESET_FAILPOINT", "before_txn_commit")],
+        );
+        assert_eq!(crash.status.code(), Some(137));
+        let uuid = fx.latest_recovery_uuid();
+        let scope = fx.pinned_scope();
+        let first = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .expect("first rollback recovery");
+        assert_eq!(first.outcome, RecoveryOutcomeKind::RolledBack);
+        let second = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .expect("second idempotent recovery");
+        assert_eq!(second.outcome, RecoveryOutcomeKind::RolledBack);
+        assert!(
+            !fx.backup_files(&uuid).is_empty(),
+            "backups must remain preserved"
+        );
+    }
+}
+
+#[test]
+fn reset_hard_concurrent_edit_and_kill_recovery() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+
+    // AC1 & AC2 (in-place concurrent edit): fail closed, preserve concurrent
+    // write at original path AND original bytes in quarantined backup.
+    {
+        let fx = wc11a_du_conflict_fixture();
+        let orig_bytes = fs::read(fx.root.join("file1")).expect("orig file1");
+        let before_head = fx.run_ok(&["rev-parse", "HEAD"], &[], "head before");
+        let before_unmerged = fx.run_ok(&["ls-files", "--unmerged"], &[], "unmerged before");
+
+        let out = fx.run(
+            &["reset", "--hard"],
+            &[("LIBRA_TEST_RESET_FAILPOINT", "concurrent_edit")],
+        );
+        assert_eq!(out.status.code(), Some(128));
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-CONFLICT-002");
+        assert!(
+            stderr.contains("file1"),
+            "stderr must name conflicted path: {stderr}"
+        );
+        assert!(
+            stderr.contains("backups"),
+            "stderr must report backup location: {stderr}"
+        );
+
+        assert_eq!(
+            fs::read(fx.root.join("file1")).expect("concurrent bytes preserved"),
+            b"concurrent-in-place-edit\n"
+        );
+        let uuid = fx.latest_recovery_uuid();
+        let backups = fx.backup_files(&uuid);
+        assert!(
+            backups
+                .iter()
+                .any(|p| fs::read(p).ok().as_deref() == Some(orig_bytes.as_slice())),
+            "AC2: quarantined backup must preserve original file1 bytes, got {backups:?}"
+        );
+        assert_eq!(
+            fx.run_ok(&["rev-parse", "HEAD"], &[], "head unchanged"),
+            before_head
+        );
+        assert_eq!(
+            fx.run_ok(&["ls-files", "--unmerged"], &[], "index unchanged"),
+            before_unmerged
+        );
+    }
+
+    // AC2 (delete + recreate at path): fail closed, preserve recreated file at
+    // original path AND original bytes in quarantined backup.
+    {
+        let fx = wc11a_du_conflict_fixture();
+        let orig_bytes = fs::read(fx.root.join("file1")).expect("orig file1");
+        let before_head = fx.run_ok(&["rev-parse", "HEAD"], &[], "head before");
+        let before_unmerged = fx.run_ok(&["ls-files", "--unmerged"], &[], "unmerged before");
+
+        let out = fx.run(
+            &["reset", "--hard"],
+            &[("LIBRA_TEST_RESET_FAILPOINT", "path_recreate")],
+        );
+        assert_eq!(out.status.code(), Some(128));
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-CONFLICT-002");
+        assert!(
+            stderr.contains("file1"),
+            "stderr must name conflicted path: {stderr}"
+        );
+        assert!(
+            stderr.contains("backups"),
+            "stderr must report backup location: {stderr}"
+        );
+
+        assert_eq!(
+            fs::read(fx.root.join("file1")).expect("recreated bytes preserved"),
+            b"recreated-path-content\n"
+        );
+        let uuid = fx.latest_recovery_uuid();
+        let backups = fx.backup_files(&uuid);
+        assert!(
+            backups
+                .iter()
+                .any(|p| fs::read(p).ok().as_deref() == Some(orig_bytes.as_slice())),
+            "AC2: quarantined backup must preserve original file1 bytes, got {backups:?}"
+        );
+        assert_eq!(
+            fx.run_ok(&["rev-parse", "HEAD"], &[], "head unchanged"),
+            before_head
+        );
+        assert_eq!(
+            fx.run_ok(&["ls-files", "--unmerged"], &[], "index unchanged"),
+            before_unmerged
+        );
+    }
+
+    // AC5: backups survive commit & reopen and are deleted ONLY after explicit
+    // per-UUID, per-path confirmation.
+    {
+        let fx = wc11a_du_conflict_fixture();
+        fx.run_ok(&["reset", "--hard"], &[], "clean reset --hard");
+        assert!(!fx.root.join("file1").exists());
+        let uuid = fx.latest_recovery_uuid();
+        let before_confirm = fx.backup_files(&uuid);
+        assert!(
+            before_confirm.len() >= 2,
+            "AC5: expected index + file1 backups preserved, got {before_confirm:?}"
+        );
+
+        let scope = fx.pinned_scope();
+        let _ = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .expect("idempotent reopen preserves backups");
+        assert_eq!(
+            fx.backup_files(&uuid),
+            before_confirm,
+            "AC5: reopen must not delete unconfirmed backups"
+        );
+
+        let removed = runtime
+            .block_on(libra::command::reset::confirm_reset_hard_backup(
+                &scope, &uuid, "file1",
+            ))
+            .expect("explicit per-path confirm removes file1 backup");
+        assert!(!removed.exists());
+        let after_confirm = fx.backup_files(&uuid);
+        assert_eq!(
+            after_confirm.len(),
+            before_confirm.len() - 1,
+            "AC5: only confirmed path backup should be removed"
+        );
+    }
+}
+
+#[test]
+fn reset_hard_installed_edit_and_commit_marker_recovery() {
+    use libra::internal::worktree_io::recovery::RecoveryOutcomeKind;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+
+    // AC3: `reset --hard HEAD` (target == old_oid) before_txn_commit vs after_txn_commit.
+    {
+        let fx = wc11a_du_conflict_fixture();
+        let orig_file1 = fs::read(fx.root.join("file1")).expect("orig file1");
+        let crash = fx.run(
+            &["reset", "--hard", "HEAD"],
+            &[("LIBRA_TEST_RESET_FAILPOINT", "before_txn_commit")],
+        );
+        assert_eq!(crash.status.code(), Some(137));
+        let uuid = fx.latest_recovery_uuid();
+        let scope = fx.pinned_scope();
+        let rec = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .expect("AC3(i) recover before_txn_commit");
+        assert_eq!(rec.outcome, RecoveryOutcomeKind::RolledBack);
+        assert_eq!(
+            fs::read(fx.root.join("file1")).expect("file1 restored"),
+            orig_file1
+        );
+        assert!(
+            !fx.run_ok(&["ls-files", "--unmerged"], &[], "unmerged")
+                .is_empty()
+        );
+        assert!(
+            !fx.backup_files(&uuid).is_empty(),
+            "AC3(i): backups preserved"
+        );
+    }
+    {
+        let fx = wc11a_du_conflict_fixture();
+        let crash = fx.run(
+            &["reset", "--hard", "HEAD"],
+            &[("LIBRA_TEST_RESET_FAILPOINT", "after_txn_commit")],
+        );
+        assert_eq!(crash.status.code(), Some(137));
+        let uuid = fx.latest_recovery_uuid();
+        let scope = fx.pinned_scope();
+        let rec = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .expect("AC3(ii) recover after_txn_commit");
+        assert_eq!(rec.outcome, RecoveryOutcomeKind::Committed);
+        assert!(!fx.root.join("file1").exists());
+        assert!(
+            fx.run_ok(&["ls-files", "--unmerged"], &[], "unmerged")
+                .is_empty()
+        );
+        assert!(
+            !fx.backup_files(&uuid).is_empty(),
+            "AC3(ii): backups preserved"
+        );
+    }
+
+    // AC6: old open FD continues writing to quarantined inode after final comparison.
+    {
+        let (fx, _c1, _c2) = wc11a_two_commit_fixture();
+        fs::write(fx.root.join("keep.txt"), b"dirty-before-reset\n").expect("dirty keep.txt");
+        fx.run_ok(
+            &["reset", "--hard", "HEAD"],
+            &[("LIBRA_TEST_RESET_FAILPOINT", "fd_post_write")],
+            "reset --hard HEAD with fd_post_write",
+        );
+        assert_eq!(
+            fs::read(fx.root.join("keep.txt")).expect("current keep.txt"),
+            b"v2\n",
+            "AC6: installed worktree content must be preserved"
+        );
+        let uuid = fx.latest_recovery_uuid();
+        let backups = fx.backup_files(&uuid);
+        let has_fd_write = backups.iter().any(|p| {
+            fs::read_to_string(p)
+                .ok()
+                .is_some_and(|s| s.contains("late-fd-write-after-compare"))
+        });
+        assert!(
+            has_fd_write,
+            "AC6: quarantined backup must preserve late write from old FD, backups={backups:?}"
+        );
+    }
+
+    // AC7: atomic single-transaction ref CAS + journal + reflog rollback on
+    // branch and detached HEAD for stale_ref, journal_write_fail, reflog_write_fail.
+    for detached in [false, true] {
+        for failpoint in ["stale_ref", "journal_write_fail", "reflog_write_fail"] {
+            let (fx, _c1, c2) = wc11a_two_commit_fixture();
+            if detached {
+                fx.run_ok(&["checkout", "--detach", &c2], &[], "detach HEAD");
+            }
+            let before_head = fx.run_ok(&["rev-parse", "HEAD"], &[], "head before");
+            let before_reflog = fx.run_ok(&["reflog", "show", "HEAD"], &[], "reflog before");
+
+            let out = fx.run(
+                &["reset", "--hard", "HEAD~1"],
+                &[("LIBRA_TEST_RESET_FAILPOINT", failpoint)],
+            );
+            assert!(
+                !out.status.success(),
+                "AC7 detached={detached} failpoint={failpoint}: expected failure"
+            );
+            assert_eq!(
+                fx.run_ok(&["rev-parse", "HEAD"], &[], "head unchanged"),
+                before_head,
+                "AC7 detached={detached} failpoint={failpoint}: HEAD must stay unchanged"
+            );
+            assert_eq!(
+                fx.run_ok(&["reflog", "show", "HEAD"], &[], "reflog unchanged"),
+                before_reflog,
+                "AC7 detached={detached} failpoint={failpoint}: reflog must stay unchanged"
+            );
+            let uuid = fx.latest_recovery_uuid();
+            let scope = fx.pinned_scope();
+            let receipt = runtime
+                .block_on(
+                    libra::internal::worktree_io::recovery::check_commit_journal_receipt(
+                        &scope, &uuid,
+                    ),
+                )
+                .expect("query journal receipt");
+            assert!(
+                receipt.is_none(),
+                "AC7 detached={detached} failpoint={failpoint}: journal receipt must NOT be committed"
+            );
+            assert_eq!(
+                fs::read(fx.root.join("keep.txt")).expect("worktree rolled back"),
+                b"v2\n",
+                "AC7 detached={detached} failpoint={failpoint}: worktree must roll back"
+            );
+        }
+    }
+
+    // AC8: after commit receipt lands (`after_txn_commit`), ref is moved
+    // externally -> reopen must report LBR-CONFLICT-002 (exit 128), keep
+    // external ref, and keep backups.
+    {
+        let (fx, c1, c2) = wc11a_two_commit_fixture();
+        let crash = fx.run(
+            &["reset", "--hard", "HEAD~1"],
+            &[("LIBRA_TEST_RESET_FAILPOINT", "after_txn_commit")],
+        );
+        assert_eq!(crash.status.code(), Some(137));
+        let uuid = fx.latest_recovery_uuid();
+        assert_eq!(
+            fx.run_ok(&["rev-parse", "main"], &[], "main committed to c1")
+                .trim(),
+            c1
+        );
+
+        // Externally move `main` back to `c2` using the test bypass seam.
+        fx.run_ok(
+            &["update-ref", "refs/heads/main", &c2],
+            &[("LIBRA_TEST_RESET_BYPASS_RECOVERY_GUARD", "1")],
+            "external ref move to c2",
+        );
+
+        let scope = fx.pinned_scope();
+        let err = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .expect_err("AC8: external ref conflict must fail recovery");
+        assert_eq!(
+            err.stable_code(),
+            libra::utils::error::StableErrorCode::ConflictOperationBlocked,
+            "AC8: expected LBR-CONFLICT-002, got {err:?}"
+        );
+        assert_eq!(err.exit_code(), 128, "AC8: expected exit code 128");
+        assert_eq!(
+            fx.run_ok(&["rev-parse", "main"], &[], "external ref kept")
+                .trim(),
+            c2,
+            "AC8: external ref must NOT be overwritten or rolled back"
+        );
+        assert!(
+            !fx.backup_files(&uuid).is_empty(),
+            "AC8: backups must remain preserved"
+        );
+    }
 }

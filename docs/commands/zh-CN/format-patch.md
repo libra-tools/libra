@@ -56,6 +56,7 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `format.commitListFormat`（配置） | | 封面信列表默认格式（语法同 `--commit-list-format`，含 `log:`/原子）；命令行选项优先，且与命令行不同，配置本身不隐含封面信；`full` 按无效格式串拒绝 | — |
 | `format.thread`（配置） | | `true`/`shallow`（不区分大小写）为浅线程，`deep` 为深线程，`false`/空值关闭；本地层覆盖全局层，同层后写者生效；命令行 flag 覆盖配置，且 `--thread`/`--thread=<style>`/`--no-thread` 以最后者为准 | — |
 | `format.headers`（配置） | | 多值附加邮件头，按 Git 顺序（`system` → `global` → `local`，同层保留写入顺序）读取并插入每封补丁与封面信。多个 `To:`/`Cc:` 折叠为逗号结尾加 4 空格续行；尾随换行不产生空行。与 Git 的有意差异：移除 CR/LF 及其它控制字符（同时保留普通空格含连续空格）以防头注入 | — |
+| `format.numbered`（配置） | | 默认主题编号模式（`true`、`false`、`auto` 及 Git 布尔别名）。按 Git 顺序（`system` → `global` → `local`，同层保留写入顺序）逐条处理全部配置值：`auto` 仅启用自动编号、不清除此前由 `true` 置位的编号；布尔值设置显式编号，为假时同时关闭自动编号（含封面信编号）。非法值即使给出 `-n`/`-N` 仍以 `LBR-CLI-003` 拒绝；命令行 `-n`/`-N` 覆盖合法配置，`-k` 复位仅由配置置位的编号而不冲突 | `auto` |
 | `--in-reply-to <MESSAGE_ID>` | | 让第一封邮件回复给定 Message-ID | 无 |
 | `--to <ADDRESS>` | | 添加 `To:` header（可重复；多个地址像 git 一样折叠）。放在 MIME headers 之后，应用于每个 patch 和 cover letter | 无 |
 | `--cc <ADDRESS>` | | 添加 `Cc:` header（可重复；与 `format.headers` / `--add-header` 的 `Cc:` 像 git 一样合并折叠） | 无 |

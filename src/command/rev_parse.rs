@@ -142,6 +142,11 @@ pub struct RevParseArgs {
     #[clap(long = "absolute-git-dir", conflicts_with_all = ["short", "abbrev_ref", "show_toplevel", "spec", "git_dir"])]
     pub absolute_git_dir: bool,
 
+    /// Print the path to `<path>` inside the `.libra` directory (whitelisted to
+    /// `objects`, `hooks`, and `index`).
+    #[clap(long = "git-path", value_name = "PATH", conflicts_with = "spec")]
+    pub git_path: Option<String>,
+
     /// Print the path relative from the current directory to the repository root.
     #[clap(long = "show-cdup", conflicts_with_all = ["short", "abbrev_ref", "show_toplevel", "spec"])]
     pub show_cdup: bool,
@@ -171,8 +176,9 @@ pub struct RevParseArgs {
     pub no_revs: bool,
 
     /// Revisions / arguments to parse (everything BEFORE a `--` separator).
-    /// Defaults to HEAD when omitted. Multiple arguments are each resolved (and,
-    /// with the output-filter flags above, classified as flag / rev / path).
+    /// When omitted (with no query mode or `--default`), nothing is printed.
+    /// Multiple arguments are each resolved (and, with the output-filter flags
+    /// above, classified as flag / rev / path).
     /// `allow_hyphen_values` lets unknown `-`-prefixed arguments (e.g. `-x`) be
     /// captured for classification, like `git rev-parse`. (Defined options must
     /// precede the SPECs.)
@@ -302,8 +308,10 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
     //   * PER-REVISION modes (`--abbrev-ref`, `--symbolic`, `--symbolic-full-name`,
     //     and plain resolve) resolve each revision and echo the `--` and paths.
     let is_query_mode = args.show_toplevel
+        || args.show_object_format.is_some()
         || args.git_dir
         || args.absolute_git_dir
+        || args.git_path.is_some()
         || args.is_inside_work_tree
         || args.is_inside_git_dir
         || args.is_bare_repository
@@ -312,20 +320,17 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
         || args.show_cdup;
     let single_revision = (args.verify || args.short.is_some()) && !is_query_mode;
 
-    // Resolve one revision per pre-`--` SPEC. Defaulting rules (matching Git):
-    //   * a query mode runs exactly once with a placeholder it ignores;
+    // Resolve one revision per pre-`--` SPEC:
+    //   * a query mode runs once with a placeholder it ignores;
     //   * explicit `--default <arg>` supplies the revision whenever there are no
     //     revision args before the separator — even when paths follow a `--`;
-    //   * the implicit HEAD default applies only when there is no SPEC and no `--`
-    //     at all (`rev-parse` alone).
+    //   * with no SPEC, no query mode, and no `--default`, nothing is resolved.
     let specs: Vec<String> = if is_query_mode {
         vec!["HEAD".to_string()]
     } else if !rev_specs.is_empty() {
         rev_specs
     } else if let Some(default) = &args.default {
         vec![default.clone()]
-    } else if !saw_dashdash {
-        vec!["HEAD".to_string()]
     } else {
         Vec::new()
     };
@@ -670,6 +675,15 @@ async fn resolve_rev_parse(spec: &str, args: &RevParseArgs) -> CliResult<RevPars
         });
     }
 
+    if let Some(raw_path) = &args.git_path {
+        let value = resolve_git_path(raw_path)?;
+        return Ok(RevParseOutput {
+            mode: "git_path",
+            input: Some(raw_path.clone()),
+            value,
+        });
+    }
+
     if args.show_prefix {
         let storage = util::try_get_storage_path(None).map_err(map_repo_path_error)?;
         let cwd = util::cur_dir();
@@ -706,8 +720,8 @@ async fn resolve_rev_parse(spec: &str, args: &RevParseArgs) -> CliResult<RevPars
         });
     }
 
-    // The revision to resolve is supplied by the caller (one per positional SPEC,
-    // defaulting to HEAD / `--default`).
+    // The revision to resolve is supplied by the caller (one per positional SPEC
+    // or `--default`).
     if args.abbrev_ref {
         let value = resolve_abbrev_ref(spec).await?;
         return Ok(RevParseOutput {
@@ -1068,6 +1082,84 @@ async fn resolve_show_toplevel_path() -> CliResult<PathBuf> {
             .ok_or_else(CliError::repo_not_found);
     }
     Ok(workdir)
+}
+
+/// Resolve `rev-parse --git-path <path>` according to ADR-I1053-01:
+/// 1. Reject raw inputs starting with `/` or containing `\` before normalization.
+/// 2. Split on `/`, ignore empty and `.` components, reject any `..` component
+///    or empty normalized path.
+/// 3. Whitelist the first component to `objects` (shared storage), `hooks`
+///    (shared storage), or exact `index` (current worktree gitdir).
+/// 4. Compute the path relative to canonicalized cwd without creating or
+///    probing the target file.
+fn resolve_git_path(raw_path: &str) -> CliResult<String> {
+    if raw_path.starts_with('/') {
+        return Err(CliError::command_usage(format!(
+            "invalid --git-path '{raw_path}': absolute paths are not allowed"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if raw_path.contains('\\') {
+        return Err(CliError::command_usage(format!(
+            "invalid --git-path '{raw_path}': backslashes are not allowed"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+
+    let mut components = Vec::new();
+    for segment in raw_path.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(CliError::command_usage(format!(
+                "invalid --git-path '{raw_path}': '..' components are not allowed"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        components.push(segment);
+    }
+
+    let Some(&first) = components.first() else {
+        return Err(CliError::command_usage(format!(
+            "invalid --git-path '{raw_path}': path must not be empty"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    };
+
+    let base_dir = match first {
+        "objects" => {
+            let objects_dir = crate::utils::path::try_objects().map_err(map_repo_path_error)?;
+            objects_dir
+                .parent()
+                .map(PathBuf::from)
+                .ok_or_else(CliError::repo_not_found)?
+        }
+        "hooks" => util::try_get_storage_path(None).map_err(map_repo_path_error)?,
+        "index" if components.len() == 1 => {
+            let index_path = crate::utils::path::try_index().map_err(map_repo_path_error)?;
+            index_path
+                .parent()
+                .map(PathBuf::from)
+                .ok_or_else(CliError::repo_not_found)?
+        }
+        _ => {
+            return Err(CliError::command_usage(format!(
+                "unsupported --git-path '{raw_path}': only objects, hooks, and index are supported"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+    };
+
+    let base_canon = fs::canonicalize(&base_dir).unwrap_or(base_dir);
+    let cwd_raw = util::cur_dir();
+    let cwd_canon = fs::canonicalize(&cwd_raw).unwrap_or(cwd_raw);
+    let mut target = base_canon;
+    for component in &components {
+        target.push(component);
+    }
+    let relative = util::to_relative(&target, &cwd_canon);
+    Ok(util::path_to_string(&relative))
 }
 
 fn map_repo_path_error(err: std::io::Error) -> CliError {

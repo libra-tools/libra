@@ -7,8 +7,9 @@
 ## 对比 Git 与兼容性
 
 - 兼容级别：`partial`。
-- 已支持：无参数或 `--index-file <path>` 把 index 写成嵌套 tree（保留 mode 与 hash kind），`--json`/`--machine`。空 index → 规范空 tree。写入前校验 stage-0 index 条目中的 blob/tree 对象存在且类型匹配，缺失/错类型 fail-closed 为 `LBR-REPO-002`；gitlink 不校验。`--missing-ok`（PD-05）仅跳过 blob 存在性校验（对齐 Git）：错类型、不可读对象与缺失子树仍 fail-closed；该逃逸阀不进入 `commit`/`merge`/`cherry-pick` 路径。
-- 未公开：Git 的 `--prefix=<prefix>`（延后）。
+- 已支持：无参数、`--index-file <path>`、`--missing-ok`、`--prefix=<prefix>` 把 index 写成嵌套 tree（保留 mode 与 hash kind），`--json`/`--machine`。空 index → 规范空 tree。写入前校验 stage-0 index 条目中的 blob/tree 对象存在且类型匹配，缺失/错类型 fail-closed 为 `LBR-REPO-002`；gitlink 不校验。`--missing-ok`（PD-05）仅跳过 blob 存在性校验（对齐 Git）：错类型、不可读对象与缺失子树仍 fail-closed；该逃逸阀不进入 `commit`/`merge`/`cherry-pick` 路径。`--prefix=<prefix>`（I1056-01）在带前缀入口先检查未合并条目（stage 1–3，`LBR-CONFLICT-001`/128 且不写树），随后调用既有 `write_tree_from_index_with` 校验并写出全部树，再经 `load_object_raw` 逐级下钻子树（只含 intent-to-add 的前缀写出规范空树；缺失前缀以 `LBR-REPO-003`/128 失败并保留已写出的根树与子树）。
+
+With a prefix, write-tree validates the whole index and writes all of its trees, then prints the object ID of the subtree at that directory; a missing prefix fails with exit code 128.
 
 ## 设计方案
 
@@ -25,6 +26,7 @@
 ## 实现历史
 
 - 2026-06-30（GGT-05，`grit-gap.md` 阶段 2）：新建 `internal/tree_plumbing.rs`（单一 index↔tree 实现，修正中间空目录 bug）；公开 `write-tree`/`read-tree`；cherry-pick/merge 委托共享 helper。
+- 2026-12-01（I1056-01 / #1056）：在 `src/command/write_tree.rs` 新增 `--prefix=<prefix>`（不修改 `src/internal/tree_plumbing.rs`），支持带前缀未合并拒绝（`LBR-CONFLICT-001`）、前缀规范化与分量边界匹配、`load_object_raw` 逐级下钻（绕过 `refs/replace`）、纯 intent-to-add 空树输出与缺失前缀 `LBR-REPO-003`（保留整索引写树副作用）。
 
 ## 当前状态
 
@@ -36,7 +38,7 @@
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 兼容差异项 | `--prefix` | 延后；按需补齐（`--missing-ok` 已随 PD-05 落地）。 |
+| ✅ 已实现 | `--prefix` | 已随 I1056-01 落地（`--missing-ok` 已随 PD-05 落地）。 |
 | 去重收口 | `rebase.rs`/`stash.rs` 树构造、`ai/history.rs::write_tree` 未并入 tree_plumbing | rebase items-based 可后续委托 `write_tree_from_leaves`；stash 为 FS 遍历、history 为不同 API，记为后续/有意独立。 |
 
 ## 维护要求

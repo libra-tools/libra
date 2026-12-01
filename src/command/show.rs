@@ -449,7 +449,7 @@ fn color_enabled_for_output(output: &OutputConfig) -> bool {
 
 async fn show_target_uses_commit_display(args: &ShowArgs) -> CliResult<bool> {
     let object_ref = args.object.as_deref().unwrap_or("HEAD");
-    if object_ref.contains(':') {
+    if util::split_tree_path_spec(object_ref).is_some() {
         return Ok(false);
     }
 
@@ -535,9 +535,8 @@ async fn render_show_human(args: &ShowArgs, color_enabled: bool) -> CliResult<St
 
     // Handle `<revision>:<path>` lookups before generic revision resolution.
     // (Skip `:...` specs — index paths and `:/<regex>` have no revision part.)
-    if let Some((rev, path)) = object_ref
-        .split_once(':')
-        .filter(|(rev, _)| !rev.is_empty())
+    if let Some((rev, path)) =
+        util::split_tree_path_spec(object_ref).filter(|(rev, _)| !rev.is_empty())
     {
         return show_commit_file(rev, path).await;
     }
@@ -597,9 +596,8 @@ async fn validate_show_quiet(args: &ShowArgs) -> CliResult<Option<ObjectHash>> {
         return Ok(None);
     }
 
-    if let Some((rev, path)) = object_ref
-        .split_once(':')
-        .filter(|(rev, _)| !rev.is_empty())
+    if let Some((rev, path)) =
+        util::split_tree_path_spec(object_ref).filter(|(rev, _)| !rev.is_empty())
     {
         validate_commit_file(rev, path).await?;
         return Ok(None);
@@ -1583,9 +1581,8 @@ async fn run_show(args: &ShowArgs) -> CliResult<ShowOutput> {
         return collect_object_output(&hash, &paths, path_specs.as_ref(), args).await;
     }
 
-    if let Some((rev, path)) = object_ref
-        .split_once(':')
-        .filter(|(rev, _)| !rev.is_empty())
+    if let Some((rev, path)) =
+        util::split_tree_path_spec(object_ref).filter(|(rev, _)| !rev.is_empty())
     {
         return collect_commit_file_output(rev, path).await;
     }

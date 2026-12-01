@@ -3354,6 +3354,36 @@ async fn resolve_message_search_typed(
     Err(invalid_reference(display_name))
 }
 
+/// Split `<tree-ish>:<path>` on the first `:` at bracket depth 0, following Git's
+/// `object-name.c` bracket-depth rule (`^{` and `@{` increment depth; `}` decrements
+/// depth when depth > 0; bare `{` does not affect depth; leading `:/` returns `None`).
+pub fn split_tree_path_spec(name: &str) -> Option<(&str, &str)> {
+    if name.starts_with(":/") {
+        return None;
+    }
+    let bytes = name.as_bytes();
+    let mut bracket_depth: usize = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'^' | b'@' if bytes.get(i + 1) == Some(&b'{') => {
+                bracket_depth += 1;
+                i += 2;
+                continue;
+            }
+            b'}' if bracket_depth > 0 => {
+                bracket_depth -= 1;
+            }
+            b':' if bracket_depth == 0 => {
+                return Some((&name[..i], &name[i + 1..]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Resolve one strict Git object specification to its concrete object id.
 ///
 /// Supported forms include refs, unique object-id prefixes, `@`, numeric reflog
@@ -3371,7 +3401,7 @@ pub async fn resolve_object_spec_typed(name: &str) -> Result<ObjectHash, CommitB
     if name.starts_with(":/") {
         return resolve_revision_expression_typed(name).await;
     }
-    if let Some((revision, tree_path)) = name.split_once(':') {
+    if let Some((revision, tree_path)) = split_tree_path_spec(name) {
         if revision.is_empty() {
             return Err(invalid_reference(name));
         }
@@ -4555,6 +4585,42 @@ pub fn is_valid_refname(refname: &str) -> bool {
 #[cfg(test)]
 mod test {
     use std::{env, fs, path::PathBuf};
+
+    #[test]
+    fn issue1055_split_nested() {
+        assert_eq!(
+            super::split_tree_path_spec("HEAD^{/foo}^{/bar:}:hello"),
+            Some(("HEAD^{/foo}^{/bar:}", "hello"))
+        );
+        assert_eq!(super::split_tree_path_spec(":p"), Some(("", "p")));
+    }
+
+    #[test]
+    fn issue1055_split_colon_slash() {
+        assert_eq!(super::split_tree_path_spec(":/testing:"), None);
+    }
+
+    #[test]
+    fn issue1055_split_bare_brace() {
+        // Bare `{` does not increase bracket depth (AC3).
+        assert_eq!(
+            super::split_tree_path_spec("foo{bar:hello"),
+            Some(("foo{bar", "hello"))
+        );
+        // Bare `}` at bracket depth 0 is ignored without underflow (AC20).
+        assert_eq!(
+            super::split_tree_path_spec("foo}bar:hello"),
+            Some(("foo}bar", "hello"))
+        );
+    }
+
+    #[test]
+    fn issue1055_split_at_brace() {
+        assert_eq!(
+            super::split_tree_path_spec("foo@@{0}:hello"),
+            Some(("foo@@{0}", "hello"))
+        );
+    }
 
     #[test]
     fn pick_describe_candidate_obeys_git_disambiguation() {

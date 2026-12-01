@@ -69,6 +69,8 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | | `--no-progress` | | Do not show a progress meter. Accepted as a no-op: Libra's checkout never renders a progress meter. |
 | | `--no-overlay` | | Do not check out paths in overlay mode (paths missing from the source are still removed). Accepted as a no-op: Libra's checkout is never in overlay mode, matching the Git default. (Git's `--overlay` is not implemented.) |
 | `-p` | `--patch` | | Interactively select hunks to check out (`checkout -p`). Without `<tree-ish>`, restores selected hunks from the index to the worktree only; with `<tree-ish>` (including `HEAD` or another commit), updates both index and worktree. Mutually exclusive with `-b`, `-B`, and `--orphan` (`LBR-CLI-002`). |
+| | `--auto-advance` | | Automatically advance to the next hunk/file after each decision in patch mode (the default). Overrides `--no-auto-advance` (last wins). Accepted without `-p` (Git parity). |
+| | `--no-auto-advance` | | Stay on the current hunk after `y`/`n` in patch mode and enable `>`/`<` file navigation. Overrides `--auto-advance` (last wins). Requires `-p`/`--patch` (`LBR-CLI-002` otherwise). |
 | | `[<tree-ish>] [--] <pathspec>...` | positional | Restore paths with shared pathspec magic. Without `<tree-ish>`, restores the worktree from the index. With `<tree-ish>`, restores both index and worktree from that source. The `--` separator is optional; `--` forces path meaning when the token also names a branch. |
 
 ### Flag examples
@@ -301,7 +303,7 @@ When `libra checkout feature` finds `origin/feature` but no local `feature` bran
 | Track remote branch | `git checkout -t`/`--track <remote>/<branch>` | `libra checkout -b <new> --track <start-point>` (remote start points track by default; explicit `--track` also tracks local branches) | N/A |
 | Structured output | No | `--json` / `--machine` for branch compatibility actions | `--template` |
 
-Remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001` (`-p`/`--patch` and `--[no-]auto-advance`, D15). Use `libra checkout <pathspec>` or `libra restore <pathspec>`.
+Patch mode (`-p`/`--patch`) and its navigation flags (`--auto-advance` / `--no-auto-advance`) are supported; `--no-auto-advance` requires `-p`/`--patch` (`LBR-CLI-002`), while `--auto-advance` is accepted without `-p` (matching Git).
 
 ## Error Handling
 

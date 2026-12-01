@@ -160,8 +160,44 @@ fn test_cache_evict_dry_run_writes_no_objects() {
         "commit base",
     );
 
+    let ops_before = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        super::assert_cli_success(&log_out, "op log before cache evict dry-run");
+        super::parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
     let before = super::count_objects_snapshot(p);
     let out = run_libra_command(&["cache", "evict", "--dry-run"], p);
     super::assert_cli_success(&out, "cache evict --dry-run");
     super::assert_no_objects_written(p, &before, "cache evict --dry-run");
+    let ops_after_dry = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        super::assert_cli_success(&log_out, "op log after cache evict dry-run");
+        super::parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        ops_after_dry, ops_before,
+        "cache evict --dry-run must not record an operation"
+    );
+
+    // Non-preview form still executes its operation boundary.
+    let real = run_libra_command(&["cache", "evict"], p);
+    super::assert_cli_success(&real, "cache evict");
+    let ops_after_real = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        super::assert_cli_success(&log_out, "op log after cache evict");
+        super::parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    assert!(
+        ops_after_real > ops_after_dry,
+        "non-preview cache evict must record an operation ({ops_after_dry} -> {ops_after_real})"
+    );
 }

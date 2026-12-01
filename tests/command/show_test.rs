@@ -2147,3 +2147,295 @@ fn show_issue1043_index_read_failure_io_code() {
         "truncated index read failure must map to LBR-IO-001, got: {err:?}"
     );
 }
+
+// ============================================================================
+// Issue #1055 (I1055-01 & I1055-02): Colons inside `^{/<pattern>}`
+// ============================================================================
+
+fn setup_issue1055_repo() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().expect("create issue1055 repo");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init issue1055 repo");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Issue1055"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "issue1055@example.invalid"], p),
+        "config user.email",
+    );
+
+    fs::create_dir_all(p.join("dir")).expect("create dir");
+    fs::write(p.join("hello"), "hello\n").expect("write hello");
+    fs::write(p.join("dir").join("file"), "nested").expect("write dir/file");
+    fs::write(p.join("a}b"), "brace").expect("write a}b");
+
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add fixture files");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "testing: just a bunch of junk",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], p),
+        "create branch other",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "unique-head-sample",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit head",
+    );
+    repo
+}
+
+// --- I1055-01 CLI regression tests (shared `split_tree_path_spec` via cat-file & rev-parse) ---
+
+#[test]
+fn cat_file_issue1055_colon_path() {
+    let repo = setup_issue1055_repo();
+    let p = repo.path();
+    let got = run_libra_command(&["cat-file", "-p", "other^{/testing:}:hello"], p);
+    assert_cli_success(&got, "cat-file -p other^{/testing:}:hello");
+    let want = run_libra_command(&["cat-file", "-p", "HEAD:hello"], p);
+    assert_cli_success(&want, "cat-file -p HEAD:hello");
+    assert_eq!(got.stdout, want.stdout);
+}
+
+#[test]
+fn cat_file_issue1055_invalid_regex() {
+    let repo = setup_issue1055_repo();
+    let out = run_libra_command(&["cat-file", "-t", "HEAD^{/(:}"], repo.path());
+    assert!(!out.status.success(), "invalid regex in ^{{/}} must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Not a valid object name"),
+        "expected `Not a valid object name` in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn rev_parse_issue1055_brace_path() {
+    let repo = setup_issue1055_repo();
+    let p = repo.path();
+    let got = run_libra_command(&["rev-parse", "HEAD:a}b"], p);
+    assert_cli_success(&got, "rev-parse HEAD:a}b");
+    let want = run_libra_command(&["hash-object", "a}b"], p);
+    assert_cli_success(&want, "hash-object a}b");
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout).trim(),
+        String::from_utf8_lossy(&want.stdout).trim()
+    );
+}
+
+#[test]
+fn rev_parse_issue1055_missing() {
+    let repo = setup_issue1055_repo();
+    let out = run_libra_command(&["rev-parse", "HEAD^{/testing:}:missing"], repo.path());
+    assert!(!out.status.success(), "missing tree path must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("path 'missing' does not exist in"),
+        "expected missing-path diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn rev_parse_issue1055_nomatch() {
+    let repo = setup_issue1055_repo();
+    let out = run_libra_command(&["rev-parse", "HEAD^{/no-such:}"], repo.path());
+    assert!(!out.status.success(), "unmatched message search must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid reference: HEAD^{/no-such:}"),
+        "expected `invalid reference: HEAD^{{/no-such:}}`, got: {stderr}"
+    );
+}
+
+#[test]
+fn rev_parse_issue1055_unclosed() {
+    let repo = setup_issue1055_repo();
+    let out = run_libra_command(&["rev-parse", "HEAD^{/testing:"], repo.path());
+    assert!(!out.status.success(), "unclosed ^{{/}} must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid reference: HEAD^{/testing:"),
+        "expected `invalid reference: HEAD^{{/testing:`, got: {stderr}"
+    );
+}
+
+#[test]
+fn rev_parse_issue1055_negated() {
+    let repo = setup_issue1055_repo();
+    let p = repo.path();
+    let got = run_libra_command(&["rev-parse", "HEAD^{/!-testing:}"], p);
+    assert_cli_success(&got, "rev-parse HEAD^{/!-testing:}");
+    let want = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&want, "rev-parse HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout).trim(),
+        String::from_utf8_lossy(&want.stdout).trim()
+    );
+}
+
+#[test]
+fn rev_parse_issue1055_literal_bang() {
+    let repo = setup_issue1055_repo();
+    let out = run_libra_command(&["rev-parse", "HEAD^{/!!testing:}"], repo.path());
+    assert!(
+        !out.status.success(),
+        "literal `!testing:` must not match any commit"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("not a valid object name"),
+        "expected `not a valid object name`, got: {stderr}"
+    );
+}
+
+// --- I1055-02 show consumer tests (AC1–AC8) ---
+
+#[test]
+fn show_issue1055_colon_path() {
+    let repo = setup_issue1055_repo();
+    let p = repo.path();
+    let got = run_libra_command(&["show", "other^{/testing:}:hello"], p);
+    assert_cli_success(&got, "show other^{/testing:}:hello");
+    let want = run_libra_command(&["show", "HEAD:hello"], p);
+    assert_cli_success(&want, "show HEAD:hello");
+    assert_eq!(got.stdout, want.stdout);
+}
+
+#[test]
+fn show_issue1055_quiet() {
+    let repo = setup_issue1055_repo();
+    let out = run_libra_command(&["show", "--quiet", "HEAD^{/testing:}:hello"], repo.path());
+    assert_cli_success(&out, "show --quiet HEAD^{/testing:}:hello");
+}
+
+#[test]
+fn show_issue1055_json() {
+    let repo = setup_issue1055_repo();
+    let p = repo.path();
+    let oid_out = run_libra_command(&["rev-parse", "HEAD:hello"], p);
+    assert_cli_success(&oid_out, "rev-parse HEAD:hello");
+    let oid = String::from_utf8_lossy(&oid_out.stdout).trim().to_string();
+
+    let out = run_libra_command(&["show", "--json", "HEAD^{/testing:}:hello"], p);
+    assert_cli_success(&out, "show --json HEAD^{/testing:}:hello");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&oid),
+        "expected full blob OID `{oid}` in JSON stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn show_issue1055_commit_pretty() {
+    let repo = setup_issue1055_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "format.pretty", "oneline"], p),
+        "set format.pretty=oneline",
+    );
+    let other_short_out = run_libra_command(&["rev-parse", "--short", "other"], p);
+    assert_cli_success(&other_short_out, "rev-parse --short other");
+    let other_short = String::from_utf8_lossy(&other_short_out.stdout)
+        .trim()
+        .to_string();
+
+    let out = run_libra_command(&["show", "HEAD^{/testing:}"], p);
+    assert_cli_success(&out, "show HEAD^{/testing:} with format.pretty=oneline");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with(&other_short),
+        "expected stdout to start with other short ID `{other_short}`, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn show_issue1055_colon_slash() {
+    let repo = setup_issue1055_repo();
+    let p = repo.path();
+    let head_oid_out = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&head_oid_out, "rev-parse HEAD");
+    let head_oid = String::from_utf8_lossy(&head_oid_out.stdout)
+        .trim()
+        .to_string();
+
+    let out = run_libra_command(&["show", "--json", ":/unique-head"], p);
+    assert_cli_success(&out, "show --json :/unique-head");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&head_oid),
+        "expected HEAD full OID `{head_oid}` in JSON stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn show_issue1055_flat_match() {
+    let repo = setup_issue1055_repo();
+    let p = repo.path();
+    let show_out = run_libra_command(&["show", "HEAD:dir/file"], p);
+    assert_cli_success(&show_out, "show HEAD:dir/file");
+    let cat_out = run_libra_command(&["cat-file", "-p", "HEAD:dir/file"], p);
+    assert_cli_success(&cat_out, "cat-file -p HEAD:dir/file");
+    assert_eq!(show_out.stdout, cat_out.stdout);
+    assert_eq!(show_out.stdout, b"nested");
+}
+
+#[test]
+fn show_issue1055_colon_slash_pretty() {
+    let repo = setup_issue1055_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "format.pretty", "oneline"], p),
+        "set format.pretty=oneline",
+    );
+    let head_short_out = run_libra_command(&["rev-parse", "--short", "HEAD"], p);
+    assert_cli_success(&head_short_out, "rev-parse --short HEAD");
+    let head_short = String::from_utf8_lossy(&head_short_out.stdout)
+        .trim()
+        .to_string();
+
+    let out = run_libra_command(&["show", ":/unique-head"], p);
+    assert_cli_success(&out, "show :/unique-head with format.pretty=oneline");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with(&head_short),
+        "expected stdout to start with HEAD short ID `{head_short}`, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn show_issue1055_index_path_pretty() {
+    let repo = setup_issue1055_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "format.pretty", "oneline"], p),
+        "set format.pretty=oneline",
+    );
+
+    let out = run_libra_command(&["show", ":hello"], p);
+    assert_cli_success(&out, "show :hello with format.pretty=oneline");
+    assert_eq!(out.stdout, b"hello\n");
+}

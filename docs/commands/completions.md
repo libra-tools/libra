@@ -7,7 +7,7 @@ scripts, so shells can tab-complete Libra subcommands and flags.
 ## Synopsis
 
 ```
-libra completions <shell>
+libra completions [--bin-name <NAME>] <shell>
 ```
 
 `<shell>` is one of `bash`, `zsh`, `fish`, `powershell`, or `elvish`.
@@ -29,6 +29,11 @@ including newline-safe `compopt -o filenames` / `compopt -o plusdirs` in bash, `
 `_files -/` in zsh, and `-r -F` / `__fish_complete_directories` in fish; `powershell` and
 `elvish` AOT scripts from `clap_complete` emit subcommands and flags.)
 
+By default, the script registers completions for the `libra` executable. Pass
+`--bin-name <NAME>` (for example `--bin-name lba`) to register a binary alias instead;
+`<NAME>` must be 1..=64 shell-safe ASCII characters (`A-Z`, `a-z`, `0-9`, `_`, `-`) and must
+not start with `-`.
+
 The command reads no repository or configuration state and works outside a repository.
 
 Install by redirecting the script to the location your shell loads completions
@@ -39,6 +44,7 @@ from, or `eval` it into the current shell for a one-off session.
 | Option | Description | Example |
 |--------|-------------|---------|
 | `<shell>` | Target shell: `bash`, `zsh`, `fish`, `powershell`, or `elvish`. | `libra completions zsh` |
+| `--bin-name <NAME>` | Executable name to register in the generated script (1..=64 ASCII letters/digits/`_`/`-`, not starting with `-`; defaults to `libra`). | `libra completions bash --bin-name lba` |
 | `--json` / `--machine` | Structured output: `{ shell, script }`. | `libra --json completions bash` |
 
 ## Exit codes
@@ -46,13 +52,16 @@ from, or `eval` it into the current shell for a one-off session.
 | Code | Meaning |
 |------|---------|
 | `0` | Completion script was written. |
-| `129` | Unknown or missing shell argument (Git-style clap usage error). |
+| `129` | Unknown/missing shell argument or invalid `--bin-name` (Git-style clap usage error). |
 
 ## Examples
 
 ```bash
 # bash: install system-wide
 libra completions bash | sudo tee /etc/bash_completion.d/libra >/dev/null
+
+# bash: generate completion for the `lba` alias
+libra completions bash --bin-name lba > ~/.local/share/bash-completion/completions/lba
 
 # zsh: drop into a directory on $fpath
 libra completions zsh > ~/.zsh/completions/_libra

@@ -27,7 +27,8 @@ pub use history::{
 };
 pub use middleware::{
     ClassificationError, MutationClass, OperationError, OperationFuture, OperationResult,
-    OperationTxn, classify_command, current_operation_id, run_with_operation,
+    OperationTxn, ScopeLease, classify_command, current_operation_id,
+    held_worktree_scope_lease_matches, run_with_operation,
 };
 pub use reconcile::{ReconcileEngine, ReconcileError, ReconcileOutcome, RefConflict};
 pub use restore::{

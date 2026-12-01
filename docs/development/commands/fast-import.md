@@ -27,6 +27,9 @@
 
 - 2026-06-30（GGT-13）：blob/commit/reset/M/D/deleteall 与缓冲 branch refs。
 - 2026-07-14（P1-11）：quoted/inline/C/R/tag/N、Git notes tree translation、atomic branch+tag+note publish、reset deletion、type safety、line/config bounds、真实 Git 与 SHA-256 互操作。
+- 2026-12-01（I1050-01 / #1050）：`commit`/`tag`/`reset` 的 `from` 新增 `resolve_from_objectish` 与纯函数 `narrow_from_peel`，支持窄 `<commit-ish>^0`（完整 `refs/` 或完整十六进制对象 ID 接 `^0`）并复用 `util::resolve_object_spec_typed` 剥层；裸引用名、短哈希与其它修订后缀继续走 `resolve_dataref` 拒绝；`merge`/`M`/`N` 保持同步 `resolve_commitish`/`resolve_dataref`。
+
+A from line may name a full refs/ path or a full object ID followed by ^0.
 
 ## 当前状态
 

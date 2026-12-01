@@ -219,9 +219,15 @@ fn validate_args(args: &LsTreeArgs) -> CliResult<()> {
 
 async fn resolve_treeish_to_tree(treeish: &str, storage: &ClientStorage) -> CliResult<ObjectHash> {
     // `REV:path` resolves REV's root tree and then navigates to the (sub)tree at
-    // `path`, matching `git ls-tree REV:path`. The first `:` is the separator;
-    // an empty path (`REV:`) lists REV's root tree.
-    if let Some((rev, path)) = treeish.split_once(':') {
+    // `path`, matching `git ls-tree REV:path`. Non-`:/` specs use the shared
+    // bracket-depth splitter so colons inside `^{/pattern}` do not split paths;
+    // leading `:/` keeps the baseline `split_once(':')` empty-rev behavior.
+    let split = if treeish.starts_with(":/") {
+        treeish.split_once(':')
+    } else {
+        util::split_tree_path_spec(treeish)
+    };
+    if let Some((rev, path)) = split {
         let root = resolve_plain_treeish_to_tree(rev, storage).await?;
         if path.is_empty() {
             return Ok(root);
@@ -250,6 +256,9 @@ async fn resolve_plain_treeish_to_tree(
                 .with_stable_code(StableErrorCode::IoReadFailed)
             })?;
             return Ok(commit.tree_id);
+        }
+        Err(error @ CommitBaseError::InvalidReference(_)) if treeish.contains("^{/") => {
+            return Err(treeish_resolution_error(treeish, error));
         }
         Err(CommitBaseError::InvalidReference(_)) => {}
         Err(error) => return Err(treeish_resolution_error(treeish, error)),

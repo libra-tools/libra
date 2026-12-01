@@ -5,6 +5,7 @@ pub(crate) mod argv;
 mod expr;
 
 use std::{
+    collections::HashMap,
     fs,
     io::{BufRead, IsTerminal},
     path::{Path, PathBuf},
@@ -14,6 +15,10 @@ use clap::Parser;
 use colored::Colorize;
 use flate2::read::ZlibDecoder;
 use git_internal::internal::index::Index;
+use ignore::{
+    Match,
+    gitignore::{Gitignore, GitignoreBuilder},
+};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Serialize;
 
@@ -21,6 +26,7 @@ use crate::{
     command::load_object,
     internal::{db, model::object_index},
     utils::{
+        attributes::AttributeState,
         error::{CliError, CliResult, StableErrorCode},
         grep_pattern::{
             GrepMatcher, GrepPatternType, compile_grep_patterns_with_options, resolve_pattern_type,
@@ -132,12 +138,16 @@ pub struct GrepArgs {
     )]
     perl_regexp: bool,
 
-    /// Process binary files as if they were text instead of skipping them.
-    #[clap(short = 'a', long = "text")]
+    /// Process binary files as if they were text instead of reporting `Binary file ... matches`.
+    #[clap(
+        short = 'a',
+        long = "text",
+        overrides_with_all = ["text", "no_binary"]
+    )]
     text: bool,
 
-    /// Never match in binary files (the default behavior; accepted for Git compatibility).
-    #[clap(short = 'I')]
+    /// Never match in binary files (ignore binary files silently).
+    #[clap(short = 'I', overrides_with_all = ["text", "no_binary"])]
     no_binary: bool,
 
     /// Print NUM lines of trailing context after matching lines.
@@ -391,6 +401,285 @@ pub struct GrepMatch {
     apply_cwd_display: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BinaryDecision {
+    Binary,
+    Text,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrepAttrMode {
+    /// Worktree and `--cached`: read worktree attribute files, falling back to
+    /// the loaded index snapshot when absent from the working tree.
+    WorktreeOrIndex,
+    /// Commit-like revisions (commits, tags peeled to commits, `<rev>:<path>`
+    /// blobs): read worktree attribute files only (no index fallback).
+    WorktreeOnly,
+    /// Bare tree objects (`HEAD^{tree}`, `HEAD:`, `<rev>:<dir>`): no path
+    /// attributes (always `Auto`).
+    None,
+}
+
+#[derive(Debug, Clone)]
+struct GrepAttrAssignment {
+    name: String,
+    state: AttributeState,
+}
+
+struct GrepAttrRule {
+    matcher: Gitignore,
+    assignments: Vec<GrepAttrAssignment>,
+}
+
+/// Invocation-scoped attribute reader for `libra grep` (ADR-GP-07).
+///
+/// Reuses the single `Index` loaded during candidate enumeration (never loads
+/// the index a second time), caches positive and negative per-directory lookups,
+/// and expands the built-in `binary` macro in-place as `-diff -merge -text`.
+pub(crate) struct GrepAttributeReader {
+    workdir: Option<PathBuf>,
+    index: Option<Index>,
+    index_loads: usize,
+    global_rules: Option<Vec<GrepAttrRule>>,
+    info_rules: Option<Vec<GrepAttrRule>>,
+    dir_cache: HashMap<(PathBuf, bool), Vec<GrepAttrRule>>,
+}
+
+impl GrepAttributeReader {
+    pub(crate) fn new(workdir: Option<PathBuf>, index: Option<Index>, index_loads: usize) -> Self {
+        Self {
+            workdir,
+            index,
+            index_loads,
+            global_rules: None,
+            info_rules: None,
+            dir_cache: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn index_loads(&self) -> usize {
+        self.index_loads
+    }
+
+    pub(crate) fn diff_state(&mut self, path: &Path, mode: GrepAttrMode) -> Option<AttributeState> {
+        if mode == GrepAttrMode::None || path.as_os_str().is_empty() {
+            return None;
+        }
+        let workdir = self.workdir.clone()?;
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            workdir.join(path)
+        };
+        if !util::is_sub_path(&absolute, &workdir) {
+            return None;
+        }
+
+        let allow_index_fallback = mode == GrepAttrMode::WorktreeOrIndex;
+        let mut diff_state: Option<AttributeState> = None;
+
+        if self.global_rules.is_none() {
+            let mut rules = Vec::new();
+            let configured = util::optional_cascaded_config_path("core.attributesFile", &workdir)
+                .or_else(|| util::xdg_config_home("attributes"));
+            if let Some(attr_path) = configured
+                && let Ok(contents) = fs::read_to_string(&attr_path)
+            {
+                rules.extend(parse_grep_attr_contents(&contents, &workdir));
+            }
+            self.global_rules = Some(rules);
+        }
+        if let Some(rules) = self.global_rules.as_deref() {
+            apply_grep_attr_rules(rules, &absolute, &mut diff_state);
+        }
+
+        for dir in grep_attr_dirs(&workdir, &absolute) {
+            let key = (dir.clone(), allow_index_fallback);
+            if !self.dir_cache.contains_key(&key) {
+                let mut rules = Vec::new();
+                for name in [".gitattributes", ".libra_attributes"] {
+                    let file_path = dir.join(name);
+                    if fs::symlink_metadata(&file_path).is_ok() {
+                        if let Ok(contents) = fs::read_to_string(&file_path) {
+                            rules.extend(parse_grep_attr_contents(&contents, &dir));
+                        }
+                    } else if allow_index_fallback
+                        && let Some(index) = self.index.as_ref()
+                        && let Ok(rel) = file_path.strip_prefix(&workdir)
+                    {
+                        let idx_key = rel.to_string_lossy().replace('\\', "/");
+                        if let Some(entry) = index.get(&idx_key, 0)
+                            && let Ok(blob) = load_object::<
+                                git_internal::internal::object::blob::Blob,
+                            >(&entry.hash)
+                        {
+                            let contents = String::from_utf8_lossy(&blob.data);
+                            rules.extend(parse_grep_attr_contents(&contents, &dir));
+                        }
+                    }
+                }
+                self.dir_cache.insert(key.clone(), rules);
+            }
+            if let Some(rules) = self.dir_cache.get(&key) {
+                apply_grep_attr_rules(rules, &absolute, &mut diff_state);
+            }
+        }
+
+        if self.info_rules.is_none() {
+            let mut rules = Vec::new();
+            for info_path in util::worktree_info_file_paths(&workdir, "attributes") {
+                if let Ok(contents) = fs::read_to_string(&info_path) {
+                    rules.extend(parse_grep_attr_contents(&contents, &workdir));
+                }
+            }
+            self.info_rules = Some(rules);
+        }
+        if let Some(rules) = self.info_rules.as_deref() {
+            apply_grep_attr_rules(rules, &absolute, &mut diff_state);
+        }
+
+        match diff_state {
+            Some(AttributeState::Unspecified) | None => None,
+            other => other,
+        }
+    }
+
+    pub(crate) fn binary_decision(&mut self, path: &Path, mode: GrepAttrMode) -> BinaryDecision {
+        match self.diff_state(path, mode) {
+            Some(AttributeState::Unset) => BinaryDecision::Binary,
+            Some(AttributeState::Set) => BinaryDecision::Text,
+            Some(AttributeState::Value(_)) | Some(AttributeState::Unspecified) | None => {
+                BinaryDecision::Auto
+            }
+        }
+    }
+}
+
+fn grep_attr_dirs(workdir: &Path, absolute: &Path) -> Vec<PathBuf> {
+    let parent = absolute.parent().unwrap_or(workdir);
+    let Ok(relative_parent) = parent.strip_prefix(workdir) else {
+        return vec![workdir.to_path_buf()];
+    };
+    let mut dirs = vec![workdir.to_path_buf()];
+    let mut current = workdir.to_path_buf();
+    for component in relative_parent.components() {
+        current.push(component.as_os_str());
+        dirs.push(current.clone());
+    }
+    dirs
+}
+
+fn split_grep_attr_line(line: &str) -> Option<Vec<String>> {
+    let line = line.trim_end_matches('\r');
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+fn parse_grep_attr_assignment(token: &str) -> Option<GrepAttrAssignment> {
+    let (name, state) = if let Some(name) = token.strip_prefix('-') {
+        (name, AttributeState::Unset)
+    } else if let Some(name) = token.strip_prefix('!') {
+        (name, AttributeState::Unspecified)
+    } else if let Some((name, value)) = token.split_once('=') {
+        (name, AttributeState::Value(value.to_string()))
+    } else {
+        (token, AttributeState::Set)
+    };
+    (!name.is_empty()).then(|| GrepAttrAssignment {
+        name: name.to_string(),
+        state,
+    })
+}
+
+fn parse_grep_attr_contents(contents: &str, base: &Path) -> Vec<GrepAttrRule> {
+    let mut rules = Vec::new();
+    for line in contents.lines() {
+        let Some(tokens) = split_grep_attr_line(line) else {
+            continue;
+        };
+        if tokens.len() < 2 {
+            continue;
+        }
+        let pattern = &tokens[0];
+        // `[attr]<name> ...` defines a macro; other macros are not expanded (ADR-GP-07).
+        if pattern.starts_with("[attr]") || pattern.starts_with('!') {
+            continue;
+        }
+        let assignments: Vec<GrepAttrAssignment> = tokens[1..]
+            .iter()
+            .filter_map(|token| parse_grep_attr_assignment(token))
+            .collect();
+        if assignments.is_empty() {
+            continue;
+        }
+        let mut builder = GitignoreBuilder::new(base);
+        if builder.add_line(None, pattern).is_err() {
+            continue;
+        }
+        let Ok(matcher) = builder.build() else {
+            continue;
+        };
+        rules.push(GrepAttrRule {
+            matcher,
+            assignments,
+        });
+    }
+    rules
+}
+
+fn apply_grep_attr_rules(
+    rules: &[GrepAttrRule],
+    absolute: &Path,
+    diff_state: &mut Option<AttributeState>,
+) {
+    for rule in rules {
+        if !matches!(rule.matcher.matched(absolute, false), Match::Ignore(_)) {
+            continue;
+        }
+        for assignment in &rule.assignments {
+            if assignment.name == "binary" && assignment.state == AttributeState::Set {
+                // Built-in `binary` macro expands in-place to `-diff -merge -text` (ADR-GP-07).
+                *diff_state = Some(AttributeState::Unset);
+            } else if assignment.name == "diff" {
+                *diff_state = Some(assignment.state.clone());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GrepRenderItem {
+    Match(usize),
+    Binary(usize),
+}
+
 /// Internal representation of a file to search, with optional blob hash for tree/index searches.
 struct SearchFile {
     /// Path used for display/output. Relative to the working-directory root for
@@ -407,6 +696,11 @@ struct SearchFile {
     /// outside a repository, where the working-dir resolution would panic). When
     /// `None`, the on-disk read resolves `path` against the repository working dir.
     read_override: Option<PathBuf>,
+    /// Attribute lookup mode for this candidate (ADR-GP-07).
+    attr_mode: GrepAttrMode,
+    /// Optional explicit path used for attribute queries (e.g. `<rev>:<path>` blobs
+    /// or `--no-index` absolute path). When `None`, `path` is used.
+    attr_path: Option<PathBuf>,
 }
 
 /// Aggregated count result for a file (used with --count).
@@ -457,9 +751,15 @@ pub struct GrepOutput {
     /// Files without matches (when using -L).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files_without_matches: Option<Vec<String>>,
+    /// Binary files that matched the search expression (display names, ADR-GP-07).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub binary_matches: Vec<String>,
     /// Warnings about skipped or unreadable files.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub warnings: Vec<GrepWarning>,
+    /// File-ordered human render entries interleaving text matches and binary match notices.
+    #[serde(skip)]
+    render_items: Vec<GrepRenderItem>,
 }
 
 pub async fn execute(args: GrepArgs) {
@@ -553,6 +853,7 @@ fn has_selected_results(args: &GrepArgs, result: &GrepOutput) -> bool {
             .is_some_and(|counts| !counts.is_empty())
     } else {
         result.total_matches > 0
+            || !result.binary_matches.is_empty()
             || result
                 .matches
                 .as_ref()
@@ -647,9 +948,11 @@ enum ResolvedGrepRevTarget {
     Tree {
         tree_id: git_internal::hash::ObjectHash,
         apply_cwd_scope: bool,
+        attr_mode: GrepAttrMode,
     },
     Blob {
         blob_id: git_internal::hash::ObjectHash,
+        attr_path: Option<PathBuf>,
     },
 }
 
@@ -719,6 +1022,7 @@ async fn try_resolve_grep_rev(arg: &str) -> Result<ResolvedGrepRev, GrepRevResol
                 target: ResolvedGrepRevTarget::Tree {
                     tree_id: commit.tree_id,
                     apply_cwd_scope: true,
+                    attr_mode: GrepAttrMode::WorktreeOnly,
                 },
             })
         }
@@ -727,14 +1031,23 @@ async fn try_resolve_grep_rev(arg: &str) -> Result<ResolvedGrepRev, GrepRevResol
             target: ResolvedGrepRevTarget::Tree {
                 tree_id: peeled_oid,
                 apply_cwd_scope: !arg.contains(':'),
+                attr_mode: GrepAttrMode::None,
             },
         }),
-        git_internal::internal::object::types::ObjectType::Blob => Ok(ResolvedGrepRev {
-            raw_name: arg.to_string(),
-            target: ResolvedGrepRevTarget::Blob {
-                blob_id: peeled_oid,
-            },
-        }),
+        git_internal::internal::object::types::ObjectType::Blob => {
+            let attr_path = arg
+                .split_once(':')
+                .map(|(_, path_part)| path_part.trim_start_matches('/').trim_start_matches("./"))
+                .filter(|path_part| !path_part.is_empty())
+                .map(PathBuf::from);
+            Ok(ResolvedGrepRev {
+                raw_name: arg.to_string(),
+                target: ResolvedGrepRevTarget::Blob {
+                    blob_id: peeled_oid,
+                    attr_path,
+                },
+            })
+        }
         _ => Err(GrepRevResolveFailure::NotRevision),
     }
 }
@@ -1043,14 +1356,19 @@ async fn run_grep(
         "working-tree".to_string()
     };
 
-    // Get the list of files to search
-    let files = get_search_files(args, &resolved.revs, &resolved.pathspecs).await?;
+    // Get the list of files to search (along with the single shared Index snapshot, if loaded).
+    let (files, loaded_index, index_loads) =
+        get_search_files(args, &resolved.revs, &resolved.pathspecs).await?;
+    let mut attr_reader =
+        GrepAttributeReader::new(util::try_working_dir().ok(), loaded_index, index_loads);
 
     // Process each file
     let mut matches: Vec<GrepMatch> = Vec::new();
     let mut counts: Vec<GrepCount> = Vec::new();
     let mut files_with_matches: Vec<String> = Vec::new();
     let mut files_without_matches: Vec<String> = Vec::new();
+    let mut binary_matches: Vec<String> = Vec::new();
+    let mut render_items: Vec<GrepRenderItem> = Vec::new();
     let mut warnings: Vec<GrepWarning> = Vec::new();
     let mut total_matches = 0usize;
     let mut matched_file_count = 0usize;
@@ -1081,13 +1399,32 @@ async fn run_grep(
             }
         };
 
-        // Binary files are skipped by default (Git's `-I` is the default here);
-        // `-a`/`--text` forces them to be searched as text instead.
-        if is_binary(&content) && !args.text {
-            warnings.push(GrepWarning {
-                path: display_name,
-                message: "skipped binary file".to_string(),
-            });
+        // ADR-GP-07: `-a`/`--text` forces text treatment; otherwise `diff`/`binary`
+        // attributes take precedence over NUL-byte content detection.
+        let file_is_binary = if args.text {
+            false
+        } else {
+            let attr_query_path = search_file
+                .attr_path
+                .as_deref()
+                .unwrap_or(search_file.path.as_path());
+            match attr_reader.binary_decision(attr_query_path, search_file.attr_mode) {
+                BinaryDecision::Binary => true,
+                BinaryDecision::Text => false,
+                BinaryDecision::Auto => is_binary(&content),
+            }
+        };
+
+        // `-I` treats binary files as non-matching silently (no stderr warning).
+        if file_is_binary && args.no_binary {
+            if args.files_without_matches {
+                let entry_name = if search_file.revision.is_some() {
+                    display_name.clone()
+                } else {
+                    path_str.clone()
+                };
+                files_without_matches.push(entry_name);
+            }
             continue;
         }
 
@@ -1165,6 +1502,10 @@ async fn run_grep(
                     count: actual_match_count,
                     apply_cwd_display: search_file.apply_cwd_display,
                 });
+            } else if file_is_binary {
+                let idx = binary_matches.len();
+                binary_matches.push(display_name);
+                render_items.push(GrepRenderItem::Binary(idx));
             } else if args.only_matching {
                 // `-o`: emit each matched substring on its own line; context
                 // lines are dropped (they have no match to extract).
@@ -1174,6 +1515,7 @@ async fn run_grep(
                     }
                     let spans = find_line_match_fragments(&line, &matcher)?;
                     for (start, end) in spans {
+                        let idx = matches.len();
                         matches.push(GrepMatch {
                             path: path_str.clone(),
                             revision: search_file.revision.clone(),
@@ -1189,6 +1531,7 @@ async fn run_grep(
                             line_prefix: None,
                             apply_cwd_display: search_file.apply_cwd_display,
                         });
+                        render_items.push(GrepRenderItem::Match(idx));
                     }
                 }
             } else {
@@ -1201,6 +1544,7 @@ async fn run_grep(
                     file_matches
                 };
                 for (line_num, line, byte_off, is_ctx, prefix, col) in file_matches {
+                    let idx = matches.len();
                     matches.push(GrepMatch {
                         path: path_str.clone(),
                         revision: search_file.revision.clone(),
@@ -1212,10 +1556,18 @@ async fn run_grep(
                         line_prefix: prefix,
                         apply_cwd_display: search_file.apply_cwd_display,
                     });
+                    render_items.push(GrepRenderItem::Match(idx));
                 }
             }
             total_matches += match_count;
         }
+    }
+
+    #[cfg(debug_assertions)]
+    if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
+        && std::env::var("LIBRA_TEST_GREP_ATTR_STATS").ok().as_deref() == Some("1")
+    {
+        eprintln!("grep-attr-stats: index-loads={}", attr_reader.index_loads());
     }
 
     Ok(GrepOutput {
@@ -1232,7 +1584,9 @@ async fn run_grep(
         counts: args.count.then_some(counts),
         files_with_matches: args.files_with_matches.then_some(files_with_matches),
         files_without_matches: args.files_without_matches.then_some(files_without_matches),
+        binary_matches,
         warnings,
+        render_items,
     })
 }
 
@@ -1479,11 +1833,12 @@ fn eval_line(
 }
 
 /// Get the list of files to search, respecting pathspec and ignore rules.
+/// Also returns the single shared `Index` snapshot (if loaded) and total `Index::load` count.
 async fn get_search_files(
     args: &GrepArgs,
     revs: &[ResolvedGrepRev],
     pathspec: &[String],
-) -> CliResult<Vec<SearchFile>> {
+) -> CliResult<(Vec<SearchFile>, Option<Index>, usize)> {
     if args.untracked && args.tree.is_some() {
         return Err(
             CliError::command_usage("--untracked cannot be used with a --tree revision")
@@ -1491,30 +1846,39 @@ async fn get_search_files(
         );
     }
 
-    let files = if args.no_index {
+    let (files, loaded_index, index_loads) = if args.no_index {
         // Search the filesystem directly (no repository / index).
         // `--exclude-standard` applies standard ignore rules (ADR-GR-01);
         // the default is to include ignored files, matching Git.
-        get_no_index_files(pathspec, args.exclude_standard)?
+        (
+            get_no_index_files(pathspec, args.exclude_standard)?,
+            None,
+            0,
+        )
     } else if !revs.is_empty() {
-        get_revision_files(revs, pathspec)?
+        (get_revision_files(revs, pathspec)?, None, 0)
     } else if let Some(tree_ref) = &args.tree {
         // Search in a specific tree/commit
-        get_tree_files(tree_ref, pathspec).await?
+        (get_tree_files(tree_ref, pathspec).await?, None, 0)
     } else if args.cached {
         // Search in index (staged files)
-        get_index_files(pathspec)?
+        let (files, index) = get_index_files(pathspec)?;
+        (files, Some(index), 1)
     } else if args.untracked {
         // Search tracked files plus untracked working-tree files. Untracked
         // files respect ignore rules by default; `--no-exclude-standard`
         // includes ignored ones (ADR-GR-01).
-        get_working_tree_files_with_untracked(pathspec, !args.no_exclude_standard)?
+        let (files, index) =
+            get_working_tree_files_with_untracked(pathspec, !args.no_exclude_standard)?;
+        (files, Some(index), 1)
     } else {
         // Search in working tree
-        get_working_tree_files(pathspec)?
+        let (files, index) = get_working_tree_files(pathspec)?;
+        (files, Some(index), 1)
     };
 
-    apply_max_depth(files, args, pathspec)
+    let files = apply_max_depth(files, args, pathspec)?;
+    Ok((files, loaded_index, index_loads))
 }
 
 /// Drop files deeper than `--max-depth` levels below their matching pathspec
@@ -1888,7 +2252,9 @@ fn get_no_index_files(pathspec: &[String], apply_ignore: bool) -> CliResult<Vec<
                 revision: None,
                 apply_cwd_display: false,
                 blob_hash: None,
-                read_override: Some(absolute),
+                read_override: Some(absolute.clone()),
+                attr_mode: GrepAttrMode::WorktreeOnly,
+                attr_path: Some(absolute),
             });
         }
     }
@@ -1904,18 +2270,26 @@ fn get_revision_files(revs: &[ResolvedGrepRev], pathspec: &[String]) -> CliResul
     let mut files = Vec::new();
     for rev in revs {
         match &rev.target {
-            ResolvedGrepRevTarget::Blob { blob_id } => {
+            ResolvedGrepRevTarget::Blob { blob_id, attr_path } => {
+                let attr_mode = if attr_path.is_some() {
+                    GrepAttrMode::WorktreeOnly
+                } else {
+                    GrepAttrMode::None
+                };
                 files.push(SearchFile {
                     path: PathBuf::new(),
                     revision: Some(rev.raw_name.clone()),
                     apply_cwd_display: false,
                     blob_hash: Some(*blob_id),
                     read_override: None,
+                    attr_mode,
+                    attr_path: attr_path.clone(),
                 });
             }
             ResolvedGrepRevTarget::Tree {
                 tree_id,
                 apply_cwd_scope,
+                attr_mode,
             } => {
                 let tree: Tree = load_object(tree_id).map_err(|e| {
                     grep_corrupt_error(format!("failed to load tree '{}': {}", tree_id, e))
@@ -1951,6 +2325,8 @@ fn get_revision_files(revs: &[ResolvedGrepRev], pathspec: &[String]) -> CliResul
                         apply_cwd_display: *apply_cwd_scope,
                         blob_hash: Some(blob_hash),
                         read_override: None,
+                        attr_mode: *attr_mode,
+                        attr_path: None,
                     });
                 }
             }
@@ -1967,7 +2343,7 @@ fn get_revision_files(revs: &[ResolvedGrepRev], pathspec: &[String]) -> CliResul
 fn get_working_tree_files_with_untracked(
     pathspec: &[String],
     apply_ignore: bool,
-) -> CliResult<Vec<SearchFile>> {
+) -> CliResult<(Vec<SearchFile>, Index)> {
     let index = load_index()?;
     let pathspecs = compile_repo_pathspecs(pathspec)?;
 
@@ -1999,12 +2375,14 @@ fn get_working_tree_files_with_untracked(
                 apply_cwd_display: true,
                 blob_hash: None,
                 read_override: None,
+                attr_mode: GrepAttrMode::WorktreeOrIndex,
+                attr_path: None,
             });
         }
     }
 
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(files)
+    Ok((files, index))
 }
 
 async fn get_tree_files(tree_ref: &str, pathspec: &[String]) -> CliResult<Vec<SearchFile>> {
@@ -2043,6 +2421,8 @@ async fn get_tree_files(tree_ref: &str, pathspec: &[String]) -> CliResult<Vec<Se
                 apply_cwd_display: true,
                 blob_hash: Some(blob_hash),
                 read_override: None,
+                attr_mode: GrepAttrMode::WorktreeOnly,
+                attr_path: None,
             })
             .collect()
     } else {
@@ -2055,6 +2435,8 @@ async fn get_tree_files(tree_ref: &str, pathspec: &[String]) -> CliResult<Vec<Se
                 apply_cwd_display: true,
                 blob_hash: Some(blob_hash),
                 read_override: None,
+                attr_mode: GrepAttrMode::WorktreeOnly,
+                attr_path: None,
             })
             .collect()
     };
@@ -2063,19 +2445,19 @@ async fn get_tree_files(tree_ref: &str, pathspec: &[String]) -> CliResult<Vec<Se
 }
 
 /// Get files from the index (staged files).
-fn get_index_files(pathspec: &[String]) -> CliResult<Vec<SearchFile>> {
+fn get_index_files(pathspec: &[String]) -> CliResult<(Vec<SearchFile>, Index)> {
     let index = load_index()?;
     let pathspecs = compile_repo_pathspecs(pathspec)?;
-
-    Ok(tracked_files_from_index(&index, &pathspecs, true))
+    let files = tracked_files_from_index(&index, &pathspecs, true);
+    Ok((files, index))
 }
 
 /// Get tracked files from the working tree while reading their current on-disk contents.
-fn get_working_tree_files(pathspec: &[String]) -> CliResult<Vec<SearchFile>> {
+fn get_working_tree_files(pathspec: &[String]) -> CliResult<(Vec<SearchFile>, Index)> {
     let index = load_index()?;
     let pathspecs = compile_repo_pathspecs(pathspec)?;
-
-    Ok(tracked_files_from_index(&index, &pathspecs, false))
+    let files = tracked_files_from_index(&index, &pathspecs, false);
+    Ok((files, index))
 }
 
 fn load_index() -> CliResult<Index> {
@@ -2100,6 +2482,8 @@ fn tracked_files_from_index(
             apply_cwd_display: true,
             blob_hash: include_blob_hash.then_some(entry.hash),
             read_override: None,
+            attr_mode: GrepAttrMode::WorktreeOrIndex,
+            attr_path: None,
         })
         .collect()
 }
@@ -2569,7 +2953,38 @@ fn render_grep_output(
         let heading = args.heading;
         let do_break = args.break_;
         let mut prev: Option<(String, usize)> = None;
-        for match_item in result.matches.as_ref().unwrap_or(&Vec::new()) {
+        let matches_slice = result.matches.as_deref().unwrap_or(&[]);
+        let fallback_items: Vec<GrepRenderItem> = if result.render_items.is_empty() {
+            (0..matches_slice.len())
+                .map(GrepRenderItem::Match)
+                .chain((0..result.binary_matches.len()).map(GrepRenderItem::Binary))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let items: &[GrepRenderItem] = if result.render_items.is_empty() {
+            &fallback_items
+        } else {
+            &result.render_items
+        };
+
+        for item in items {
+            let match_item = match *item {
+                GrepRenderItem::Binary(bin_idx) => {
+                    let displayed = &result.binary_matches[bin_idx];
+                    if prev.is_some() {
+                        if do_break {
+                            pager.write_line("")?;
+                        } else if !heading && context_active {
+                            pager.write_line("--")?;
+                        }
+                    }
+                    pager.write_line(&format!("Binary file {displayed} matches"))?;
+                    prev = Some((displayed.clone(), 0));
+                    continue;
+                }
+                GrepRenderItem::Match(match_idx) => &matches_slice[match_idx],
+            };
             let displayed = format_entry_display(
                 args,
                 match_item.revision.as_deref(),

@@ -631,3 +631,375 @@ async fn hash_object_blake3_roundtrip() {
     assert_cli_success(&hashed, "hash-object read-only");
     assert_eq!(String::from_utf8_lossy(&hashed.stdout).trim(), oid);
 }
+
+#[test]
+fn issue1051_stdin_first() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), b"foo\n").expect("write file1");
+
+    let stdin_only =
+        run_libra_command_with_stdin(&["hash-object", "--stdin"], repo.path(), "bar\n");
+    assert_cli_success(&stdin_only, "standalone --stdin");
+    let expected_stdin = String::from_utf8_lossy(&stdin_only.stdout)
+        .trim()
+        .to_string();
+
+    let combined =
+        run_libra_command_with_stdin(&["hash-object", "--stdin", "file1"], repo.path(), "bar\n");
+    assert_cli_success(&combined, "--stdin file1");
+    let lines: Vec<String> = String::from_utf8_lossy(&combined.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines[0], expected_stdin);
+}
+
+#[test]
+fn issue1051_file_second() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), b"foo\n").expect("write file1");
+
+    let file_only = run_libra_command(&["hash-object", "file1"], repo.path());
+    assert_cli_success(&file_only, "standalone file1");
+    let expected_file = String::from_utf8_lossy(&file_only.stdout)
+        .trim()
+        .to_string();
+
+    let combined =
+        run_libra_command_with_stdin(&["hash-object", "--stdin", "file1"], repo.path(), "bar\n");
+    assert_cli_success(&combined, "--stdin file1");
+    let lines: Vec<String> = String::from_utf8_lossy(&combined.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines[1], expected_file);
+}
+
+#[test]
+fn issue1051_multi_file1() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), b"first\n").expect("write file1");
+    fs::write(repo.path().join("file2"), b"second\n").expect("write file2");
+
+    let expected_file1 =
+        String::from_utf8_lossy(&run_libra_command(&["hash-object", "file1"], repo.path()).stdout)
+            .trim()
+            .to_string();
+
+    let combined = run_libra_command_with_stdin(
+        &["hash-object", "--stdin", "file1", "file2"],
+        repo.path(),
+        "stdin-body\n",
+    );
+    assert_cli_success(&combined, "--stdin file1 file2");
+    let lines: Vec<String> = String::from_utf8_lossy(&combined.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines[1], expected_file1);
+}
+
+#[test]
+fn issue1051_multi_file2() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), b"first\n").expect("write file1");
+    fs::write(repo.path().join("file2"), b"second\n").expect("write file2");
+
+    let expected_file2 =
+        String::from_utf8_lossy(&run_libra_command(&["hash-object", "file2"], repo.path()).stdout)
+            .trim()
+            .to_string();
+
+    let combined = run_libra_command_with_stdin(
+        &["hash-object", "--stdin", "file1", "file2"],
+        repo.path(),
+        "stdin-body\n",
+    );
+    assert_cli_success(&combined, "--stdin file1 file2");
+    let lines: Vec<String> = String::from_utf8_lossy(&combined.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines[2], expected_file2);
+}
+
+#[test]
+fn issue1051_stdin_paths_stdin() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    let out = run_libra_command_with_stdin(
+        &["hash-object", "--stdin", "--stdin-paths"],
+        repo.path(),
+        "",
+    );
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn issue1051_stdin_paths_file() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), b"foo\n").expect("write file1");
+    let out = run_libra_command_with_stdin(
+        &["hash-object", "--stdin-paths", "file1"],
+        repo.path(),
+        "file1\n",
+    );
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn issue1051_stdin_paths_context() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    let out = run_libra_command_with_stdin(
+        &["hash-object", "--stdin-paths", "--path=virtual.txt"],
+        repo.path(),
+        "",
+    );
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn issue1051_json_length() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), b"foo\n").expect("write file1");
+
+    let out = run_libra_command_with_stdin(
+        &["--json", "hash-object", "--stdin", "file1"],
+        repo.path(),
+        "bar\n",
+    );
+    assert_cli_success(&out, "--json hash-object --stdin file1");
+    let json = parse_json_stdout(&out);
+    let objects = json["data"]["objects"]
+        .as_array()
+        .expect("data.objects array");
+    assert_eq!(objects.len(), 2);
+}
+
+#[test]
+fn issue1051_json_order() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), b"foo\n").expect("write file1");
+
+    let text =
+        run_libra_command_with_stdin(&["hash-object", "--stdin", "file1"], repo.path(), "bar\n");
+    assert_cli_success(&text, "text hash-object --stdin file1");
+    let text_oids: Vec<String> = String::from_utf8_lossy(&text.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+
+    let json_out = run_libra_command_with_stdin(
+        &["--json", "hash-object", "--stdin", "file1"],
+        repo.path(),
+        "bar\n",
+    );
+    assert_cli_success(&json_out, "json hash-object --stdin file1");
+    let json = parse_json_stdout(&json_out);
+    let json_oids: Vec<String> = json["data"]["objects"]
+        .as_array()
+        .expect("data.objects array")
+        .iter()
+        .map(|entry| entry["oid"].as_str().expect("oid").to_string())
+        .collect();
+    assert_eq!(json_oids, text_oids);
+}
+
+#[test]
+fn issue1051_write_stdin() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), b"file payload\n").expect("write file1");
+
+    let out = run_libra_command_with_stdin(
+        &["hash-object", "-w", "--stdin", "file1"],
+        repo.path(),
+        "stdin payload\n",
+    );
+    assert_cli_success(&out, "-w --stdin file1");
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let check = run_libra_command(&["cat-file", "-e", &lines[0]], repo.path());
+    assert_cli_success(&check, "cat-file -e on stdin object");
+}
+
+#[test]
+fn issue1051_write_file() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), b"file payload\n").expect("write file1");
+
+    let out = run_libra_command_with_stdin(
+        &["hash-object", "-w", "--stdin", "file1"],
+        repo.path(),
+        "stdin payload\n",
+    );
+    assert_cli_success(&out, "-w --stdin file1");
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let check = run_libra_command(&["cat-file", "-e", &lines[1]], repo.path());
+    assert_cli_success(&check, "cat-file -e on positional file object");
+}
+
+#[test]
+fn issue1051_unreadable_exit() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+
+    let standalone = run_libra_command(&["hash-object", "does-not-exist.txt"], repo.path());
+    let combined = run_libra_command_with_stdin(
+        &["hash-object", "--stdin", "does-not-exist.txt"],
+        repo.path(),
+        "stdin data\n",
+    );
+
+    // AC12: exit code equals standalone missing-path invocation.
+    assert_eq!(combined.status.code(), standalone.status.code());
+
+    let (standalone_human, standalone_report) = parse_cli_error_stderr(&standalone.stderr);
+    let (combined_human, combined_report) = parse_cli_error_stderr(&combined.stderr);
+
+    // AC27: error_code equals standalone missing-path invocation.
+    assert_eq!(combined_report.error_code, standalone_report.error_code);
+
+    // AC28: stderr first line equals standalone missing-path invocation.
+    assert_eq!(
+        combined_human.lines().next(),
+        standalone_human.lines().next()
+    );
+}
+
+#[test]
+fn issue1051_unreadable_output() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+
+    let stdin_only =
+        run_libra_command_with_stdin(&["hash-object", "--stdin"], repo.path(), "stdin data\n");
+    assert_cli_success(&stdin_only, "standalone --stdin");
+
+    let combined = run_libra_command_with_stdin(
+        &["hash-object", "--stdin", "does-not-exist.txt"],
+        repo.path(),
+        "stdin data\n",
+    );
+    assert!(!combined.status.success());
+    assert_eq!(combined.stdout, stdin_only.stdout);
+}
+
+#[test]
+fn issue1051_json_error_no_partial() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+
+    let standalone = run_libra_command(
+        &["--json", "hash-object", "does-not-exist.txt"],
+        repo.path(),
+    );
+    let combined = run_libra_command_with_stdin(
+        &["--json", "hash-object", "--stdin", "does-not-exist.txt"],
+        repo.path(),
+        "stdin data\n",
+    );
+
+    // AC14: stdout bytes equal standalone JSON failure (empty).
+    assert_eq!(combined.stdout, standalone.stdout);
+
+    // AC29: exit code equals standalone JSON failure.
+    assert_eq!(combined.status.code(), standalone.status.code());
+
+    let standalone_err: serde_json::Value =
+        serde_json::from_slice(&standalone.stderr).expect("standalone JSON stderr");
+    let combined_err: serde_json::Value =
+        serde_json::from_slice(&combined.stderr).expect("combined JSON stderr");
+
+    // AC30: error_code equals standalone JSON failure.
+    assert_eq!(combined_err["error_code"], standalone_err["error_code"]);
+
+    // AC31: message equals standalone JSON failure.
+    assert_eq!(combined_err["message"], standalone_err["message"]);
+}
+
+#[test]
+fn issue1051_path_label() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), b"raw content\n").expect("write file1");
+
+    let out = run_libra_command_with_stdin(
+        &[
+            "--json",
+            "hash-object",
+            "--stdin",
+            "--path=virtual/in.txt",
+            "file1",
+        ],
+        repo.path(),
+        "stdin content\n",
+    );
+    assert_cli_success(&out, "--json hash-object --stdin --path file1");
+    let json = parse_json_stdout(&out);
+    // AC32: stdin entry source equals --path value.
+    assert_eq!(json["data"]["objects"][0]["source"], "virtual/in.txt");
+    // AC15: positional file entry keeps its own path as source.
+    assert_eq!(json["data"]["objects"][1]["source"], "file1");
+}
+
+#[test]
+fn issue1051_path_content() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("file1"), b"raw content\n").expect("write file1");
+
+    let standalone = run_libra_command(&["hash-object", "file1"], repo.path());
+    assert_cli_success(&standalone, "standalone file1");
+    let expected_oid = String::from_utf8_lossy(&standalone.stdout)
+        .trim()
+        .to_string();
+
+    let out = run_libra_command_with_stdin(
+        &[
+            "--json",
+            "hash-object",
+            "--stdin",
+            "--path=virtual/in.txt",
+            "file1",
+        ],
+        repo.path(),
+        "stdin content\n",
+    );
+    assert_cli_success(&out, "--json hash-object --stdin --path file1");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["objects"][1]["oid"], expected_oid);
+}
+
+#[test]
+fn issue1051_no_output_after_failed_path() {
+    let repo = tempfile::tempdir().expect("temp repo");
+    init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("existing.txt"), b"present\n").expect("write existing.txt");
+
+    let stdin_only =
+        run_libra_command_with_stdin(&["hash-object", "--stdin"], repo.path(), "stdin data\n");
+    assert_cli_success(&stdin_only, "standalone --stdin");
+
+    let combined = run_libra_command_with_stdin(
+        &["hash-object", "--stdin", "missing.txt", "existing.txt"],
+        repo.path(),
+        "stdin data\n",
+    );
+    assert!(!combined.status.success());
+    assert_eq!(combined.stdout, stdin_only.stdout);
+}

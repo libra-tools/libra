@@ -1039,6 +1039,9 @@ async fn reset_hard(target: &str, output: &OutputConfig) -> Result<(), CherryPic
             patch: false,
             auto_advance: false,
             no_auto_advance: false,
+            recover: false,
+            list: false,
+            confirm: None,
         },
         &child,
     )

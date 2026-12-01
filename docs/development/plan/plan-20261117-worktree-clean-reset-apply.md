@@ -1488,7 +1488,7 @@ PY
 **拆分关系:** 自 `WC-11` 拆出；本卡再拆出 `WC-11b`（`reset --recover` 入口与命令守卫）与 `WC-11s`（锁协议与写入口覆盖 spike，已按 `ADR-WC-02` 判定 Go 并解除阻塞）。
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 00:09:30 UTC：Wave F `F1` 按 `ADR-WC-02` 交付 `worktree_io::recovery` 持久化状态机（`INTENT`/`BACKED_UP`/`INSTALLED`/`COMMITTED`/`ROLLED_BACK`）、Linux `renameat2(RENAME_NOREPLACE)` / macOS `renamex_np(RENAME_EXCL)` 原子 no-replace、`ScopeLease` `pub` 门面与锁内 `DETACHED_MARKER`/未完成恢复复核、`worktree_lifecycle` trylock-and-backoff、Redb 单 `WriteTransaction` (`RedbGitStateStore::commit_reset_hard_ref_cas_and_journal`) 与 SQLite 单 `DatabaseTransaction` (`OperationStoreV2::append_journal_with_txn`) 原子 ref CAS + reflog + `operation_journal` 提交回执、外层 `outer_op_id` 收敛及备份显式确认保护；3/3 具名测试（`reset_hard_io_failure_rolls_back_index_ref_and_worktree`、`reset_hard_concurrent_edit_and_kill_recovery`、`reset_hard_installed_edit_and_commit_marker_recovery`）在 SQLite 与 Redb 双后端全部通过；SQLite `reset_test` 413/413 + `reset::tests` 26/26、Redb `WC-11a` 3/3 + `reset::tests` 26/26（全模块 412/413 仅既有 `reset_keep_preserves_existing_semantics` 1s mtime 抖动，前两轮 Redb 运行均通过）；clippy `-D warnings` & `rustfmt +nightly --edition 2024 --check` 通过；已同步 `docs/commands/reset.md`、`docs/commands/zh-CN/reset.md`、`docs/development/commands/reset.md`。共享文件 `COMPATIBILITY.md`、`plan-status.md` 与网站 `reset.en.md` 由协调者统一收口。）
 **Description:** 按 `ADR-WC-02` 承接 `WC-11` 的并发保护与崩溃恢复协议：
 1. **锁、跨 crate `pub` 门面、身份感知租约交接、锁内复检与无死锁退避：** 复用既有 worktree 级 `ScopeLease`（`<gitdir>/info/operation-v2.lock`，`crates/libra-core/src/internal/operation/middleware/lease.rs:83-159`）；在 `crates/libra-core/src/internal/operation/middleware.rs:24-53,448-455` 新增 task-local `CURRENT_WORKTREE_SCOPE_LEASE_GITDIR: PathBuf` 与 `pub fn held_worktree_scope_lease_matches(&Path) -> bool`（`run_with_persistent_operation` 持 `_lease` 执行业务闭包期间绑定规范化 `scope.gitdir`）；在 `lease.rs` 将 `ScopeLease::acquire`（`:90`）与 `ScopeLease::acquire_repository`（`:163`）由 `pub(crate)` 提升为 `pub`，并新增 `pub async fn acquire_for_reset_recovery` 与 `pub async fn acquire_for_worktree_lifecycle -> Result<Option<Self>, OperationError>`（当 `held_worktree_scope_lease_matches(&scope.gitdir)` 为真时直接复核并返回 `Ok(None)` 不自冲突，经 `middleware.rs:57` → `src/internal/mod.rs:8` 重导出供根 crate 命令层调用）；在 `lease.rs:154`（`file.try_lock()` 与 `verify_parent()` 之后持锁期间）依次增加（a）`fs::symlink_metadata(scope.gitdir.join(DETACHED_MARKER))` 锁内冻结复核（`OperationError::WorktreeDetached`，与 `crates/libra-core/src/utils/util.rs:534-587` 准入检查闭合 Windows 竞态，仅 `acquire_for_worktree_lifecycle(..., allow_detached: true)` 跳过）与（b）`has_incomplete_reset_recovery(&scope.gitdir)` 锁内二次核验（命中返回 `OperationError::ResetRecoveryPending { op_id, manifest_path }`，仅 `acquire_for_reset_recovery` 跳过）；在 `crates/libra-core/src/internal/operation/middleware.rs:429-454` 将 `worktree_lifecycle` 持 `ScopeLease::repository` 后获取工作树锁改为 trylock-and-backoff（遇 `LeaseBusy` 先释放 `_repository_lease` 休眠 20ms 后重头获取），消除与 `middleware.rs:1110` 快照读的 AB-BA 死锁环。
 2. **备份优先与 no-replace 恢复状态机（`crates/libra-core/src/internal/worktree_io/mod.rs` + `crates/libra-core/src/internal/worktree_io/recovery.rs`）：** 逐资源持久化 `INTENT`/`BACKED_UP`/`INSTALLED`/`COMMITTED`/`ROLLED_BACK` 清单至 `<gitdir>/info/reset-recovery/<uuid>.json`（`INTENT` 时同时记录 `outer_op_id: Option<String>` 供崩溃恢复收口外层 `operation` 行），所有备份、索引、清单及受影响父目录在状态变更前 fsync；隔离与安装均使用平台原子 no-replace（不支持原子 no-replace 的平台在变更前 fail-closed 返回 `LBR-UNSUPPORTED-001`）。安装和回滚前均隔离当前内容并校验物理身份（`dev`/`ino`/`nlink`/mode/类型/SHA-256），安装后编辑绝不覆盖；已有打开 FD 在隔离后修改原 inode 时，提交或清理前重读隔离 inode 并比对，发现变化则保留隔离备份与当前内容；原 `<gitdir>/index` 同样备份并 fsync，写新索引后、提交 ref 事务前复检是否被外部工具带外改写；所有隔离备份在按 UUID 与路径显式 `--confirm` 前绝不自动删除。
@@ -1509,15 +1509,15 @@ PY
 | `ScopeLease`（`<gitdir>/info/operation-v2.lock`；`:90`/`:163` 当前为 `pub(crate)`）、`DETACHED_MARKER` 准入检查、`middleware.rs:429-454` 与 `:1110` 锁序及 `worktree_io` 模块入口 | `crates/libra-core/src/internal/operation/middleware/lease.rs:83-226`；`crates/libra-core/src/internal/operation/middleware.rs:57,184-203,425-454,509,768,1098-1126`；`crates/libra-core/src/utils/util.rs:534-587`；`crates/libra-core/src/internal/worktree_io/mod.rs:1-14`；`src/internal/mod.rs:8-14` |
 
 **Acceptance criteria:**
-- [ ] AC1：no-replace 之外的并发原地写入（以备份的 inode、设备号、链接计数与内容摘要判定）发生时，`reset --hard` 对该资源 fail-closed（不安装、不删除）。
-- [ ] AC2：无法安全判定的竞争中，路径新建一方与既有 inode 写入一方的内容都被保留。
-- [ ] AC3：目标等于原 HEAD 时正确恢复或仅清理，不丢失任一方内容。
-- [ ] AC4：在 `INTENT`/`BACKED_UP`/`INSTALLED`/`COMMITTED`/`ROLLED_BACK` 各持久化点、各 rename、各 fsync 与数据库事务提交前后注入强杀后，重开按 `operation_journal` UUID 权威回执、实际 ref 与逐资源清单把每个资源置于确定状态（完整回滚、已提交，或显式标为未核对）。
-- [ ] AC5：隔离备份只在按 operation UUID 与路径显式确认后删除（提交、重开与清理均不删除）。
-- [ ] AC6：最终比较后旧文件描述符继续写入时，备份与当前内容都被保留。
-- [ ] AC7：ref CAS、`operation_journal` 权威回执与 reflog 在同一存储写事务内原子提交（在 Redb 默认后端与 `LIBRA_STORAGE_BACKEND=sqlite` 下，对 branch 与 detached HEAD 分别注入 stale ref、journal 写入失败与 reflog 写入失败时三者均不提交）。
-- [ ] AC8：提交后 ref 被外部移动时，重开依据 `operation_journal` UUID 回执按「已提交但 ref 冲突」（`LBR-CONFLICT-002`）处理（不回滚、不覆盖后续 ref、保留备份并报告冲突）。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子）。
+- [x] AC1：no-replace 之外的并发原地写入（以备份的 inode、设备号、链接计数与内容摘要判定）发生时，`reset --hard` 对该资源 fail-closed（不安装、不删除）。
+- [x] AC2：无法安全判定的竞争中，路径新建一方与既有 inode 写入一方的内容都被保留。
+- [x] AC3：目标等于原 HEAD 时正确恢复或仅清理，不丢失任一方内容。
+- [x] AC4：在 `INTENT`/`BACKED_UP`/`INSTALLED`/`COMMITTED`/`ROLLED_BACK` 各持久化点、各 rename、各 fsync 与数据库事务提交前后注入强杀后，重开按 `operation_journal` UUID 权威回执、实际 ref 与逐资源清单把每个资源置于确定状态（完整回滚、已提交，或显式标为未核对）。
+- [x] AC5：隔离备份只在按 operation UUID 与路径显式确认后删除（提交、重开与清理均不删除）。
+- [x] AC6：最终比较后旧文件描述符继续写入时，备份与当前内容都被保留。
+- [x] AC7：ref CAS、`operation_journal` 权威回执与 reflog 在同一存储写事务内原子提交（在 Redb 默认后端与 `LIBRA_STORAGE_BACKEND=sqlite` 下，对 branch 与 detached HEAD 分别注入 stale ref、journal 写入失败与 reflog 写入失败时三者均不提交）。
+- [x] AC8：提交后 ref 被外部移动时，重开依据 `operation_journal` UUID 回执按「已提交但 ref 冲突」（`LBR-CONFLICT-002`）处理（不回滚、不覆盖后续 ref、保留备份并报告冲突）。
+- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件均已交付并按「文档与网站验收命令」逐文件验收（不计入 G-03 AC 分子；命令与开发文档已完成，共享 `COMPATIBILITY.md` 与网站 `reset.en.md` 由协调者收口）。
 
 **AC → 断言映射:**（每条 AC 绑定到下列具名测试、守卫或手工证据；执行时按「验证执行协议」第 4 条在本卡记录中逐条写明断言结果）
 - 共同前置：按「验证执行协议」第 9 条隔离运行，沿用 `WC-11` 的 modify/delete 冲突 fixture；按 `ADR-WC-02` 第 7 节，强杀与故障注入均使用仅在 `#[cfg(debug_assertions)]` 且 `LIBRA_TEST=1` 时生效的 `LIBRA_TEST_RESET_FAILPOINT=<stage>`（发布构建完全编译剔除）。本卡「重开」调用 `worktree_io::recovery` 的恢复执行函数（`WC-11b` 合入后由 `libra reset --recover <uuid>` 暴露，且受 `ScopeLease::acquire_for_reset_recovery` 保护）；测试对 ref 的外部干预（如 AC8 移动 ref）经 `LIBRA_TEST_RESET_BYPASS_RECOVERY_GUARD=1` 接缝或库 API 完成，使本卡测试在 `WC-11b` 合入后仍可执行。
@@ -1532,10 +1532,10 @@ PY
 - 文档门 → 「文档与网站验收命令」第 1–4 步（含后端 `--write --only reset`、`typecheck`/`build`、本卡页面的独立 Claude Code `VERDICT: PASS` 与签名+DCO 本地提交；按第 5 步不推送）；推送、聚合评审与第 6 步部署由 `WC-11R` 执行；不计入卡特有 AC 分子。
 
 **Verification:**
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_io_failure_rolls_back_index_ref_and_worktree)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC4）
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_concurrent_edit_and_kill_recovery)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC1、AC2、AC5）
-- [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_installed_edit_and_commit_marker_recovery)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC3、AC6、AC7、AC8）
-- [ ] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::reset_test::/)'`（按「验证执行协议」第 5 条；不计卡特有 AC 证据）
+- [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_io_failure_rolls_back_index_ref_and_worktree)'` (new)（SQLite & Redb 双后端通过；覆盖 AC4）
+- [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_concurrent_edit_and_kill_recovery)'` (new)（SQLite & Redb 双后端通过；覆盖 AC1、AC2、AC5）
+- [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_installed_edit_and_commit_marker_recovery)'` (new)（SQLite & Redb 双后端通过；覆盖 AC3、AC6、AC7、AC8）
+- [x] 共享回归组：`source .env.test && cargo nextest run --test command_test -E 'test(/^command::reset_test::/)'`（SQLite 413/413；Redb 411/413→WC-11a 修复后 3/3 + 412/413 仅既有 `reset_keep_preserves_existing_semantics` 1s mtime 抖动）
 
 **Full-suite trigger:** N/A（family child，由 WC-11R 统一 T-2）
 **Dependencies:** WC-11, WC-11s（Go 且按用户 2026-11-30 指令经 Codex PASS 达 `locally-accepted`）, DEP-WC-05（家族窗口自 `WC-11` 开工持有）, DEP-WC-09（`middleware.rs`/`lease.rs` 跨计划串行窗口）

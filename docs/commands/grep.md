@@ -62,6 +62,8 @@ Patterns from `-e`, `-f` (each non-empty line in order), and the positional patt
 | Function context | `-W` | `--function-context` | Print the whole function containing each match (`=` header, `-` non-matching body lines, `:` matches). |
 | Numeric context | `-<n>` | | Shorthand for `-C <n>` (`-1`..`-9`); the last context flag wins. |
 | Fixed string | `-F` | `--fixed-strings` (alias `--fixed-string`, hidden) | Treat the pattern as a literal string, not a regular expression. |
+| Text (binary) | `-a` | `--text` | Process binary files as text instead of reporting `Binary file <path> matches`. Overrides `-I` (last wins). |
+| Ignore binary | `-I` | | Treat binary files as non-matching silently (no stderr warning). Overrides `-a`/`--text` (last wins). |
 | Ignore case | `-i` | `--ignore-case` | Perform case-insensitive matching. |
 | Count | `-c` | `--count` | Show only the number of matching lines for each file. |
 | Files with matches | `-l` | `--files-with-matches` | Show only the names of files that contain matches. |
@@ -358,12 +360,34 @@ When using `-l`:
 }
 ```
 
-The `warnings` array contains entries for files that could not be read or were skipped (e.g., binary files):
+### Binary Files
+
+Libra follows Git's binary file detection and reporting contract:
+
+- **Detection order:** `.gitattributes`/`.libra_attributes` takes precedence over content inspection. A `diff` attribute forces text, `-diff` forces binary, and the built-in `binary` macro expands in-place to `-diff -merge -text` (so `diff binary` is binary while `binary diff` and `binary !diff` override it; other attribute macros are not expanded). When `diff` is unspecified or set to a driver name (`diff=<driver>`), a file is treated as binary if its first 8,000 bytes contain a NUL byte.
+- **Attribute sources:** Working-tree and `--cached` searches read worktree attribute files and fall back to the index snapshot when a directory lacks an on-disk attribute file. Commit-like revisions (`HEAD`, annotated tags, `<rev>:<path>` blobs) read worktree attributes only (no index fallback). Bare tree objects (`HEAD^{tree}`, `HEAD:`, `<rev>:<dir>`) ignore path attributes and rely on content detection.
+- **Output modes:** Matching binary files print `Binary file <path> matches` (with `<rev>:` prefix for revision searches) and emit no stderr warning. `-l` lists the file name, `-c` prints the matching line count, `-q` exits `0`, and `-L` omits matching binary files. `-I` treats binary files as non-matching silently, and `-a`/`--text` searches them as text; `-a` and `-I` override each other (last wins).
+
+When a binary file matches in `--json` mode, its display name is recorded in `binary_matches` (counted in `total_matches` and `total_files`, omitted from `matches`):
 
 ```json
 {
-  "path": "assets/image.png",
-  "message": "binary file, skipping"
+  "pattern": "ina",
+  "patterns": ["ina"],
+  "context": "working-tree",
+  "total_matches": 1,
+  "total_files": 1,
+  "matches": [],
+  "binary_matches": ["bin"]
+}
+```
+
+The `warnings` array contains entries for files that could not be read or were skipped (e.g., symlinks or files exceeding the 512 KiB limit):
+
+```json
+{
+  "path": "assets/large.dat",
+  "message": "file too large (1048576 bytes, max 524288 bytes)"
 }
 ```
 

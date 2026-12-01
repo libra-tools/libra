@@ -670,8 +670,44 @@ fn test_alternates_prune_dry_run_writes_no_objects() {
         "alternates add",
     );
 
+    let ops_before = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        assert_cli_success(&log_out, "op log before alternates dry-run");
+        super::parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
     let before = super::count_objects_snapshot(p);
     let out = run_libra_command(&["alternates", "prune", "--dry-run"], p);
     assert_cli_success(&out, "alternates prune --dry-run");
     super::assert_no_objects_written(p, &before, "alternates prune --dry-run");
+    let ops_after_dry = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        assert_cli_success(&log_out, "op log after alternates dry-run");
+        super::parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        ops_after_dry, ops_before,
+        "alternates prune --dry-run must not record an operation"
+    );
+
+    // Non-preview form still executes its operation boundary.
+    let real = run_libra_command(&["alternates", "prune"], p);
+    assert_cli_success(&real, "alternates prune");
+    let ops_after_real = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        assert_cli_success(&log_out, "op log after alternates prune");
+        super::parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    assert!(
+        ops_after_real > ops_after_dry,
+        "non-preview alternates prune must record an operation ({ops_after_dry} -> {ops_after_real})"
+    );
 }

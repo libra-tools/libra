@@ -140,7 +140,8 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 | `--force-if-includes` | With `--force-with-lease` (All/Ref forms): additionally require the remote-tracking tip to be integrated locally (reachable from the pushed branch's reflog). Silent no-op with the exact lease form or without a lease (Git parity). |
 | `--thin` | Send REF_DELTA entries against server-known bases (the advertised old tips) — smaller packs on large-blob edits; the server completes them (`index-pack --fix-thin`). Self-contained packs remain the default (unlike git). |
 | `--no-verify` | Bypass the `pre-push` hook. Accepted for compatibility; **no-op** (Libra's push runs no client-side `pre-push` hook, so there is nothing to bypass). | `libra push --no-verify origin main` |
-| `--no-progress` | Suppress the progress meter (the "Compressing objects" / "Writing objects" reporters) on stderr, matching `git push --no-progress`. | `libra push --no-progress origin main` |
+| `--progress` | Force Git-style progress reporting on stderr (`Writing objects: 100% (<n>/<n>), done.` when objects are encoded), even when stderr is not a terminal or `-q` is set. Repeatable and paired with `--no-progress` (last wins). Suppressed in `--json`/`--machine` and `--progress=json` modes. When immediately followed by a global mode word (`json`/`text`/`none`/`auto`), it keeps the global `--progress <MODE>` meaning; to force progress for a remote named one of those words, pass `libra push --progress -- text main` (`--progress=<MODE>` selects the global mode only and does not force the text progress line). | `libra push --progress origin main` |
+| `--no-progress` | Suppress the progress meter (the "Compressing objects" / "Writing objects" reporters) and forced progress line on stderr, matching `git push --no-progress`. Repeatable and paired with `--progress` (last wins). | `libra push --no-progress origin main` |
 | `--porcelain` | Machine-readable output: a `To <url>` header then `<flag>\t<from>:<to>\t<summary>` per ref. Conflicts with `--json`/`--machine`. | `libra push --porcelain origin main` |
 | `-n`, `--dry-run` | Perform negotiation and object collection but skip the actual upload. Reports what would be pushed. | `libra push --dry-run` |
 | `--all`, `--branches` | Push all local branches under `refs/heads/*` to same-named remote branches (sorted by refname, excluding tags). May omit `<repository>` to use `branch.<current>.remote`. Conflicts with `--delete`, `--tags`, `--mirror`, and explicit refspecs. Repeatable (`--all --branches` is equivalent to `--all`). | `libra push --all origin` |
@@ -535,6 +536,7 @@ or configure a separate LFS tool.
 | Porcelain output | `libra push --porcelain` | `git push --porcelain` | N/A |
 | Thin pack | `libra push --thin` (REF_DELTA entries against server-known bases; the self-contained form is the default) | `git push --thin` | N/A |
 | Skip pre-push hook | Accepted, no-op | `git push --no-verify` | N/A |
+| Force progress | `libra push --progress` (prints `Writing objects: 100% (<n>/<n>), done.` on stderr; last wins with `--no-progress`) | `git push --progress` | N/A |
 | Suppress progress | `libra push --no-progress` | `git push --no-progress` | N/A |
 | Atomic / signed / push-option / follow-tags | `libra push --atomic` / `--signed` (signed push certificate built from the repository signing key: generated or imported) / `-o <opt>` / `--follow-tags` | `git push --atomic` / `--signed` / `-o` / `--follow-tags` | N/A |
 | Dry-run | `libra push --dry-run` | `git push --dry-run` | `jj git push --dry-run` |

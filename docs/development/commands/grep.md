@@ -77,8 +77,8 @@ flowchart TD
 | ✅ 已实现 | 文件名分组标题 `--heading`/`--no-heading` | 已重新实现：`--heading` 把文件名作为独立标题行打印，匹配行去掉每行文件名前缀；`--no-heading` 为默认。带集成测试（`test_grep_heading_groups_matches_under_file_name`）。 |
 | ✅ 已实现 | 文件分组空行 `--break`/`--no-break` | 已实现：`--break` 在不同文件的匹配之间插入空行（保留每行前缀，与 Git 一致）；`--no-break` 为默认。带集成测试（`test_grep_break_inserts_blank_line_between_files`）。 |
 | ✅ 已实现 | NUL 分隔输出 `-z`/`--null` | 已重新实现：所有字段分隔符（文件名、行号）改为 NUL，行仍以换行结束；`-lz`/`-Lz` 用 NUL 终止文件名且不输出换行，`-cz` 输出 `path\0count`。带集成测试（`test_grep_null_separates_fields_with_nul_byte`）。 |
-| ✅ 已实现 | 强制文本搜索 `-a`/`--text` | 已重新实现：跳过二进制检测，将二进制文件按文本（UTF-8 lossy）搜索。 |
-| ✅ 已实现（默认行为） | 忽略二进制文件 `-I` | 已重新实现：作为兼容标志接受；二进制文件默认即跳过，`-I` 显式表达该默认。 |
+| ✅ 已实现 | 强制文本搜索 `-a`/`--text` | 按 Git 语义强制按文本搜索二进制文件，与 `-I` 互覆盖（后出现者生效）。 |
+| ✅ 已实现 | 忽略二进制文件 `-I` | 静默忽略二进制文件（无 stderr 告警），与 `-a`/`--text` 互覆盖（后出现者生效）；默认行为已对齐 Git（输出 `Binary file <path> matches`，不再产生 `skipped binary file` 告警）。 |
 
 ## 维护要求
 
@@ -92,4 +92,5 @@ flowchart TD
 
 - 2026-11-13（#478 LG-16，ADR-LG-08 第 2–4 条）：新增 `src/utils/funcname.rs`（默认规则「以字母/`_`/`$` 开头」+ `.gitattributes` `diff=<driver>` 的 `diff.<driver>.xfuncname`/`funcname`）；`-p` 在匹配前输出最近函数头（`path=header`），`-W` 输出完整函数范围（`=`/`-`/`:` 前缀），`-<n>` 等价 `-C <n>`（按 argv 后者生效）；`diff` 的 hunk 头复用同一规则追加函数后缀。测试：`test_grep_function_and_numeric_context_matrix`（X1–X4）、`test_diff_hunk_header_function_context`（X5）、`utils::funcname` 单测。
 - 2026-11-30（#535 GP-03，ADR-GP-05）：`expr::eval_expression_with_columns` 在 `--column` 时关闭 AND/OR 短路并维护偶数层正列 `col` 与奇数层反列 `icol`（选中行按是否 `-v` 取 `col`/`icol` 默认 1，后文上下文行在有匹配列时输出列号，前文上下文与函数头不带列号，`GrepMatch.column` 在 JSON 输出同步）；新增共享命中片段选择器 `find_line_match_fragments`（最左、同起点最长、非重叠、遇零宽命中即止），统一驱动 `-o`（含 `--column` 实际 1-based 起点）与着色高亮；`-b` 保持现有 0-based 最小起点规则不变。测试：`gp03_*` 23 个集成门与 `gp03_gate_set`。
+- 2026-11-30（#535 GP-05，ADR-GP-07）：新增调用级属性读取器 `GrepAttributeReader`（复用候选枚举的单次 `Index::load` 快照、按目录正负缓存、按出现顺序展开内置 `binary` 宏为 `-diff -merge -text`，不展开其它属性宏；支持 `WorktreeOrIndex` / `WorktreeOnly` / `None` 三态，区分 commit/`<rev>:<path>` blob 与裸树 `HEAD^{tree}`）；二进制文件默认按 Git 报告 `Binary file <display> matches`（无 stderr 告警），`-l`/`-c`/`-q`/`-L`/`-v` 同步生效，`-a`/`-I` 互覆盖且后出现者生效；JSON 新增 `binary_matches` 字段（计入 `total_matches`/`total_files`，不进入 `matches`）；debug 构建下提供 `LIBRA_TEST_GREP_ATTR_STATS=1` 索引加载统计钩子。测试：`gp05_*` 29 个集成门与 `gp05_gate_set`。
 

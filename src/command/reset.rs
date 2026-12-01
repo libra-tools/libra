@@ -5,6 +5,7 @@ use std::{
     fs, io,
     io::{BufRead, Read, Write},
     path::{Component, Path, PathBuf},
+    str::FromStr,
 };
 
 use clap::Parser;
@@ -131,6 +132,22 @@ pub struct ResetArgs {
     /// navigation. Requires `-p`.
     #[clap(long = "no-auto-advance", overrides_with = "auto_advance")]
     pub no_auto_advance: bool,
+
+    /// Recover an interrupted `reset --hard` operation by UUID (or pair with
+    /// `--list` to inspect recovery manifests, or `--confirm <PATH>` to delete
+    /// a quarantined backup).
+    #[clap(long = "recover")]
+    pub recover: bool,
+
+    /// List `reset --hard` recovery manifests for the current worktree.
+    /// Requires `--recover`.
+    #[clap(long = "list")]
+    pub list: bool,
+
+    /// Confirm deletion of a single quarantined backup path belonging to the
+    /// named `--recover <UUID>` manifest.
+    #[clap(long = "confirm", value_name = "PATH")]
+    pub confirm: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -221,6 +238,16 @@ async fn execute_safe_inner(
     output: &OutputConfig,
     conclude_sequences: bool,
 ) -> CliResult<()> {
+    if (args.list || args.confirm.is_some()) && !args.recover {
+        let option = if args.list { "--list" } else { "--confirm" };
+        return Err(
+            CliError::command_usage(format!("the option '{option}' requires '--recover'"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+    if args.recover {
+        return run_reset_recover(&args, output).await;
+    }
     if (args.no_auto_advance || args.auto_advance) && !args.patch {
         let option = if args.no_auto_advance {
             "--no-auto-advance"
@@ -734,6 +761,24 @@ enum ResetError {
     #[error("Cannot do a {0} reset in the middle of a merge.")]
     MiddleOfMerge(&'static str),
 
+    #[error(
+        "concurrent modification detected on '{path}' ({detail}); preserved worktree content and quarantined backup at '{backup_path}'"
+    )]
+    ConcurrentWorktreeChange {
+        path: String,
+        backup_path: String,
+        detail: String,
+    },
+
+    #[error("atomic no-replace worktree rename is not supported: {0}")]
+    UnsupportedAtomicNoReplace(String),
+
+    #[error("{0}")]
+    ExternalRefConflict(String),
+
+    #[error("reset recovery state is corrupt: {0}")]
+    RecoveryCorrupt(String),
+
     #[error("{primary}; rollback failed: {rollback}")]
     Rollback {
         primary: Box<ResetError>,
@@ -776,6 +821,10 @@ impl ResetError {
             Self::InvalidCoreBare(_) => StableErrorCode::CliInvalidArguments,
             Self::CoreBareRead(_) => StableErrorCode::IoReadFailed,
             Self::MiddleOfMerge(_) => StableErrorCode::RepoStateInvalid,
+            Self::ConcurrentWorktreeChange { .. } => StableErrorCode::ConflictOperationBlocked,
+            Self::UnsupportedAtomicNoReplace(_) => StableErrorCode::Unsupported,
+            Self::ExternalRefConflict(_) => StableErrorCode::ConflictOperationBlocked,
+            Self::RecoveryCorrupt(_) => StableErrorCode::RepoCorrupt,
             Self::Rollback { primary, .. } => primary.stable_code(),
         }
     }
@@ -837,7 +886,11 @@ impl ResetError {
             | Self::MixedInBare
             | Self::InvalidCoreBare(_)
             | Self::CoreBareRead(_)
-            | Self::MiddleOfMerge(_) => None,
+            | Self::MiddleOfMerge(_)
+            | Self::ConcurrentWorktreeChange { .. }
+            | Self::UnsupportedAtomicNoReplace(_)
+            | Self::ExternalRefConflict(_)
+            | Self::RecoveryCorrupt(_) => None,
             Self::Rollback { primary, .. } => primary.hint(),
         }
     }
@@ -926,7 +979,7 @@ async fn reject_reset_on_ai_managed_current_branch() -> Result<(), ResetError> {
 /// an unparseable `core.bare` reports `LBR-CLI-002` (exit 129) instead of
 /// tripping Operation v2's `snapshot.rs` working-copy scan (`LBR-INTERNAL-001`).
 pub(crate) async fn validate_core_bare_preflight(args: &ResetArgs) -> CliResult<()> {
-    if args.soft || args.patch {
+    if args.soft || args.patch || args.recover {
         return Ok(());
     }
     if util::try_get_storage_path(None).is_err() {
@@ -1690,30 +1743,11 @@ fn unmerged_paths(index: &Index) -> HashSet<PathBuf> {
         .collect()
 }
 
-fn carry_unmerged_entries(source: &Index, target: &mut Index) -> Result<(), ResetError> {
-    let paths = unmerged_paths(source);
-    for path in &paths {
-        let path_str = path
-            .to_str()
-            .ok_or_else(|| ResetError::InvalidPathspecEncoding(path.display().to_string()))?;
-        target.remove(path_str, 0);
-    }
-    for stage in 1..=3 {
-        for entry in source.tracked_entries(stage) {
-            let mut carried = IndexEntry::new_from_blob(entry.name.clone(), entry.hash, entry.size);
-            carried.mode = entry.mode;
-            carried.flags.stage = stage;
-            target.add(carried);
-        }
-    }
-    Ok(())
-}
-
 fn build_guarded_reset_plan(
     mode: ResetMode,
     current_index: &Index,
     head_index: &Index,
-    mut target_index: Index,
+    target_index: Index,
 ) -> Result<GuardedResetPlan, ResetError> {
     let current = stage_zero_values(current_index)?;
     let head = stage_zero_values(head_index)?;
@@ -1726,12 +1760,23 @@ fn build_guarded_reset_plan(
     paths.extend(current.keys().cloned());
     paths.extend(head.keys().cloned());
     paths.extend(target.keys().cloned());
+    if matches!(mode, ResetMode::Merge) {
+        paths.extend(unmerged.iter().cloned());
+    }
 
     let untracked =
         worktree::untracked_workdir_paths(current_index).map_err(ResetError::WorktreeRead)?;
     let mut worktree_updates = Vec::new();
     for path in paths {
         if matches!(mode, ResetMode::Merge) && unmerged.contains(&path) {
+            let target_value = target.get(&path).copied();
+            if let Some(value) = target_value {
+                let _: git_internal::internal::object::blob::Blob = load_object(&value.hash)
+                    .map_err(|error| {
+                        object_load_error("blob", value.hash.to_string(), error.to_string())
+                    })?;
+            }
+            worktree_updates.push((path, target_value));
             continue;
         }
         if let Some(blocker) = blocking_worktree_ancestor(&path)? {
@@ -1800,9 +1845,6 @@ fn build_guarded_reset_plan(
         }
     }
 
-    if matches!(mode, ResetMode::Merge) {
-        carry_unmerged_entries(current_index, &mut target_index)?;
-    }
     Ok(GuardedResetPlan {
         target_index,
         worktree_updates,
@@ -1912,13 +1954,31 @@ fn write_guarded_worktree_value(
             ))
         })?;
     }
-    if full_path.is_dir() {
-        fs::remove_dir(&full_path).map_err(|error| {
-            ResetError::WorktreeRestore(format!(
-                "failed to replace directory {}: {error}",
+    match fs::symlink_metadata(&full_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            fs::remove_file(&full_path).map_err(|error| {
+                ResetError::WorktreeRestore(format!(
+                    "failed to replace symlink {}: {error}",
+                    full_path.display()
+                ))
+            })?;
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            fs::remove_dir(&full_path).map_err(|error| {
+                ResetError::WorktreeRestore(format!(
+                    "failed to replace directory {}: {error}",
+                    full_path.display()
+                ))
+            })?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ResetError::WorktreeRead(format!(
+                "failed to inspect {}: {error}",
                 full_path.display()
-            ))
-        })?;
+            )));
+        }
     }
     let mode = index_mode_to_tree_mode(value.mode)?;
     write_worktree_entry(&full_path, mode, &blob.data)
@@ -2132,6 +2192,21 @@ fn maybe_inject_rollback_failure(mode: ResetMode) -> Result<(), ResetError> {
     Ok(())
 }
 
+fn maybe_inject_after_guarded_worktree_failure(updates: usize) -> Result<(), ResetError> {
+    #[cfg(debug_assertions)]
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_RESET_FAIL_AFTER_GUARDED_WORKTREE")
+            .is_ok_and(|value| value == "1")
+    {
+        return Err(ResetError::WorktreeRestore(format!(
+            "test-injected failure after {updates} guarded worktree update(s)"
+        )));
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = updates;
+    Ok(())
+}
+
 fn maybe_inject_merge_apply_failure() -> Result<(), ResetError> {
     #[cfg(debug_assertions)]
     if std::env::var_os("LIBRA_TEST").is_some()
@@ -2198,6 +2273,7 @@ where
             &plan.worktree_updates,
             Some(&mut worktree_snapshot),
         )?;
+        maybe_inject_after_guarded_worktree_failure(stats.files_restored)?;
         post_worktree_check()?;
         index_written = true;
         plan.target_index
@@ -3136,6 +3212,7 @@ async fn perform_reset(
     target_ref_str: &str, // e.g, "HEAD~2"
 ) -> Result<ResetStats, ResetError> {
     // avoids holding the transaction open while doing read-only preparations.
+    let need_head_state = matches!(mode, ResetMode::Hard);
     let (old_oid, current_head_state) = match crate::storage::runtime::detect_current_repo_backend()
         .map_err(|error| ResetError::HeadUpdate(error.to_string()))?
     {
@@ -3148,7 +3225,7 @@ async fn perform_reset(
                 .await
                 .map_err(map_reset_head_commit_error)?
                 .ok_or(ResetError::HeadUnborn)?;
-            let current_head_state = if old_oid != target_commit_id {
+            let current_head_state = if need_head_state || old_oid != target_commit_id {
                 Some(
                     Head::current_for_scope_result_with_store(&*store, &scope)
                         .await
@@ -3165,7 +3242,7 @@ async fn perform_reset(
                 .await
                 .map_err(map_reset_head_commit_error)?
                 .ok_or(ResetError::HeadUnborn)?;
-            let current_head_state = if old_oid != target_commit_id {
+            let current_head_state = if need_head_state || old_oid != target_commit_id {
                 Some(Head::current_with_conn(&db).await)
             } else {
                 None
@@ -3182,6 +3259,12 @@ async fn perform_reset(
             target_ref_str,
         )
         .await;
+    }
+    if matches!(mode, ResetMode::Hard) {
+        let head_state = current_head_state
+            .ok_or_else(|| ResetError::HeadUpdate("missing HEAD state for reset --hard".into()))?;
+        return perform_hard_reset_durable(target_commit_id, old_oid, head_state, target_ref_str)
+            .await;
     }
     let index_snapshot = if matches!(mode, ResetMode::Mixed | ResetMode::Hard) {
         Some(capture_index_snapshot()?)
@@ -3443,6 +3526,1562 @@ fn merge_reset_failure(error: ResetError, rollback: Result<(), ResetError>) -> R
             rollback: Box::new(rollback_error),
         },
     }
+}
+
+#[cfg(debug_assertions)]
+fn simulate_reset_hard_crash(stage: &str, op_uuid: &str) -> ! {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "fatal: simulated crash at reset failpoint '{stage}' (uuid={op_uuid})"
+    );
+    let _ = std::io::stderr().flush();
+    std::process::exit(137);
+}
+
+#[cfg(not(debug_assertions))]
+fn simulate_reset_hard_crash(_stage: &str, _op_uuid: &str) {}
+
+fn tree_mode_to_u32(mode: TreeItemMode) -> u32 {
+    match mode {
+        TreeItemMode::BlobExecutable => 0o100755,
+        TreeItemMode::Link => 0o120000,
+        TreeItemMode::Commit => 0o160000,
+        _ => 0o100644,
+    }
+}
+
+fn save_index_atomic_fsync(index: &Index, index_path: &Path) -> Result<(), ResetError> {
+    let parent = index_path.parent().ok_or_else(|| {
+        ResetError::IndexSave(format!(
+            "index path '{}' has no parent",
+            index_path.display()
+        ))
+    })?;
+    let tmp = parent.join(format!(".index-reset-{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(err) = index.save(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ResetError::IndexSave(err.to_string()));
+    }
+    if let Ok(file) = fs::File::open(&tmp)
+        && let Err(err) = file.sync_all()
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(ResetError::IndexSave(format!(
+            "failed to fsync staged index: {err}"
+        )));
+    }
+    fs::rename(&tmp, index_path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        ResetError::IndexSave(format!("failed to replace index: {err}"))
+    })?;
+    crate::internal::worktree_io::recovery::fsync_dir(parent)
+        .map_err(|err| ResetError::IndexSave(format!("failed to fsync index dir: {err}")))?;
+    Ok(())
+}
+
+fn map_recovery_err(err: crate::internal::worktree_io::recovery::ResetRecoveryError) -> ResetError {
+    use crate::internal::worktree_io::recovery::ResetRecoveryError;
+    match err {
+        ResetRecoveryError::Unsupported(msg) => ResetError::UnsupportedAtomicNoReplace(msg),
+        ResetRecoveryError::CorruptManifest { path, detail } => {
+            ResetError::RecoveryCorrupt(format!("{}: {detail}", path.display()))
+        }
+        ResetRecoveryError::ExternalRefConflict { .. } => {
+            ResetError::ExternalRefConflict(err.to_string())
+        }
+        other => ResetError::WorktreeRestore(other.to_string()),
+    }
+}
+
+fn install_target_entry_noreplace(
+    full_path: &Path,
+    rel_path: &Path,
+    blob_oid: &ObjectHash,
+    target_mode: u32,
+) -> Result<(), ResetError> {
+    use crate::internal::worktree_io::recovery;
+    let blob: git_internal::internal::object::blob::Blob = load_object(blob_oid)
+        .map_err(|e| object_load_error("blob", blob_oid.to_string(), e.to_string()))?;
+    if let Some(parent) = full_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            ResetError::WorktreeRestore(format!(
+                "failed to create directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(full_path)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        fs::remove_dir(full_path).map_err(|e| {
+            ResetError::WorktreeRestore(format!(
+                "failed to clear empty directory {}: {e}",
+                full_path.display()
+            ))
+        })?;
+    }
+    if target_mode == 0o120000 {
+        #[cfg(unix)]
+        {
+            use std::{
+                ffi::OsStr,
+                os::unix::{ffi::OsStrExt, fs::symlink},
+            };
+            let target = Path::new(OsStr::from_bytes(&blob.data));
+            symlink(target, full_path).map_err(|e| {
+                ResetError::WorktreeRestore(format!(
+                    "failed to create symlink {}: {e}",
+                    rel_path.display()
+                ))
+            })?;
+            if let Some(parent) = full_path.parent() {
+                recovery::fsync_dir(parent).map_err(|e| {
+                    ResetError::WorktreeRestore(format!(
+                        "failed to fsync parent dir for {}: {e}",
+                        rel_path.display()
+                    ))
+                })?;
+            }
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(ResetError::WorktreeRestore(format!(
+                "symlink materialization is not supported on this platform: {}",
+                rel_path.display()
+            )));
+        }
+    }
+    recovery::install_bytes_noreplace_fsync(
+        full_path,
+        &blob.data,
+        recovery::InstallFileMode::Umask {
+            executable: target_mode == 0o100755,
+        },
+    )
+    .map_err(|err| {
+        if err.kind() == io::ErrorKind::Unsupported {
+            ResetError::UnsupportedAtomicNoReplace(err.to_string())
+        } else {
+            ResetError::WorktreeRestore(format!("failed to install {}: {err}", rel_path.display()))
+        }
+    })
+}
+
+fn restore_resource_from_backup(
+    workdir: &Path,
+    bdir: &Path,
+    res: &mut crate::internal::worktree_io::recovery::ResetResourceRecord,
+) -> Result<(), ResetError> {
+    use crate::{
+        internal::worktree_io::recovery::{self, ResourceRecoveryOutcome},
+        utils::beneath::EntryKind,
+    };
+
+    let rel_path = Path::new(&res.path);
+    let full_path = workdir.join(rel_path);
+    let current_id = recovery::capture_physical_identity(workdir, rel_path)
+        .map_err(|e| ResetError::WorktreeRead(format!("inspect {}: {e}", res.path)))?;
+
+    // Already matches pre-reset state (idempotent).
+    if current_id == res.pre_identity {
+        res.outcome = ResourceRecoveryOutcome::RolledBack;
+        return Ok(());
+    }
+
+    // If something currently exists at the path, ONLY remove it if it matches
+    // what we installed (never overwrite post-install user edits!).
+    if current_id.is_some() {
+        let matches_installed = res
+            .installed_identity
+            .as_ref()
+            .is_some_and(|installed| current_id.as_ref() == Some(installed));
+        if !matches_installed {
+            res.outcome = ResourceRecoveryOutcome::Unreconciled;
+            res.conflict_detail = Some(
+                "worktree entry modified externally after reset installation; preserving current content and backup"
+                    .to_string(),
+            );
+            return Ok(());
+        }
+        match fs::symlink_metadata(&full_path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                fs::remove_dir(&full_path).map_err(|e| {
+                    ResetError::WorktreeRestore(format!(
+                        "remove installed dir {} during rollback: {e}",
+                        res.path
+                    ))
+                })?;
+            }
+            Ok(_) => {
+                fs::remove_file(&full_path).map_err(|e| {
+                    ResetError::WorktreeRestore(format!(
+                        "remove installed file {} during rollback: {e}",
+                        res.path
+                    ))
+                })?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ResetError::WorktreeRead(format!(
+                    "inspect {} during rollback: {e}",
+                    res.path
+                )));
+            }
+        }
+    }
+
+    // Restore pre-existing entry from backup without deleting the backup (AC5).
+    if res.pre_existed {
+        let Some(pre_id) = res.pre_identity.as_ref() else {
+            res.outcome = ResourceRecoveryOutcome::Unreconciled;
+            return Ok(());
+        };
+        match pre_id.kind {
+            EntryKind::Symlink =>
+            {
+                #[cfg(unix)]
+                if let Some(target) = pre_id.symlink_target.as_deref() {
+                    if let Some(parent) = full_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    std::os::unix::fs::symlink(target, &full_path).map_err(|e| {
+                        ResetError::WorktreeRestore(format!(
+                            "restore symlink {} during rollback: {e}",
+                            res.path
+                        ))
+                    })?;
+                    if let Some(parent) = full_path.parent() {
+                        let _ = recovery::fsync_dir(parent);
+                    }
+                }
+            }
+            EntryKind::Directory => {
+                fs::create_dir_all(&full_path).map_err(|e| {
+                    ResetError::WorktreeRestore(format!(
+                        "restore directory {} during rollback: {e}",
+                        res.path
+                    ))
+                })?;
+            }
+            EntryKind::File | EntryKind::Other => {
+                if let Some(backup_rel) = res.backup_rel_path.as_deref() {
+                    let backup_path = bdir.join(backup_rel);
+                    let bytes = fs::read(&backup_path).map_err(|e| {
+                        ResetError::WorktreeRestore(format!(
+                            "read backup {} for {}: {e}",
+                            backup_path.display(),
+                            res.path
+                        ))
+                    })?;
+                    recovery::install_bytes_noreplace_fsync(
+                        &full_path,
+                        &bytes,
+                        recovery::InstallFileMode::Exact(pre_id.mode),
+                    )
+                    .map_err(|e| {
+                        ResetError::WorktreeRestore(format!(
+                            "restore {} from backup: {e}",
+                            res.path
+                        ))
+                    })?;
+                }
+            }
+        }
+    }
+    res.outcome = ResourceRecoveryOutcome::RolledBack;
+    Ok(())
+}
+
+fn rollback_hard_reset_from_manifest(
+    workdir: &Path,
+    gitdir: &Path,
+    manifest: &mut crate::internal::worktree_io::recovery::ResetRecoveryManifest,
+) -> Result<(), ResetError> {
+    use crate::internal::worktree_io::recovery::{self, ResetRecoveryPhase};
+
+    let bdir = recovery::backups_dir(gitdir, &manifest.op_uuid);
+
+    // Restore index from backup if it was modified by us (without clobbering
+    // external edits).
+    let index_path = gitdir.join("index");
+    if let Some(backup_rel) = manifest.index_backup.backup_rel_path.as_deref() {
+        let current_idx = recovery::capture_file_identity(&index_path)
+            .map_err(|e| ResetError::IndexLoad(e.to_string()))?;
+        let should_restore_idx = current_idx != manifest.index_backup.pre_identity
+            && (manifest.index_backup.post_identity.is_none()
+                || current_idx == manifest.index_backup.post_identity);
+        if should_restore_idx {
+            let backup_idx = bdir.join(backup_rel);
+            if backup_idx.exists() {
+                let bytes = fs::read(&backup_idx).map_err(|e| {
+                    ResetError::IndexSave(format!(
+                        "read index backup {}: {e}",
+                        backup_idx.display()
+                    ))
+                })?;
+                recovery::write_file_atomic_fsync(&index_path, &bytes)
+                    .map_err(|e| ResetError::IndexSave(format!("restore index backup: {e}")))?;
+            }
+        }
+    }
+
+    // Recreate any empty directories removed during Phase 2 shallowest-first
+    // before restoring files inside them.
+    let mut dirs_to_create: Vec<&Path> = manifest
+        .removed_empty_dirs
+        .iter()
+        .map(|d| Path::new(d.path.as_str()))
+        .collect();
+    dirs_to_create.sort_by_key(|p| p.components().count());
+    dirs_to_create.dedup();
+    for rel_dir in dirs_to_create {
+        let full_dir = workdir.join(rel_dir);
+        fs::create_dir_all(&full_dir).map_err(|e| {
+            ResetError::WorktreeRestore(format!(
+                "restore removed directory {} during rollback: {e}",
+                rel_dir.display()
+            ))
+        })?;
+    }
+
+    // Restore worktree resources deepest-first (to clear nested files first)
+    // then shallowest-first; since our restore handles each file individually,
+    // restoring in reverse path order handles dir/file transitions cleanly.
+    for idx in (0..manifest.resources.len()).rev() {
+        if matches!(
+            manifest.resources[idx].outcome,
+            recovery::ResourceRecoveryOutcome::Unreconciled
+        ) {
+            continue;
+        }
+        restore_resource_from_backup(workdir, &bdir, &mut manifest.resources[idx])?;
+    }
+
+    // Restore exact Unix permissions on removed empty directories deepest-first
+    // so restrictive parent modes never block restoring children.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut dir_modes: Vec<(&Path, u32)> = manifest
+            .removed_empty_dirs
+            .iter()
+            .map(|d| (Path::new(d.path.as_str()), d.unix_mode))
+            .collect();
+        dir_modes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+        for (rel_dir, unix_mode) in dir_modes {
+            let full_dir = workdir.join(rel_dir);
+            if full_dir.exists() {
+                fs::set_permissions(&full_dir, fs::Permissions::from_mode(unix_mode)).map_err(
+                    |e| {
+                        ResetError::WorktreeRestore(format!(
+                            "restore permissions for directory {} during rollback: {e}",
+                            rel_dir.display()
+                        ))
+                    },
+                )?;
+            }
+        }
+    }
+
+    manifest.phase = ResetRecoveryPhase::RolledBack;
+    manifest.updated_at_ms = recovery::now_millis();
+    recovery::write_manifest_atomic_fsync(gitdir, manifest).map_err(map_recovery_err)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_reset_hard_txn(
+    common_storage: &Path,
+    current_head_state: &Head,
+    old_oid: ObjectHash,
+    target_commit_id: ObjectHash,
+    target_ref_str: &str,
+    op_uuid: &str,
+    outer_op_id: Option<&str>,
+    workspace_id: &str,
+) -> Result<(), ResetError> {
+    use crate::internal::{
+        operation::{JournalEntry, JournalPhase, OperationStoreV2},
+        worktree_io::recovery,
+    };
+
+    let inject_stale_ref = recovery::check_reset_failpoint("stale_ref");
+    let inject_reflog_fail = recovery::check_reset_failpoint("reflog_write_fail");
+    let inject_journal_fail = recovery::check_reset_failpoint("journal_write_fail");
+
+    let ref_key_str = match current_head_state {
+        Head::Branch(name) => format!("refs/heads/{name}"),
+        Head::Detached(_) => "HEAD".to_string(),
+    };
+    let journal_id = recovery::reset_commit_journal_id(op_uuid);
+    let op_id = outer_op_id
+        .map(ToString::to_string)
+        .unwrap_or_else(|| op_uuid.to_string());
+    let now_ms = recovery::now_millis();
+    let payload = serde_json::json!({
+        "kind": "reset_hard_commit",
+        "reset_uuid": op_uuid,
+        "workspace_id": workspace_id,
+        "ref_key": ref_key_str,
+        "old_oid": old_oid.to_string(),
+        "target_oid": target_commit_id.to_string(),
+    })
+    .to_string();
+
+    let action = ReflogAction::Reset {
+        target: target_ref_str.to_string(),
+    };
+    let context = ReflogContext {
+        old_oid: old_oid.to_string(),
+        new_oid: target_commit_id.to_string(),
+        action,
+    };
+
+    let backend = crate::storage::runtime::detect_repo_backend(common_storage)
+        .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let mut reflogs = Vec::new();
+                if old_oid != target_commit_id {
+                    let config_store =
+                        crate::storage::runtime::open_repo_config_store_read_only(common_storage)
+                            .await
+                            .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+                    let head_reflog =
+                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                            &*config_store,
+                            &context,
+                            crate::internal::reflog::HEAD,
+                        )
+                        .await;
+                    reflogs.push(head_reflog);
+                    if let Head::Branch(branch_name) = current_head_state {
+                        let branch_reflog =
+                            crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                                &*config_store,
+                                &context,
+                                &format!("refs/heads/{branch_name}"),
+                            )
+                            .await;
+                        reflogs.push(branch_reflog);
+                    }
+                    drop(config_store);
+                }
+
+                let state_store =
+                    crate::storage::RedbGitStateStore::open_for_common_storage_read_write(
+                        common_storage,
+                    )
+                    .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+
+                let key = match current_head_state {
+                    Head::Branch(branch_name) => crate::storage::git_store::RefKey::LocalBranch {
+                        name: branch_name.clone(),
+                    },
+                    Head::Detached(_) => crate::storage::git_store::RefKey::LocalHead {
+                        worktree_id: crate::utils::util::current_worktree_id(),
+                    },
+                };
+                let expected_oid_str = if inject_stale_ref {
+                    "0".repeat(old_oid.to_string().len())
+                } else {
+                    old_oid.to_string()
+                };
+                let expected = crate::storage::git_store::RefTarget::Direct(expected_oid_str);
+                let new_target =
+                    crate::storage::git_store::RefTarget::Direct(target_commit_id.to_string());
+                let jrn = crate::storage::git_state_store::OperationJournalRecord {
+                    journal_id,
+                    op_id,
+                    phase: JournalPhase::Publish.to_string(),
+                    pre_view_oid: None,
+                    target_view_oid: None,
+                    owner: format!("reset-hard:{op_uuid}"),
+                    updated_at: now_ms,
+                    recovery_payload: Some(payload),
+                };
+
+                let outcome = state_store
+                    .commit_reset_hard_ref_cas_and_journal(
+                        &key,
+                        Some(&expected),
+                        Some(&new_target),
+                        &reflogs,
+                        &jrn,
+                        inject_reflog_fail,
+                        inject_journal_fail,
+                    )
+                    .await
+                    .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+                if !matches!(
+                    outcome,
+                    crate::storage::git_store::RefCasOutcome::Applied { .. }
+                ) {
+                    return Err(ResetError::HeadUpdate(format!(
+                        "concurrent ref update while committing reset --hard on '{ref_key_str}'"
+                    )));
+                }
+                Ok(())
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = (
+                    inject_stale_ref,
+                    inject_reflog_fail,
+                    inject_journal_fail,
+                    journal_id,
+                    op_id,
+                    now_ms,
+                    payload,
+                    context,
+                );
+                Err(ResetError::HeadUpdate(
+                    "this binary was compiled without storage-redb".to_string(),
+                ))
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::worktree_scope::request_db()
+                .await
+                .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+            let txn = crate::internal::db::begin_write_transaction(&db)
+                .await
+                .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
+
+            let txn_result: Result<(), ResetError> = async {
+                // Step 1: CAS verify expected ref inside the single write transaction.
+                if inject_stale_ref {
+                    return Err(ResetError::HeadUpdate(format!(
+                        "test-injected stale ref CAS failure on '{ref_key_str}'"
+                    )));
+                }
+                let actual_head = Head::current_with_conn(&txn).await;
+                match (current_head_state, &actual_head) {
+                    (Head::Branch(expected_branch), Head::Branch(actual_branch))
+                        if expected_branch == actual_branch =>
+                    {
+                        let actual_oid = Head::current_commit_result_with_conn(&txn)
+                            .await
+                            .map_err(map_reset_head_commit_error)?;
+                        if actual_oid != Some(old_oid) {
+                            return Err(ResetError::HeadUpdate(format!(
+                                "concurrent ref update while resetting branch '{expected_branch}'"
+                            )));
+                        }
+                    }
+                    (Head::Detached(_), Head::Detached(actual_oid)) if *actual_oid == old_oid => {}
+                    _ => {
+                        return Err(ResetError::HeadUpdate(format!(
+                            "concurrent HEAD change while committing reset --hard on '{ref_key_str}'"
+                        )));
+                    }
+                }
+
+                // Step 2: Update ref & insert reflog when ref moves.
+                if old_oid != target_commit_id {
+                    match current_head_state {
+                        Head::Branch(branch_name) => {
+                            Branch::update_branch_with_conn(
+                                &txn,
+                                branch_name,
+                                &target_commit_id.to_string(),
+                                None,
+                            )
+                            .await
+                            .map_err(|e| ResetError::HeadUpdate(e.to_string()))?;
+                        }
+                        Head::Detached(_) => {
+                            Head::update_result_with_conn(
+                                &txn,
+                                Head::Detached(target_commit_id),
+                                None,
+                            )
+                            .await
+                            .map_err(|e| ResetError::HeadUpdate(e.to_string()))?;
+                        }
+                    }
+                    if inject_reflog_fail {
+                        return Err(ResetError::HeadUpdate(
+                            "test-injected reflog write failure in reset --hard transaction"
+                                .to_string(),
+                        ));
+                    }
+                    crate::internal::reflog::Reflog::insert(&txn, context, true)
+                        .await
+                        .map_err(|e| ResetError::HeadUpdate(e.to_string()))?;
+                } else if inject_reflog_fail {
+                    return Err(ResetError::HeadUpdate(
+                        "test-injected reflog write failure in reset --hard transaction"
+                            .to_string(),
+                    ));
+                }
+
+                // Step 3: Write authoritative `operation_journal` receipt in the SAME txn.
+                if inject_journal_fail {
+                    return Err(ResetError::HeadUpdate(
+                        "test-injected journal write failure in reset --hard transaction"
+                            .to_string(),
+                    ));
+                }
+                let entry = JournalEntry {
+                    journal_id,
+                    op_id,
+                    phase: JournalPhase::Publish,
+                    pre_view_oid: None,
+                    target_view_oid: None,
+                    owner: format!("reset-hard:{op_uuid}"),
+                    updated_at: now_ms,
+                    recovery_payload: Some(payload),
+                };
+                OperationStoreV2::append_journal_with_txn(&txn, &entry)
+                    .await
+                    .map_err(|e| ResetError::HeadUpdate(e.to_string()))?;
+                Ok(())
+            }
+            .await;
+
+            match txn_result {
+                Ok(()) => txn
+                    .commit()
+                    .await
+                    .map_err(|e| ResetError::HeadUpdate(e.to_string())),
+                Err(err) => {
+                    let _ = txn.rollback().await;
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+async fn perform_hard_reset_durable(
+    target_commit_id: ObjectHash,
+    old_oid: ObjectHash,
+    current_head_state: Head,
+    target_ref_str: &str,
+) -> Result<ResetStats, ResetError> {
+    use crate::{
+        internal::worktree_io::recovery::{
+            self, IndexBackupRecord, ResetRecoveryManifest, ResetRecoveryPhase,
+            ResetResourceRecord, ResourceRecoveryOutcome,
+        },
+        utils::beneath::EntryKind,
+    };
+
+    let workdir = util::working_dir();
+    let gitdir = util::request_worktree_gitdir_strict();
+    let common_storage = util::try_get_storage_path(None).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            ResetError::NotInRepo
+        } else {
+            ResetError::WorktreeRead(format!("failed to locate repository storage: {source}"))
+        }
+    })?;
+    let workspace_id = util::current_worktree_id().unwrap_or_else(|| "main".to_string());
+
+    // Fail-closed before any mutation if atomic no-replace rename is unsupported.
+    recovery::check_atomic_noreplace_supported(&recovery::recovery_dir(&gitdir))
+        .map_err(map_recovery_err)?;
+
+    let target_commit: Commit = load_object(&target_commit_id)
+        .map_err(|e| object_load_error("commit", target_commit_id.to_string(), e.to_string()))?;
+    let target_tree: Tree = load_object(&target_commit.tree_id)
+        .map_err(|e| object_load_error("tree", target_commit.tree_id.to_string(), e.to_string()))?;
+    let target_items = target_tree.get_plain_items_with_mode()?;
+    let target_set_with_gitlinks: HashSet<PathBuf> =
+        target_items.iter().map(|(p, _, _)| p.clone()).collect();
+    let mut target_map: HashMap<PathBuf, (ObjectHash, TreeItemMode)> = HashMap::new();
+    for (rel, oid, mode) in target_items {
+        if mode != TreeItemMode::Commit {
+            target_map.insert(rel, (oid, mode));
+        }
+    }
+
+    let previously_tracked = tracked_paths_for_hard_reset(&old_oid)?;
+    let unmerged_set = Index::load(path::index())
+        .map(|idx| unmerged_paths(&idx))
+        .unwrap_or_default();
+
+    // Determine exact set of worktree paths that need removal or re-materialization.
+    let mut candidate_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for rel in &previously_tracked {
+        if !target_set_with_gitlinks.contains(rel) {
+            candidate_paths.insert(rel.clone());
+        }
+    }
+    for (rel, (oid, mode)) in &target_map {
+        let blob: git_internal::internal::object::blob::Blob = load_object(oid)
+            .map_err(|e| object_load_error("blob", oid.to_string(), e.to_string()))?;
+        let full = workdir.join(rel);
+        let matches = worktree_entry_matches(&full, *mode, &blob.data)?;
+        if !matches || unmerged_set.contains(rel) {
+            candidate_paths.insert(rel.clone());
+        }
+    }
+
+    let mut resources = Vec::with_capacity(candidate_paths.len());
+    for rel in &candidate_paths {
+        validate_guarded_relative_path(rel)?;
+        let pre_identity = recovery::capture_physical_identity(&workdir, rel)
+            .map_err(|e| ResetError::WorktreeRead(format!("inspect {}: {e}", rel.display())))?;
+        let (target_blob_oid, target_mode) = match target_map.get(rel) {
+            Some((oid, mode)) => (Some(oid.to_string()), Some(tree_mode_to_u32(*mode))),
+            None => (None, None),
+        };
+        resources.push(ResetResourceRecord {
+            path: rel.to_string_lossy().into_owned(),
+            backup_rel_path: None,
+            pre_existed: pre_identity.is_some(),
+            pre_identity,
+            target_blob_oid,
+            target_mode,
+            installed_identity: None,
+            outcome: ResourceRecoveryOutcome::Pending,
+            conflict_detail: None,
+        });
+    }
+
+    let index_path = path::index();
+    let pre_index_identity = recovery::capture_file_identity(&index_path)
+        .map_err(|e| ResetError::IndexLoad(e.to_string()))?;
+    let op_uuid = uuid::Uuid::new_v4().to_string();
+    let outer_op_id = crate::internal::operation::current_operation_id();
+    let (ref_kind, branch_name) = match &current_head_state {
+        Head::Branch(name) => ("branch".to_string(), Some(name.clone())),
+        Head::Detached(_) => ("detached".to_string(), None),
+    };
+    let now = recovery::now_millis();
+    let mut manifest = ResetRecoveryManifest {
+        version: recovery::RESET_RECOVERY_MANIFEST_VERSION,
+        op_uuid: op_uuid.clone(),
+        outer_op_id,
+        workspace_id,
+        phase: ResetRecoveryPhase::Intent,
+        external_ref_conflict: false,
+        ref_kind,
+        branch_name,
+        old_oid: old_oid.to_string(),
+        target_oid: target_commit_id.to_string(),
+        target_ref_str: target_ref_str.to_string(),
+        index_backup: IndexBackupRecord {
+            existed: pre_index_identity.is_some(),
+            backup_rel_path: None,
+            pre_identity: pre_index_identity,
+            post_identity: None,
+        },
+        resources,
+        removed_empty_dirs: Vec::new(),
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+
+    // Phase 1: persist & fsync INTENT manifest before any disk mutation.
+    recovery::write_manifest_atomic_fsync(&gitdir, &manifest).map_err(map_recovery_err)?;
+    if recovery::check_reset_failpoint("intent") {
+        simulate_reset_hard_crash("intent", &manifest.op_uuid);
+    }
+
+    // Phase 2: backup index & quarantine/back up pre-existing worktree entries (BACKED_UP).
+    let bdir = recovery::backups_dir(&gitdir, &manifest.op_uuid);
+    fs::create_dir_all(&bdir).map_err(|e| {
+        ResetError::WorktreeRestore(format!("create backups dir {}: {e}", bdir.display()))
+    })?;
+    if let Some(parent) = bdir.parent() {
+        let _ = recovery::fsync_dir(parent);
+    }
+    if manifest.index_backup.existed {
+        let idx_bak = bdir.join("index.bak");
+        recovery::copy_file_noreplace_fsync(&index_path, &idx_bak).map_err(|e| {
+            ResetError::IndexSave(format!("backup index to {}: {e}", idx_bak.display()))
+        })?;
+        manifest.index_backup.backup_rel_path = Some("index.bak".to_string());
+    }
+
+    // Pick a deterministic target index for debug-only concurrency failpoints
+    // (preferring an unmerged existing file when present).
+    let failpoint_target_idx = manifest
+        .resources
+        .iter()
+        .enumerate()
+        .find(|(_, r)| {
+            r.pre_existed
+                && r.pre_identity
+                    .as_ref()
+                    .is_some_and(|id| id.kind == EntryKind::File)
+                && unmerged_set.contains(Path::new(&r.path))
+        })
+        .or_else(|| {
+            manifest.resources.iter().enumerate().find(|(_, r)| {
+                r.pre_existed
+                    && r.pre_identity
+                        .as_ref()
+                        .is_some_and(|id| id.kind == EntryKind::File)
+            })
+        })
+        .map(|(i, _)| i);
+
+    let mut fd_post_write_handle: Option<(usize, PathBuf, fs::File)> = None;
+    let mut files_restored = 0usize;
+
+    for idx in 0..manifest.resources.len() {
+        let rel_path = PathBuf::from(&manifest.resources[idx].path);
+        let full_path = workdir.join(&rel_path);
+        let pre_existed = manifest.resources[idx].pre_existed;
+        let pre_kind = manifest.resources[idx]
+            .pre_identity
+            .as_ref()
+            .map(|id| id.kind);
+
+        if pre_existed {
+            let backup_rel = format!("res-{idx}.bak");
+            let backup_path = bdir.join(&backup_rel);
+
+            let is_fd_target = failpoint_target_idx == Some(idx)
+                && recovery::check_reset_failpoint("fd_post_write");
+
+            if is_fd_target && pre_kind == Some(EntryKind::File) {
+                // Open a writable FD on the original inode BEFORE atomic no-replace
+                // quarantine so the FD follows the quarantined inode into backups/.
+                let held = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&full_path)
+                    .map_err(|e| {
+                        ResetError::WorktreeRead(format!(
+                            "open {} for fd_post_write test seam: {e}",
+                            rel_path.display()
+                        ))
+                    })?;
+                recovery::quarantine_entry_noreplace_fsync(&full_path, &backup_path).map_err(
+                    |e| {
+                        ResetError::WorktreeRestore(format!(
+                            "quarantine {} to {}: {e}",
+                            rel_path.display(),
+                            backup_path.display()
+                        ))
+                    },
+                )?;
+                manifest.resources[idx].backup_rel_path = Some(backup_rel);
+                manifest.resources[idx].outcome = ResourceRecoveryOutcome::BackedUp;
+                fd_post_write_handle = Some((idx, backup_path, held));
+                if manifest.resources[idx].target_blob_oid.is_none() {
+                    files_restored += 1;
+                }
+                continue;
+            }
+
+            // Copy original file bytes into backups/ before re-verifying identity
+            // so even if a concurrent writer mutates the worktree file in-place,
+            // both the original bytes and the concurrent edit are preserved.
+            if pre_kind == Some(EntryKind::File) {
+                recovery::copy_file_noreplace_fsync(&full_path, &backup_path).map_err(|e| {
+                    ResetError::WorktreeRestore(format!(
+                        "back up {} to {}: {e}",
+                        rel_path.display(),
+                        backup_path.display()
+                    ))
+                })?;
+                manifest.resources[idx].backup_rel_path = Some(backup_rel.clone());
+            }
+
+            // Debug-only concurrency fault injection (AC1 / AC2).
+            #[cfg(debug_assertions)]
+            if failpoint_target_idx == Some(idx) {
+                if recovery::check_reset_failpoint("concurrent_edit") {
+                    let mut f = fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&full_path)
+                        .map_err(|e| {
+                            ResetError::WorktreeRestore(format!(
+                                "inject concurrent_edit on {}: {e}",
+                                rel_path.display()
+                            ))
+                        })?;
+                    f.write_all(b"concurrent-in-place-edit\n").map_err(|e| {
+                        ResetError::WorktreeRestore(format!("write concurrent_edit: {e}"))
+                    })?;
+                    let _ = f.sync_all();
+                } else if recovery::check_reset_failpoint("path_recreate") {
+                    let _ = fs::remove_file(&full_path);
+                    let mut f = fs::File::create(&full_path).map_err(|e| {
+                        ResetError::WorktreeRestore(format!(
+                            "inject path_recreate on {}: {e}",
+                            rel_path.display()
+                        ))
+                    })?;
+                    f.write_all(b"recreated-path-content\n").map_err(|e| {
+                        ResetError::WorktreeRestore(format!("write path_recreate: {e}"))
+                    })?;
+                    let _ = f.sync_all();
+                }
+            }
+
+            // Re-verify physical identity (dev/ino/nlink/mode/kind/sha256).
+            let now_id = recovery::capture_physical_identity(&workdir, &rel_path).map_err(|e| {
+                ResetError::WorktreeRead(format!("re-inspect {}: {e}", rel_path.display()))
+            })?;
+            if now_id != manifest.resources[idx].pre_identity {
+                let detail = match (&manifest.resources[idx].pre_identity, &now_id) {
+                    (Some(pre), Some(cur)) if pre.dev == cur.dev && pre.ino == cur.ino => {
+                        "concurrent in-place write on same inode".to_string()
+                    }
+                    (Some(_), Some(_)) => "path was deleted and recreated concurrently".to_string(),
+                    _ => "entry changed concurrently before quarantine".to_string(),
+                };
+                manifest.resources[idx].outcome = ResourceRecoveryOutcome::Unreconciled;
+                manifest.resources[idx].conflict_detail = Some(detail.clone());
+                let _ = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
+                return Err(ResetError::ConcurrentWorktreeChange {
+                    path: manifest.resources[idx].path.clone(),
+                    backup_path: backup_path.display().to_string(),
+                    detail,
+                });
+            }
+
+            // Remove the verified entry from the worktree so the install pass
+            // can place the target atomically with no-replace.
+            match pre_kind {
+                Some(EntryKind::Directory) => {
+                    let _ = fs::remove_dir(&full_path);
+                }
+                Some(_) => {
+                    fs::remove_file(&full_path).map_err(|e| {
+                        ResetError::WorktreeRestore(format!(
+                            "remove {} after backup: {e}",
+                            rel_path.display()
+                        ))
+                    })?;
+                    if let Some(parent) = full_path.parent() {
+                        let _ = recovery::fsync_dir(parent);
+                    }
+                }
+                None => {}
+            }
+            manifest.resources[idx].outcome = ResourceRecoveryOutcome::BackedUp;
+            if manifest.resources[idx].target_blob_oid.is_none() {
+                files_restored += 1;
+            }
+        } else {
+            manifest.resources[idx].outcome = ResourceRecoveryOutcome::BackedUp;
+        }
+    }
+
+    let mut removed_empty_dirs = Vec::new();
+    let warnings =
+        remove_empty_directories_with_warnings_recording(&workdir, Some(&mut removed_empty_dirs))?;
+    manifest.removed_empty_dirs = removed_empty_dirs
+        .into_iter()
+        .map(|d| recovery::RemovedEmptyDirRecord {
+            path: d.path.to_string_lossy().into_owned(),
+            #[cfg(unix)]
+            unix_mode: d.unix_mode,
+            #[cfg(not(unix))]
+            unix_mode: 0o755,
+        })
+        .collect();
+
+    manifest.phase = ResetRecoveryPhase::BackedUp;
+    manifest.updated_at_ms = recovery::now_millis();
+    recovery::write_manifest_atomic_fsync(&gitdir, &manifest).map_err(map_recovery_err)?;
+    if recovery::check_reset_failpoint("backed_up") {
+        simulate_reset_hard_crash("backed_up", &manifest.op_uuid);
+    }
+
+    // Phase 3: install target files atomically with no-replace & write new index (INSTALLED).
+    for idx in 0..manifest.resources.len() {
+        let Some(blob_oid_str) = manifest.resources[idx].target_blob_oid.clone() else {
+            continue;
+        };
+        let target_mode = manifest.resources[idx].target_mode.unwrap_or(0o100644);
+        let rel_path = PathBuf::from(&manifest.resources[idx].path);
+        let full_path = workdir.join(&rel_path);
+        let blob_oid = ObjectHash::from_str(&blob_oid_str)
+            .map_err(|e| object_load_error("blob", blob_oid_str.clone(), e.to_string()))?;
+        if let Err(err) =
+            install_target_entry_noreplace(&full_path, &rel_path, &blob_oid, target_mode)
+        {
+            let _ = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
+            return Err(err);
+        }
+        manifest.resources[idx].installed_identity =
+            recovery::capture_physical_identity(&workdir, &rel_path).map_err(|e| {
+                ResetError::WorktreeRead(format!("inspect installed {}: {e}", rel_path.display()))
+            })?;
+        manifest.resources[idx].outcome = ResourceRecoveryOutcome::Installed;
+        files_restored += 1;
+    }
+
+    // Stage & atomically fsync the new index.
+    let new_index = index_for_commit(&target_commit_id)?;
+    if let Err(err) = save_index_atomic_fsync(&new_index, &index_path) {
+        let _ = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
+        return Err(err);
+    }
+    manifest.index_backup.post_identity = recovery::capture_file_identity(&index_path)
+        .map_err(|e| ResetError::IndexLoad(e.to_string()))?;
+
+    manifest.phase = ResetRecoveryPhase::Installed;
+    manifest.updated_at_ms = recovery::now_millis();
+    recovery::write_manifest_atomic_fsync(&gitdir, &manifest).map_err(map_recovery_err)?;
+    if recovery::check_reset_failpoint("installed") {
+        simulate_reset_hard_crash("installed", &manifest.op_uuid);
+    }
+
+    // Re-check index before committing ref transaction (detect out-of-band edit).
+    let index_before_txn = recovery::capture_file_identity(&index_path)
+        .map_err(|e| ResetError::IndexLoad(e.to_string()))?;
+    if index_before_txn != manifest.index_backup.post_identity {
+        let backup_path = bdir.join(
+            manifest
+                .index_backup
+                .backup_rel_path
+                .as_deref()
+                .unwrap_or("index.bak"),
+        );
+        return Err(ResetError::ConcurrentWorktreeChange {
+            path: ".libra/index".to_string(),
+            backup_path: backup_path.display().to_string(),
+            detail: "index was modified out-of-band before ref transaction commit".to_string(),
+        });
+    }
+
+    // AC6: if an old open FD continues writing to the quarantined inode after
+    // final comparison, re-read the quarantined backup inode; keep BOTH the
+    // backup (with the FD's write) and the newly installed worktree content.
+    #[cfg(debug_assertions)]
+    if let Some((res_idx, backup_path, mut held_fd)) = fd_post_write_handle {
+        use std::io::Seek;
+        let _ = held_fd.seek(io::SeekFrom::End(0));
+        let _ = held_fd.write_all(b"\nlate-fd-write-after-compare\n");
+        let _ = held_fd.sync_all();
+        drop(held_fd);
+        let reread_sha = recovery::sha256_file(&backup_path).ok();
+        let orig_sha = manifest.resources[res_idx]
+            .pre_identity
+            .as_ref()
+            .and_then(|id| id.sha256.clone());
+        if reread_sha != orig_sha {
+            manifest.resources[res_idx].conflict_detail = Some(format!(
+                "quarantined inode modified via open FD after isolation; preserved backup at '{}'",
+                backup_path.display()
+            ));
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = fd_post_write_handle;
+
+    if recovery::check_reset_failpoint("before_txn_commit") {
+        simulate_reset_hard_crash("before_txn_commit", &manifest.op_uuid);
+    }
+
+    // Phase 4: single-transaction atomic ref CAS + reflog + operation_journal commit.
+    if let Err(err) = commit_reset_hard_txn(
+        &common_storage,
+        &current_head_state,
+        old_oid,
+        target_commit_id,
+        target_ref_str,
+        &manifest.op_uuid,
+        manifest.outer_op_id.as_deref(),
+        &manifest.workspace_id,
+    )
+    .await
+    {
+        let rollback = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
+        return Err(merge_reset_failure(err, rollback));
+    }
+
+    if recovery::check_reset_failpoint("after_txn_commit") {
+        simulate_reset_hard_crash("after_txn_commit", &manifest.op_uuid);
+    }
+
+    // Phase 5: persist & fsync COMMITTED manifest (backups stay intact until --confirm).
+    manifest.phase = ResetRecoveryPhase::Committed;
+    for res in &mut manifest.resources {
+        if !matches!(res.outcome, ResourceRecoveryOutcome::Unreconciled) {
+            res.outcome = ResourceRecoveryOutcome::Committed;
+        }
+    }
+    manifest.updated_at_ms = recovery::now_millis();
+    recovery::write_manifest_atomic_fsync(&gitdir, &manifest).map_err(map_recovery_err)?;
+    if recovery::check_reset_failpoint("committed") {
+        simulate_reset_hard_crash("committed", &manifest.op_uuid);
+    }
+
+    Ok(ResetStats {
+        files_restored,
+        warnings,
+    })
+}
+
+async fn read_current_oid_for_manifest(
+    scope: &crate::internal::operation::PinnedRequestScope,
+    manifest: &crate::internal::worktree_io::recovery::ResetRecoveryManifest,
+) -> Result<Option<String>, CliError> {
+    let backend = crate::storage::runtime::detect_repo_backend(&scope.storage).map_err(|e| {
+        CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_git_store_read_only(&scope.storage)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            let key = if manifest.ref_kind == "branch" {
+                let name = manifest.branch_name.clone().ok_or_else(|| {
+                    CliError::fatal("corrupt reset manifest: missing branch_name")
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                crate::storage::git_store::RefKey::LocalBranch { name }
+            } else {
+                crate::storage::git_store::RefKey::LocalHead {
+                    worktree_id: scope.scope.worktree_id().map(ToString::to_string),
+                }
+            };
+            let target = store.get_ref(&key).await.map_err(|e| {
+                CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            Ok(match target {
+                Some(crate::storage::git_store::RefTarget::Direct(oid)) => Some(oid),
+                _ => None,
+            })
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = scope.storage.join(util::DATABASE);
+            let db = crate::internal::db::get_db_conn_instance_for_path(&db_path)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            if manifest.ref_kind == "branch" {
+                let name = manifest.branch_name.as_deref().ok_or_else(|| {
+                    CliError::fatal("corrupt reset manifest: missing branch_name")
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                let branch = Branch::find_branch_result_with_conn(&db, name, None)
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(e.to_string())
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                Ok(branch.map(|b| b.commit.to_string()))
+            } else {
+                let oid = Head::current_commit_result_with_conn(&db)
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(e.to_string())
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                Ok(oid.map(|o| o.to_string()))
+            }
+        }
+    }
+}
+
+async fn run_reset_recover(args: &ResetArgs, output: &OutputConfig) -> CliResult<()> {
+    use crate::internal::{
+        operation::{PinnedRequestScope, ScopeLease},
+        worktree_io::recovery,
+    };
+
+    if args.soft
+        || args.mixed
+        || args.hard
+        || args.merge
+        || args.keep
+        || args.patch
+        || args.auto_advance
+        || args.no_auto_advance
+        || args.pathspec_from_file.is_some()
+        || args.pathspec_file_nul
+        || !args.pathspecs.is_empty()
+    {
+        return Err(CliError::command_usage(
+            "option '--recover' cannot be combined with reset mode, patch, or pathspec options",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if args.list && (args.target.is_some() || args.confirm.is_some()) {
+        return Err(CliError::command_usage(
+            "option '--recover --list' does not accept an operation UUID or '--confirm'",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+
+    let cwd = std::env::current_dir().map_err(|e| {
+        CliError::fatal(format!("failed to determine current directory: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let scope = PinnedRequestScope::try_resolve(cwd)
+        .map_err(|e| {
+            CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+        })?
+        .ok_or_else(CliError::repo_not_found)?;
+
+    if args.list {
+        let manifests = recovery::list_manifests(&scope.gitdir).map_err(|e| match e {
+            recovery::ResetRecoveryError::CorruptManifest { .. } => {
+                CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::RepoCorrupt)
+            }
+            other => {
+                CliError::fatal(other.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+            }
+        })?;
+        if output.is_json() {
+            let items: Vec<serde_json::Value> = manifests
+                .iter()
+                .map(|(path, manifest)| {
+                    serde_json::json!({
+                        "op_uuid": manifest.op_uuid,
+                        "phase": manifest.phase,
+                        "incomplete": recovery::is_manifest_incomplete(manifest),
+                        "external_ref_conflict": manifest.external_ref_conflict,
+                        "target_oid": manifest.target_oid,
+                        "manifest_path": path.display().to_string(),
+                    })
+                })
+                .collect();
+            emit_json_data("reset", &serde_json::json!({ "recoveries": items }), output)?;
+        } else if !output.quiet {
+            for (path, manifest) in &manifests {
+                println!(
+                    "{}\t{:?}\t{}",
+                    manifest.op_uuid,
+                    manifest.phase,
+                    path.display()
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let op_uuid = args.target.as_deref().ok_or_else(|| {
+        CliError::command_usage("option '--recover' requires an operation UUID or '--list'")
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+
+    if let Some(confirm_path) = args.confirm.as_deref() {
+        let repo_id = recovery::resolve_repo_id_for_scope(&scope)
+            .await
+            .map_err(|e| {
+                CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        let _lease = ScopeLease::acquire_for_reset_recovery(&scope, &repo_id)
+            .await
+            .map_err(|e| {
+                CliError::fatal(e.to_string())
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            })?;
+        let removed = recovery::confirm_delete_backup(&scope.gitdir, op_uuid, confirm_path)
+            .map_err(|e| match e {
+                recovery::ResetRecoveryError::InvalidPath(_) => {
+                    CliError::command_usage(e.to_string())
+                        .with_stable_code(StableErrorCode::CliInvalidArguments)
+                }
+                recovery::ResetRecoveryError::NotFound(_) => CliError::fatal(e.to_string())
+                    .with_stable_code(StableErrorCode::CliInvalidTarget),
+                recovery::ResetRecoveryError::CorruptManifest { .. } => {
+                    CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::RepoCorrupt)
+                }
+                other => CliError::fatal(other.to_string())
+                    .with_stable_code(StableErrorCode::IoWriteFailed),
+            })?;
+        if output.is_json() {
+            emit_json_data(
+                "reset",
+                &serde_json::json!({
+                    "op_uuid": op_uuid,
+                    "confirmed_path": confirm_path,
+                    "removed_backup": removed.display().to_string(),
+                }),
+                output,
+            )?;
+        } else if !output.quiet {
+            println!("Removed backup '{}'", removed.display());
+        }
+        return Ok(());
+    }
+
+    let report = recover_reset_hard_operation(&scope, op_uuid).await?;
+    if output.is_json() {
+        emit_json_data(
+            "reset",
+            &serde_json::json!({
+                "op_uuid": report.op_uuid,
+                "outcome": format!("{:?}", report.outcome).to_lowercase(),
+                "manifest_path": report.manifest_path.display().to_string(),
+                "unreconciled_paths": report.unreconciled_paths,
+                "backups_preserved": report.backups_preserved,
+                "outer_op_converged": report.outer_op_converged,
+            }),
+            output,
+        )?;
+    } else if !output.quiet {
+        println!(
+            "Recovered reset '{}' ({:?}); {} backup(s) preserved",
+            report.op_uuid, report.outcome, report.backups_preserved
+        );
+    }
+    Ok(())
+}
+
+/// Idempotently recover an interrupted `reset --hard` operation identified by
+/// `op_uuid` under `ScopeLease::acquire_for_reset_recovery` (ADR-WC-02 /
+/// WC-11a, reused by `WC-11b`'s `libra reset --recover <uuid>`).
+pub async fn recover_reset_hard_operation(
+    scope: &crate::internal::operation::PinnedRequestScope,
+    op_uuid: &str,
+) -> CliResult<crate::internal::worktree_io::recovery::RecoveryReport> {
+    use crate::internal::{
+        operation::{OperationStatusV2, ScopeLease},
+        worktree_io::recovery::{
+            self, RecoveryOutcomeKind, RecoveryReport, ResetRecoveryPhase, ResourceRecoveryOutcome,
+        },
+    };
+
+    let scope_clone = scope.clone();
+    let op_uuid_owned = op_uuid.to_string();
+    crate::internal::worktree_scope::with_request_scope(Some(scope_clone.clone()), async move {
+        let repo_id = recovery::resolve_repo_id_for_scope(&scope_clone)
+            .await
+            .map_err(|e| {
+                CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        let _lease = ScopeLease::acquire_for_reset_recovery(&scope_clone, &repo_id)
+            .await
+            .map_err(|e| {
+                CliError::fatal(e.to_string())
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            })?;
+
+        let mpath = recovery::manifest_path(&scope_clone.gitdir, &op_uuid_owned);
+        let mut manifest = recovery::read_manifest(&mpath).map_err(|e| match e {
+            recovery::ResetRecoveryError::NotFound(_) => CliError::fatal(e.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidTarget),
+            recovery::ResetRecoveryError::CorruptManifest { .. } => CliError::fatal(e.to_string())
+                .with_stable_code(StableErrorCode::RepoCorrupt),
+            other => {
+                CliError::fatal(other.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+            }
+        })?;
+
+        let receipt = recovery::check_commit_journal_receipt(&scope_clone, &op_uuid_owned)
+            .await
+            .map_err(|e| {
+                CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+
+        let workdir = &scope_clone.worktree_root;
+        let gitdir = &scope_clone.gitdir;
+        let bdir = recovery::backups_dir(gitdir, &op_uuid_owned);
+
+        let count_backups = || -> usize {
+            fs::read_dir(&bdir)
+                .map(|entries| entries.filter_map(Result::ok).count())
+                .unwrap_or(0)
+        };
+
+        if receipt.is_some() {
+            // Authoritative journal receipt proves the reset COMMITTED.
+            let actual_oid = read_current_oid_for_manifest(&scope_clone, &manifest).await?;
+            if actual_oid.as_deref() != Some(manifest.target_oid.as_str()) {
+                // AC8: ref was moved externally after commit — never roll back
+                // or overwrite the new ref; preserve backups and report conflict.
+                manifest.phase = ResetRecoveryPhase::Committed;
+                manifest.external_ref_conflict = true;
+                manifest.updated_at_ms = recovery::now_millis();
+                recovery::write_manifest_atomic_fsync(gitdir, &manifest).map_err(|e| {
+                    CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
+                if let Some(outer_id) = manifest.outer_op_id.as_deref() {
+                    let _ = recovery::converge_outer_operation_status(
+                        &scope_clone,
+                        outer_id,
+                        OperationStatusV2::Partial,
+                    )
+                    .await;
+                }
+                return Err(CliError::fatal(format!(
+                    "reset recovery '{op_uuid_owned}' already committed to {}, but ref moved externally to {}; preserving current ref and backups at '{}'",
+                    manifest.target_oid,
+                    actual_oid.unwrap_or_else(|| "<missing>".to_string()),
+                    mpath.display()
+                ))
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_detail("operation_id", op_uuid_owned)
+                .with_detail("manifest_path", mpath.display().to_string()));
+            }
+
+            // Reconcile index & worktree idempotently to committed target without
+            // clobbering post-install user edits. Fail closed on index errors so
+            // recovery cannot mark COMMITTED with an unreconciled index.
+            let target_oid = ObjectHash::from_str(&manifest.target_oid).map_err(|e| {
+                CliError::fatal(format!("invalid target_oid in manifest: {e}"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            let index_path = gitdir.join("index");
+            let target_idx = index_for_commit(&target_oid).map_err(CliError::from)?;
+            let current_idx = recovery::capture_file_identity(&index_path).map_err(|e| {
+                CliError::fatal(format!("failed to inspect index '{}': {e}", index_path.display()))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            if current_idx != manifest.index_backup.post_identity {
+                save_index_atomic_fsync(&target_idx, &index_path).map_err(CliError::from)?;
+                manifest.index_backup.post_identity =
+                    recovery::capture_file_identity(&index_path).map_err(|e| {
+                        CliError::fatal(format!(
+                            "failed to verify rebuilt index '{}': {e}",
+                            index_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+            }
+            let mut unreconciled_paths = Vec::new();
+            for res in &mut manifest.resources {
+                if matches!(res.outcome, ResourceRecoveryOutcome::Unreconciled) {
+                    unreconciled_paths.push(res.path.clone());
+                    continue;
+                }
+                let rel_path = Path::new(&res.path);
+                let full_path = workdir.join(rel_path);
+                let current_id = recovery::capture_physical_identity(workdir, rel_path)
+                    .map_err(|e| {
+                        CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                if let Some(blob_oid_str) = res.target_blob_oid.as_deref() {
+                    if res.installed_identity.is_some() && current_id == res.installed_identity {
+                        res.outcome = ResourceRecoveryOutcome::Committed;
+                    } else if current_id.is_none() {
+                        let blob_oid = ObjectHash::from_str(blob_oid_str).map_err(|e| {
+                            CliError::fatal(e.to_string())
+                                .with_stable_code(StableErrorCode::RepoCorrupt)
+                        })?;
+                        install_target_entry_noreplace(
+                            &full_path,
+                            rel_path,
+                            &blob_oid,
+                            res.target_mode.unwrap_or(0o100644),
+                        )
+                        .map_err(CliError::from)?;
+                        res.installed_identity =
+                            recovery::capture_physical_identity(workdir, rel_path).map_err(|e| {
+                                CliError::fatal(format!(
+                                    "failed to verify restored path '{}': {e}",
+                                    full_path.display()
+                                ))
+                                .with_stable_code(StableErrorCode::IoReadFailed)
+                            })?;
+                        res.outcome = ResourceRecoveryOutcome::Committed;
+                    } else {
+                        res.outcome = ResourceRecoveryOutcome::Unreconciled;
+                        unreconciled_paths.push(res.path.clone());
+                    }
+                } else if current_id.is_none() {
+                    res.outcome = ResourceRecoveryOutcome::Committed;
+                } else {
+                    res.outcome = ResourceRecoveryOutcome::Unreconciled;
+                    unreconciled_paths.push(res.path.clone());
+                }
+            }
+
+            manifest.phase = ResetRecoveryPhase::Committed;
+            manifest.external_ref_conflict = false;
+            manifest.updated_at_ms = recovery::now_millis();
+            recovery::write_manifest_atomic_fsync(gitdir, &manifest).map_err(|e| {
+                CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+            let outer_op_converged = if let Some(outer_id) = manifest.outer_op_id.as_deref() {
+                recovery::converge_outer_operation_status(
+                    &scope_clone,
+                    outer_id,
+                    OperationStatusV2::Success,
+                )
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            return Ok(RecoveryReport {
+                op_uuid: op_uuid_owned,
+                outcome: RecoveryOutcomeKind::Committed,
+                manifest_path: mpath,
+                unreconciled_paths,
+                backups_preserved: count_backups(),
+                outer_op_converged,
+            });
+        }
+
+        // No authoritative commit receipt -> roll back idempotently to pre-reset state.
+        rollback_hard_reset_from_manifest(workdir, gitdir, &mut manifest)
+            .map_err(CliError::from)?;
+        if recovery::check_reset_failpoint("rolled_back") {
+            simulate_reset_hard_crash("rolled_back", &manifest.op_uuid);
+        }
+        let unreconciled_paths = manifest
+            .resources
+            .iter()
+            .filter(|r| matches!(r.outcome, ResourceRecoveryOutcome::Unreconciled))
+            .map(|r| r.path.clone())
+            .collect();
+        let outer_op_converged = if let Some(outer_id) = manifest.outer_op_id.as_deref() {
+            recovery::converge_outer_operation_status(
+                &scope_clone,
+                outer_id,
+                OperationStatusV2::Failed,
+            )
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        Ok(RecoveryReport {
+            op_uuid: op_uuid_owned,
+            outcome: RecoveryOutcomeKind::RolledBack,
+            manifest_path: mpath,
+            unreconciled_paths,
+            backups_preserved: count_backups(),
+            outer_op_converged,
+        })
+    })
+    .await
+}
+
+/// Explicitly delete one confirmed backup belonging to `op_uuid` under
+/// `ScopeLease::acquire_for_reset_recovery`.
+pub async fn confirm_reset_hard_backup(
+    scope: &crate::internal::operation::PinnedRequestScope,
+    op_uuid: &str,
+    rel_path: &str,
+) -> CliResult<PathBuf> {
+    use crate::internal::{operation::ScopeLease, worktree_io::recovery};
+    let repo_id = recovery::resolve_repo_id_for_scope(scope)
+        .await
+        .map_err(|e| {
+            CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let _lease = ScopeLease::acquire_for_reset_recovery(scope, &repo_id)
+        .await
+        .map_err(|e| {
+            CliError::fatal(e.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+        })?;
+    recovery::confirm_delete_backup(&scope.gitdir, op_uuid, rel_path).map_err(|e| match e {
+        recovery::ResetRecoveryError::InvalidPath(_) => CliError::command_usage(e.to_string())
+            .with_stable_code(StableErrorCode::CliInvalidArguments),
+        recovery::ResetRecoveryError::NotFound(_) => {
+            CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::CliInvalidTarget)
+        }
+        other => {
+            CliError::fatal(other.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
+        }
+    })
 }
 
 /// Reset the index to match the specified commit's tree.
@@ -4461,6 +6100,27 @@ mod tests {
         assert_eq!(
             ResetError::MiddleOfMerge("soft").stable_code(),
             StableErrorCode::RepoStateInvalid,
+        );
+        assert_eq!(
+            ResetError::ConcurrentWorktreeChange {
+                path: "f".to_string(),
+                backup_path: "b".to_string(),
+                detail: "d".to_string(),
+            }
+            .stable_code(),
+            StableErrorCode::ConflictOperationBlocked,
+        );
+        assert_eq!(
+            ResetError::UnsupportedAtomicNoReplace("no renameat2".to_string()).stable_code(),
+            StableErrorCode::Unsupported,
+        );
+        assert_eq!(
+            ResetError::ExternalRefConflict("moved".to_string()).stable_code(),
+            StableErrorCode::ConflictOperationBlocked,
+        );
+        assert_eq!(
+            ResetError::RecoveryCorrupt("bad json".to_string()).stable_code(),
+            StableErrorCode::RepoCorrupt,
         );
         // Rollback delegates to its primary error's stable_code via
         // recursion; pinning the delegation surfaces a future change

@@ -4,6 +4,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -16,7 +17,10 @@ use url::Url;
 
 use crate::{
     command::fetch::{RemoteClient, is_pkt_line_io_error, resolve_remote_default_branch},
-    git_protocol::{PKT_LINE_PROTOCOL_ERROR_PREFIX, ServiceType::UploadPack},
+    git_protocol::{
+        PKT_LINE_PROTOCOL_ERROR_PREFIX, ServiceType::UploadPack, decode_pkt_line_header,
+        pkt_frame_payload_len,
+    },
     internal::{
         config::ConfigKv,
         protocol::{
@@ -32,6 +36,9 @@ use crate::{
 
 /// Maximum pkt-line advertisement bytes accepted from a local `--upload-pack` helper (16 MiB).
 const UPLOAD_PACK_ADVERTISEMENT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Maximum consecutive idle wait for advertisement bytes from a local `--upload-pack` helper.
+const UPLOAD_PACK_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[path = "ls_remote_filter.rs"]
 mod ls_remote_filter;
@@ -326,8 +333,10 @@ async fn run_ls_remote(
     } else {
         let host_key_confirmation =
             crate::internal::protocol::ssh_client::host_key_confirmation_for_output(output);
+        let aliased_spec = resolve_missing_dot_git_libra_alias(&remote_url);
+        let client_spec = aliased_spec.as_deref().unwrap_or(&remote_url);
         let client = RemoteClient::from_spec_with_remote_and_confirmation(
-            &remote_url,
+            client_spec,
             remote_name.as_deref(),
             host_key_confirmation,
         )
@@ -490,10 +499,58 @@ fn resolve_local_upload_pack_target(
     Ok(abs)
 }
 
+/// Rewrite a plain local `<dir>/.git` path to `<dir>` exclusively for
+/// `ls-remote` (without `--upload-pack`) when `<dir>/.git` does not exist
+/// (`symlink_metadata` fails with `NotFound`, so existing dirs and dangling
+/// symlinks are left untouched) and `<dir>` contains a sibling Libra store
+/// (`.libra/libra.db` or redb storage markers).
+///
+/// The original URL is preserved for `From <url>`, `--get-url`, `--json`, and
+/// diagnostic messages (ADR-I1044-03).
+fn resolve_missing_dot_git_libra_alias(spec: &str) -> Option<String> {
+    if is_ssh_spec(spec) || Url::parse(spec).is_ok() {
+        return None;
+    }
+
+    let trimmed = spec.trim_end_matches('/');
+    let path = Path::new(trimmed);
+    if path.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return None;
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => return None,
+    };
+
+    let libra_dir = parent.join(util::ROOT_DIR);
+    let has_libra_repo = libra_dir.join(util::DATABASE).try_exists().unwrap_or(false)
+        || crate::storage::runtime::has_redb_storage_markers(&libra_dir);
+    if !has_libra_repo {
+        return None;
+    }
+
+    Some(parent.to_string_lossy().into_owned())
+}
+
+async fn reap_upload_pack_child(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 /// Discover references by invoking a local `--upload-pack=<program>` executable
 /// directly as `[program, <absolute_repo_path>]` (no shell), writing pkt-line
 /// flush `0000` and closing stdin before reading up to
-/// [`UPLOAD_PACK_ADVERTISEMENT_LIMIT`] bytes of pkt-line advertisement.
+/// [`UPLOAD_PACK_ADVERTISEMENT_LIMIT`] bytes of pkt-line advertisement, with a
+/// [`UPLOAD_PACK_IDLE_TIMEOUT`] consecutive read-idle deadline. Any limit
+/// overrun, malformed pkt-line header, I/O error, or idle timeout kills and
+/// waits the spawned helper before returning.
 async fn discover_via_local_upload_pack(
     program: &str,
     remote_url: &str,
@@ -523,8 +580,7 @@ async fn discover_via_local_upload_pack(
         if let Err(err) = write_res
             && err.kind() != io::ErrorKind::BrokenPipe
         {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            reap_upload_pack_child(&mut child).await;
             return Err(LsRemoteError::Discovery {
                 remote: visible_remote.to_string(),
                 source: GitError::IOError(err),
@@ -533,30 +589,47 @@ async fn discover_via_local_upload_pack(
         let _ = stdin.shutdown().await;
     }
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| LsRemoteError::Discovery {
+    let Some(mut stdout) = child.stdout.take() else {
+        reap_upload_pack_child(&mut child).await;
+        return Err(LsRemoteError::Discovery {
             remote: visible_remote.to_string(),
             source: GitError::IOError(io::Error::other("upload-pack stdout pipe unavailable")),
-        })?;
+        });
+    };
 
     let mut advertisement = Vec::new();
+    let mut next_frame_offset: usize = 0;
     let mut chunk = [0u8; 8192];
     loop {
-        let n = stdout
-            .read(&mut chunk)
-            .await
-            .map_err(|err| LsRemoteError::Discovery {
-                remote: visible_remote.to_string(),
-                source: GitError::IOError(err),
-            })?;
+        let n = match tokio::time::timeout(UPLOAD_PACK_IDLE_TIMEOUT, stdout.read(&mut chunk)).await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => {
+                drop(stdout);
+                reap_upload_pack_child(&mut child).await;
+                return Err(LsRemoteError::Discovery {
+                    remote: visible_remote.to_string(),
+                    source: GitError::IOError(err),
+                });
+            }
+            Err(_elapsed) => {
+                drop(stdout);
+                reap_upload_pack_child(&mut child).await;
+                return Err(LsRemoteError::Discovery {
+                    remote: visible_remote.to_string(),
+                    source: GitError::NetworkError(format!(
+                        "{PKT_LINE_PROTOCOL_ERROR_PREFIX}upload-pack helper timed out after {}s without sending advertisement bytes",
+                        UPLOAD_PACK_IDLE_TIMEOUT.as_secs()
+                    )),
+                });
+            }
+        };
         if n == 0 {
             break;
         }
         if advertisement.len().saturating_add(n) > UPLOAD_PACK_ADVERTISEMENT_LIMIT {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            drop(stdout);
+            reap_upload_pack_child(&mut child).await;
             return Err(LsRemoteError::Discovery {
                 remote: visible_remote.to_string(),
                 source: GitError::NetworkError(format!(
@@ -565,12 +638,52 @@ async fn discover_via_local_upload_pack(
             });
         }
         advertisement.extend_from_slice(&chunk[..n]);
-    }
 
-    let status = child.wait().await.map_err(|err| LsRemoteError::Discovery {
-        remote: visible_remote.to_string(),
-        source: GitError::IOError(err),
-    })?;
+        while advertisement.len().saturating_sub(next_frame_offset) >= 4 {
+            let header = [
+                advertisement[next_frame_offset],
+                advertisement[next_frame_offset + 1],
+                advertisement[next_frame_offset + 2],
+                advertisement[next_frame_offset + 3],
+            ];
+            let frame_len = match decode_pkt_line_header(&header)
+                .and_then(|len| pkt_frame_payload_len(len).map(|_| len).map_err(Into::into))
+            {
+                Ok(0) => 4usize,
+                Ok(len) => len as usize,
+                Err(err) => {
+                    drop(stdout);
+                    reap_upload_pack_child(&mut child).await;
+                    return Err(LsRemoteError::Discovery {
+                        remote: visible_remote.to_string(),
+                        source: GitError::NetworkError(err.to_string()),
+                    });
+                }
+            };
+            next_frame_offset = next_frame_offset.saturating_add(frame_len);
+        }
+    }
+    drop(stdout);
+
+    let status = match tokio::time::timeout(UPLOAD_PACK_IDLE_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => {
+            reap_upload_pack_child(&mut child).await;
+            return Err(LsRemoteError::Discovery {
+                remote: visible_remote.to_string(),
+                source: GitError::IOError(err),
+            });
+        }
+        Err(_elapsed) => {
+            reap_upload_pack_child(&mut child).await;
+            return Err(LsRemoteError::Discovery {
+                remote: visible_remote.to_string(),
+                source: GitError::NetworkError(format!(
+                    "{PKT_LINE_PROTOCOL_ERROR_PREFIX}upload-pack helper timed out after closing stdout"
+                )),
+            });
+        }
+    };
     if !status.success() {
         return Err(LsRemoteError::Discovery {
             remote: visible_remote.to_string(),

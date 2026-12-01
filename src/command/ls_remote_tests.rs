@@ -467,3 +467,41 @@ fn parse_discovered_references_accepts_empty_flush_advertisement() {
             .expect("empty 0000 advertisement should parse cleanly");
     assert!(parsed.refs.is_empty());
 }
+
+#[test]
+fn resolve_missing_dot_git_libra_alias_respects_all_guards() {
+    let tmp = tempdir().unwrap();
+    let libra_dir = tmp.path().join(util::ROOT_DIR);
+    fs::create_dir_all(&libra_dir).unwrap();
+    fs::write(libra_dir.join(util::DATABASE), b"").unwrap();
+
+    let dot_git = tmp.path().join(".git");
+    let dot_git_s = dot_git.to_string_lossy().into_owned();
+    let parent_s = tmp.path().to_string_lossy().into_owned();
+
+    // Missing `.git` with sibling `.libra/libra.db` redirects (with or without trailing `/`).
+    assert_eq!(
+        super::resolve_missing_dot_git_libra_alias(&dot_git_s),
+        Some(parent_s.clone())
+    );
+    assert_eq!(
+        super::resolve_missing_dot_git_libra_alias(&format!("{dot_git_s}/")),
+        Some(parent_s)
+    );
+
+    // URLs and SSH specs are never redirected.
+    let file_url = url::Url::from_file_path(&dot_git).unwrap().to_string();
+    assert_eq!(super::resolve_missing_dot_git_libra_alias(&file_url), None);
+    assert_eq!(
+        super::resolve_missing_dot_git_libra_alias("git@host:repo/.git"),
+        None
+    );
+
+    // Non-`.git` leaf is never redirected.
+    let other = tmp.path().join("other").to_string_lossy().into_owned();
+    assert_eq!(super::resolve_missing_dot_git_libra_alias(&other), None);
+
+    // Real `.git` directory is never redirected.
+    fs::create_dir_all(&dot_git).unwrap();
+    assert_eq!(super::resolve_missing_dot_git_libra_alias(&dot_git_s), None);
+}

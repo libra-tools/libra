@@ -79,6 +79,8 @@ default target is `HEAD`. It understands commit-ish references (`HEAD~2`,
 branch names, tag names), raw SHA-1 hashes, and the `REV:path` syntax for
 extracting a specific blob from a tree at a given revision.
 
+In show, colons inside a ^{/pattern} search are not path separators, and a :/pattern search names a commit, so format.pretty applies as in Git.
+
 For commits the output includes the header (author, committer, date, message)
 followed by a unified diff (the "patch"). Flags such as `--no-patch`, `--stat`,
 and `--name-only` control how much diff context is shown. For annotated tags the

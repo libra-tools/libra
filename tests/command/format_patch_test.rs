@@ -11524,3 +11524,347 @@ fn no_notes_and_ordering() {
         assert_eq!(l_notes, g_notes, "{label} notes section mismatch");
     }
 }
+
+// ---------------------------------------------------------------------------
+// plan-20261117-format-patch FPG-32: format.numbered single-value config + CLI override (#896)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn format_numbered_config() {
+    let subjects_from = |repo_path: &Path, args: &[&str]| -> Vec<String> {
+        let output = run_libra_command(args, repo_path);
+        assert_cli_success(&output, &args.join(" "));
+        assert!(
+            output.stderr.is_empty(),
+            "unexpected stderr for {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.starts_with("Subject: "))
+            .map(str::to_string)
+            .collect()
+    };
+
+    // AC1: format.numbered=true numbers a single patch.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "format.numbered", "true"], repo.path()),
+            "set format.numbered=true",
+        );
+        assert_eq!(
+            subjects_from(repo.path(), &["format-patch", "-1", "--stdout"]),
+            vec!["Subject: [PATCH 1/1] second patch".to_string()],
+            "AC1: format.numbered=true must number a single patch"
+        );
+    }
+
+    // AC2: format.numbered=false suppresses numbering for two patches.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "format.numbered", "false"], repo.path()),
+            "set format.numbered=false",
+        );
+        assert_eq!(
+            subjects_from(repo.path(), &["format-patch", "-2", "--stdout"]),
+            vec![
+                "Subject: [PATCH] first patch".to_string(),
+                "Subject: [PATCH] second patch".to_string(),
+            ],
+            "AC2: format.numbered=false must not number two patches"
+        );
+    }
+
+    // AC3 & AC4: format.numbered=auto leaves single patch unnumbered and numbers two patches.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "format.numbered", "auto"], repo.path()),
+            "set format.numbered=auto",
+        );
+        assert_eq!(
+            subjects_from(repo.path(), &["format-patch", "-1", "--stdout"]),
+            vec!["Subject: [PATCH] second patch".to_string()],
+            "AC3: format.numbered=auto must leave single patch unnumbered"
+        );
+        assert_eq!(
+            subjects_from(repo.path(), &["format-patch", "-2", "--stdout"]),
+            vec![
+                "Subject: [PATCH 1/2] first patch".to_string(),
+                "Subject: [PATCH 2/2] second patch".to_string(),
+            ],
+            "AC4: format.numbered=auto must number two patches"
+        );
+    }
+
+    // AC5: format.numbered=bogus fails with LBR-CLI-003 mentioning format.numbered and empty stdout.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "format.numbered", "bogus"], repo.path()),
+            "set format.numbered=bogus",
+        );
+        let output = run_libra_command(&["format-patch", "-1", "--stdout"], repo.path());
+        assert!(
+            !output.status.success(),
+            "AC5: format.numbered=bogus must fail"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "AC5: stdout must be empty, got: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.lines().any(|line| line == "Error-Code: LBR-CLI-003"),
+            "AC5: stderr must contain 'Error-Code: LBR-CLI-003', got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("format.numbered"),
+            "AC5: stderr must mention 'format.numbered', got:\n{stderr}"
+        );
+    }
+
+    // AC6: CLI -n overrides format.numbered=false.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "format.numbered", "false"], repo.path()),
+            "set format.numbered=false",
+        );
+        assert_eq!(
+            subjects_from(repo.path(), &["format-patch", "-n", "-2", "--stdout"]),
+            vec![
+                "Subject: [PATCH 1/2] first patch".to_string(),
+                "Subject: [PATCH 2/2] second patch".to_string(),
+            ],
+            "AC6: -n must override format.numbered=false"
+        );
+    }
+
+    // AC7: CLI -N overrides format.numbered=true.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "format.numbered", "true"], repo.path()),
+            "set format.numbered=true",
+        );
+        assert_eq!(
+            subjects_from(repo.path(), &["format-patch", "-N", "-1", "--stdout"]),
+            vec!["Subject: [PATCH] second patch".to_string()],
+            "AC7: -N must override format.numbered=true"
+        );
+    }
+
+    // AC8: format.numbered=false disables cover-letter-triggered numbering too.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "format.numbered", "false"], repo.path()),
+            "set format.numbered=false",
+        );
+        assert_eq!(
+            subjects_from(
+                repo.path(),
+                &["format-patch", "--cover-letter", "-1", "--stdout"]
+            ),
+            vec![
+                "Subject: [PATCH] *** SUBJECT HERE ***".to_string(),
+                "Subject: [PATCH] second patch".to_string(),
+            ],
+            "AC8: format.numbered=false must suppress cover letter and patch numbering"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// plan-20261117-format-patch FPG-56: format.numbered multi-layer & repeated values (#896)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn format_numbered_config_layers() {
+    let subjects_with_env =
+        |repo_path: &Path, args: &[&str], env: &[(&str, &str)]| -> Vec<String> {
+            let output = run_libra_command_with_env(args, repo_path, env);
+            assert_cli_success(&output, &args.join(" "));
+            assert!(
+                output.stderr.is_empty(),
+                "unexpected stderr for {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| line.starts_with("Subject: "))
+                .map(str::to_string)
+                .collect()
+        };
+
+    // AC1: isolated global format.numbered=true + local format.numbered=auto still numbers single patch.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        let global_dir = tempdir().expect("global config dir");
+        let global_db = global_dir.path().join("global.db");
+        let global_str = global_db.to_string_lossy().to_string();
+        let env = [("LIBRA_CONFIG_GLOBAL_DB", global_str.as_str())];
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", "--global", "format.numbered", "true"],
+                repo.path(),
+                &env,
+            ),
+            "set global format.numbered=true",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "format.numbered", "auto"], repo.path(), &env),
+            "set local format.numbered=auto",
+        );
+        assert_eq!(
+            subjects_with_env(repo.path(), &["format-patch", "-1", "--stdout"], &env),
+            vec!["Subject: [PATCH 1/1] second patch".to_string()],
+            "AC1: global true followed by local auto must still number single patch"
+        );
+    }
+
+    // AC2: local --add true then --add auto still numbers single patch.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "--add", "format.numbered", "true"], repo.path()),
+            "add format.numbered=true",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "--add", "format.numbered", "auto"], repo.path()),
+            "add format.numbered=auto",
+        );
+        assert_eq!(
+            subjects_with_env(repo.path(), &["format-patch", "-1", "--stdout"], &[]),
+            vec!["Subject: [PATCH 1/1] second patch".to_string()],
+            "AC2: local true followed by auto must still number single patch"
+        );
+    }
+
+    // AC3: local --add true then --add false disables numbering for single patch.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "--add", "format.numbered", "true"], repo.path()),
+            "add format.numbered=true",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "--add", "format.numbered", "false"],
+                repo.path(),
+            ),
+            "add format.numbered=false",
+        );
+        assert_eq!(
+            subjects_with_env(repo.path(), &["format-patch", "-1", "--stdout"], &[]),
+            vec!["Subject: [PATCH] second patch".to_string()],
+            "AC3: local true followed by false must disable numbering"
+        );
+    }
+
+    // AC4: isolated global format.numbered=auto + local format.numbered=false disables two-patch numbering.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        let global_dir = tempdir().expect("global config dir");
+        let global_db = global_dir.path().join("global.db");
+        let global_str = global_db.to_string_lossy().to_string();
+        let env = [("LIBRA_CONFIG_GLOBAL_DB", global_str.as_str())];
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", "--global", "format.numbered", "auto"],
+                repo.path(),
+                &env,
+            ),
+            "set global format.numbered=auto",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "format.numbered", "false"], repo.path(), &env),
+            "set local format.numbered=false",
+        );
+        assert_eq!(
+            subjects_with_env(repo.path(), &["format-patch", "-2", "--stdout"], &env),
+            vec![
+                "Subject: [PATCH] first patch".to_string(),
+                "Subject: [PATCH] second patch".to_string(),
+            ],
+            "AC4: global auto followed by local false must suppress numbering"
+        );
+    }
+
+    // AC5: format.numbered=true with CLI -k succeeds and keeps raw subject without prefix (t4021#8).
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "format.numbered", "true"], repo.path()),
+            "set format.numbered=true",
+        );
+        assert_eq!(
+            subjects_with_env(repo.path(), &["format-patch", "-k", "-1", "--stdout"], &[]),
+            vec!["Subject: second patch".to_string()],
+            "AC5: -k must reset config-only format.numbered=true without conflict"
+        );
+    }
+
+    // AC6: format.numbered=bogus still fails even when -n is given on CLI.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "format.numbered", "bogus"], repo.path()),
+            "set format.numbered=bogus",
+        );
+        let output = run_libra_command(&["format-patch", "-n", "-1", "--stdout"], repo.path());
+        assert!(
+            !output.status.success(),
+            "AC6: format.numbered=bogus with -n must still fail"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "AC6: stdout must be empty, got: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.lines().any(|line| line == "Error-Code: LBR-CLI-003"),
+            "AC6: stderr must contain 'Error-Code: LBR-CLI-003', got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("format.numbered"),
+            "AC6: stderr must mention 'format.numbered', got:\n{stderr}"
+        );
+    }
+
+    // AC7: format.numbered=yes (Git boolean alias) numbers a single patch.
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "format.numbered", "yes"], repo.path()),
+            "set format.numbered=yes",
+        );
+        assert_eq!(
+            subjects_with_env(repo.path(), &["format-patch", "-1", "--stdout"], &[]),
+            vec!["Subject: [PATCH 1/1] second patch".to_string()],
+            "AC7: format.numbered=yes must number a single patch"
+        );
+    }
+
+    // AC8: format.numbered=auto with -N suppresses two-patch numbering (t4021#10).
+    {
+        let repo = repo_with_patch_subjects(&["base commit", "first patch", "second patch"]);
+        assert_cli_success(
+            &run_libra_command(&["config", "format.numbered", "auto"], repo.path()),
+            "set format.numbered=auto",
+        );
+        assert_eq!(
+            subjects_with_env(repo.path(), &["format-patch", "-N", "-2", "--stdout"], &[]),
+            vec![
+                "Subject: [PATCH] first patch".to_string(),
+                "Subject: [PATCH] second patch".to_string(),
+            ],
+            "AC8: -N must suppress numbering under format.numbered=auto"
+        );
+    }
+}

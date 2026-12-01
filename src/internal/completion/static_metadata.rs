@@ -236,6 +236,7 @@ pub fn registered_static_metadata() -> &'static [StaticMetadataEntry] {
             "shell",
             &["bash", "elvish", "fish", "powershell", "zsh"],
         ),
+        arg_key("completions", "bin_name"),
         // Core & Wave-C updated commands (CO-01/02, I669-01, GP-01/02, CSR-01/23, CP-01/02/03)
         node_key("count-objects"),
         arg_key("count-objects", "human_readable"),

@@ -24,14 +24,6 @@ impl ReasoningArtifactPublicationProof {
                 tree_oid: row.tree_oid.clone(),
             })
             .collect::<Vec<_>>();
-        #[cfg(test)]
-        let evidence =
-            crate::internal::ai::history::checkpoint_reasoning_artifact_proofs_in_process(
-                storage, &specs, deadline,
-            )
-            .await
-            .map_err(|_| artifact_integrity_failure())?;
-        #[cfg(not(test))]
         let evidence = checkpoint_reasoning_artifact_proofs(storage, &specs, deadline)
             .await
             .map_err(|_| artifact_integrity_failure())?;
@@ -296,6 +288,7 @@ mod tests {
                     [oid.into(), kind.into(), (bytes.len() as i64).into()])).await.unwrap();
             }
         }
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         (repo, conn, artifact)
     }
 
@@ -1124,21 +1117,12 @@ async fn verify_frozen_agent_capture_redb(
             .iter()
             .map(|row| row.traces_commit.clone())
             .collect::<Vec<_>>();
-        // Under `libra` unit tests (`cfg(test)`), `libra-ai` is compiled as a
-        // non-test dependency without a registered CLI helper executable;
-        // passing `None` uses the same in-process durability verifier that
-        // `history.rs` used under `cfg(test)` before the `WSM-04` crate split.
-        #[cfg(test)]
-        let durability_deadline = None;
-        #[cfg(not(test))]
-        let durability_deadline =
-            std::time::Instant::now().checked_add(std::time::Duration::from_secs(110));
         crate::internal::ai::history::checkpoint_rows_snapshot_durable_oids_from_head(
             storage,
             traces_head,
             &cataloged_commits,
             &durability_specs,
-            durability_deadline,
+            std::time::Instant::now().checked_add(std::time::Duration::from_secs(110)),
         )
         .await
         .map_err(|_| {
@@ -3316,17 +3300,12 @@ pub(super) async fn verify_frozen_agent_capture(
             .iter()
             .map(|row| row.traces_commit.clone())
             .collect::<Vec<_>>();
-        #[cfg(test)]
-        let durability_deadline = None;
-        #[cfg(not(test))]
-        let durability_deadline =
-            std::time::Instant::now().checked_add(std::time::Duration::from_secs(110));
         crate::internal::ai::history::checkpoint_rows_snapshot_durable_oids_from_head(
             &util::storage_path(),
             traces_head,
             &cataloged_commits,
             &durability_specs,
-            durability_deadline,
+            std::time::Instant::now().checked_add(std::time::Duration::from_secs(110)),
         )
         .await
         .map_err(|_| {

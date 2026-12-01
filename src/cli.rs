@@ -1918,6 +1918,55 @@ fn rewrite_index_pack_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::f
     out
 }
 
+/// Rewrite Git-style boolean `push --progress` into the hidden local flag
+/// `--force-progress` before clap parses global `--progress <MODE>` (ADR-PS-04).
+///
+/// Only acts when the subcommand is `push`. Scans tokens after `push` and
+/// before `--`: an exact `--progress` whose following token is one of the
+/// global mode words (`json`/`text`/`none`/`auto`) is left untouched; any other
+/// bare `--progress` becomes `--force-progress`. `--progress=<MODE>` and tokens
+/// before `push` are never rewritten.
+fn rewrite_push_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let Some((push_index, from_double_dash)) = find_subcommand_index(&args) else {
+        return args;
+    };
+    if from_double_dash || !matches!(args.get(push_index), Some(name) if name == "push") {
+        return args;
+    }
+
+    let mut out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len());
+    out.extend(args.iter().take(push_index + 1).cloned());
+
+    let mut after_double_dash = false;
+    let rest = &args[push_index + 1..];
+    for (offset, arg) in rest.iter().enumerate() {
+        if after_double_dash {
+            out.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if arg.to_str() == Some("--progress") {
+            let next_is_mode = rest
+                .get(offset + 1)
+                .and_then(|next| next.to_str())
+                .is_some_and(|next| matches!(next, "json" | "text" | "none" | "auto"));
+            if next_is_mode {
+                out.push(arg.clone());
+            } else {
+                out.push(std::ffi::OsString::from("--force-progress"));
+            }
+            continue;
+        }
+        out.push(arg.clone());
+    }
+
+    out
+}
+
 /// Rewrite a bare `clone --progress` into `--progress=text` before clap sees it.
 ///
 /// Git's `clone --progress` is a boolean flag, but Libra's global `--progress`
@@ -3332,6 +3381,7 @@ async fn operation_class_for_command(
             MutationClass::LibraStateMutation
         }
         Commands::Dirty(args) if args.list => MutationClass::ReadOnly,
+        Commands::Reset(args) if args.recover && args.list => MutationClass::ReadOnly,
         Commands::Dirty(_) => MutationClass::LibraStateMutation,
         Commands::Automation(args) => match args.command {
             command::automation::AutomationSubcommand::List
@@ -3381,6 +3431,7 @@ fn command_has_existing_operation_boundary(command: &Commands) -> bool {
             | Commands::Cloud(command::cloud::CloudArgs {
                 command: command::cloud::CloudCommand::Restore(_),
             })
+            | Commands::Reset(command::reset::ResetArgs { recover: true, .. })
     ) || matches!(
         command,
         Commands::Worktree(command::worktree::WorktreeArgs {
@@ -4056,28 +4107,6 @@ pub const DECLINED_INTERACTIVE_FLAGS: &[DeclinedInteractiveFlag] = &[
         docs_anchor: "D15",
     },
     DeclinedInteractiveFlag {
-        command: "checkout",
-        nested: None,
-        flags: &["--no-auto-advance"],
-        message: "the option '--no-auto-advance' requires '--patch'",
-        hints: &[
-            "patch mode is not supported for checkout (D15)",
-            "use 'libra checkout <pathspec>' or 'libra restore <pathspec>'",
-        ],
-        docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
-        command: "checkout",
-        nested: None,
-        flags: &["--auto-advance"],
-        message: "the option '--auto-advance' requires '--patch'",
-        hints: &[
-            "patch mode is not supported for checkout (D15)",
-            "use 'libra checkout <pathspec>' or 'libra restore <pathspec>'",
-        ],
-        docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
         command: "stash",
         nested: None,
         flags: &["-p", "--patch"],
@@ -4651,7 +4680,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     let argv = rewrite_short_number_args_to(argv, "shortlog", "--max-count");
     let argv = rewrite_format_patch_rename_args(argv);
     let argv = command::commit::rewrite_commit_gpg_sign_args(argv);
+    let argv = command::tag::rewrite_tag_n_lines_args(argv);
     let argv = rewrite_index_pack_progress_args(argv);
+    let argv = rewrite_push_progress_args(argv);
     let argv = rewrite_clone_progress_args(argv);
     let argv = rewrite_reset_pathspec_separator_args(argv);
     let argv = rewrite_show_pathspec_separator_args(argv);
@@ -5068,7 +5099,7 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     } else {
         None
     };
-    let command_future = async {
+    let command_future = Box::pin(async {
         match args.command {
             Commands::Init(cmd_args) => {
                 let original_dir = utils::util::cur_dir();
@@ -5345,7 +5376,7 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             }
         }
         Ok(())
-    };
+    });
     let command_result: CliResult<()> = if let Some(scope) =
         crate::internal::worktree_scope::WorktreeScope::request_scope()
         && !matches!(
@@ -5763,6 +5794,20 @@ mod tests {
                 &["libra", "cache", "evict", "--dry-run"],
                 CommandScope::Repository,
             ),
+            (&["libra", "commit", "--dry-run"], CommandScope::Composite),
+            (&["libra", "commit", "--porcelain"], CommandScope::Composite),
+            (
+                &["libra", "merge", "--dry-run", "main"],
+                CommandScope::Composite,
+            ),
+            (
+                &["libra", "notes", "prune", "--dry-run"],
+                CommandScope::Repository,
+            ),
+            (
+                &["libra", "remote", "prune", "--dry-run", "origin"],
+                CommandScope::Repository,
+            ),
         ];
 
         for (argv, expected_scope) in cases {
@@ -5779,16 +5824,29 @@ mod tests {
         }
 
         // Non-preview forms stay on the mutation boundary.
-        let cli = Cli::try_parse_from(["libra", "add", "-u"]).expect("parse add -u");
-        assert_ne!(
-            operation_class_for_command(&cli.command).await,
-            MutationClass::ReadOnly
-        );
-        let cli = Cli::try_parse_from(["libra", "rm", "f"]).expect("parse rm f");
-        assert_ne!(
-            operation_class_for_command(&cli.command).await,
-            MutationClass::ReadOnly
-        );
+        let non_previews: &[&[&str]] = &[
+            &["libra", "add", "-u"],
+            &["libra", "rm", "f"],
+            &["libra", "clean", "-f"],
+            &["libra", "mv", "f", "g"],
+            &["libra", "reflog", "expire", "--all"],
+            &["libra", "alternates", "prune"],
+            &["libra", "cache", "evict"],
+            &["libra", "commit", "-m", "msg"],
+            &["libra", "merge", "main"],
+            &["libra", "notes", "prune"],
+            &["libra", "remote", "prune", "origin"],
+        ];
+        for argv in non_previews {
+            let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| {
+                panic!("parse non-preview {argv:?}: {e}");
+            });
+            assert_ne!(
+                operation_class_for_command(&cli.command).await,
+                MutationClass::ReadOnly,
+                "non-preview must stay mutating: {argv:?}"
+            );
+        }
     }
 
     /// G54: parsed tag/remote/reflog/notes forms. Read-only rows are the G1–G13,
@@ -6633,6 +6691,136 @@ mod tests {
         );
     }
 
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__forced() {
+        let rewritten =
+            rewrite_push_progress_args(os_argv(&["libra", "push", "--progress", "origin", "main"]));
+        assert_eq!(
+            rewritten,
+            os_argv(&["libra", "push", "--force-progress", "origin", "main"])
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__mode_word_kept() {
+        let input = os_argv(&["libra", "push", "--progress", "text", "origin"]);
+        assert_eq!(rewrite_push_progress_args(input.clone()), input);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__after_double_dash() {
+        let input = os_argv(&["libra", "push", "--", "--progress"]);
+        assert_eq!(rewrite_push_progress_args(input.clone()), input);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__other_subcommand() {
+        let input = os_argv(&["libra", "fetch", "--progress", "origin"]);
+        assert_eq!(rewrite_push_progress_args(input.clone()), input);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__after_valued_global() {
+        let rewritten = rewrite_push_progress_args(os_argv(&[
+            "libra",
+            "--max-connections",
+            "1",
+            "push",
+            "--progress",
+            "origin",
+            "main",
+        ]));
+        assert_eq!(
+            rewritten,
+            os_argv(&[
+                "libra",
+                "--max-connections",
+                "1",
+                "push",
+                "--force-progress",
+                "origin",
+                "main"
+            ])
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__after_equals_global() {
+        let rewritten = rewrite_push_progress_args(os_argv(&[
+            "libra",
+            "--max-connections=1",
+            "push",
+            "--progress",
+            "origin",
+            "main",
+        ]));
+        assert_eq!(
+            rewritten,
+            os_argv(&[
+                "libra",
+                "--max-connections=1",
+                "push",
+                "--force-progress",
+                "origin",
+                "main"
+            ])
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__after_bare_color() {
+        let rewritten = rewrite_push_progress_args(os_argv(&[
+            "libra",
+            "--color",
+            "push",
+            "--progress",
+            "origin",
+            "main",
+        ]));
+        assert_eq!(
+            rewritten,
+            os_argv(&[
+                "libra",
+                "--color",
+                "push",
+                "--force-progress",
+                "origin",
+                "main"
+            ])
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__after_color_equals() {
+        let rewritten = rewrite_push_progress_args(os_argv(&[
+            "libra",
+            "--color=never",
+            "push",
+            "--progress",
+            "origin",
+            "main",
+        ]));
+        assert_eq!(
+            rewritten,
+            os_argv(&[
+                "libra",
+                "--color=never",
+                "push",
+                "--force-progress",
+                "origin",
+                "main"
+            ])
+        );
+    }
+
     /// Collect one parseable sample per top-level subcommand. Required
     /// arguments are synthesized from clap metadata so the table keeps covering
     /// every `Commands` variant as the CLI grows (CL-28 AC5/AC6).
@@ -7379,11 +7567,15 @@ mod tests {
     }
 
     #[test]
-    fn declined_interactive_table_maps_checkout_no_auto_advance() {
-        let argv = os_argv(&["libra", "checkout", "--no-auto-advance"]);
-        let err = parse_err(&["libra", "checkout", "--no-auto-advance"]);
-        let hit = lookup_declined_interactive(&argv, &err).expect("checkout --no-auto-advance");
-        assert!(hit.message.contains("requires '--patch'"));
+    fn declined_interactive_table_omits_checkout_auto_advance() {
+        assert!(
+            !DECLINED_INTERACTIVE_FLAGS.iter().any(|entry| {
+                entry.command == "checkout"
+                    && (entry.flags.contains(&"--auto-advance")
+                        || entry.flags.contains(&"--no-auto-advance"))
+            }),
+            "checkout --[no-]auto-advance must no longer appear in DECLINED_INTERACTIVE_FLAGS"
+        );
     }
 
     #[test]

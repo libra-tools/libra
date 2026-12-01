@@ -24,6 +24,29 @@ pub const OPERATION_SCOPE_LEASE_HELD_ENV: &str = "LIBRA_INTERNAL_OPERATION_SCOPE
 tokio::task_local! {
     static CURRENT_OPERATION_ID: String;
     static CURRENT_REPOSITORY_REF_LEASE: ();
+    static CURRENT_WORKTREE_SCOPE_LEASE_GITDIR: std::path::PathBuf;
+}
+
+fn normalize_lease_gitdir(gitdir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(gitdir).unwrap_or_else(|_| gitdir.to_path_buf())
+}
+
+/// Whether the current async task already holds the worktree [`ScopeLease`]
+/// for the exact canonical `gitdir` (ADR-WC-02 identity-aware lease handoff).
+pub fn held_worktree_scope_lease_matches(gitdir: &std::path::Path) -> bool {
+    let target = normalize_lease_gitdir(gitdir);
+    CURRENT_WORKTREE_SCOPE_LEASE_GITDIR
+        .try_with(|held| *held == target)
+        .unwrap_or(false)
+}
+
+async fn with_worktree_scope_lease<T>(
+    gitdir: std::path::PathBuf,
+    future: impl Future<Output = T>,
+) -> T {
+    CURRENT_WORKTREE_SCOPE_LEASE_GITDIR
+        .scope(gitdir, future)
+        .await
 }
 
 /// Return the operation id active for the current async command.
@@ -194,6 +217,19 @@ pub enum OperationError {
         "operation storage failed: operation scope lease is already held for {scope_key} at '{path}'; wait for the other operation to finish, then retry"
     )]
     LeaseBusy { scope_key: String, path: String },
+    #[error(
+        "unfinished reset recovery '{op_id}' exists at '{}'; resolve it with `libra reset --recover {op_id}`",
+        manifest_path.display()
+    )]
+    ResetRecoveryPending {
+        op_id: String,
+        manifest_path: std::path::PathBuf,
+    },
+    #[error(
+        "worktree at '{}' was removed from the registry (detached) and is frozen",
+        gitdir.display()
+    )]
+    WorktreeDetached { gitdir: std::path::PathBuf },
     #[error("workspace operation pointer is stale: {0}")]
     Stale(String),
     #[error("operation publication compare-and-swap failed: {0}")]
@@ -292,14 +328,36 @@ where
 {
     crate::internal::worktree_scope::with_request_scope(Some(scope.clone()), async {
         if repository_scope_is_ready(scope) {
-            return run_with_persistent_operation(scope, meta, class, f).await;
+            return match Box::pin(run_with_persistent_operation(scope, meta, class, f)).await {
+                Ok(outcome) => Ok(outcome),
+                Err(OperationError::ResetRecoveryPending {
+                    op_id,
+                    manifest_path,
+                }) => Err(OperationError::Cli(
+                    CliError::fatal(format!(
+                        "unfinished reset recovery '{op_id}' exists at '{}'; resolve it with `libra reset --recover {op_id}`",
+                        manifest_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                    .with_detail("operation_id", op_id)
+                    .with_detail("manifest_path", manifest_path.display().to_string()),
+                )),
+                Err(OperationError::WorktreeDetached { gitdir }) => Err(OperationError::Cli(
+                    CliError::fatal(format!(
+                        "worktree at '{}' was removed from the registry (detached) and is frozen",
+                        gitdir.display()
+                    ))
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+                )),
+                Err(other) => Err(other),
+            };
         }
         if class == MutationClass::ExternalOrUnknown {
             // Outside a pinned repository there is no bounded before/after
             // snapshot, so an external mutation must not be executed at all.
             return Err(OperationError::ExternalUnverified);
         }
-        run_ephemeral_operation(class, f).await
+        Box::pin(run_ephemeral_operation(class, f)).await
     })
     .await
 }
@@ -351,60 +409,93 @@ where
         class,
         MutationClass::ReadOnly | MutationClass::InternalWorker
     ) {
-        return run_ephemeral_operation(class, f).await;
+        return Box::pin(run_ephemeral_operation(class, f)).await;
     }
 
     let backend = crate::storage::runtime::detect_repo_backend(&scope.storage)
         .map_err(|error| OperationError::Storage(error.to_string()))?;
-    let (db_opt, git_store_opt, state_store_opt, identity, shared_repository) = match backend {
-        crate::storage::StorageBackendKind::Redb => {
-            let config_store =
-                crate::storage::runtime::open_repo_config_store_read_only(&scope.storage)
+    let (db_opt, mut git_store_opt, mut state_store_opt, identity, shared_repository) =
+        match backend {
+            crate::storage::StorageBackendKind::Redb => {
+                let config_store = match crate::storage::runtime::open_repo_config_store_read_only(
+                    &scope.storage,
+                )
+                .await
+                {
+                    Ok(store) => store,
+                    Err(crate::storage::StorageBackendError::RepairAborted { .. }) => {
+                        if !crate::internal::worktree_io::recovery::recovery_guard_bypassed_for_test(
+                        ) && let Ok(Some((op_id, manifest_path))) =
+                            crate::internal::worktree_io::recovery::find_incomplete_reset_recovery(
+                                &scope.gitdir,
+                            )
+                        {
+                            return Err(OperationError::ResetRecoveryPending {
+                                op_id,
+                                manifest_path,
+                            });
+                        }
+                        // No unfinished reset recovery (or explicitly bypassed in
+                        // tests): open and close `state_store` read-write first
+                        // so redb completes crash recovery and marks the header
+                        // clean before opening `config_store` read-only.
+                        let repair_handle =
+                            crate::storage::runtime::open_git_state_store_read_write(
+                                &scope.storage,
+                            )
+                            .await
+                            .map_err(|error| OperationError::Storage(error.to_string()))?;
+                        drop(repair_handle);
+                        crate::storage::runtime::open_repo_config_store_read_only(&scope.storage)
+                            .await
+                            .map_err(|error| OperationError::Storage(error.to_string()))?
+                    }
+                    Err(error) => return Err(OperationError::Storage(error.to_string())),
+                };
+                let identity = RepoIdentity::resolve_with_store(&*config_store)
                     .await
                     .map_err(|error| OperationError::Storage(error.to_string()))?;
-            let identity = RepoIdentity::resolve_with_store(&*config_store)
-                .await
-                .map_err(|error| OperationError::Storage(error.to_string()))?;
-            let shared_repository = ConfigKv::get_with_store(&*config_store, "core.sharedRepository")
+                let shared_repository = ConfigKv::get_with_store(&*config_store, "core.sharedRepository")
                 .await
                 .map_err(|error| {
                     OperationError::Storage(format!(
                         "cannot read core.sharedRepository before acquiring the operation scope lease: {error}"
                     ))
                 })?;
-            let git_store = crate::storage::runtime::open_git_store_read_only(&scope.storage)
-                .await
-                .map_err(|error| OperationError::Storage(error.to_string()))?;
-            let state_store =
-                crate::storage::runtime::open_git_state_store_read_write(&scope.storage)
+                drop(config_store);
+                let git_store = crate::storage::runtime::open_git_store_read_only(&scope.storage)
                     .await
                     .map_err(|error| OperationError::Storage(error.to_string()))?;
-            (
-                None,
-                Some(git_store),
-                Some(state_store),
-                identity,
-                shared_repository,
-            )
-        }
-        crate::storage::StorageBackendKind::Sqlite => {
-            let db_path = scope.storage.join(DATABASE);
-            let db = get_db_conn_instance_for_path(&db_path)
-                .await
-                .map_err(|error| OperationError::Storage(error.to_string()))?;
-            let identity = RepoIdentity::resolve(&db)
-                .await
-                .map_err(|error| OperationError::Storage(error.to_string()))?;
-            let shared_repository = ConfigKv::get_with_conn(&db, "core.sharedRepository")
+                let state_store =
+                    crate::storage::runtime::open_git_state_store_read_write(&scope.storage)
+                        .await
+                        .map_err(|error| OperationError::Storage(error.to_string()))?;
+                (
+                    None,
+                    Some(git_store),
+                    Some(state_store),
+                    identity,
+                    shared_repository,
+                )
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_path = scope.storage.join(DATABASE);
+                let db = get_db_conn_instance_for_path(&db_path)
+                    .await
+                    .map_err(|error| OperationError::Storage(error.to_string()))?;
+                let identity = RepoIdentity::resolve(&db)
+                    .await
+                    .map_err(|error| OperationError::Storage(error.to_string()))?;
+                let shared_repository = ConfigKv::get_with_conn(&db, "core.sharedRepository")
                 .await
                 .map_err(|error| {
                     OperationError::Storage(format!(
                         "cannot read core.sharedRepository before acquiring the operation scope lease: {error}"
                     ))
                 })?;
-            (Some(db), None, None, identity, shared_repository)
-        }
-    };
+                (Some(db), None, None, identity, shared_repository)
+            }
+        };
     let repo_id = identity.as_str().to_string();
     let operation_worktree_id = Some(scope.scope.storage_key());
     let operation_scope_kind = if scope.scope.is_linked() {
@@ -423,21 +514,8 @@ where
     }
     let shared_repository_value = shared_repository.as_ref().map(|entry| entry.value.as_str());
     let worktree_lifecycle = is_worktree_lifecycle_command(&meta);
-    // Repository-wide ref transitions take the common lease before the
-    // worktree lease, matching restore's lock order. Worktree-only edits keep
-    // their existing concurrency across linked worktrees.
-    let _repository_lease = if operation_needs_repository_lease(&meta, class)
-        && !repository_ref_lease_is_held()
-    {
-        let lease = if worktree_lifecycle {
-            ScopeLease::acquire_repository_wait(scope, &repo_id, shared_repository_value).await?
-        } else {
-            ScopeLease::acquire_repository(scope, &repo_id, shared_repository_value).await?
-        };
-        Some(lease)
-    } else {
-        None
-    };
+    let needs_repository_lease =
+        operation_needs_repository_lease(&meta, class) && !repository_ref_lease_is_held();
     let lease_permissions = LeaseFilePermissions::from_shared_repository(
         shared_repository.as_ref().map(|entry| entry.value.as_str()),
     )?;
@@ -445,19 +523,52 @@ where
     if let Some(error) = test_hooks::take_pre_lease_busy(&meta) {
         return Err(error);
     }
-    let _lease = if operation_scope_lease_is_held() {
-        None
-    } else if worktree_lifecycle {
-        Some(ScopeLease::acquire_with_permissions_wait(scope, &repo_id, lease_permissions).await?)
+    // Repository-wide ref transitions take the common lease before the
+    // worktree lease, matching restore's lock order. For `worktree_lifecycle`
+    // commands, use trylock-and-backoff on the worktree lease so no caller ever
+    // blocks on `ScopeLease::worktree` while holding `ScopeLease::repository`
+    // (eliminating the AB-BA deadlock ring with `middleware.rs:1110`, ADR-WC-02).
+    let (_repository_lease, _lease) = if worktree_lifecycle {
+        loop {
+            let repo_lease = if needs_repository_lease {
+                Some(
+                    ScopeLease::acquire_repository_wait(scope, &repo_id, shared_repository_value)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            if operation_scope_lease_is_held() {
+                break (repo_lease, None);
+            }
+            match ScopeLease::acquire_with_permissions(scope, &repo_id, lease_permissions).await {
+                Ok(wt_lease) => break (repo_lease, Some(wt_lease)),
+                Err(OperationError::LeaseBusy { .. }) => {
+                    drop(repo_lease);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     } else {
-        Some(ScopeLease::acquire_with_permissions(scope, &repo_id, lease_permissions).await?)
+        let repo_lease = if needs_repository_lease {
+            Some(ScopeLease::acquire_repository(scope, &repo_id, shared_repository_value).await?)
+        } else {
+            None
+        };
+        let wt_lease = if operation_scope_lease_is_held() {
+            None
+        } else {
+            Some(ScopeLease::acquire_with_permissions(scope, &repo_id, lease_permissions).await?)
+        };
+        (repo_lease, wt_lease)
     };
     let storage = ClientStorage::try_init_local(scope.storage.join("objects"))?;
     let store = match backend {
         crate::storage::StorageBackendKind::Redb => OperationStoreV2::new_for_repo_with_store(
             &repo_id,
             state_store_opt
-                .clone()
+                .take()
                 .ok_or_else(|| OperationError::Storage("missing redb state store".to_string()))?,
             storage.clone(),
         ),
@@ -694,17 +805,58 @@ where
         now_millis(),
     )
     .await?;
+    // Release Redb handles across the inner command body `f(&mut txn)` so that
+    // worktree I/O or a SIGKILL mid-command does not leave `git.redb` open
+    // writable (unrecovered) on disk, and inner commands opening `git.redb`
+    // cleanly observe a consistent database header.
+    let saved_sqlite_store = if backend == crate::storage::StorageBackendKind::Redb {
+        drop(store);
+        git_store_opt = None;
+        None
+    } else {
+        Some(store)
+    };
     // Test-only rendezvous used by the linked-worktree concurrency regression:
     // keep the committed running row visible long enough for the other
     // worktree to claim its independent control slot. The gate is compiled
     // out of release builds and requires the existing LIBRA_TEST marker.
     #[cfg(debug_assertions)]
     hold_test_operation_claim().await;
-    let operation_future = with_operation_id(txn.op_id.clone(), f(&mut txn));
-    let operation_result = if _repository_lease.is_some() {
-        with_repository_ref_lease(operation_future).await
-    } else {
-        operation_future.await
+    // Box `operation_future` once so the 4 lease-combination `.await` arms do
+    // not duplicate `Fut`'s state machine inside `run_with_persistent_operation`
+    // in unoptimized debug builds (prevents overflowing `CLI_STACK_SIZE`).
+    let operation_future = Box::pin(with_operation_id(txn.op_id.clone(), f(&mut txn)));
+    let operation_result = match (_repository_lease.is_some(), _lease.is_some()) {
+        (true, true) => {
+            Box::pin(with_repository_ref_lease(with_worktree_scope_lease(
+                normalize_lease_gitdir(&scope.gitdir),
+                operation_future,
+            )))
+            .await
+        }
+        (true, false) => Box::pin(with_repository_ref_lease(operation_future)).await,
+        (false, true) => {
+            Box::pin(with_worktree_scope_lease(
+                normalize_lease_gitdir(&scope.gitdir),
+                operation_future,
+            ))
+            .await
+        }
+        (false, false) => operation_future.await,
+    };
+    let store = match saved_sqlite_store {
+        Some(store) => store,
+        None => {
+            let git_store = crate::storage::runtime::open_git_store_read_only(&scope.storage)
+                .await
+                .map_err(|error| OperationError::Storage(error.to_string()))?;
+            git_store_opt = Some(git_store);
+            let state_store =
+                crate::storage::runtime::open_git_state_store_read_write(&scope.storage)
+                    .await
+                    .map_err(|error| OperationError::Storage(error.to_string()))?;
+            OperationStoreV2::new_for_repo_with_store(&repo_id, state_store, storage.clone())
+        }
     };
     let value = match operation_result {
         Ok(value) => value,

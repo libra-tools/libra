@@ -3,6 +3,7 @@
 pub mod executor;
 pub mod handler;
 pub mod protocol;
+pub mod recovery;
 pub mod session;
 
 /// Construct the standard bounded read-only executor without requiring a

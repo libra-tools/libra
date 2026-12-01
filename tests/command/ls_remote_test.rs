@@ -970,3 +970,528 @@ fn ls_remote_issue1044_upload_pack_ssh_url_rejected() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1044 I1044-06: reap oversized, malformed, and silent upload-pack helpers
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn process_exists_via_kill_zero(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run kill -0")
+        .success()
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_limit_kills_child() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let pid_file = tmp.path().join("limit-helper.pid");
+    let helper = write_executable_helper(
+        tmp.path(),
+        "helper-limit-hang.py",
+        &format!(
+            "#!/usr/bin/env python3\nimport os, signal, sys, time\nsignal.signal(signal.SIGPIPE, signal.SIG_IGN)\nwith open({:?}, 'w') as f:\n    f.write(str(os.getpid()))\n    f.flush()\nchunk = b'0' * 65536\nwritten = 0\nwhile written < 16777216 + 131072:\n    try:\n        sys.stdout.buffer.write(chunk)\n        sys.stdout.buffer.flush()\n    except BrokenPipeError:\n        break\n    written += len(chunk)\ntime.sleep(60)\n",
+            pid_file.to_string_lossy()
+        ),
+    );
+    let flag = format!("--upload-pack={}", helper.display());
+    let out = run_libra_command(&["ls-remote", &flag, bare.to_str().unwrap()], local.path());
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "oversized advertisement must exit 128, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pid = fs::read_to_string(&pid_file)
+        .expect("helper must have written its pid")
+        .trim()
+        .to_string();
+    assert!(!pid.is_empty(), "pid file must be non-empty");
+    assert!(
+        !process_exists_via_kill_zero(&pid),
+        "oversized helper pid {pid} must be killed and reaped before ls-remote returns"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_malformed_kills_child() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let pid_file = tmp.path().join("malformed-helper.pid");
+    let helper = write_executable_helper(
+        tmp.path(),
+        "helper-malformed-hang.py",
+        &format!(
+            "#!/usr/bin/env python3\nimport os, signal, sys, time\nsignal.signal(signal.SIGPIPE, signal.SIG_IGN)\nwith open({:?}, 'w') as f:\n    f.write(str(os.getpid()))\n    f.flush()\nsys.stdout.buffer.write(b'zzzzbadpkt\\n')\nsys.stdout.buffer.flush()\ntime.sleep(60)\n",
+            pid_file.to_string_lossy()
+        ),
+    );
+    let flag = format!("--upload-pack={}", helper.display());
+    let out = run_libra_command(&["ls-remote", &flag, bare.to_str().unwrap()], local.path());
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "malformed pkt-line helper must exit 128, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pid = fs::read_to_string(&pid_file)
+        .expect("helper must have written its pid")
+        .trim()
+        .to_string();
+    assert!(!pid.is_empty(), "pid file must be non-empty");
+    assert!(
+        !process_exists_via_kill_zero(&pid),
+        "malformed-pkt helper pid {pid} must be killed and reaped before ls-remote returns"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_idle_timeout() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let helper =
+        write_executable_helper(tmp.path(), "helper-silent.sh", "#!/bin/sh\nexec sleep 60\n");
+    let flag = format!("--upload-pack={}", helper.display());
+    let started = std::time::Instant::now();
+    let out = run_libra_command(&["ls-remote", &flag, bare.to_str().unwrap()], local.path());
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "silent helper must time out within 15s, took {elapsed:?}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "silent helper idle timeout must exit 128, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_idle_timeout_kills_child() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("bare.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init --bare");
+    assert!(init.status.success());
+
+    let local = create_committed_repo_via_cli();
+    let pid_file = tmp.path().join("silent-helper.pid");
+    let helper = write_executable_helper(
+        tmp.path(),
+        "helper-silent-pid.sh",
+        &format!(
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"{}\"\nexec sleep 60\n",
+            pid_file.display()
+        ),
+    );
+    let flag = format!("--upload-pack={}", helper.display());
+    let out = run_libra_command(&["ls-remote", &flag, bare.to_str().unwrap()], local.path());
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "silent helper must exit 128, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pid = fs::read_to_string(&pid_file)
+        .expect("silent helper must have written its pid")
+        .trim()
+        .to_string();
+    assert!(!pid.is_empty(), "pid file must be non-empty");
+    assert!(
+        !process_exists_via_kill_zero(&pid),
+        "silent helper pid {pid} must not exist after ls-remote returns"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1044 I1044-04: missing `.git` path opens sibling Libra repo (ls-remote only)
+// ---------------------------------------------------------------------------
+
+fn collect_relative_files(root: &Path) -> Vec<std::path::PathBuf> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else if let Ok(rel) = path.strip_prefix(base) {
+                    out.push(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, root, &mut files);
+    files.sort();
+    files
+}
+
+#[test]
+fn ls_remote_issue1044_missing_git_opens_libra() {
+    let repo = create_committed_repo_via_cli();
+    let head_out = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&head_out, "rev-parse HEAD");
+    let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+    let outside = tempdir().unwrap();
+    let dot_git = repo.path().join(".git");
+    assert!(!dot_git.exists(), "fixture must only contain .libra");
+
+    let out = run_libra_command(&["ls-remote", dot_git.to_str().unwrap()], outside.path());
+    assert_cli_success(&out, "ls-remote R/.git should open sibling .libra");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("{head_oid}\trefs/heads/main")),
+        "expected refs/heads/main for sibling Libra repo, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_real_git_not_redirected() {
+    let repo = create_committed_repo_via_cli();
+    let libra_head =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], repo.path()).stdout)
+            .trim()
+            .to_string();
+
+    // Create a real Git repository at `R/.git` with its own distinct commit on main.
+    let git_init = std::process::Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(repo.path())
+        .output()
+        .expect("git init");
+    assert!(git_init.status.success(), "git init failed: {git_init:?}");
+    fs::write(repo.path().join("git-only.txt"), "real git commit\n").unwrap();
+    let git_add = std::process::Command::new("git")
+        .args(["add", "git-only.txt"])
+        .current_dir(repo.path())
+        .output()
+        .expect("git add");
+    assert!(git_add.status.success());
+    let git_commit = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "git commit",
+        ])
+        .current_dir(repo.path())
+        .output()
+        .expect("git commit");
+    assert!(
+        git_commit.status.success(),
+        "git commit failed: {git_commit:?}"
+    );
+    let git_head_out = std::process::Command::new("git")
+        .args(["rev-parse", "refs/heads/main"])
+        .current_dir(repo.path())
+        .output()
+        .expect("git rev-parse");
+    assert!(git_head_out.status.success());
+    let git_head = String::from_utf8_lossy(&git_head_out.stdout)
+        .trim()
+        .to_string();
+    assert_ne!(
+        git_head, libra_head,
+        "real .git and sibling .libra must have distinct HEAD OIDs"
+    );
+
+    let outside = tempdir().unwrap();
+    let dot_git = repo.path().join(".git");
+    let out = run_libra_command(&["ls-remote", dot_git.to_str().unwrap()], outside.path());
+    assert_cli_success(&out, "ls-remote on real R/.git");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("{git_head}\trefs/heads/main")),
+        "real R/.git must return Git repo OID {git_head}, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_dot_git_origin_from_line() {
+    let repo = create_committed_repo_via_cli();
+    let dot_git = repo.path().join(".git").to_string_lossy().into_owned();
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", &dot_git], repo.path()),
+        "remote add origin R/.git",
+    );
+
+    let out = run_libra_command(&["ls-remote"], repo.path());
+    assert_cli_success(&out, "ls-remote with origin=R/.git");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr,
+        format!("From {dot_git}\n"),
+        "From line must print the original R/.git URL"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_dangling_symlink_not_redirected() {
+    use std::os::unix::fs::symlink;
+
+    let repo = create_committed_repo_via_cli();
+    let dot_git = repo.path().join(".git");
+    symlink(repo.path().join("does-not-exist-target"), &dot_git)
+        .expect("create dangling .git symlink");
+
+    let outside = tempdir().unwrap();
+    let out = run_libra_command(&["ls-remote", dot_git.to_str().unwrap()], outside.path());
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "dangling .git symlink must not redirect to sibling .libra, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_remote_issue1044_upload_pack_keeps_dot_git_argv() {
+    let repo = create_committed_repo_via_cli();
+    let repo_abs = fs::canonicalize(repo.path()).expect("canonicalize repo");
+    let dot_git_abs = repo_abs.join(".git");
+    assert!(!dot_git_abs.exists());
+
+    let tmp = tempdir().unwrap();
+    let argv_file = tmp.path().join("dot-git-argv.txt");
+    let oid = "5".repeat(40);
+    let adv = format!(
+        "{}{}",
+        pkt_line(&format!("{oid} refs/heads/main\n")),
+        "0000"
+    );
+    let helper = write_executable_helper(
+        tmp.path(),
+        "helper-dot-git.sh",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$0\" > \"{}\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nprintf '%s' '{adv}'\n",
+            argv_file.display(),
+            argv_file.display(),
+        ),
+    );
+    let helper_s = helper.to_string_lossy().into_owned();
+    let flag = format!("--upload-pack={helper_s}");
+
+    let out = run_libra_command(
+        &["ls-remote", &flag, dot_git_abs.to_str().unwrap()],
+        repo.path(),
+    );
+    assert_cli_success(&out, "ls-remote --upload-pack on missing R/.git");
+    let recorded: Vec<String> = fs::read_to_string(&argv_file)
+        .expect("read argv file")
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![helper_s, dot_git_abs.to_string_lossy().into_owned()],
+        "--upload-pack must pass absolute R/.git, not parent directory"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_file_url_not_redirected() {
+    let repo = create_committed_repo_via_cli();
+    let repo_abs = fs::canonicalize(repo.path()).expect("canonicalize repo");
+    let dot_git_abs = repo_abs.join(".git");
+    let file_url = url::Url::from_file_path(&dot_git_abs)
+        .expect("convert R/.git to file:// URL")
+        .to_string();
+
+    let outside = tempdir().unwrap();
+    let out = run_libra_command(&["ls-remote", &file_url], outside.path());
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "file:// URL for missing R/.git must not redirect, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_get_url_keeps_original() {
+    let repo = create_committed_repo_via_cli();
+    let dot_git = repo.path().join(".git").to_string_lossy().into_owned();
+    let outside = tempdir().unwrap();
+
+    let out = run_libra_command(&["ls-remote", "--get-url", &dot_git], outside.path());
+    assert_cli_success(&out, "ls-remote --get-url R/.git");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{dot_git}\n"),
+        "--get-url must print the original R/.git URL"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_json_url_keeps_original() {
+    let repo = create_committed_repo_via_cli();
+    let dot_git = repo.path().join(".git").to_string_lossy().into_owned();
+    let outside = tempdir().unwrap();
+
+    let out = run_libra_command(&["--json", "ls-remote", &dot_git], outside.path());
+    assert_cli_success(&out, "--json ls-remote R/.git");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"]["url"], dot_git,
+        "--json url field must keep original R/.git URL"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_alias_not_in_fetch() {
+    let remote = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let dot_git = remote.path().join(".git").to_string_lossy().into_owned();
+
+    let out = run_libra_command(&["fetch", &dot_git], local.path());
+    assert!(
+        !out.status.success(),
+        "fetch R/.git must fail when R/.git is missing, stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_fetch_refs_unchanged() {
+    let remote = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let dot_git = remote.path().join(".git").to_string_lossy().into_owned();
+
+    let before = run_libra_command(&["show-ref"], local.path());
+    assert_cli_success(&before, "show-ref before fetch");
+
+    let fetch_out = run_libra_command(&["fetch", &dot_git], local.path());
+    assert!(!fetch_out.status.success(), "fetch R/.git must fail");
+
+    let after = run_libra_command(&["show-ref"], local.path());
+    assert_cli_success(&after, "show-ref after fetch");
+    assert_eq!(
+        before.stdout, after.stdout,
+        "local refs must remain unchanged after failed fetch R/.git"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_alias_not_in_push() {
+    let remote = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let dot_git = remote.path().join(".git").to_string_lossy().into_owned();
+
+    let out = run_libra_command(&["push", &dot_git, "main"], local.path());
+    assert!(
+        !out.status.success(),
+        "push R/.git main must fail when R/.git is missing, stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_push_refs_unchanged() {
+    let remote = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let dot_git = remote.path().join(".git").to_string_lossy().into_owned();
+
+    let before = run_libra_command(&["show-ref"], remote.path());
+    assert_cli_success(&before, "remote show-ref before push");
+
+    let push_out = run_libra_command(&["push", &dot_git, "main"], local.path());
+    assert!(!push_out.status.success(), "push R/.git main must fail");
+
+    let after = run_libra_command(&["show-ref"], remote.path());
+    assert_cli_success(&after, "remote show-ref after push");
+    assert_eq!(
+        before.stdout, after.stdout,
+        "target Libra repo refs must remain unchanged after failed push R/.git"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_push_objects_unchanged() {
+    let remote = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let dot_git = remote.path().join(".git").to_string_lossy().into_owned();
+    let objects_dir = remote.path().join(ROOT_DIR).join("objects");
+
+    let before = collect_relative_files(&objects_dir);
+
+    let push_out = run_libra_command(&["push", &dot_git, "main"], local.path());
+    assert!(!push_out.status.success(), "push R/.git main must fail");
+
+    let after = collect_relative_files(&objects_dir);
+    assert_eq!(
+        before, after,
+        "target Libra repo objects directory must remain unchanged after failed push R/.git"
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_alias_not_in_pull() {
+    let remote = create_committed_repo_via_cli();
+    let local = create_committed_repo_via_cli();
+    let dot_git = remote.path().join(".git").to_string_lossy().into_owned();
+
+    let out = run_libra_command(&["pull", &dot_git], local.path());
+    assert!(
+        !out.status.success(),
+        "pull R/.git must fail when R/.git is missing, stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn ls_remote_issue1044_alias_not_in_clone() {
+    let remote = create_committed_repo_via_cli();
+    let dot_git = remote.path().join(".git").to_string_lossy().into_owned();
+    let tmp = tempdir().unwrap();
+    let dest = tmp.path().join("cloned");
+
+    let out = run_libra_command(&["clone", &dot_git, dest.to_str().unwrap()], tmp.path());
+    assert!(
+        !out.status.success(),
+        "clone R/.git <dest> must fail when R/.git is missing, stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

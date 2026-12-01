@@ -16,6 +16,7 @@ use crate::{
     internal::{branch::Branch, object_format},
 };
 
+pub mod allow_policy; // issues/1048 I1048-01: ext:: transport allow policy & strict cascade
 pub mod bundle_client;
 pub mod git_client; // to support git server protocol (git://) over TCP
 pub mod https_client;

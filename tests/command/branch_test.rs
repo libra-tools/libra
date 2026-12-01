@@ -4662,3 +4662,136 @@ fn set_upstream_refs_heads() {
     let after_ac4 = br04_repo_snap(p_self);
     assert_eq!(before_ac4, after_ac4, "AC6: SNAP must stay unchanged");
 }
+
+// ===========================================================================
+// BR-05 (#682): `--unset-upstream` error when branch has no upstream config
+// ===========================================================================
+
+fn br05_config_entries(repo_root: &std::path::Path) -> Vec<(String, String)> {
+    let storage_dir = repo_root.join(".libra");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime for br05 config entries");
+    runtime.block_on(async {
+        let config_store = libra::storage::runtime::open_repo_config_store_read_only(&storage_dir)
+            .await
+            .expect("open config store read-only");
+        let mut entries: Vec<(String, String)> = config_store
+            .list_all()
+            .await
+            .expect("list config entries")
+            .into_iter()
+            .map(|c| (c.key, c.value))
+            .collect();
+        entries.sort();
+        entries
+    })
+}
+
+#[test]
+fn unset_upstream_without_config() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "branch other",
+    );
+
+    // AC1, AC2, AC4: current branch `main` with no upstream config exits 128,
+    // emits `branch 'main' has no upstream information`, and leaves SNAP unchanged.
+    let before_main = br04_repo_snap(root);
+    let out_main = run_libra_command(&["branch", "--unset-upstream"], root);
+    assert_eq!(
+        out_main.status.code(),
+        Some(128),
+        "AC1: expected exit 128, stderr={}",
+        String::from_utf8_lossy(&out_main.stderr)
+    );
+    let stderr_main = String::from_utf8_lossy(&out_main.stderr);
+    assert!(
+        stderr_main.contains("branch 'main' has no upstream information"),
+        "AC2: unexpected stderr: {stderr_main}"
+    );
+    let after_main = br04_repo_snap(root);
+    assert_eq!(before_main, after_main, "AC4: SNAP must stay unchanged");
+
+    // AC3, AC5: named branch `other` with no upstream config fails with
+    // `branch 'other' has no upstream information` and leaves SNAP unchanged.
+    let before_other = br04_repo_snap(root);
+    let out_other = run_libra_command(&["branch", "--unset-upstream", "other"], root);
+    assert_eq!(
+        out_other.status.code(),
+        Some(128),
+        "AC3: expected exit 128, stderr={}",
+        String::from_utf8_lossy(&out_other.stderr)
+    );
+    let stderr_other = String::from_utf8_lossy(&out_other.stderr);
+    assert!(
+        stderr_other.contains("branch 'other' has no upstream information"),
+        "AC3: unexpected stderr: {stderr_other}"
+    );
+    let after_other = br04_repo_snap(root);
+    assert_eq!(before_other, after_other, "AC5: SNAP must stay unchanged");
+}
+
+#[test]
+fn unset_upstream_with_config_succeeds() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], root),
+        "set branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/main"], root),
+        "set branch.main.merge",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.description", "keep"], root),
+        "set branch.main.description",
+    );
+
+    let (before_refs, before_reflogs, _, before_meta) = br04_repo_snap(root);
+    let before_cfg = br05_config_entries(root);
+
+    let out = run_libra_command(&["branch", "--unset-upstream"], root);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC6: expected exit 0, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let (after_refs, after_reflogs, _, after_meta) = br04_repo_snap(root);
+    let after_cfg = br05_config_entries(root);
+
+    // AC6: zero rows for `branch.main.remote` and `branch.main.merge`.
+    let remaining_upstream = after_cfg
+        .iter()
+        .filter(|(k, _)| k == "branch.main.remote" || k == "branch.main.merge")
+        .count();
+    assert_eq!(
+        remaining_upstream, 0,
+        "AC6: upstream keys must be removed, got: {after_cfg:?}"
+    );
+
+    // AC7: SNAP differs ONLY by those two config rows (`branch.main.description` preserved).
+    let expected_cfg: Vec<(String, String)> = before_cfg
+        .into_iter()
+        .filter(|(k, _)| k != "branch.main.remote" && k != "branch.main.merge")
+        .collect();
+    assert_eq!(
+        after_cfg, expected_cfg,
+        "AC7: only branch.main.remote and branch.main.merge should change"
+    );
+    assert!(
+        after_cfg
+            .iter()
+            .any(|(k, v)| k == "branch.main.description" && v == "keep"),
+        "AC7: branch.main.description must be preserved"
+    );
+    assert_eq!(before_refs, after_refs, "AC7: refs unchanged");
+    assert_eq!(before_reflogs, after_reflogs, "AC7: reflogs unchanged");
+    assert_eq!(before_meta, after_meta, "AC7: metadata unchanged");
+}

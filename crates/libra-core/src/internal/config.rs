@@ -2399,6 +2399,93 @@ pub async fn read_cascaded_config_value_strict(
     Ok(None)
 }
 
+/// Explicit config database paths for fail-closed protocol policy evaluation
+/// (ADR-I1048-01).
+#[derive(Debug, Clone, Copy)]
+pub struct ProtocolPolicyConfigSources<'a> {
+    pub local: LocalIdentityTarget<'a>,
+    pub global: Option<&'a Path>,
+    pub system: Option<&'a Path>,
+}
+
+/// Read a single configuration value across `local -> global -> system` with
+/// fail-closed error propagation for protocol policy evaluation (ADR-I1048-01).
+///
+/// Unlike [`read_cascaded_config_value_strict`], this helper never swallows
+/// future-schema errors on the global scope or read/decryption errors on the
+/// system scope, and path-inspection errors during global-path resolution are
+/// propagated instead of being treated as missing config. Missing databases or
+/// missing keys still fall through to the next lower scope, and higher scopes
+/// short-circuit before lower scopes are inspected.
+pub async fn read_protocol_policy_config_value_strict(
+    local_target: LocalIdentityTarget<'_>,
+    key: &str,
+) -> Result<Option<String>> {
+    if let Some(entry) = local_config_entry_for_target_case_insensitive(local_target, key).await? {
+        return Ok(Some(
+            decrypt_strict_config_entry(entry, StrictConfigScope::Local(local_target)).await?,
+        ));
+    }
+
+    if let Some(path) = global_config_path_without_creation()?
+        && let Some(entry) =
+            read_config_entry_from_db_path_case_insensitive(&path, key, DatabaseRole::GlobalConfig)
+                .await?
+    {
+        return Ok(Some(
+            decrypt_strict_config_entry(entry, StrictConfigScope::Global).await?,
+        ));
+    }
+
+    if let Some(path) = system_config_path()
+        && let Some(entry) =
+            read_config_entry_from_db_path_case_insensitive(&path, key, DatabaseRole::SystemConfig)
+                .await?
+    {
+        return Ok(Some(
+            decrypt_strict_config_entry(entry, StrictConfigScope::System).await?,
+        ));
+    }
+
+    Ok(None)
+}
+
+/// Same fail-closed `local -> global -> system` cascade as
+/// [`read_protocol_policy_config_value_strict`], taking explicit database paths
+/// so callers and tests never mutate process environment variables.
+pub async fn read_protocol_policy_config_value_strict_from_sources(
+    sources: ProtocolPolicyConfigSources<'_>,
+    key: &str,
+) -> Result<Option<String>> {
+    if let Some(entry) = local_config_entry_for_target_case_insensitive(sources.local, key).await? {
+        return Ok(Some(
+            decrypt_strict_config_entry(entry, StrictConfigScope::Local(sources.local)).await?,
+        ));
+    }
+
+    if let Some(path) = sources.global
+        && let Some(entry) =
+            read_config_entry_from_db_path_case_insensitive(path, key, DatabaseRole::GlobalConfig)
+                .await?
+    {
+        return Ok(Some(
+            decrypt_strict_config_entry(entry, StrictConfigScope::Global).await?,
+        ));
+    }
+
+    if let Some(path) = sources.system
+        && let Some(entry) =
+            read_config_entry_from_db_path_case_insensitive(path, key, DatabaseRole::SystemConfig)
+                .await?
+    {
+        return Ok(Some(
+            decrypt_strict_config_entry(entry, StrictConfigScope::System).await?,
+        ));
+    }
+
+    Ok(None)
+}
+
 /// Read all Git-compatible values for a multi-value key across all config scopes
 /// in Git's evaluation order: system → global → local, preserving write order
 /// within each layer.

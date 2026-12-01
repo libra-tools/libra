@@ -315,7 +315,7 @@ Unsynced objects:
 
 对于 `cloud restore --metadata-only`，payload 保留 `metadata_only: true`，并省略 `object_restore`。
 
-`cloud sync --progress=json` 向 stderr 输出 NDJSON 进度事件（stdout 上没有旧的人类进度文本）。事件名覆盖对象、元数据和 agent-capture 阶段，例如：
+`cloud sync --progress=json` 向 stderr 输出 NDJSON 进度事件（stdout 上没有旧的人类进度文本）。缺少云备份配置时，`cloud sync` 会先以 `LBR-CLOUD-001` 失败，不再在失败前打印 `Starting cloud sync...`（人类模式 stdout）或向 stderr 发出 `{"event":"cloud_sync.start"}` 事件。事件名覆盖对象、元数据和 agent-capture 阶段，例如：
 
 ```json
 {"event":"cloud_sync.start"}
@@ -516,7 +516,7 @@ Libra 已经通过 `LIBRA_STORAGE_*` 环境变量为分层对象缓存提供通�
 | 代码 | 条件 |
 |------|------|
 | `LBR-REPO-001` | 不是 libra 仓库 |
-| `LBR-CLI-002` | 缺少必需 Vault/env 凭据键（会列出缺失键） |
+| `LBR-CLOUD-001` | 云备份未配置（`config` 类别，退出码 128）：所需的 D1/R2 键在 env 与 `vault.env.*` 中缺失（`details.missing_keys` 按规范顺序列出缺失键；可用交互式 `libra config set --local vault.env.<KEY>` 或 stdin `printf '%s' "$SECRET" \| libra config set --stdin --local vault.env.<KEY>` 配置；云备份为可选项，`libra cloud status` 无需凭据） |
 | `LBR-CLI-002` | Batch size 必须至少为 1 |
 | `LBR-CLI-002` | restore 未提供 `--repo-id` 或 `--name` |
 | `LBR-CLI-002` | 未传 `--managed` 却携带托管专属标志、传 `--managed` 却混用自管专属标志（`--force`、`--batch-size`、`--clear-self-managed-metadata-cache`、`--name`、`--metadata-only`）、`--abort-upload-id` 携带冲突参数，或 `--clear-self-managed-metadata-cache` 缺少 `--force` |

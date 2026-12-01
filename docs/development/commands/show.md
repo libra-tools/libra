@@ -11,6 +11,8 @@
 - 路径匹配（**FIX-AD-01**）：人读与 JSON 两条路径均经共享 `PathspecSet` 匹配——`show_effective_paths`/`show_pathspec_set` 把 spec 展开为具体的 changed paths；匹配为空时不再回退为「无过滤」（人读不渲染 diffstat）。`-- <PATHS>...` 无 revision 时由 `cli.rs` 的 `rewrite_show_pathspec_separator_args` 注入隐藏哨兵（`SHOW_PATHSPEC_SEPARATOR_FLAG`），`execute_safe` 将首 positional 归为 pathspec 并补 `HEAD`；无 `--` 的不可解析 token 仍报 `bad revision`。`--literal-pathspecs` 下按字面。回归 `test_show_pathspec_glob_filters_stat` / `test_show_separator_pathspec_implies_head`。
 - 当前矩阵承诺常用 Git 行为已支持；新增语义必须同步矩阵、用户文档和测试。
 
+In show, colons inside a ^{/pattern} search are not path separators, and a :/pattern search names a commit, so format.pretty applies as in Git.
+
 
 ## 设计方案
 

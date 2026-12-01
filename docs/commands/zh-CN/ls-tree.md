@@ -20,6 +20,8 @@ Without -r or -d, a single directory path without a trailing slash lists the dir
 
 当前兼容切片支持普通路径前缀过滤、`--full-name`、`--full-tree`、`REV:path` tree-ish 语法（解析一个 revision 并进入子树，例如 `HEAD:src`），以及 `--format`。完整 Git pathspec magic 延后。
 
+In ls-tree, colons inside a ^{/pattern} search are not path separators, and a ^{/pattern} search that matches no commit fails instead of resolving to a different commit.
+
 ## 选项
 
 | 标志 | 说明 |

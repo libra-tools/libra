@@ -1642,6 +1642,98 @@ impl OperationStoreV2 {
         }
     }
 
+    /// Upsert an `operation_journal` entry inside an caller-owned SQLite
+    /// [`sea_orm::DatabaseTransaction`] without opening a nested transaction or
+    /// committing/rolling back. Used by `reset --hard` (ADR-WC-02) to commit
+    /// ref CAS, reflog, and the authoritative commit receipt atomically.
+    pub async fn append_journal_with_txn(
+        txn: &sea_orm::DatabaseTransaction,
+        entry: &JournalEntry,
+    ) -> Result<(), StoreError> {
+        if entry.journal_id.is_empty() || entry.op_id.is_empty() || entry.owner.is_empty() {
+            return Err(StoreError::Validation(
+                "journal id, operation id, and owner cannot be empty".to_string(),
+            ));
+        }
+        let current_phase = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT phase FROM operation_journal WHERE journal_id = ?",
+                [entry.journal_id.clone().into()],
+            ))
+            .await?
+            .map(|row| row.try_get_by_index::<String>(0))
+            .transpose()?
+            .map(|phase| phase.parse::<JournalPhase>())
+            .transpose()?;
+        if let Some(current_phase) = current_phase
+            && entry.phase.rank() < current_phase.rank()
+        {
+            return Err(StoreError::Validation(format!(
+                "journal phase cannot move backwards from {current_phase} to {}",
+                entry.phase
+            )));
+        }
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO operation_journal (journal_id, op_id, phase, pre_view_oid, \
+              target_view_oid, owner, updated_at, recovery_payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+              ON CONFLICT(journal_id) DO UPDATE SET op_id = excluded.op_id, \
+              phase = excluded.phase, pre_view_oid = excluded.pre_view_oid, \
+              target_view_oid = excluded.target_view_oid, owner = excluded.owner, \
+              updated_at = excluded.updated_at, recovery_payload = excluded.recovery_payload",
+            [
+                entry.journal_id.clone().into(),
+                entry.op_id.clone().into(),
+                entry.phase.to_string().into(),
+                entry.pre_view_oid.map(|oid| oid.to_string()).into(),
+                entry.target_view_oid.map(|oid| oid.to_string()).into(),
+                entry.owner.clone().into(),
+                entry.updated_at.into(),
+                entry.recovery_payload.clone().into(),
+            ],
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Look up a single `operation_journal` row by `journal_id` (both Redb and SQLite).
+    pub async fn read_journal_by_id(
+        &self,
+        journal_id: &str,
+    ) -> Result<Option<JournalEntry>, StoreError> {
+        if journal_id.is_empty() {
+            return Err(StoreError::Validation(
+                "journal id cannot be empty".to_string(),
+            ));
+        }
+        match self.backend_kind() {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = self.require_state_store()?;
+                let rows = store
+                    .list_all_operation_journals()
+                    .await
+                    .map_err(|err| StoreError::Database(DbErr::Custom(err.to_string())))?;
+                rows.into_iter()
+                    .find(|row| row.journal_id == journal_id)
+                    .map(journal_from_record)
+                    .transpose()
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = self.require_db()?;
+                let row = db
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        "SELECT journal_id, op_id, phase, pre_view_oid, target_view_oid, owner, \
+                          updated_at, recovery_payload FROM operation_journal WHERE journal_id = ?",
+                        [journal_id.into()],
+                    ))
+                    .await?;
+                row.map(journal_from_row).transpose()
+            }
+        }
+    }
+
     pub async fn read_journal(&self, op_id: &str) -> Result<Vec<JournalEntry>, StoreError> {
         match self.backend_kind() {
             crate::storage::StorageBackendKind::Redb => {

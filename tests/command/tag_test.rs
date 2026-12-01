@@ -74,8 +74,8 @@ fn test_tag_json_list_keeps_lightweight_message_null() {
     let create_annotated = run_libra_command(&["tag", "-m", "Release v1.1", "v1.1"], repo.path());
     assert_cli_success(&create_annotated, "tag -m Release v1.1 v1.1");
 
-    let output = run_libra_command(&["--json", "tag", "-l", "-n", "1"], repo.path());
-    assert_cli_success(&output, "tag --json -l -n 1");
+    let output = run_libra_command(&["--json", "tag", "-l", "-n1"], repo.path());
+    assert_cli_success(&output, "tag --json -l -n1");
 
     let json = parse_json_stdout(&output);
     let tags = json["data"]["tags"]
@@ -928,6 +928,7 @@ async fn test_force_tag() {
         message: Some("Updated".into()),
         force: true,
         n_lines: None,
+        ignore_case: false,
         points_at: Vec::new(),
         contains: None,
         no_contains: None,
@@ -1060,6 +1061,7 @@ async fn test_delete_tag() {
         message: None,
         force: false,
         n_lines: None,
+        ignore_case: false,
         points_at: Vec::new(),
         contains: None,
         no_contains: None,
@@ -1138,6 +1140,7 @@ async fn test_annotation_lines_tag() {
         message: Some("Single line annotation message".into()),
         force: false,
         n_lines: None,
+        ignore_case: false,
         points_at: Vec::new(),
         contains: None,
         no_contains: None,
@@ -1203,6 +1206,7 @@ async fn test_annotation_lines_tag() {
         message: Some("multi\nline\nannotation\ntag".into()),
         force: false,
         n_lines: None,
+        ignore_case: false,
         points_at: Vec::new(),
         contains: None,
         no_contains: None,
@@ -1227,13 +1231,13 @@ async fn test_annotation_lines_tag() {
         .collect();
 
     // v1.0.0 (lightweight tag)
-    assert!(output_lines1.contains(&"v1.0.0               First"));
+    assert!(output_lines1.contains(&"v1.0.0          First"));
 
     // v1.0.1 (single line tag)
-    assert!(output_lines1.contains(&"v1.0.1               Single line annotation message"));
+    assert!(output_lines1.contains(&"v1.0.1          Single line annotation message"));
 
     // v1.0.3 (multi line tag)
-    assert!(output_lines1.contains(&"v1.0.3               multi"));
+    assert!(output_lines1.contains(&"v1.0.3          multi"));
     assert!(output_lines1.contains(&"line"));
     assert!(output_lines1.contains(&"annotation"));
     assert!(output_lines1.contains(&"tag"));
@@ -1248,13 +1252,13 @@ async fn test_annotation_lines_tag() {
         .collect();
 
     // v1.0.0 (lightweight tag)
-    assert!(output_lines2.contains(&"v1.0.0               First"));
+    assert!(output_lines2.contains(&"v1.0.0          First"));
 
     // v1.0.1 (single line tag)
-    assert!(output_lines2.contains(&"v1.0.1               Single line annotation message"));
+    assert!(output_lines2.contains(&"v1.0.1          Single line annotation message"));
 
     // v1.0.3 (multi line tag)
-    assert!(output_lines2.contains(&"v1.0.3               multi"));
+    assert!(output_lines2.contains(&"v1.0.3          multi"));
     assert!(output_lines2.contains(&"line"));
     assert!(!output_lines2.contains(&"annotation"));
     assert!(!output_lines2.contains(&"tag"));
@@ -1923,7 +1927,7 @@ fn test_tag_annotate_flag_matrix() {
         &run_libra_command(&["tag", "--merged", "HEAD"], p),
         "G7 --merged",
     );
-    let n1 = run_libra_command(&["tag", "-l", "-n", "1"], p);
+    let n1 = run_libra_command(&["tag", "-l", "-n1"], p);
     assert_cli_success(&n1, "G7 -l -n1");
     assert!(
         String::from_utf8_lossy(&n1.stdout).contains("v1"),
@@ -4848,4 +4852,342 @@ fn tg02_json_patterns() {
     let out = run_libra_command(&["--json", "tag", "-l", "v1*", "v2*"], repo.path());
     assert_cli_success(&out, "--json tag -l 'v1*' 'v2*'");
     assert_eq!(tag_envelope_names(&out.stdout), vec!["v1.0", "v2.0"]);
+}
+
+// ===========================================================================
+// Issue #533 TG-03: `-n[<num>]` & Git 15-col list line format
+// ===========================================================================
+
+fn tag533_fn() -> tempfile::TempDir {
+    let repo = tag533_f1();
+    let root = repo.path();
+
+    let msg_file = root.join(".multi_msg");
+    fs::write(&msg_file, "line1\n\nline2\nline3\n").expect("write multi msg");
+    let msg_file_s = msg_file.to_string_lossy().into_owned();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-F", &msg_file_s, "multi"], root),
+        "tag -F multi",
+    );
+    fs::remove_file(&msg_file).expect("cleanup multi msg");
+
+    assert_cli_success(
+        &run_libra_command(&["tag", "-m", "", "emptymsg"], root),
+        "tag -m '' emptymsg",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "a-very-long-tag-name-xyz"], root),
+        "tag a-very-long-tag-name-xyz",
+    );
+
+    fs::write(root.join("f"), "5\n").expect("write c5 f");
+    assert_cli_success(&run_libra_command(&["add", "f"], root), "add c5");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "subj\n\nbody1\nbody2", "--no-verify"],
+            root,
+        ),
+        "commit c5",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "lwmulti"], root), "tag lwmulti");
+
+    repo
+}
+
+#[test]
+fn tg03_n3_matrix() {
+    let repo = tag533_fn();
+    let out = run_libra_command(&["tag", "-n3", "-l"], repo.path());
+    assert_cli_success(&out, "tag -n3 -l");
+    let expected = concat!(
+        "a-very-long-tag-name-xyz c4\n",
+        "emptymsg        \n",
+        "lw2             c2\n",
+        "lwmulti         subj\n",
+        "    \n",
+        "    body1\n",
+        "multi           line1\n",
+        "    \n",
+        "    line2\n",
+        "nested          nest\n",
+        "v1.0            c1\n",
+        "v2.0            m2\n",
+        "v3.0            m3\n",
+        "v4.0            c4\n",
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn tg03_bare_n() {
+    let repo = tag533_fn();
+    let out = run_libra_command(&["tag", "-n", "-l"], repo.path());
+    assert_cli_success(&out, "tag -n -l");
+    let expected = concat!(
+        "a-very-long-tag-name-xyz c4\n",
+        "emptymsg        \n",
+        "lw2             c2\n",
+        "lwmulti         subj\n",
+        "multi           line1\n",
+        "nested          nest\n",
+        "v1.0            c1\n",
+        "v2.0            m2\n",
+        "v3.0            m3\n",
+        "v4.0            c4\n",
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn tg03_n_space_is_pattern() {
+    let repo = tag533_fn();
+    let out = run_libra_command(&["tag", "-n", "100"], repo.path());
+    assert_cli_success(&out, "tag -n 100");
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn tg03_n_pattern_matches() {
+    let repo = tag533_fn();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-m", "A msg", "100"], repo.path()),
+        "tag -m 'A msg' 100",
+    );
+    let out = run_libra_command(&["tag", "-n", "100"], repo.path());
+    assert_cli_success(&out, "tag -n 100");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "100             A msg\n"
+    );
+}
+
+#[test]
+fn tg03_n0() {
+    let repo = tag533_fn();
+    let out = run_libra_command(&["tag", "-n0", "-l", "lwmulti"], repo.path());
+    assert_cli_success(&out, "tag -n0 -l lwmulti");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "lwmulti\n");
+}
+
+#[test]
+fn tg03_n999() {
+    let repo = tag533_fn();
+    let out = run_libra_command(&["tag", "-n999", "-l", "multi"], repo.path());
+    assert_cli_success(&out, "tag -n999 -l multi");
+    let expected = concat!(
+        "multi           line1\n",
+        "    \n",
+        "    line2\n",
+        "    line3\n",
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn tg03_long_equals() {
+    let repo = tag533_fn();
+    let out = run_libra_command(&["tag", "--n-lines=2", "-l", "multi"], repo.path());
+    assert_cli_success(&out, "tag --n-lines=2 -l multi");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "multi           line1\n    \n"
+    );
+}
+
+#[test]
+fn tg03_signed_tag_excludes_signature() {
+    let repo = tag533_fn();
+    assert_cli_success(
+        &run_libra_command(&["config", "vault.signing", "true"], repo.path()),
+        "enable vault.signing",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-s", "-m", "signed msg", "st"], repo.path()),
+        "tag -s -m 'signed msg' st",
+    );
+    let out = run_libra_command(&["tag", "-n5", "-l", "st"], repo.path());
+    assert_cli_success(&out, "tag -n5 -l st");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "st              signed msg\n"
+    );
+}
+
+#[test]
+fn tg03_lightweight_on_signed_commit() {
+    let repo = tag533_fn();
+    assert_cli_success(
+        &run_libra_command(&["config", "vault.signing", "true"], repo.path()),
+        "enable vault.signing",
+    );
+    fs::write(repo.path().join("f"), "6\n").expect("write signed commit f");
+    assert_cli_success(&run_libra_command(&["add", "f"], repo.path()), "add f");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-S", "-m", "signed subject", "--no-verify"],
+            repo.path(),
+        ),
+        "commit -S",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "lws"], repo.path()), "tag lws");
+    let out = run_libra_command(&["tag", "-n2", "-l", "lws"], repo.path());
+    assert_cli_success(&out, "tag -n2 -l lws");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "lws             signed subject\n"
+    );
+}
+
+#[test]
+fn tg03_embedded_marker_kept() {
+    let repo = tag533_fn();
+    let msg = "The marker -----BEGIN PGP SIGNATURE----- starts an armored signature.\nKeep this release note.";
+    assert_cli_success(
+        &run_libra_command(&["tag", "-m", msg, "em"], repo.path()),
+        "tag -m em",
+    );
+    let out = run_libra_command(&["tag", "-n2", "-l", "em"], repo.path());
+    assert_cli_success(&out, "tag -n2 -l em");
+    let expected = concat!(
+        "em              The marker -----BEGIN PGP SIGNATURE----- starts an armored signature.\n",
+        "    Keep this release note.\n",
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+}
+
+#[test]
+fn tg03_ssh_signature_stripped() {
+    let repo = tag533_fn();
+    let head = tag_rev_parse(repo.path(), "HEAD");
+    let body = format!(
+        "object {head}\ntype commit\ntag sshsig\ntagger T <t@e> 1700000000 +0000\n\nssh msg\n-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n"
+    );
+    let oid = write_tag_object(repo.path(), &body);
+    inject_tag_ref(repo.path(), "sshsig", &oid);
+
+    let out = run_libra_command(&["tag", "-n5", "-l", "sshsig"], repo.path());
+    assert_cli_success(&out, "tag -n5 -l sshsig");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "sshsig          ssh msg\n"
+    );
+}
+
+#[test]
+fn tg03_json_message_unchanged() {
+    let repo = tag533_fn();
+    let out = run_libra_command(&["--json", "tag", "-n3", "-l", "multi"], repo.path());
+    assert_cli_success(&out, "--json tag -n3 -l multi");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"]["tags"][0]["message"].as_str(),
+        Some("line1\nline2\nline3")
+    );
+}
+
+// ===========================================================================
+// Issue #533 TG-04: `-i` / `--ignore-case`
+// ===========================================================================
+
+fn tag533_fcase() -> tempfile::TempDir {
+    let repo = tempdir().expect("create Fcase tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], root),
+        "set user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e"], root),
+        "set user.email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "vault.signing", "false"], root),
+        "disable vault signing",
+    );
+    fs::write(root.join("f"), "1\n").expect("write c1 f");
+    assert_cli_success(&run_libra_command(&["add", "f"], root), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+        "commit c1",
+    );
+    for name in ["initial", "tag-one", "TAG-two"] {
+        assert_cli_success(
+            &run_libra_command(&["tag", name], root),
+            &format!("tag {name}"),
+        );
+    }
+    repo
+}
+
+#[test]
+fn tg04_list_icase_sorted() {
+    let repo = tag533_fcase();
+    let out = run_libra_command(&["tag", "-l", "-i"], repo.path());
+    assert_cli_success(&out, "tag -l -i");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "initial\ntag-one\nTAG-two\n"
+    );
+}
+
+#[test]
+fn tg04_pattern_icase() {
+    let repo = tag533_fcase();
+    let out = run_libra_command(&["tag", "-l", "--ignore-case", "TAG*"], repo.path());
+    assert_cli_success(&out, "tag -l --ignore-case 'TAG*'");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "tag-one\nTAG-two\n");
+}
+
+#[test]
+fn tg04_reverse_icase() {
+    let repo = tag533_fcase();
+    let out = run_libra_command(&["tag", "-l", "-i", "--sort=-refname"], repo.path());
+    assert_cli_success(&out, "tag -l -i --sort=-refname");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "TAG-two\ntag-one\ninitial\n"
+    );
+}
+
+#[test]
+fn tg04_multi_pattern_icase() {
+    let repo = tag533_fcase();
+    let out = run_libra_command(&["tag", "-l", "-i", "TAG-ONE", "nomatch"], repo.path());
+    assert_cli_success(&out, "tag -l -i 'TAG-ONE' nomatch");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "tag-one\n");
+}
+
+#[test]
+fn tg04_case_sensitive_default() {
+    let repo = tag533_fcase();
+    let out = run_libra_command(&["tag", "-l", "TAG*"], repo.path());
+    assert_cli_success(&out, "tag -l 'TAG*'");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "TAG-two\n");
+}
+
+#[test]
+fn tg04_create_ignores_flag() {
+    let repo = tag533_fcase();
+    let out = run_libra_command(&["tag", "-i", "newname"], repo.path());
+    assert_cli_success(&out, "tag -i newname");
+    assert_eq!(
+        tag_rev_parse(repo.path(), "newname"),
+        tag_rev_parse(repo.path(), "HEAD")
+    );
+}
+
+#[test]
+fn tg04_bare_i_lists() {
+    let repo = tag533_fcase();
+    let out = run_libra_command(&["tag", "-i"], repo.path());
+    assert_cli_success(&out, "tag -i");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "initial\ntag-one\nTAG-two\n"
+    );
 }

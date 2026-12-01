@@ -156,7 +156,7 @@ fn help_does_not_advertise_declined_flags() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        if command != "add" && command != "reset" {
+        if command != "add" && command != "reset" && command != "checkout" {
             assert!(
                 !text.contains("--auto-advance"),
                 "{command} --help must not advertise --auto-advance"

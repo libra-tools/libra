@@ -11,6 +11,8 @@
 
 - 当前矩阵承诺常用 Git 行为已支持；新增语义必须同步矩阵、用户文档和测试。
 
+Colons inside a ^{/pattern} search are not path separators.
+
 
 ## 设计方案
 

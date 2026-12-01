@@ -61,6 +61,8 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 | 函数上下文 | `-W` | `--function-context` | 输出匹配所在函数的完整范围（函数头 `=`、非匹配行 `-`、匹配行 `:`）。 |
 | 数字上下文 | `-<n>` | | 等价于 `-C <n>`（`-1`..`-9`），后出现的上下文标志生效。 |
 | Fixed string | `-F` | `--fixed-strings` | 将模式视为字面字符串，而不是正则表达式。 |
+| 文本模式（二进制） | `-a` | `--text` | 将二进制文件当作文本搜索，而不是输出 `Binary file <path> matches`。与 `-I` 互覆盖（后出现者生效）。 |
+| 忽略二进制 | `-I` | | 静默地将二进制文件视为不匹配（不输出 stderr 告警）。与 `-a`/`--text` 互覆盖（后出现者生效）。 |
 | Ignore case | `-i` | `--ignore-case` | 执行大小写不敏感匹配。 |
 | Count | `-c` | `--count` | 只显示每个文件的匹配行数。 |
 | Files with matches | `-l` | `--files-with-matches` | 只显示包含匹配的文件名。 |
@@ -353,12 +355,34 @@ HEAD~3:src/main.rs:// TODO: old code
 }
 ```
 
-`warnings` 数组包含无法读取或被跳过文件的条目（例如二进制文件）：
+### 二进制文件
+
+Libra 按 Git 契约判定并报告二进制文件：
+
+- **判定优先级：** `.gitattributes`/`.libra_attributes` 属性优先于内容检测。`diff` 强制视为文本，`-diff` 强制视为二进制；内置 `binary` 宏按出现位置展开为 `-diff -merge -text`（因此 `diff binary` 为二进制，而 `binary diff` 与 `binary !diff` 会覆盖之；**只展开内置 `binary` 宏**，不展开其它属性宏）。当 `diff` 未指定或为驱动名（`diff=<driver>`）时，若文件前 8,000 字节包含 NUL 字节则判为二进制。
+- **属性来源：** 工作树与 `--cached` 搜索读取工作树属性文件，某目录缺失该文件时回退到索引快照；提交类修订（`HEAD`、附注 tag、`<rev>:<path>` blob）只读工作树属性（不回退索引）；裸树对象（`HEAD^{tree}`、`HEAD:`、`<rev>:<dir>`）忽略路径属性，仅按内容判定。
+- **输出模式：** 命中的二进制文件输出 `Binary file <path> matches`（修订搜索带 `<rev>:` 前缀）且不产生 stderr 告警；`-l` 列出文件名，`-c` 输出匹配行数，`-q` 退出码为 `0`，`-L` 不列出命中的二进制文件。`-I` 静默忽略二进制文件，`-a`/`--text` 按文本搜索；`-a` 与 `-I` 互覆盖，后出现者生效。
+
+在 `--json` 模式下，命中的二进制文件显示名记录在 `binary_matches` 数组中（其选中行计入 `total_matches`、文件计入 `total_files`，不进入 `matches`）：
 
 ```json
 {
-  "path": "assets/image.png",
-  "message": "binary file, skipping"
+  "pattern": "ina",
+  "patterns": ["ina"],
+  "context": "working-tree",
+  "total_matches": 1,
+  "total_files": 1,
+  "matches": [],
+  "binary_matches": ["bin"]
+}
+```
+
+`warnings` 数组包含无法读取或被跳过文件的条目（例如符号链接或超过 512 KiB 上限的文件）：
+
+```json
+{
+  "path": "assets/large.dat",
+  "message": "file too large (1048576 bytes, max 524288 bytes)"
 }
 ```
 
