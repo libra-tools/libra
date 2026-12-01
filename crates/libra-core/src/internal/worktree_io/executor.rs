@@ -413,6 +413,23 @@ impl WorktreeIo {
     pub fn helper_available(&self) -> bool {
         helper_exe_is_cli(self.pool.config)
     }
+
+    /// Retire every idle helper process. Destructive callers use this after a
+    /// status preflight so worker-local root pins cannot keep a Windows
+    /// directory busy while the caller unlinks it. Workers that are actively
+    /// serving another request stay outside the idle pool and are untouched.
+    pub fn shutdown_idle_helpers(&self) {
+        let workers: Vec<_> = self
+            .pool
+            .idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain(..)
+            .collect();
+        for worker in workers {
+            kill_worker(worker);
+        }
+    }
 }
 
 fn cancel_job(pool: &Pool, job: &Arc<Job>) {
