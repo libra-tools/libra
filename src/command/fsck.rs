@@ -1466,6 +1466,466 @@ fn check_packs(storage: &ClientStorage, result: &mut FsckResult, verbose: bool) 
         }
     }
 
+    check_midx(&pack_dir, result, verbose)?;
+
+    Ok(())
+}
+
+/// Verify an existing `objects/pack/multi-pack-index` (MIDX v1) file.
+///
+/// Structural length/truncation checks run before trailing-checksum verification
+/// so a truncated object table (whether raw-truncated or carrying a recomputed
+/// trailer) is reported as `multi-pack-index truncated` rather than a checksum
+/// failure. Intact-length files then verify trailing checksum, strictly
+/// ascending OID order + fanout alignment, and every object's pack id & offset
+/// against the referenced pack's `.idx` and `.pack` length.
+fn check_midx(pack_dir: &std::path::Path, result: &mut FsckResult, verbose: bool) -> CliResult<()> {
+    let midx_path = pack_dir.join("multi-pack-index");
+    if !midx_path.exists() {
+        return Ok(());
+    }
+    if verbose && !stdout_suppressed() {
+        println!("Checking multi-pack-index {}", midx_path.display());
+    }
+
+    let bytes = match fs::read(&midx_path) {
+        Ok(data) => data,
+        Err(e) => {
+            report_pack_error(
+                result,
+                &midx_path,
+                &format!("cannot read multi-pack-index: {e}"),
+            );
+            return Ok(());
+        }
+    };
+
+    const HEADER_LEN: usize = 12;
+    if bytes.len() < HEADER_LEN {
+        report_pack_error(
+            result,
+            &midx_path,
+            "multi-pack-index truncated: file shorter than 12-byte header",
+        );
+        return Ok(());
+    }
+    if &bytes[0..4] != b"MIDX" {
+        report_pack_error(
+            result,
+            &midx_path,
+            "multi-pack-index has invalid header signature",
+        );
+        return Ok(());
+    }
+    let version = bytes[4];
+    if version != 1 {
+        report_pack_error(
+            result,
+            &midx_path,
+            &format!("multi-pack-index unsupported version {version}"),
+        );
+        return Ok(());
+    }
+    let (midx_hash_kind, hash_len) = match bytes[5] {
+        1 => (git_internal::hash::HashKind::Sha1, 20usize),
+        2 => (git_internal::hash::HashKind::Sha256, 32usize),
+        other => {
+            report_pack_error(
+                result,
+                &midx_path,
+                &format!("multi-pack-index unsupported hash version {other}"),
+            );
+            return Ok(());
+        }
+    };
+    let chunk_count = bytes[6] as usize;
+    let pack_count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+
+    let Some(toc_bytes) = chunk_count.checked_add(1).and_then(|n| n.checked_mul(12)) else {
+        report_pack_error(
+            result,
+            &midx_path,
+            "multi-pack-index truncated: chunk table size overflow",
+        );
+        return Ok(());
+    };
+    let Some(toc_end) = HEADER_LEN.checked_add(toc_bytes) else {
+        report_pack_error(
+            result,
+            &midx_path,
+            "multi-pack-index truncated: chunk table offset overflow",
+        );
+        return Ok(());
+    };
+    if bytes.len() < toc_end.saturating_add(hash_len) {
+        report_pack_error(
+            result,
+            &midx_path,
+            "multi-pack-index truncated: incomplete chunk lookup table or trailer",
+        );
+        return Ok(());
+    }
+    let payload_len = bytes.len() - hash_len;
+
+    // Parse chunk lookup table (`chunk_count + 1` entries, ending with a 0-ID terminator).
+    let mut toc: Vec<([u8; 4], u64)> = Vec::with_capacity(chunk_count + 1);
+    for idx in 0..=chunk_count {
+        let base = HEADER_LEN + idx * 12;
+        let id = [
+            bytes[base],
+            bytes[base + 1],
+            bytes[base + 2],
+            bytes[base + 3],
+        ];
+        let offset = u64::from_be_bytes([
+            bytes[base + 4],
+            bytes[base + 5],
+            bytes[base + 6],
+            bytes[base + 7],
+            bytes[base + 8],
+            bytes[base + 9],
+            bytes[base + 10],
+            bytes[base + 11],
+        ]);
+        toc.push((id, offset));
+    }
+    if toc[chunk_count].0 != [0, 0, 0, 0] {
+        report_pack_error(
+            result,
+            &midx_path,
+            "multi-pack-index truncated: missing chunk table terminator",
+        );
+        return Ok(());
+    }
+
+    let mut pnam: Option<&[u8]> = None;
+    let mut oidf: Option<&[u8]> = None;
+    let mut oidl: Option<&[u8]> = None;
+    let mut ooff: Option<&[u8]> = None;
+    let mut loff: Option<&[u8]> = None;
+
+    for idx in 0..chunk_count {
+        let (id, start) = toc[idx];
+        let end = toc[idx + 1].1;
+        if start < toc_end as u64 || end < start || end > payload_len as u64 {
+            report_pack_error(
+                result,
+                &midx_path,
+                "multi-pack-index truncated: chunk bounds exceed file length",
+            );
+            return Ok(());
+        }
+        let slice = &bytes[start as usize..end as usize];
+        match &id {
+            b"PNAM" => pnam = Some(slice),
+            b"OIDF" => oidf = Some(slice),
+            b"OIDL" => oidl = Some(slice),
+            b"OOFF" => ooff = Some(slice),
+            b"LOFF" => loff = Some(slice),
+            _ => {}
+        }
+    }
+
+    let (Some(pnam), Some(oidf), Some(oidl), Some(ooff)) = (pnam, oidf, oidl, ooff) else {
+        report_pack_error(
+            result,
+            &midx_path,
+            "multi-pack-index truncated: missing required PNAM/OIDF/OIDL/OOFF chunk",
+        );
+        return Ok(());
+    };
+
+    if oidf.len() != 256 * 4 {
+        report_pack_error(
+            result,
+            &midx_path,
+            "multi-pack-index truncated: OIDF fanout chunk length is not 1024 bytes",
+        );
+        return Ok(());
+    }
+    let mut fanout = [0u32; 256];
+    for (i, slot) in fanout.iter_mut().enumerate() {
+        let base = i * 4;
+        *slot = u32::from_be_bytes([oidf[base], oidf[base + 1], oidf[base + 2], oidf[base + 3]]);
+    }
+    let object_count = fanout[255] as usize;
+    let expected_oidl = object_count.checked_mul(hash_len);
+    let expected_ooff = object_count.checked_mul(8);
+    if expected_oidl != Some(oidl.len()) || expected_ooff != Some(ooff.len()) {
+        report_pack_error(
+            result,
+            &midx_path,
+            "multi-pack-index truncated: object table length does not match fanout count",
+        );
+        return Ok(());
+    }
+
+    // Verify trailing checksum over all preceding bytes.
+    let mut hasher = PackHasher::new(midx_hash_kind);
+    hasher.update(&bytes[..payload_len]);
+    let computed_trailer = hasher.finalize();
+    if computed_trailer.as_slice() != &bytes[payload_len..] {
+        report_pack_error(result, &midx_path, "multi-pack-index checksum mismatch");
+        return Ok(());
+    }
+
+    // Verify fanout monotonicity, strictly ascending OIDL order, and bucket membership.
+    for i in 1..256 {
+        if fanout[i] < fanout[i - 1] {
+            report_pack_error(
+                result,
+                &midx_path,
+                &format!("multi-pack-index OID order: fanout decreased at bucket {i}"),
+            );
+            return Ok(());
+        }
+    }
+    for i in 0..object_count {
+        let oid = &oidl[i * hash_len..(i + 1) * hash_len];
+        if i > 0 {
+            let prev = &oidl[(i - 1) * hash_len..i * hash_len];
+            if oid <= prev {
+                report_pack_error(
+                    result,
+                    &midx_path,
+                    &format!("multi-pack-index OID order out of sequence at entry {i}"),
+                );
+                return Ok(());
+            }
+        }
+        let bucket = oid[0] as usize;
+        let lo = if bucket == 0 {
+            0
+        } else {
+            fanout[bucket - 1] as usize
+        };
+        let hi = fanout[bucket] as usize;
+        if i < lo || i >= hi {
+            report_pack_error(
+                result,
+                &midx_path,
+                &format!("multi-pack-index OID order fanout mismatch at entry {i}"),
+            );
+            return Ok(());
+        }
+    }
+
+    // Parse PNAM NUL-terminated pack `.idx` names and load their parsed indexes + pack sizes.
+    // Bound `pack_count` against `pnam.len()` BEFORE reserving capacity so a corrupt header
+    // cannot trigger an unbounded allocation (every non-empty NUL-terminated name needs >=2 bytes).
+    if pack_count > pnam.len() / 2 {
+        report_pack_error(
+            result,
+            &midx_path,
+            "multi-pack-index truncated: header pack count exceeds PNAM chunk capacity",
+        );
+        return Ok(());
+    }
+    let mut pack_names: Vec<String> = Vec::with_capacity(pack_count);
+    let mut cursor = 0usize;
+    while cursor < pnam.len() && pack_names.len() < pack_count {
+        let Some(rel_nul) = pnam[cursor..].iter().position(|&b| b == 0) else {
+            report_pack_error(
+                result,
+                &midx_path,
+                "multi-pack-index truncated: unterminated pack name in PNAM chunk",
+            );
+            return Ok(());
+        };
+        if rel_nul == 0 {
+            break;
+        }
+        let name_bytes = &pnam[cursor..cursor + rel_nul];
+        let Ok(name) = std::str::from_utf8(name_bytes) else {
+            report_pack_error(
+                result,
+                &midx_path,
+                "multi-pack-index contains non-UTF-8 pack name",
+            );
+            return Ok(());
+        };
+        if name.contains('/') || name.contains('\\') || name == ".." || name == "." {
+            report_pack_error(
+                result,
+                &midx_path,
+                &format!("multi-pack-index contains invalid pack name '{name}'"),
+            );
+            return Ok(());
+        }
+        pack_names.push(name.to_string());
+        cursor += rel_nul + 1;
+    }
+    if pack_names.len() != pack_count {
+        report_pack_error(
+            result,
+            &midx_path,
+            "multi-pack-index truncated: PNAM chunk has fewer pack names than header pack count",
+        );
+        return Ok(());
+    }
+
+    let mut pack_tables: Vec<(std::collections::HashMap<Vec<u8>, u64>, u64)> =
+        Vec::with_capacity(pack_count);
+    for idx_name in &pack_names {
+        let idx_path = pack_dir.join(idx_name);
+        let idx_bytes = match fs::read(&idx_path) {
+            Ok(data) => data,
+            Err(e) => {
+                report_pack_error(
+                    result,
+                    &midx_path,
+                    &format!("multi-pack-index references unreadable pack index '{idx_name}': {e}"),
+                );
+                return Ok(());
+            }
+        };
+        let parsed = match super::verify_pack_index::parse_index(&idx_bytes) {
+            Ok(p) => p,
+            Err(detail) => {
+                report_pack_error(
+                    result,
+                    &midx_path,
+                    &format!("multi-pack-index pack index '{idx_name}' invalid: {detail}"),
+                );
+                return Ok(());
+            }
+        };
+        let pack_path = idx_path.with_extension("pack");
+        let pack_len = match fs::metadata(&pack_path) {
+            Ok(meta) => meta.len(),
+            Err(e) => {
+                report_pack_error(
+                    result,
+                    &midx_path,
+                    &format!(
+                        "multi-pack-index missing pack file '{}': {e}",
+                        pack_path.display()
+                    ),
+                );
+                return Ok(());
+            }
+        };
+        let mut entries_map = std::collections::HashMap::with_capacity(parsed.entries.len());
+        for entry in parsed.entries {
+            entries_map.insert(entry.hash.as_ref().to_vec(), entry.offset);
+        }
+        pack_tables.push((entries_map, pack_len));
+    }
+
+    // Verify every OOFF (and optional LOFF) pack_id + offset against the referenced pack.
+    for i in 0..object_count {
+        let oid = &oidl[i * hash_len..(i + 1) * hash_len];
+        let base = i * 8;
+        let pack_id =
+            u32::from_be_bytes([ooff[base], ooff[base + 1], ooff[base + 2], ooff[base + 3]])
+                as usize;
+        let raw_off = u32::from_be_bytes([
+            ooff[base + 4],
+            ooff[base + 5],
+            ooff[base + 6],
+            ooff[base + 7],
+        ]);
+        let Some((pack_map, pack_len)) = pack_tables.get(pack_id) else {
+            report_pack_error(
+                result,
+                &midx_path,
+                &format!(
+                    "multi-pack-index offset mismatch: pack id {pack_id} out of range at entry {i}"
+                ),
+            );
+            return Ok(());
+        };
+        let offset = if (raw_off & 0x8000_0000) != 0 {
+            let loff_idx = (raw_off & 0x7fff_ffff) as usize;
+            let Some(loff_bytes) = loff else {
+                report_pack_error(
+                    result,
+                    &midx_path,
+                    &format!(
+                        "multi-pack-index offset mismatch: large offset without LOFF chunk at entry {i}"
+                    ),
+                );
+                return Ok(());
+            };
+            let Some(loff_start) = loff_idx.checked_mul(8) else {
+                report_pack_error(
+                    result,
+                    &midx_path,
+                    &format!(
+                        "multi-pack-index offset mismatch: large offset index overflow at entry {i}"
+                    ),
+                );
+                return Ok(());
+            };
+            let Some(loff_end) = loff_start.checked_add(8) else {
+                report_pack_error(
+                    result,
+                    &midx_path,
+                    &format!(
+                        "multi-pack-index offset mismatch: large offset range overflow at entry {i}"
+                    ),
+                );
+                return Ok(());
+            };
+            if loff_end > loff_bytes.len() {
+                report_pack_error(
+                    result,
+                    &midx_path,
+                    &format!(
+                        "multi-pack-index offset mismatch: large offset index {loff_idx} out of bounds at entry {i}"
+                    ),
+                );
+                return Ok(());
+            }
+            u64::from_be_bytes([
+                loff_bytes[loff_start],
+                loff_bytes[loff_start + 1],
+                loff_bytes[loff_start + 2],
+                loff_bytes[loff_start + 3],
+                loff_bytes[loff_start + 4],
+                loff_bytes[loff_start + 5],
+                loff_bytes[loff_start + 6],
+                loff_bytes[loff_start + 7],
+            ])
+        } else {
+            u64::from(raw_off)
+        };
+
+        if offset >= *pack_len {
+            report_pack_error(
+                result,
+                &midx_path,
+                &format!(
+                    "multi-pack-index offset mismatch: offset {offset} exceeds pack size {pack_len} at entry {i}"
+                ),
+            );
+            return Ok(());
+        }
+        match pack_map.get(oid) {
+            Some(&idx_offset) if idx_offset == offset => {}
+            Some(&idx_offset) => {
+                report_pack_error(
+                    result,
+                    &midx_path,
+                    &format!(
+                        "multi-pack-index offset mismatch: entry {i} offset {offset} does not match pack index offset {idx_offset}"
+                    ),
+                );
+                return Ok(());
+            }
+            None => {
+                report_pack_error(
+                    result,
+                    &midx_path,
+                    &format!(
+                        "multi-pack-index offset mismatch: entry {i} OID is not present in pack {pack_id}"
+                    ),
+                );
+                return Ok(());
+            }
+        }
+    }
+
     Ok(())
 }
 

@@ -4065,3 +4065,112 @@ fn upstream_detached_head() {
     assert_cli_success(&ac4, "AC4 rev-parse main@{u}");
     assert_eq!(String::from_utf8_lossy(&ac4.stdout).trim_end(), c1);
 }
+
+// ---------------------------------------------------------------------------
+// BR-07 (plan-20261117-branch.md / #685): @{-N} & @{-1}@{upstream} revisions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn previous_branch_nth_revision() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(p.join("c2.txt"), "c2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "c2.txt"], p), "add c2");
+    assert_cli_success(&run_libra_command(&["commit", "-m", "c2"], p), "commit c2");
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "base", &c1], p),
+        "branch base c1",
+    );
+
+    // Checkout history: main -> third -> other -> main (3 switch movements total).
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "third", &c1], p),
+        "switch -c third c1",
+    );
+    fs::write(p.join("t1.txt"), "t1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "t1.txt"], p), "add t1");
+    assert_cli_success(&run_libra_command(&["commit", "-m", "t1"], p), "commit t1");
+    let t1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "other", &c1], p),
+        "switch -c other c1",
+    );
+    fs::write(p.join("o0.txt"), "o0\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "o0.txt"], p), "add o0");
+    assert_cli_success(&run_libra_command(&["commit", "-m", "o0"], p), "commit o0");
+    let o0 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(p.join("o1.txt"), "o1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "o1.txt"], p), "add o1");
+    assert_cli_success(&run_libra_command(&["commit", "-m", "o1"], p), "commit o1");
+    let o1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--set-upstream-to", "base", "other"], p),
+        "set upstream of other to base",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+
+    let distinct: std::collections::HashSet<&str> = [&c1, &c2, &t1, &o0, &o1]
+        .into_iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(distinct.len(), 5, "all five commits must be distinct");
+
+    // AC1: rev-parse @{-1} -> o1
+    let ac1 = run_libra_command(&["rev-parse", "@{-1}"], p);
+    assert_cli_success(&ac1, "AC1 rev-parse @{-1}");
+    assert_eq!(String::from_utf8_lossy(&ac1.stdout).trim_end(), o1);
+
+    // AC2: rev-parse @{-2} -> t1
+    let ac2 = run_libra_command(&["rev-parse", "@{-2}"], p);
+    assert_cli_success(&ac2, "AC2 rev-parse @{-2}");
+    assert_eq!(String::from_utf8_lossy(&ac2.stdout).trim_end(), t1);
+
+    // AC3: rev-parse @{-1}@{upstream} -> c1 (other's upstream base)
+    let ac3 = run_libra_command(&["rev-parse", "@{-1}@{upstream}"], p);
+    assert_cli_success(&ac3, "AC3 rev-parse @{-1}@{upstream}");
+    assert_eq!(String::from_utf8_lossy(&ac3.stdout).trim_end(), c1);
+
+    // AC4: rev-parse @{-1}~1 -> o0
+    let ac4 = run_libra_command(&["rev-parse", "@{-1}~1"], p);
+    assert_cli_success(&ac4, "AC4 rev-parse @{-1}~1");
+    assert_eq!(String::from_utf8_lossy(&ac4.stdout).trim_end(), o0);
+
+    // AC7: fewer than 5 checkouts -> rev-parse @{-5} exits 128
+    let ac7 = run_libra_command(&["rev-parse", "@{-5}"], p);
+    assert_eq!(
+        ac7.status.code(),
+        Some(128),
+        "AC7 expected exit 128, got {:?}, stderr={}",
+        ac7.status.code(),
+        String::from_utf8_lossy(&ac7.stderr)
+    );
+
+    // AC8: rev-parse @{-0} exits 128
+    let ac8 = run_libra_command(&["rev-parse", "@{-0}"], p);
+    assert_eq!(
+        ac8.status.code(),
+        Some(128),
+        "AC8 expected exit 128, got {:?}, stderr={}",
+        ac8.status.code(),
+        String::from_utf8_lossy(&ac8.stderr)
+    );
+}

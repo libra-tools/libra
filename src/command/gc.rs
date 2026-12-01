@@ -249,6 +249,7 @@ pub async fn execute_safe(args: GcArgs, output: &OutputConfig) -> CliResult<()> 
     match repack::execute_safe(
         RepackArgs {
             all: true,
+            all_unreachable: false,
             delete: true,
             quiet: true,
             local: false,

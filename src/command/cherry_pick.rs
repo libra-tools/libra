@@ -1080,6 +1080,7 @@ async fn reset_hard(target: &str, output: &OutputConfig) -> Result<(), CherryPic
             pathspec_separator: false,
             pathspec_from_file: None,
             pathspec_file_nul: false,
+            refresh: false,
             no_refresh: false,
             patch: false,
             auto_advance: false,

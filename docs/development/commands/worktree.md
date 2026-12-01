@@ -67,6 +67,12 @@ without --git-compat, path-shaped worktree add is rejected and hints libra workt
 
 worktree add --git-compat accepts a path before an optional target; without it, add requires a NAME
 
+git-compat rejects a derived name before the database opens
+
+git-compat with an explicit path flag exits 129 before the database opens
+
+git-compat with fuse exits 129 before a FUSE mount
+
 - 改进本命令前，必须先阅读并遵循 [docs/development/commands/_general.md](_general.md)；这是命令设计、实现、测试和文档同步的强制要求。
 - 任何行为变更都要先核对实现源码，再同步 `COMPATIBILITY.md`、`docs/commands/<cmd>.md` 和相关测试。
 - 新增 Git 兼容参数时必须明确 tier、错误码、JSON/机器输出契约和回归测试。

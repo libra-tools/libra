@@ -440,6 +440,7 @@ See the user-facing `fetch` page for the local-path Git `objectformat=sha256` re
 **无参 `fetch` 的默认远程（2026-11-20，FP-07）：** `ConfigKv::get_current_remote()` 之后新增 `default_fetch_remote()` 回退——唯一 remote 或 `origin`；双非 origin remote 保持 `LBR-REPO-003`。用例 `command::fetch_test::fetch_without_repository_uses_git_default_remote` 覆盖 AC1–AC8。
 
 - 2026-11-25（I997-01 / #997）：显式 tag source 支持——`refs/tags/<name>`（或短名 DWIM：同名分支优先，其次 tag，最后广告的完整 OID）可映射到 tag 目的地（写 tag object）或 branch/其它 refs 目的地（写 peeled commit，且 tag object 与目标对象一并下载）；短目的地按 tag source 补全到 `refs/tags/*`；peel 最终非 commit 的 tag 在 branch 目的地 fail-closed 且不写 ref；`pull <tag>:<branch>` 以 peeled commit 进入既有 ff/merge。回归：`fetch_test::tag_refspec_*`（5 条）与 `pull_test::tag_refspec_*`（2 条），`fetch_test`+`pull_test` 135/135。
+- 2026-12-01（#530 CLN-01，ADR-CLN-04）：`fetch` 的 `refs/tags/*` 目标 refspec（精确与通配）要求源也位于 `refs/tags/` 下（否则以 `InvalidRefspec` / `LBR-CLI-002` 报 `a refs/tags/* destination requires a refs/tags/* source`）；新建 tag 始终允许，移动已有 tag（无论是否快进）必须带 `+` 或 `--force`，否则在 SQLite 事务 / Redb Phase-1 预检内整体原子拒绝（`RefUpdateRejected` / `LBR-CONFLICT-002` / 退出 128，`would clobber existing tag '<dst>' (requires '+' in the refspec or --force)`），不改写任何其它 ref、reflog 或 `FETCH_HEAD`。回归：`command::fetch_test::cln01_*`（26 个测试门）。
 
 - 2026-11-25（issues/480 HP-11）：精确单分支请求遇到空 advertisement 时返回 `couldn't find remote ref <name>`；通配 refspec 保持跳过。回归 `fetch_test::test_fetch_missing_remote_ref_diagnostic` 与 `pull_test::test_pull_deleted_upstream_branch_diagnostic`。
 
@@ -454,6 +455,8 @@ See the user-facing `fetch` page for the local-path Git `objectformat=sha256` re
 ## Issue #1048 `ext::` 传输拒绝合同（I1048-02）与端到端传输（I1048-04）
 
 ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
 
 ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
 

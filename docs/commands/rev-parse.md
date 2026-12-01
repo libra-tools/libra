@@ -21,13 +21,15 @@ It also supports `--show-toplevel` to print the absolute repository root for a w
 The shared strict object-spec parser supports `@` as `HEAD`, full tag refs,
 `^N`/`~N`, `^{commit|tree|blob|tag|object}` and recursive `^{}` peeling,
 numeric reflog selectors (`main@{1}`, `HEAD@{0}`, or `@{1}` for the current
-branch), case-insensitive upstream selectors (`@{upstream}`, `@{u}`,
+branch), prior-checkout selectors (`@{-N}` for `N >= 1`, including chained
+`@{-N}@{upstream}` and `@{-N}~<k>`; `@{-0}` and out-of-range indices fail
+with exit 128), case-insensitive upstream selectors (`@{upstream}`, `@{u}`,
 `@{UPSTREAM}`, `@{U}`, and explicit `<branch>@{upstream}` / `<branch>@{u}` —
 on detached HEAD implicit `@{upstream}`/`@{u}` fail with
 `HEAD does not point to a branch` while explicit `<branch>@{upstream}` /
 `<branch>@{u}` still resolve `<branch>`'s upstream), and
 `<tree-ish>:<path>`. It consumes the entire spec, so malformed suffixes cannot
-silently degrade to a different object. Reflog date selectors, `@{-N}`,
+silently degrade to a different object. Reflog date selectors,
 `@{push}`, and relative `./`/`../` tree paths remain unsupported and fail
 explicitly. With `--verify` or `--short`, a full-length object ID is accepted without checking that the object exists (as in Git); use `<id>^{object}` to require that the object is present. The Git options `--all`, `--exclude`, and `--exclude-hidden` are not supported yet: they are rejected as unresolvable revisions (exit 129). They are tracked in #947.
 

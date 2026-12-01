@@ -764,4 +764,10 @@ without --git-compat, path-shaped worktree add is rejected and hints libra workt
 
 worktree add --git-compat accepts a path before an optional target; without it, add requires a NAME
 
+git-compat rejects a derived name before the database opens
+
+git-compat with an explicit path flag exits 129 before the database opens
+
+git-compat with fuse exits 129 before a FUSE mount
+
 Invalid `worktree add` names and `--git-compat` conflicts are validated before opening the repository database, running schema migrations, or creating `worktrees.lock`, exiting with status `129`.

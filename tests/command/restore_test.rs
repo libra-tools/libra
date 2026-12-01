@@ -3028,3 +3028,156 @@ fn restore_issue1041_bad_quote_restores_nothing() {
         "dirty-A\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// issues/1041 I1041-02: `restore --staged` from HEAD clears intent-to-add bit
+// ---------------------------------------------------------------------------
+
+fn setup_issue1041_ita_repo() -> tempfile::TempDir {
+    let repo = tempfile::TempDir::new().expect("create tempdir");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], repo.path()),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], repo.path()),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], repo.path()),
+        "user.email",
+    );
+    std::fs::write(repo.path().join("nonempty"), "hello\n").expect("write nonempty");
+    std::fs::write(repo.path().join("empty"), "").expect("write empty");
+    assert_cli_success(
+        &run_libra_command(&["add", "nonempty", "empty"], repo.path()),
+        "add initial files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], repo.path()),
+        "commit initial",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "nonempty", "empty"], repo.path()),
+        "rm --cached nonempty empty",
+    );
+    assert_cli_success(
+        &run_libra_command(&["add", "-N", "nonempty", "empty"], repo.path()),
+        "add -N nonempty empty",
+    );
+    repo
+}
+
+#[test]
+fn restore_issue1041_staged_ita_cached_diff_clean() {
+    let repo = setup_issue1041_ita_repo();
+    let restore = run_libra_command(&["restore", "--staged", "nonempty", "empty"], repo.path());
+    assert_cli_success(&restore, "restore --staged nonempty empty");
+
+    let diff = run_libra_command(&["diff", "--cached", "--exit-code"], repo.path());
+    assert_eq!(
+        diff.status.code(),
+        Some(0),
+        "diff --cached --exit-code must exit 0 after restoring intent-to-add entries from HEAD; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&diff.stdout),
+        String::from_utf8_lossy(&diff.stderr),
+    );
+}
+
+#[test]
+fn restore_issue1041_staged_ita_empty_blob_cleared() {
+    let repo = setup_issue1041_ita_repo();
+    assert_cli_success(
+        &run_libra_command(&["restore", "--staged", "nonempty", "empty"], repo.path()),
+        "restore --staged nonempty empty",
+    );
+    let status = run_libra_command(&["status", "--porcelain"], repo.path());
+    assert_cli_success(&status, "status --porcelain");
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.ends_with(" empty") || line.contains("empty")),
+        "status --porcelain must emit no line for `empty`, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn restore_issue1041_staged_ita_nonempty_cleared() {
+    let repo = setup_issue1041_ita_repo();
+    assert_cli_success(
+        &run_libra_command(&["restore", "--staged", "nonempty", "empty"], repo.path()),
+        "restore --staged nonempty empty",
+    );
+    let status = run_libra_command(&["status", "--porcelain"], repo.path());
+    assert_cli_success(&status, "status --porcelain");
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        !stdout.lines().any(|line| line.contains("nonempty")),
+        "status --porcelain must emit no line for `nonempty`, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn restore_issue1041_staged_ita_reports_two_paths() {
+    let repo = setup_issue1041_ita_repo();
+    let restore = run_libra_command(&["restore", "--staged", "nonempty", "empty"], repo.path());
+    assert_cli_success(&restore, "restore --staged nonempty empty");
+    let stdout = String::from_utf8_lossy(&restore.stdout);
+    assert!(
+        stdout.contains("Updated 2 path(s)"),
+        "stdout must report 2 updated paths, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn restore_issue1041_staged_absent_from_head() {
+    let repo = setup_issue1041_ita_repo();
+    std::fs::write(repo.path().join("only-worktree.txt"), "untracked\n").expect("write");
+
+    let out = run_libra_command(&["restore", "--staged", "only-worktree.txt"], repo.path());
+    assert!(
+        !out.status.success(),
+        "restoring a path absent from both HEAD and index must fail"
+    );
+
+    let index = git_internal::internal::index::Index::load(repo.path().join(".libra/index"))
+        .expect("load index");
+    assert!(
+        !index.tracked("only-worktree.txt", 0),
+        "path absent from HEAD must never be created in index"
+    );
+}
+
+#[test]
+fn restore_issue1041_worktree_does_not_touch_index() {
+    let repo = setup_issue1041_ita_repo();
+    // Worktree-only restore from HEAD must not clear the index intent-to-add bit.
+    std::fs::write(repo.path().join("nonempty"), "modified\n").expect("modify nonempty");
+    let out = run_libra_command(
+        &[
+            "restore",
+            "--source=HEAD",
+            "--worktree",
+            "nonempty",
+            "empty",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "restore --source=HEAD --worktree");
+
+    let index = git_internal::internal::index::Index::load(repo.path().join(".libra/index"))
+        .expect("load index");
+    assert!(
+        index
+            .get("nonempty", 0)
+            .is_some_and(|entry| entry.flags.intent_to_add),
+        "worktree-only restore must preserve intent-to-add bit on nonempty"
+    );
+    assert!(
+        index
+            .get("empty", 0)
+            .is_some_and(|entry| entry.flags.intent_to_add),
+        "worktree-only restore must preserve intent-to-add bit on empty"
+    );
+}

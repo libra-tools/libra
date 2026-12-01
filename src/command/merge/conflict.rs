@@ -272,8 +272,18 @@ pub(crate) fn resolve_conflicted_content(
                 output.extend_from_slice(&conflicted[theirs_start..close_start]);
             }
             ConflictResolution::Union => {
-                output.extend_from_slice(&conflicted[ours_start..original_start]);
-                output.extend_from_slice(&conflicted[theirs_start..close_start]);
+                let ours_slice = &conflicted[ours_start..original_start];
+                let theirs_slice = &conflicted[theirs_start..close_start];
+                let use_crlf = output.ends_with(b"\r\n");
+                output.extend_from_slice(ours_slice);
+                if !ours_slice.is_empty() && !ours_slice.ends_with(b"\n") {
+                    if use_crlf {
+                        output.extend_from_slice(b"\r\n");
+                    } else {
+                        output.push(b'\n');
+                    }
+                }
+                output.extend_from_slice(theirs_slice);
             }
         }
         cursor = close_start + close.len();

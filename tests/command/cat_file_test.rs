@@ -20,8 +20,8 @@ use std::{
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 
 use super::{
-    loose_object_path, parse_cli_error_stderr, parse_json_stdout,
-    run_libra_command_with_stdin_and_env,
+    assert_cli_success, loose_object_path, parse_cli_error_stderr, parse_json_stdout,
+    run_libra_command, run_libra_command_with_stdin_and_env,
 };
 
 /// Spawn `libra init --vault false` in a tempdir and return the `TempDir` (kept
@@ -1798,5 +1798,847 @@ fn cat_file_type_object_form() {
     assert!(
         String::from_utf8_lossy(&mixed.stderr).contains("LBR-CLI-002"),
         "AC8 code"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #537 CF-01 & CF-02: `<type> <object>`, positional counts, and batch
+// argument rejection (GC-CF-04 F1 fixture + GC-CF-05 refusal gate macro)
+// ---------------------------------------------------------------------------
+
+/// GC-CF-04 fixture F1: isolated `tempdir()` repository plus the `TAGBLOB` OID
+/// (an annotated tag pointing at the `HEAD:hello` blob).
+struct CfF1Repo {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    tag_blob: String,
+}
+
+fn cf_f1_repo() -> CfF1Repo {
+    let dir = tempfile::tempdir().expect("create F1 tempdir");
+    let path = dir.path().to_path_buf();
+    assert_cli_success(&run_libra_command(&["init"], &path), "F1 init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], &path),
+        "F1 user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e"], &path),
+        "F1 user.email",
+    );
+    std::fs::write(path.join("hello"), b"Hello World").expect("write hello");
+    std::fs::write(path.join("first.t"), b"first\n").expect("write first.t");
+    std::fs::create_dir_all(path.join("sub")).expect("mkdir sub");
+    std::fs::write(path.join("sub/x"), b"x\n").expect("write sub/x");
+    std::fs::write(path.join("commit is"), b"is\n").expect("write commit is");
+    assert_cli_success(
+        &run_libra_command(&["add", "hello", "first.t", "sub/x", "commit is"], &path),
+        "F1 add",
+    );
+    std::fs::write(path.join("path with spaces"), b"Hello World").expect("write path with spaces");
+    assert_cli_success(
+        &run_libra_command(
+            &["update-index", "--add", "--chmod=+x", "path with spaces"],
+            &path,
+        ),
+        "F1 update-index path with spaces",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "Initial"], &path),
+        "F1 commit Initial",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "Initial"], &path),
+        "F1 tag Initial",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "first"], &path), "F1 tag first");
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "annotated msg", "ann"], &path),
+        "F1 tag ann",
+    );
+    std::fs::write(path.join("first.t"), b"first\ntwo\n").expect("append first.t");
+    assert_cli_success(
+        &run_libra_command(&["add", "first.t"], &path),
+        "F1 add first.t",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second"], &path),
+        "F1 commit second",
+    );
+    let hello_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:hello"], &path).stdout)
+            .trim()
+            .to_string();
+    let tag_payload = format!(
+        "object {hello_oid}\ntype blob\ntag bt\ntagger T <t@e> 1700000000 +0000\n\nblob tag\n"
+    );
+    let tag_out = run_libra_with_stdin_bytes(
+        &path,
+        &["hash-object", "-t", "tag", "-w", "--stdin"],
+        tag_payload.as_bytes(),
+    );
+    assert_cli_success(&tag_out, "F1 hash-object TAGBLOB");
+    let tag_blob = String::from_utf8_lossy(&tag_out.stdout).trim().to_string();
+    CfF1Repo {
+        _dir: dir,
+        path,
+        tag_blob,
+    }
+}
+
+fn cf_run_with_open_stdin(argv: &[String], cwd: &std::path::Path) -> std::process::ExitStatus {
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    let home = cwd.join(".libra-test-home");
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .args(argv)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("LIBRA_CONFIG_GLOBAL_DB", home.join("global-config.db"))
+        .env("LIBRA_CONFIG_SYSTEM_DB", home.join("system-config.db"))
+        .env("LIBRA_TEST", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn libra with open stdin");
+
+    // Keep `_stdin_guard` open without writing a single byte so any command that
+    // blocks reading stdin would time out instead of exiting promptly.
+    let _stdin_guard = child.stdin.take();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().expect("poll child status") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "timed out waiting for {:?} to exit with open stdin (command blocked on stdin)",
+                argv
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn cf_run_bytes(argv: &[String], cwd: &std::path::Path, stdin: &[u8]) -> std::process::Output {
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    run_libra_with_stdin_bytes(cwd, &refs, stdin)
+}
+
+fn cf_prepend_flag(flag: &str, argv: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len() + 1);
+    out.push(flag.to_string());
+    out.extend(argv.iter().cloned());
+    out
+}
+
+/// Module-local refusal gate macro per GC-CF-05 (`issues/537.md`).
+macro_rules! cat_file_refusal_gates {
+    (
+        base
+        msg_fn = $msg_fn:ident,
+        code_fn = $code_fn:ident,
+        exit_fn = $exit_fn:ident,
+        stdout_fn = $stdout_fn:ident,
+        json_fn = $json_fn:ident,
+        machine_lines_fn = $machine_lines_fn:ident,
+        machine_json_fn = $machine_json_fn:ident;
+        prefix = $prefix:expr,
+        severity = $severity:expr,
+        code = $code:expr,
+        exit_code = $exit_code:expr,
+        stdin = $stdin:expr,
+        build = $build:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let f1 = cf_f1_repo();
+            let (argv, msg): (Vec<String>, String) = ($build)(&f1);
+            let out = cf_run_bytes(&argv, &f1.path, $stdin);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().next().unwrap_or(""),
+                format!("{}: {}", $prefix, msg),
+                "stderr={stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let f1 = cf_f1_repo();
+            let (argv, _msg): (Vec<String>, String) = ($build)(&f1);
+            let out = cf_run_bytes(&argv, &f1.path, $stdin);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().nth(1).unwrap_or(""),
+                format!("Error-Code: {}", $code),
+                "stderr={stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let f1 = cf_f1_repo();
+            let (argv, _msg): (Vec<String>, String) = ($build)(&f1);
+            let out = cf_run_bytes(&argv, &f1.path, $stdin);
+            assert_eq!(
+                out.status.code(),
+                Some($exit_code),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let f1 = cf_f1_repo();
+            let (argv, _msg): (Vec<String>, String) = ($build)(&f1);
+            let out = cf_run_bytes(&argv, &f1.path, $stdin);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let f1 = cf_f1_repo();
+            let (argv, msg): (Vec<String>, String) = ($build)(&f1);
+            let json_argv = cf_prepend_flag("--json", &argv);
+            let out = cf_run_bytes(&json_argv, &f1.path, $stdin);
+            let actual: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(
+                |err| {
+                    panic!(
+                        "expected valid JSON on stderr ({err}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                },
+            );
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": "cli",
+                "exit_code": $exit_code,
+                "severity": $severity,
+                "message": msg,
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let f1 = cf_f1_repo();
+            let (argv, _msg): (Vec<String>, String) = ($build)(&f1);
+            let machine_argv = cf_prepend_flag("--machine", &argv);
+            let out = cf_run_bytes(&machine_argv, &f1.path, $stdin);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.lines().count(),
+                1,
+                "expected exactly one line on --machine stderr, got: {stderr:?}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let f1 = cf_f1_repo();
+            let (argv, msg): (Vec<String>, String) = ($build)(&f1);
+            let machine_argv = cf_prepend_flag("--machine", &argv);
+            let out = cf_run_bytes(&machine_argv, &f1.path, $stdin);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let actual: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|err| {
+                panic!("expected valid JSON on --machine stderr ({err}): {line:?}")
+            });
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": "cli",
+                "exit_code": $exit_code,
+                "severity": $severity,
+                "message": msg,
+            });
+            assert_eq!(actual, expected);
+        }
+    };
+
+    (
+        batch
+        msg_fn = $msg_fn:ident,
+        code_fn = $code_fn:ident,
+        exit_fn = $exit_fn:ident,
+        stdout_fn = $stdout_fn:ident,
+        json_fn = $json_fn:ident,
+        machine_lines_fn = $machine_lines_fn:ident,
+        machine_json_fn = $machine_json_fn:ident,
+        open_stdin_fn = $open_stdin_fn:ident,
+        eof_stdin_fn = $eof_stdin_fn:ident;
+        prefix = $prefix:expr,
+        severity = $severity:expr,
+        code = $code:expr,
+        exit_code = $exit_code:expr,
+        stdin = $stdin:expr,
+        build = $build:expr
+    ) => {
+        cat_file_refusal_gates!(
+            base
+            msg_fn = $msg_fn,
+            code_fn = $code_fn,
+            exit_fn = $exit_fn,
+            stdout_fn = $stdout_fn,
+            json_fn = $json_fn,
+            machine_lines_fn = $machine_lines_fn,
+            machine_json_fn = $machine_json_fn;
+            prefix = $prefix,
+            severity = $severity,
+            code = $code,
+            exit_code = $exit_code,
+            stdin = $stdin,
+            build = $build
+        );
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $open_stdin_fn() {
+            let f1 = cf_f1_repo();
+            let (argv, _msg): (Vec<String>, String) = ($build)(&f1);
+            let status = cf_run_with_open_stdin(&argv, &f1.path);
+            assert_eq!(status.code(), Some($exit_code));
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $eof_stdin_fn() {
+            let f1 = cf_f1_repo();
+            let (argv, _msg): (Vec<String>, String) = ($build)(&f1);
+            let out = cf_run_bytes(&argv, &f1.path, b"");
+            assert_eq!(
+                out.status.code(),
+                Some($exit_code),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    };
+}
+
+// ── CF-01: 10 refusal gate families (70 tests) ──────────────────────────────
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf01_bad_type__msg,
+    code_fn = cf01_bad_type__code,
+    exit_fn = cf01_bad_type__exit,
+    stdout_fn = cf01_bad_type__stdout,
+    json_fn = cf01_bad_type__json,
+    machine_lines_fn = cf01_bad_type__machine_lines,
+    machine_json_fn = cf01_bad_type__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 128,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "bogus".into(), "HEAD".into()],
+        "invalid object type \"bogus\"".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf01_blob_of_commit__msg,
+    code_fn = cf01_blob_of_commit__code,
+    exit_fn = cf01_blob_of_commit__exit,
+    stdout_fn = cf01_blob_of_commit__stdout,
+    json_fn = cf01_blob_of_commit__json,
+    machine_lines_fn = cf01_blob_of_commit__machine_lines,
+    machine_json_fn = cf01_blob_of_commit__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-003",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "blob".into(), "HEAD".into()],
+        "libra cat-file HEAD: bad file".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf01_tag_of_commit__msg,
+    code_fn = cf01_tag_of_commit__code,
+    exit_fn = cf01_tag_of_commit__exit,
+    stdout_fn = cf01_tag_of_commit__stdout,
+    json_fn = cf01_tag_of_commit__json,
+    machine_lines_fn = cf01_tag_of_commit__machine_lines,
+    machine_json_fn = cf01_tag_of_commit__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-003",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "tag".into(), "HEAD".into()],
+        "libra cat-file HEAD: bad file".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf01_commit_of_blob__msg,
+    code_fn = cf01_commit_of_blob__code,
+    exit_fn = cf01_commit_of_blob__exit,
+    stdout_fn = cf01_commit_of_blob__stdout,
+    json_fn = cf01_commit_of_blob__json,
+    machine_lines_fn = cf01_commit_of_blob__machine_lines,
+    machine_json_fn = cf01_commit_of_blob__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-003",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "commit".into(), "HEAD:hello".into()],
+        "libra cat-file HEAD:hello: bad file".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf01_tree_of_tagged_blob__msg,
+    code_fn = cf01_tree_of_tagged_blob__code,
+    exit_fn = cf01_tree_of_tagged_blob__exit,
+    stdout_fn = cf01_tree_of_tagged_blob__stdout,
+    json_fn = cf01_tree_of_tagged_blob__json,
+    machine_lines_fn = cf01_tree_of_tagged_blob__machine_lines,
+    machine_json_fn = cf01_tree_of_tagged_blob__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-003",
+    exit_code = 129,
+    stdin = b"",
+    build = |f1: &CfF1Repo| (
+        vec!["cat-file".into(), "tree".into(), f1.tag_blob.clone()],
+        format!("libra cat-file {}: bad file", f1.tag_blob),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf01_name_before_type__msg,
+    code_fn = cf01_name_before_type__code,
+    exit_fn = cf01_name_before_type__exit,
+    stdout_fn = cf01_name_before_type__stdout,
+    json_fn = cf01_name_before_type__json,
+    machine_lines_fn = cf01_name_before_type__machine_lines,
+    machine_json_fn = cf01_name_before_type__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-003",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "bogus".into(), "nope".into()],
+        "Not a valid object name nope".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf01_one_positional__msg,
+    code_fn = cf01_one_positional__code,
+    exit_fn = cf01_one_positional__exit,
+    stdout_fn = cf01_one_positional__stdout,
+    json_fn = cf01_one_positional__json,
+    machine_lines_fn = cf01_one_positional__machine_lines,
+    machine_json_fn = cf01_one_positional__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "HEAD".into()],
+        "only two arguments allowed in <type> <object> mode, not 1".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf01_three_positionals__msg,
+    code_fn = cf01_three_positionals__code,
+    exit_fn = cf01_three_positionals__exit,
+    stdout_fn = cf01_three_positionals__stdout,
+    json_fn = cf01_three_positionals__json,
+    machine_lines_fn = cf01_three_positionals__machine_lines,
+    machine_json_fn = cf01_three_positionals__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "commit".into(), "HEAD".into(), "extra".into()],
+        "only two arguments allowed in <type> <object> mode, not 3".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf01_option_too_many__msg,
+    code_fn = cf01_option_too_many__code,
+    exit_fn = cf01_option_too_many__exit,
+    stdout_fn = cf01_option_too_many__stdout,
+    json_fn = cf01_option_too_many__json,
+    machine_lines_fn = cf01_option_too_many__machine_lines,
+    machine_json_fn = cf01_option_too_many__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "-t".into(), "HEAD".into(), "extra".into()],
+        "too many arguments".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf01_no_arguments__msg,
+    code_fn = cf01_no_arguments__code,
+    exit_fn = cf01_no_arguments__exit,
+    stdout_fn = cf01_no_arguments__stdout,
+    json_fn = cf01_no_arguments__json,
+    machine_lines_fn = cf01_no_arguments__machine_lines,
+    machine_json_fn = cf01_no_arguments__machine_json;
+    prefix = "error",
+    severity = "error",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into()],
+        "<object> is required for Git object modes".into(),
+    )
+);
+
+// ── CF-01: 8 integration success gates ──────────────────────────────────────
+
+#[test]
+fn cf01_commit_head_raw() {
+    let f1 = cf_f1_repo();
+    let raw = run_libra_command(&["cat-file", "commit", "HEAD"], &f1.path);
+    assert_cli_success(&raw, "cf01_commit_head_raw");
+    let pretty = run_libra_command(&["cat-file", "-p", "HEAD"], &f1.path);
+    assert_cli_success(&pretty, "cat-file -p HEAD");
+    assert_eq!(raw.stdout, pretty.stdout);
+}
+
+#[test]
+fn cf01_commit_lightweight_tag() {
+    let f1 = cf_f1_repo();
+    let raw = run_libra_command(&["cat-file", "commit", "Initial"], &f1.path);
+    assert_cli_success(&raw, "cf01_commit_lightweight_tag");
+    let pretty = run_libra_command(&["cat-file", "-p", "Initial"], &f1.path);
+    assert_cli_success(&pretty, "cat-file -p Initial");
+    assert_eq!(raw.stdout, pretty.stdout);
+}
+
+#[test]
+fn cf01_tag_raw() {
+    let f1 = cf_f1_repo();
+    let raw = run_libra_command(&["cat-file", "tag", "ann"], &f1.path);
+    assert_cli_success(&raw, "cf01_tag_raw");
+    let batch = run_libra_with_stdin_bytes(&f1.path, &["cat-file", "--batch"], b"ann\n");
+    assert_cli_success(&batch, "cat-file --batch ann");
+    let newline_idx = batch
+        .stdout
+        .iter()
+        .position(|&b| b == b'\n')
+        .expect("batch header newline");
+    let body = &batch.stdout[newline_idx + 1..];
+    let body = body.strip_suffix(b"\n").expect("batch trailing newline");
+    assert_eq!(raw.stdout, body);
+}
+
+#[test]
+fn cf01_commit_peels_tag() {
+    let f1 = cf_f1_repo();
+    let raw = run_libra_command(&["cat-file", "commit", "ann"], &f1.path);
+    assert_cli_success(&raw, "cf01_commit_peels_tag");
+    let pretty = run_libra_command(&["cat-file", "-p", "ann^{commit}"], &f1.path);
+    assert_cli_success(&pretty, "cat-file -p ann^{commit}");
+    assert_eq!(raw.stdout, pretty.stdout);
+}
+
+#[test]
+fn cf01_tree_raw() {
+    let f1 = cf_f1_repo();
+    let raw = run_libra_command(&["cat-file", "tree", "HEAD"], &f1.path);
+    assert_cli_success(&raw, "cf01_tree_raw");
+    let expected =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], &f1.path).stdout)
+            .trim()
+            .to_string();
+    let computed = git_internal::hash::ObjectHash::from_type_and_data(
+        git_internal::internal::object::types::ObjectType::Tree,
+        &raw.stdout,
+    )
+    .to_string();
+    assert_eq!(computed, expected);
+}
+
+#[test]
+fn cf01_blob_path_with_space() {
+    let f1 = cf_f1_repo();
+    let raw = run_libra_command(&["cat-file", "blob", "HEAD:commit is"], &f1.path);
+    assert_cli_success(&raw, "cf01_blob_path_with_space");
+    assert_eq!(raw.stdout, b"is\n");
+}
+
+#[test]
+fn cf01_blob_through_tag() {
+    let f1 = cf_f1_repo();
+    let raw = run_libra_command(&["cat-file", "blob", &f1.tag_blob], &f1.path);
+    assert_cli_success(&raw, "cf01_blob_through_tag");
+    assert_eq!(raw.stdout, b"Hello World");
+}
+
+#[test]
+fn cf01_json_raw_envelope() {
+    use base64::Engine as _;
+
+    let f1 = cf_f1_repo();
+    let out = run_libra_command(&["--json", "cat-file", "commit", "HEAD"], &f1.path);
+    assert_cli_success(&out, "cf01_json_raw_envelope");
+    let head_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &f1.path).stdout)
+            .trim()
+            .to_string();
+    let pretty = run_libra_command(&["cat-file", "-p", "HEAD"], &f1.path);
+    assert_cli_success(&pretty, "cat-file -p HEAD");
+    let json = parse_json_stdout(&out);
+    let expected_data = serde_json::json!({
+        "mode": "raw",
+        "object": "HEAD",
+        "object_type": "commit",
+        "hash": head_oid,
+        "size": pretty.stdout.len(),
+        "content_base64": base64::engine::general_purpose::STANDARD.encode(&pretty.stdout),
+    });
+    assert_eq!(json["data"], expected_data);
+}
+
+// ── CF-02: 4 U-type + 4 Ub-type refusal gate families (64 tests) + 1 success ──
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf02_e_missing__msg,
+    code_fn = cf02_e_missing__code,
+    exit_fn = cf02_e_missing__exit,
+    stdout_fn = cf02_e_missing__stdout,
+    json_fn = cf02_e_missing__json,
+    machine_lines_fn = cf02_e_missing__machine_lines,
+    machine_json_fn = cf02_e_missing__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "-e".into()],
+        "<object> required with '-e'".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf02_p_missing__msg,
+    code_fn = cf02_p_missing__code,
+    exit_fn = cf02_p_missing__exit,
+    stdout_fn = cf02_p_missing__stdout,
+    json_fn = cf02_p_missing__json,
+    machine_lines_fn = cf02_p_missing__machine_lines,
+    machine_json_fn = cf02_p_missing__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "-p".into()],
+        "<object> required with '-p'".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf02_t_missing__msg,
+    code_fn = cf02_t_missing__code,
+    exit_fn = cf02_t_missing__exit,
+    stdout_fn = cf02_t_missing__stdout,
+    json_fn = cf02_t_missing__json,
+    machine_lines_fn = cf02_t_missing__machine_lines,
+    machine_json_fn = cf02_t_missing__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "-t".into()],
+        "<object> required with '-t'".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf02_s_missing__msg,
+    code_fn = cf02_s_missing__code,
+    exit_fn = cf02_s_missing__exit,
+    stdout_fn = cf02_s_missing__stdout,
+    json_fn = cf02_s_missing__json,
+    machine_lines_fn = cf02_s_missing__machine_lines,
+    machine_json_fn = cf02_s_missing__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "-s".into()],
+        "<object> required with '-s'".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    batch
+    msg_fn = cf02_batch_check_arg__msg,
+    code_fn = cf02_batch_check_arg__code,
+    exit_fn = cf02_batch_check_arg__exit,
+    stdout_fn = cf02_batch_check_arg__stdout,
+    json_fn = cf02_batch_check_arg__json,
+    machine_lines_fn = cf02_batch_check_arg__machine_lines,
+    machine_json_fn = cf02_batch_check_arg__machine_json,
+    open_stdin_fn = cf02_batch_check_arg__open_stdin,
+    eof_stdin_fn = cf02_batch_check_arg__eof_stdin;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-check".into(), "HEAD".into()],
+        "batch modes take no arguments".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    batch
+    msg_fn = cf02_batch_arg__msg,
+    code_fn = cf02_batch_arg__code,
+    exit_fn = cf02_batch_arg__exit,
+    stdout_fn = cf02_batch_arg__stdout,
+    json_fn = cf02_batch_arg__json,
+    machine_lines_fn = cf02_batch_arg__machine_lines,
+    machine_json_fn = cf02_batch_arg__machine_json,
+    open_stdin_fn = cf02_batch_arg__open_stdin,
+    eof_stdin_fn = cf02_batch_arg__eof_stdin;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch".into(), "HEAD".into()],
+        "batch modes take no arguments".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    batch
+    msg_fn = cf02_batch_command_arg__msg,
+    code_fn = cf02_batch_command_arg__code,
+    exit_fn = cf02_batch_command_arg__exit,
+    stdout_fn = cf02_batch_command_arg__stdout,
+    json_fn = cf02_batch_command_arg__json,
+    machine_lines_fn = cf02_batch_command_arg__machine_lines,
+    machine_json_fn = cf02_batch_command_arg__machine_json,
+    open_stdin_fn = cf02_batch_command_arg__open_stdin,
+    eof_stdin_fn = cf02_batch_command_arg__eof_stdin;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "--batch-command".into(), "HEAD".into()],
+        "batch modes take no arguments".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    batch
+    msg_fn = cf02_all_objects_arg__msg,
+    code_fn = cf02_all_objects_arg__code,
+    exit_fn = cf02_all_objects_arg__exit,
+    stdout_fn = cf02_all_objects_arg__stdout,
+    json_fn = cf02_all_objects_arg__json,
+    machine_lines_fn = cf02_all_objects_arg__machine_lines,
+    machine_json_fn = cf02_all_objects_arg__machine_json,
+    open_stdin_fn = cf02_all_objects_arg__open_stdin,
+    eof_stdin_fn = cf02_all_objects_arg__eof_stdin;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"HEAD\n",
+    build = |_f1: &CfF1Repo| (
+        vec![
+            "cat-file".into(),
+            "--batch-check".into(),
+            "--batch-all-objects".into(),
+            "HEAD".into(),
+        ],
+        "batch modes take no arguments".into(),
+    )
+);
+
+#[test]
+fn cf02_batch_without_arg() {
+    let f1 = cf_f1_repo();
+    let head_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &f1.path).stdout)
+            .trim()
+            .to_string();
+    let size =
+        String::from_utf8_lossy(&run_libra_command(&["cat-file", "-s", "HEAD"], &f1.path).stdout)
+            .trim()
+            .to_string();
+    let out = run_libra_with_stdin_bytes(&f1.path, &["cat-file", "--batch-check"], b"HEAD\n");
+    assert_cli_success(&out, "cf02_batch_without_arg");
+    assert_eq!(
+        out.stdout,
+        format!("{head_oid} commit {size}\n").into_bytes()
     );
 }

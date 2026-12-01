@@ -1862,3 +1862,282 @@ fn fsck_issue1046_last_flag_wins() {
         "last flag --progress must override root --progress=none: {on_stdout}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// issues/1046 I1046-06: `fsck` verifies existing multi-pack-index (MIDX)
+// ---------------------------------------------------------------------------
+
+fn setup_issue1046_midx_repo() -> (tempfile::TempDir, PathBuf) {
+    let repo = tempfile::TempDir::new().expect("tempdir");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], repo.path()),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], repo.path()),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], repo.path()),
+        "user.email",
+    );
+
+    fs::write(repo.path().join("first.txt"), "alpha pack one\n").expect("write first.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "first.txt"], repo.path()),
+        "add first.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "commit one", "--no-verify"], repo.path()),
+        "commit one",
+    );
+
+    let list_one = run_libra_command(&["rev-list", "--objects", "HEAD"], repo.path());
+    assert_cli_success(&list_one, "rev-list commit one");
+    let oids_one: String = String::from_utf8_lossy(&list_one.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|oid| format!("{oid}\n"))
+        .collect();
+    assert!(!oids_one.is_empty(), "expected objects for pack one");
+    let pack_one = run_libra_command_with_stdin(
+        &["pack-objects", "--index-version=1"],
+        repo.path(),
+        &oids_one,
+    );
+    assert_cli_success(&pack_one, "pack-objects --index-version=1");
+
+    fs::write(repo.path().join("second.txt"), "beta pack two\n").expect("write second.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "second.txt"], repo.path()),
+        "add second.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "commit two", "--no-verify"], repo.path()),
+        "commit two",
+    );
+
+    let list_two = run_libra_command(&["rev-list", "--objects", "HEAD~1..HEAD"], repo.path());
+    assert_cli_success(&list_two, "rev-list commit two");
+    let oids_two: String = String::from_utf8_lossy(&list_two.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|oid| format!("{oid}\n"))
+        .collect();
+    assert!(!oids_two.is_empty(), "expected objects for pack two");
+    let pack_two = run_libra_command_with_stdin(
+        &["pack-objects", "--index-version=2"],
+        repo.path(),
+        &oids_two,
+    );
+    assert_cli_success(&pack_two, "pack-objects --index-version=2");
+
+    let midx_write = run_libra_command(&["multi-pack-index", "write"], repo.path());
+    assert_cli_success(&midx_write, "multi-pack-index write");
+
+    let midx_path = repo.path().join(".libra/objects/pack/multi-pack-index");
+    assert!(midx_path.exists(), "multi-pack-index must exist");
+
+    // Verify valid baseline before any mutation.
+    let baseline = run_libra_command(&["fsck"], repo.path());
+    assert_cli_success(&baseline, "fsck baseline with valid MIDX");
+
+    (repo, midx_path)
+}
+
+fn find_midx_chunk_bounds(bytes: &[u8], tag: &[u8; 4]) -> (usize, usize) {
+    let chunk_count = bytes[6] as usize;
+    for idx in 0..chunk_count {
+        let base = 12 + idx * 12;
+        if &bytes[base..base + 4] == tag {
+            let start =
+                u64::from_be_bytes(bytes[base + 4..base + 12].try_into().expect("start offset"))
+                    as usize;
+            let next_base = 12 + (idx + 1) * 12;
+            let end = u64::from_be_bytes(
+                bytes[next_base + 4..next_base + 12]
+                    .try_into()
+                    .expect("end offset"),
+            ) as usize;
+            return (start, end);
+        }
+    }
+    panic!("MIDX chunk {:?} not found", std::str::from_utf8(tag));
+}
+
+fn recompute_midx_sha1_trailer(bytes: &mut [u8]) {
+    use sha1::{Digest, Sha1};
+    let payload_len = bytes.len() - 20;
+    let digest: [u8; 20] = Sha1::digest(&bytes[..payload_len]).into();
+    bytes[payload_len..].copy_from_slice(&digest);
+}
+
+#[test]
+fn fsck_issue1046_midx_valid_baseline() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let pack_dir = midx_path.parent().expect("pack dir");
+    let idx_files: Vec<PathBuf> = fs::read_dir(pack_dir)
+        .expect("read pack dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("idx"))
+        .collect();
+    assert_eq!(idx_files.len(), 2, "expected two pack idx files (v1 + v2)");
+    let has_v1 = idx_files.iter().any(|p| {
+        !fs::read(p)
+            .expect("read idx")
+            .starts_with(&[0xff, b't', b'O', b'c'])
+    });
+    let has_v2 = idx_files.iter().any(|p| {
+        fs::read(p)
+            .expect("read idx")
+            .starts_with(&[0xff, b't', b'O', b'c'])
+    });
+    assert!(has_v1 && has_v2, "expected both v1 and v2 pack idx files");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck must exit 0 on valid MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_bad_checksum_fails() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let mut bytes = fs::read(&midx_path).expect("read midx");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    fs::write(&midx_path, &bytes).expect("write corrupted midx");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert!(!out.status.success(), "fsck must fail on bad MIDX checksum");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multi-pack-index checksum mismatch"),
+        "stderr must contain 'multi-pack-index checksum mismatch', got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_bad_offset_same_pack() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let mut bytes = fs::read(&midx_path).expect("read midx");
+    let (ooff_start, _ooff_end) = find_midx_chunk_bounds(&bytes, b"OOFF");
+    // Corrupt entry 0's 4-byte offset to an out-of-bounds value within the same pack.
+    bytes[ooff_start + 4..ooff_start + 8].copy_from_slice(&0x7fff_fff0_u32.to_be_bytes());
+    recompute_midx_sha1_trailer(&mut bytes);
+    fs::write(&midx_path, &bytes).expect("write mutated midx");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert!(
+        !out.status.success(),
+        "fsck must fail on out-of-bounds MIDX offset"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multi-pack-index offset mismatch"),
+        "stderr must contain 'multi-pack-index offset mismatch', got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("checksum mismatch"),
+        "recomputed trailer must not fail checksum: {stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_bad_offset_cross_pack() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let mut bytes = fs::read(&midx_path).expect("read midx");
+    let (ooff_start, ooff_end) = find_midx_chunk_bounds(&bytes, b"OOFF");
+    assert!(
+        ooff_end - ooff_start >= 8,
+        "expected at least one OOFF entry"
+    );
+    // Flip entry 0's pack_id between pack 0 and pack 1 so the entry references the wrong pack.
+    let orig_pack_id = u32::from_be_bytes(
+        bytes[ooff_start..ooff_start + 4]
+            .try_into()
+            .expect("pack id"),
+    );
+    let other_pack_id = if orig_pack_id == 0 { 1u32 } else { 0u32 };
+    bytes[ooff_start..ooff_start + 4].copy_from_slice(&other_pack_id.to_be_bytes());
+    recompute_midx_sha1_trailer(&mut bytes);
+    fs::write(&midx_path, &bytes).expect("write mutated midx");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert!(
+        !out.status.success(),
+        "fsck must fail on cross-pack MIDX offset mismatch"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multi-pack-index offset mismatch"),
+        "stderr must contain 'multi-pack-index offset mismatch', got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("checksum mismatch"),
+        "recomputed trailer must not fail checksum: {stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_bad_oid_order_fails() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let mut bytes = fs::read(&midx_path).expect("read midx");
+    let (oidl_start, oidl_end) = find_midx_chunk_bounds(&bytes, b"OIDL");
+    assert!(oidl_end - oidl_start >= 40, "expected at least two OIDs");
+    // Swap OID 0 and OID 1 to break strictly ascending lexicographical order.
+    let first = bytes[oidl_start..oidl_start + 20].to_vec();
+    let second = bytes[oidl_start + 20..oidl_start + 40].to_vec();
+    bytes[oidl_start..oidl_start + 20].copy_from_slice(&second);
+    bytes[oidl_start + 20..oidl_start + 40].copy_from_slice(&first);
+    recompute_midx_sha1_trailer(&mut bytes);
+    fs::write(&midx_path, &bytes).expect("write mutated midx");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert!(
+        !out.status.success(),
+        "fsck must fail on out-of-order MIDX OIDs"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multi-pack-index OID order"),
+        "stderr must contain 'multi-pack-index OID order', got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("checksum mismatch"),
+        "recomputed trailer must not fail checksum: {stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_truncated_fails() {
+    use sha1::{Digest, Sha1};
+
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let bytes = fs::read(&midx_path).expect("read midx");
+    let (oidl_start, oidl_end) = find_midx_chunk_bounds(&bytes, b"OIDL");
+    assert!(oidl_end - oidl_start >= 40, "expected at least two OIDs");
+    // Truncate mid-object-table while preserving header/fanout counts and re-appending
+    // a valid SHA-1 trailer so structural truncation (not checksum) rejects it.
+    let cut = oidl_start + 30;
+    let mut truncated = bytes[..cut].to_vec();
+    let digest: [u8; 20] = Sha1::digest(&truncated).into();
+    truncated.extend_from_slice(&digest);
+    fs::write(&midx_path, &truncated).expect("write truncated midx");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert!(!out.status.success(), "fsck must fail on truncated MIDX");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multi-pack-index truncated"),
+        "stderr must contain 'multi-pack-index truncated', got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("checksum mismatch"),
+        "recomputed trailer on truncated MIDX must not fail with checksum mismatch: {stderr}"
+    );
+}

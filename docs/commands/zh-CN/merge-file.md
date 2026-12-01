@@ -5,22 +5,24 @@
 ## 用法
 
 ```
-libra merge-file [-p|--stdout] [--diff3] [-q|--quiet] <current> <base> <other>
+libra merge-file [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--theirs|--union] [-L <label>]... [--marker-size=<n>] <current> <base> <other>
 ```
 
 ## 说明
 
-`merge-file` 把从 `<base>` 到 `<other>` 的更改并入 `<current>`。两侧改了同一区域时记录冲突标记：
+`merge-file` 把从 `<base>` 到 `<other>` 的更改并入 `<current>`。两侧改了同一区域时记录冲突标记，默认以输入文件名作标签（可用最多三个 `-L <label>` 覆盖）：
 
 ```
-<<<<<<< ours
+<<<<<<< <current>
 ...<current> 的行...
 =======
 ...<other> 的行...
->>>>>>> theirs
+>>>>>>> <other>
 ```
 
-带 `--diff3` 时，base 段落出现在 `|||||||` 与 `=======` 之间。
+带 `--diff3` 或配置 `merge.conflictStyle=diff3`（仓内按 worktree → local → global → system 层叠，仓外按 global → system 层叠）时，base 段落出现在 `|||||||` 与 `=======` 之间。显式 `--diff3` 覆盖有效的 `merge` 配置；非法 `merge.conflictStyle` 即使指定 `--diff3` 也会先以 `128` 报错；`zdiff3` 会明确报尚不支持，不会静默回退为 `merge`。注：配置驱动 `diff3` 与同版本显式 `--diff3` 一致，Git 冲突块化简另由后续切片承接。
+
+使用 `--union`（或 `union` merge driver）时，冲突块依次拼接 `<current>` 与 `<other>`；若 `<current>` 末尾无换行符，会在两侧之间插入分隔换行（前文为 CRLF 时用 `\r\n`，否则用 `\n`），且当 `<other>` 原本无末尾换行时不会多加尾随换行。
 
 默认把结果写回 `<current>`；带 `-p` 则打印到 stdout、不改文件。在仓库内就地写入时，原 `<current>` 会先复制到本 worktree local gitdir 的 `merge-file-backup/`（每个 worktree 各自持有备份，互不干扰）：干净合并后删除备份，仍有冲突时保留并提示。
 
@@ -71,4 +73,4 @@ libra merge-file --diff3 -p ours.txt base.txt theirs.txt
 | 就地合并 | `libra merge-file a b c` | `git merge-file a b c` |
 | diff3 标记 | `libra merge-file --diff3 …` | `git merge-file --diff3 …` |
 
-差异与延后项：冲突标记标签为 `ours` / `theirs`（与 `libra merge` 一致），不是文件名；冲突退出码固定为 `1`（Git 报告冲突数量）；`-L <label>`、`--ours` / `--theirs` / `--union`、`--marker-size` 暂未公开。
+差异与延后项：默认冲突标记标签为输入文件名（与 Git 一致），支持 `-L <label>`、`--ours` / `--theirs` / `--union` 与 `--marker-size`；冲突退出码固定为 `1`（Git 报告冲突数量）；`--object-id`、`--diff-algorithm` 与 `zdiff3` 暂未支持。

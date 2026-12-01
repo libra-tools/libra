@@ -83,6 +83,8 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | 单词着色 | | `--color-words[=<REGEX>]` | `--word-diff=color` 的简写，可附同一自定义分词 regex。自动颜色策略下，即使 stdout 被重定向也输出单词颜色；显式全局 `--color=never` 仍禁止 ANSI。只能裸用或使用等号形式；两种 regex 同时给出时，显式 `--word-diff-regex` 优先。 |
 | Numstat | | `--numstat` | 以机器友好的制表符分隔格式显示插入/删除数量。 |
 | Stat | | `--stat` | 显示带 +/- 条形图的 diffstat 摘要。 |
+| Raw 与补丁组合 | | `--patch-with-raw` | `-p --raw` 的同义词：先输出 raw 记录与空行，再输出 unified 补丁。与 `-s`/`--no-patch` 遵循后出现优先语义（`--patch-with-raw --no-patch` 输出为空，`--no-patch --patch-with-raw` 输出 raw + 补丁）。 |
+| Stat 与补丁组合 | | `--patch-with-stat` | `-p --stat` 的同义词：先输出 diffstat 汇总与空行，再输出 unified 补丁。与 `-s`/`--no-patch` 遵循后出现优先语义（`--patch-with-stat --no-patch` 输出为空，`--no-patch --patch-with-stat` 输出 stat + 补丁）。 |
 | 紧凑摘要 | | `--compact-summary` | 输出 `--stat`，并追加 `(new)`、`(gone)` 及 `(+x)`/`(+l)` 等可执行位/符号链接元数据。隐含 `--stat`。 |
 | Diff 过滤 | | `--diff-filter=<FILTER>` | 按 A/C/D/M/R/T/U/X/B 状态筛选。大写为包含、小写为排除；`*` 表示 all-or-none。空值或无效字符在扫描/输出前以 `LBR-CLI-002` 失败。 |
 | 字符串 pickaxe | `-S <STRING>` | | 仅保留 STRING 的非重叠出现次数在两侧发生变化的 file pair；次数相同即使位置变化也不匹配。textconv 激活时搜索转换结果，否则搜索原始字节（包括二进制内容）。空 STRING 不匹配。与 `-G` 互斥。 |
@@ -97,7 +99,7 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | 累积目录统计 | | `--cumulative` | 等价于 `--dirstat=cumulative`；单独给出时启用 `--dirstat`。`changes`（默认）按字节 damage 统计，`lines` 按增删行数（二进制按每 64 字节折算），`files` 按文件数；只列出非顶层目录，百分比默认阈值 3%（截断到一位小数）。 |
 | Shortstat | | `--shortstat` | 只显示 `--stat` 的汇总行（文件数/插入/删除），零项省略对应子句。 |
 | Summary | | `--summary` | 显示创建/删除、已检测重命名及 mode 变更的精简摘要（默认开启重命名检测；`diff.renames=false` 或 `--no-renames` 可关闭）。纯内容修改不产生行。 |
-| No patch | `-s` | `--no-patch` | 抑制 patch（diff 主体）。与 `--exit-code` 组合做状态检查。 |
+| No patch | `-s` | `--no-patch` | 抑制 patch（diff 主体）。与 `--patch-with-raw`、`--patch-with-stat`、`--cumulative` 遵循后出现优先语义（`--cumulative --no-patch` 输出为空，`--no-patch --cumulative` 输出累积 dirstat）。与 `--exit-code` 组合做状态检查。 |
 | 空白检查 | | `--check` | 不输出 diff，而是对新增行的安全问题告警：尾随空白、indent 中 space-before-tab、遗留冲突标记、EOF 新增空行。打印 `<path>:<line>: <message>`，发现即退出码 2；优先于其他输出模式。与 `--exit-code` 同时给出时两个状态码**相加**（与 Git 一致）：无可报告为 `0`，有差异但无空白破坏为 `1`，不带 `--exit-code` 的空白破坏为 `2`，既有差异又有空白破坏为 `3`（1 + 2）。 |
 | 反向 | `-R` | `--reverse` | 交换两侧，使新增变删除、删除变新增（即可撤销该变更的 patch）。 |
 | 文本 | `-a` | `--text` | 把所有文件按文本处理：即便检测为二进制（任一侧含 NUL 字节，或非 UTF-8 内容）也输出内容 diff，抑制 “Binary files … differ” 行。Libra 的 diff 基于文本，故非 UTF-8 改动若经 lossy-UTF-8 转换后相同，仍显示 “Binary files … differ”。 |

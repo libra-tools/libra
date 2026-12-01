@@ -175,6 +175,8 @@ local branch checked out by any linked worktree is rejected (bare repositories w
 remote HEAD is removed when the effective mapping no longer includes the remote's default
 source branch. An explicit `refs/tags/…:<dst>` refspec fetches the tag object (and peeled commit); global tag auto-following remains controlled by `--tags` / `--no-tags`.
 
+A `refs/tags/*` destination refspec (exact `refs/tags/<name>:refs/tags/<name>` or wildcard `refs/tags/*:refs/tags/*`) requires a `refs/tags/*` source; mapping a non-tag source such as `+refs/heads/main:refs/tags/x` is rejected with `LBR-CLI-002` (`a refs/tags/* destination requires a refs/tags/* source`). Creating a new tag is always allowed, while an existing tag is updated only by a forced refspec or with the force option (`+` or `--force`). Without `+` or `--force`, moving an existing tag is rejected atomically inside the ref transaction with `LBR-CONFLICT-002` and exit code `128` (`would clobber existing tag '<dst>' (requires '+' in the refspec or --force)`): no ref, `FETCH_HEAD`, or reflog is modified, though already-installed pack objects are retained (intentional difference from Git, which rejects per ref and exits `1`). If downgrading to a pre-CLN-01 binary on a repository whose `remote.origin.fetch` contains a `refs/tags/*` destination, clear it first with `libra config unset --all remote.origin.fetch`.
+
 ```bash
 libra config fetch.prune true           # prune on every fetch
 libra config remote.origin.prune false  # but never for origin
@@ -838,6 +840,8 @@ Specifically, each ref selected by an explicit command-line refspec (`libra fetc
 ## `ext::` Transport Policy
 
 ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
 
 ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
 

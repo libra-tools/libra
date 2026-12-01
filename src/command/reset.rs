@@ -113,9 +113,14 @@ pub struct ResetArgs {
     #[clap(long)]
     pub pathspec_file_nul: bool,
 
-    /// Accepted for Git compatibility. Libra's reset never refreshes the index,
-    /// so this flag is a no-op.
-    #[clap(long)]
+    /// Refresh the index after reset (default; last one wins against
+    /// `--no-refresh`).
+    #[clap(long = "refresh", overrides_with = "no_refresh")]
+    pub refresh: bool,
+
+    /// Do not refresh the index after a mixed reset (last one wins against
+    /// `--refresh`).
+    #[clap(long = "no-refresh", overrides_with = "refresh")]
     pub no_refresh: bool,
 
     /// Interactively choose hunks to unstage or apply to the index (`reset -p`).
@@ -147,6 +152,14 @@ pub struct ResetArgs {
     /// named `--recover <UUID>` manifest.
     #[clap(long = "confirm", value_name = "PATH")]
     pub confirm: Option<String>,
+}
+
+impl ResetArgs {
+    /// Whether index stat refresh is enabled after `--refresh`/`--no-refresh`
+    /// last-wins resolution (defaults to `true` when neither flag is given).
+    pub fn refresh(&self) -> bool {
+        !self.no_refresh
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4733,10 +4746,25 @@ async fn perform_hard_reset_durable(
     }
 
     // Stage & atomically fsync the new index, preserving skip-worktree bits
-    // across the rebuild (matching Git's `unpack_trees(reset)`).
+    // across the rebuild (matching Git's `unpack_trees(reset)`) and refreshing
+    // unchanged entries' stat metadata to exact Git index encoding (I660-04).
     let previous_index = Index::load(&index_path).unwrap_or_else(|_| Index::new());
     let mut new_index = index_for_commit(&target_commit_id)?;
     crate::utils::index_ext::preserve_skip_worktree_from(&previous_index, &mut new_index);
+    let index_file_mtime = fs::metadata(&index_path)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    let file_mode = crate::internal::config::core_file_mode()
+        .await
+        .unwrap_or(true);
+    crate::command::refresh::refresh_unchanged_tracked(
+        &mut new_index,
+        None,
+        &[],
+        &workdir,
+        file_mode,
+        index_file_mtime,
+    );
     if let Err(err) = save_index_atomic_fsync(&new_index, &index_path) {
         let _ = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
         return Err(err);
@@ -7292,5 +7320,23 @@ mod tests {
             "expected ResetError::Rollback, got {err:?}"
         );
         assert_no_lingering_snapshot_dirs(temp.path());
+    }
+
+    #[test]
+    fn rs06_refresh_default_is_true() {
+        let args = ResetArgs::try_parse_from(["reset"]).unwrap();
+        assert!(args.refresh());
+    }
+
+    #[test]
+    fn rs06_refresh_last_no_refresh_wins() {
+        let args = ResetArgs::try_parse_from(["reset", "--refresh", "--no-refresh"]).unwrap();
+        assert!(!args.refresh());
+    }
+
+    #[test]
+    fn rs06_refresh_last_refresh_wins() {
+        let args = ResetArgs::try_parse_from(["reset", "--no-refresh", "--refresh"]).unwrap();
+        assert!(args.refresh());
     }
 }

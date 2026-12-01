@@ -946,3 +946,521 @@ fn gc_aggressive_forwards_enlarged_delta_window() {
         assert_cli_success(&output, "log after gc");
     }
 }
+
+// ---------------------------------------------------------------------------
+// issues/674 I674-01: `repack -A` / `-Ad` unreachable object loosening
+// ---------------------------------------------------------------------------
+
+const I674_ORPHAN_PAYLOAD: &[u8] = b"i674 unreachable orphan payload\n";
+
+/// Build a repo with committed history plus an unreachable blob stored ONLY
+/// inside an old packfile (its loose file has been removed so `-Ad` must
+/// materialize it back to loose from the old pack).
+fn repo_with_packed_orphan_only() -> (tempfile::TempDir, String, PathBuf) {
+    let repo = repo_with_history();
+    let orphan_file = repo.path().join("orphan.txt");
+    fs::write(&orphan_file, I674_ORPHAN_PAYLOAD).expect("write orphan");
+    let hash_out = run_libra_command(&["hash-object", "-w", "orphan.txt"], repo.path());
+    assert_cli_success(&hash_out, "hash-object -w orphan.txt");
+    let orphan_oid = String::from_utf8_lossy(&hash_out.stdout).trim().to_string();
+    fs::remove_file(&orphan_file).expect("remove orphan worktree file");
+
+    let packed = run_libra_with_stdin(&["pack-objects"], repo.path(), orphan_oid.as_bytes());
+    assert!(
+        packed.status.success(),
+        "pack-objects orphan failed: {}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    let old_pack = {
+        let packs = pack_files(repo.path());
+        assert_eq!(packs.len(), 1, "expected exactly one old orphan pack");
+        packs[0].clone()
+    };
+
+    // Remove the loose copy of the orphan so it lives ONLY inside `old_pack`.
+    let loose_orphan = repo
+        .path()
+        .join(".libra/objects")
+        .join(&orphan_oid[..2])
+        .join(&orphan_oid[2..]);
+    fs::remove_file(&loose_orphan).expect("remove loose orphan copy");
+    assert!(
+        !loose_orphan.exists(),
+        "orphan must not be loose before -Ad"
+    );
+
+    (repo, orphan_oid, old_pack)
+}
+
+fn read_loose_object(repo_path: &Path, oid: &str) -> (String, Vec<u8>) {
+    use std::io::Read as _;
+    let loose_path = repo_path
+        .join(".libra/objects")
+        .join(&oid[..2])
+        .join(&oid[2..]);
+    let compressed = fs::read(&loose_path).expect("read loose object file");
+    let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
+    let mut raw = Vec::new();
+    decoder.read_to_end(&mut raw).expect("inflate loose object");
+    let nul = raw
+        .iter()
+        .position(|&b| b == 0)
+        .expect("loose object header NUL");
+    let header = std::str::from_utf8(&raw[..nul]).expect("utf8 header");
+    let (obj_type, size_str) = header.split_once(' ').expect("type and size");
+    let payload = raw[nul + 1..].to_vec();
+    assert_eq!(
+        size_str.parse::<usize>().expect("size"),
+        payload.len(),
+        "loose header size matches payload length"
+    );
+    (obj_type.to_string(), payload)
+}
+
+fn scan_pack_chain_length_counts_for_oids(
+    pack_path: &Path,
+    idx_path: &Path,
+    target_oids: &std::collections::HashSet<ObjectHash>,
+) -> HashMap<usize, usize> {
+    let file = fs::File::open(pack_path).expect("open pack file");
+    let mut reader = io::BufReader::new(file);
+    let mut header = [0u8; 12];
+    reader.read_exact(&mut header).expect("read pack header");
+    assert_eq!(&header[..4], b"PACK", "pack magic");
+    let object_count = u32::from_be_bytes(header[8..12].try_into().expect("object count")) as usize;
+
+    let idx_bytes = fs::read(idx_path).expect("read pack index");
+    let idx = git_internal::internal::pack::pack_index::parse_idx_v2(&idx_bytes, HashKind::Sha1)
+        .expect("parse pack index v2");
+    let offset_by_hash: HashMap<ObjectHash, usize> = idx
+        .entries
+        .iter()
+        .map(|entry| (entry.hash, entry.offset as usize))
+        .collect();
+    let hash_by_offset: HashMap<usize, ObjectHash> = idx
+        .entries
+        .iter()
+        .map(|entry| (entry.offset as usize, entry.hash))
+        .collect();
+
+    let mut chain_by_offset: HashMap<usize, usize> = HashMap::new();
+    let mut counts: HashMap<usize, usize> = HashMap::new();
+    let mut offset = 12usize;
+    for _ in 0..object_count {
+        let entry_offset = offset;
+        let obj = Pack::decode_pack_object_with_kind(HashKind::Sha1, &mut reader, &mut offset)
+            .expect("decode pack entry")
+            .expect("object count matches entries");
+        let chain = if obj.is_delta_in_pack {
+            let base_chain = if let Some(base_offset) = obj.offset_delta() {
+                chain_by_offset.get(&base_offset).copied().unwrap_or(0)
+            } else if let Some(base_hash) = obj.hash_delta() {
+                offset_by_hash
+                    .get(&base_hash)
+                    .and_then(|base| chain_by_offset.get(base).copied())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            base_chain + 1
+        } else {
+            0
+        };
+        chain_by_offset.insert(entry_offset, chain);
+        if chain > 0
+            && hash_by_offset
+                .get(&entry_offset)
+                .is_some_and(|h| target_oids.contains(h))
+        {
+            *counts.entry(chain).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn t5003_corpus_blob_oids(repo_path: &Path) -> std::collections::HashSet<ObjectHash> {
+    ["HEAD:base", "HEAD:delta-1", "HEAD:delta-2"]
+        .iter()
+        .map(|spec| {
+            let out = run_libra_command(&["rev-parse", spec], repo_path);
+            assert_cli_success(&out, spec);
+            let hex = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            hex.parse::<ObjectHash>().expect("valid object hash")
+        })
+        .collect()
+}
+
+fn repo_with_t5003_delta_chain_corpus() -> tempfile::TempDir {
+    let repo = tempfile::TempDir::new().expect("tempdir");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], repo.path()),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], repo.path()),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], repo.path()),
+        "user.email",
+    );
+
+    // Construct three large related blobs (base, delta-1, delta-2) with
+    // strictly decreasing similarity to the largest blob so PackEncoder forms
+    // a 2-step delta chain: chain length 1 = 1 object, chain length 2 = 1 object.
+    let mut base = String::new();
+    for i in 0..1024 {
+        base.push_str(&format!(
+            "base-block-{i:04}-payload-content-for-t5003-delta-chain\n"
+        ));
+    }
+    let mut delta1 = base.clone();
+    for i in 0..40 {
+        delta1.push_str(&format!(
+            "delta-one-extra-segment-{i:04}-appended-for-chain-1\n"
+        ));
+    }
+    let mut delta2 = delta1.clone();
+    for i in 0..40 {
+        delta2.push_str(&format!(
+            "delta-two-extra-segment-{i:04}-appended-for-chain-2\n"
+        ));
+    }
+
+    fs::write(repo.path().join("base"), &base).expect("write base");
+    fs::write(repo.path().join("delta-1"), &delta1).expect("write delta-1");
+    fs::write(repo.path().join("delta-2"), &delta2).expect("write delta-2");
+    assert_cli_success(
+        &run_libra_command(&["add", "base", "delta-1", "delta-2"], repo.path()),
+        "add t5003 corpus",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "t5003 delta corpus", "--no-verify"],
+            repo.path(),
+        ),
+        "commit t5003 corpus",
+    );
+    repo
+}
+
+#[test]
+fn repack_uppercase_all_selection_matches_lowercase_without_delete() {
+    let (repo_a, _, _) = repo_with_packed_orphan_only();
+    let (repo_upper, _, _) = repo_with_packed_orphan_only();
+
+    let out_a = run_libra_command(&["--json", "repack", "-a"], repo_a.path());
+    let out_upper = run_libra_command(&["--json", "repack", "-A"], repo_upper.path());
+    assert_cli_success(&out_a, "repack -a");
+    assert_cli_success(&out_upper, "repack -A");
+
+    let json_a: serde_json::Value =
+        serde_json::from_slice(&out_a.stdout).expect("parse repack -a json");
+    let json_upper: serde_json::Value =
+        serde_json::from_slice(&out_upper.stdout).expect("parse repack -A json");
+    assert_eq!(
+        json_upper["data"]["objects_packed"], json_a["data"]["objects_packed"],
+        "without -d, -A must select the same reachable object count as -a"
+    );
+    assert_eq!(
+        pack_files(repo_upper.path()).len(),
+        2,
+        "-A without -d keeps old pack"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_new_pack_durable_before_unlink() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let interrupted = run_libra_command_with_env(
+        &["repack", "-Ad"],
+        repo.path(),
+        &[("LIBRA_TEST_REPACK_AFTER_PUBLISH", "1")],
+    );
+    assert!(
+        !interrupted.status.success(),
+        "injected after-publish interruption must fail before unlinking old pack"
+    );
+    let packs = pack_files(repo.path());
+    assert_eq!(
+        packs.len(),
+        2,
+        "new durable pack and old pack must both exist before unlink"
+    );
+    assert!(
+        old_pack.exists(),
+        "old pack must remain intact before deletion phase"
+    );
+    let new_pack = packs
+        .iter()
+        .find(|p| **p != old_pack)
+        .expect("new pack written");
+    let new_idx = new_pack.with_extension("idx");
+    assert!(
+        new_idx.exists(),
+        "new pack index must be durable before unlink"
+    );
+    let verify = run_libra_command(
+        &["verify-pack", new_idx.to_str().expect("utf8")],
+        repo.path(),
+    );
+    assert_cli_success(&verify, "new pack verifies before deletion phase");
+}
+
+#[test]
+fn repack_uppercase_all_delete_reachable_remains_readable() {
+    let (repo, _orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    let log = run_libra_command(&["log", "--oneline"], repo.path());
+    assert_cli_success(&log, "log after repack -Ad");
+    assert!(
+        !log.stdout.is_empty(),
+        "reachable commits must remain readable"
+    );
+    let fsck = run_libra_command(&["fsck"], repo.path());
+    assert_cli_success(&fsck, "fsck after repack -Ad");
+}
+
+#[test]
+fn repack_uppercase_all_delete_unreachable_loose_path_exists() {
+    let (repo, orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    assert!(
+        loose_object_exists(repo.path(), &orphan_oid),
+        "unreachable object {orphan_oid} must be materialized at its loose path"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_loose_oid_matches() {
+    let (repo, orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    let (obj_type, payload) = read_loose_object(repo.path(), &orphan_oid);
+    assert_eq!(obj_type, "blob");
+    let recomputed = ObjectHash::from_type_and_data_for_kind(
+        HashKind::Sha1,
+        git_internal::internal::object::types::ObjectType::Blob,
+        &payload,
+    )
+    .expect("recompute oid");
+    assert_eq!(
+        recomputed.to_string(),
+        orphan_oid,
+        "recomputed loose OID must match original"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_loose_type_matches() {
+    let (repo, orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    let (obj_type, _) = read_loose_object(repo.path(), &orphan_oid);
+    assert_eq!(
+        obj_type, "blob",
+        "loosened object type must match original blob type"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_loose_payload_matches() {
+    let (repo, orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    let (_, payload) = read_loose_object(repo.path(), &orphan_oid);
+    assert_eq!(
+        payload.as_slice(),
+        I674_ORPHAN_PAYLOAD,
+        "loosened object payload bytes must match original"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_removes_unkept_pack() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    assert!(
+        !old_pack.exists(),
+        "unkept old .pack must be removed after loosening unreachable objects"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_removes_unkept_idx() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let old_idx = old_pack.with_extension("idx");
+    assert!(old_idx.exists(), "old .idx exists before repack -Ad");
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    assert!(
+        !old_idx.exists(),
+        "unkept old .idx must be removed after loosening unreachable objects"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_keep_pack_retained() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let keep_file = old_pack.with_extension("keep");
+    fs::write(&keep_file, "pinned\n").expect("write .keep sentinel");
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad with .keep");
+    assert!(old_pack.exists(), ".keep pack must be retained under -Ad");
+    assert!(
+        old_pack.with_extension("idx").exists(),
+        ".keep pack index must be retained under -Ad"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_materialize_failure_exits_nonzero() {
+    let (repo, _orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command_with_env(
+        &["repack", "-Ad"],
+        repo.path(),
+        &[("LIBRA_TEST_REPACK_FAIL_LOOSEN", "1")],
+    );
+    assert!(
+        !out.status.success(),
+        "loose materialization failure under -Ad must exit non-zero"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_materialize_failure_keeps_pack() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command_with_env(
+        &["repack", "-Ad"],
+        repo.path(),
+        &[("LIBRA_TEST_REPACK_FAIL_LOOSEN", "1")],
+    );
+    assert!(!out.status.success());
+    assert!(
+        old_pack.exists(),
+        "old .pack must be preserved when loose materialization fails"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_materialize_failure_keeps_idx() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let old_idx = old_pack.with_extension("idx");
+    let out = run_libra_command_with_env(
+        &["repack", "-Ad"],
+        repo.path(),
+        &[("LIBRA_TEST_REPACK_FAIL_LOOSEN", "1")],
+    );
+    assert!(!out.status.success());
+    assert!(
+        old_idx.exists(),
+        "old .idx must be preserved when loose materialization fails"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_borrower_returns_lbr_conflict_002() {
+    let (base, _orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let dest = tempdir().expect("borrower parent");
+    let borrower_path = dest.path().join("borrower");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--shared",
+                base.path().to_str().expect("base path"),
+                borrower_path.to_str().expect("borrower path"),
+            ],
+            dest.path(),
+        ),
+        "clone --shared",
+    );
+
+    let out = run_libra_command(&["repack", "-Ad"], base.path());
+    assert!(
+        !out.status.success(),
+        "repack -Ad must refuse with live borrower"
+    );
+    let diag = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        diag.contains("LBR-CONFLICT-002"),
+        "live borrower refusal must emit LBR-CONFLICT-002, got:\n{diag}"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_borrower_keeps_pack() {
+    let (base, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let dest = tempdir().expect("borrower parent");
+    let borrower_path = dest.path().join("borrower");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--shared",
+                base.path().to_str().expect("base path"),
+                borrower_path.to_str().expect("borrower path"),
+            ],
+            dest.path(),
+        ),
+        "clone --shared",
+    );
+
+    let out = run_libra_command(&["repack", "-Ad"], base.path());
+    assert!(!out.status.success());
+    assert!(
+        old_pack.exists(),
+        "old .pack must remain intact after live borrower refusal"
+    );
+    assert!(
+        old_pack.with_extension("idx").exists(),
+        "old .idx must remain intact after live borrower refusal"
+    );
+}
+
+#[test]
+fn repack_t5003_chain_length_one_object() {
+    let repo = repo_with_t5003_delta_chain_corpus();
+    let corpus_oids = t5003_corpus_blob_oids(repo.path());
+    let out = run_libra_command(&["repack", "-Ad", "--window=10"], repo.path());
+    assert_cli_success(&out, "repack -Ad on t5003 corpus");
+    let packs = pack_files(repo.path());
+    assert_eq!(packs.len(), 1, "repack -Ad writes one consolidated pack");
+    let counts = scan_pack_chain_length_counts_for_oids(
+        &packs[0],
+        &packs[0].with_extension("idx"),
+        &corpus_oids,
+    );
+    assert_eq!(
+        counts.get(&1).copied().unwrap_or(0),
+        1,
+        "expected chain length = 1: 1 object, got counts: {counts:?}"
+    );
+}
+
+#[test]
+fn repack_t5003_chain_length_two_objects() {
+    let repo = repo_with_t5003_delta_chain_corpus();
+    let corpus_oids = t5003_corpus_blob_oids(repo.path());
+    let out = run_libra_command(&["repack", "-Ad", "--window=10"], repo.path());
+    assert_cli_success(&out, "repack -Ad on t5003 corpus");
+    let packs = pack_files(repo.path());
+    assert_eq!(packs.len(), 1, "repack -Ad writes one consolidated pack");
+    let counts = scan_pack_chain_length_counts_for_oids(
+        &packs[0],
+        &packs[0].with_extension("idx"),
+        &corpus_oids,
+    );
+    assert_eq!(
+        counts.get(&2).copied().unwrap_or(0),
+        1,
+        "expected chain length = 2: 1 object, got counts: {counts:?}"
+    );
+}

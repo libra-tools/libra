@@ -297,10 +297,16 @@ fn test_tag_verify_rejects_unsigned_tag() {
 
     // An annotated-but-unsigned tag has no signature to verify.
     let out = run_libra_command(&["tag", "-v", "v1.0"], repo.path());
-    assert!(
-        !out.status.success(),
-        "tag -v on an unsigned tag should fail, stdout: {} stderr: {}",
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "tag -v on an unsigned tag should fail with exit 1, stdout: {} stderr: {}",
         String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("error: tag 'v1.0' is not signed"),
+        "stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -3644,53 +3650,8 @@ fn tag_target_tag_of_tree_e2_no_writes() {
 }
 
 // G69–G84: E3 — `<commit>` outside create mode, and a third positional.
-// (Delete-mode extra positional tests were removed in TG-06 when `-d` began
-// accepting multiple tag names.)
-#[test]
-fn tag_target_verify_mode_extra_positional_e3_human() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "-v", "a", "b"], p);
-    assert!(error_human(&out.stderr).starts_with("error: the <commit> argument 'b' is only valid when creating a tag\nError-Code: LBR-CLI-002\n"));
-}
-
-#[test]
-fn tag_target_verify_mode_extra_positional_e3_json() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["--json", "tag", "-v", "a", "b"], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-002".to_string(),
-            129,
-            "the <commit> argument 'b' is only valid when creating a tag".to_string()
-        )
-    );
-}
-
-#[test]
-fn tag_target_verify_mode_extra_positional_e3_machine() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["--machine", "tag", "-v", "a", "b"], p);
-    assert_eq!(
-        error_triple(&out.stderr),
-        (
-            "LBR-CLI-002".to_string(),
-            129,
-            "the <commit> argument 'b' is only valid when creating a tag".to_string()
-        )
-    );
-}
-
-#[test]
-fn tag_target_verify_mode_extra_positional_e3_exit_code() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let out = run_libra_command(&["tag", "-v", "a", "b"], p);
-    assert_eq!(out.status.code(), Some(129));
-}
+// (Delete-mode and verify-mode extra positional tests were removed in TG-06 /
+// TG-07 when `-d` and `-v` began accepting multiple tag names.)
 
 // G85–G89: E4 — `<commit>` through an unborn HEAD.
 #[test]
@@ -3938,15 +3899,6 @@ fn tag_target_read_failure_e5_no_writes() {
     let p = fx.repo.path();
     let before = tag_write_snapshot(p);
     let _out = run_libra_command_with_env(&["tag", "t", "side"], p, TARGET_READ_FAILPOINT);
-    assert_eq!(tag_write_snapshot(p), before);
-}
-
-#[test]
-fn tag_target_verify_mode_extra_positional_e3_no_writes() {
-    let fx = tag_target_fixture();
-    let p = fx.repo.path();
-    let before = tag_write_snapshot(p);
-    let _out = run_libra_command(&["tag", "-v", "a", "b"], p);
     assert_eq!(tag_write_snapshot(p), before);
 }
 
@@ -5818,6 +5770,377 @@ fn tg06_json_none() {
         json["data"],
         serde_json::json!({
             "action": "delete",
+            "tags": []
+        })
+    );
+}
+
+// ===========================================================================
+// Issue #533 TG-07: `-v` accepts zero or more names, P-type partial failure
+// ===========================================================================
+
+fn tag533_fsig() -> tempfile::TempDir {
+    let repo = tag533_f1();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "vault.signing", "true"], root),
+        "enable vault.signing for Fsig",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-s", "-m", "s1", "sg1"], root),
+        "tag -s -m s1 sg1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-s", "-m", "s2", "sg2"], root),
+        "tag -s -m s2 sg2",
+    );
+    repo
+}
+
+fn tag533_fsig_with_bad() -> tempfile::TempDir {
+    let repo = tag533_fsig();
+    let root = repo.path();
+    let raw = libra_stdout(&["cat-file", "-p", "sg1"], root);
+    let tampered =
+        raw.replacen("\n\ns1\n", "\n\ns1x\n", 1)
+            .replacen("\n\ns1\r\n", "\n\ns1x\r\n", 1);
+    assert_ne!(
+        tampered, raw,
+        "expected sg1 tag body to contain message line 's1': {raw}"
+    );
+    let bad_oid = write_tag_object(root, &tampered);
+    inject_tag_ref(root, "bad", &bad_oid);
+    repo
+}
+
+macro_rules! verify_p_gates {
+    (
+        $f_stdout:ident, $f_errlines:ident, $f_code:ident, $f_exit:ident,
+        $f_state:ident, $f_json:ident, $f_json_stdout:ident, $f_mlines:ident, $f_mjson:ident;
+        fixture = $fixture:expr,
+        argv = $argv:expr,
+        extra_tags = $extra_tags:expr,
+        code = $code:expr,
+        expected_stdout = $expected_stdout:expr,
+        expected_errlines = $expected_errlines:expr,
+        expected_json = $expected_json:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_stdout() {
+            let repo = $fixture();
+            let out = tag533_run(repo.path(), $argv, &[]);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), $expected_stdout);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_errlines() {
+            let repo = $fixture();
+            let out = tag533_run(repo.path(), $argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let actual = tg06_errlines_before_code(&stderr);
+            let expected: Vec<String> = $expected_errlines
+                .iter()
+                .map(|s: &&str| (*s).to_string())
+                .collect();
+            assert_eq!(actual, expected, "stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_code() {
+            let repo = $fixture();
+            let out = tag533_run(repo.path(), $argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let target = format!("Error-Code: {}", $code);
+            let count = stderr.lines().filter(|line| *line == target).count();
+            assert_eq!(count, 1, "expected exactly 1 '{target}', stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_exit() {
+            let repo = $fixture();
+            let out = tag533_run(repo.path(), $argv, &[]);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_state() {
+            let repo = $fixture();
+            let before = tag533_state(repo.path(), $extra_tags);
+            let _ = tag533_run(repo.path(), $argv, &[]);
+            let after = tag533_state(repo.path(), $extra_tags);
+            assert_eq!(after, before);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_json() {
+            let repo = $fixture();
+            let mut argv = vec!["--json"];
+            argv.extend_from_slice($argv);
+            let out = tag533_run(repo.path(), &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let actual: Value = serde_json::from_str(&stderr)
+                .unwrap_or_else(|e| panic!("parse --json stderr ({e}): {stderr}"));
+            assert_eq!(actual, $expected_json);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_json_stdout() {
+            let repo = $fixture();
+            let mut argv = vec!["--json"];
+            argv.extend_from_slice($argv);
+            let out = tag533_run(repo.path(), &argv, &[]);
+            assert!(
+                out.stdout.is_empty(),
+                "expected 0-byte --json stdout, got: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_mlines() {
+            let repo = $fixture();
+            let mut argv = vec!["--machine"];
+            argv.extend_from_slice($argv);
+            let out = tag533_run(repo.path(), &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_mjson() {
+            let repo = $fixture();
+            let mut argv = vec!["--machine"];
+            argv.extend_from_slice($argv);
+            let out = tag533_run(repo.path(), &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let actual: Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("parse --machine stderr ({e}): {stderr}"));
+            assert_eq!(actual, $expected_json);
+        }
+    };
+}
+
+verify_p_gates!(
+    tg07_partial_unsigned__stdout, tg07_partial_unsigned__errlines,
+    tg07_partial_unsigned__code, tg07_partial_unsigned__exit,
+    tg07_partial_unsigned__state, tg07_partial_unsigned__json,
+    tg07_partial_unsigned__json_stdout, tg07_partial_unsigned__machine_lines,
+    tg07_partial_unsigned__machine_json;
+    fixture = tag533_fsig,
+    argv = &["tag", "-v", "sg1", "v2.0"],
+    extra_tags = &["sg1", "v2.0"],
+    code = "LBR-CLI-003",
+    expected_stdout = "Good signature for tag 'sg1'\n",
+    expected_errlines = &["error: tag 'v2.0' is not signed"],
+    expected_json = serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-003",
+        "category": "cli",
+        "exit_code": 1,
+        "severity": "error",
+        "message": "tag 'v2.0' is not signed",
+        "details": {
+            "verified": ["sg1"],
+            "failed": [
+                {
+                    "name": "v2.0",
+                    "error_code": "LBR-CLI-003",
+                    "message": "tag 'v2.0' is not signed"
+                }
+            ]
+        }
+    })
+);
+
+verify_p_gates!(
+    tg07_missing_and_lightweight__stdout, tg07_missing_and_lightweight__errlines,
+    tg07_missing_and_lightweight__code, tg07_missing_and_lightweight__exit,
+    tg07_missing_and_lightweight__state, tg07_missing_and_lightweight__json,
+    tg07_missing_and_lightweight__json_stdout, tg07_missing_and_lightweight__machine_lines,
+    tg07_missing_and_lightweight__machine_json;
+    fixture = tag533_fsig,
+    argv = &["tag", "-v", "nosuch", "v1.0"],
+    extra_tags = &["nosuch", "v1.0"],
+    code = "LBR-CLI-003",
+    expected_stdout = "",
+    expected_errlines = &[
+        "error: tag 'nosuch' not found.",
+        "error: tag 'v1.0' is not an annotated tag"
+    ],
+    expected_json = serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-003",
+        "category": "cli",
+        "exit_code": 1,
+        "severity": "error",
+        "message": "tag 'v1.0' is not an annotated tag",
+        "details": {
+            "verified": [],
+            "failed": [
+                {
+                    "name": "nosuch",
+                    "error_code": "LBR-CLI-003",
+                    "message": "tag 'nosuch' not found."
+                },
+                {
+                    "name": "v1.0",
+                    "error_code": "LBR-CLI-003",
+                    "message": "tag 'v1.0' is not an annotated tag"
+                }
+            ]
+        }
+    })
+);
+
+verify_p_gates!(
+    tg07_one_missing__stdout, tg07_one_missing__errlines,
+    tg07_one_missing__code, tg07_one_missing__exit,
+    tg07_one_missing__state, tg07_one_missing__json,
+    tg07_one_missing__json_stdout, tg07_one_missing__machine_lines,
+    tg07_one_missing__machine_json;
+    fixture = tag533_fsig,
+    argv = &["tag", "-v", "nosuch"],
+    extra_tags = &["nosuch"],
+    code = "LBR-CLI-003",
+    expected_stdout = "",
+    expected_errlines = &["error: tag 'nosuch' not found."],
+    expected_json = serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-003",
+        "category": "cli",
+        "exit_code": 1,
+        "severity": "error",
+        "message": "tag 'nosuch' not found.",
+        "details": {
+            "verified": [],
+            "failed": [
+                {
+                    "name": "nosuch",
+                    "error_code": "LBR-CLI-003",
+                    "message": "tag 'nosuch' not found."
+                }
+            ]
+        }
+    })
+);
+
+verify_p_gates!(
+    tg07_bad_then_good__stdout, tg07_bad_then_good__errlines,
+    tg07_bad_then_good__code, tg07_bad_then_good__exit,
+    tg07_bad_then_good__state, tg07_bad_then_good__json,
+    tg07_bad_then_good__json_stdout, tg07_bad_then_good__machine_lines,
+    tg07_bad_then_good__machine_json;
+    fixture = tag533_fsig_with_bad,
+    argv = &["tag", "-v", "bad", "sg2"],
+    extra_tags = &["bad", "sg2"],
+    code = "LBR-CONFLICT-002",
+    expected_stdout = "Good signature for tag 'sg2'\n",
+    expected_errlines = &["error: tag 'bad' has a bad signature"],
+    expected_json = serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CONFLICT-002",
+        "category": "conflict",
+        "exit_code": 1,
+        "severity": "error",
+        "message": "tag 'bad' has a bad signature",
+        "details": {
+            "verified": ["sg2"],
+            "failed": [
+                {
+                    "name": "bad",
+                    "error_code": "LBR-CONFLICT-002",
+                    "message": "tag 'bad' has a bad signature"
+                }
+            ]
+        }
+    })
+);
+
+#[test]
+fn tg07_none() {
+    let repo = tag533_fsig();
+    let out = run_libra_command(&["tag", "-v"], repo.path());
+    assert_cli_success(&out, "tag -v");
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn tg07_two_good() {
+    let repo = tag533_fsig();
+    let out = run_libra_command(&["tag", "-v", "sg1", "sg2"], repo.path());
+    assert_cli_success(&out, "tag -v sg1 sg2");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Good signature for tag 'sg1'\nGood signature for tag 'sg2'\n"
+    );
+}
+
+#[test]
+fn tg07_json_two() {
+    let repo = tag533_fsig();
+    let out = run_libra_command(&["--json", "tag", "-v", "sg1", "sg2"], repo.path());
+    assert_cli_success(&out, "--json tag -v sg1 sg2");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "action": "verify",
+            "tags": [
+                {"name": "sg1", "good": true},
+                {"name": "sg2", "good": true}
+            ]
+        })
+    );
+}
+
+#[test]
+fn tg07_json_one() {
+    let repo = tag533_fsig();
+    let out = run_libra_command(&["--json", "tag", "-v", "sg1"], repo.path());
+    assert_cli_success(&out, "--json tag -v sg1");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "action": "verify",
+            "name": "sg1",
+            "good": true,
+            "tags": [
+                {"name": "sg1", "good": true}
+            ]
+        })
+    );
+}
+
+#[test]
+fn tg07_json_none() {
+    let repo = tag533_fsig();
+    let out = run_libra_command(&["--json", "tag", "-v"], repo.path());
+    assert_cli_success(&out, "--json tag -v");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "action": "verify",
             "tags": []
         })
     );

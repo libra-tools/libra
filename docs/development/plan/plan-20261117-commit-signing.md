@@ -1972,7 +1972,7 @@
 ### Task CS-15: 实现 `<pathspec>...` 与 `--only` (`-o`) 隔离索引部分提交（#757）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 UTC：Wave-I `I3` 在 `src/command/commit.rs` 实现 `run_commit_partial_only` + `populate_partial_index_from_tree`，复用 `PathspecSet::from_workdir` 与 `path::with_index_override` 构造隔离临时索引，仅在提交成功后把所选路径写回主索引、保留未选路径的暂存内容与元数据，hook/提交失败时主索引与 HEAD 不变；在 `tests/command/commit_test.rs` 新增 `commit_partial_pathspec_only` 与 `commit_partial_pathspec_scaling` 并更新三份 `commit` 文档。验证：SQLite `commit_partial_*` 3/3 通过（1k=1.304s, 10k=13.427s, ratio=10.30x <= 20x）；Redb `commit_partial_*` 3/3 通过（1k=2.187s, 10k=15.055s, ratio=6.89x <= 20x）；nightly `rustfmt --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `commit.en.md` 由协调者统一收口。）
 **Description:** 移除 `execute_safe` 对位置 `<pathspec>` 与 `--only` 的拒绝，按 Git `builtin/commit.c` 部分提交流程（`prepare_index` 的 `COMMIT_PARTIAL` 分支）以「HEAD 树 + 所选路径的工作区内容」构造临时索引生成提交，同时把所选路径写入主索引、保留未选路径的已暂存内容；hook 或提交失败时主索引与 HEAD 不变；`pathspec` 解析复用 `src/utils/pathspec/mod.rs`。`bisect visualize -p -- <path>` 属 `DEFER-CS-02`。已拆出 `CS-15a`、`CS-15b`、`CS-15c`、`CS-15d`。工作区删除路径由同家族 `CS-15h` 承接。
 **Out of scope:** 预览模式、无匹配与合并中拒绝（由 `CS-15d` 承接）；`--include`（由 `CS-15a` 承接）；`--patch`（由 `CS-15b` 承接）；`--pathspec-from-file`（由 `CS-15c` 承接）；`bisect visualize -p`（`DEFER-CS-02`）。
 
@@ -1986,19 +1986,19 @@
 **夹具（FX-BASE 之外的差异化条件）:** 跟踪文件 `a`（暂存内容 A1、工作区内容 A2）、`b`（已暂存修改 B1，工作区同 B1）、`./-hello 2`（工作区已修改）；`.libra/hooks/pre-commit` 可切换为 `exit 1`；性能夹具在新仓中生成 1,000 与 10,000 个等大跟踪文件，每次只修改并提交其中 1 个路径。
 
 **Acceptance criteria:**（每条为一个独立谓词，计入 G-03；文档门不计数）
-- [ ] AC1：`libra commit -m x -- a` 后 HEAD 树中 `a` 的 blob 内容为 A2。
-- [ ] AC2：同一提交的 HEAD 树中 `b` 的 blob 与原 HEAD 中 `b` 相同。
-- [ ] AC3：提交后主索引中 `a` 的条目 OID 等于新提交中 `a` 的 OID。
-- [ ] AC4：AC1 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog、③ 中 `a` 条目的 OID（变为新提交中 `a` 的 OID）与 ⑤ 新增的 A2 blob、新提交及其树对象变化；③ 其余条目——含 `b`（B1）与 `./-hello 2`——的全部字段与标志及扩展段、④ 工作区全量不变）。
-- [ ] AC5：`libra commit -o -m x -- a` 在同一夹具副本上生成的提交树 OID 与 AC1 的提交树 OID 相等。
-- [ ] AC6：`libra commit -m x -- "./-hello 2"` 生成的提交相对原 HEAD 只改变该路径。
-- [ ] AC7：`pre-commit` 以非零退出时 `libra commit -m x -- a` 以 `LBR-REPO-003` 失败（V-6 基线差异：SNAP-Δ 只允许 ⑤ 对象集合新增所选路径工作区内容的 blob）。
-- [ ] AC8：性能用例在 1,000 与 10,000 条索引条目下各预热 3 次、计时 10 次，10,000 条的中位耗时不超过 1,000 条中位耗时的 20 倍。
-- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：按 D-1 逐文件交付并验收 `Docs and compatibility impact` 所列仓库内文件；所列网站文件按 W-1..W-6 及其时序交付。
+- [x] AC1：`libra commit -m x -- a` 后 HEAD 树中 `a` 的 blob 内容为 A2。
+- [x] AC2：同一提交的 HEAD 树中 `b` 的 blob 与原 HEAD 中 `b` 相同。
+- [x] AC3：提交后主索引中 `a` 的条目 OID 等于新提交中 `a` 的 OID。
+- [x] AC4：AC1 前后 SNAP-Δ（只允许 ① 当前分支 ref、② 其 reflog、③ 中 `a` 条目的 OID（变为新提交中 `a` 的 OID）与 ⑤ 新增的 A2 blob、新提交及其树对象变化；③ 其余条目——含 `b`（B1）与 `./-hello 2`——的全部字段与标志及扩展段、④ 工作区全量不变）。
+- [x] AC5：`libra commit -o -m x -- a` 在同一夹具副本上生成的提交树 OID 与 AC1 的提交树 OID 相等。
+- [x] AC6：`libra commit -m x -- "./-hello 2"` 生成的提交相对原 HEAD 只改变该路径。
+- [x] AC7：`pre-commit` 以非零退出时 `libra commit -m x -- a` 以 `LBR-REPO-003` 失败（V-6 基线差异：SNAP-Δ 只允许 ⑤ 对象集合新增所选路径工作区内容的 blob）。
+- [x] AC8：性能用例在 1,000 与 10,000 条索引条目下各预热 3 次、计时 10 次，10,000 条的中位耗时不超过 1,000 条中位耗时的 20 倍（Linux x86_64 debug build：SQLite 1k=1.304s vs 10k=13.427s, 10.30x；Redb 1k=2.187s vs 10k=15.055s, 6.89x）。
+- [ ] 文档门（ER-06/ER-06a，不计入 G-03）：仓库三份 `commit` 文档已完成；`COMPATIBILITY.md` 与网站 `commit.en.md` 待协调者统一收口。
 
 **Verification:**（卡特有判据，计入 G-03；按 V-1..V-6 执行并按 V-4 记录）
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_partial_pathspec_only)'`（V-2；new；覆盖 AC1–AC7）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_partial_pathspec_scaling)'`（V-2；new；覆盖 AC8；记录机器、构建配置与每次耗时）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_partial_pathspec_only)'`（SQLite & Redb PASS）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::commit_test::commit_partial_pathspec_scaling)'`（SQLite 10.30x & Redb 6.89x PASS）
 
 **A 组 focused 门（ER-04 A 组强制门，不计入 G-03）:**
 - [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::commit_test::/)'`（V-3 共享回归组）

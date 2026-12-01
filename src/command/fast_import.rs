@@ -23,7 +23,7 @@
 //! `libra gc` (recover with `libra fsck` + `libra gc`).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{BufRead, BufReader, Read},
     path::PathBuf,
@@ -80,12 +80,13 @@ pub struct FastImportArgs {
     #[clap(long, value_name = "FILE")]
     pub input: Option<PathBuf>,
 
-    /// Positional stream file (Git's `git fast-import <file>`); equivalent to
-    /// `--input`.
+    /// Positional stream file (Libra extension; Git does not accept a
+    /// positional `<file>` argument); equivalent to `--input`.
     #[clap(value_name = "FILE")]
     pub file: Option<PathBuf>,
 
-    /// Parse the stream and report what would be imported without updating refs.
+    /// Parse the stream and report what would be imported without updating refs
+    /// (Libra extension; Git has no `--dry-run`).
     #[clap(long = "dry-run")]
     pub dry_run: bool,
 
@@ -93,9 +94,33 @@ pub struct FastImportArgs {
     #[clap(long, value_name = "N")]
     pub max_count: Option<u64>,
 
-    /// Suppress the final summary.
-    #[clap(long)]
+    /// Suppress the end-of-stream statistics on stderr (last of `--quiet` /
+    /// `--stats` / `--no-stats` wins).
+    #[clap(long, overrides_with_all = ["stats", "no_stats", "quiet"])]
     pub quiet: bool,
+
+    /// Display end-of-stream statistics on stderr (default; overrides earlier
+    /// `--quiet` / `--no-stats`).
+    #[clap(long, overrides_with_all = ["quiet", "no_stats", "stats"])]
+    pub stats: bool,
+
+    /// Disable end-of-stream statistics on stderr (overrides earlier `--stats`).
+    #[clap(long = "no-stats", overrides_with_all = ["quiet", "stats", "no_stats"])]
+    pub no_stats: bool,
+
+    /// Force updating modified existing branches even when the update is not a
+    /// fast-forward.
+    #[clap(long)]
+    pub force: bool,
+
+    /// Require the input stream to end with a `done` command.
+    #[clap(long)]
+    pub done: bool,
+
+    /// Maximum blob size considered for deltification (`<n>[k|m|g]`; validated
+    /// and accepted — Libra writes loose objects without delta chains).
+    #[clap(long = "big-file-threshold", value_name = "N")]
+    pub big_file_threshold: Option<String>,
 }
 
 pub async fn execute(args: FastImportArgs) {
@@ -106,6 +131,10 @@ pub async fn execute(args: FastImportArgs) {
 }
 
 pub async fn execute_safe(args: FastImportArgs, _output: &OutputConfig) -> CliResult<()> {
+    if let Some(raw_threshold) = args.big_file_threshold.as_deref() {
+        let _ = parse_big_file_threshold(raw_threshold)?;
+    }
+
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
 
     let max_input = configured_max_input().await?;
@@ -123,17 +152,72 @@ pub async fn execute_safe(args: FastImportArgs, _output: &OutputConfig) -> CliRe
 
     let mut importer = Importer::new(BufReader::new(reader), max_input, max_objects);
     importer.dry_run = args.dry_run;
+    importer.force = args.force;
+    importer.require_done = args.done;
     let stats = importer.run().await?;
 
-    if !args.quiet {
-        println!(
-            "fast-import: {} objects, {} ref(s) {}",
-            stats.objects,
-            stats.refs,
-            if args.dry_run { "planned" } else { "updated" }
-        );
+    let show_stats = !(args.quiet || args.no_stats);
+    if show_stats {
+        print_import_stats(&stats, args.dry_run);
+    }
+    if stats.had_non_ff_rejection {
+        return Err(CliError::silent_exit(1));
     }
     Ok(())
+}
+
+fn parse_big_file_threshold(raw: &str) -> CliResult<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::command_usage(
+            "--big-file-threshold: argument must be a non-negative integer",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    let (digits, mult): (&str, u64) = match trimmed.as_bytes().last() {
+        Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 1024),
+        Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 1024 * 1024),
+        Some(b'g' | b'G') => (&trimmed[..trimmed.len() - 1], 1024 * 1024 * 1024),
+        _ => (trimmed, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CliError::command_usage(format!(
+            "--big-file-threshold: invalid value '{raw}' (expected <n>[k|m|g])"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    let base = digits.parse::<u64>().map_err(|_| {
+        CliError::command_usage(format!("--big-file-threshold: value '{raw}' overflows u64"))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+    base.checked_mul(mult).ok_or_else(|| {
+        CliError::command_usage(format!("--big-file-threshold: value '{raw}' overflows u64"))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })
+}
+
+fn print_import_stats(stats: &ImportStats, dry_run: bool) {
+    let total_objects = stats
+        .blobs
+        .saturating_add(stats.trees)
+        .saturating_add(stats.commits)
+        .saturating_add(stats.tags);
+    eprintln!("fast-import statistics:");
+    eprintln!("---------------------------------------------------------------------");
+    eprintln!("Total objects:   {:12}", total_objects);
+    eprintln!("      blobs  :   {:12}", stats.blobs);
+    eprintln!("      trees  :   {:12}", stats.trees);
+    eprintln!("      commits:   {:12}", stats.commits);
+    eprintln!("      tags   :   {:12}", stats.tags);
+    eprintln!("Total branches:  {:12}", stats.branches);
+    eprintln!("      marks:     {:12}", stats.marks);
+    eprintln!(
+        "fast-import: {} objects, {} ref(s) {}",
+        stats.objects,
+        stats.refs,
+        if dry_run { "planned" } else { "updated" }
+    );
+    eprintln!("---------------------------------------------------------------------");
 }
 
 /// Read `fastimport.maxInputSize` (bytes), falling back to 1 GiB.
@@ -168,7 +252,14 @@ async fn configured_max_input() -> CliResult<u64> {
 
 struct ImportStats {
     objects: u64,
+    blobs: u64,
+    trees: u64,
+    commits: u64,
+    tags: u64,
+    branches: u64,
+    marks: u64,
     refs: u64,
+    had_non_ff_rejection: bool,
 }
 
 /// Streaming importer over a single fast-import stream.
@@ -177,10 +268,16 @@ struct Importer<R: BufRead> {
     bytes_read: u64,
     max_input: u64,
     objects: u64,
+    blobs: u64,
+    trees: u64,
+    commits: u64,
+    tags: u64,
     max_objects: u64,
     hash_hex_len: usize,
     /// `:N` mark → object id.
     marks: HashMap<u32, ObjectHash>,
+    /// Distinct non-notes refs touched during this import (for `Total branches`).
+    branches_touched: HashSet<String>,
     /// In-stream tip per non-notes ref (ADR-I1050-02). Persists across
     /// `checkpoint` flushes and is cleared or overwritten by `reset`.
     branch_tips: HashMap<String, ObjectHash>,
@@ -196,6 +293,15 @@ struct Importer<R: BufRead> {
     pending_line: Option<Vec<u8>>,
     /// `--dry-run`: parse and report without updating refs.
     dry_run: bool,
+    /// `--force` / `feature force`: allow non-fast-forward branch updates.
+    force: bool,
+    /// `--done` / `feature done`: require terminating `done` directive.
+    require_done: bool,
+    /// Whether any data-producing directive (`blob`/`commit`/`tag`/`reset`) has
+    /// been processed; `feature done`/`feature force` after this point fails.
+    seen_data_command: bool,
+    /// Whether any branch update was skipped as non-fast-forward.
+    had_non_ff_rejection: bool,
 }
 
 impl<R: BufRead> Importer<R> {
@@ -205,9 +311,14 @@ impl<R: BufRead> Importer<R> {
             bytes_read: 0,
             max_input,
             objects: 0,
+            blobs: 0,
+            trees: 0,
+            commits: 0,
+            tags: 0,
             max_objects,
             hash_hex_len: git_internal::hash::get_hash_kind().hex_len(),
             marks: HashMap::new(),
+            branches_touched: HashSet::new(),
             branch_tips: HashMap::new(),
             pending_refs: HashMap::new(),
             pending_notes: HashMap::new(),
@@ -215,6 +326,10 @@ impl<R: BufRead> Importer<R> {
             refs_written: 0,
             pending_line: None,
             dry_run: false,
+            force: false,
+            require_done: false,
+            seen_data_command: false,
+            had_non_ff_rejection: false,
         }
     }
 
@@ -229,32 +344,75 @@ impl<R: BufRead> Importer<R> {
                 .to_string();
             let (cmd, rest) = split_first(&text);
             match cmd {
-                "blob" => self.cmd_blob()?,
-                "commit" => self.cmd_commit(rest).await?,
-                "tag" => self.cmd_tag(rest).await?,
-                "reset" => self.cmd_reset(rest).await?,
+                "blob" => {
+                    self.seen_data_command = true;
+                    self.cmd_blob()?;
+                }
+                "commit" => {
+                    self.seen_data_command = true;
+                    self.cmd_commit(rest).await?;
+                }
+                "tag" => {
+                    self.seen_data_command = true;
+                    self.cmd_tag(rest).await?;
+                }
+                "reset" => {
+                    self.seen_data_command = true;
+                    self.cmd_reset(rest).await?;
+                }
                 "checkpoint" => self.flush_refs().await?,
                 "done" => {
                     self.flush_refs().await?;
                     return Ok(self.stats());
                 }
+                "feature" => self.cmd_feature(rest)?,
                 // Lenient preamble / no-ops.
-                "feature" | "option" => {}
-                "progress" => eprintln!("{text}"),
+                "option" => {}
+                "progress" => println!("{text}"),
                 other => {
                     return Err(self.fatal(&format!("unsupported fast-import command '{other}'")));
                 }
             }
+        }
+        if self.require_done {
+            return Err(self.fatal("stream ends early"));
         }
         // Clean EOF (the stream ended on a command boundary) commits the rest.
         self.flush_refs().await?;
         Ok(self.stats())
     }
 
+    fn cmd_feature(&mut self, rest: &str) -> CliResult<()> {
+        let feature = rest.trim();
+        match feature {
+            "done" => {
+                if self.seen_data_command {
+                    return Err(self.fatal("got feature command 'done' after data command"));
+                }
+                self.require_done = true;
+            }
+            "force" => {
+                if self.seen_data_command {
+                    return Err(self.fatal("got feature command 'force' after data command"));
+                }
+                self.force = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn stats(&self) -> ImportStats {
         ImportStats {
             objects: self.objects,
+            blobs: self.blobs,
+            trees: self.trees,
+            commits: self.commits,
+            tags: self.tags,
+            branches: self.branches_touched.len() as u64,
+            marks: self.marks.len() as u64,
             refs: self.refs_written,
+            had_non_ff_rejection: self.had_non_ff_rejection,
         }
     }
 
@@ -267,6 +425,7 @@ impl<R: BufRead> Importer<R> {
         let data = self.read_data_line()?;
         let blob = git_internal::internal::object::blob::Blob::from_content_bytes(data);
         self.save(&blob, blob.id)?;
+        self.blobs = self.blobs.saturating_add(1);
         if let Some(mark) = mark {
             self.set_mark(mark, blob.id)?;
         }
@@ -424,6 +583,7 @@ impl<R: BufRead> Importer<R> {
                 .map(|(path, (mode, id))| (PathBuf::from(path), mode, id)),
         )
         .map_err(|error| self.fatal(&format!("failed to write tree: {error}")))?;
+        self.trees = self.trees.saturating_add(1);
 
         let message = message_string(&message).map_err(|message| self.fatal(&message))?;
         let mut commit = Commit {
@@ -439,10 +599,12 @@ impl<R: BufRead> Importer<R> {
             .map_err(|error| self.fatal(&format!("failed to serialize commit: {error}")))?;
         commit.id = ObjectHash::from_type_and_data(ObjectType::Commit, &commit_data);
         self.save(&commit, commit.id)?;
+        self.commits = self.commits.saturating_add(1);
         if let Some(mark) = mark {
             self.set_mark(mark, commit.id)?;
         }
         if !is_notes_ref {
+            self.branches_touched.insert(refname.clone());
             self.branch_tips.insert(refname.clone(), commit.id);
             self.pending_refs.insert(refname, Some(commit.id));
         }
@@ -469,6 +631,7 @@ impl<R: BufRead> Importer<R> {
             let data = self.read_data_line()?;
             let blob = git_internal::internal::object::blob::Blob::from_content_bytes(data);
             self.save(&blob, blob.id)?;
+            self.blobs = self.blobs.saturating_add(1);
             blob.id
         } else {
             self.resolve_dataref(dataref)?
@@ -565,6 +728,7 @@ impl<R: BufRead> Importer<R> {
             let data = self.read_data_line()?;
             let blob = git_internal::internal::object::blob::Blob::from_content_bytes(data);
             self.save(&blob, blob.id)?;
+            self.blobs = self.blobs.saturating_add(1);
             Some(blob.id)
         } else if is_zero_object_id(dataref, self.hash_hex_len) {
             None
@@ -691,6 +855,7 @@ impl<R: BufRead> Importer<R> {
             .map_err(|error| self.fatal(&format!("failed to serialize tag: {error}")))?;
         tag.id = ObjectHash::from_type_and_data(ObjectType::Tag, &tag_data);
         self.save(&tag, tag.id)?;
+        self.tags = self.tags.saturating_add(1);
         if let Some(mark) = mark {
             self.set_mark(mark, tag.id)?;
         }
@@ -751,6 +916,7 @@ impl<R: BufRead> Importer<R> {
             } else {
                 self.branch_tips.remove(&refname);
             }
+            self.branches_touched.insert(refname.clone());
             self.pending_refs.insert(refname, target);
         }
         Ok(())
@@ -767,7 +933,7 @@ impl<R: BufRead> Importer<R> {
         {
             return Ok(());
         }
-        let pending_refs = self.pending_refs.clone();
+        let mut pending_refs = self.pending_refs.clone();
         let pending_notes = self.pending_notes.clone();
         let pending_note_replacements = self.pending_note_replacements.clone();
         let storage = util::objects_storage()?;
@@ -813,6 +979,56 @@ impl<R: BufRead> Importer<R> {
                     "cannot import into branch '{branch}': it is checked out at worktree '{other}'"
                 )));
             }
+        }
+        // ADR-LG-13 (`--force` / `feature force`): refuse non-fast-forward
+        // updates to existing branches unless forced, warning to stderr and
+        // skipping only the rejected branch while still applying other refs.
+        if !self.force {
+            let mut branch_names: Vec<String> = pending_refs
+                .keys()
+                .filter(|r| r.starts_with("refs/heads/"))
+                .cloned()
+                .collect();
+            branch_names.sort();
+            let mut rejected = Vec::new();
+            for refname in branch_names {
+                let Some(Some(new_oid)) = pending_refs.get(&refname).copied() else {
+                    continue;
+                };
+                let Some(branch) = refname.strip_prefix("refs/heads/") else {
+                    continue;
+                };
+                let existing = Branch::find_branch_result(branch, None)
+                    .await
+                    .map_err(|error| {
+                        self.fatal(&format!(
+                            "failed to inspect existing branch '{branch}': {error}"
+                        ))
+                    })?;
+                if let Some(existing_branch) = existing
+                    && existing_branch.commit != new_oid
+                    && !is_commit_ancestor(existing_branch.commit, new_oid)?
+                {
+                    eprintln!(
+                        "warning: not updating {refname} (new tip {new_oid} does not contain {})",
+                        existing_branch.commit
+                    );
+                    self.had_non_ff_rejection = true;
+                    rejected.push(refname);
+                }
+            }
+            for refname in rejected {
+                pending_refs.remove(&refname);
+            }
+        }
+        if pending_refs.is_empty()
+            && pending_notes.is_empty()
+            && pending_note_replacements.is_empty()
+        {
+            self.pending_refs.clear();
+            self.pending_notes.clear();
+            self.pending_note_replacements.clear();
+            return Ok(());
         }
         if self.dry_run {
             self.refs_written += pending_refs.len() as u64 + pending_notes.len() as u64;
@@ -1324,6 +1540,36 @@ fn is_zero_object_id(spec: &str, hash_hex_len: usize) -> bool {
     spec.len() == hash_hex_len && spec.bytes().all(|byte| byte == b'0')
 }
 
+/// Return `true` if `ancestor` is reachable from `descendant` by following
+/// commit parent links (including `ancestor == descendant`).
+fn is_commit_ancestor(ancestor: ObjectHash, descendant: ObjectHash) -> CliResult<bool> {
+    if ancestor == descendant {
+        return Ok(true);
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(descendant);
+    queue.push_back(descendant);
+    while let Some(current) = queue.pop_front() {
+        let commit = load_object::<Commit>(&current).map_err(|error| {
+            CliError::fatal(format!(
+                "fast-import: cannot read commit {current} while checking ancestry: {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        for parent in commit.parent_commit_ids {
+            if parent == ancestor {
+                return Ok(true);
+            }
+            if visited.insert(parent) {
+                queue.push_back(parent);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Narrow `from <commit-ish>^0` gate (ADR-I1050-01): returns `Some(prefix)`
 /// only when `spec` ends with `^0` and `prefix` is either a full repository-width
 /// hex object ID or a valid `refs/` name containing no revision operators
@@ -1650,5 +1896,45 @@ mod tests {
             narrow_from_peel("0123456789abcdef0123456789abcdef01234567^0", 40),
             Some("0123456789abcdef0123456789abcdef01234567")
         );
+    }
+
+    #[test]
+    fn big_file_threshold_parses_suffixes_and_rejects_invalid() {
+        assert_eq!(parse_big_file_threshold("0").unwrap(), 0);
+        assert_eq!(parse_big_file_threshold("1024").unwrap(), 1024);
+        assert_eq!(parse_big_file_threshold("1k").unwrap(), 1024);
+        assert_eq!(parse_big_file_threshold("2M").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_big_file_threshold("1g").unwrap(), 1024 * 1024 * 1024);
+        assert!(parse_big_file_threshold("").is_err());
+        assert!(parse_big_file_threshold("abc").is_err());
+        assert!(parse_big_file_threshold("-1").is_err());
+        assert!(parse_big_file_threshold("1t").is_err());
+        assert!(parse_big_file_threshold("k").is_err());
+    }
+
+    #[test]
+    fn stats_and_quiet_flags_last_wins() {
+        let default_args = FastImportArgs::try_parse_from(["fast-import"]).unwrap();
+        assert!(!(default_args.quiet || default_args.no_stats));
+
+        let stats_then_quiet =
+            FastImportArgs::try_parse_from(["fast-import", "--stats", "--quiet"]).unwrap();
+        assert!(stats_then_quiet.quiet);
+        assert!(!stats_then_quiet.stats);
+
+        let quiet_then_stats =
+            FastImportArgs::try_parse_from(["fast-import", "--quiet", "--stats"]).unwrap();
+        assert!(!quiet_then_stats.quiet);
+        assert!(quiet_then_stats.stats);
+
+        let no_stats_then_stats =
+            FastImportArgs::try_parse_from(["fast-import", "--no-stats", "--stats"]).unwrap();
+        assert!(!no_stats_then_stats.no_stats);
+        assert!(no_stats_then_stats.stats);
+
+        let stats_then_no_stats =
+            FastImportArgs::try_parse_from(["fast-import", "--stats", "--no-stats"]).unwrap();
+        assert!(stats_then_no_stats.no_stats);
+        assert!(!stats_then_no_stats.stats);
     }
 }

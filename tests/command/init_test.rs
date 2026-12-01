@@ -1304,16 +1304,43 @@ fn test_init_template_self_reference_guard() {
     );
 }
 
-/// IN-02 (M-REINIT R1/R2/R3/R7): a different `--object-format` on reinit is a
-/// 128 repo-state failure with the Git wording, zero side effects; same format
-/// and bare reinit stay a top-up.
+/// IN-02 (M-REINIT R1/R2/R3/R6/R7): a different `--object-format` on reinit is
+/// a 128 repo-state failure (`LBR-REPO-003`) with the Git wording and zero side
+/// effects; invalid `--object-format` exits 129; same format and bare reinit
+/// stay a top-up.
 #[test]
 fn test_init_reinit_object_format_mismatch_matrix() {
+    fn snapshot_dir_entries(root: &Path) -> Vec<String> {
+        let mut entries = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                entries.push(rel);
+                if entry.file_type().unwrap().is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+        entries.sort();
+        entries
+    }
+
     let root = tempdir().unwrap();
     let sha1 = root.path().join("sha1");
     super::init_repo_via_cli(&sha1);
+    let before_entries = snapshot_dir_entries(&sha1);
 
-    let out = run_libra_command(&["init", "--object-format=sha256"], &sha1);
+    // R1: sha1 repo + --object-format=sha256 -> 128 LBR-REPO-003, dir listing unchanged.
+    // Invoke from parent directory so the CLI's repo-wide operation-v2 pre-command
+    // snapshotter does not snapshot the target repo before `init` runs.
+    let out = run_libra_command(&["init", "--object-format=sha256", "sha1"], root.path());
     assert_eq!(out.status.code(), Some(128));
     let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
     assert_eq!(report.error_code, "LBR-REPO-003");
@@ -1322,16 +1349,31 @@ fn test_init_reinit_object_format_mismatch_matrix() {
             .message
             .contains("attempt to reinitialize repository with different hash")
     );
+    assert_eq!(
+        snapshot_dir_entries(&sha1),
+        before_entries,
+        "format-mismatch reinit must not mutate target directory layout"
+    );
     let stored = run_libra_command(&["config", "--local", "--get", "core.objectformat"], &sha1);
     assert_eq!(String::from_utf8_lossy(&stored.stdout).trim(), "sha1");
 
+    // R2: sha256 repo + --object-format=sha1 -> 128 LBR-REPO-003, dir listing unchanged.
     let sha256 = root.path().join("sha256");
     assert_cli_success(
         &run_libra_command(&["init", "--object-format=sha256"], &sha256),
         "sha256 init",
     );
-    let out = run_libra_command(&["init", "--object-format=sha1"], &sha256);
+    let sha256_before = snapshot_dir_entries(&sha256);
+    let out = run_libra_command(&["init", "--object-format=sha1", "sha256"], root.path());
     assert_eq!(out.status.code(), Some(128));
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-003");
+    assert!(
+        report
+            .message
+            .contains("attempt to reinitialize repository with different hash")
+    );
+    assert_eq!(snapshot_dir_entries(&sha256), sha256_before);
 
     // R3: same format and no-arg reinit succeed.
     assert_cli_success(
@@ -1340,11 +1382,100 @@ fn test_init_reinit_object_format_mismatch_matrix() {
     );
     assert_cli_success(&run_libra_command(&["init"], &sha1), "no-arg reinit");
 
+    // R6: invalid --object-format=sha999 on reinit exits 129.
+    let out = run_libra_command(&["init", "--object-format=sha999"], &sha1);
+    assert_eq!(out.status.code(), Some(129));
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-002");
+
     // R7: JSON envelope carries the stable code.
     let out = run_libra_command(&["--json", "init", "--object-format=sha256"], &sha1);
     assert_eq!(out.status.code(), Some(128));
     let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
     assert_eq!(report.error_code, "LBR-REPO-003");
+}
+
+/// IN-02 (M-REINIT R5): the reinit format-comparison SQLite connection uses
+/// `mode=ro` and cannot mutate the database; on SQLite repositories a read-only
+/// `libra.db` still fails closed with `LBR-REPO-003` on format mismatch without
+/// touching the database bytes.
+#[tokio::test]
+async fn test_init_reinit_compare_uses_sqlite_mode_ro() {
+    use sea_orm::{ConnectionTrait, Statement};
+
+    let root = tempdir().unwrap();
+    let probe_db = root.path().join("probe.db");
+    let url = libra::internal::db::sqlite_readonly_url(probe_db.to_str().unwrap());
+    assert!(
+        url.starts_with("sqlite://") && url.contains("mode=ro"),
+        "expected SQLite URL with mode=ro, got: {url}"
+    );
+
+    // Create a real SQLite repository database and open it via the read-only
+    // reinit comparison helper.
+    let created = libra::internal::db::create_database(probe_db.to_str().unwrap())
+        .await
+        .expect("create SQLite probe db");
+    let _ = created.close().await;
+
+    let ro_conn = libra::internal::db::open_database_readonly_without_migrations(&probe_db)
+        .await
+        .expect("open SQLite probe db with mode=ro");
+    let backend = ro_conn.get_database_backend();
+    let query_res = ro_conn
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT count(*) FROM sqlite_master".to_string(),
+        ))
+        .await;
+    assert!(
+        query_res.is_ok(),
+        "mode=ro connection should allow read queries: {query_res:?}"
+    );
+    let write_res = ro_conn
+        .execute_raw(Statement::from_string(
+            backend,
+            "CREATE TABLE should_fail_ro (id INTEGER PRIMARY KEY)".to_string(),
+        ))
+        .await;
+    assert!(
+        write_res.is_err(),
+        "mode=ro connection must reject DDL/write statements"
+    );
+    let _ = ro_conn.close().await;
+
+    // End-to-end check on a SQLite repository: even with `libra.db` read-only
+    // (0444 on Unix), reinit format comparison succeeds in reading stored
+    // `core.objectformat` via `mode=ro` and fails closed with `LBR-REPO-003`.
+    let repo = root.path().join("repo");
+    super::init_repo_via_cli(&repo);
+    let db_path = repo.join(".libra").join("libra.db");
+    if db_path.exists() {
+        let before_bytes = fs::read(&db_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_mode = fs::metadata(&db_path).unwrap().permissions().mode();
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
+            let out = run_libra_command(&["init", "--object-format=sha256", "repo"], root.path());
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(orig_mode)).unwrap();
+            assert_eq!(out.status.code(), Some(128));
+            let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+            assert_eq!(report.error_code, "LBR-REPO-003");
+        }
+        #[cfg(not(unix))]
+        {
+            let out = run_libra_command(&["init", "--object-format=sha256", "repo"], root.path());
+            assert_eq!(out.status.code(), Some(128));
+            let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+            assert_eq!(report.error_code, "LBR-REPO-003");
+        }
+        assert_eq!(
+            fs::read(&db_path).unwrap(),
+            before_bytes,
+            "SQLite libra.db bytes must be unchanged after rejected reinit"
+        );
+    }
 }
 
 /// IN-02 (M-REINIT R4): an unknown stored `core.objectformat` is a 128

@@ -7,7 +7,7 @@
 ## 概要
 
 ```sh
-libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--format=<format>] [--sort=<key>] [--count=<n>] [--points-at=<object>] [--shell | --perl | --python | --tcl] [<pattern>...]
+libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--format=<format>] [--sort=<key>] [--count=<n>] [--points-at=<object>] [--start-after=<marker>] [--shell | --perl | --python | --tcl] [<pattern>...]
 ```
 
 ## 说明
@@ -89,6 +89,7 @@ libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--format=<format>] [-
 | `--merged=<commit>` / `--no-merged=<commit>` | 保留（或排除）tip 可从 `<commit>` 到达的 refs（已经 merge 进它）。 |
 | `--shell` / `--perl` / `--python` / `--tcl` | 将每个插值字段 quote 为对应语言的字符串字面量，使输出可被 `eval`/source。互斥。 |
 | `--exclude=<pattern>` | 不列出匹配 `<pattern>` 的 refs（可重复；应用在位置 include patterns 之后）。 |
+| `--start-after=<marker>` | 按完整 ref 名词典字节序严格大于 `<marker>` 处继续枚举（分页游标；可与 `--exclude`、`--count`、`--json`、`--machine` 组合）。与位置 `<pattern>...`（`fatal: cannot use --start-after with patterns`，退出 128）及 `--sort`（`fatal: cannot use --start-after with custom sort options`，退出 128）互斥。 |
 | `<pattern>...` | 保留 full name 匹配、包含或以 pattern 结尾的 refs。 |
 
 ## 示例

@@ -26,6 +26,7 @@ The command performs the following checks:
 - **Index integrity**: Validates index file structure and cross-references entries with object storage
 - **Reachability analysis**: Detects dangling and unreachable objects via BFS from refs, reflogs, and index
 - **Broken-link connectivity**: Confirms that each commit's tree and parents, and each tree entry, exist. Missing targets print Git-style `broken link from <type> <oid>` / `to <type> <oid>` plus `missing <type> <oid>` and fail the run. Commits listed in `.libra/shallow` are treated as roots: their parents are not demanded. A corrupt `.libra/shallow` file fails closed (`LBR-REPO-002`). Objects marked intentionally absent (obliteration tombstones) are reported as `intentionally absent` and do not fail the run or appear in `broken_links`. `--heal` runs before this walk. `--json` adds `broken_links` and `missing_objects` arrays.
+- **Multi-pack-index integrity**: Under `--full` (the default), fsck verifies an existing multi-pack-index (`objects/pack/multi-pack-index`), checking structural length/truncation, trailing checksum, strictly ascending OID order and fanout alignment, and every object's pack reference and offset against the paired pack `.idx` and `.pack` files.
 
 ## Options
 

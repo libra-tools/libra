@@ -46,8 +46,9 @@ configuration, `HEAD`, refs, objects, vault, and repository id are otherwise unt
 Opening the database can still apply schema migrations; preserving data does not
 mean preserving the old database schema.
 `--initial-branch` that differs from the existing HEAD is ignored (with a warning).
-A different `--object-format` is refused with `LBR-CLI-002` before any layout or
-database side effect. `--from-git-repository` is rejected on an already-initialized
+A different `--object-format` fails closed with `LBR-REPO-003` (exit 128) before any layout or
+database side effect (on SQLite, the comparison opens the repository database read-only with
+`mode=ro` and no schema migrations). `--from-git-repository` is rejected on an already-initialized
 repository.
 
 Initializing a repository whose storage root is the Libra home itself (`$LIBRA_HOME`,
@@ -153,8 +154,10 @@ libra init --object-format blake3
 Convert (`--from-git-repository`) is SHA-1 Git → SHA-1 Libra only. Passing
 `--object-format sha256` or `blake3` with Convert, or converting a SHA-256 Git
 source, fails closed with `LBR-CLI-002` before any target write. Re-running
-`init` on an existing repository refuses a different `--object-format` the same
-way; create a new repository instead.
+`init` on an existing repository with a different `--object-format` fails closed
+with `LBR-REPO-003` (exit 128) before any layout or database side effect (via a
+read-only `mode=ro`, no-migration comparison connection on SQLite); create a new
+repository instead.
 
 ### `--from-git-repository <PATH>`
 
@@ -487,6 +490,7 @@ Every `InitError` variant maps to an explicit `StableErrorCode`.
 | Unreadable local/global default config | `LBR-IO-001` | 128 | pass `--initial-branch <name>` to bypass the lookup, or repair the config database named in the error (`libra config --global` cannot repair a repository's local database) |
 | Storage root is the Libra home (`~/.libra`) | `LBR-CLI-002` | 129 | "choose a project subdirectory, e.g. `libra init <project>`" |
 | `--from-git-repository` on an ordinary already-initialized repo | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
+| Re-initializing with a different `--object-format` | `LBR-REPO-003` | 128 | "create a new repository with `libra init --object-format <format>` instead" |
 | `--from-git-repository` while another Git conversion is in progress | `LBR-CONFLICT-002` | 128 | "let the running conversion finish, or terminate it and retry" |
 | `--from-git-repository` retry refused (corrupt/unknown marker, symlink storage root, unverifiable owner, or source mismatch) | `LBR-REPO-003` | 128 | manual recovery command (`mv <storage> <storage>.incomplete-<ts>`) |
 | Conversion rollback cleanup failed (warning appended) | (primary code) | 128 | warning with failed paths + manual recovery command; `CONVERSION_IN_PROGRESS` preserved |

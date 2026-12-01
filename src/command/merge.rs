@@ -11397,6 +11397,23 @@ mod driver {
             result,
             BuiltinMergeOutcome::Clean(b"top\nours\ntheirs\nbottom\n".to_vec())
         );
+
+        // M554-02: union without trailing LF inserts a separator newline
+        // between ours and theirs without adding a trailing LF after theirs.
+        let no_eof_lf = merge_bytes_with_refined_driver(
+            BuiltinMergeDriver::Union,
+            b"line1\nline2\nline3",
+            b"line1\nline2\nline3x",
+            b"line1\nline2\nline3y",
+            None,
+            ConflictStyle::Merge,
+            0,
+        )
+        .expect("union driver without trailing LF");
+        assert_eq!(
+            no_eof_lf,
+            BuiltinMergeOutcome::Clean(b"line1\nline2\nline3x\nline3y".to_vec())
+        );
     }
 
     #[test]

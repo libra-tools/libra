@@ -1417,6 +1417,7 @@ fn restore_index_tracked(
                 Some(entry) => {
                     !index.verify_hash(path_str, 0, &target.hash)
                         || entry.mode != target.index_mode()
+                        || entry.flags.intent_to_add
                         || materialized_worktree
                 }
             };
@@ -1469,15 +1470,19 @@ fn restore_index_tracked(
                 return Err(pathspec_not_matched(path));
             }
         } else if let Some(target) = target_map.get(path) {
-            let mode_matches = index
-                .get(path_str, 0)
+            let existing = index.get(path_str, 0);
+            let mode_matches = existing
                 .map(|entry| entry.mode == target.index_mode())
                 .unwrap_or(false);
-            let index_changed = !index.verify_hash(path_str, 0, &target.hash) || !mode_matches;
+            let was_intent_to_add = existing
+                .map(|entry| entry.flags.intent_to_add)
+                .unwrap_or(false);
+            let index_changed =
+                !index.verify_hash(path_str, 0, &target.hash) || !mode_matches || was_intent_to_add;
             if index_changed
                 || (materialized_worktree && !matches!(target.mode, Some(TreeItemMode::Commit)))
             {
-                crate::utils::index_ext::update_preserving_flags(
+                crate::utils::index_ext::update_preserving(
                     &mut index,
                     if let Some(entry) = verified_entries.remove(path) {
                         entry
@@ -1488,6 +1493,7 @@ fn restore_index_tracked(
                             restore_target_index_size(*target, size_cache.as_mut())?,
                         )
                     },
+                    crate::utils::index_ext::FlagPreservation::ExceptIntentToAdd,
                 );
                 // Refreshing internal stat data is not a user-visible restore.
                 if index_changed {

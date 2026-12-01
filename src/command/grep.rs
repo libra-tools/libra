@@ -322,9 +322,14 @@ pub struct GrepArgs {
     #[clap(short = 'z', long = "null")]
     null: bool,
 
-    /// Stop after NUM matching lines per file.
-    #[clap(short = 'm', long = "max-count", value_name = "NUM")]
-    max_count: Option<usize>,
+    /// Stop after NUM matching lines per file. A negative value means no limit.
+    #[clap(
+        short = 'm',
+        long = "max-count",
+        value_name = "NUM",
+        allow_negative_numbers = true
+    )]
+    max_count: Option<i64>,
 
     /// For each pathspec, descend at most DEPTH levels of directories below it
     /// (0 = only files directly in the pathspec, with no pathspec = top-level
@@ -1587,23 +1592,7 @@ async fn run_grep(
             continue;
         }
 
-        let mut file_matches = search_in_content(&content, &matcher, Some(&expression), args)?;
-        // `-m`/`--max-count`: keep only the first NUM real matches per file
-        // (any trailing context up to the next match comes along).
-        if let Some(max) = args.max_count {
-            let mut seen = 0usize;
-            let mut truncated = Vec::with_capacity(file_matches.len());
-            for entry in file_matches {
-                if !entry.3 {
-                    if seen >= max {
-                        break;
-                    }
-                    seen += 1;
-                }
-                truncated.push(entry);
-            }
-            file_matches = truncated;
-        }
+        let file_matches = search_in_content(&content, &matcher, Some(&expression), args)?;
         let all_patterns_match = if !args.all_match {
             true
         } else {
@@ -2930,6 +2919,14 @@ fn search_in_content(
             match_indices.push(idx);
         }
         evals.push(eval);
+    }
+
+    // `-m`/`--max-count`: keep at most NUM selected matches per file.
+    // Negative values mean unlimited; matches past the limit are no longer
+    // selected, so if they fall within the trailing context of the final
+    // selected match they are emitted as context lines (`-`), matching Git.
+    if let Some(max) = args.max_count.and_then(|m| usize::try_from(m).ok()) {
+        match_indices.truncate(max);
     }
 
     let byte_off_of = |idx: usize| -> usize {

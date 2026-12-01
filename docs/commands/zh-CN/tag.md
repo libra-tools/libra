@@ -7,7 +7,7 @@
 ```
 libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f]
 libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]] [<pattern>...]
-libra tag -v <name>
+libra tag -v [<name>...]
 libra tag -d [<name>...]
 ```
 
@@ -46,7 +46,7 @@ libra tag -d [<name>...]
 | | `--sort` | `<key>` | 按键排序列表（`refname`、`-refname`、`creatordate`、`-creatordate`——`creatordate` 以对象哈希序近似）。优先于 `tag.sort` 配置默认（严格 local → global → system 级联；无效配置值以 `LBR-CLI-002`、local/global 配置库不可读以 `LBR-IO-001`，均在任何列表输出前 fail-closed——例外：schema 比二进制新的全局配置库会在一次性警告后被跳过（见 `LBR-CONFIG-001`）；重复配置值只应用胜出 scope 的最后一个——Git 会叠成多键排序）。标志与配置都未设置时按 `refname` 升序列出（Git 默认）。配置的 `tag.sort` 不会把创建标签变成列表操作 |
 | `-s` | `--sign` | | 用 vault PGP 密钥为附注标签签名（需要 `-m`；不与 Git GPG 互操作）。 |
 | | `--no-sign` | | 不签名标签，撤销先前的 `-s`/`--sign`（命令行最后出现者生效）。标签默认不签名，故单独使用时为 no-op。 |
-| `-v` | `--verify` | | 验证具名附注标签的 vault PGP 签名（**退出码：0＝良好、1＝不良**）。 |
+| `-v` | `--verify` | `[<name>...]` | 验证零个或多个具名附注标签的 vault PGP 签名（零个名字时成功且无输出；按命令行顺序逐个验证，良好签名输出 `Good signature for tag '<name>'`，失败按 `error:` 行报告并在任一失败时退出 1）。 |
 
 ### 标志示例
 
@@ -184,7 +184,7 @@ libra tag --json v1.0                 # 面向代理的结构化 JSON 输出
 }
 ```
 
-`action=list` 返回 `tags` 数组；`action=delete` 始终返回 `tags` 数组（零个名字时为 `[]`），并在恰好删除一个标签时作为兼容窗口继续保留顶层 `name` 和 `hash` 字段。对于格式异常标签引用的恢复性删除，当存储目标缺失时，`hash` 可以为 `null`。
+`action=list` 返回 `tags` 数组；`action=delete` 始终返回 `tags` 数组（零个名字时为 `[]`），并在恰好删除一个标签时作为兼容窗口继续保留顶层 `name` 和 `hash` 字段。`action=verify` 同样始终返回 `tags` 数组（`{ "name", "good": true }`，零个名字时为 `[]`），并在恰好验证一个标签时作为兼容窗口保留顶层 `name` 与 `good` 字段。对于格式异常标签引用的恢复性删除，当存储目标缺失时，`hash` 可以为 `null`。
 
 ## 设计理由
 
@@ -200,7 +200,7 @@ Git 的 `--sign` 用 GPG 生成嵌入标签对象的内联 PGP 签名。Libra **
 
 ### --verify
 
-`-v`/`--verify` 验证具名附注标签的 PGP 签名，而非逐标签 GPG 检查。验证使用本仓库曾配置过的公钥允许列表（活动、生成、历史），避免了 Git 中 `git tag -v` 因签名者公钥不在本地 keyring 而令人困惑地失败的情况。
+`-v`/`--verify` 接受零个或多个标签名，按命令行顺序逐个验证其 vault PGP 签名且不写入任何仓库状态。零个名字时以 0 退出且无输出；每个验证通过的标签在 stdout 打印 `Good signature for tag '<name>'`；若任一标签验证失败（缺失 `error: tag '<name>' not found.`、非附注 `error: tag '<name>' is not an annotated tag`、未签名 `error: tag '<name>' is not signed` 或坏签名 `error: tag '<name>' has a bad signature`），仍会继续验证后续名字，按顺序把每条 `error:` 行输出到 stderr，在结构化错误中附带 `details.verified` 与 `details.failed`，并以退出码 1 结束。验证使用本仓库曾配置过的公钥允许列表（活动、生成、历史），避免了 Git 中 `git tag -v` 因签名者公钥不在本地 keyring 而令人困惑地失败的情况。
 
 吊销与过期按**签名自身的创建时刻**判定：密钥仍有效时签出的标签继续可验证；而在密钥被吊销或过期之后签出的签名会被拒绝。
 
@@ -223,7 +223,7 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | 删除 | `git tag -d <name>` | `libra tag -d <name>` | `jj tag delete <name>` |
 | 强制覆盖 | `git tag -f <name>` | `libra tag -f <name>` | `jj tag create <name>`（总是覆盖） |
 | 签名标签 | `git tag -s <name>` | `libra tag -s -m "msg" <name>`（vault PGP；`--no-sign` 撤销） | N/A |
-| 验证标签 | `git tag -v <name>` | `libra tag -v <name>`（vault PGP） | N/A |
+| 验证标签 | `git tag -v [<name>...]` | `libra tag -v [<name>...]`（vault PGP） | N/A |
 | 结构化输出 | 无 | `--json` / `--machine` | `--template` |
 
 ## 错误处理
@@ -234,7 +234,7 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | HEAD 没有可打标签的提交 | `LBR-REPO-003` | "create a commit first before tagging HEAD." |
 | `<commit>` 无法解析（名字不存在、短 id 有歧义，或完整 id 对应的对象不存在）："Failed to resolve '<commit>' as a valid ref." | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits."（退出码 129；Git 退出 128——名字不存在时文案相同，短 id 歧义时先列出候选再给同一行，完整 id 对应的对象不存在时则在之后以 `cannot update ref … nonexistent object` 或 `bad object type.` 失败） |
 | `<commit>` 解析到 tree 或 blob："cannot tag '<commit>': it resolves to a tree object, not a commit"（或 `blob`） | `LBR-CLI-003` | "only a commit, or a tag that peels to a commit, can be tagged"（退出码 129） |
-| `<commit>` 与 `-v` 同用："the <commit> argument '<x>' is only valid when creating a tag" | `LBR-CLI-002` | "list, delete and verify take a single tag name or pattern."（退出码 129，在打开仓库之前检查） |
+| 验证失败（`error: tag '<name>' not found.`、`error: tag '<name>' is not an annotated tag`、`error: tag '<name>' is not signed` 或 `error: tag '<name>' has a bad signature`） | `LBR-CLI-003`（缺失/非附注/未签名）或 `LBR-CONFLICT-002`（坏签名） | --（退出码 1；按顺序继续验证其余名字并在 `details.verified` / `details.failed` 中汇总） |
 | 创建模式超过两个位置参数（`libra tag a b c`）："too many arguments" | `LBR-CLI-002` | --（`fatal: too many arguments`，退出码 129；Git 退出码 128） |
 | `<commit>` 经由未诞生的 HEAD（`HEAD`、`@`、`HEAD~1`）："Cannot create tag: HEAD does not point to a commit" | `LBR-REPO-003` | "create a commit first before tagging HEAD."（退出码 128，与 Git 相同） |
 | `<commit>` 无法读取："failed to resolve '<commit>': the object store could not be read" | `LBR-IO-001` | "check that the repository is readable and retry."（退出码 128） |

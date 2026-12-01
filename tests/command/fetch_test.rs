@@ -6642,3 +6642,525 @@ fn push_issue1048_ext_failing_program_exit_128() {
         String::from_utf8_lossy(&ls.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #530 CLN-01: `fetch` accepts `refs/tags/*` destination refspecs
+// ---------------------------------------------------------------------------
+
+fn cln01_git(cwd: &Path, home: &Path, args: &[&str]) -> std::process::Output {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@e")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@e")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .output()
+        .expect("run git for CLN-01 fixture");
+    assert!(
+        out.status.success(),
+        "git {:?} failed in {}: stdout={} stderr={}",
+        args,
+        cwd.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn cln01_git_stdout(cwd: &Path, home: &Path, args: &[&str]) -> String {
+    String::from_utf8_lossy(&cln01_git(cwd, home, args).stdout)
+        .trim()
+        .to_string()
+}
+
+/// Build GC-CLN-08 fixture FX-T in `<root>/src` and clone `--no-tags` into `<root>/w`.
+fn cln01_setup_fx_t(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let home = root.join("git-home");
+    fs::create_dir_all(&home).expect("create git home");
+    let src = root.join("src");
+    cln01_git(root, &home, &["init", "-q", "-b", "main", "src"]);
+    fs::write(src.join("file"), "one\n").expect("write one");
+    cln01_git(&src, &home, &["add", "file"]);
+    cln01_git(&src, &home, &["commit", "-qm", "one"]);
+    fs::write(src.join("file"), "two\n").expect("write two");
+    cln01_git(&src, &home, &["commit", "-qam", "two"]);
+    cln01_git(&src, &home, &["tag", "two"]);
+    cln01_git(&src, &home, &["tag", "-a", "atag", "-m", "annotated"]);
+    fs::write(src.join("file"), "three\n").expect("write three");
+    cln01_git(&src, &home, &["commit", "-qam", "three"]);
+    cln01_git(&src, &home, &["checkout", "-qb", "side"]);
+    fs::write(src.join("file"), "four\n").expect("write four");
+    cln01_git(&src, &home, &["commit", "-qam", "four"]);
+    cln01_git(&src, &home, &["checkout", "-q", "main"]);
+    cln01_git(&src, &home, &["tag", "five"]);
+
+    let w = root.join("w");
+    let src_url = format!("file://{}", src.display());
+    assert_cli_success(
+        &run_libra_command(&["clone", "--no-tags", &src_url, "w"], root),
+        "clone --no-tags FX-T",
+    );
+    (src, w, home)
+}
+
+/// Apply GC-CLN-08 upstream mutation FX-T' on `src`.
+fn cln01_mutate_fx_t_prime(src: &Path, home: &Path) {
+    fs::write(src.join("file"), "six\n").expect("write six");
+    cln01_git(src, home, &["commit", "-qam", "six"]);
+    cln01_git(src, home, &["tag", "-f", "two"]);
+    cln01_git(src, home, &["tag", "t6"]);
+    cln01_git(src, home, &["checkout", "-q", "--orphan", "orph"]);
+    cln01_git(src, home, &["rm", "-qrf", "."]);
+    fs::write(src.join("x"), "x\n").expect("write x");
+    cln01_git(src, home, &["add", "x"]);
+    cln01_git(src, home, &["commit", "-qm", "orph"]);
+    cln01_git(src, home, &["tag", "torph"]);
+    cln01_git(src, home, &["checkout", "-q", "main"]);
+}
+
+fn cln01_configure_refspecs(w: &Path, refspecs: &[&str]) {
+    for (idx, spec) in refspecs.iter().enumerate() {
+        let out = if idx == 0 {
+            run_libra_command(&["config", "set", "remote.origin.fetch", spec], w)
+        } else {
+            run_libra_command(&["config", "set", "--add", "remote.origin.fetch", spec], w)
+        };
+        assert_cli_success(&out, &format!("configure remote.origin.fetch {spec}"));
+    }
+}
+
+type Cln01RefSnapshot = (Vec<u8>, Option<Vec<u8>>, Vec<(String, Vec<u8>)>);
+
+/// Capture ref snapshot per GC-CLN-05 Type C / Type E `__fs`:
+/// `show-ref --head`, `.libra/FETCH_HEAD` existence & bytes, and `reflog show <ref>` for every ref.
+fn cln01_ref_snapshot(w: &Path) -> Cln01RefSnapshot {
+    let show_ref = run_libra_command(&["show-ref", "--head"], w);
+    assert_cli_success(&show_ref, "show-ref --head");
+    let fetch_head_path = w.join(".libra").join("FETCH_HEAD");
+    let fetch_head = fs::read(&fetch_head_path).ok();
+    let mut reflogs = Vec::new();
+    for line in String::from_utf8_lossy(&show_ref.stdout).lines() {
+        if let Some((_, refname)) = line.split_once(' ') {
+            let reflog = run_libra_command(&["reflog", "show", refname], w);
+            reflogs.push((refname.to_string(), reflog.stdout));
+        }
+    }
+    (show_ref.stdout, fetch_head, reflogs)
+}
+
+fn cln01_parse_last_error_json(stderr: &[u8]) -> serde_json::Value {
+    let values: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(stderr)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|err| {
+            panic!(
+                "expected valid JSON value sequence on stderr ({err}): {}",
+                String::from_utf8_lossy(stderr)
+            )
+        });
+    values
+        .into_iter()
+        .rev()
+        .find(|v| v.get("ok") == Some(&serde_json::Value::Bool(false)))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected JSON error object with ok=false on stderr: {}",
+                String::from_utf8_lossy(stderr)
+            )
+        })
+}
+
+fn cln01_setup_clobber_fixture(root: &Path) -> PathBuf {
+    let (src, w, home) = cln01_setup_fx_t(root);
+    cln01_configure_refspecs(&w, &["refs/tags/two:refs/tags/two"]);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "initial clobber fetch");
+    cln01_mutate_fx_t_prime(&src, &home);
+    w
+}
+
+fn cln01_setup_heads_to_tag_fixture(root: &Path) -> PathBuf {
+    let (_src, w, _home) = cln01_setup_fx_t(root);
+    cln01_configure_refspecs(&w, &["+refs/heads/main:refs/tags/x"]);
+    w
+}
+
+macro_rules! cln01_refusal_gates {
+    (
+        msg_fn = $msg_fn:ident,
+        code_fn = $code_fn:ident,
+        exit_fn = $exit_fn:ident,
+        stdout_fn = $stdout_fn:ident,
+        fs_fn = $fs_fn:ident,
+        json_fn = $json_fn:ident,
+        machine_fn = $machine_fn:ident,
+        hint_fn = $hint_fn:ident;
+        setup = $setup:expr,
+        argv = $argv:expr,
+        prefix = $prefix:expr,
+        msg = $msg:expr,
+        code = $code:expr,
+        category = $category:expr,
+        severity = $severity:expr,
+        exit_code = $exit_code:expr,
+        hint = $hint:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let root = tempdir().expect("tempdir");
+            let w = ($setup)(root.path());
+            let out = run_libra_command($argv, &w);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr
+                .lines()
+                .find(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
+                .unwrap_or("");
+            assert_eq!(first, format!("{}: {}", $prefix, $msg), "stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let root = tempdir().expect("tempdir");
+            let w = ($setup)(root.path());
+            let out = run_libra_command($argv, &w);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().collect();
+            let msg_idx = lines
+                .iter()
+                .position(|l| l.starts_with("fatal: ") || l.starts_with("error: "))
+                .expect("expected error/fatal line in stderr");
+            assert_eq!(
+                lines.get(msg_idx + 1).copied(),
+                Some(format!("Error-Code: {}", $code).as_str()),
+                "stderr={stderr}"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let root = tempdir().expect("tempdir");
+            let w = ($setup)(root.path());
+            let out = run_libra_command($argv, &w);
+            assert_eq!(
+                out.status.code(),
+                Some($exit_code),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let root = tempdir().expect("tempdir");
+            let w = ($setup)(root.path());
+            let out = run_libra_command($argv, &w);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $fs_fn() {
+            let root = tempdir().expect("tempdir");
+            let w = ($setup)(root.path());
+            let before = cln01_ref_snapshot(&w);
+            let _out = run_libra_command($argv, &w);
+            let after = cln01_ref_snapshot(&w);
+            assert_eq!(after, before, "ref snapshot must remain unchanged");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let root = tempdir().expect("tempdir");
+            let w = ($setup)(root.path());
+            let mut argv = vec!["--json"];
+            argv.extend_from_slice($argv);
+            let out = run_libra_command(&argv, &w);
+            let actual = cln01_parse_last_error_json(&out.stderr);
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $category,
+                "exit_code": $exit_code,
+                "severity": $severity,
+                "message": $msg,
+                "hints": [$hint],
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_fn() {
+            let root = tempdir().expect("tempdir");
+            let w = ($setup)(root.path());
+            let mut argv = vec!["--machine"];
+            argv.extend_from_slice($argv);
+            let out = run_libra_command(&argv, &w);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let last_line = stderr
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .expect("non-empty machine stderr line");
+            let actual: serde_json::Value =
+                serde_json::from_str(last_line).expect("parse machine last line JSON");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $category,
+                "exit_code": $exit_code,
+                "severity": $severity,
+                "message": $msg,
+                "hints": [$hint],
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $hint_fn() {
+            let root = tempdir().expect("tempdir");
+            let w = ($setup)(root.path());
+            let out = run_libra_command($argv, &w);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected_hint = format!("Hint: {}", $hint);
+            let matching: Vec<&str> = stderr
+                .lines()
+                .filter(|l| *l == expected_hint)
+                .collect();
+            assert_eq!(matching.len(), 1, "expected exact hint line in stderr={stderr}");
+        }
+    };
+}
+
+cln01_refusal_gates!(
+    msg_fn = cln01_clobber__msg,
+    code_fn = cln01_clobber__code,
+    exit_fn = cln01_clobber__exit,
+    stdout_fn = cln01_clobber__stdout,
+    fs_fn = cln01_clobber__fs,
+    json_fn = cln01_clobber__json,
+    machine_fn = cln01_clobber__machine,
+    hint_fn = cln01_clobber__hint;
+    setup = cln01_setup_clobber_fixture,
+    argv = &["fetch"],
+    prefix = "fatal",
+    msg = "fetch destination update rejected: would clobber existing tag 'refs/tags/two' (requires '+' in the refspec or --force)",
+    code = "LBR-CONFLICT-002",
+    category = "conflict",
+    severity = "fatal",
+    exit_code = 128,
+    hint = "adjust the destination refspec or use --force for an intentional non-fast-forward update"
+);
+
+cln01_refusal_gates!(
+    msg_fn = cln01_heads_to_tag__msg,
+    code_fn = cln01_heads_to_tag__code,
+    exit_fn = cln01_heads_to_tag__exit,
+    stdout_fn = cln01_heads_to_tag__stdout,
+    fs_fn = cln01_heads_to_tag__fs,
+    json_fn = cln01_heads_to_tag__json,
+    machine_fn = cln01_heads_to_tag__machine,
+    hint_fn = cln01_heads_to_tag__hint;
+    setup = cln01_setup_heads_to_tag_fixture,
+    argv = &["fetch"],
+    prefix = "error",
+    msg = "invalid fetch refspec '+refs/heads/main:refs/tags/x': a refs/tags/* destination requires a refs/tags/* source",
+    code = "LBR-CLI-002",
+    category = "cli",
+    severity = "error",
+    exit_code = 129,
+    hint = "use '<src>:<dst>' with full refs, for example 'refs/heads/main:refs/remotes/origin/main'"
+);
+
+#[test]
+fn cln01_forced_tag_updates() {
+    let root = tempdir().expect("tempdir");
+    let (src, w, home) = cln01_setup_fx_t(root.path());
+    cln01_configure_refspecs(&w, &["+refs/tags/two:refs/tags/two"]);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "first fetch");
+    cln01_mutate_fx_t_prime(&src, &home);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "second fetch");
+    let expected = cln01_git_stdout(&src, &home, &["rev-parse", "refs/tags/two"]);
+    assert_eq!(rev_parse_ok(&w, "refs/tags/two"), Some(expected));
+}
+
+#[test]
+fn cln01_no_tags_keeps_mapped_only() {
+    let root = tempdir().expect("tempdir");
+    let (src, w, home) = cln01_setup_fx_t(root.path());
+    cln01_configure_refspecs(&w, &["+refs/tags/two:refs/tags/two"]);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "first fetch");
+    cln01_mutate_fx_t_prime(&src, &home);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "second fetch");
+    let listed = run_libra_command(&["for-each-ref", "--format=%(refname)", "refs/tags"], &w);
+    assert_cli_success(&listed, "for-each-ref refs/tags");
+    assert_eq!(String::from_utf8_lossy(&listed.stdout), "refs/tags/two\n");
+}
+
+#[test]
+fn cln01_autofollow_reaches_new_history() {
+    let root = tempdir().expect("tempdir");
+    let (src, w, home) = cln01_setup_fx_t(root.path());
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "remote.origin.tagOpt"], &w),
+        "unset tagOpt",
+    );
+    cln01_configure_refspecs(&w, &["+refs/tags/two:refs/tags/two"]);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "first fetch");
+    cln01_mutate_fx_t_prime(&src, &home);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "second fetch");
+    let out = run_libra_command(&["rev-parse", "refs/tags/t6"], &w);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn cln01_autofollow_skips_unrelated() {
+    let root = tempdir().expect("tempdir");
+    let (src, w, home) = cln01_setup_fx_t(root.path());
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "remote.origin.tagOpt"], &w),
+        "unset tagOpt",
+    );
+    cln01_configure_refspecs(&w, &["+refs/tags/two:refs/tags/two"]);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "first fetch");
+    cln01_mutate_fx_t_prime(&src, &home);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "second fetch");
+    let out = run_libra_command(&["rev-parse", "refs/tags/torph"], &w);
+    assert!(
+        !out.status.success(),
+        "unrelated tag torph must not be followed"
+    );
+}
+
+#[test]
+fn cln01_wildcard_tags() {
+    let root = tempdir().expect("tempdir");
+    let (src, w, home) = cln01_setup_fx_t(root.path());
+    cln01_configure_refspecs(&w, &["+refs/tags/*:refs/tags/*"]);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "first fetch");
+    cln01_mutate_fx_t_prime(&src, &home);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "second fetch");
+    let actual_out = run_libra_command(&["for-each-ref", "--format=%(refname)", "refs/tags"], &w);
+    assert_cli_success(&actual_out, "libra for-each-ref refs/tags");
+    let actual: std::collections::BTreeSet<String> = String::from_utf8_lossy(&actual_out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let expected_raw = cln01_git_stdout(
+        &src,
+        &home,
+        &["for-each-ref", "--format=%(refname)", "refs/tags"],
+    );
+    let expected: std::collections::BTreeSet<String> =
+        expected_raw.lines().map(str::to_string).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn cln01_unforced_creates_new_tag() {
+    let root = tempdir().expect("tempdir");
+    let (src, w, home) = cln01_setup_fx_t(root.path());
+    cln01_configure_refspecs(&w, &["refs/tags/two:refs/tags/two"]);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "unforced initial fetch");
+    let expected = cln01_git_stdout(&src, &home, &["rev-parse", "refs/tags/two"]);
+    assert_eq!(rev_parse_ok(&w, "refs/tags/two"), Some(expected));
+}
+
+#[test]
+fn cln01_unforced_unchanged_noop() {
+    let root = tempdir().expect("tempdir");
+    let (_src, w, _home) = cln01_setup_fx_t(root.path());
+    cln01_configure_refspecs(&w, &["refs/tags/two:refs/tags/two"]);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "first fetch");
+    let second = run_libra_command(&["fetch"], &w);
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "unchanged tag fetch must exit 0; stderr={}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+}
+
+#[test]
+fn cln01_force_flag_overrides() {
+    let root = tempdir().expect("tempdir");
+    let (src, w, home) = cln01_setup_fx_t(root.path());
+    cln01_configure_refspecs(&w, &["refs/tags/two:refs/tags/two"]);
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "first fetch");
+    cln01_mutate_fx_t_prime(&src, &home);
+    assert_cli_success(
+        &run_libra_command(&["fetch", "--force"], &w),
+        "fetch --force overrides clobber",
+    );
+    let expected = cln01_git_stdout(&src, &home, &["rev-parse", "refs/tags/two"]);
+    assert_eq!(rev_parse_ok(&w, "refs/tags/two"), Some(expected));
+}
+
+#[test]
+fn cln01_clobber_keeps_other_branch() {
+    let root = tempdir().expect("tempdir");
+    let (src, w, home) = cln01_setup_fx_t(root.path());
+    cln01_configure_refspecs(
+        &w,
+        &[
+            "+refs/heads/main:refs/remotes/origin/main",
+            "refs/tags/two:refs/tags/two",
+        ],
+    );
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "first fetch");
+    let main_before = cln01_git_stdout(&src, &home, &["rev-parse", "refs/heads/main"]);
+    cln01_mutate_fx_t_prime(&src, &home);
+    let out = run_libra_command(&["fetch"], &w);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "clobber fetch must exit 128; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        rev_parse_ok(&w, "refs/remotes/origin/main"),
+        Some(main_before)
+    );
+}
+
+#[test]
+fn cln01_clobber_keeps_reflog() {
+    let root = tempdir().expect("tempdir");
+    let (src, w, home) = cln01_setup_fx_t(root.path());
+    cln01_configure_refspecs(
+        &w,
+        &[
+            "+refs/heads/main:refs/remotes/origin/main",
+            "refs/tags/two:refs/tags/two",
+        ],
+    );
+    assert_cli_success(&run_libra_command(&["fetch"], &w), "first fetch");
+    let reflog_before = run_libra_command(&["reflog", "show", "refs/remotes/origin/main"], &w);
+    assert_cli_success(&reflog_before, "reflog before");
+    cln01_mutate_fx_t_prime(&src, &home);
+    let out = run_libra_command(&["fetch"], &w);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "clobber fetch must exit 128; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reflog_after = run_libra_command(&["reflog", "show", "refs/remotes/origin/main"], &w);
+    assert_cli_success(&reflog_after, "reflog after");
+    assert_eq!(reflog_after.stdout, reflog_before.stdout);
+}

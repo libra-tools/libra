@@ -18,8 +18,8 @@ libra restore --ignore-unmerged [--source <tree-ish>] <pathspec>...
 
 对于新工作流，请直接使用 `libra restore`。`libra checkout -- <path>` 和 `libra checkout <tree-ish> -- <path>` 仅作为此路径恢复行为的 Git 兼容别名被接受。
 
-`--staged` 恢复会移除 intent-to-add 条目（`libra add -N`），而不是保留空 blob
-占位；工作树文件回到未跟踪状态，与 Git 一致。
+`--staged` 恢复在来源中缺失该路径时会移除 intent-to-add 条目（`libra add -N`），而不是保留空 blob
+占位，工作树文件回到未跟踪状态，与 Git 一致；若路径存在于 HEAD 中，则 restore --staged clears the intent-to-add bit when the blob comes from HEAD（包括与 HEAD 共享同一个空 blob 的空文件）。
 
 仅使用 `--staged` 时，写入的 index 条目以源 blob 解码后的长度作为 size，包括以 pack
 delta 形式存储的 blob（重建 delta 链所需的保守内存开销不会写入 index）。其 stat 字段

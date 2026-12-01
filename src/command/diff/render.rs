@@ -252,7 +252,7 @@ pub(super) fn render_diff_output(
     // when --quiet is set (quiet only suppresses stdout, not file writes).
     // `-z` NUL-terminates each record; `--name-status` then separates the
     // status and path with a NUL instead of a tab.
-    let rendered = if args.raw && !args.plumbing_raw_with_patch {
+    let rendered = if args.raw && !(args.plumbing_raw_with_patch || args.patch_with_raw) {
         format_diff_raw(result, args.null, args.plumbing_raw)
     } else if args.name_only {
         join_diff_records(result.files.iter().map(|file| file.path.clone()), args.null)
@@ -277,7 +277,9 @@ pub(super) fn render_diff_output(
         )
     } else if args.numstat {
         format_numstat_output(result, args.null)
-    } else if (args.stat || args.compact_summary) && !args.plumbing_stat_with_patch {
+    } else if (args.stat || args.compact_summary)
+        && !(args.plumbing_stat_with_patch || args.patch_with_stat)
+    {
         format_diff_stat_output_with_compact(result, args.compact_summary)
     } else if args.shortstat {
         format_diff_shortstat_output(result)
@@ -302,31 +304,41 @@ pub(super) fn render_diff_output(
         format_unified_diff(result)
     };
 
-    // Git's `diff -p --raw` prints the raw records, a blank line, then the
-    // patch; `--patch-with-stat` prints the diffstat, a blank line, then the
-    // patch. Plumbing wrappers request the same combinations through the
-    // shared renderer.
-    let rendered = if args.raw && args.plumbing_raw_with_patch {
-        let raw = format_diff_raw(result, args.null, args.plumbing_raw);
-        if raw.is_empty() {
-            rendered
-        } else if rendered.is_empty() {
-            raw
+    // Git's `diff -p --raw` / `--patch-with-raw` prints the raw records, a blank
+    // line, then the patch; `--patch-with-stat` prints the diffstat, a blank
+    // line, then the patch. Plumbing wrappers request the same combinations
+    // through the shared renderer.
+    let rendered =
+        if (args.raw && args.plumbing_raw_with_patch) || (args.patch_with_raw && !args.no_patch) {
+            let raw = format_diff_raw(result, args.null, args.plumbing_raw);
+            if raw.is_empty() {
+                rendered
+            } else if rendered.is_empty() {
+                // Git's `diff-files --patch-with-raw` / `-p --raw` keeps the separator
+                // blank line after non-empty raw records even when the patch body is
+                // empty (e.g., stat-dirty worktree entries; P-DFF-09).
+                if args.plumbing_raw_with_patch {
+                    format!("{raw}\n")
+                } else {
+                    raw
+                }
+            } else {
+                format!("{raw}\n\n{rendered}")
+            }
+        } else if (args.stat && args.plumbing_stat_with_patch)
+            || (args.patch_with_stat && !args.no_patch)
+        {
+            let stat = format_diff_stat_output_with_compact(result, args.compact_summary);
+            if stat.is_empty() {
+                rendered
+            } else if rendered.is_empty() {
+                stat
+            } else {
+                format!("{stat}\n\n{rendered}")
+            }
         } else {
-            format!("{raw}\n\n{rendered}")
-        }
-    } else if args.stat && args.plumbing_stat_with_patch {
-        let stat = format_diff_stat_output_with_compact(result, args.compact_summary);
-        if stat.is_empty() {
             rendered
-        } else if rendered.is_empty() {
-            stat
-        } else {
-            format!("{stat}\n\n{rendered}")
-        }
-    } else {
-        rendered
-    };
+        };
 
     if let Some(path) = &args.output {
         std::fs::write(path, rendered.as_bytes())
@@ -360,6 +372,8 @@ pub(super) fn render_diff_output(
         || args.shortstat
         || args.summary
         || args.raw
+        || args.patch_with_raw
+        || args.patch_with_stat
         || word_diff_active(args)
         || result.external_diff_applied
         || result.binary_patch

@@ -20,8 +20,9 @@ libra restore --pathspec-from-file <FILE> [OPTIONS]
 For new workflows, use `libra restore` directly. `libra checkout -- <path>` and `libra checkout <tree-ish> -- <path>` are accepted only as Git-compatible aliases for this path-restore behavior.
 
 A staged restore (`--staged`) removes an intent-to-add entry (`libra add -N`)
-from the index instead of leaving the empty-blob placeholder behind; the worktree
-file becomes untracked, matching Git.
+from the index instead of leaving the empty-blob placeholder behind when the
+path is absent from the source; the worktree file becomes untracked, matching
+Git. When the path exists in HEAD, restore --staged clears the intent-to-add bit when the blob comes from HEAD (including empty blobs whose OID already matches HEAD).
 
 Index entries written by a staged-only restore record the source blob's decoded
 length as their size, including blobs stored as packed deltas (the conservative

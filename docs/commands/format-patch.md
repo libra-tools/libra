@@ -83,8 +83,8 @@ body, and series metadata.
 | `--reroll-count <N>` | `-v` | Mark as version `N` (changes `[PATCH]` to `[PATCH vN]`) | none |
 | `--signoff` | `-s` | Append a `Signed-off-by` trailer to each commit message using the same Git committer identity order as bare `--from` (`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`, else `user.name`/`user.email`, else `EMAIL` unless `user.useConfigOnly=true`; `GIT_AUTHOR_*` ignored; no system auto-detection) | false |
 | `--no-signoff` | | Disable signoff, overriding `format.signOff` | false |
-| `--notes[=<REF>]` | | Append each commit's notes after the `---` line, before the diffstat (repeatable; duplicate refs are emitted once in first-appearance order). Bare `--notes` uses the default ref (`refs/notes/commits`); `--notes=<ref>` reads `<ref>`. Rendered as `Notes:` (default ref) or `Notes (<ref>):`, each line indented four spaces; commits without a note are emitted unchanged. Follows command-line order with `--no-notes` | off |
-| `--no-notes` | | Do not append commit notes; clears all previously accumulated `--notes` refs in command-line order (last of `--notes`/`--no-notes` wins) | off |
+| `--notes[=<REF>]` | | Append each commit's notes after the `---` line, before the diffstat (repeatable; duplicate refs are emitted once in first-appearance order). Bare `--notes` uses the default ref (`refs/notes/commits`); `--notes=<ref>` reads `<ref>`. Rendered as `Notes:` (default ref) or `Notes (<ref>):`, each line indented four spaces; commits without a note are emitted unchanged. Follows command-line order with `--no-notes`; `format.notes` supplies cascaded config defaults (`true`/`false`/`<ref>`, evaluated in cascade order where `false` or empty clears prior values) | off |
+| `--no-notes` | | Do not append commit notes; clears all previously accumulated `format.notes` and `--notes` refs in order (last of `--notes`/`--no-notes` wins) | off |
 | `--attach` | | Emit each patch as a `multipart/mixed` MIME message: the log message + diffstat in a `text/plain` part, the diff in a `text/x-patch` part with `Content-Disposition: attachment`. Mutually exclusive with `--inline` | off |
 | `--no-attach` | | Do not create a multipart message; overrides `format.attach` and `--attach`/`--inline` | off |
 | `--inline[=<BOUNDARY>]` | | Like `--attach`, but the patch part uses `Content-Disposition: inline`; an optional boundary works the same way | off |
@@ -110,11 +110,14 @@ body, and series metadata.
 ## Configuration
 
 When the corresponding CLI option is absent, `format.subjectPrefix`,
-`format.signOff`, `format.outputDirectory`, and `format.suffix` are read through
-the strict local → global → system config cascade. CLI values win, including
-`--no-signoff`; `--stdout` and `--output` do not consult `format.outputDirectory`. Invalid
-Git booleans and config read failures are reported instead of silently using a
-fallback.
+`format.signOff`, `format.outputDirectory`, `format.suffix`, and `format.notes`
+are read through the strict local → global → system config cascade. CLI values
+win, including `--no-signoff` and `--no-notes`; `--stdout` and `--output` do
+not consult `format.outputDirectory`. For `format.notes`, multi-value entries
+are evaluated in cascade order: Git boolean truthy values enable the default
+notes ref, falsy or empty values clear previously accumulated refs, and any
+other value appends that notes ref in appearance order. Invalid Git booleans
+and config read failures are reported instead of silently using a fallback.
 
 ## Examples
 

@@ -22,6 +22,7 @@ libra fsck [OPTIONS] [OBJECT]
 - **索引完整性**：验证索引文件结构，并用对象存储交叉检查条目
 - **可达性分析**：从 refs、reflogs 和 index 开始通过 BFS 检测 dangling 和 unreachable 对象
 - **断链连通性**：确认每个提交的树与父提交、每个树条目都存在。缺失时按 Git 风格输出 `broken link from <type> <oid>` / `to <type> <oid>` 以及 `missing <type> <oid>`，并以非零码退出。`.libra/shallow` 中的提交视为根，不检查其父提交。损坏的 `.libra/shallow` 会 fail-closed（`LBR-REPO-002`）。带 obliteration tombstone 的缺失对象报告为 `intentionally absent`，不失败、不进入 `broken_links`。`--heal` 在该检查之前运行。`--json` 增加 `broken_links` 与 `missing_objects` 数组。
+- **Multi-pack-index 完整性**：在 `--full`（默认）下，fsck verifies an existing multi-pack-index（校验 `objects/pack/multi-pack-index` 的结构截断、末尾校验和、严格递增 OID 序与 fanout 对齐，以及每条记录相对对应 `.idx`/`.pack` 的 pack 引用与偏移量）。
 
 ## 选项
 

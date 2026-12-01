@@ -25,15 +25,28 @@ Exactly one mode flag must be specified. Git modes (`-t`, `-s`, `-p`, `-e`)
 require a positional `OBJECT` argument.
 
 Without any mode flag, the two-positional `<type> <object>` form prints the raw
-bytes of an object peeled to `<type>` (`blob`, `tree`, `commit`, or `tag`):
-annotated tags peel through their targets, and a commit peels to its tree when
-`tree` is requested (tree output is the binary tree object, not the `-p`
-listing). An impossible peel is `LBR-CLI-003`; an unknown type is
-`LBR-CLI-002`. Mode flags (`-t`/`-s`/`-p`/`-e`/`--batch*`/`--ai*`) cannot be
-combined with the two-positional form (`LBR-CLI-002`, checked before any mode
-dispatch). AI modes (`--ai`, `--ai-type`,
-`--ai-list`, `--ai-list-types`) ignore `OBJECT` and operate on the AI history
-branch.
+bytes of an object peeled to `<type>` (`blob`, `tree`, `commit`, or `tag`) without
+a trailing newline (for example `libra cat-file commit HEAD`):
+annotated tags peel through their targets (including tags pointing to blobs when
+`blob` is requested), and a commit peels to its tree when `tree` is requested
+(tree output is the binary tree object, not the `-p` listing). `<object>` is
+resolved before `<type>` is checked: an unresolvable object name fails with
+`Not a valid object name <object>` (`LBR-CLI-003`, exit 129); an unknown or
+wrong-case type fails with `invalid object type "<type>"` (`LBR-CLI-002`, exit
+128, matching Git's `die()`); and an impossible peel fails with
+`libra cat-file <object>: bad file` (`LBR-CLI-003`, exit 129). Passing 1 or 3+
+positional arguments without a mode flag fails with
+`only two arguments allowed in <type> <object> mode, not <n>` (`LBR-CLI-002`,
+exit 129). With `-t`/`-s`/`-p`/`-e`, omitting `<object>` fails with
+`<object> required with '-<c>'` and passing 2+ positionals fails with
+`too many arguments` (both `LBR-CLI-002`, exit 129). Batch modes (`--batch`,
+`--batch-check`, `--batch-command`, including `--batch-all-objects`) reject
+positional arguments before reading stdin (`batch modes take no arguments`,
+`LBR-CLI-002`, exit 129). With `--json`/`--machine`, `<type> <object>` emits
+`{"mode":"raw","object":<arg>,"object_type":<type>,"hash":<oid>,"size":<bytes>,"content_base64":<base64>}`.
+AI modes (`--ai`, `--ai-type`, `--ai-list`, `--ai-list-types`) ignore a single
+positional `OBJECT` and operate on the AI history branch (combining `--ai*` with
+two positional arguments fails with `LBR-CLI-002`).
 
 Git object modes and batch inputs use the same strict resolver as `rev-parse`:
 refs and unique OID prefixes, `@`, parent navigation, typed/recursive peel,
@@ -79,7 +92,7 @@ merges do not create it. The historical pseudo-refs (`ORIG_HEAD`,
 | `--ai-type <ID>` | | Print the AI object type for the given ID. |
 | `--ai-list <TYPE>` | | List all AI objects of the given type (e.g., `intent`, `patchset`, `event`). |
 | `--ai-list-types` | | List all AI object types present in the history branch. |
-| `<OBJECT>` | | Git object spec: hash/ref, typed peel, numeric reflog selector, or `REV:path`. Required for `-t`/`-s`/`-p`/`-e`; ignored for `--ai*` modes; batch modes read object specs from stdin instead. In the two-positional form the first value is the type and the second the object. |
+| `[<TYPE>] <OBJECT>` | | Git object spec: hash/ref, typed peel, numeric reflog selector, or `REV:path`. Required for `-t`/`-s`/`-p`/`-e` (missing reports `<object> required with '-<c>'`; extra reports `too many arguments`); rejected by batch modes (`batch modes take no arguments`); single positional ignored for `--ai*` modes. Without a mode flag, pass two arguments `<TYPE> <OBJECT>` (e.g. `libra cat-file commit HEAD`). |
 
 ### Examples
 
@@ -318,14 +331,17 @@ hard error (`LBR-CLI-003`, exit 129) that emits no envelope.
 
 | Scenario | StableErrorCode | Exit |
 |----------|-----------------|------|
-| Invalid object / revision | `LBR-CLI-003` | 129 |
-| Unsupported argument combination | `LBR-CLI-002` | 129 |
+| Invalid object / revision or impossible peel (`Not a valid object name …`, `libra cat-file <object>: bad file`) | `LBR-CLI-003` | 129 |
+| Invalid object type in `<type> <object>` (`invalid object type "<type>"`, D-type Git `die()`) | `LBR-CLI-002` | 128 |
+| Positional count / mode usage error (`only two arguments allowed in <type> <object> mode, not <n>`, `too many arguments`, `<object> required with '-<c>'`, `batch modes take no arguments`, `<object> is required for Git object modes`) | `LBR-CLI-002` | 129 |
 | Failed to read object data | `LBR-IO-001` / `LBR-REPO-002` | 128 |
 
-> Exit-code note: unresolvable object names and invalid argument combinations
-> exit `129` (`LBR-CLI-003` / `LBR-CLI-002`), intentionally different from
-> Git's `128` (ADR-PL-02). The `-e` existence probe keeps Git's exact contract:
-> present `0`, well-formed-but-absent `1` (silent), malformed name `129`.
+> Exit-code note: unresolvable object names and impossible peels (T-type) exit
+> `129` (`LBR-CLI-003`), intentionally different from Git's `128` (ADR-PL-02).
+> Git `die()` content/type rejections such as `invalid object type "<type>"`
+> (D-type) exit `128` with `LBR-CLI-002`. Usage/count rejections (U-type/C-type)
+> exit `129` with `LBR-CLI-002`. The `-e` existence probe keeps Git's exact
+> contract: present `0`, well-formed-but-absent `1` (silent), malformed name `129`.
 
 
 > `--separate-git-dir` pointer layouts are supported: when `<worktree>/.libra` is a

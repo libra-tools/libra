@@ -197,7 +197,7 @@ Phase 0 基线：SP-00；Phase 1 正确性与 stat：SP-01..03；Phase 2 核心�
 | SP-01 status 递归子树加载返回错误而非 panic | P1 | 必选正确性 | [#640](https://github.com/libra-tools/libra/issues/640) | done / complete |
 | SP-02 restore 区分 decoded size 与对象加载内存成本 | P1 | 必选正确性 | [#641](https://github.com/libra-tools/libra/issues/641) | done / complete |
 | SP-03 materialization 后安全写入真实 index stat | P1 | 本轮核心提速 | [#642](https://github.com/libra-tools/libra/issues/642) | done / complete |
-| SP-04 单次 status 复用同一 index 快照 | P2 | 可选建议项，默认未启用 | [#643](https://github.com/libra-tools/libra/issues/643) | pending / 空 |
+| SP-04 单次 status 复用同一 index 快照 | P2 | 可选建议项（已实施） | [#643](https://github.com/libra-tools/libra/issues/643) | done / locally-accepted |
 | SP-05 status 共享一次 HEAD tree 展开结果 | P2 | 本轮核心提速：第一梯队 | [#644](https://github.com/libra-tools/libra/issues/644) | done / complete |
 | SP-06 对象读取复用请求级 storage scope | P2 | 本轮核心提速：第二梯队 | [#645](https://github.com/libra-tools/libra/issues/645) | done / complete |
 | SP-07 pack index 整块 fanout 与二分查找 | P2 | 本轮核心提速：第一梯队 | [#646](https://github.com/libra-tools/libra/issues/646) | done / complete（EX-SP-07-CLOSE-CI-01；PR #937 已合并、最终 PR CI 全绿；独立发布延期） |
@@ -688,9 +688,9 @@ Phase 0 基线：SP-00；Phase 1 正确性与 stat：SP-01..03；Phase 2 核心�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** done / locally-accepted（2026-12-01 09:10:26 UTC；SQLite 默认特性与 Redb `--no-default-features --features storage-redb` 双后端定向测试全绿；`plan-status.md` 状态同步交由协调者统一维护。）
 
-**Priority / Selection:** P2；可选建议项，默认未启用
+**Priority / Selection:** P2；可选建议项（已实施）
 
 **Issue:** [#643](https://github.com/libra-tools/libra/issues/643)
 
@@ -698,24 +698,24 @@ Phase 0 基线：SP-00；Phase 1 正确性与 stat：SP-01..03；Phase 2 核心�
 
 **Out of scope:** CE_VALID 永久不在本计划范围；其它行为轴按任务总览分别承接；pack 会话缓存/marker 合并/IPC 批处理登记为 DEFER-SP-01..03，未启用。
 
-**Current evidence:** src/command/status.rs:999；src/command/status_untracked.rs:84,93,235；src/command/status/scan.rs:101（基线 380c262，开工刷新锚点）。
+**Current evidence:** `src/command/status/scan.rs`（`StatusIndexSnapshot`、`load_index_snapshot_from_path`、`load_status_index_snapshot` 复用单一快照贯穿 staged/unstaged/unmerged/rename/merge-state/porcelain-v2）；`src/command/status_untracked.rs`（`collect_status_worktree_changes_with_snapshot`、`entry_stat_differs` 与循环内单次 `stage0_entry = index.get(file_str, 0)` 复用）；`src/command/status.rs`（`changes_to_be_staged_split_with_index_mtime` 与循环内 entry 引用复用）；`tests/command/status_test.rs:5328-5536`（4 项 `status_index_snapshot_*` 回归）。
 
 **Acceptance criteria:**
 
-- [ ] 单次 status 的 staged 与 unstaged 使用同一 index 快照。
+- [x] 单次 status 的 staged 与 unstaged 使用同一 index 快照。
 
-- [ ] racy 判定使用与该 index 版本对应的 mtime，不在读盘后另取可能已替换路径的 mtime。
+- [x] racy 判定使用与该 index 版本对应的 mtime，不在读盘后另取可能已替换路径的 mtime。
 
-- [ ] 并发原子替换 index 不产生两份 index 混合的 staged/unstaged 结果。
+- [x] 并发原子替换 index 不产生两份 index 混合的 staged/unstaged 结果。
 
-- [ ] 损坏 index 仍保留既有错误行为。
+- [x] 损坏 index 仍保留既有错误行为。
 
 
 **Verification:**
 
-- [ ] `cargo test --test command_test status_test::`
+- [x] `NO_COLOR=1 cargo test -p libra --test command_test command::status_test::` — SQLite 默认特性 89/89 passed；Redb（`--no-default-features --features storage-redb`）89/89 passed（2026-12-01 09:10:26 UTC）。
 
-- [ ] `cargo test --test command_test status_test::status_index_snapshot_ -- --nocapture` — `(new)` 测试前缀；须非零命中。
+- [x] `NO_COLOR=1 cargo test -p libra --test command_test command::status_test::status_index_snapshot_ -- --nocapture` — `(new)` 4/4 非零命中全部通过（SQLite & Redb：`status_index_snapshot_single_load_across_staged_and_unstaged`、`status_index_snapshot_atomic_replace_does_not_mix_staged_and_unstaged`、`status_index_snapshot_racy_uses_loaded_version_mtime_after_atomic_swap`、`status_index_snapshot_corrupt_index_preserves_error_contract`）。
 
 
 **Full-suite trigger:** none

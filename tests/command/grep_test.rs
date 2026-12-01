@@ -5612,3 +5612,140 @@ fn grep_config_corrupt_store_propagates_read_error() {
         "expected LBR-IO-001 in stderr: {stderr}"
     );
 }
+
+const GP07_ALL_FILE_LINES: &str = concat!(
+    "file:foo mmap bar\n",
+    "file:foo_mmap bar\n",
+    "file:foo_mmap bar mmap\n",
+    "file:foo mmap bar_mmap\n",
+    "file:foo_mmap bar mmap baz\n",
+);
+
+#[test]
+fn gp07_negative_long() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--max-count", "-1", "mmap", "--", "file"], &repo);
+    assert_cli_success(&out, "gp07_negative_long");
+    assert_eq!(out.stdout, GP07_ALL_FILE_LINES.as_bytes());
+}
+
+#[test]
+fn gp07_negative_equals() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--max-count=-1", "mmap", "--", "file"], &repo);
+    assert_cli_success(&out, "gp07_negative_equals");
+    assert_eq!(out.stdout, GP07_ALL_FILE_LINES.as_bytes());
+}
+
+#[test]
+fn gp07_negative_short() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-m", "-1", "mmap", "--", "file"], &repo);
+    assert_cli_success(&out, "gp07_negative_short");
+    assert_eq!(out.stdout, GP07_ALL_FILE_LINES.as_bytes());
+}
+
+#[test]
+fn gp07_positive_limit() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--max-count", "3", "mmap", "--", "file"], &repo);
+    assert_cli_success(&out, "gp07_positive_limit");
+    assert_eq!(
+        out.stdout,
+        b"file:foo mmap bar\nfile:foo_mmap bar\nfile:foo_mmap bar mmap\n"
+    );
+}
+
+#[test]
+fn gp07_context_after_limit() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--max-count",
+            "1",
+            "--context",
+            "1",
+            "foo_mmap",
+            "--",
+            "file",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp07_context_after_limit");
+    assert_eq!(
+        out.stdout,
+        b"file-foo mmap bar\nfile:foo_mmap bar\nfile-foo_mmap bar mmap\n"
+    );
+}
+
+#[test]
+fn gp07_after_context_shows_later_matches() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "-A3", "--max-count", "1", "foo_mmap", "--", "file"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp07_after_context_shows_later_matches");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "file:foo_mmap bar\n",
+            "file-foo_mmap bar mmap\n",
+            "file-foo mmap bar_mmap\n",
+            "file-foo_mmap bar mmap baz\n",
+        )
+        .as_bytes()
+    );
+}
+
+#[test]
+fn gp07_multi_file_context() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--max-count",
+            "1",
+            "-A1",
+            "-e",
+            "o",
+            "--",
+            "hello.*",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp07_multi_file_context");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "hello.c:#include <stdio.h>\n",
+            "hello.c-\n",
+            "--\n",
+            "hello.ps1:# No-op.\n",
+            "hello.ps1-function dummy() {}\n",
+        )
+        .as_bytes()
+    );
+}
+
+#[test]
+fn gp07_zero_limit_exit() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--max-count", "0", "mmap", "--", "file"], &repo);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit code 1 for --max-count 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

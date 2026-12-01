@@ -7,7 +7,7 @@ Create, list, or delete tags.
 ```
 libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f] [-s]
 libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>] [--column[=<mode>]] [<pattern>...]
-libra tag -v <name>
+libra tag -v [<name>...]
 libra tag -d [<name>...]
 ```
 
@@ -39,7 +39,7 @@ List forms (`-l`, `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`
 | | `--points-at` | `[<object>]` | List only tags pointing at the given object (defaults to `HEAD` when omitted); implies list mode. This option may be given more than once to list tags matching any of the given objects (union). The argument itself is not peeled — naming an annotated tag matches that tag object and any nested tags pointing to it (use `<tag>^{}` to match the peeled commit), and tree or blob objects are accepted as well. Each tag matches if its ref value or any object along its tag peel chain equals one of the target objects. |
 | `-s` | `--sign` | | Sign the annotated tag with a vault PGP key (requires `-m`; not Git GPG-interoperable) |
 | | `--no-sign` | | Do not sign the tag, countermanding an earlier `-s`/`--sign` (last one on the command line wins). Tags are unsigned by default, so on its own this is a no-op. |
-| `-v` | `--verify` | `<name>` | Verify a tag's PGP signature against the repository's configured public keys (active, generated, or historical; exit 0 good, exit 1 bad) |
+| `-v` | `--verify` | `[<name>...]` | Verify zero or more tags: verifies each named tag against the repository's configured vault PGP public keys (active, generated, or historical; zero names succeeds with no output; prints `Good signature for tag '<name>'` for each valid tag; reports failures as `error:` lines and exits 1 if any tag fails) |
 | | `--contains` | `<commit>` | List only tags whose tip has `<commit>` as an ancestor. Each tag is peeled through its whole tag chain (a tag of a tag peels to the final commit); a tag whose chain ends at a tree or blob never matches. |
 | | `--no-contains` | `<commit>` | List only tags whose tip does not have `<commit>` as an ancestor. Each tag is peeled through its whole tag chain (a tag of a tag peels to the final commit); a tag whose chain ends at a tree or blob never matches. |
 | | `--merged` | `<commit>` | List only tags reachable from `<commit>`. Each tag is peeled through its whole tag chain (a tag of a tag peels to the final commit); a tag whose chain ends at a tree or blob never matches. |
@@ -189,6 +189,7 @@ Delete a tag:
 ```
 
 `action=list` returns a `tags` array; `action=delete` always returns a `tags` array of `{ "name", "hash" }` entries (empty `[]` for `libra tag -d` with zero names) and, as a compatibility window when deleting exactly one tag, also preserves the top-level `name` and `hash` fields.
+Similarly, `action=verify` always returns a `tags` array of `{ "name", "good": true }` entries (empty `[]` for `libra tag -v` with zero names) and, as a compatibility window when verifying exactly one tag, also preserves the top-level `name` and `good` fields.
 For recovery deletes of malformed tag refs, `hash` can be `null` when the stored target is missing.
 
 ## Design Rationale
@@ -207,7 +208,11 @@ rotation stay verifiable. Revocation and expiry are evaluated at the **signature
 time**: a tag signed while the key was still valid keeps verifying, while a signature made after
 the key was revoked or had expired is refused.
 
-Signing requires `-m` (clap `requires = "message"`); `-e` can then further edit that `-m` message, but `-s` does not accept `-F` or an editor-only message. `libra tag -v <name>` exits 0 for a good signature and 1 for a bad one; unsigned, non-annotated, or missing tags report a clear error.
+Signing requires `-m` (clap `requires = "message"`); `-e` can then further edit that `-m` message, but `-s` does not accept `-F` or an editor-only message.
+
+### `--verify`
+
+`libra tag -v [<name>...]` accepts zero or more tag names and verifies each named tag in command-line order without writing any repository state. Zero names succeeds with empty output; each valid tag prints `Good signature for tag '<name>'` to stdout. When one or more names fail (missing `error: tag '<name>' not found.`, non-annotated `error: tag '<name>' is not an annotated tag`, unsigned `error: tag '<name>' is not signed`, or bad signature `error: tag '<name>' has a bad signature`), verification still continues through all remaining names, prints every error line to stderr, attaches `details.verified` and `details.failed` in structured output, and exits 1.
 
 ### Why lightweight vs annotated distinction?
 
@@ -229,7 +234,7 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | Delete | `git tag -d <name>` | `libra tag -d <name>` | `jj tag delete <name>` |
 | Force overwrite | `git tag -f <name>` | `libra tag -f <name>` | `jj tag create <name>` (always overwrites) |
 | Sign tag | `git tag -s <name>` | `libra tag -s -m "msg" <name>` (vault PGP; requires `-m`, not Git GPG-interoperable) | N/A |
-| Verify tag | `git tag -v <name>` | `libra tag -v <name>` (vault PGP) | N/A |
+| Verify tag | `git tag -v [<name>...]` | `libra tag -v [<name>...]` (vault PGP) | N/A |
 | Structured output | No | `--json` / `--machine` | `--template` |
 
 ## Error Handling
@@ -240,7 +245,7 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | HEAD has no commit to tag | `LBR-REPO-003` | "create a commit first before tagging HEAD." |
 | `<commit>` cannot be resolved (unknown name, ambiguous short id, or a full id with no such object): "Failed to resolve '<commit>' as a valid ref." | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." (exit 129; Git exits 128 — with the same line for an unknown name, after listing the candidates for an ambiguous id, and later, with `cannot update ref … nonexistent object` or `bad object type.`, for a full id with no such object) |
 | `<commit>` resolves to a tree or blob: "cannot tag '<commit>': it resolves to a tree object, not a commit" (or `blob`) | `LBR-CLI-003` | "only a commit, or a tag that peels to a commit, can be tagged" (exit 129) |
-| `<commit>` combined with `-v`: "the <commit> argument '<x>' is only valid when creating a tag" | `LBR-CLI-002` | "list, delete and verify take a single tag name or pattern." (exit 129, checked before the repository is opened) |
+| Tag verification failure (`error: tag '<name>' not found.`, `error: tag '<name>' is not an annotated tag`, `error: tag '<name>' is not signed`, or `error: tag '<name>' has a bad signature`) | `LBR-CLI-003` (missing/non-annotated/unsigned) or `LBR-CONFLICT-002` (bad signature) | -- (exit 1; verifies all remaining named tags in order and reports `details.verified` and `details.failed`) |
 | More than two positional arguments in create mode (`libra tag a b c`): "too many arguments" | `LBR-CLI-002` | -- (`fatal: too many arguments`, exit 129; Git exits 128) |
 | `<commit>` goes through an unborn HEAD (`HEAD`, `@`, `HEAD~1`): "Cannot create tag: HEAD does not point to a commit" | `LBR-REPO-003` | "create a commit first before tagging HEAD." (exit 128, as in Git) |
 | `<commit>` cannot be read: "failed to resolve '<commit>': the object store could not be read" | `LBR-IO-001` | "check that the repository is readable and retry." (exit 128) |

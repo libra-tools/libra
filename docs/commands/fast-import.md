@@ -6,7 +6,7 @@ counterpart to [`fast-export`](fast-export.md).
 ## Synopsis
 
 ```text
-libra fast-import [<file>] [--input <file>] [--dry-run] [--max-count <n>] [--quiet]
+libra fast-import [<file>] [--input <file>] [--dry-run] [--max-count <n>] [--quiet] [--stats] [--no-stats] [--force] [--done] [--big-file-threshold <n>[k|m|g]]
 ```
 
 ## Description
@@ -62,21 +62,27 @@ A `checkpoint` intentionally makes the preceding batch durable.
 
 | Option | Description |
 |---|---|
-| `<file>` | Positional stream file, equivalent to `--input` (Git's `git fast-import <file>`). |
+| `<file>` | Positional stream file, equivalent to `--input` (Libra extension; Git does not accept a positional `<file>` argument). |
 | `--input <file>` | Read from a file instead of stdin. |
-| `--dry-run` | Parse and report what would be imported without updating refs (objects are still written). |
+| `--dry-run` | Parse and report what would be imported without updating refs (objects are still written; Libra extension — Git has no `--dry-run`). |
 | `--max-count <n>` | Set the top-level imported-object ceiling. |
-| `--quiet` | Suppress the final human summary. |
+| `--quiet` | Suppress the end-of-stream statistics on stderr (last of `--quiet` / `--stats` / `--no-stats` wins). |
+| `--stats` | Display end-of-stream statistics on stderr (enabled by default; overrides an earlier `--quiet` or `--no-stats`). |
+| `--no-stats` | Disable end-of-stream statistics on stderr (overrides an earlier `--stats`). |
+| `--force` | Allow non-fast-forward updates to existing branches (equivalent to `feature force`). Without `--force`, non-fast-forward branch updates emit a warning to stderr, leave those branches unchanged, apply all other refs, and exit `1`. |
+| `--done` | Require the input stream to terminate with a `done` directive (equivalent to `feature done`). Truncation or EOF before `done` fails (`128`) without publishing buffered refs. |
+| `--big-file-threshold <n>[k\|m\|g]` | Validate and accept a big-file threshold (`k`/`m`/`g` suffixes supported); Libra stores loose objects without delta chains, so this matches Git semantics. Invalid values fail with exit `129`. |
 
-The import protocol remains raw even when global JSON/machine flags are set;
-use `--quiet` when another program consumes stdout.
+`progress <text>` directives are emitted verbatim to stdout. End-of-stream statistics (`Total objects`, `blobs`, `trees`, `commits`, `tags`, `Total branches`, `marks`, and the import summary line) are written to stderr; Git's internal memory-allocator lines (`Alloc'd objects`, `pools`, `Memory total`, `pack_report`) are intentionally omitted. The import protocol remains raw even when global JSON/machine flags are set.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
-| `0` | The stream completed and its final batch was published. |
-| `128` | Malformed/unsupported input, invalid config/ref/path/object, a limit, repository, transaction, or IO failure. |
+| `0` | The stream completed and all ref updates were published. |
+| `1` | One or more branch updates were skipped as non-fast-forward (without `--force` / `feature force`); other valid refs were still updated. |
+| `128` | Malformed/unsupported input, missing `done` under `--done` / `feature done`, invalid config/ref/path/object, a limit, repository, transaction, or IO failure. |
+| `129` | Invalid CLI option value (such as an invalid `--big-file-threshold`). |
 
 ## Examples
 

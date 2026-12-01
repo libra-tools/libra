@@ -1618,3 +1618,69 @@ fn ls_remote_issue1048_fetch_denied_no_child() {
         "denied ext:: fetch must not spawn child process"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1048 I1048-10: `ext::` JSON error_code parity with human error codes
+// ---------------------------------------------------------------------------
+
+fn i1048_last_json_error_code(stderr: &[u8]) -> String {
+    let values: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(stderr)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|err| {
+            panic!(
+                "expected valid JSON error stream on stderr ({err}): {}",
+                String::from_utf8_lossy(stderr)
+            )
+        });
+    let err_obj = values
+        .iter()
+        .rev()
+        .find(|v| v.get("ok") == Some(&serde_json::Value::Bool(false)))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected JSON error envelope with ok=false on stderr, got: {}",
+                String::from_utf8_lossy(stderr)
+            )
+        });
+    err_obj["error_code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing error_code in JSON envelope: {err_obj}"))
+        .to_string()
+}
+
+#[test]
+fn ls_remote_issue1048_ls_remote_denied_json() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(
+        &["--json", "ls-remote", "ext::git %s ../pushee"],
+        repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "expected exit 129, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(i1048_last_json_error_code(&out.stderr), "LBR-CLI-003");
+}
+
+#[test]
+fn ls_remote_issue1048_fetch_denied_json() {
+    let repo = create_committed_repo_via_cli();
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "extr", "ext::git %s ../pushee"],
+            repo.path(),
+        ),
+        "remote add extr",
+    );
+    let out = run_libra_command(&["--json", "fetch", "extr"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "expected exit 129, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(i1048_last_json_error_code(&out.stderr), "LBR-CLI-003");
+}

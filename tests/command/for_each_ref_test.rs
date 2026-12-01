@@ -3024,3 +3024,297 @@ fn urm04_corrupt_remote_head_error() {
     assert_cli_success(&missing, "missing remote HEAD");
     assert!(!String::from_utf8_lossy(&missing.stdout).contains("refs/remotes/origin/HEAD"));
 }
+
+// ===========================================================================
+// Issue #553 F553-05 & F553-01: `--start-after` cursor conflicts & pagination
+// ===========================================================================
+
+fn f553_setup_cursor_repo() -> tempfile::TempDir {
+    let dir = tempdir().expect("create f553 tempdir");
+    let p = dir.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "F553 Tester"], p),
+        "config name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "f553@example.com"], p),
+        "config email",
+    );
+    fs::write(p.join("a.txt"), "hello\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit",
+    );
+    for br in [
+        "alpha",
+        "beta",
+        "dir-other",
+        "dir/a",
+        "dir/b",
+        "dir2",
+        "gamma",
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["branch", br], p),
+            &format!("branch {br}"),
+        );
+    }
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "tag v1");
+    dir
+}
+
+#[test]
+fn issue_553_cursor_conflicts() {
+    let repo = f553_setup_cursor_repo();
+    let p = repo.path();
+
+    // 1. `--start-after` with positional `<pattern>` -> exit 128, Git-aligned diagnostic, empty stdout.
+    let pat = run_libra_command(
+        &[
+            "for-each-ref",
+            "--start-after=refs/heads/alpha",
+            "refs/heads/",
+        ],
+        p,
+    );
+    assert_eq!(
+        pat.status.code(),
+        Some(128),
+        "pattern conflict must exit 128"
+    );
+    assert!(
+        pat.stdout.is_empty(),
+        "pattern conflict must emit empty stdout, got: {}",
+        String::from_utf8_lossy(&pat.stdout)
+    );
+    let pat_err = String::from_utf8_lossy(&pat.stderr);
+    assert!(
+        pat_err.contains("cannot use --start-after with patterns"),
+        "expected pattern conflict diagnostic, got: {pat_err}"
+    );
+
+    // 2. `--start-after` with `--sort` (even `--sort=refname` and `--sort=-refname`) -> exit 128,
+    // Git-aligned diagnostic, empty stdout.
+    for sort_arg in ["--sort=refname", "--sort=-refname", "--sort=committerdate"] {
+        let sorted = run_libra_command(
+            &["for-each-ref", "--start-after=refs/heads/alpha", sort_arg],
+            p,
+        );
+        assert_eq!(
+            sorted.status.code(),
+            Some(128),
+            "sort conflict ({sort_arg}) must exit 128"
+        );
+        assert!(
+            sorted.stdout.is_empty(),
+            "sort conflict ({sort_arg}) must emit empty stdout, got: {}",
+            String::from_utf8_lossy(&sorted.stdout)
+        );
+        let sort_err = String::from_utf8_lossy(&sorted.stderr);
+        assert!(
+            sort_err.contains("cannot use --start-after with custom sort options"),
+            "expected sort conflict diagnostic for {sort_arg}, got: {sort_err}"
+        );
+    }
+
+    // 3. Conflicts also fail cleanly with empty stdout under `--json` / `--machine`.
+    for mode in ["--json", "--machine"] {
+        let out = run_libra_command(
+            &[
+                mode,
+                "for-each-ref",
+                "--start-after=refs/heads/alpha",
+                "refs/heads/",
+            ],
+            p,
+        );
+        assert_eq!(out.status.code(), Some(128));
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn issue_553_cursor_matrix() {
+    let repo = f553_setup_cursor_repo();
+    let p = repo.path();
+
+    let lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("for-each-ref {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    let all_refs = lines(&["for-each-ref", "--format=%(refname)"]);
+    let expected_all = vec![
+        "refs/heads/alpha",
+        "refs/heads/beta",
+        "refs/heads/dir-other",
+        "refs/heads/dir/a",
+        "refs/heads/dir/b",
+        "refs/heads/dir2",
+        "refs/heads/gamma",
+        "refs/heads/main",
+        "refs/tags/v1",
+    ];
+    assert_eq!(all_refs, expected_all);
+
+    // AC1: empty cursor returns full sorted refname list.
+    assert_eq!(
+        lines(&["for-each-ref", "--format=%(refname)", "--start-after="]),
+        expected_all
+    );
+
+    // AC2: existing marker skips itself and all earlier refs.
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/alpha"
+        ]),
+        vec![
+            "refs/heads/beta",
+            "refs/heads/dir-other",
+            "refs/heads/dir/a",
+            "refs/heads/dir/b",
+            "refs/heads/dir2",
+            "refs/heads/gamma",
+            "refs/heads/main",
+            "refs/tags/v1",
+        ]
+    );
+
+    // AC3: nonexistent partial-name marker resumes at the first ref strictly greater.
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/al"
+        ]),
+        expected_all
+    );
+
+    // AC4: directory-boundary markers (`refs/heads/dir` vs `refs/heads/dir/`):
+    // ASCII `'-'` (45) < `'/'` (47) < `'2'` (50).
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/dir"
+        ]),
+        vec![
+            "refs/heads/dir-other",
+            "refs/heads/dir/a",
+            "refs/heads/dir/b",
+            "refs/heads/dir2",
+            "refs/heads/gamma",
+            "refs/heads/main",
+            "refs/tags/v1",
+        ]
+    );
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/dir/"
+        ]),
+        vec![
+            "refs/heads/dir/a",
+            "refs/heads/dir/b",
+            "refs/heads/dir2",
+            "refs/heads/gamma",
+            "refs/heads/main",
+            "refs/tags/v1",
+        ]
+    );
+
+    // AC5: `--exclude` combined with `--start-after`.
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/alpha",
+            "--exclude=refs/heads/dir"
+        ]),
+        vec![
+            "refs/heads/beta",
+            "refs/heads/gamma",
+            "refs/heads/main",
+            "refs/tags/v1",
+        ]
+    );
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/alpha",
+            "--exclude=refs/heads/beta"
+        ]),
+        vec![
+            "refs/heads/dir-other",
+            "refs/heads/dir/a",
+            "refs/heads/dir/b",
+            "refs/heads/dir2",
+            "refs/heads/gamma",
+            "refs/heads/main",
+            "refs/tags/v1",
+        ]
+    );
+
+    // AC6: `--count` combined with `--start-after` (and `--exclude`).
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/alpha",
+            "--exclude=refs/heads/dir",
+            "--count=2"
+        ]),
+        vec!["refs/heads/beta", "refs/heads/gamma"]
+    );
+
+    // AC7: `--json` returns cursor-filtered refs.
+    let json_out = run_libra_command(
+        &["--json", "for-each-ref", "--start-after=refs/heads/gamma"],
+        p,
+    );
+    assert_cli_success(&json_out, "AC7 --json --start-after");
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse --json output");
+    let json_refs: Vec<String> = json_val["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .map(|item| item["refname"].as_str().expect("refname").to_string())
+        .collect();
+    assert_eq!(json_refs, vec!["refs/heads/main", "refs/tags/v1"]);
+
+    // AC8: `--machine` returns cursor-filtered refs.
+    let machine_out = run_libra_command(
+        &[
+            "--machine",
+            "for-each-ref",
+            "--start-after=refs/heads/gamma",
+        ],
+        p,
+    );
+    assert_cli_success(&machine_out, "AC8 --machine --start-after");
+    let machine_stdout = String::from_utf8_lossy(&machine_out.stdout);
+    let machine_line = machine_stdout
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .expect("non-empty machine output");
+    let machine_val: serde_json::Value =
+        serde_json::from_str(machine_line).expect("parse --machine NDJSON");
+    let machine_refs: Vec<String> = machine_val["data"]
+        .as_array()
+        .expect("machine data array")
+        .iter()
+        .map(|item| item["refname"].as_str().expect("refname").to_string())
+        .collect();
+    assert_eq!(machine_refs, vec!["refs/heads/main", "refs/tags/v1"]);
+}

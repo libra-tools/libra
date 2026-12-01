@@ -4180,3 +4180,198 @@ fn tc2291_worktree_add_git_compat_no_target() {
         "detached worktree HEAD must match source commit"
     );
 }
+
+/// Shared helper for I1049-03 / I1049-04 / I1049-05 pre-open rejection gates:
+/// deletes the maximum `schema_versions` row on SQLite, records the database
+/// SHA-256 before invocation, runs `argv`, and asserts exit 129, removed
+/// version still absent, unchanged DB SHA-256, no `worktrees.lock`, and none
+/// of `absent_paths` created.
+async fn assert_tc2291_rejected_before_db_open(
+    argv: &[&str],
+    absent_parent_rel_paths: &[&str],
+) -> (tempfile::TempDir, std::path::PathBuf, std::process::Output) {
+    use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+    use sha2::{Digest, Sha256};
+
+    let parent = tempdir().expect("parent tempdir");
+    let repo_dir = parent.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    init_repo_via_cli(&repo_dir);
+    configure_identity_via_cli(&repo_dir);
+    std::fs::write(repo_dir.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], &repo_dir), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo_dir),
+        "commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], &repo_dir),
+        "create branch other",
+    );
+
+    let sqlite_db = repo_dir.join(".libra").join("libra.db");
+    let removed_version: Option<i64> = if sqlite_db.exists() {
+        let url = format!("sqlite://{}?mode=rw", sqlite_db.display());
+        let conn = Database::connect(&url).await.expect("open sqlite directly");
+        let max_ver: i64 = conn
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT MAX(version) FROM schema_versions",
+            ))
+            .await
+            .expect("query max version")
+            .expect("max version row")
+            .try_get_by_index(0)
+            .expect("max version i64");
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "DELETE FROM schema_versions WHERE version = ?",
+            [max_ver.into()],
+        ))
+        .await
+        .expect("delete max version");
+        conn.close().await.expect("close sqlite");
+        Some(max_ver)
+    } else {
+        None
+    };
+
+    let db_path = if sqlite_db.exists() {
+        sqlite_db.clone()
+    } else {
+        std::fs::read_dir(repo_dir.join(".libra").join("redb"))
+            .expect("read .libra/redb")
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("git.") && n.ends_with(".redb"))
+            })
+            .expect("find git.*.redb")
+    };
+    let hash_before = Sha256::digest(std::fs::read(&db_path).expect("read db before"));
+
+    let lock_path = repo_dir.join(".libra").join("worktrees.lock");
+    let worktrees_dir = repo_dir.join(".libra").join("worktrees");
+    assert!(!lock_path.exists(), "lock must not exist before command");
+    assert!(
+        !worktrees_dir.exists(),
+        ".libra/worktrees must not exist before command"
+    );
+    for rel in absent_parent_rel_paths {
+        let target = parent.path().join(rel);
+        assert!(
+            !target.exists(),
+            "target path {} must not exist before command",
+            target.display()
+        );
+    }
+
+    let out = run_libra_command(argv, &repo_dir);
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "expected exit 129 for {argv:?}, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    if let Some(max_ver) = removed_version {
+        let url = format!("sqlite://{}?mode=ro", sqlite_db.display());
+        let conn = Database::connect(&url)
+            .await
+            .expect("reopen sqlite read-only");
+        let count: i64 = conn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT COUNT(*) FROM schema_versions WHERE version = ?",
+                [max_ver.into()],
+            ))
+            .await
+            .expect("re-query removed version")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count i64");
+        conn.close().await.expect("close sqlite");
+        assert_eq!(
+            count, 0,
+            "removed schema_versions row {max_ver} must still be absent"
+        );
+    }
+
+    let hash_after = Sha256::digest(std::fs::read(&db_path).expect("read db after"));
+    assert_eq!(
+        hash_before, hash_after,
+        "database SHA-256 must not change on rejected {argv:?}"
+    );
+    assert!(
+        !lock_path.exists(),
+        "worktrees.lock must not be created on rejected {argv:?}"
+    );
+    assert!(
+        !worktrees_dir.exists(),
+        ".libra/worktrees must not be created on rejected {argv:?}"
+    );
+    for rel in absent_parent_rel_paths {
+        let target = parent.path().join(rel);
+        assert!(
+            !target.exists(),
+            "target path {} must not exist after rejected {argv:?}",
+            target.display()
+        );
+    }
+
+    (parent, repo_dir, out)
+}
+
+#[tokio::test]
+async fn tc2291_worktree_add_git_compat_invalid_name_does_not_migrate() {
+    let (_parent, _repo_dir, _out) =
+        assert_tc2291_rejected_before_db_open(&["worktree", "add", "--git-compat", ".."], &[])
+            .await;
+    // Also verify a path whose basename is rejected by `validate_name` leaves
+    // the non-existent target path uncreated without touching the database.
+    let (_parent2, _repo_dir2, _out2) = assert_tc2291_rejected_before_db_open(
+        &["worktree", "add", "--git-compat", "../.invalid-wt"],
+        &[".invalid-wt"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tc2291_worktree_add_git_compat_path_conflict_does_not_migrate() {
+    let (_parent, _repo_dir, _out) = assert_tc2291_rejected_before_db_open(
+        &[
+            "worktree",
+            "add",
+            "--git-compat",
+            "../other-wt",
+            "--path",
+            "../elsewhere",
+        ],
+        &["other-wt", "elsewhere"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tc2291_worktree_add_git_compat_fuse_does_not_mount() {
+    let (parent, _repo_dir, _out) = assert_tc2291_rejected_before_db_open(
+        &["worktree", "add", "--git-compat", "../other-wt", "--fuse"],
+        &["other-wt"],
+    )
+    .await;
+
+    let target_dir = parent.path().join("other-wt");
+    assert!(
+        !target_dir.exists(),
+        "target path must not exist for --git-compat --fuse"
+    );
+    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+        let target_str = target_dir.to_string_lossy();
+        assert!(
+            !mounts.contains(target_str.as_ref()),
+            "no FUSE mount may exist at {target_str} in /proc/mounts"
+        );
+    }
+}

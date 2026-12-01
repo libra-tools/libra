@@ -12612,3 +12612,295 @@ fn recipient_lists_unify_like_git() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// plan-20261117-format-patch FPG-36: format.notes config values (#884)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn format_notes_config() {
+    fn extract_notes_section(patch: &str) -> String {
+        let mut after_sep = false;
+        let mut lines = Vec::new();
+        for line in patch.lines() {
+            if !after_sep {
+                if line == "---" {
+                    after_sep = true;
+                }
+                continue;
+            }
+            if (line.starts_with(' ') && line.contains(" | ")) || line.starts_with("diff --git ") {
+                break;
+            }
+            lines.push(line);
+        }
+        while lines.first().is_some_and(|l| l.is_empty()) {
+            lines.remove(0);
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    let libra_repo = tempdir().expect("libra repo");
+    let git_repo = tempdir().expect("git repo");
+    let iso = tempdir().expect("isolated config dir");
+    let global_db = iso.path().join("global.db");
+    let system_db = iso.path().join("system.db");
+    let xdg_dir = iso.path().join("xdg");
+    let git_global_cfg = iso.path().join("git-global.cfg");
+    fs::create_dir_all(&xdg_dir).expect("create xdg");
+
+    let home_str = iso.path().to_str().expect("utf8 home");
+    let xdg_str = xdg_dir.to_str().expect("utf8 xdg");
+    let global_db_str = global_db.to_str().expect("utf8 global db");
+    let system_db_str = system_db.to_str().expect("utf8 system db");
+    let git_global_str = git_global_cfg.to_str().expect("utf8 git global");
+
+    let run_libra = |args: &[&str]| {
+        run_libra_command_with_env(
+            args,
+            libra_repo.path(),
+            &[
+                ("HOME", home_str),
+                ("XDG_CONFIG_HOME", xdg_str),
+                ("LIBRA_CONFIG_GLOBAL_DB", global_db_str),
+                ("LIBRA_CONFIG_SYSTEM_DB", system_db_str),
+            ],
+        )
+    };
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(git_repo.path())
+            .env("HOME", home_str)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", git_global_str)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    assert_cli_success(&run_libra(&["init", "--vault", "false"]), "libra init");
+    assert_cli_success(&run_libra(&["config", "user.name", "Author"]), "libra name");
+    assert_cli_success(
+        &run_libra(&["config", "user.email", "author@example.com"]),
+        "libra email",
+    );
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.name", "Author"]);
+    run_git(&["config", "user.email", "author@example.com"]);
+
+    for (content, msg) in [("line0\n", "base commit"), ("line1\n", "target commit")] {
+        fs::write(libra_repo.path().join("a.txt"), content).expect("write libra file");
+        assert_cli_success(&run_libra(&["add", "a.txt"]), "libra add");
+        assert_cli_success(
+            &run_libra(&["commit", "-m", msg, "--no-verify"]),
+            "libra commit",
+        );
+
+        fs::write(git_repo.path().join("a.txt"), content).expect("write git file");
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", msg]);
+    }
+
+    // Shared fixture: default ref, note1, and note2 on HEAD.
+    assert_cli_success(
+        &run_libra(&["notes", "add", "-m", "default note", "HEAD"]),
+        "libra default note",
+    );
+    assert_cli_success(
+        &run_libra(&[
+            "notes",
+            "--ref",
+            "note1",
+            "add",
+            "-m",
+            "this is note 1",
+            "HEAD",
+        ]),
+        "libra note1",
+    );
+    assert_cli_success(
+        &run_libra(&[
+            "notes",
+            "--ref",
+            "note2",
+            "add",
+            "-m",
+            "this is note 2",
+            "HEAD",
+        ]),
+        "libra note2",
+    );
+
+    run_git(&["notes", "add", "-m", "default note"]);
+    run_git(&["notes", "--ref=note1", "add", "-m", "this is note 1"]);
+    run_git(&["notes", "--ref=note2", "add", "-m", "this is note 2"]);
+
+    let clear_format_notes = || {
+        let _ = run_libra(&["config", "--unset-all", "format.notes"]);
+        let _ = run_libra(&["config", "--global", "--unset-all", "format.notes"]);
+        let _ = Command::new("git")
+            .args(["config", "--unset-all", "format.notes"])
+            .current_dir(git_repo.path())
+            .env("HOME", home_str)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", git_global_str)
+            .output();
+        let _ = Command::new("git")
+            .args(["config", "--global", "--unset-all", "format.notes"])
+            .current_dir(git_repo.path())
+            .env("HOME", home_str)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", git_global_str)
+            .output();
+    };
+
+    let run_pair = |label: &str| -> (String, String) {
+        let l_out = run_libra(&[
+            "format-patch",
+            "-1",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ]);
+        assert_cli_success(&l_out, label);
+        assert!(
+            l_out.stderr.is_empty(),
+            "{label} unexpected stderr: {}",
+            String::from_utf8_lossy(&l_out.stderr)
+        );
+        let g_out = run_git(&[
+            "format-patch",
+            "-1",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ]);
+        (
+            String::from_utf8_lossy(&l_out.stdout).into_owned(),
+            String::from_utf8_lossy(&g_out.stdout).into_owned(),
+        )
+    };
+
+    // AC1: format.notes=true emits default ref notes matching Git golden output.
+    {
+        clear_format_notes();
+        assert_cli_success(
+            &run_libra(&["config", "set", "format.notes", "true"]),
+            "AC1 libra config",
+        );
+        run_git(&["config", "format.notes", "true"]);
+        let (l_stdout, g_stdout) = run_pair("AC1 format.notes=true");
+        let l_notes = extract_notes_section(&l_stdout);
+        let g_notes = extract_notes_section(&g_stdout);
+        assert!(
+            l_notes.contains("default note"),
+            "AC1 expected default note:\n{l_notes}"
+        );
+        assert_eq!(l_notes, g_notes, "AC1 notes section mismatch");
+    }
+
+    // AC2: isolated global format.notes=true + local format.notes=false emits no notes.
+    {
+        clear_format_notes();
+        assert_cli_success(
+            &run_libra(&["config", "--global", "set", "format.notes", "true"]),
+            "AC2 libra global config",
+        );
+        assert_cli_success(
+            &run_libra(&["config", "set", "format.notes", "false"]),
+            "AC2 libra local config",
+        );
+        run_git(&["config", "--global", "format.notes", "true"]);
+        run_git(&["config", "format.notes", "false"]);
+        let (l_stdout, g_stdout) = run_pair("AC2 global true + local false");
+        for body in ["default note", "this is note 1", "this is note 2"] {
+            assert!(
+                !l_stdout.contains(body),
+                "AC2 must not contain '{body}':\n{l_stdout}"
+            );
+            assert!(
+                !g_stdout.contains(body),
+                "AC2 git golden must not contain '{body}':\n{g_stdout}"
+            );
+        }
+    }
+
+    // AC3: format.notes=note1 emits note1 matching Git golden output.
+    {
+        clear_format_notes();
+        assert_cli_success(
+            &run_libra(&["config", "set", "format.notes", "note1"]),
+            "AC3 libra config",
+        );
+        run_git(&["config", "format.notes", "note1"]);
+        let (l_stdout, g_stdout) = run_pair("AC3 format.notes=note1");
+        let l_notes = extract_notes_section(&l_stdout);
+        let g_notes = extract_notes_section(&g_stdout);
+        assert!(
+            l_notes.contains("this is note 1"),
+            "AC3 expected note1:\n{l_notes}"
+        );
+        assert_eq!(l_notes, g_notes, "AC3 notes section mismatch");
+    }
+
+    // AC4: format.notes --add note2 then note1 preserves insertion order (note2 before note1).
+    {
+        clear_format_notes();
+        assert_cli_success(
+            &run_libra(&["config", "--add", "format.notes", "note2"]),
+            "AC4 libra add note2",
+        );
+        assert_cli_success(
+            &run_libra(&["config", "--add", "format.notes", "note1"]),
+            "AC4 libra add note1",
+        );
+        run_git(&["config", "--add", "format.notes", "note2"]);
+        run_git(&["config", "--add", "format.notes", "note1"]);
+        let (l_stdout, g_stdout) = run_pair("AC4 format.notes note2 + note1");
+        let l_notes = extract_notes_section(&l_stdout);
+        let g_notes = extract_notes_section(&g_stdout);
+        let pos2 = l_notes.find("this is note 2").expect("note2 present");
+        let pos1 = l_notes.find("this is note 1").expect("note1 present");
+        assert!(pos2 < pos1, "AC4 note2 must precede note1:\n{l_notes}");
+        assert_eq!(l_notes, g_notes, "AC4 notes section mismatch");
+    }
+
+    // AC5: format.notes --add note1, false, note2 clears prior refs and outputs only note2.
+    {
+        clear_format_notes();
+        assert_cli_success(
+            &run_libra(&["config", "--add", "format.notes", "note1"]),
+            "AC5 libra add note1",
+        );
+        assert_cli_success(
+            &run_libra(&["config", "--add", "format.notes", "false"]),
+            "AC5 libra add false",
+        );
+        assert_cli_success(
+            &run_libra(&["config", "--add", "format.notes", "note2"]),
+            "AC5 libra add note2",
+        );
+        run_git(&["config", "--add", "format.notes", "note1"]);
+        run_git(&["config", "--add", "format.notes", "false"]);
+        run_git(&["config", "--add", "format.notes", "note2"]);
+        let (l_stdout, g_stdout) = run_pair("AC5 format.notes note1 + false + note2");
+        let l_notes = extract_notes_section(&l_stdout);
+        let g_notes = extract_notes_section(&g_stdout);
+        assert!(
+            l_notes.contains("this is note 2") && !l_notes.contains("this is note 1"),
+            "AC5 expected only note2:\n{l_notes}"
+        );
+        assert_eq!(l_notes, g_notes, "AC5 notes section mismatch");
+    }
+}

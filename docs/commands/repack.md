@@ -5,7 +5,7 @@ Combine repository objects into a single pack.
 ## Synopsis
 
 ```
-libra repack [-a|--all] [-d|--delete] [-l|--local] [-q|--quiet]
+libra repack [-a|--all] [-A] [-d|--delete] [-l|--local] [-q|--quiet]
              [--window <N>] [--depth <N>]
 ```
 
@@ -20,6 +20,7 @@ goes through one well-formed encoder — the produced pack round-trips through
 By default only the reachable objects that are currently **loose** are packed;
 objects already stored in an existing pack are left where they are. `--all`
 widens the set to every reachable object, producing a single consolidated pack.
+With -d, -A loosens unreachable objects from old packs before removing those packs. Without -d, -A selects the same objects as -a. A loose-write, durability, or borrower failure keeps the old pack and index and exits non-zero. A .keep file still retains that pack.
 
 Reachability is computed from refs, reflogs and the index — exactly like
 `libra maintenance run --task gc` — so an object referenced only by a reflog is
@@ -38,6 +39,7 @@ dependency, ER-MX-03), so any accepted depth value yields a valid pack.
 | Option | Description |
 |--------|-------------|
 | `-a`, `--all` | Pack all reachable objects, including those already stored in a pack, into a single fresh pack. |
+| `-A` | Loosen unreachable objects from old packs when combined with `-d`. |
 | `-d`, `--delete` | After packing, remove the loose objects that now live in the new pack. Only files whose object id is in the new pack are removed. Combined with `-a`, old packs whose objects are ALL covered by the new pack are deleted too — never before the new pack and its index are written and made durable, and only after a final per-pack coverage re-check (any uncovered object keeps that pack). Deletion refuses while another repository borrows this object store (`LBR-CONFLICT-002`). |
 | `-l`, `--local` | Skip objects that exist only in an alternate object store (`pack-objects --local` semantics); alternate-only objects stay where they are. |
 | `-q`, `--quiet` | Suppress the informational summary. |
@@ -59,7 +61,9 @@ carries `pack` (the new pack's name), `objects_packed`, `loose_removed`,
 
 This is a focused subset of Git's `git repack`. Libra writes one new pack per
 run via its shared writer, with `--window`/`--depth` delta tuning (and
-fully-covered old packs are removed by `-a -d`); geometric repacking (`--geometric`), bitmap generation, and `.keep` handling are not implemented. See
+fully-covered old packs are removed by `-a -d`, while `-A -d` loosens
+unreachable objects before removing old packs and `.keep` packs are retained);
+geometric repacking (`--geometric`) and bitmap generation are not implemented. See
 [`COMPATIBILITY.md`](../../COMPATIBILITY.md).
 
 ## Examples

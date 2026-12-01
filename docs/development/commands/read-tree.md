@@ -8,7 +8,8 @@
 
 - 兼容级别：`partial`。
 - 已支持：`read-tree <tree-ish>`（tree id / commit / ref / tag / `HEAD`，以及 `^{tree}`/`^{commit}` 等共享 revision 语法，严格剥离到 tree），`--json`/`--machine`。
-- 已实现 `-m`/`--merge`（issues/490 SW-04）：合并进当前索引、经 `index_ext::update_preserving_flags` 保留扩展位；不带 `-m` 的重建按 Git 语义清除扩展位。未公开：`-u`（更新工作树）、`--reset`、`--prefix`、多 tree 合并（延后）。因此本命令**不可能**静默覆盖工作树文件——它只写 index。
+- 已实现 `-m`/`--merge`（issues/490 SW-04）：合并进当前索引、经 `index_ext::update_preserving_flags` 保留扩展位；不带 `-m` 的重建按 Git 语义清除扩展位。
+- 已实现单树 `--reset`（issues/543 RT-01）：仅操作索引、不写工作树；先校验 `--reset` 与 `-m` 互斥（退出码 128）及 `--index-file` 目标（相对 CWD 解析、有效符号链接目标解析、拒绝空路径/目录/缺失父目录/悬空符号链接），再以目标 tree 重建 stage-0 条目（丢弃未合并 stage 1–3 与 `intent-to-add`），并在目标 tree 仍存在的 stage-0 条目上保留原有 `skip-worktree` 位。未公开：`-u`（更新工作树）、`-n`（dry-run）、`--prefix`、多 tree 合并（延后）。因此本命令**不可能**静默覆盖工作树文件——它只写 index。
 
 ## 设计方案
 
@@ -36,7 +37,7 @@
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 兼容差异项 | `-u`/`--reset`/`--prefix`、多 tree 合并 | 延后；`-m` 已实现（SW-04）。更新工作树用 `restore`/`checkout`。 |
+| 兼容差异项 | `-u`/`-n`/`--prefix`、多 tree 合并 | 延后；`-m`（SW-04）与单树 `--reset`（RT-01）已实现。更新工作树用 `restore`/`checkout`。 |
 | 精度 | 读入条目的 blob size 置 0 | 不影响 tree round-trip；后续如需精确 stat 再补。 |
 
 ## 维护要求

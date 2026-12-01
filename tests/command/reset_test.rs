@@ -707,6 +707,7 @@ async fn test_reset_hard_io_failure_rolls_back_index_and_keeps_head() {
             pathspec_separator: false,
             pathspec_from_file: None,
             pathspec_file_nul: false,
+            refresh: false,
             no_refresh: false,
             patch: false,
             auto_advance: false,
@@ -1096,6 +1097,7 @@ async fn test_reset_soft() {
         pathspec_separator: false,
         pathspec_from_file: None,
         pathspec_file_nul: false,
+        refresh: false,
         no_refresh: false,
         patch: false,
         auto_advance: false,
@@ -1152,6 +1154,7 @@ async fn test_reset_mixed() {
         pathspec_separator: false,
         pathspec_from_file: None,
         pathspec_file_nul: false,
+        refresh: false,
         no_refresh: false,
         patch: false,
         auto_advance: false,
@@ -1212,6 +1215,7 @@ async fn test_reset_hard() {
         pathspec_separator: false,
         pathspec_from_file: None,
         pathspec_file_nul: false,
+        refresh: false,
         no_refresh: false,
         patch: false,
         auto_advance: false,
@@ -1354,6 +1358,7 @@ async fn test_reset_mixed_same_target_resets_index_without_moving_head() {
             pathspec_separator: false,
             pathspec_from_file: None,
             pathspec_file_nul: false,
+            refresh: false,
             no_refresh: false,
             patch: false,
             auto_advance: false,
@@ -1468,6 +1473,7 @@ async fn test_reset_hard_same_target_restores_worktree_and_removes_staged_additi
             pathspec_separator: false,
             pathspec_from_file: None,
             pathspec_file_nul: false,
+            refresh: false,
             no_refresh: false,
             patch: false,
             auto_advance: false,
@@ -1615,6 +1621,7 @@ async fn test_reset_hard_removes_paths_tracked_only_by_head_tree() {
             pathspec_separator: false,
             pathspec_from_file: None,
             pathspec_file_nul: false,
+            refresh: false,
             no_refresh: false,
             patch: false,
             auto_advance: false,
@@ -1665,6 +1672,7 @@ async fn test_reset_with_head_reference() {
         pathspec_separator: false,
         pathspec_from_file: None,
         pathspec_file_nul: false,
+        refresh: false,
         no_refresh: false,
         patch: false,
         auto_advance: false,
@@ -1720,6 +1728,7 @@ async fn test_reset_on_branch() {
                 pathspec_separator: false,
                 pathspec_from_file: None,
                 pathspec_file_nul: false,
+                refresh: false,
                 no_refresh: false,
                 patch: false,
                 auto_advance: false,
@@ -1824,6 +1833,7 @@ async fn test_reset_hard_skips_ignored_directories() {
         pathspec_separator: false,
         pathspec_from_file: None,
         pathspec_file_nul: false,
+        refresh: false,
         no_refresh: false,
         patch: false,
         auto_advance: false,
@@ -7639,4 +7649,215 @@ fn json_pathspecs_semantics_unchanged() {
         serde_json::from_slice(&out.stdout).expect("parse reset --json output");
     assert_eq!(json["data"]["pathspecs"], serde_json::json!([]));
     assert_eq!(json["data"]["files_unstaged"], 0);
+}
+
+// ===========================================================================
+// Issue #536 RS-06: `--refresh` accepted, last-wins with `--no-refresh`
+// ===========================================================================
+
+#[test]
+fn rs06_refresh_mixed_matches_plain() {
+    let (repo_refresh, _one_a, _two_a) = setup_rs01_linear_repo();
+    let (repo_plain, _one_b, _two_b) = setup_rs01_linear_repo();
+
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "file2"], repo_refresh.path()),
+        "rm --cached file2 (refresh)",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "file2"], repo_plain.path()),
+        "rm --cached file2 (plain)",
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["reset", "--refresh", "--mixed", "HEAD"],
+            repo_refresh.path(),
+        ),
+        "reset --refresh --mixed HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--mixed", "HEAD"], repo_plain.path()),
+        "reset --mixed HEAD",
+    );
+
+    let ls_refresh = libra_stdout(&["ls-files", "-s"], repo_refresh.path());
+    let ls_plain = libra_stdout(&["ls-files", "-s"], repo_plain.path());
+    assert_eq!(ls_refresh, ls_plain);
+}
+
+#[test]
+fn rs06_refresh_soft_moves_head() {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--refresh", "--soft", "HEAD~1"], repo.path()),
+        "reset --refresh --soft HEAD~1",
+    );
+    let head = libra_stdout(&["rev-parse", "HEAD"], repo.path());
+    assert_eq!(head.trim(), one);
+}
+
+#[test]
+fn rs06_refresh_hard_restores() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    fs::write(repo.path().join("file1"), "dirty worktree content\n")
+        .expect("overwrite file1 in worktree");
+    assert_cli_success(
+        &run_libra_command(&["reset", "--refresh", "--hard"], repo.path()),
+        "reset --refresh --hard",
+    );
+    let expected = run_libra_command(&["cat-file", "-p", "HEAD:file1"], repo.path());
+    assert_cli_success(&expected, "cat-file -p HEAD:file1");
+    let actual = fs::read(repo.path().join("file1")).expect("read restored file1");
+    assert_eq!(actual, expected.stdout);
+}
+
+#[test]
+fn rs06_refresh_pathspec_unstages() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    fs::write(repo.path().join("file2"), "modified file2\n").expect("modify file2");
+    assert_cli_success(
+        &run_libra_command(&["add", "file2"], repo.path()),
+        "add modified file2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--refresh", "HEAD", "--", "file2"], repo.path()),
+        "reset --refresh HEAD -- file2",
+    );
+    let expected_blob = libra_stdout(&["rev-parse", "HEAD:file2"], repo.path())
+        .trim()
+        .to_string();
+    let ls_line = libra_stdout(&["ls-files", "-s", "file2"], repo.path());
+    let actual_blob = ls_line
+        .split_whitespace()
+        .nth(1)
+        .expect("ls-files -s file2 must include blob id");
+    assert_eq!(actual_blob, expected_blob);
+}
+
+// ===========================================================================
+// Issue #660 I660-04: `reset --hard` exact Git index stat encoding & diff-files
+// ===========================================================================
+
+struct ParsedDebugStat {
+    ctime: String,
+    mtime: String,
+    dev: u32,
+    ino: u32,
+    size: u32,
+}
+
+fn parse_ls_files_debug_stat(repo: &Path, rel_path: &str) -> ParsedDebugStat {
+    let out = libra_stdout(&["ls-files", "--debug", rel_path], repo);
+    let mut ctime = None;
+    let mut mtime = None;
+    let mut dev = None;
+    let mut ino = None;
+    let mut size = None;
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("ctime: ") {
+            ctime = Some(val.to_string());
+        } else if let Some(val) = trimmed.strip_prefix("mtime: ") {
+            mtime = Some(val.to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("dev: ") {
+            let (d, i) = rest
+                .split_once("\tino: ")
+                .unwrap_or_else(|| panic!("unexpected dev/ino line: {line}"));
+            dev = Some(d.parse::<u32>().expect("parse dev u32"));
+            ino = Some(i.parse::<u32>().expect("parse ino u32"));
+        } else if let Some(rest) = trimmed.strip_prefix("size: ") {
+            let (s, _) = rest
+                .split_once("\tflags: ")
+                .unwrap_or_else(|| panic!("unexpected size/flags line: {line}"));
+            size = Some(s.parse::<u32>().expect("parse size u32"));
+        }
+    }
+    ParsedDebugStat {
+        ctime: ctime.unwrap_or_else(|| panic!("missing ctime in ls-files --debug:\n{out}")),
+        mtime: mtime.unwrap_or_else(|| panic!("missing mtime in ls-files --debug:\n{out}")),
+        dev: dev.unwrap_or_else(|| panic!("missing dev in ls-files --debug:\n{out}")),
+        ino: ino.unwrap_or_else(|| panic!("missing ino in ls-files --debug:\n{out}")),
+        size: size.unwrap_or_else(|| panic!("missing size in ls-files --debug:\n{out}")),
+    }
+}
+
+fn expected_git_index_stat(path: &Path) -> ParsedDebugStat {
+    let meta = fs::metadata(path).expect("read file metadata");
+    #[cfg(unix)]
+    let (ctime_sys, mtime_sys, dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        let ctime = std::time::UNIX_EPOCH
+            + std::time::Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec().max(0) as u32);
+        let mtime = std::time::UNIX_EPOCH
+            + std::time::Duration::new(meta.mtime().max(0) as u64, meta.mtime_nsec().max(0) as u32);
+        (ctime, mtime, meta.dev() as u32, meta.ino() as u32)
+    };
+    #[cfg(not(unix))]
+    let (ctime_sys, mtime_sys, dev, ino) = {
+        let created = meta.created().unwrap_or(std::time::UNIX_EPOCH);
+        let modified = meta.modified().unwrap_or(created);
+        (created, modified, 0u32, 0u32)
+    };
+    ParsedDebugStat {
+        ctime: git_internal::internal::index::Time::from_system_time(ctime_sys).to_string(),
+        mtime: git_internal::internal::index::Time::from_system_time(mtime_sys).to_string(),
+        dev,
+        ino,
+        size: meta.len() as u32,
+    }
+}
+
+fn run_reset_stat_hard_fixture() -> (tempfile::TempDir, ParsedDebugStat, ParsedDebugStat) {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &one], root),
+        "reset --hard <one>",
+    );
+    let actual = parse_ls_files_debug_stat(root, "file2");
+    let expected = expected_git_index_stat(&root.join("file2"));
+    (repo, actual, expected)
+}
+
+#[test]
+fn reset_stat_hard_ctime_exact() {
+    let (_repo, actual, expected) = run_reset_stat_hard_fixture();
+    assert_eq!(actual.ctime, expected.ctime);
+}
+
+#[test]
+fn reset_stat_hard_mtime_exact() {
+    let (_repo, actual, expected) = run_reset_stat_hard_fixture();
+    assert_eq!(actual.mtime, expected.mtime);
+}
+
+#[test]
+fn reset_stat_hard_dev_exact() {
+    let (_repo, actual, expected) = run_reset_stat_hard_fixture();
+    assert_eq!(actual.dev, expected.dev);
+}
+
+#[test]
+fn reset_stat_hard_ino_exact() {
+    let (_repo, actual, expected) = run_reset_stat_hard_fixture();
+    assert_eq!(actual.ino, expected.ino);
+}
+
+#[test]
+fn reset_stat_hard_size_exact() {
+    let (_repo, actual, expected) = run_reset_stat_hard_fixture();
+    assert_eq!(actual.size, expected.size);
+}
+
+#[test]
+fn reset_stat_hard_diff_files_empty() {
+    let (repo, _actual, _expected) = run_reset_stat_hard_fixture();
+    let diff = run_libra_command(&["diff-files", "--name-only"], repo.path());
+    assert_cli_success(&diff, "diff-files --name-only after reset --hard");
+    assert!(
+        diff.stdout.is_empty(),
+        "expected empty diff-files --name-only after reset --hard, got: {}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
 }

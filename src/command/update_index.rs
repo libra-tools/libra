@@ -50,6 +50,8 @@ EXAMPLES:
     libra update-index --no-skip-worktree s.txt Clear the skip-worktree mark again
     libra update-index --cacheinfo 100644,<oid>,dir/f.txt
                                                  Register an entry directly from an object id
+    libra update-index --add --cacheinfo 100644 <oid> dir/f.txt
+                                                 Legacy 3-argument --cacheinfo form
     libra update-index --refresh                Re-stat the index; exit 1 when a file needs update
     libra update-index --chmod=+x run.sh        Flip the executable bit in the index
     printf '100644,<oid>,f.txt' | libra update-index --index-info
@@ -96,10 +98,16 @@ pub struct UpdateIndexArgs {
     #[clap(long = "no-skip-worktree")]
     pub no_skip_worktree: bool,
 
-    /// Register an index entry directly from `<mode>,<object>,<path>` without
-    /// reading the working tree (the object need not exist yet). Repeatable.
+    /// Register an index entry directly from `<mode>,<object>,<path>` or the
+    /// legacy 3-argument form `<mode> <object> <path>` without reading the
+    /// working tree (the object need not exist yet). Repeatable.
     /// `<mode>` is an octal file mode (`100644`, `100755`, `120000`, `160000`).
-    #[clap(long, value_name = "<mode>,<object>,<path>")]
+    #[clap(
+        long,
+        value_name = "<mode>,<object>,<path>",
+        num_args = 0..=1,
+        allow_hyphen_values = true
+    )]
     pub cacheinfo: Vec<String>,
 
     /// Re-stat the index against the working tree (git's `--refresh`):
@@ -199,6 +207,13 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
             .with_exit_code(128)
     };
 
+    // Option handling is order-sensitive (git's parse_options_step interleaves
+    // flags and paths), so the ordered operation list is the single source of
+    // truth; the clap fields only validated the surface. Reconstruct and
+    // validate the invocation BEFORE selecting or loading any index file
+    // (ADR-UX-02).
+    let ops = ordered_operations(&usage)?;
+
     let index_path = args
         .index_file
         .clone()
@@ -225,13 +240,10 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
     let mut removed = 0usize;
     let mut refresh_errors = false;
 
-    // Option handling is order-sensitive (git's parse_options_step interleaves
-    // flags and paths), so the ordered operation list is the single source of
-    // truth; the clap fields only validated the surface.
-    for op in ordered_operations(&usage)? {
+    for op in ops {
         match op {
             Op::Cacheinfo(spec) => {
-                let entry = parse_cacheinfo(&spec).map_err(usage)?;
+                let entry = parse_cacheinfo_entry(&spec)?;
                 crate::utils::index_ext::update_preserving_flags(&mut index, entry);
                 updated += 1;
             }
@@ -302,7 +314,7 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
 }
 
 /// The flags that can be captured per positional path in the ordered walk.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PathContext {
     add: bool,
     remove: bool,
@@ -318,16 +330,23 @@ struct PathContext {
 /// The switches in effect when a `--refresh`/`--really-refresh` is reached.
 /// Like git, `-q`/`--ignore-missing`/`--unmerged` only affect `--refresh`
 /// occurrences that come AFTER them on the command line.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RefreshSwitches {
     quiet: bool,
     ignore_missing: bool,
     allow_unmerged: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheinfoOp {
+    mode_str: String,
+    oid_str: String,
+    path_str: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Op {
-    Cacheinfo(String),
+    Cacheinfo(CacheinfoOp),
     Path { path: String, ctx: PathContext },
     Refresh { switches: RefreshSwitches },
     IndexInfo { nul: bool },
@@ -341,8 +360,7 @@ enum Op {
 /// `--refresh`, `--chmod` applies to the positional paths after it, and
 /// `--stdin`/`--index-info` must be the last argument. The walker therefore
 /// reads `std::env::args()` (the flags were already validated by clap) and
-/// captures the per-position state. Global CLI flags (validated by the root
-/// parser) are skipped.
+/// delegates to the pure [`ordered_operations_from`] parser.
 fn ordered_operations(usage: &dyn Fn(String) -> CliError) -> CliResult<Vec<Op>> {
     // The tokens after the `update-index` subcommand token in the raw argv.
     let tokens: Vec<String> = std::env::args()
@@ -353,25 +371,41 @@ fn ordered_operations(usage: &dyn Fn(String) -> CliError) -> CliResult<Vec<Op>> 
         .map(|position| std::env::args().skip(position + 2).collect::<Vec<String>>())
         .unwrap_or_default();
 
-    let mut ops = Vec::new();
-    let mut ctx = PathContext::default();
-    let mut switches = RefreshSwitches::default();
-    let mut nul = false;
-    let mut index = 0usize;
-
     // Tolerate the (unusual) direct-call path where the env argv does not
     // contain the subcommand token: fall back to a clap-field ordering.
     if tokens.is_empty() {
         return fallback_operations(usage);
     }
 
+    ordered_operations_from(&tokens)
+}
+
+/// Pure argv-token walker for `update-index` (ADR-UX-02).
+fn ordered_operations_from(tokens: &[String]) -> CliResult<Vec<Op>> {
+    let usage_128 = |message: String| {
+        CliError::command_usage(message)
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128)
+    };
+    let expected_hex_len = git_internal::hash::get_hash_kind().hex_len();
+
+    let mut ops = Vec::new();
+    let mut ctx = PathContext::default();
+    let mut switches = RefreshSwitches::default();
+    let mut nul = false;
+    let mut index = 0usize;
+
     while index < tokens.len() {
         let token = &tokens[index];
         match token.as_str() {
             // Root-level global flags (already parsed by the root clap).
+            // Note: bare `--color` and bare `--json` use `require_equals = true`
+            // on the root parser and therefore never consume the next token.
             "--machine"
             | "--no-pager"
             | "--no-color"
+            | "--color"
+            | "--json"
             | "-q"
             | "--quiet"
             | "--exit-code-on-warning"
@@ -389,7 +423,7 @@ fn ordered_operations(usage: &dyn Fn(String) -> CliError) -> CliResult<Vec<Op>> 
                 || token.starts_with("--color=")
                 || token.starts_with("--progress=")
                 || token.starts_with("--max-connections=") => {}
-            "--color" | "--progress" | "--max-connections" => index += 1,
+            "--progress" | "--max-connections" => index += 1,
             "--" => {
                 for path in &tokens[index + 1..] {
                     ops.push(Op::Path {
@@ -416,23 +450,47 @@ fn ordered_operations(usage: &dyn Fn(String) -> CliError) -> CliResult<Vec<Op>> 
                     "+x" => Some(0o100755),
                     "-x" => Some(0o100644),
                     other => {
-                        return Err(usage(format!(
+                        return Err(usage_128(format!(
                             "option 'chmod' expects \"+x\" or \"-x\", got \"{other}\""
                         )));
                     }
                 };
             }
             "--cacheinfo" => {
-                index += 1;
-                let Some(spec) = tokens.get(index) else {
-                    return Err(usage(
-                        "option 'cacheinfo' expects <mode>,<object>,<path>".into(),
+                let remaining = &tokens[index + 1..];
+                if let Some(first) = remaining.first()
+                    && let Some(op) = try_parse_comma_cacheinfo(first, expected_hex_len)
+                {
+                    ops.push(Op::Cacheinfo(op));
+                    index += 1;
+                } else if remaining.len() < 3 {
+                    return Err(CliError::command_usage(
+                        "option 'cacheinfo' expects <mode>,<sha1>,<path>",
                     ));
-                };
-                ops.push(Op::Cacheinfo(spec.clone()));
+                } else {
+                    let mode_str = &remaining[0];
+                    let oid_str = &remaining[1];
+                    let path_str = &remaining[2];
+                    if oid_str.starts_with('-') {
+                        return Err(CliError::command_usage(format!(
+                            "option 'cacheinfo' operand '{oid_str}' starts with '-'; use --cacheinfo <mode>,<object>,<path>"
+                        )));
+                    }
+                    if path_str.starts_with('-') {
+                        return Err(CliError::command_usage(format!(
+                            "option 'cacheinfo' operand '{path_str}' starts with '-'; use --cacheinfo <mode>,<object>,<path>"
+                        )));
+                    }
+                    ops.push(Op::Cacheinfo(CacheinfoOp {
+                        mode_str: mode_str.clone(),
+                        oid_str: oid_str.clone(),
+                        path_str: path_str.clone(),
+                    }));
+                    index += 3;
+                }
             }
             _ if token.starts_with("--cacheinfo=") => {
-                ops.push(Op::Cacheinfo(token["--cacheinfo=".len()..].to_string()));
+                return Err(CliError::command_usage("option `cacheinfo' takes no value"));
             }
             "--refresh" => ops.push(Op::Refresh { switches }),
             "--really-refresh" => ops.push(Op::Refresh { switches }),
@@ -440,11 +498,11 @@ fn ordered_operations(usage: &dyn Fn(String) -> CliError) -> CliResult<Vec<Op>> 
             "--unmerged" => switches.allow_unmerged = true,
             "-z" | "--null" => nul = true,
             "--index-info" => {
-                must_be_last(&tokens, index, "--index-info", usage)?;
+                must_be_last(tokens, index, "--index-info", &usage_128)?;
                 ops.push(Op::IndexInfo { nul });
             }
             "--stdin" => {
-                must_be_last(&tokens, index, "--stdin", usage)?;
+                must_be_last(tokens, index, "--stdin", &usage_128)?;
                 ops.push(Op::Stdin { nul });
             }
             _ => ops.push(Op::Path {
@@ -633,38 +691,89 @@ fn verbose_line(output: &OutputConfig, ctx: &PathContext, line: &str) {
     }
 }
 
-/// Parse a `--cacheinfo` spec `<mode>,<object>,<path>` into an [`IndexEntry`].
-/// Validates the mode, the object id (length must match the repository hash
-/// kind), and rejects worktree-escaping paths.
-fn parse_cacheinfo(spec: &str) -> Result<IndexEntry, String> {
-    let mut parts = spec.splitn(3, ',');
-    let (Some(mode_str), Some(oid_str), Some(path_str)) =
-        (parts.next(), parts.next(), parts.next())
-    else {
-        return Err(format!(
-            "invalid --cacheinfo '{spec}': expected <mode>,<object>,<path>"
-        ));
-    };
-
-    let mode = u32::from_str_radix(mode_str.trim_start_matches("0o"), 8)
-        .map_err(|_| format!("invalid mode '{mode_str}' in --cacheinfo"))?;
-    if !matches!(mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) {
-        return Err(format!(
-            "unsupported mode {mode:o} in --cacheinfo (expected 100644, 100755, 120000, or 160000)"
-        ));
+/// Parse a `--cacheinfo` octal mode string per ADR-UX-02: optional leading C
+/// ASCII whitespace (` `, `\t`, `\n`, `\v`, `\f`, `\r`), optional single `+`,
+/// one or more octal digits `0-7`, fitting in `u32`. Rejects `-`, `0o`, empty,
+/// non-octal digits, and overflow.
+fn parse_cacheinfo_octal_mode(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return None;
     }
+    u32::from_str_radix(digits, 8).ok()
+}
 
-    let hash = crate::internal::object_format::parse_repo_oid(oid_str)
-        .map_err(|_| format!("invalid object id '{oid_str}' in --cacheinfo"))?;
+/// Check whether a single `--cacheinfo` token matches Git's new comma-separated
+/// syntax `<mode>,<oid>,<path>` where `<mode>` is valid octal (`u32`) and
+/// `<oid>` is exact-length hex for the current repository hash kind.
+fn try_parse_comma_cacheinfo(token: &str, expected_hex_len: usize) -> Option<CacheinfoOp> {
+    let (mode_part, rest) = token.split_once(',')?;
+    parse_cacheinfo_octal_mode(mode_part)?;
+    let (oid_part, path_part) = rest.split_once(',')?;
+    if oid_part.len() != expected_hex_len || !oid_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(CacheinfoOp {
+        mode_str: mode_part.to_string(),
+        oid_str: oid_part.to_string(),
+        path_str: path_part.to_string(),
+    })
+}
+
+fn cacheinfo_cannot_add(token: &str, hint: String) -> CliError {
+    CliError::fatal(format!("git update-index: --cacheinfo cannot add {token}"))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128)
+        .with_hint(hint)
+}
+
+/// Parse a `--cacheinfo` operation (comma or legacy 3-argument form) into an
+/// [`IndexEntry`] (ADR-UX-02). Validates the mode, the object id (length must
+/// match the repository hash kind), and rejects worktree-escaping paths.
+fn parse_cacheinfo_entry(spec: &CacheinfoOp) -> CliResult<IndexEntry> {
+    let mode = parse_cacheinfo_octal_mode(&spec.mode_str).ok_or_else(|| {
+        cacheinfo_cannot_add(&spec.mode_str, format!("invalid mode '{}'", spec.mode_str))
+    })?;
+
     let expected_len = git_internal::hash::get_hash_kind().hex_len();
-    if oid_str.len() != expected_len {
-        return Err(format!(
-            "object id '{oid_str}' does not match the repository hash format (expected {expected_len} hex chars)"
+    if spec.oid_str.len() != expected_len || !spec.oid_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(cacheinfo_cannot_add(
+            &spec.oid_str,
+            format!(
+                "invalid object id '{}' (expected {expected_len} hex digits)",
+                spec.oid_str
+            ),
+        ));
+    }
+    let hash = crate::internal::object_format::parse_repo_oid(&spec.oid_str).map_err(|_| {
+        cacheinfo_cannot_add(
+            &spec.oid_str,
+            format!(
+                "invalid object id '{}' (expected {expected_len} hex digits)",
+                spec.oid_str
+            ),
+        )
+    })?;
+
+    if !matches!(mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) {
+        return Err(cacheinfo_cannot_add(
+            &spec.path_str,
+            format!("unsupported mode {mode:o} (expected 100644, 100755, 120000 or 160000)"),
         ));
     }
 
-    validate_index_path(path_str)?;
-    let mut entry = IndexEntry::new_from_blob(path_str.to_string(), hash, 0);
+    if validate_index_path(&spec.path_str).is_err() {
+        return Err(cacheinfo_cannot_add(
+            &spec.path_str,
+            format!(
+                "invalid path '{}' (empty, absolute, drive-letter or '..' components are not allowed)",
+                spec.path_str
+            ),
+        ));
+    }
+
+    let mut entry = IndexEntry::new_from_blob(spec.path_str.clone(), hash, 0);
     entry.mode = mode;
     Ok(entry)
 }
@@ -1303,6 +1412,112 @@ mod tests {
             Ok(IndexInfoLine::Ignored { .. }) => {}
             other => panic!("empty path must soft-skip: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ux01_unit_comma_form_consumes_one() {
+        let oid = "a".repeat(40);
+        let tokens: Vec<String> = vec!["--cacheinfo".into(), format!("100644,{oid},p"), "q".into()];
+        let ops = super::ordered_operations_from(&tokens).expect("comma form parses");
+        assert_eq!(
+            ops,
+            vec![
+                super::Op::Cacheinfo(super::CacheinfoOp {
+                    mode_str: "100644".into(),
+                    oid_str: oid,
+                    path_str: "p".into(),
+                }),
+                super::Op::Path {
+                    path: "q".into(),
+                    ctx: super::PathContext::default(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ux01_unit_legacy_consumes_three() {
+        let oid = "a".repeat(40);
+        let tokens: Vec<String> = vec![
+            "--cacheinfo".into(),
+            "100644".into(),
+            oid.clone(),
+            "p".into(),
+            "q".into(),
+        ];
+        let ops = super::ordered_operations_from(&tokens).expect("legacy form parses");
+        assert_eq!(
+            ops,
+            vec![
+                super::Op::Cacheinfo(super::CacheinfoOp {
+                    mode_str: "100644".into(),
+                    oid_str: oid,
+                    path_str: "p".into(),
+                }),
+                super::Op::Path {
+                    path: "q".into(),
+                    ctx: super::PathContext::default(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ux01_unit_too_few_tokens() {
+        let oid = "a".repeat(40);
+        let tokens: Vec<String> = vec!["--cacheinfo".into(), "100644".into(), oid];
+        let err = super::ordered_operations_from(&tokens).expect_err("too few tokens must fail");
+        assert_eq!(err.exit_code(), 129);
+    }
+
+    #[test]
+    fn ux01_unit_equals_form_refused() {
+        let oid = "a".repeat(40);
+        let tokens: Vec<String> = vec![format!("--cacheinfo=100644,{oid},p")];
+        let err = super::ordered_operations_from(&tokens).expect_err("equals form must fail");
+        assert_eq!(err.exit_code(), 129);
+    }
+
+    #[test]
+    fn ux01_unit_operand_flag_refused() {
+        let oid = "a".repeat(40);
+        let tokens: Vec<String> = vec![
+            "--cacheinfo".into(),
+            "100644".into(),
+            oid,
+            "--index-file=x".into(),
+        ];
+        let err = super::ordered_operations_from(&tokens).expect_err("flag operand must fail");
+        assert_eq!(err.exit_code(), 129);
+    }
+
+    #[test]
+    fn ux01_unit_clap_bare() {
+        assert!(UpdateIndexArgs::try_parse_from(["update-index", "--cacheinfo"]).is_ok());
+    }
+
+    #[test]
+    fn ux01_unit_clap_hyphen_mode() {
+        let oid = "a".repeat(40);
+        assert!(
+            UpdateIndexArgs::try_parse_from(["update-index", "--cacheinfo", "-1", &oid, "p"])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn ux01_unit_clap_legacy_then_flag() {
+        let oid = "a".repeat(40);
+        let args = UpdateIndexArgs::try_parse_from([
+            "update-index",
+            "--cacheinfo",
+            "100644",
+            &oid,
+            "p",
+            "--add",
+        ])
+        .expect("legacy cacheinfo followed by --add parses");
+        assert!(args.add);
     }
 }
 

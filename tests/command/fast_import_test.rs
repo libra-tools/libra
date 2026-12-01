@@ -805,3 +805,336 @@ done
         "AC8: second notes commit must not inherit first notes commit (rev-list count must be 2)"
     );
 }
+
+// ===========================================================================
+// Issue #478 LG-24 (ADR-LG-13 / M-FIMP F1–F7): fast-import options & streams
+// ===========================================================================
+
+#[test]
+fn test_fast_import_options_and_streams_matrix() {
+    const DIRECTIVES_FI: &str = "\
+feature date-format=raw
+feature done
+blob
+mark :1
+data 4
+foo
+
+commit refs/heads/main
+mark :2
+committer Tester <t@example.com> 1700002000 +0000
+data 4
+msg
+
+M 100644 :1 a.txt
+
+checkpoint
+progress halfway there
+done
+";
+
+    // F1: default streams — `progress` on stdout, statistics block on stderr, ref updated.
+    {
+        let repo = tempdir().unwrap();
+        init_repo_via_cli(repo.path());
+        let res = run_libra_command_with_stdin(&["fast-import"], repo.path(), DIRECTIVES_FI);
+        assert_cli_success(&res, "F1 default fast-import");
+        assert_eq!(
+            String::from_utf8_lossy(&res.stdout),
+            "progress halfway there\n",
+            "F1: stdout must carry only progress line"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        for needle in [
+            "fast-import statistics:",
+            "Total objects:",
+            "blobs  :",
+            "trees  :",
+            "commits:",
+            "tags   :",
+            "Total branches:",
+            "marks:",
+        ] {
+            assert!(
+                stderr.contains(needle),
+                "F1: stderr stats missing '{needle}':\n{stderr}"
+            );
+        }
+        assert!(
+            !stderr.contains("Alloc'd objects:"),
+            "F1: memory allocator lines must be omitted"
+        );
+        let _ = rev_parse_ok(repo.path(), "refs/heads/main");
+    }
+
+    // F2: `--quiet --force` suppresses stats while keeping `progress` on stdout.
+    {
+        let repo = tempdir().unwrap();
+        init_repo_via_cli(repo.path());
+        let res = run_libra_command_with_stdin(
+            &["fast-import", "--quiet", "--force"],
+            repo.path(),
+            DIRECTIVES_FI,
+        );
+        assert_cli_success(&res, "F2 --quiet --force");
+        assert_eq!(
+            String::from_utf8_lossy(&res.stdout),
+            "progress halfway there\n"
+        );
+        assert!(
+            res.stderr.is_empty(),
+            "F2: --quiet must suppress stderr stats, got: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // F3: `--stats --quiet` vs `--quiet --stats` (last wins, matching Git) and `--no-stats`.
+    {
+        let repo = tempdir().unwrap();
+        init_repo_via_cli(repo.path());
+        let res = run_libra_command_with_stdin(
+            &["fast-import", "--stats", "--quiet"],
+            repo.path(),
+            DIRECTIVES_FI,
+        );
+        assert_cli_success(&res, "F3 --stats --quiet");
+        assert!(
+            res.stderr.is_empty(),
+            "F3: --stats --quiet suppresses stats"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&res.stdout),
+            "progress halfway there\n"
+        );
+    }
+    {
+        let repo = tempdir().unwrap();
+        init_repo_via_cli(repo.path());
+        let res = run_libra_command_with_stdin(
+            &["fast-import", "--quiet", "--stats"],
+            repo.path(),
+            DIRECTIVES_FI,
+        );
+        assert_cli_success(&res, "F3 --quiet --stats");
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("Total objects:"),
+            "F3: --quiet --stats re-enables stats on stderr"
+        );
+    }
+    {
+        let repo = tempdir().unwrap();
+        init_repo_via_cli(repo.path());
+        let res = run_libra_command_with_stdin(
+            &["fast-import", "--no-stats"],
+            repo.path(),
+            DIRECTIVES_FI,
+        );
+        assert_cli_success(&res, "F3 --no-stats");
+        assert!(res.stderr.is_empty(), "F3: --no-stats suppresses stats");
+    }
+
+    // F4 (t9300:833): non-fast-forward without `--force` warns, preserves old ref,
+    // still updates unrelated refs, and exits 1; `--force` and `feature force` succeed.
+    {
+        let repo = tempdir().unwrap();
+        init_repo_via_cli(repo.path());
+        let seed =
+            run_libra_command_with_stdin(&["fast-import", "--quiet"], repo.path(), DIRECTIVES_FI);
+        assert_cli_success(&seed, "F4 seed");
+        let old_main = rev_parse_ok(repo.path(), "refs/heads/main");
+
+        let non_ff_stream = "\
+commit refs/heads/main
+committer Tester <t@example.com> 1700002010 +0000
+data 8
+diverged
+
+M 100644 inline d.txt
+data 2
+d
+
+commit refs/heads/other
+committer Tester <t@example.com> 1700002011 +0000
+data 6
+other
+
+M 100644 inline o.txt
+data 2
+o
+
+done
+";
+        let res =
+            run_libra_command_with_stdin(&["fast-import", "--quiet"], repo.path(), non_ff_stream);
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "F4: non-ff without --force must exit 1, stderr={}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("warning: not updating refs/heads/main (new tip ")
+                && stderr.contains(&format!("does not contain {old_main})")),
+            "F4: expected Git non-ff warning, got:\n{stderr}"
+        );
+        assert_eq!(
+            rev_parse_ok(repo.path(), "refs/heads/main"),
+            old_main,
+            "F4: non-ff branch must keep old tip"
+        );
+        let _ = rev_parse_ok(repo.path(), "refs/heads/other");
+
+        // Now with `--force`: succeeds and replaces `refs/heads/main`.
+        let forced = run_libra_command_with_stdin(
+            &["fast-import", "--quiet", "--force"],
+            repo.path(),
+            non_ff_stream,
+        );
+        assert_cli_success(&forced, "F4 --force");
+        let forced_main = rev_parse_ok(repo.path(), "refs/heads/main");
+        assert_ne!(forced_main, old_main, "F4: --force must advance non-ff ref");
+
+        // And with `feature force` in stream preamble: succeeds and replaces again.
+        let feature_force_stream = "\
+feature force
+commit refs/heads/main
+committer Tester <t@example.com> 1700002020 +0000
+data 14
+feature-force
+
+M 100644 inline ff.txt
+data 3
+ff
+
+done
+";
+        let fforced = run_libra_command_with_stdin(
+            &["fast-import", "--quiet"],
+            repo.path(),
+            feature_force_stream,
+        );
+        assert_cli_success(&fforced, "F4 feature force");
+        assert_ne!(
+            rev_parse_ok(repo.path(), "refs/heads/main"),
+            forced_main,
+            "F4: feature force must allow non-ff update"
+        );
+    }
+
+    // F5 (t9300:2763-2793): `--done` and `feature done` reject streams ending without `done`
+    // and leave refs untouched.
+    {
+        let repo = tempdir().unwrap();
+        init_repo_via_cli(repo.path());
+        let missing_done = "\
+commit refs/heads/nodone
+committer Tester <t@example.com> 1700002030 +0000
+data 7
+nodone
+
+";
+        let res = run_libra_command_with_stdin(
+            &["fast-import", "--done", "--quiet"],
+            repo.path(),
+            missing_done,
+        );
+        assert_eq!(
+            res.status.code(),
+            Some(128),
+            "F5: --done without done fails"
+        );
+        assert!(
+            !run_libra_command(&["rev-parse", "refs/heads/nodone"], repo.path())
+                .status
+                .success(),
+            "F5: --done failure must not update refs"
+        );
+
+        let feature_missing_done = format!("feature done\n{missing_done}");
+        let res2 = run_libra_command_with_stdin(
+            &["fast-import", "--quiet"],
+            repo.path(),
+            &feature_missing_done,
+        );
+        assert_eq!(
+            res2.status.code(),
+            Some(128),
+            "F5: feature done without done fails"
+        );
+        assert!(
+            !run_libra_command(&["rev-parse", "refs/heads/nodone"], repo.path())
+                .status
+                .success(),
+            "F5: feature done failure must not update refs"
+        );
+
+        let with_done = format!("{missing_done}done\n");
+        let ok = run_libra_command_with_stdin(
+            &["fast-import", "--done", "--quiet"],
+            repo.path(),
+            &with_done,
+        );
+        assert_cli_success(&ok, "F5 --done with done");
+        let _ = rev_parse_ok(repo.path(), "refs/heads/nodone");
+    }
+
+    // F6: `--big-file-threshold` accepts `<n>[k|m|g]` and rejects invalid values with usage error (129).
+    {
+        let repo = tempdir().unwrap();
+        init_repo_via_cli(repo.path());
+        let ok = run_libra_command_with_stdin(
+            &["fast-import", "--quiet", "--big-file-threshold=1k"],
+            repo.path(),
+            DIRECTIVES_FI,
+        );
+        assert_cli_success(&ok, "F6 --big-file-threshold=1k");
+
+        let bad = run_libra_command_with_stdin(
+            &["fast-import", "--quiet", "--big-file-threshold=abc"],
+            repo.path(),
+            DIRECTIVES_FI,
+        );
+        assert_eq!(
+            bad.status.code(),
+            Some(129),
+            "F6: invalid --big-file-threshold must exit 129, stderr={}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+    }
+
+    // F7: retain existing Libra extensions `<file>` positional arg and `--dry-run`.
+    {
+        let repo = tempdir().unwrap();
+        init_repo_via_cli(repo.path());
+        let stream_file = repo.path().join("directives.fi");
+        fs::write(&stream_file, DIRECTIVES_FI).unwrap();
+
+        // `--dry-run` parses and previews without updating refs.
+        let dry =
+            run_libra_command_with_stdin(&["fast-import", "--dry-run"], repo.path(), DIRECTIVES_FI);
+        assert_cli_success(&dry, "F7 --dry-run");
+        assert_eq!(
+            String::from_utf8_lossy(&dry.stdout),
+            "progress halfway there\n"
+        );
+        assert!(
+            String::from_utf8_lossy(&dry.stderr).contains("planned"),
+            "F7: --dry-run stats should report planned"
+        );
+        assert!(
+            !run_libra_command(&["rev-parse", "refs/heads/main"], repo.path())
+                .status
+                .success(),
+            "F7: --dry-run must not update refs"
+        );
+
+        // Positional `<file>` equivalent to `--input <file>`.
+        let pos = run_libra_command(
+            &["fast-import", "--quiet", stream_file.to_str().unwrap()],
+            repo.path(),
+        );
+        assert_cli_success(&pos, "F7 positional <file>");
+        let _ = rev_parse_ok(repo.path(), "refs/heads/main");
+    }
+}

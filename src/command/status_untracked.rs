@@ -7,13 +7,13 @@ use std::{
 use git_internal::internal::index::Index;
 
 use super::{
-    status::{Changes, StatusError, UntrackedFiles},
+    status::{Changes, StatusError, StatusIndexSnapshot, UntrackedFiles},
     status_untracked_paths::{
         TrackedPaths, collapse_untracked_directories, directory_marker, is_top_level_path,
         sort_paths,
     },
 };
-use crate::utils::{path, util};
+use crate::utils::util;
 
 pub(crate) struct StatusWorktreeChanges {
     pub(crate) unstaged: Changes,
@@ -24,7 +24,6 @@ pub(crate) struct StatusWorktreeChanges {
     /// is gone stays in `unstaged.deleted`, matching Git's ` D` row.
     pub(crate) intent_to_add: Vec<PathBuf>,
     pub(crate) ignored_files: Vec<PathBuf>,
-    pub(crate) index: Index,
     /// ADR-FM-06 (#470 FM-05): tracked regular files whose index mode is
     /// executable (100755), whose working-tree owner execute bit is missing,
     /// and whose content matches the index — the legacy-materialization shape
@@ -79,29 +78,41 @@ fn io_blocked_event(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn collect_status_worktree_changes(
     untracked_mode: UntrackedFiles,
     include_ignored: bool,
     ignore_case: bool,
     file_mode: bool,
 ) -> Result<StatusWorktreeChanges, StatusError> {
+    let snapshot = super::status::load_status_index_snapshot()?;
+    collect_status_worktree_changes_with_snapshot(
+        &snapshot,
+        untracked_mode,
+        include_ignored,
+        ignore_case,
+        file_mode,
+    )
+}
+
+pub(crate) fn collect_status_worktree_changes_with_snapshot(
+    snapshot: &StatusIndexSnapshot,
+    untracked_mode: UntrackedFiles,
+    include_ignored: bool,
+    ignore_case: bool,
+    file_mode: bool,
+) -> Result<StatusWorktreeChanges, StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
-    let index_path = path::try_index().map_err(|source| StatusError::Workdir { source })?;
-    let index = Index::load(&index_path).map_err(|source| StatusError::IndexLoad {
-        path: index_path.clone(),
-        source,
-    })?;
-    let tracked = TrackedPaths::from_index(&index, ignore_case);
+    let index = &snapshot.index;
+    let tracked = TrackedPaths::from_index(index, ignore_case);
     let mut io_blocked: Vec<crate::command::status_probe::IoBlockedEvent> = Vec::new();
     let mut mode_fix_candidates: Vec<PathBuf> = Vec::new();
-    // The index file's own mtime anchors the racily-clean guard: a stat
-    // triple is only trusted for files strictly older than this snapshot.
-    let index_file_mtime = std::fs::metadata(&index_path)
-        .ok()
-        .and_then(|meta| meta.modified().ok());
+    // SP-04: use the mtime captured from the exact open file handle of this
+    // index snapshot rather than re-statting the index path after load.
+    let index_file_mtime = snapshot.mtime;
     let (mut unstaged, intent_to_add) = collect_tracked_worktree_changes(
         &workdir,
-        &index,
+        index,
         tracked.files(),
         &mut io_blocked,
         index_file_mtime,
@@ -111,7 +122,7 @@ pub(crate) fn collect_status_worktree_changes(
     let mut ignored_files = Vec::new();
 
     if !matches!(untracked_mode, UntrackedFiles::No) {
-        let mut scan = scan_workdir(&workdir, &index, &tracked, untracked_mode, include_ignored)?;
+        let mut scan = scan_workdir(&workdir, index, &tracked, untracked_mode, include_ignored)?;
         io_blocked.append(&mut scan.io_blocked);
         unstaged.new = if matches!(untracked_mode, UntrackedFiles::Normal) {
             collapse_untracked_directories(scan.untracked, &tracked)
@@ -131,7 +142,6 @@ pub(crate) fn collect_status_worktree_changes(
         unstaged,
         intent_to_add,
         ignored_files,
-        index,
         mode_fix_candidates,
         io_blocked,
     })
@@ -210,18 +220,12 @@ fn tracked_path_has_symlink_leading_component(workdir: &Path, file: &str) -> boo
 }
 
 /// Whether the index entry's cached stat data disagrees with `metadata`
-/// (the `ctime`/`mtime`/`size` triple `Index::is_modified` compares). A path
-/// missing from the index counts as differing so the caller falls through to
-/// the content hash rather than assuming "clean".
-pub(crate) fn index_stat_differs(
-    index: &Index,
-    file: &str,
+/// (the `ctime`/`mtime`/`size` triple `Index::is_modified` compares).
+pub(crate) fn entry_stat_differs(
+    entry: &git_internal::internal::index::IndexEntry,
     metadata: &crate::command::status_io_worker::CapturedStat,
     index_file_mtime: Option<std::time::SystemTime>,
 ) -> bool {
-    let Some(entry) = index.get(file, 0) else {
-        return true;
-    };
     let (ctime, mtime) = captured_stat_times(metadata);
     crate::utils::stat_diff::index_entry_stat_differs(
         entry,
@@ -263,23 +267,21 @@ fn collect_tracked_worktree_changes(
         let Some(file_str) = file.to_str() else {
             continue;
         };
+        // SP-04: look up the stage-0 index entry once and reuse the reference
+        // across all checks in this iteration instead of repeating BTreeMap
+        // lookups for flags, mode, stat comparison, and hash verification.
+        let stage0_entry = index.get(file_str, 0);
         // ADR-SW-04 item 1: a skip-worktree entry is a sparse-checkout path
         // whose worktree copy may legitimately be absent or stale; it is
         // never a status change.
-        if index
-            .get(file_str, 0)
-            .is_some_and(|entry| entry.flags.skip_worktree)
-        {
+        if stage0_entry.is_some_and(|entry| entry.flags.skip_worktree) {
             continue;
         }
         // A gitlink (mode 0o160000) records a submodule COMMIT, not a blob:
         // hashing the directory as file content would fail and be reported
         // as an unreadable path. Submodule status is out of R0 scope, so the
         // entry is skipped rather than mis-reported.
-        if index
-            .get(file_str, 0)
-            .is_some_and(|entry| entry.mode == 0o160000)
-        {
+        if stage0_entry.is_some_and(|entry| entry.mode == 0o160000) {
             continue;
         }
         // Git's `has_symlink_leading_path`: a tracked path with any symlink
@@ -324,14 +326,11 @@ fn collect_tracked_worktree_changes(
         // untouched", so it must not be compared against the empty blob as a
         // modification. A missing worktree file was already classified as a
         // deletion above (Git's `.D`).
-        if index
-            .get(file_str, 0)
-            .is_some_and(|entry| entry.flags.intent_to_add)
-        {
+        if stage0_entry.is_some_and(|entry| entry.flags.intent_to_add) {
             intent_to_add.push(file.clone());
             continue;
         }
-        if index.get(file_str, 0).is_some_and(|entry| {
+        if stage0_entry.is_some_and(|entry| {
             (entry.mode & 0o170000 == 0o120000) != metadata.is_symlink || metadata.is_dir
         }) {
             changes.modified.push(file.clone());
@@ -342,19 +341,17 @@ fn collect_tracked_worktree_changes(
         if file_mode
             && metadata.is_file
             && !metadata.is_symlink
-            && index.get(file_str, 0).is_some_and(|entry| {
-                entry.mode & 0o100000 == 0o100000
-                    && (entry.mode & 0o111 != 0) != (metadata.mode & 0o111 != 0)
-            })
+            && let Some(entry) = stage0_entry
+            && entry.mode & 0o100000 == 0o100000
+            && (entry.mode & 0o111 != 0) != (metadata.mode & 0o111 != 0)
         {
             changes.modified.push(file.clone());
             // ADR-FM-06: the executable-bit-lost direction with identical
             // content is the legacy-materialization repair candidate.
-            if let Some(entry) = index.get(file_str, 0)
-                && entry.mode & 0o111 != 0
+            if entry.mode & 0o111 != 0
                 && metadata.mode & 0o111 == 0
                 && let Ok(hash) = conversion.hash(&file_abs)
-                && index.verify_hash(file_str, 0, &hash)
+                && entry.hash == hash
             {
                 mode_fix_candidates.push(file.clone());
             }
@@ -365,11 +362,13 @@ fn collect_tracked_worktree_changes(
         // result: a path deleted or made unreadable between the two stats
         // would panic the whole command instead of degrading to an
         // `io_blocked[]` partial. Same fields, one stat, no panic.
-        if !policy_valid || index_stat_differs(index, file_str, &metadata, index_file_mtime) {
+        let stat_differs =
+            stage0_entry.is_none_or(|entry| entry_stat_differs(entry, &metadata, index_file_mtime));
+        if !policy_valid || stat_differs {
             let hashed = conversion.hash(&file_abs);
             match hashed {
                 Ok(file_hash) => {
-                    if !index.verify_hash(file_str, 0, &file_hash) {
+                    if stage0_entry.is_none_or(|entry| entry.hash != file_hash) {
                         changes.modified.push(file.clone());
                     }
                 }

@@ -705,4 +705,10 @@ without --git-compat, path-shaped worktree add is rejected and hints libra workt
 
 worktree add --git-compat accepts a path before an optional target; without it, add requires a NAME
 
+git-compat rejects a derived name before the database opens
+
+git-compat with an explicit path flag exits 129 before the database opens
+
+git-compat with fuse exits 129 before a FUSE mount
+
 非法的 `worktree add` 名称与 `--git-compat` 冲突在打开仓库数据库、应用迁移或创建 `worktrees.lock` 之前即以退出码 `129` 拒绝。

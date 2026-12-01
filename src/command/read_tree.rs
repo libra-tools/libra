@@ -2,12 +2,20 @@
 //! `write-tree`.
 //!
 //! Scope: it reads a single tree-ish into the index, **replacing** the current
-//! index content, or merges it with `-m`/`--merge` (tree entries are added or
-//! replaced, index entries the tree does not mention are kept, and replaced
-//! entries keep their index v3 extended flags). It does **not** touch the
-//! working tree, and the Git options that would (`-u`, `--prefix`, `--reset`)
-//! are not exposed — so this command can never silently overwrite
+//! index content, resetting it with `--reset` (discarding unmerged stages and
+//! intent-to-add placeholders while preserving `skip-worktree` on paths that
+//! remain in the tree), or merging it with `-m`/`--merge` (tree entries are
+//! added or replaced, index entries the tree does not mention are kept, and
+//! replaced entries keep their index v3 extended flags). It does **not** touch
+//! the working tree, and the Git options that would (`-u`, `-n`, `--prefix`)
+//! are not exposed yet — so this command can never silently overwrite
 //! working-tree files.
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use clap::Parser;
 use git_internal::{hash::ObjectHash, internal::index::Index};
@@ -30,6 +38,7 @@ use crate::{
 pub const READ_TREE_EXAMPLES: &str = "\
 EXAMPLES:
     libra read-tree HEAD          Replace the index with HEAD's tree
+    libra read-tree --reset HEAD  Reset the index to HEAD's tree (index-only)
     libra read-tree <tree-id>     Read a specific tree object into the index
     libra --json read-tree HEAD   Structured JSON output for agents";
 
@@ -48,6 +57,13 @@ pub struct ReadTreeArgs {
     /// (skip-worktree / intent-to-add).
     #[clap(short = 'm', long = "merge")]
     pub merge: bool,
+
+    /// Reset the index to the target tree (index-only; working tree untouched):
+    /// discards unmerged stages (1–3) and intent-to-add placeholders while
+    /// preserving `skip-worktree` on paths that remain in the target tree.
+    /// Mutually exclusive with `-m`/`--merge`.
+    #[clap(long = "reset")]
+    pub reset: bool,
 
     /// The tree-ish to read: a tree object id, a commit id/ref/tag (peeled to
     /// its tree), or a branch name / `HEAD`.
@@ -81,7 +97,7 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
         CliError::fatal(format!("failed to determine current directory: {e}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
-    let scope = PinnedRequestScope::try_resolve(cwd)
+    let scope = PinnedRequestScope::try_resolve(cwd.clone())
         .map_err(|e| {
             CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
         })?
@@ -110,12 +126,17 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
             })?)
         };
 
+    if args.reset && args.merge {
+        return Err(CliError::fatal("Which one? -m, --reset, or --prefix?")
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128));
+    }
+
+    let index_path = match args.index_file.as_deref() {
+        Some(raw) => resolve_and_validate_index_file(raw, &cwd)?,
+        None => path::index(),
+    };
     let tree_id = resolve_tree_ish(&args.tree_ish).await?;
-    let index_path = args
-        .index_file
-        .clone()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(path::index);
     let index = if args.merge {
         let mut current = Index::load(&index_path).unwrap_or_else(|_| Index::new());
         tree_plumbing::merge_tree_into_index(&tree_id, &mut current).map_err(|error| {
@@ -123,6 +144,33 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
         })?;
         current
+    } else if args.reset {
+        // Git 2.56.0 `read-tree --reset <tree>` (RT-01):
+        // Rebuild stage-0 entries strictly from `<tree>` (discarding unmerged
+        // stages 1–3, paths absent from `<tree>`, and `intent-to-add`), while
+        // preserving `skip-worktree` on stage-0 entries that remain in `<tree>`.
+        let previous = if index_path.exists() {
+            Index::load(&index_path).map_err(|error| {
+                CliError::fatal(format!("failed to load index: {error}"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?
+        } else {
+            Index::new()
+        };
+        let skip_worktree_paths: HashSet<String> = previous
+            .tracked_entries(0)
+            .into_iter()
+            .filter(|entry| entry.flags.skip_worktree)
+            .map(|entry| entry.name.clone())
+            .collect();
+        let mut next = tree_plumbing::read_tree_into_index(&tree_id).map_err(|error| {
+            CliError::fatal(format!("failed to read tree '{}': {error}", args.tree_ish))
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+        })?;
+        for path in &skip_worktree_paths {
+            let _ = crate::utils::index_ext::set_skip_worktree(&mut next, path, true);
+        }
+        next
     } else {
         tree_plumbing::read_tree_into_index(&tree_id).map_err(|error| {
             CliError::fatal(format!("failed to read tree '{}': {error}", args.tree_ish))
@@ -132,7 +180,7 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
     let entries = index.tracked_entries(0).len();
     index.save(&index_path).map_err(|error| {
         CliError::fatal(format!("failed to save index: {error}"))
-            .with_stable_code(StableErrorCode::RepoStateInvalid)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
     })?;
 
     if output.is_json() {
@@ -147,6 +195,81 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
     } else {
         Ok(())
     }
+}
+
+/// Resolve `--index-file` relative to `cwd` and fail closed on invalid,
+/// missing-parent, directory, or dangling-symlink targets before touching any
+/// repository index (RT-01 security contract).
+fn resolve_and_validate_index_file(raw: &str, cwd: &Path) -> CliResult<PathBuf> {
+    if raw.is_empty() {
+        return Err(CliError::fatal("index file path cannot be empty")
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128));
+    }
+    let candidate = {
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        }
+    };
+
+    if let Ok(sym_meta) = fs::symlink_metadata(&candidate) {
+        if sym_meta.file_type().is_symlink() {
+            let target_meta = fs::metadata(&candidate).map_err(|err| {
+                CliError::fatal(format!(
+                    "invalid --index-file symlink '{}': {err}",
+                    candidate.display()
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+            if target_meta.is_dir() {
+                return Err(CliError::fatal(format!(
+                    "invalid --index-file '{}': symlink target is a directory",
+                    candidate.display()
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed));
+            }
+            return fs::canonicalize(&candidate).map_err(|err| {
+                CliError::fatal(format!(
+                    "failed to resolve --index-file symlink '{}': {err}",
+                    candidate.display()
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            });
+        }
+        if sym_meta.is_dir() {
+            return Err(CliError::fatal(format!(
+                "invalid --index-file '{}': path is a directory",
+                candidate.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+    }
+
+    let parent = candidate.parent().ok_or_else(|| {
+        CliError::fatal(format!(
+            "invalid --index-file '{}': missing parent directory",
+            candidate.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    let parent_meta = fs::metadata(parent).map_err(|err| {
+        CliError::fatal(format!(
+            "invalid --index-file '{}': parent directory is unavailable: {err}",
+            candidate.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(CliError::fatal(format!(
+            "invalid --index-file '{}': parent path is not a directory",
+            candidate.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+    Ok(candidate)
 }
 
 /// Resolve a tree-ish to a concrete tree object id. Accepts a raw tree id, a

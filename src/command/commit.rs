@@ -11,7 +11,7 @@ use clap::Parser;
 use git_internal::{
     hash::ObjectHash,
     internal::{
-        index::Index,
+        index::{Index, IndexEntry},
         object::{
             ObjectTrait,
             blob::Blob,
@@ -255,18 +255,18 @@ pub struct CommitArgs {
     #[arg(short = 'u', long = "untracked-files", value_name = "MODE", num_args = 0..=1, default_missing_value = "all")]
     pub untracked_files: Option<status::UntrackedFiles>,
 
-    /// Recognised Git partial-commit options. Libra commits the whole index, so
-    /// these are refused with a clear message rather than an unknown-option
-    /// error (issues/525).
+    /// Commit only the changes in the specified `<path>...` (Git's `-o`/`--only`),
+    /// ignoring other staged changes while keeping them staged in the main index.
     #[arg(short = 'o', long = "only")]
     pub only: bool,
 
     /// Recognised Git partial-commit option (`--pathspec-from-file`), refused
-    /// with the same partial-commit diagnostic.
+    /// with the partial-commit diagnostic until implemented.
     #[arg(long = "pathspec-from-file", value_name = "FILE")]
     pub pathspec_from_file: Option<String>,
 
-    /// Path-limited commits are recognized but not yet supported.
+    /// Optional pathspecs to commit only the selected tracked paths from the
+    /// working tree without committing other staged changes.
     #[arg(value_name = "PATH")]
     pub paths: Vec<String>,
 
@@ -1429,7 +1429,260 @@ pub async fn run_commit(
         .await;
     }
 
+    if !args.paths.is_empty() {
+        return run_commit_partial_only(args, output, dry_run, message_settings).await;
+    }
+
     run_commit_with_index(args, output, dry_run, message_settings).await
+}
+
+/// Populate `partial_index` from `tree` (HEAD's tree) without reading blob
+/// objects from disk, reusing unchanged `IndexEntry` records from
+/// `original_index` so partial commits stay `O(index entries)`.
+fn populate_partial_index_from_tree(
+    tree: &Tree,
+    prefix: &str,
+    original_index: &Index,
+    partial_index: &mut Index,
+    head_paths: &mut Vec<String>,
+) -> Result<(), CommitError> {
+    for item in &tree.tree_items {
+        let full_path = if prefix.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{prefix}/{}", item.name)
+        };
+        if item.mode == TreeItemMode::Tree {
+            let subtree: Tree = load_object(&item.id).map_err(|error| {
+                CommitError::TreeCreation(format!(
+                    "failed to load HEAD tree '{}': {error}",
+                    item.id
+                ))
+            })?;
+            populate_partial_index_from_tree(
+                &subtree,
+                &full_path,
+                original_index,
+                partial_index,
+                head_paths,
+            )?;
+        } else {
+            head_paths.push(full_path.clone());
+            let index_mode: u32 = match item.mode {
+                TreeItemMode::Blob => 0o100644,
+                TreeItemMode::BlobExecutable => 0o100755,
+                TreeItemMode::Link => 0o120000,
+                TreeItemMode::Commit => 0o160000,
+                TreeItemMode::Tree => continue,
+            };
+            let size = original_index
+                .get(&full_path, 0)
+                .filter(|existing| {
+                    existing.hash == item.id
+                        && existing.mode == index_mode
+                        && !existing.flags.intent_to_add
+                })
+                .map_or(0, |existing| existing.size);
+            let mut entry = IndexEntry::new_from_blob(full_path, item.id, size);
+            entry.mode = index_mode;
+            partial_index.add(entry);
+        }
+    }
+    Ok(())
+}
+
+/// Execute Git's `COMMIT_PARTIAL` (`commit [--only] -- <pathspec>...`) using an
+/// isolated temporary index seeded from `HEAD` plus the working-tree content of
+/// the selected paths. The live main index is updated ONLY for the selected
+/// paths and ONLY after hooks, commit creation, and ref update succeed, leaving
+/// unselected staged entries (and their stat/flag/extension metadata) untouched.
+async fn run_commit_partial_only(
+    args: CommitArgs,
+    output: &OutputConfig,
+    dry_run: bool,
+    message_settings: CommitMessageSettings,
+) -> Result<CommitOutput, CommitError> {
+    let live_index_path = path::index();
+    let parent_dir = live_index_path.parent().ok_or_else(|| {
+        CommitError::IndexLoad(format!(
+            "index path '{}' has no parent directory",
+            live_index_path.display()
+        ))
+    })?;
+    let mut original_index =
+        Index::load(&live_index_path).map_err(|e| CommitError::IndexLoad(e.to_string()))?;
+    let unresolved = crate::command::merge::unresolved_conflicted_paths(&original_index, &[]);
+    if !unresolved.is_empty() {
+        return Err(CommitError::UnresolvedConflicts(unresolved.join(", ")));
+    }
+
+    let workdir = util::working_dir();
+    let cur_dir = util::cur_dir();
+    let pathspecs =
+        crate::utils::pathspec::PathspecSet::from_workdir(&args.paths, &cur_dir, &workdir)
+            .map_err(|error| CommitError::AutoStage(error.to_string()))?;
+
+    let file_mode = crate::internal::config::core_file_mode()
+        .await
+        .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
+
+    // Seed the isolated partial index from HEAD's tree (or empty on unborn HEAD).
+    let mut partial_index = Index::new();
+    let mut head_paths = Vec::new();
+    if let Some(head_commit_id) = Head::current_commit_result()
+        .await
+        .map_err(|error| CommitError::HeadUpdate(format!("failed to resolve HEAD: {error}")))?
+    {
+        let head_commit: Commit =
+            load_object(&head_commit_id).map_err(|error| CommitError::ParentCommitLoad {
+                commit_id: head_commit_id.to_string(),
+                detail: error.to_string(),
+            })?;
+        let head_tree: Tree = load_object(&head_commit.tree_id).map_err(|error| {
+            CommitError::TreeCreation(format!(
+                "failed to load HEAD tree '{}': {error}",
+                head_commit.tree_id
+            ))
+        })?;
+        populate_partial_index_from_tree(
+            &head_tree,
+            "",
+            &original_index,
+            &mut partial_index,
+            &mut head_paths,
+        )?;
+    }
+
+    // Collect the tracked universe (stage-0 main index entries union HEAD tree paths).
+    let mut seen_tracked: HashSet<String> =
+        HashSet::with_capacity(original_index.tracked_entries(0).len());
+    let mut tracked_paths: Vec<String> = Vec::new();
+    for entry in original_index.tracked_entries(0) {
+        if seen_tracked.insert(entry.name.clone()) {
+            tracked_paths.push(entry.name.clone());
+        }
+    }
+    for path in head_paths {
+        if seen_tracked.insert(path.clone()) {
+            tracked_paths.push(path);
+        }
+    }
+
+    if let Some(unmatched) = pathspecs.unmatched_positive(&tracked_paths) {
+        return Err(CommitError::AutoStage(format!(
+            "pathspec '{unmatched}' did not match any file(s) known to libra"
+        )));
+    }
+
+    let matched_paths: Vec<String> = tracked_paths
+        .into_iter()
+        .filter(|path| pathspecs.matches_path(path))
+        .collect();
+    if matched_paths.is_empty() {
+        return Err(CommitError::AutoStage(
+            "pathspec did not match any file(s) known to libra".to_string(),
+        ));
+    }
+
+    let storage = ClientStorage::try_init(path::objects())?;
+    let mut main_index_updates: Vec<(String, Option<IndexEntry>)> =
+        Vec::with_capacity(matched_paths.len());
+
+    for rel_str in matched_paths {
+        let rel_path = PathBuf::from(&rel_str);
+        let abs = util::workdir_to_absolute(&rel_path);
+        match std::fs::symlink_metadata(&abs) {
+            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+                let pre_read = Some(meta);
+                let blob = blob_from_file(&abs, true, false)?;
+                save_object_to_storage(&storage, &blob, &blob.id).map_err(|error| {
+                    CommitError::AutoStageWrite {
+                        target: format!("blob object {} for '{}'", blob.id, abs.display()),
+                        detail: error.to_string(),
+                    }
+                })?;
+                let partial_entry = crate::command::verified_index_entry(
+                    &rel_path,
+                    blob.id,
+                    &workdir,
+                    pre_read.as_ref(),
+                )
+                .map_err(|error| {
+                    CommitError::AutoStage(format!("failed to create index entry: {error}"))
+                })?;
+                let main_entry = crate::command::verified_index_entry(
+                    &rel_path,
+                    blob.id,
+                    &workdir,
+                    pre_read.as_ref(),
+                )
+                .map_err(|error| {
+                    CommitError::AutoStage(format!("failed to create index entry: {error}"))
+                })?;
+                crate::utils::index_ext::update_preserving_file_mode_except_intent(
+                    &mut partial_index,
+                    partial_entry,
+                    file_mode,
+                );
+                main_index_updates.push((rel_str, Some(main_entry)));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                partial_index.remove(&rel_str, 0);
+                main_index_updates.push((rel_str, None));
+            }
+            Ok(_) => {
+                return Err(CommitError::AutoStageRead {
+                    path: abs.display().to_string(),
+                    detail: "expected a regular file or symlink for partial commit".to_string(),
+                });
+            }
+            Err(error) => {
+                return Err(CommitError::AutoStageRead {
+                    path: abs.display().to_string(),
+                    detail: format!("failed to inspect partial-commit path: {error}"),
+                });
+            }
+        }
+    }
+
+    let isolated_index = tempfile::NamedTempFile::new_in(parent_dir)
+        .map_err(|error| CommitError::IndexSave(error.to_string()))?;
+    partial_index.save(isolated_index.path()).map_err(|error| {
+        CommitError::IndexSave(format!("failed to save partial index: {error}"))
+    })?;
+    let isolated_path = isolated_index.path().to_path_buf();
+
+    let commit_output = path::with_index_override(
+        isolated_path,
+        run_commit_with_index(args, output, dry_run, message_settings),
+    )
+    .await?;
+
+    // Commit succeeded — mirror ONLY the selected paths onto the live main
+    // index so unselected staged changes (and their stat/flag/extension data)
+    // stay intact.
+    if !dry_run {
+        for (rel_str, maybe_entry) in main_index_updates {
+            match maybe_entry {
+                Some(entry) => {
+                    crate::utils::index_ext::update_preserving_file_mode_except_intent(
+                        &mut original_index,
+                        entry,
+                        file_mode,
+                    );
+                }
+                None => {
+                    original_index.remove(&rel_str, 0);
+                }
+            }
+        }
+        original_index
+            .save(&live_index_path)
+            .map_err(|error| CommitError::IndexSave(format!("failed to save index: {error}")))?;
+        let _ = crate::utils::shared_perm::adjust_shared_perm_for_index(&live_index_path);
+    }
+
+    Ok(commit_output)
 }
 
 async fn run_commit_with_index(
@@ -3621,18 +3874,37 @@ pub async fn execute_safe(args: CommitArgs, output: &OutputConfig) -> CliResult<
                 .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
     }
-    // Partial commit (`commit <path>…`, `--only`, `--pathspec-from-file`) needs
-    // a temporary tree built from HEAD + the selected paths; Libra commits the
-    // whole index. Classify the request instead of failing as an unknown
-    // option (issues/525).
-    if args.only || args.pathspec_from_file.is_some() || !args.paths.is_empty() {
+    // CS-15: positional `<pathspec>...` (with optional `-o`/`--only`) is now
+    // supported via an isolated temporary index. Keep `--pathspec-from-file`
+    // (CS-15c/CS-15g), bare `--only` without paths (CS-15f), partial preview
+    // modes and partial commit during merge (CS-15d), and `-a` + `<pathspec>`
+    // (CS-15e) cleanly rejected until their respective cards land.
+    if args.pathspec_from_file.is_some() || (args.only && args.paths.is_empty()) {
         return Err(CliError::fatal(
-            "partial commit (--only / --pathspec-from-file / <path>) is not implemented; Libra commits the whole index",
+            "partial commit (--only without paths / --pathspec-from-file) is not implemented",
         )
         .with_stable_code(StableErrorCode::Unsupported)
         .with_hint(
-            "stage only what you want to commit (e.g. 'libra add <path>'), then run 'libra commit'",
+            "pass explicit pathspecs (e.g. 'libra commit -o -m <msg> -- <path>') or stage paths with 'libra add'",
         ));
+    }
+    if !args.paths.is_empty() && args.all {
+        return Err(CliError::failure("paths with -a does not make sense")
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if !args.paths.is_empty() {
+        let preview_requested = args.dry_run || args.porcelain || args.short;
+        let in_merge = matches!(
+            crate::command::merge::MergeState::load_optional_sync(),
+            Ok(Some(_))
+        );
+        if preview_requested || in_merge {
+            return Err(CliError::fatal(
+                "partial commit preview or partial commit during a merge is not implemented",
+            )
+            .with_stable_code(StableErrorCode::Unsupported)
+            .with_hint("finish the merge or run 'libra commit <path>' without preview flags"));
+        }
     }
     crate::command::status::warn_sparse_checkout_unsupported_once().await;
     let preview = args.dry_run || args.porcelain || args.short;

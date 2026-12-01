@@ -2491,6 +2491,15 @@ fn parse_fetch_refspec(raw: &str, remote: &str) -> Result<FetchRefspec, FetchErr
             }),
         });
     }
+    if destination.starts_with("refs/tags/")
+        && (source.starts_with("refs/") || source == "HEAD")
+        && !source.starts_with("refs/tags/")
+    {
+        return Err(FetchError::InvalidRefspec {
+            refspec: raw.to_string(),
+            reason: "a refs/tags/* destination requires a refs/tags/* source".to_string(),
+        });
+    }
     validate_fetch_destination(&destination, raw)?;
 
     Ok(FetchRefspec {
@@ -2628,6 +2637,12 @@ fn expand_refspec(
             destination = format!("refs/tags/{short}");
         }
         let tag_destination = destination.starts_with("refs/tags/");
+        if tag_destination && !is_tag {
+            return Err(FetchError::InvalidRefspec {
+                refspec: format!("{}:{}", spec.source, spec.destination),
+                reason: "a refs/tags/* destination requires a refs/tags/* source".to_string(),
+            });
+        }
         let effective_hash = if is_tag && !tag_destination {
             peeled.clone().unwrap_or_else(|| base._hash.clone())
         } else {
@@ -5652,33 +5667,58 @@ async fn compute_fetch_ref_preview(
         }
         let (storage_name, remote_scope) =
             fetch_destination_storage(&plan.destination, &remote_config.name).await?;
-        let old_oid = Branch::find_branch_result(&storage_name, remote_scope.as_deref())
-            .await
-            .map_err(|error| FetchError::UpdateRefs {
-                message: format!(
-                    "failed to inspect fetch destination '{}': {error}",
-                    plan.destination
-                ),
-            })?
-            .map(|branch| branch.commit.to_string());
+        let tag_destination = plan.destination.starts_with("refs/tags/");
+        let old_oid = if let Some(tag_name) = plan.destination.strip_prefix("refs/tags/") {
+            tag::find_tag_ref(tag_name)
+                .await
+                .map_err(|error| FetchError::UpdateRefs {
+                    message: format!(
+                        "failed to inspect fetch destination '{}': {error}",
+                        plan.destination
+                    ),
+                })?
+                .and_then(|tag_ref| tag_ref.target)
+        } else {
+            Branch::find_branch_result(&storage_name, remote_scope.as_deref())
+                .await
+                .map_err(|error| FetchError::UpdateRefs {
+                    message: format!(
+                        "failed to inspect fetch destination '{}': {error}",
+                        plan.destination
+                    ),
+                })?
+                .map(|branch| branch.commit.to_string())
+        };
 
-        reject_checked_out_destination(
-            plan,
-            remote_scope.as_deref(),
-            &checked_out_branches,
-            update_head_ok,
-        )?;
+        if !tag_destination {
+            reject_checked_out_destination(
+                plan,
+                remote_scope.as_deref(),
+                &checked_out_branches,
+                update_head_ok,
+            )?;
+        }
         if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
             continue;
         }
-        let forced =
-            fetch_update_force_status(old_oid.as_deref(), &plan.reference._hash).unwrap_or(false);
+        let forced = if tag_destination {
+            old_oid.is_some()
+        } else {
+            fetch_update_force_status(old_oid.as_deref(), &plan.reference._hash).unwrap_or(false)
+        };
         if forced && !force_override && !plan.force {
             return Err(FetchError::RefUpdateRejected {
-                message: format!(
-                    "non-fast-forward update to '{}' requires '+' in the refspec or --force",
-                    plan.destination
-                ),
+                message: if tag_destination {
+                    format!(
+                        "would clobber existing tag '{}' (requires '+' in the refspec or --force)",
+                        plan.destination
+                    )
+                } else {
+                    format!(
+                        "non-fast-forward update to '{}' requires '+' in the refspec or --force",
+                        plan.destination
+                    )
+                },
             });
         }
         updates.push(FetchRefUpdate {
@@ -6433,13 +6473,24 @@ async fn update_references(
                 if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
                     continue;
                 }
-                let forced = fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash);
+                let forced = if tag_destination {
+                    old_oid.is_some()
+                } else {
+                    fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash)
+                };
                 if forced && !force_override && !plan.force {
                     return Err(FetchError::RefUpdateRejected {
-                        message: format!(
-                            "non-fast-forward update to '{}' requires '+' in the refspec or --force",
-                            plan.destination
-                        ),
+                        message: if tag_destination {
+                            format!(
+                                "would clobber existing tag '{}' (requires '+' in the refspec or --force)",
+                                plan.destination
+                            )
+                        } else {
+                            format!(
+                                "non-fast-forward update to '{}' requires '+' in the refspec or --force",
+                                plan.destination
+                            )
+                        },
                     });
                 }
                 let context = ReflogContext {
@@ -6593,14 +6644,11 @@ async fn update_references(
                             if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
                                 continue;
                             }
-                            let forced = fetch_update_is_forced(
-                                old_oid.as_deref(),
-                                &plan.reference._hash,
-                            );
+                            let forced = old_oid.is_some();
                             if forced && !force_override && !plan.force {
                                 return Err(FetchError::RefUpdateRejected {
                                     message: format!(
-                                        "non-fast-forward update to '{}' requires '+' in the refspec or --force",
+                                        "would clobber existing tag '{}' (requires '+' in the refspec or --force)",
                                         plan.destination
                                     ),
                                 });

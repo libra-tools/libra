@@ -4206,3 +4206,214 @@ fn cli_rename_detection_unchanged() {
         "CLI rename detection must remain unchanged:\n{stdout}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// plan-20261117-diff DIFF-06 (#807): `--patch-with-raw`, `--patch-with-stat`,
+// and `--cumulative` with `--no-patch`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn patch_with_raw_stat_and_cumulative_no_patch() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    fn run_git(repo: &Path, args: &[&str]) -> Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    }
+
+    fn write_f06_committed(root: &Path) {
+        fs::create_dir_all(root.join("d/e")).expect("create d/e");
+        fs::write(root.join("a.txt"), "1\n2\n").expect("write a.txt");
+        fs::write(root.join("d/b.txt"), "x\n").expect("write d/b.txt");
+        fs::write(root.join("d/e/c.txt"), "c\n").expect("write d/e/c.txt");
+        fs::write(root.join("x.sh"), "echo x\n").expect("write x.sh");
+        #[cfg(unix)]
+        fs::set_permissions(root.join("x.sh"), fs::Permissions::from_mode(0o644))
+            .expect("chmod 644 x.sh");
+    }
+
+    fn apply_f06_worktree(root: &Path) {
+        fs::write(root.join("a.txt"), "1\n3\n").expect("modify a.txt");
+        fs::remove_file(root.join("d/b.txt")).expect("delete d/b.txt");
+        fs::write(root.join("d/e/c.txt"), "C\n").expect("modify d/e/c.txt");
+        #[cfg(unix)]
+        fs::set_permissions(root.join("x.sh"), fs::Permissions::from_mode(0o755))
+            .expect("chmod 755 x.sh");
+    }
+
+    let libra_repo = tempdir().expect("libra repo");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], libra_repo.path()),
+        "libra init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], libra_repo.path()),
+        "libra name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "user.email", "test@example.com"],
+            libra_repo.path(),
+        ),
+        "libra email",
+    );
+    write_f06_committed(libra_repo.path());
+    assert_cli_success(
+        &run_libra_command(
+            &["add", "a.txt", "d/b.txt", "d/e/c.txt", "x.sh"],
+            libra_repo.path(),
+        ),
+        "libra add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], libra_repo.path()),
+        "libra commit",
+    );
+    apply_f06_worktree(libra_repo.path());
+
+    let git_repo = tempdir().expect("git repo");
+    assert!(run_git(git_repo.path(), &["init", "-q"]).status.success());
+    assert!(
+        run_git(git_repo.path(), &["config", "user.name", "Test User"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(
+            git_repo.path(),
+            &["config", "user.email", "test@example.com"]
+        )
+        .status
+        .success()
+    );
+    write_f06_committed(git_repo.path());
+    assert!(
+        run_git(
+            git_repo.path(),
+            &["add", "a.txt", "d/b.txt", "d/e/c.txt", "x.sh"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_git(git_repo.path(), &["commit", "-q", "-m", "init"])
+            .status
+            .success()
+    );
+    apply_f06_worktree(git_repo.path());
+
+    let run_pair = |label: &str, args: &[&str]| -> (String, String) {
+        let mut l_args = vec!["diff"];
+        l_args.extend_from_slice(args);
+        let l_out = run_libra_command(&l_args, libra_repo.path());
+        assert_cli_success(&l_out, label);
+        assert!(
+            l_out.stderr.is_empty(),
+            "{label} unexpected stderr: {}",
+            String::from_utf8_lossy(&l_out.stderr)
+        );
+        let mut g_args = vec!["diff"];
+        g_args.extend_from_slice(args);
+        let g_out = run_git(git_repo.path(), &g_args);
+        assert!(
+            g_out.status.success(),
+            "git {label} failed: {}",
+            String::from_utf8_lossy(&g_out.stderr)
+        );
+        (
+            String::from_utf8_lossy(&l_out.stdout).into_owned(),
+            String::from_utf8_lossy(&g_out.stdout).into_owned(),
+        )
+    };
+
+    fn normalize_patch_with_stat(output: &str) -> (Vec<String>, String) {
+        let (stat_part, patch_part) = output
+            .split_once("\n\ndiff --git ")
+            .expect("expected stat section separated by blank line before patch");
+        let stat_lines = stat_part
+            .lines()
+            .map(|line| {
+                if let Some((lhs, rhs)) = line.split_once('|') {
+                    format!("{} |{rhs}", lhs.trim_end())
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        (stat_lines, format!("diff --git {patch_part}"))
+    }
+
+    // AC1: `libra diff --patch-with-raw`
+    let (l_ac1, g_ac1) = run_pair("AC1 --patch-with-raw", &["--patch-with-raw"]);
+    assert_eq!(l_ac1, g_ac1, "AC1 --patch-with-raw mismatch vs git");
+
+    // AC2: `libra diff --patch-with-stat`
+    let (l_ac2, g_ac2) = run_pair("AC2 --patch-with-stat", &["--patch-with-stat"]);
+    assert_eq!(
+        normalize_patch_with_stat(&l_ac2),
+        normalize_patch_with_stat(&g_ac2),
+        "AC2 --patch-with-stat mismatch vs git"
+    );
+
+    // AC3: `libra diff --cumulative --no-patch` -> empty
+    let (l_ac3, g_ac3) = run_pair(
+        "AC3 --cumulative --no-patch",
+        &["--cumulative", "--no-patch"],
+    );
+    assert!(g_ac3.is_empty(), "git AC3 expected empty, got:\n{g_ac3}");
+    assert!(l_ac3.is_empty(), "AC3 expected empty, got:\n{l_ac3}");
+
+    // AC4: `libra diff --no-patch --cumulative` -> cumulative dirstat (non-empty)
+    let (l_ac4, g_ac4) = run_pair(
+        "AC4 --no-patch --cumulative",
+        &["--no-patch", "--cumulative"],
+    );
+    assert!(
+        !l_ac4.is_empty(),
+        "AC4 cumulative dirstat must be non-empty"
+    );
+    assert_eq!(l_ac4, g_ac4, "AC4 --no-patch --cumulative mismatch vs git");
+
+    // AC5: `libra diff --patch-with-raw --no-patch` -> empty
+    let (l_ac5, g_ac5) = run_pair(
+        "AC5 --patch-with-raw --no-patch",
+        &["--patch-with-raw", "--no-patch"],
+    );
+    assert!(g_ac5.is_empty(), "git AC5 expected empty, got:\n{g_ac5}");
+    assert!(l_ac5.is_empty(), "AC5 expected empty, got:\n{l_ac5}");
+
+    // AC6: `libra diff --no-patch --patch-with-raw` -> raw + patch
+    let (l_ac6, g_ac6) = run_pair(
+        "AC6 --no-patch --patch-with-raw",
+        &["--no-patch", "--patch-with-raw"],
+    );
+    assert_eq!(
+        l_ac6, g_ac6,
+        "AC6 --no-patch --patch-with-raw mismatch vs git"
+    );
+
+    // AC7: `libra diff --patch-with-stat --no-patch` -> empty
+    let (l_ac7, g_ac7) = run_pair(
+        "AC7 --patch-with-stat --no-patch",
+        &["--patch-with-stat", "--no-patch"],
+    );
+    assert!(g_ac7.is_empty(), "git AC7 expected empty, got:\n{g_ac7}");
+    assert!(l_ac7.is_empty(), "AC7 expected empty, got:\n{l_ac7}");
+
+    // AC8: `libra diff --no-patch --patch-with-stat` -> stat + patch
+    let (l_ac8, g_ac8) = run_pair(
+        "AC8 --no-patch --patch-with-stat",
+        &["--no-patch", "--patch-with-stat"],
+    );
+    assert_eq!(
+        normalize_patch_with_stat(&l_ac8),
+        normalize_patch_with_stat(&g_ac8),
+        "AC8 --no-patch --patch-with-stat mismatch vs git"
+    );
+}

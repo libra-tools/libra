@@ -165,4 +165,55 @@ mod tests {
         assert_eq!(parsed.program, "prog");
         assert_eq!(parsed.args, vec!["%"]);
     }
+
+    #[test]
+    fn percent_g_rejected() {
+        let err = parse_ext_template("ext::prog %G", ServiceType::UploadPack)
+            .expect_err("%G placeholder must be rejected");
+        assert_eq!(err, ExtTemplateError::UnsupportedPlaceholder('G'));
+    }
+
+    #[test]
+    fn percent_v_rejected() {
+        let err = parse_ext_template("ext::prog %V", ServiceType::UploadPack)
+            .expect_err("%V placeholder must be rejected");
+        assert_eq!(err, ExtTemplateError::UnsupportedPlaceholder('V'));
+    }
+
+    #[test]
+    fn unknown_placeholder_rejected() {
+        let err = parse_ext_template("ext::prog %z", ServiceType::UploadPack)
+            .expect_err("unknown placeholder must be rejected");
+        assert_eq!(err, ExtTemplateError::UnknownPlaceholder('z'));
+    }
+
+    #[test]
+    fn truncated_percent_rejected() {
+        let err = parse_ext_template("ext::prog arg%", ServiceType::UploadPack)
+            .expect_err("trailing bare % must be rejected");
+        assert_eq!(err, ExtTemplateError::TruncatedEscape);
+    }
+
+    #[test]
+    fn leading_space_empty_argument() {
+        let parsed = parse_ext_template("ext:: prog arg", ServiceType::UploadPack)
+            .expect("leading space should produce an empty first argument");
+        assert_eq!(parsed.program, "");
+        assert_eq!(parsed.args, vec!["prog", "arg"]);
+    }
+
+    #[test]
+    fn trailing_space_empty_argument() {
+        let parsed = parse_ext_template("ext::prog arg ", ServiceType::UploadPack)
+            .expect("trailing space should produce an empty trailing argument");
+        assert_eq!(parsed.program, "prog");
+        assert_eq!(parsed.args, vec!["arg", ""]);
+    }
+
+    #[test]
+    fn empty_template_rejected() {
+        let err = parse_ext_template("ext::", ServiceType::UploadPack)
+            .expect_err("empty ext:: template must be rejected");
+        assert_eq!(err, ExtTemplateError::EmptyTemplate);
+    }
 }

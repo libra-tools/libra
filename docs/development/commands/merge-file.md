@@ -49,3 +49,8 @@
 ## 2026-11-25（MX-13 / M-MF MF5）
 
 - 移除 `merge-file` 冲突时的 `warning: conflicts during merge...`（`--stdout` 与原地写入两条路径），stderr 保持与 Git 一致的静默；退出码 1 与冲突标记仍表达结果。补 `merge_file_conflict_is_silent_on_stderr` 覆盖两种路径。`-q/--quiet` 保留为 no-op。
+
+## 2026-12-01（M554-01 & M554-02 / #554）
+
+- M554-01：在 `src/command/merge_file.rs` 新增 `resolve_merge_file_conflict_style`，在解析并读取文件之前按 `ScopedConfig` 作用域层叠读取 `merge.conflictStyle`（仓内 `System -> Global -> Local -> Worktree`，仓外 `System -> Global`，SQLite 与 Redb 双后端均兼容）。非法值即使携带 `--diff3` 也先以 128 (`LBR-CLI-002`) 失败；`zdiff3` 明确以 128 (`LBR-UNSUPPORTED-001`) 拒绝而非回退 `merge`；有效配置由显式 `--diff3` 覆盖。回归：`merge_file_test::issue_554_config_style`。
+- M554-02：修复 `src/command/merge/conflict.rs::resolve_conflicted_content` 的 `ConflictResolution::Union` 分支：当 `ours` 片段非空且不以 `\n` 结尾时，根据前文是否以 `\r\n` 结尾插入 `\r\n` 或 `\n` 分隔符后再拼接 `theirs`，不引入多余尾随 LF，保持 `--ours`/`--theirs` 原合同。回归：`merge_file_test::issue_554_union_eof`、`merge::tests::union_retains_only_both_conflicting_sides_in_order`。

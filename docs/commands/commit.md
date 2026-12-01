@@ -130,9 +130,15 @@ message (editor mode strips `# Conflicts:` comments; `--no-edit` keeps them;
 applied. `--amend` during a merge is refused (exit 128). `--dry-run` writes
 nothing, keeps merge state, and prints a preview instead of a fake
 `[branch hash]` line. After `merge --squash`, the following commit is
-single-parent, prefills `SQUASH_MSG`, and deletes that file. Partial
-`commit <path>` / `commit -o <path>` is recognised but refused with
-`LBR-UNSUPPORTED-001` (exit 128); stage only the intended paths first.
+single-parent, prefills `SQUASH_MSG`, and deletes that file. Partial commits
+(`libra commit [OPTIONS] [-o|--only] -- <pathspec>...`) build an isolated
+temporary index from `HEAD` plus the working-tree content of the selected
+tracked paths so the new commit includes only those paths, while updating only
+the selected paths in the main index after commit and preserving all other
+staged entries; if a hook or commit step fails, `HEAD` and the main index remain
+unchanged. Bare `--only` without pathspecs, `--pathspec-from-file`, partial
+preview modes, and partial commits during a merge remain refused with
+`LBR-UNSUPPORTED-001` (exit 128).
 
 For a deleted conflict, use `commit -a` only when all tracked changes belong in
 the commit. A parent replaced by a file or symlink makes its tracked children

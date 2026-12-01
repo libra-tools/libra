@@ -36,7 +36,9 @@ still come from the stored commit object.
 
 log -g lists reflog entries newest first
 
-Instead of walking commit parent links, `-g` / `--walk-reflogs` walks the reflog entries of the selected ref (default `HEAD`; a bare branch name such as `B` resolves to `refs/heads/B`) from newest to oldest (`timestamp DESC`, breaking ties by `id DESC`), truncated by `-n` / `-<N>`. In custom `--format` / `--pretty` templates, `%gs` expands to the reflog subject `<action>: <message>`. In the default format, two headers are inserted immediately after the `commit <hash>` line: `Reflog: <selector>@{<n>} (<committer name> <<committer email>>)` and `Reflog message: <action>: <message>`. Combining `-g` with `--graph`, `--reverse`, a negative revision range (`A..B`, `A...B`, `^X`), `--json`, `--machine`, or `--oneline` fails closed before emitting any reflog output.
+log -g rejects graph, reverse, and history ranges
+
+Instead of walking commit parent links, `-g` / `--walk-reflogs` walks the reflog entries of the selected ref (default `HEAD`; a bare branch name such as `B` resolves to `refs/heads/B`) from newest to oldest (`timestamp DESC`, breaking ties by `id DESC`), truncated by `-n` / `-<N>`. In custom `--format` / `--pretty` templates, `%gs` expands to the reflog subject `<action>: <message>`. In the default format, two headers are inserted immediately after the `commit <hash>` line: `Reflog: <selector>@{<n>} (<committer name> <<committer email>>)` and `Reflog message: <action>: <message>`. Combining `-g` with `--graph` or `--reverse` exits 128 (`options '--graph' and '--walk-reflogs' cannot be used together` / `options '--reverse' and '--walk-reflogs' cannot be used together`); combining `-g` with a negative revision range (`A..B`, `A...B`, `^X`) exits 128 (`cannot combine --walk-reflogs with history-limiting options`); combining `-g` with `--json`, `--machine`, or `--oneline` fails closed before emitting any reflog output.
 
 ```bash
 libra log -g -2

@@ -10599,3 +10599,91 @@ fn log_issue1040_reflog_zero_count_emits_empty() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+// ===========================================================================
+// Issue #1040 I1040-04: `log -g` 128-class mutual exclusions
+// ===========================================================================
+
+#[test]
+fn log_issue1040_reflog_graph_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "--graph"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn log_issue1040_reflog_graph_stderr() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "--graph"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("options '--graph' and '--walk-reflogs' cannot be used together"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_reverse_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "--reverse"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn log_issue1040_reflog_reverse_stderr() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "--reverse"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("options '--reverse' and '--walk-reflogs' cannot be used together"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_range_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "HEAD~1..HEAD"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn log_issue1040_reflog_range_stderr() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "HEAD~1..HEAD"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot combine --walk-reflogs with history-limiting options"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_range_symmetric_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "HEAD~1...HEAD"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn log_issue1040_reflog_range_negative_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "^HEAD"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}

@@ -35,6 +35,8 @@ Without a from line, a commit continues from the tip that this stream last set f
 
 A from line may name a full refs/ path or a full object ID followed by ^0.
 
+- 2026-12-01（LG-24 / #478，ADR-LG-13）：新增 `--force`、`--stats`/`--no-stats`（与 `--quiet` 后者生效）、`--big-file-threshold=<n>[k|m|g]`（非法值 129）、`--done` 及 `feature force`/`feature done`（数据指令之后出现拒绝）；`progress` 改输出到 stdout，统计块（含 `Total objects`/`blobs`/`trees`/`commits`/`tags`/`Total branches`/`marks` 与汇总行，不含 Git 内存分配行）改输出到 stderr；未指定 `--force` 的非快进分支更新输出 Git 同文 warning、跳过该分支、照常更新其余 refs 并以退出码 1 结束；保留既有位置 `<file>` 与 `--dry-run` 扩展并显式文档化。回归：`fast_import_test::test_fast_import_options_and_streams_matrix`。
+
 ## 当前状态
 
 - 公开：`Commands::FastImport`。

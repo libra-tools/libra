@@ -49,9 +49,10 @@ const CAT_FILE_LONG_ABOUT: &str = "Inspect Git objects or Libra AI history objec
 
 Modes:
   - Git modes: use exactly one of -t/-s/-p/-e and provide OBJECT.
+  - Raw type mode: pass `<TYPE> <OBJECT>` (`blob`, `tree`, `commit`, or `tag`) without a mode flag to peel and write raw object bytes.
   - Git batch modes (stdin): --batch-check / --batch / --batch-command read object
-    names (or info/contents commands) from stdin instead of OBJECT, with an optional
-    =<format> for the header line.
+    names (or info/contents commands) from stdin instead of positional arguments, with an optional
+    =<format> for the header line. Batch modes take no positional arguments.
   - Batch input is read and answered one line at a time: without --buffer each
     response is flushed before the next line is read. Input is raw bytes; a line
     that is not valid UTF-8 cannot name an object and is reported as missing.
@@ -61,13 +62,14 @@ Modes:
   - AI listing modes: use --ai-list <TYPE> or --ai-list-types.
 
 Notes:
-  - OBJECT is ignored for all --ai* and --batch* modes.
+  - Positional OBJECT is ignored for single-argument --ai* modes; batch modes reject positional arguments.
   - --ai and --ai-type search the AI history branch and can resolve persisted session objects such as ai_session.
   - If the same ID exists under multiple AI types, pass TYPE:ID to disambiguate.
   - --ai on ai_session objects prints a unified session summary before full JSON.
   - --ai-list accepts built-in AI types as well as any type already present in the history branch.";
 
 const CAT_FILE_AFTER_HELP: &str = "EXAMPLES:
+    libra cat-file commit HEAD                              Write the raw commit object bytes for HEAD
     libra cat-file -p HEAD                                  Pretty-print the commit object at HEAD
     libra cat-file -t 'HEAD^{tree}'                         Print the type of HEAD's tree
     libra cat-file -p 'HEAD:src/main.rs'                    Print a blob selected by tree path
@@ -170,14 +172,11 @@ pub struct CatFileArgs {
     #[clap(long = "ai-list-types", group = "mode")]
     pub ai_list_types: bool,
 
-    /// Git object hash or ref. Required only for -t/-s/-p/-e and ignored for all --ai* modes.
-    #[clap(value_name = "OBJECT")]
-    pub object: Option<String>,
-
-    /// Second positional: `<type> <object>` form. When present, `object` holds
-    /// the type (`blob`/`tree`/`commit`/`tag`) and this field the object name.
-    #[clap(value_name = "OBJECT")]
-    pub second_object: Option<String>,
+    /// Git object spec (`[<TYPE>] <OBJECT>`). Required for `-t`/`-s`/`-p`/`-e`;
+    /// two arguments `<TYPE> <OBJECT>` print raw object bytes without a mode flag;
+    /// rejected by batch modes; ignored for single-argument `--ai*` modes.
+    #[clap(value_name = "[<TYPE>] <OBJECT>")]
+    pub objects: Vec<String>,
 }
 
 /// Known AI object type names stored under the `libra/intent` orphan branch.
@@ -319,75 +318,118 @@ async fn ensure_ai_listable_type(hm: &AiHistoryReader, type_name: &str) -> CliRe
     .with_stable_code(StableErrorCode::CliInvalidTarget))
 }
 
-/// `cat-file <type> <object>`: peel tags (and a commit to its tree) until the
-/// requested type matches, then write the object's raw bytes (Git's
-/// `odb_read_object_peeled`).
-async fn print_typed_object(type_name: &str, target: &str) {
+/// `cat-file <type> <object>` (ADR-CF-02): resolve `<object>` first, validate
+/// `<type>` (case-sensitive `blob`/`tree`/`commit`/`tag`, D-type exit 128 on
+/// invalid type), peel tags (and a commit to its tree when `tree` is
+/// requested), then write raw object bytes or emit the `--json` raw envelope.
+async fn execute_raw_typed_object(
+    type_name: &str,
+    target: &str,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    use base64::Engine as _;
     use git_internal::internal::object::{commit::Commit, tag::Tag, types::ObjectType};
 
+    let storage = ClientStorage::try_init(path::objects())?;
+    let mut hash = resolve_object_safe(target, &storage).await?;
+
     if !matches!(type_name, "blob" | "tree" | "commit" | "tag") {
-        cat_file_exit_error(CliError::command_usage(format!(
-            "invalid object type '{type_name}'; expected blob, tree, commit, or tag"
-        )));
+        return Err(
+            CliError::fatal(format!("invalid object type \"{type_name}\""))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+        );
     }
-    let storage = cat_file_storage();
-    let mut hash = resolve_object(target, &storage).await;
 
     let mut resolved = None;
     for _ in 0..64 {
-        let object_type = match storage.get_object_type(&hash) {
-            Ok(object_type) => object_type,
-            Err(_) => cat_file_exit_error(invalid_object_name_error(target)),
-        };
+        let object_type = storage
+            .get_object_type(&hash)
+            .or_else(|error| {
+                if matches!(error, GitError::ObjectNotFound(_))
+                    && crate::command::try_lazy_fetch_object(&hash)
+                {
+                    storage.get_object_type(&hash)
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|error| match error {
+                GitError::ObjectNotFound(_) => invalid_object_name_error(target),
+                _ => CliError::fatal(format!(
+                    "could not resolve object type for {target}: {error}"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt),
+            })?;
         if object_type.to_string() == type_name {
             resolved = Some(hash);
             break;
         }
         match object_type {
             ObjectType::Tag => {
-                let tag: Tag = match load_object(&hash) {
-                    Ok(tag) => tag,
-                    Err(error) => cat_file_exit_error(CliError::fatal(format!(
-                        "failed to read tag {hash}: {error}"
-                    ))),
-                };
+                let tag: Tag = load_object(&hash).map_err(|error| {
+                    CliError::fatal(format!("failed to read tag {hash}: {error}"))
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
                 hash = tag.object_hash;
             }
             ObjectType::Commit if type_name == "tree" => {
-                let commit: Commit = match load_object(&hash) {
-                    Ok(commit) => commit,
-                    Err(error) => cat_file_exit_error(CliError::fatal(format!(
-                        "failed to read commit {hash}: {error}"
-                    ))),
-                };
+                let commit: Commit = load_object(&hash).map_err(|error| {
+                    CliError::fatal(format!("failed to read commit {hash}: {error}"))
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
                 hash = commit.tree_id;
             }
-            other => {
-                cat_file_exit_error(
-                    CliError::fatal(format!("object {hash} is a {other}, not a {type_name}"))
+            _ => {
+                return Err(
+                    CliError::fatal(format!("libra cat-file {target}: bad file"))
                         .with_stable_code(StableErrorCode::CliInvalidTarget),
                 );
             }
         }
     }
-    let Some(hash) = resolved else {
-        cat_file_exit_error(
-            CliError::fatal(format!("could not peel {target} to a {type_name}"))
+
+    let Some(resolved_hash) = resolved else {
+        return Err(
+            CliError::fatal(format!("libra cat-file {target}: bad file"))
                 .with_stable_code(StableErrorCode::CliInvalidTarget),
         );
     };
-    let data = match storage.get(&hash) {
-        Ok(data) => data,
-        Err(_) => cat_file_exit_error(invalid_object_name_error(target)),
-    };
-    use std::io::Write;
-    let stdout = std::io::stdout();
-    let mut writer = stdout.lock();
-    if let Err(error) = writer.write_all(&data).and_then(|()| writer.flush()) {
-        cat_file_exit_error(CliError::io(format!(
-            "failed to write object data: {error}"
-        )));
+
+    let data = storage.get(&resolved_hash).map_err(|error| match error {
+        GitError::ObjectNotFound(_) => invalid_object_name_error(target),
+        _ => CliError::fatal(format!("unable to read object {resolved_hash}: {error}"))
+            .with_stable_code(StableErrorCode::IoReadFailed),
+    })?;
+
+    if output.is_json() {
+        emit_json_data(
+            "cat-file",
+            &serde_json::json!({
+                "mode": "raw",
+                "object": target,
+                "object_type": type_name,
+                "hash": resolved_hash.to_string(),
+                "size": data.len(),
+                "content_base64": base64::engine::general_purpose::STANDARD.encode(&data),
+            }),
+            output,
+        )?;
+        return Ok(());
     }
+
+    if !output.quiet {
+        let stdout = std::io::stdout();
+        let mut writer = stdout.lock();
+        if let Err(error) = writer.write_all(&data).and_then(|()| writer.flush())
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(CliError::io(format!(
+                "failed to write object data: {error}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn cat_file_exit_error(error: CliError) -> ! {
@@ -402,80 +444,60 @@ fn cat_file_storage() -> ClientStorage {
     }
 }
 
+fn selected_git_option_flag(args: &CatFileArgs) -> Option<&'static str> {
+    if args.show_type {
+        Some("-t")
+    } else if args.show_size {
+        Some("-s")
+    } else if args.pretty_print {
+        Some("-p")
+    } else if args.check_exist {
+        Some("-e")
+    } else {
+        None
+    }
+}
+
+fn has_ai_mode(args: &CatFileArgs) -> bool {
+    args.ai_list_types
+        || args.ai_list.is_some()
+        || args.ai_object.is_some()
+        || args.ai_type.is_some()
+}
+
 pub async fn execute(args: CatFileArgs) {
-    // ── `<type> <object>` form: validated before ANY mode dispatch ──────
-    if args.second_object.is_some() {
-        let mode_active = args.show_type
-            || args.show_size
-            || args.pretty_print
-            || args.check_exist
-            || args.batch.is_some()
-            || args.batch_check.is_some()
-            || args.batch_command.is_some()
-            || args.buffer
-            || args.ai_object.is_some()
-            || args.ai_type.is_some()
-            || args.ai_list.is_some()
-            || args.ai_list_types;
-        if mode_active {
-            cat_file_exit_error(CliError::command_usage(
-                "<type> <object> cannot be combined with -t/-s/-p/-e/--batch*/--ai* flags",
-            ));
-        }
-        let type_name = args.object.as_deref().unwrap_or_default();
-        let target = args.second_object.as_deref().unwrap_or_default();
-        print_typed_object(type_name, target).await;
-        return;
+    if let Err(error) = execute_safe(args, &OutputConfig::default()).await {
+        cat_file_exit_error(error);
     }
+}
 
-    // ── AI modes (no positional object arg required) ────────────────────
-    if args.ai_list_types {
-        ai_list_types().await;
-        return;
-    }
-    if let Some(ref type_name) = args.ai_list {
-        ai_list_objects(type_name).await;
-        return;
-    }
-    if let Some(ref uuid) = args.ai_object {
-        ai_pretty_print(uuid).await;
-        return;
-    }
-    if let Some(ref uuid) = args.ai_type {
-        ai_show_type(uuid).await;
-        return;
-    }
-
-    // ── Git modes (positional object arg required) ──────────────────────
-    let object_ref = match args.object {
-        Some(ref o) => o.as_str(),
-        None => cat_file_exit_error(CliError::command_usage(
-            "<object> is required for Git object modes",
-        )),
-    };
-
-    let storage = cat_file_storage();
-    let hash = resolve_object(object_ref, &storage).await;
+async fn execute_human_git_option(args: &CatFileArgs, object_ref: &str) -> CliResult<()> {
+    let storage = ClientStorage::try_init(path::objects())?;
+    let hash = resolve_object_safe(object_ref, &storage).await?;
 
     if args.check_exist {
         check_object_exists(&hash, &storage);
-        return;
+        return Ok(());
     }
 
-    let obj_type = match storage.get_object_type(&hash) {
-        Ok(t) => t,
-        Err(error) => match error {
-            GitError::ObjectNotFound(_) => {
-                cat_file_exit_error(invalid_object_name_error(object_ref))
+    let obj_type = storage
+        .get_object_type(&hash)
+        .or_else(|error| {
+            if matches!(error, GitError::ObjectNotFound(_))
+                && crate::command::try_lazy_fetch_object(&hash)
+            {
+                storage.get_object_type(&hash)
+            } else {
+                Err(error)
             }
-            _ => cat_file_exit_error(
-                CliError::fatal(format!(
-                    "could not resolve object type for {object_ref}: {error}"
-                ))
-                .with_stable_code(StableErrorCode::RepoCorrupt),
-            ),
-        },
-    };
+        })
+        .map_err(|error| match error {
+            GitError::ObjectNotFound(_) => invalid_object_name_error(object_ref),
+            _ => CliError::fatal(format!(
+                "could not resolve object type for {object_ref}: {error}"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt),
+        })?;
 
     if args.show_type {
         println!("{}", obj_type);
@@ -483,30 +505,20 @@ pub async fn execute(args: CatFileArgs) {
         print_object_size(&storage, &hash);
     } else if args.pretty_print {
         pretty_print_object(&hash, obj_type);
-    } else {
-        cat_file_exit_error(CliError::command_usage(
-            "one of '-t', '-s', '-p', '-e' or an --ai* flag is required",
-        ));
     }
+    Ok(())
 }
 
-/// Thin wrapper for CLI dispatch. Internal errors are still handled via
-/// `eprintln!` + `process::exit`.
-///
-/// # Known limitations
-///
-/// `execute()` handles errors internally and never propagates them, so the
-/// safe path only delegates to it for plain human-output mode.
+/// Safe entry point for CLI dispatch (`CF-01` / `CF-02`).
 pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult<()> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
 
+    let is_batch_mode =
+        args.batch.is_some() || args.batch_check.is_some() || args.batch_command.is_some();
+
     // `--buffer` only makes sense with a batch mode (it governs batch output
     // flushing), matching Git which rejects `--buffer` on its own.
-    if args.buffer
-        && args.batch.is_none()
-        && args.batch_check.is_none()
-        && args.batch_command.is_none()
-    {
+    if args.buffer && !is_batch_mode {
         return Err(CliError::command_usage(
             "--buffer requires --batch, --batch-check, or --batch-command",
         )
@@ -526,7 +538,16 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
                 .with_stable_code(StableErrorCode::CliInvalidArguments));
             }
         };
+        if !args.objects.is_empty() {
+            return Err(CliError::fatal("batch modes take no arguments")
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
         return run_batch_all_objects(include_content, fmt, args.buffer).await;
+    }
+
+    if is_batch_mode && !args.objects.is_empty() {
+        return Err(CliError::fatal("batch modes take no arguments")
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
     if let Some(fmt) = &args.batch_check {
@@ -541,17 +562,59 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
         return run_batch_command(fmt, args.buffer).await;
     }
 
-    if args.check_exist && !output.is_json() {
-        execute(args).await;
-        return Ok(());
+    // ── AI modes (single optional positional ignored; >=2 conflicts with `<type> <object>`) ──
+    if has_ai_mode(&args) {
+        if args.objects.len() >= 2 {
+            return Err(CliError::command_usage(
+                "<type> <object> cannot be combined with -t/-s/-p/-e/--batch*/--ai* flags",
+            ));
+        }
+        if !output.quiet && !output.is_json() {
+            if args.ai_list_types {
+                ai_list_types().await;
+            } else if let Some(ref type_name) = args.ai_list {
+                ai_list_objects(type_name).await;
+            } else if let Some(ref uuid) = args.ai_object {
+                ai_pretty_print(uuid).await;
+            } else if let Some(ref uuid) = args.ai_type {
+                ai_show_type(uuid).await;
+            }
+            return Ok(());
+        }
+        return execute_with_output_contract(args, output).await;
     }
 
-    if !output.quiet && !output.is_json() {
-        execute(args).await;
-        return Ok(());
+    // ── Git option modes (`-t`, `-s`, `-p`, `-e`) ───────────────────────
+    if let Some(flag) = selected_git_option_flag(&args) {
+        if args.objects.is_empty() {
+            return Err(CliError::fatal(format!("<object> required with '{flag}'"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        if args.objects.len() > 1 {
+            return Err(CliError::fatal("too many arguments")
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        if args.check_exist && !output.is_json() {
+            return execute_human_git_option(&args, &args.objects[0]).await;
+        }
+        if !output.quiet && !output.is_json() {
+            return execute_human_git_option(&args, &args.objects[0]).await;
+        }
+        return execute_with_output_contract(args, output).await;
     }
 
-    execute_with_output_contract(args, output).await
+    // ── No mode flag: `<type> <object>` raw mode (ADR-CF-02) ────────────
+    match args.objects.as_slice() {
+        [] => Err(CliError::command_usage(
+            "<object> is required for Git object modes",
+        )),
+        [type_name, target] => execute_raw_typed_object(type_name, target, output).await,
+        other => Err(CliError::fatal(format!(
+            "only two arguments allowed in <type> <object> mode, not {}",
+            other.len()
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)),
+    }
 }
 
 async fn execute_with_output_contract(args: CatFileArgs, output: &OutputConfig) -> CliResult<()> {
@@ -608,8 +671,9 @@ async fn execute_with_output_contract(args: CatFileArgs, output: &OutputConfig) 
     }
 
     let object_ref = args
-        .object
-        .as_deref()
+        .objects
+        .first()
+        .map(String::as_str)
         .ok_or_else(|| CliError::command_usage("<object> is required for Git object modes"))?;
 
     if args.check_exist {
@@ -1334,16 +1398,6 @@ async fn ai_show_type_data(uuid: &str) -> CliResult<String> {
         .map(|(_hash, type_name)| type_name)
 }
 
-/// Resolve a user-supplied object reference to an `ObjectHash`.
-///
-/// Supports branch names, tags, HEAD, and raw hex hashes.
-async fn resolve_object(object_ref: &str, storage: &ClientStorage) -> ObjectHash {
-    match resolve_object_safe(object_ref, storage).await {
-        Ok(object_id) => object_id,
-        Err(error) => cat_file_exit_error(error),
-    }
-}
-
 /// Exit with 0 if the object exists, 1 otherwise, without printing diagnostics.
 fn check_object_exists(hash: &ObjectHash, storage: &ClientStorage) {
     match storage.exist_checked(hash) {
@@ -1964,7 +2018,13 @@ mod tests {
         assert!(!args.show_size);
         assert!(!args.pretty_print);
         assert!(!args.check_exist);
-        assert_eq!(args.object, Some("abc123".to_string()));
+        assert_eq!(args.objects, vec!["abc123".to_string()]);
+    }
+
+    #[test]
+    fn cf01_args_accept_type_and_object() {
+        let args = CatFileArgs::try_parse_from(["cat-file", "commit", "HEAD"]).unwrap();
+        assert_eq!(args.objects, vec!["commit".to_string(), "HEAD".to_string()]);
     }
 
     #[test]
@@ -1978,7 +2038,7 @@ mod tests {
     fn test_args_parsing_pretty() {
         let args = CatFileArgs::try_parse_from(["cat-file", "-p", "HEAD"]).unwrap();
         assert!(args.pretty_print);
-        assert_eq!(args.object, Some("HEAD".to_string()));
+        assert_eq!(args.objects, vec!["HEAD".to_string()]);
     }
 
     #[test]
@@ -2048,7 +2108,8 @@ mod tests {
         command.write_long_help(&mut help).unwrap();
         let help = String::from_utf8(help).unwrap();
 
-        assert!(help.contains("OBJECT is ignored for all --ai* and --batch* modes"));
+        assert!(help.contains("batch modes reject positional arguments"));
+        assert!(help.contains("libra cat-file commit HEAD"));
         assert!(help.contains("persisted session objects such as ai_session"));
         assert!(help.contains("TYPE:ID"));
         assert!(help.contains("--ai-type <ID>"));

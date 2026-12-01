@@ -48,6 +48,8 @@ libra config set --add remote.origin.fetch \
 
 显式 refspec 覆盖配置映射。形如 `fetch origin dev` 的裸源仍会下载该引用并写入 `FETCH_HEAD`；若已配置的 `remote.<name>.fetch` 并不映射 `dev`，则不会新建远程跟踪分支（对齐单分支克隆；issues/474 CL-05）。`remote add -t` 与 `remote set-branches` 写入的具体 `remote.<name>.fetch` 会被后续 fetch 严格执行；配置变量名大小写不敏感，因此 `remote.origin.Fetch` 之类的拼写也会生效。目标可为 `refs/heads/*`、`refs/remotes/<remote>/*` 或其它合法 `refs/*`（如 `refs/tags/*`；保留 `HEAD` 目标会被拒绝）；`+refs/*:refs/*` 的 mirror refspec 还会映射其它合法的 `refs/*` 名称。多个目标引用、对应 reflog 与 `refs/remotes/<name>/HEAD` 在同一个 SQLite 事务中提交；任何目标被拒绝都会回滚整批引用更新。非快进需要映射前导 `+` 或 `--force`；写入任一 linked worktree 正在 checkout 的本地分支会被拒绝（`core.bare=true` 的裸仓库跳过该检查）。完整 fetch 的有效映射不再包含远端默认 source 分支时，会删除失效的缓存 remote HEAD。显式 `refs/tags/…:<dst>` refspec 会抓取 tag object（及 peeled commit）；全局标签自动跟随仍由 `--tags` / `--no-tags` 控制。
 
+`refs/tags/*` 目标 refspec（精确形式 `refs/tags/<name>:refs/tags/<name>` 或单通配 `refs/tags/*:refs/tags/*`）要求源也位于 `refs/tags/*` 下；把非 tag 源映射到 `refs/tags/*`（如 `+refs/heads/main:refs/tags/x`）会以 `LBR-CLI-002` 拒绝（`a refs/tags/* destination requires a refs/tags/* source`）。新建 tag 始终允许，而更新已有 tag 必须带 `+` 或 `--force`；否则在引用事务内原子拒绝（`LBR-CONFLICT-002`，退出码 `128`，消息 `would clobber existing tag '<dst>' (requires '+' in the refspec or --force)`）：同批所有其它分支/tag、reflog 与 `FETCH_HEAD` 均不写入，仅保留事务前已安装的 pack 对象（与 Git 逐 ref 拒绝并退出 `1` 属有意差异）。若需在配置了 `refs/tags/*` 目标的仓库上降级回旧版本二进制，请先执行 `libra config unset --all remote.origin.fetch`。
+
 ## 选项
 
 `--no-write-fetch-head` 完成对象与引用更新但不创建、不改写 `FETCH_HEAD`（单 remote、`--all`、`--multiple` 一致）；`--write-fetch-head` 可撤销它（最后出现的标志生效），且 `--dry-run` 始终不写该文件（即使显式给出 `--write-fetch-head`）。
@@ -530,6 +532,8 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 ## `ext::` 传输策略
 
 ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
 
 ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
 

@@ -28,7 +28,7 @@ plumbing raw 记录使用完整对象 id（SHA-1 40 位 / SHA-256 64 位），�
 |------|------|------|
 | `-p`, `--patch` | 输出补丁而非 raw 记录。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--no-patch --patch` 与 `-s -p` 输出补丁，`--patch --no-patch` 抑制输出）；与 `--raw` 组合（`-p --raw`、`--raw -p`、`-s -p --raw`）输出 raw 记录、空行与补丁。 | `libra diff-files -p` |
 | `--raw` | 强制 raw 记录（默认，可重复）。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--no-patch --raw` 与 `--raw --no-patch --raw` 输出 raw，`--raw --no-patch` 与 `--raw --raw --no-patch` 抑制输出）。 | `libra diff-files --raw` |
-| `--patch-with-raw` | 同时输出 raw 记录、空行与 unified 补丁（等价于 `-p --raw`）。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--patch-with-raw --no-patch` 抑制输出，`--no-patch --patch-with-raw` 输出 raw + 补丁）。 | `libra diff-files --patch-with-raw` |
+| `--patch-with-raw` | 同时输出 raw 记录、空行与 unified 补丁（等价于 `-p --raw`），经共享 diff 渲染器执行并显式注入 `--no-ext-diff`，默认不调用已配置的 `diff.external` 外部驱动。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--patch-with-raw --no-patch` 抑制输出，`--no-patch --patch-with-raw` 输出 raw + 补丁）。干净工作树或路径过滤后无差异时输出为空且退出 `0`；stat-dirty 导致 raw 非空而补丁为空时保留尾随空行（末尾两个 LF），与 Git 一致。 | `libra diff-files --patch-with-raw` |
 | `--patch-with-stat` | 在单次 diff 中同时输出 diffstat 汇总、空行与 unified 补丁。与 `-s`/`--no-patch` 遵循命令行后出现优先语义（`--patch-with-stat --no-patch` 抑制输出，`--no-patch --patch-with-stat` 输出 stat + 补丁）。 | `libra diff-files --patch-with-stat` |
 | `--stat` | 生成 diffstat 统计摘要；与 `-s`/`--no-patch` 组合时仅抑制补丁体，保留 diffstat 输出。 | `libra diff-files --stat` |
 | `--numstat` | 输出机器可读的每文件增删行数统计；与 `-s`/`--no-patch` 组合时保留 numstat 输出。 | `libra diff-files --numstat` |

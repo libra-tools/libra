@@ -187,3 +187,5 @@ NothingToCommit 按工作树状态分型
 commit rejects -m with fixup amend or reword and unknown prefixes.
 
 Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+
+- 2026-12-01（CS-15 / #757）：在 `src/command/commit.rs` 实现 `<pathspec>...` 与 `-o`/`--only` 隔离索引部分提交（`run_commit_partial_only` + `populate_partial_index_from_tree`，复用 `PathspecSet::from_workdir` 与 `path::with_index_override`）：以 `HEAD` 树 + 所选路径工作区内容构造临时索引并仅在提交成功后把所选路径写回主索引，保留未选路径的暂存内容与元数据；hook/提交失败时主索引与 `HEAD` 不变。回归：`commit_test::commit_partial_pathspec_only`、`commit_test::commit_partial_pathspec_scaling`。

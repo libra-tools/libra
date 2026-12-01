@@ -111,6 +111,11 @@ pub struct ForEachRefArgs {
     #[clap(long = "exclude", value_name = "PATTERN")]
     pub exclude: Vec<String>,
 
+    /// Resume listing after MARKER in lexicographical byte order on full
+    /// refnames. Mutually exclusive with positional `<pattern>` and `--sort`.
+    #[clap(long = "start-after", value_name = "MARKER")]
+    pub start_after: Option<String>,
+
     /// Quote each interpolated field for `eval` in `sh` (single-quote escaping).
     #[clap(long = "shell", conflicts_with_all = ["perl", "python", "tcl"])]
     pub shell: bool,
@@ -316,6 +321,23 @@ async fn worktree_paths_by_ref() -> HashMap<String, String> {
 }
 
 async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
+    // F553-05: validate `--start-after` mutual exclusions before enumerating
+    // refs or emitting any output (matches Git's 128 fatal diagnostics).
+    if _args.start_after.is_some() {
+        if !_args.patterns.is_empty() {
+            return Err(CliError::fatal("cannot use --start-after with patterns")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        if _args.sort.is_some() {
+            return Err(
+                CliError::fatal("cannot use --start-after with custom sort options")
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+    }
+
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
 
     let show_all = _args.all || (!_args.heads && !_args.tags && !_args.remotes);
@@ -445,6 +467,12 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
                 .iter()
                 .any(|pattern| matches_ref_pattern(&entry.refname, pattern))
         });
+    }
+
+    // F553-01: `--start-after=<marker>` filters to refs whose full refname
+    // sorts strictly after `marker` in lexicographical byte order.
+    if let Some(marker) = _args.start_after.as_deref() {
+        entries.retain(|entry| entry.refname.as_bytes() > marker.as_bytes());
     }
 
     // Date-based sort keys (`committerdate` / `authordate` / `creatordate`)

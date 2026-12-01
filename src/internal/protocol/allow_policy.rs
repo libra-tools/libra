@@ -470,4 +470,183 @@ mod tests {
             other => panic!("expected ConfigRead error, got: {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn decrypt_failure_propagates() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let encrypted_local = tmp.path().join("encrypted-local.db");
+        let missing_global = tmp.path().join("missing-global.db");
+        let missing_system = tmp.path().join("missing-system.db");
+
+        // Seed an encrypted entry in local scope without a matching vault key so
+        // decryption fails closed instead of falling back or swallowing the error.
+        let local_db = create_database_for_role(
+            encrypted_local.to_str().expect("utf8 db path"),
+            DatabaseRole::Repository,
+        )
+        .await
+        .expect("create local db");
+        ConfigKv::add_with_conn(&local_db, "protocol.ext.allow", "deadbeef", true)
+            .await
+            .expect("seed encrypted local entry");
+        local_db.close().await.expect("close local db");
+
+        let local_err = evaluate_ext_policy_with_sources(
+            ProtocolPolicyEnv::default(),
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::ExplicitDb(&encrypted_local),
+                global: Some(&missing_global),
+                system: Some(&missing_system),
+            },
+        )
+        .await
+        .expect_err("encrypted local entry without vault key must fail closed");
+
+        match local_err {
+            ProtocolPolicyError::ConfigRead { key, detail } => {
+                assert_eq!(key, "protocol.ext.allow");
+                assert!(
+                    detail.to_ascii_lowercase().contains("decrypt"),
+                    "expected decryption error detail, got: {detail}"
+                );
+            }
+            other => panic!("expected ConfigRead error for local decrypt failure, got: {other:?}"),
+        }
+
+        // Also verify unshadowed system-scope decryption failures are propagated
+        // (unlike `read_cascaded_config_value_strict`, which skips system errors).
+        let encrypted_system = tmp.path().join("encrypted-system.db");
+        let system_db = create_database_for_role(
+            encrypted_system.to_str().expect("utf8 db path"),
+            DatabaseRole::SystemConfig,
+        )
+        .await
+        .expect("create system db");
+        ConfigKv::add_with_conn(&system_db, "protocol.ext.allow", "deadbeef", true)
+            .await
+            .expect("seed encrypted system entry");
+        system_db.close().await.expect("close system db");
+
+        let sys_err = evaluate_ext_policy_with_sources(
+            ProtocolPolicyEnv::default(),
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&missing_global),
+                system: Some(&encrypted_system),
+            },
+        )
+        .await
+        .expect_err("encrypted system entry must fail closed");
+
+        match sys_err {
+            ProtocolPolicyError::ConfigRead { key, detail } => {
+                assert_eq!(key, "protocol.ext.allow");
+                assert!(
+                    detail.to_ascii_lowercase().contains("encrypted"),
+                    "expected encrypted system config error detail, got: {detail}"
+                );
+            }
+            other => panic!("expected ConfigRead error for system decrypt failure, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_failure_propagates() {
+        use sea_orm::{ConnectionTrait as _, Statement};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let future_global = tmp.path().join("future-global.db");
+        let missing_system = tmp.path().join("missing-system.db");
+
+        let global_db = create_database_for_role(
+            future_global.to_str().expect("utf8 db path"),
+            DatabaseRole::GlobalConfig,
+        )
+        .await
+        .expect("create global config db");
+        let backend = global_db.get_database_backend();
+        global_db
+            .execute_raw(Statement::from_sql_and_values(
+                backend,
+                "INSERT INTO configuration_schema_versions (version, name, applied_at) VALUES (?, ?, ?)",
+                [
+                    999_999_999i64.into(),
+                    "test_incompatible_future_schema".into(),
+                    "2026-12-01T00:00:00Z".into(),
+                ],
+            ))
+            .await
+            .expect("insert future configuration schema version");
+        global_db.close().await.expect("close global config db");
+
+        let err = evaluate_ext_policy_with_sources(
+            ProtocolPolicyEnv::default(),
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&future_global),
+                system: Some(&missing_system),
+            },
+        )
+        .await
+        .expect_err("incompatible future global schema must fail closed");
+
+        match err {
+            ProtocolPolicyError::ConfigRead { key, detail } => {
+                assert_eq!(key, "protocol.ext.allow");
+                assert!(
+                    detail.contains("newer") || detail.contains("schema"),
+                    "expected incompatible schema error detail, got: {detail}"
+                );
+            }
+            other => panic!("expected ConfigRead error for incompatible schema, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_value_case_insensitive() {
+        let lower = evaluate_protocol_policy("ext", ProtocolPolicyEnv::default(), |key| {
+            let response = match key {
+                "protocol.ext.allow" => Ok(Some("always".to_string())),
+                _ => Ok(None),
+            };
+            async move { response }
+        })
+        .await
+        .expect("lowercase always must succeed");
+
+        let upper = evaluate_protocol_policy("ext", ProtocolPolicyEnv::default(), |key| {
+            let response = match key {
+                "protocol.ext.allow" => Ok(Some("ALWAYS".to_string())),
+                _ => Ok(None),
+            };
+            async move { response }
+        })
+        .await
+        .expect("uppercase ALWAYS must succeed");
+
+        assert_eq!(upper, ProtocolPolicyDecision::Allow);
+        assert_eq!(upper, lower);
+    }
+
+    #[tokio::test]
+    async fn user_false_denies() {
+        let decision = evaluate_protocol_policy(
+            "ext",
+            ProtocolPolicyEnv {
+                allow_protocol: None,
+                protocol_from_user: Some("0"),
+            },
+            |key| {
+                let response = match key {
+                    "protocol.ext.allow" => Ok(Some("user".to_string())),
+                    _ => Ok(None),
+                };
+                async move { response }
+            },
+        )
+        .await
+        .expect("user policy with GIT_PROTOCOL_FROM_USER=0 must evaluate cleanly");
+
+        assert_eq!(decision, ProtocolPolicyDecision::Deny);
+    }
 }

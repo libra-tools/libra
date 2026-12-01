@@ -17,7 +17,7 @@ Libra 用 `--ai*` 标志扩展了经典命令，用于检查存储在 `libra/int
 
 必须且只能指定一个模式标志。
 
-未给出任何模式标志时，双位置参数 `<type> <object>` 形式输出剥离到 `<type>`（`blob`/`tree`/`commit`/`tag`）的**原始字节**：附注标签按目标逐层剥离，`tree` 请求会把提交剥离到其 tree（tree 为二进制对象，不是 `-p` 列表）。无法剥离到该类型为 `LBR-CLI-003`，未知类型为 `LBR-CLI-002`；任何模式标志（`-t`/`-s`/`-p`/`-e`/`--batch*`/`--ai*`）与双位置形式同用都以 `LBR-CLI-002` 拒绝（校验先于全部模式分派）。Git 模式（`-t`、`-s`、`-p`、`-e`）需要位置 `OBJECT` 参数。AI 模式（`--ai`、`--ai-type`、`--ai-list`、`--ai-list-types`）忽略 `OBJECT`，并在 AI history 分支上操作。
+未给出任何模式标志时，双位置参数 `<type> <object>` 形式（如 `libra cat-file commit HEAD`）输出剥离到 `<type>`（`blob`/`tree`/`commit`/`tag`）的**原始字节**（不追加换行）：附注标签按目标逐层剥离（请求 `blob` 时可剥离指向 blob 的 tag），请求 `tree` 时把提交剥离到其 tree（tree 为二进制对象，不是 `-p` 列表）。先解析 `<object>` 再校验 `<type>`：对象名无法解析时以 `LBR-CLI-003`（退出 129）报 `Not a valid object name <object>`；类型名非法（区分大小写）时按 D 型以 `LBR-CLI-002`、退出 `128` 报 `invalid object type "<type>"`；无法剥离到该类型时按 T 型以 `LBR-CLI-003`（退出 129）报 `libra cat-file <object>: bad file`（与 Git 退出 128 属有意差异）。无模式标志给出 1 个或 3+ 个位置参数时以 `LBR-CLI-002`（退出 129）报 `only two arguments allowed in <type> <object> mode, not <n>`。Git 选项模式（`-t`/`-s`/`-p`/`-e`）缺对象时报 `<object> required with '-<c>'`，多于 1 个位置参数时报 `too many arguments`（均为 `LBR-CLI-002`、退出 129）。Batch 模式（`--batch`/`--batch-check`/`--batch-command`，含 `--batch-all-objects`）不接受位置参数，在读取 stdin 之前以 `LBR-CLI-002`（退出 129）报 `batch modes take no arguments`；`--json`/`--machine` 下 `<type> <object>` 输出 `{"mode":"raw","object":<参数>,"object_type":<type>,"hash":<oid>,"size":<字节数>,"content_base64":<标准 base64>}`。AI 模式（`--ai`/`--ai-type`/`--ai-list`/`--ai-list-types`）忽略单个位置 `OBJECT`（给 2+ 个位置参数仍以 `LBR-CLI-002` 拒绝），并在 AI history 分支上操作。
 
 Git 对象模式与 batch 输入复用 `rev-parse` 的严格 resolver：支持 ref/唯一 OID 前缀、`@`、parent 导航、typed/递归 peel、数字 reflog selector 与 `REV:path`。resolver 必须消费完整输入，因此 `HEAD^{tree}junk` 这类非法后缀会被拒绝，不会只解析一部分。
 
@@ -46,7 +46,7 @@ Batch 模式逐行读取 stdin，并在读取下一行之前先输出当前行�
 | `--ai-type <ID>` | | 打印给定 ID 的 AI 对象类型。 |
 | `--ai-list <TYPE>` | | 列出给定类型的所有 AI 对象（例如 `intent`、`patchset`、`event`）。 |
 | `--ai-list-types` | | 列出 history 分支中存在的所有 AI 对象类型。 |
-| `<OBJECT>` | | Git 对象 spec：哈希/ref、typed peel、数字 reflog selector 或 `REV:path`。`-t`/`-s`/`-p`/`-e` 必需；`--ai*` 模式忽略；batch 模式改从 stdin 读取对象 spec。 |
+| `[<TYPE>] <OBJECT>` | | Git 对象 spec：哈希/ref、typed peel、数字 reflog selector 或 `REV:path`。`-t`/`-s`/`-p`/`-e` 必需（缺失报 `<object> required with '-<c>'`，多余报 `too many arguments`）；batch 模式拒绝位置参数（`batch modes take no arguments`）；`--ai*` 模式忽略单个位置参数；无模式标志时传两个参数 `<TYPE> <OBJECT>`（如 `libra cat-file commit HEAD`）。 |
 
 ### 示例
 
@@ -252,13 +252,12 @@ Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Li
 
 | 场景 | StableErrorCode | 退出码 |
 |----------|-----------------|------|
-| 无效对象 / 修订 | `LBR-CLI-003` | 129 |
-| 不支持的参数组合 | `LBR-CLI-002` | 129 |
+| 无效对象 / 修订或无法剥离（`Not a valid object name …`、`libra cat-file <object>: bad file`，T 型） | `LBR-CLI-003` | 129 |
+| `<type> <object>` 非法类型名（`invalid object type "<type>"`，D 型，对齐 Git `die()`） | `LBR-CLI-002` | 128 |
+| 位置参数个数 / 模式组合错误（`only two arguments allowed in <type> <object> mode, not <n>`、`too many arguments`、`<object> required with '-<c>'`、`batch modes take no arguments`、`<object> is required for Git object modes`，U/C 型） | `LBR-CLI-002` | 129 |
 | 无法读取对象数据 | `LBR-IO-001` / `LBR-REPO-002` | 128 |
 
-> 退出码说明：无法解析的对象名与无效参数组合退出 `129`（`LBR-CLI-003` / `LBR-CLI-002`），
-> 这是与 Git `128` 的有意差异（ADR-PL-02）。`-e` 存在性探测保持与 Git 完全一致：
-> 存在 `0`，格式正确但缺失 `1`（静默），非法名称 `129`。
+> 退出码说明：无法解析的对象名与无法剥离（T 型）退出 `129`（`LBR-CLI-003`），与 Git `128` 属有意差异（ADR-PL-02）；Git 以 `die()` 拒绝的类型/内容错误（D 型，如 `invalid object type "<type>"`）以 `LBR-CLI-002` 退出 `128`；用法与参数个数错误（U/C 型）以 `LBR-CLI-002` 退出 `129`。`-e` 存在性探测保持与 Git 完全一致：存在 `0`，格式正确但缺失 `1`（静默），非法名称 `129`。
 
 
 > 支持 `--separate-git-dir` 指针布局：当 `<worktree>/.libra` 是指向 `<dir>` 的 `gitdir:` 指针文件（由 `libra clone --separate-git-dir` 创建）时，本命令会解析真实元数据目录并读取 `<dir>/libra.db` 与 `<dir>/objects`，而不是 `<worktree>/.libra`。

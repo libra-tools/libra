@@ -496,3 +496,377 @@ fn merge_file_conflict_is_silent_on_stderr() {
             .contains("<<<<<<< ours")
     );
 }
+
+// ===========================================================================
+// Issue #554 M554-01: `merge.conflictStyle` configuration cascade
+// ===========================================================================
+
+#[test]
+fn issue_554_config_style() {
+    use super::run_libra_command_with_env;
+
+    let env_dir = tempfile::tempdir().expect("isolated config env");
+    let home = env_dir.path().join("home");
+    let xdg = env_dir.path().join("xdg");
+    let global_dir = env_dir.path().join("global");
+    let system_dir = env_dir.path().join("system");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    fs::create_dir_all(&global_dir).unwrap();
+    fs::create_dir_all(&system_dir).unwrap();
+    let global_db = global_dir.join("config.db");
+    let system_db = system_dir.join("config.db");
+    let home_s = home.to_string_lossy().into_owned();
+    let xdg_s = xdg.to_string_lossy().into_owned();
+    let global_s = global_db.to_string_lossy().into_owned();
+    let system_s = system_db.to_string_lossy().into_owned();
+    let iso_env: [(&str, &str); 4] = [
+        ("HOME", &home_s),
+        ("XDG_CONFIG_HOME", &xdg_s),
+        ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+        ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+    ];
+
+    let repo = tempfile::tempdir().expect("repo");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], root, &iso_env),
+        "init repo",
+    );
+    write_inputs(
+        root,
+        "top\nOURS\nbottom\n",
+        "top\nBASE\nbottom\n",
+        "top\nTHEIRS\nbottom\n",
+    );
+
+    // Baseline explicit `--diff3` and default `merge` outputs.
+    let explicit_diff3 = run_libra_command_with_env(
+        &[
+            "merge-file",
+            "--diff3",
+            "-p",
+            "ours.txt",
+            "base.txt",
+            "theirs.txt",
+        ],
+        root,
+        &iso_env,
+    );
+    assert_eq!(explicit_diff3.status.code(), Some(1));
+    assert!(stdout_str(&explicit_diff3).contains("||||||| base.txt"));
+
+    // AC4: no config -> default `merge` style (no `|||||||` section).
+    let no_cfg = run_libra_command_with_env(
+        &["merge-file", "-p", "ours.txt", "base.txt", "theirs.txt"],
+        root,
+        &iso_env,
+    );
+    assert_eq!(no_cfg.status.code(), Some(1));
+    assert!(!stdout_str(&no_cfg).contains("|||||||"));
+
+    // AC1: local `merge.conflictStyle=diff3` overrides global `merge`.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--global", "merge.conflictStyle", "merge"],
+            root,
+            &iso_env,
+        ),
+        "set global merge",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--local", "merge.conflictStyle", "diff3"],
+            root,
+            &iso_env,
+        ),
+        "set local diff3",
+    );
+    let local_diff3 = run_libra_command_with_env(
+        &["merge-file", "-p", "ours.txt", "base.txt", "theirs.txt"],
+        root,
+        &iso_env,
+    );
+    assert_eq!(local_diff3.status.code(), Some(1));
+    assert_eq!(
+        local_diff3.stdout, explicit_diff3.stdout,
+        "AC1: local diff3 must match explicit --diff3"
+    );
+
+    // AC5: custom `--marker-size` config-driven diff3 matches explicit `--diff3 --marker-size=10`.
+    let explicit_ms = run_libra_command_with_env(
+        &[
+            "merge-file",
+            "--diff3",
+            "--marker-size=10",
+            "-p",
+            "ours.txt",
+            "base.txt",
+            "theirs.txt",
+        ],
+        root,
+        &iso_env,
+    );
+    assert_eq!(explicit_ms.status.code(), Some(1));
+    let config_ms = run_libra_command_with_env(
+        &[
+            "merge-file",
+            "--marker-size=10",
+            "-p",
+            "ours.txt",
+            "base.txt",
+            "theirs.txt",
+        ],
+        root,
+        &iso_env,
+    );
+    assert_eq!(config_ms.status.code(), Some(1));
+    assert_eq!(
+        config_ms.stdout, explicit_ms.stdout,
+        "AC5: config diff3 with --marker-size must match explicit --diff3"
+    );
+
+    // AC3: explicit `--diff3` overrides valid local `merge` style.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--local", "merge.conflictStyle", "merge"],
+            root,
+            &iso_env,
+        ),
+        "set local merge",
+    );
+    let override_diff3 = run_libra_command_with_env(
+        &[
+            "merge-file",
+            "--diff3",
+            "-p",
+            "ours.txt",
+            "base.txt",
+            "theirs.txt",
+        ],
+        root,
+        &iso_env,
+    );
+    assert_eq!(override_diff3.status.code(), Some(1));
+    assert_eq!(override_diff3.stdout, explicit_diff3.stdout);
+
+    // AC2: outside-repo isolated global `merge.conflictStyle=diff3` takes effect.
+    let outside = tempfile::tempdir().expect("outside dir");
+    write_inputs(
+        outside.path(),
+        "top\nOURS\nbottom\n",
+        "top\nBASE\nbottom\n",
+        "top\nTHEIRS\nbottom\n",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--global", "merge.conflictStyle", "diff3"],
+            outside.path(),
+            &iso_env,
+        ),
+        "set global diff3 outside repo",
+    );
+    let outside_cfg = run_libra_command_with_env(
+        &["merge-file", "-p", "ours.txt", "base.txt", "theirs.txt"],
+        outside.path(),
+        &iso_env,
+    );
+    assert_eq!(outside_cfg.status.code(), Some(1));
+    assert_eq!(
+        outside_cfg.stdout, explicit_diff3.stdout,
+        "AC2: global diff3 must work outside a repository"
+    );
+
+    // AC7: known `zdiff3` config is explicitly rejected (must NOT fall back to `merge`).
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--local", "merge.conflictStyle", "zdiff3"],
+            root,
+            &iso_env,
+        ),
+        "set local zdiff3",
+    );
+    let zdiff3 = run_libra_command_with_env(
+        &["merge-file", "-p", "ours.txt", "base.txt", "theirs.txt"],
+        root,
+        &iso_env,
+    );
+    assert_eq!(zdiff3.status.code(), Some(128), "AC7: zdiff3 must exit 128");
+    assert!(zdiff3.stdout.is_empty());
+    let zdiff3_err = String::from_utf8_lossy(&zdiff3.stderr);
+    assert!(
+        zdiff3_err.contains("zdiff3") && zdiff3_err.contains("not supported"),
+        "AC7: zdiff3 must explain unsupported, got: {zdiff3_err}"
+    );
+
+    // AC6: invalid config fails FIRST even when explicit `--diff3` is passed.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--local", "merge.conflictStyle", "bogus"],
+            root,
+            &iso_env,
+        ),
+        "set local bogus",
+    );
+    let invalid = run_libra_command_with_env(
+        &[
+            "merge-file",
+            "--diff3",
+            "-p",
+            "ours.txt",
+            "base.txt",
+            "theirs.txt",
+        ],
+        root,
+        &iso_env,
+    );
+    assert_eq!(
+        invalid.status.code(),
+        Some(128),
+        "AC6: invalid conflictStyle must exit 128 even with --diff3"
+    );
+    assert!(invalid.stdout.is_empty());
+    let invalid_err = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        invalid_err.contains("bogus") && invalid_err.contains("merge.conflictStyle"),
+        "AC6: expected invalid conflictStyle diagnostic, got: {invalid_err}"
+    );
+}
+
+// ===========================================================================
+// Issue #554 M554-02: `--union` without trailing newline
+// ===========================================================================
+
+#[test]
+fn issue_554_union_eof() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    let run_case =
+        |flag: &str, ours: &[u8], base: &[u8], theirs: &[u8]| -> (Option<i32>, Vec<u8>) {
+            fs::write(root.join("ours.txt"), ours).unwrap();
+            fs::write(root.join("base.txt"), base).unwrap();
+            fs::write(root.join("theirs.txt"), theirs).unwrap();
+            let out = merge_file(root, &[flag, "-p"]);
+            (out.status.code(), out.stdout)
+        };
+
+    // AC1 & AC2: original TC-3153 fixture -> exact bytes `line1\nline2\nline3x\nline3y`, exit 0, last byte `y`.
+    let (rc, out) = run_case(
+        "--union",
+        b"line1\nline2\nline3x",
+        b"line1\nline2\nline3",
+        b"line1\nline2\nline3y",
+    );
+    assert_eq!(rc, Some(0), "AC2: union must exit 0");
+    assert_eq!(
+        out, b"line1\nline2\nline3x\nline3y",
+        "AC1: exact TC-3153 bytes"
+    );
+    assert_eq!(
+        out.last().copied(),
+        Some(b'y'),
+        "AC1: final byte must be 'y', not LF"
+    );
+
+    // AC3: one side empty (matches Git xmerge).
+    let (rc, out) = run_case("--union", b"", b"base", b"theirs");
+    assert_eq!(rc, Some(0));
+    assert_eq!(out, b"theirs", "AC3: empty ours + non-LF theirs");
+
+    let (rc, out) = run_case("--union", b"ours", b"base", b"");
+    assert_eq!(rc, Some(0));
+    assert_eq!(
+        out, b"ours\n",
+        "AC3: non-LF ours + empty theirs matches Git"
+    );
+
+    // AC4: both sides already have trailing LF -> no extra or missing LF.
+    let (rc, out) = run_case(
+        "--union",
+        b"line1\nline2\nline3x\n",
+        b"line1\nline2\nline3\n",
+        b"line1\nline2\nline3y\n",
+    );
+    assert_eq!(rc, Some(0));
+    assert_eq!(
+        out, b"line1\nline2\nline3x\nline3y\n",
+        "AC4: both trailing LF"
+    );
+
+    // AC5: mixed LF/CRLF and CRLF without trailing newline match Git byte-for-byte.
+    let (rc, out) = run_case(
+        "--union",
+        b"line1\r\nline2\r\nline3x",
+        b"line1\r\nline2\r\nline3",
+        b"line1\r\nline2\r\nline3y",
+    );
+    assert_eq!(rc, Some(0));
+    assert_eq!(
+        out, b"line1\r\nline2\r\nline3x\r\nline3y",
+        "AC5: CRLF inputs insert CRLF separator"
+    );
+
+    let (rc, out) = run_case(
+        "--union",
+        b"line1\r\nline2\r\nline3x\r\n",
+        b"line1\r\nline2\r\nline3",
+        b"line1\r\nline2\r\nline3y",
+    );
+    assert_eq!(rc, Some(0));
+    assert_eq!(
+        out, b"line1\r\nline2\r\nline3x\r\nline3y",
+        "AC5: ours ends with CRLF, theirs lacks EOL"
+    );
+
+    // AC6: `--ours` does not regress (no extra LF appended).
+    let (rc, out) = run_case(
+        "--ours",
+        b"line1\nline2\nline3x",
+        b"line1\nline2\nline3",
+        b"line1\nline2\nline3y",
+    );
+    assert_eq!(rc, Some(0));
+    assert_eq!(
+        out, b"line1\nline2\nline3x",
+        "AC6: --ours preserves raw bytes"
+    );
+
+    // AC7: `--theirs` does not regress (no extra LF appended).
+    let (rc, out) = run_case(
+        "--theirs",
+        b"line1\nline2\nline3x",
+        b"line1\nline2\nline3",
+        b"line1\nline2\nline3y",
+    );
+    assert_eq!(rc, Some(0));
+    assert_eq!(
+        out, b"line1\nline2\nline3y",
+        "AC7: --theirs preserves raw bytes"
+    );
+
+    // AC8: single side missing trailing LF matches Git raw input bytes (no phantom LF from markers).
+    let (rc, out) = run_case(
+        "--union",
+        b"line1\nline2\nline3x",
+        b"line1\nline2\nline3",
+        b"line1\nline2\nline3y\n",
+    );
+    assert_eq!(rc, Some(0));
+    assert_eq!(
+        out, b"line1\nline2\nline3x\nline3y\n",
+        "AC8: ours lacks LF, theirs has LF"
+    );
+
+    let (rc, out) = run_case(
+        "--union",
+        b"line1\nline2\nline3x\n",
+        b"line1\nline2\nline3",
+        b"line1\nline2\nline3y",
+    );
+    assert_eq!(rc, Some(0));
+    assert_eq!(
+        out, b"line1\nline2\nline3x\nline3y",
+        "AC8: ours has LF, theirs lacks LF"
+    );
+}

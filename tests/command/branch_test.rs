@@ -5881,3 +5881,90 @@ fn branch_upstream_detached_explicit() {
         c2
     );
 }
+
+// ---------------------------------------------------------------------------
+// BR-07 (plan-20261117-branch.md / #685): @{-1} & @{-1}@{upstream} branch names
+// ---------------------------------------------------------------------------
+
+#[test]
+fn branch_previous_branch_upstream() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(root.join("c2.txt"), "c2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "c2.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2"], root),
+        "commit c2",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "base", &c1], root),
+        "branch base c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--set-upstream-to", "main", "base"], root),
+        "set upstream of base to main",
+    );
+
+    // Checkout history: main -> third -> other -> main.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "third", &c1], root),
+        "switch -c third c1",
+    );
+    fs::write(root.join("t1.txt"), "t1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "t1.txt"], root), "add t1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "t1"], root),
+        "commit t1",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "other", &c1], root),
+        "switch -c other c1",
+    );
+    fs::write(root.join("o0.txt"), "o0\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "o0.txt"], root), "add o0");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "o0"], root),
+        "commit o0",
+    );
+    fs::write(root.join("o1.txt"), "o1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "o1.txt"], root), "add o1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "o1"], root),
+        "commit o1",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+
+    // AC5: `libra branch --set-upstream-to base @{-1}` sets branch.other.merge = refs/heads/base
+    let ac5 = run_libra_command(&["branch", "--set-upstream-to", "base", "@{-1}"], root);
+    assert_cli_success(&ac5, "AC5 branch --set-upstream-to base @{-1}");
+    let merge_cfg = run_libra_command(&["config", "get", "branch.other.merge"], root);
+    assert_cli_success(&merge_cfg, "config get branch.other.merge");
+    assert_eq!(
+        String::from_utf8_lossy(&merge_cfg.stdout).trim(),
+        "refs/heads/base"
+    );
+
+    // AC6: `libra branch --unset-upstream @{-1}@{upstream}` removes branch.base.merge
+    let ac6 = run_libra_command(&["branch", "--unset-upstream", "@{-1}@{upstream}"], root);
+    assert_cli_success(&ac6, "AC6 branch --unset-upstream @{-1}@{upstream}");
+    let base_merge = run_libra_command(&["config", "get", "branch.base.merge"], root);
+    assert!(
+        !base_merge.status.success(),
+        "AC6 expected branch.base.merge to be absent, got stdout={}",
+        String::from_utf8_lossy(&base_merge.stdout)
+    );
+    let list_cfg = run_libra_command(&["config", "--list"], root);
+    assert_cli_success(&list_cfg, "config --list");
+    assert!(
+        !String::from_utf8_lossy(&list_cfg.stdout).contains("branch.base.merge="),
+        "AC6 branch.base.merge still present in config --list"
+    );
+}

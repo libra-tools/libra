@@ -26,7 +26,9 @@ libra log [OPTIONS] [<revision-range>] [[--] <path>...]
 
 log -g lists reflog entries newest first
 
-`-g` / `--walk-reflogs` 不再沿提交父指针遍历，而是按从新到旧的顺序（先按 `timestamp` 降序、同秒按 `id` 降序）读取所选引用（默认 `HEAD`，裸分支名如 `B` 解析为 `refs/heads/B`）的 reflog 记录，并支持 `-n` / `-<N>` 截断。在自定义 `--format` / `--pretty` 模板中，`%gs` 展开为 `<action>: <message>`；在默认格式中，`commit <hash>` 行之后紧跟 `Reflog: <selector>@{<n>} (<committer name> <<committer email>>)` 与 `Reflog message: <action>: <message>` 两行。与 `--graph`、`--reverse`、带负端的修订范围（`A..B`、`A...B`、`^X`）、`--json`、`--machine` 或 `--oneline` 组合会在输出任何 reflog 结果前 fail-closed 退出。
+log -g rejects graph, reverse, and history ranges
+
+`-g` / `--walk-reflogs` 不再沿提交父指针遍历，而是按从新到旧的顺序（先按 `timestamp` 降序、同秒按 `id` 降序）读取所选引用（默认 `HEAD`，裸分支名如 `B` 解析为 `refs/heads/B`）的 reflog 记录，并支持 `-n` / `-<N>` 截断。在自定义 `--format` / `--pretty` 模板中，`%gs` 展开为 `<action>: <message>`；在默认格式中，`commit <hash>` 行之后紧跟 `Reflog: <selector>@{<n>} (<committer name> <<committer email>>)` 与 `Reflog message: <action>: <message>` 两行。与 `--graph` 或 `--reverse` 同用时以退出码 128 拒绝（`options '--graph' and '--walk-reflogs' cannot be used together` / `options '--reverse' and '--walk-reflogs' cannot be used together`）；与带负端的修订范围（`A..B`、`A...B`、`^X`）同用时以退出码 128 拒绝（`cannot combine --walk-reflogs with history-limiting options`）；与 `--json`、`--machine` 或 `--oneline` 组合同样会在输出任何 reflog 结果前 fail-closed 退出。
 
 ```bash
 libra log -g -2

@@ -5,7 +5,7 @@
 ## 概要
 
 ```
-libra repack [-a|--all] [-d|--delete] [-l|--local] [-q|--quiet]
+libra repack [-a|--all] [-A] [-d|--delete] [-l|--local] [-q|--quiet]
              [--window <N>] [--depth <N>]
 ```
 
@@ -13,7 +13,7 @@ libra repack [-a|--all] [-d|--delete] [-l|--local] [-q|--quiet]
 
 `repack` 将仓库对象编码进一个新的 `pack-<checksum>.pack`（以及匹配的 `pack-<checksum>.idx`），位于 `.libra/objects/pack/` 下。它使用与 `maintenance` tasks 相同的共享 pack writer，因此 Libra 在磁盘上写出的每个 pack 都经过一个格式良好的编码器 — 生成的 pack 可通过 `libra index-pack` 和 `libra verify-pack` 往返验证。
 
-默认只打包当前为 **loose** 的可达对象；已经位于现有 pack 中的对象保持原位。`--all` 会扩大集合到所有可达对象，生成一个合并后的单一 pack。
+默认只打包当前为 **loose** 的可达对象；已经位于现有 pack 中的对象保持原位。`--all` 会扩大集合到所有可达对象，生成一个合并后的单一 pack。带 -d 时，-A 在删除旧 pack 之前先把其中不可达对象写成 loose。不带 -d 时，-A 的对象选择与 -a 相同。loose 写入、持久化或 borrower 失败时保留旧 pack 与 index，并以非零退出。.keep 文件仍保留该 pack。
 
 可达性从 refs、reflogs 和 index 计算 — 与 `libra maintenance run --task gc` 完全相同 — 因此仅被 reflog 引用的对象永远不会被丢弃。
 
@@ -24,6 +24,7 @@ libra repack [-a|--all] [-d|--delete] [-l|--local] [-q|--quiet]
 | 选项 | 说明 |
 |------|------|
 | `-a`, `--all` | 把所有可达对象（包括已存储在 pack 中的对象）打包进一个新的单一 pack。 |
+| `-A` | 与 `-d` 一起使用时，先把旧 pack 中的不可达对象写成 loose。 |
 | `-d`, `--delete` | 打包后删除现在已位于新 pack 中的 loose objects。只删除 object id 位于新 pack 中的文件。与 `-a` 组合时，对象全部被新 pack 覆盖的旧 pack 也会被删除 — 但只在新 pack 与索引写入并同步落盘之后，且删除前会逐个 pack 重新确认覆盖（任一对象未被覆盖则保留该 pack）。有其他仓库通过 alternates 借用本对象库时拒绝删除（`LBR-CONFLICT-002`）。 |
 | `-l`, `--local` | 跳过仅存在于 alternate 对象目录中的对象（`pack-objects --local` 语义）；alternate 专属对象保持原位。 |
 | `-q`, `--quiet` | 抑制信息摘要。 |
@@ -39,7 +40,7 @@ libra repack [-a|--all] [-d|--delete] [-l|--local] [-q|--quiet]
 
 ## 兼容性
 
-这是 Git `git repack` 的聚焦子集。Libra 每次运行通过共享 writer 写出一个新 pack，支持 `--window`/`--depth` delta 调优（以及 `-a -d` 的冗余 *pack* 删除）；geometric repacking（`--geometric`）、bitmap 生成与 `.keep` 处理未实现。见 [`COMPATIBILITY.md`](../../../COMPATIBILITY.md)。
+这是 Git `git repack` 的聚焦子集。Libra 每次运行通过共享 writer 写出一个新 pack，支持 `--window`/`--depth` delta 调优（以及 `-a -d` 的冗余 *pack* 删除、`-A -d` 的不可达对象 loose 化与 `.keep` 保留）；geometric repacking（`--geometric`）与 bitmap 生成未实现。见 [`COMPATIBILITY.md`](../../../COMPATIBILITY.md)。
 
 ## 示例
 

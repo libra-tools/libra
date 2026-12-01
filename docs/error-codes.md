@@ -100,7 +100,7 @@ structured report is always present.
 | `129` | `LBR-CLI-003` | `cli` | Invalid object, revision, pathspec, or move target | bad ref, invalid pathspec, outside-repo move target, `update-ref <newvalue>` naming an unresolvable revision or an object that is not a commit ; `update-ref` fatals exit `128` instead — see the note below the table |
 | `128` | `LBR-REPO-001` | `repo` | Not inside a Libra repository | running repo commands outside `.libra` |
 | `128` | `LBR-REPO-002` | `repo` | Repository metadata is corrupt or incompatible | missing DB, corrupted metadata, missing/corrupt nested HEAD tree in `status` (affected OID and `libra fsck`/object-restoration hint; no partial status) |
-| `128` | `LBR-REPO-003` | `repo` | Repository state blocks the operation | no commits yet, detached state mismatch, missing configured remote |
+| `128` | `LBR-REPO-003` | `repo` | Repository state blocks the operation | no commits yet, detached state mismatch, missing configured remote, re-initializing an existing repository with a different `--object-format` (`attempt to reinitialize repository with different hash`, `IN-02`) |
 | `128` | `LBR-WORKTREE-001` | `repo` | Pagination cursor is malformed, foreign, or expired | `libra worktree doctor --cursor <garbage>` |
 | `128` | `LBR-WORKTREE-002` | `repo` | A worktree/workspace scope is corrupt or unreadable, so the diagnosis would be incomplete | `libra worktree doctor` where a `workspace_record` row or the worktree registry cannot be read |
 | `128` | `LBR-CONFIG-001` | `config` | Required Global/System config has a future configuration schema or unsupported migration receipt | `pull`, `push`, `fetch`, `clone`, or `cloud` must not silently ignore unsupported defaults; `configuration_schema_versions` is role-scoped and known Repository receipts / valid configuration barriers are accepted |
@@ -182,6 +182,18 @@ structured report is always present.
 > `Error-Code: LBR-CLI-002` and exits `128`; `libra update-ref refs/heads/x 1111111111111111111111111111111111111111`
 > prints `Error-Code: LBR-CLI-003` and exits `128`. Aligning the implementation with the table
 > would change an already-published exit-code contract, so the table records the exception instead.
+>
+> **cat-file D-type exit-code exception** — `cat-file` content/type errors that correspond to Git
+> `die()` (exit `128`) use `LBR-CLI-002` with exit code **128** (instead of `129` used for U-type
+> CLI usage errors). Currently covered: `invalid object type "<type>"` in `<type> <object>` mode
+> (`CF-01`).
+>
+> **update-index exit-code exception** — `update-index` fatal errors and legacy `--cacheinfo`
+> content/validation errors using `LBR-CLI-002` / `LBR-CLI-003` exit **128** (e.g.,
+> `libra update-index --cacheinfo 100644 badid a.txt` prints `fatal: git update-index: --cacheinfo
+> cannot add badid` with exit `128`), whereas CLI grammar errors (`--cacheinfo` with too few tokens,
+> `--cacheinfo=<value>`, `-`-prefixed legacy `--cacheinfo` `<object>`/`<path>` operands, and
+> `--stdin`/`--index-info` not being the last argument) exit **129** before index selection (`UX-01`).
 
 ## Stable Codes By Category
 

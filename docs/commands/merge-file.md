@@ -8,24 +8,39 @@ conflict markers are identical.
 ## Synopsis
 
 ```
-libra merge-file [-p|--stdout] [--diff3] [-q|--quiet] <current> <base> <other>
+libra merge-file [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--theirs|--union] [-L <label>]... [--marker-size=<n>] <current> <base> <other>
 ```
 
 ## Description
 
 `merge-file` incorporates the changes that lead from `<base>` to `<other>` into
 `<current>`. Where both sides changed the same lines, a conflict is recorded
-with markers:
+with markers labelled by the file names by default (overridable with up to three
+`-L <label>` options):
 
 ```
-<<<<<<< ours
+<<<<<<< <current>
 ...lines from <current>...
 =======
 ...lines from <other>...
->>>>>>> theirs
+>>>>>>> <other>
 ```
 
-With `--diff3`, the base section is included between `|||||||` and `=======`.
+With `--diff3`, or when `merge.conflictStyle=diff3` is configured (cascading
+worktree → local → global → system inside a repository, or global → system
+outside a repository), the base section is included between `|||||||` and
+`=======`. Explicit `--diff3` overrides a valid `merge` config value. Invalid
+`merge.conflictStyle` values fail before CLI overrides take effect (exit `128`),
+and `merge.conflictStyle=zdiff3` is explicitly rejected as unsupported rather
+than falling back to `merge`. Note: config-driven `diff3` selects the same
+renderer as explicit `--diff3`; full Git conflict-hunk simplification remains
+tracked separately.
+
+With `--union` (or the `union` merge driver), conflicting hunks concatenate
+`<current>` then `<other>`; when `<current>` does not end with a newline, a
+separator newline (`\r\n` when the preceding context uses CRLF, otherwise `\n`)
+is inserted before `<other>` without adding a trailing newline after `<other>`
+when `<other>` lacked one.
 
 By default the result is written back into `<current>`; with `-p` it is printed
 to stdout and no file is touched. When writing in place inside a repository, the

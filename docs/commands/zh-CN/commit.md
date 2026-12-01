@@ -75,7 +75,7 @@ libra commit --no-agent-trailer -m <MESSAGE>
 预览始终保持 live index、`HEAD` 与工作树，包括用 `-a` 预览解决结果时。
 成功且非 `--dry-run` 的提交在更新 HEAD 后，会清除已停止的单提交 cherry-pick 或 revert 状态（或停在最后一项的序列）。多提交序列会保留剩余待办，并标记停止项已在序列外结束。`--dry-run` 与 `--porcelain` 不改该状态。
 
-merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD 加上 merge 状态记录的对方提交，消息默认取已保存的合并消息（编辑器模式剥离 `# Conflicts:` 注释，`--no-edit` 保留，`-m`/`-F` 覆盖），然后清除 merge 状态并应用持有的 autostash。merge 进行中拒绝 `--amend`（退出 128）。`--dry-run` 不写入、保留 merge 状态，并输出预演说明而不打印伪提交 hash。`merge --squash` 之后的 `commit` 为单父提交，预填 `SQUASH_MSG`，提交后删除该文件。部分提交（`commit <path>`、`-o`/`--only`、`--pathspec-from-file`）未实现：Libra 提交整个 index，这些写法会被识别并以 `LBR-UNSUPPORTED-001` 拒绝，提示先 `libra add <path>` 再 `libra commit`。
+merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD 加上 merge 状态记录的对方提交，消息默认取已保存的合并消息（编辑器模式剥离 `# Conflicts:` 注释，`--no-edit` 保留，`-m`/`-F` 覆盖），然后清除 merge 状态并应用持有的 autostash。merge 进行中拒绝 `--amend`（退出 128）。`--dry-run` 不写入、保留 merge 状态，并输出预演说明而不打印伪提交 hash。`merge --squash` 之后的 `commit` 为单父提交，预填 `SQUASH_MSG`，提交后删除该文件。部分提交（`libra commit [OPTIONS] [-o|--only] -- <pathspec>...`）基于 `HEAD` 树与所选跟踪路径的工作区内容构造隔离临时索引生成提交，并在提交成功后仅把所选路径同步到主索引，保留未选路径的已暂存内容；若 hook 或提交步骤失败，主索引与 `HEAD` 保持不变。无路径的裸 `--only`、`--pathspec-from-file`、部分提交预览模式及合并中部分提交仍以 `LBR-UNSUPPORTED-001`（退出 128）拒绝。
 
 删除冲突文件后，仅当所有 tracked 变更都应进入本次提交时才用 `commit -a` 暂存。
 父目录被普通文件或符号链接替换时，其已跟踪子路径视为删除；`-a` 不会通过该

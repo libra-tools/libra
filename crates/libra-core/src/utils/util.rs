@@ -2857,12 +2857,11 @@ async fn current_branch_reflog_ref(display_name: &str) -> Result<String, CommitB
     }
 }
 
-async fn resolve_reflog_selector_typed(
+async fn read_reflog_entries(
     ref_name: &str,
-    index: usize,
     display_name: &str,
-) -> Result<ObjectHash, CommitBaseError> {
-    let entries = match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+) -> Result<Vec<crate::internal::model::reflog::Model>, CommitBaseError> {
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
         CommitBaseError::ReadFailure(format!(
             "failed to detect repository backend while resolving '{display_name}': {error}"
         ))
@@ -2881,7 +2880,7 @@ async fn resolve_reflog_selector_typed(
                     CommitBaseError::ReadFailure(format!(
                         "failed to read reflog '{ref_name}' while resolving '{display_name}': {error}"
                     ))
-                })?
+                })
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db = get_db_conn_instance().await;
@@ -2889,9 +2888,17 @@ async fn resolve_reflog_selector_typed(
                 CommitBaseError::ReadFailure(format!(
                     "failed to read reflog '{ref_name}' while resolving '{display_name}': {error}"
                 ))
-            })?
+            })
         }
-    };
+    }
+}
+
+async fn resolve_reflog_selector_typed(
+    ref_name: &str,
+    index: usize,
+    display_name: &str,
+) -> Result<ObjectHash, CommitBaseError> {
+    let entries = read_reflog_entries(ref_name, display_name).await?;
     let entry = entries.get(index).ok_or_else(|| {
         CommitBaseError::InvalidReference(format!(
             "reflog entry '{ref_name}@{{{index}}}' does not exist"
@@ -2905,6 +2912,161 @@ async fn resolve_reflog_selector_typed(
             ))
         })?;
     validate_referenced_object(&objects_storage()?, object_id, display_name, None)
+}
+
+fn parse_checkout_movement_source(message: &str) -> Option<&str> {
+    let movement = message.strip_prefix("moving from ")?;
+    let (from, to) = movement.rsplit_once(" to ")?;
+    if from.is_empty() || to.is_empty() {
+        return None;
+    }
+    Some(from)
+}
+
+fn detached_source_matches_old_oid(source: &str, old_oid: &str) -> bool {
+    source.len() >= 4
+        && source.len() <= old_oid.len()
+        && source.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && old_oid.starts_with(source)
+}
+
+fn parse_prior_checkout_selector(
+    selector: &str,
+    display_name: &str,
+) -> Result<Option<usize>, CommitBaseError> {
+    let Some(digits) = selector.strip_prefix('-') else {
+        return Ok(None);
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CommitBaseError::InvalidReference(format!(
+            "invalid prior checkout selector '{display_name}'"
+        )));
+    }
+    let nth = digits.parse::<usize>().map_err(|_| {
+        CommitBaseError::InvalidReference(format!(
+            "invalid prior checkout selector '{display_name}'"
+        ))
+    })?;
+    if nth == 0 {
+        return Err(CommitBaseError::InvalidReference(format!(
+            "invalid prior checkout selector '{display_name}'"
+        )));
+    }
+    Ok(Some(nth))
+}
+
+fn strip_prior_checkout_spec(spec: &str) -> Result<Option<usize>, CommitBaseError> {
+    let Some(inner) = spec.strip_prefix("@{").and_then(|s| s.strip_suffix('}')) else {
+        return Ok(None);
+    };
+    if inner.contains("@{") || inner.contains('}') {
+        return Ok(None);
+    }
+    parse_prior_checkout_selector(inner, spec)
+}
+
+enum PriorCheckoutTarget {
+    Branch { name: String, commit: ObjectHash },
+    Detached { commit: ObjectHash },
+}
+
+async fn resolve_prior_checkout_entry(
+    nth: usize,
+    display_name: &str,
+) -> Result<PriorCheckoutTarget, CommitBaseError> {
+    let entries = read_reflog_entries("HEAD", display_name).await?;
+    let entry = entries
+        .into_iter()
+        .filter(|entry| {
+            (entry.action == "switch" || entry.action == "checkout")
+                && parse_checkout_movement_source(&entry.message).is_some()
+        })
+        .nth(nth - 1)
+        .ok_or_else(|| {
+            CommitBaseError::InvalidReference(format!(
+                "no @{{-{nth}}} checkout entry found in HEAD reflog"
+            ))
+        })?;
+    let source = parse_checkout_movement_source(&entry.message)
+        .ok_or_else(|| invalid_reference(display_name))?;
+
+    match Branch::find_branch_result(source, None).await {
+        Ok(Some(branch)) => Ok(PriorCheckoutTarget::Branch {
+            name: branch.name,
+            commit: branch.commit,
+        }),
+        Ok(None) => {
+            if detached_source_matches_old_oid(source, &entry.old_oid) {
+                let commit = crate::internal::object_format::parse_repo_oid(&entry.old_oid)
+                    .map_err(|error| {
+                        CommitBaseError::CorruptReference(format!(
+                            "HEAD reflog entry for '{display_name}' has invalid object id '{}': {error}",
+                            entry.old_oid
+                        ))
+                    })?;
+                Ok(PriorCheckoutTarget::Detached { commit })
+            } else {
+                Err(invalid_reference(display_name))
+            }
+        }
+        Err(error) => Err(CommitBaseError::from_branch_store_error(
+            format!("failed to look up branch '{source}' while resolving '{display_name}'"),
+            error,
+        )),
+    }
+}
+
+async fn resolve_prior_checkout_atom_typed(
+    nth: usize,
+    display_name: &str,
+) -> Result<ResolvedAtom, CommitBaseError> {
+    let target = resolve_prior_checkout_entry(nth, display_name).await?;
+    let storage = objects_storage()?;
+    match target {
+        PriorCheckoutTarget::Branch { name, commit } => {
+            let object_id = validate_referenced_object(
+                &storage,
+                commit,
+                display_name,
+                Some(ObjectType::Commit),
+            )?;
+            Ok(ResolvedAtom {
+                object_id,
+                reflog_ref: Some(format!("refs/heads/{name}")),
+            })
+        }
+        PriorCheckoutTarget::Detached { commit } => {
+            let object_id = validate_referenced_object(
+                &storage,
+                commit,
+                display_name,
+                Some(ObjectType::Commit),
+            )?;
+            Ok(ResolvedAtom {
+                object_id,
+                reflog_ref: None,
+            })
+        }
+    }
+}
+
+/// Resolve an `@{-N}` (`N >= 1`) expression to the local branch name checked
+/// out `N` switches ago.
+///
+/// Returns `Ok(None)` when `spec` is not an `@{-...}` expression, and
+/// `Err(CommitBaseError::InvalidReference(_))` when `N == 0`, there are fewer
+/// than `N` checkouts in the HEAD reflog, or the `N`-th prior checkout was
+/// detached / no longer refers to an existing local branch.
+pub async fn resolve_prior_branch_name(spec: &str) -> Result<Option<String>, CommitBaseError> {
+    let Some(nth) = strip_prior_checkout_spec(spec)? else {
+        return Ok(None);
+    };
+    match resolve_prior_checkout_entry(nth, spec).await? {
+        PriorCheckoutTarget::Branch { name, .. } => Ok(Some(name)),
+        PriorCheckoutTarget::Detached { .. } => Err(CommitBaseError::InvalidReference(format!(
+            "@{{-{nth}}} does not refer to a branch"
+        ))),
+    }
 }
 
 fn first_revision_operator(spec: &str) -> Option<usize> {
@@ -3020,6 +3182,15 @@ pub async fn resolve_upstream_spec(spec: &str) -> Result<Option<UpstreamRef>, Co
     };
     let branch_name = if prefix.is_empty() || prefix == "HEAD" || prefix == "@" {
         resolve_current_head_branch_name(spec).await?
+    } else if let Some(nth) = strip_prior_checkout_spec(prefix)? {
+        match resolve_prior_checkout_entry(nth, spec).await? {
+            PriorCheckoutTarget::Branch { name, .. } => name,
+            PriorCheckoutTarget::Detached { .. } => {
+                return Err(CommitBaseError::InvalidReference(format!(
+                    "@{{-{nth}}} does not refer to a branch"
+                )));
+            }
+        }
     } else {
         let candidate = prefix.strip_prefix("refs/heads/").unwrap_or(prefix);
         match Branch::find_branch_result(candidate, None).await {
@@ -3107,6 +3278,14 @@ async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, Com
         if let Some(selector) = rest.strip_prefix("@{") {
             let close = selector.find('}').ok_or_else(|| invalid_reference(spec))?;
             let index_text = &selector[..close];
+            if let Some(nth) = parse_prior_checkout_selector(index_text, spec)? {
+                if atom.is_some() || !atom_text.is_empty() {
+                    return Err(invalid_reference(spec));
+                }
+                atom = Some(resolve_prior_checkout_atom_typed(nth, spec).await?);
+                rest = &selector[close + 1..];
+                continue;
+            }
             if is_upstream_selector(index_text) {
                 let branch_name = if atom.is_none() && atom_text.is_empty() {
                     resolve_current_head_branch_name(spec).await?

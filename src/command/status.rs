@@ -82,7 +82,9 @@ pub(crate) use output::{
 #[allow(unused_imports)]
 pub(crate) use scan::head_object_unreadable;
 use scan::*;
-pub(crate) use scan::{load_head_commit_tree, load_status_index};
+pub(crate) use scan::{
+    StatusIndexSnapshot, load_head_commit_tree, load_status_index, load_status_index_snapshot,
+};
 
 // ---------------------------------------------------------------------------
 // Shared warnings and result data
@@ -1078,14 +1080,12 @@ pub(crate) fn changes_to_be_committed_with_head(
         // worktree side then supplies the `A` (`DA` when the file exists).
         if intent_to_add.contains(item_path) {
             changes.deleted.push(item_path.clone());
-        } else if index.tracked(item_str, 0) {
+        } else if let Some(entry) = index.get(item_str, 0) {
             // A staged change is either a content change (blob hash differs) OR a
             // mode change (e.g. `add --chmod=+x`): the index records 100755 while
             // the HEAD tree still has 100644, with the same blob.
-            let content_changed = !index.verify_hash(item_str, 0, item_hash);
-            let mode_changed = index
-                .get(item_str, 0)
-                .is_some_and(|entry| index_mode_to_tree_item_mode(entry.mode) != *item_mode);
+            let content_changed = &entry.hash != item_hash;
+            let mode_changed = index_mode_to_tree_item_mode(entry.mode) != *item_mode;
             if content_changed || mode_changed {
                 changes.modified.push(item_path.clone());
             }
@@ -1121,14 +1121,11 @@ fn changes_to_be_staged_with_policy_and_ignore_case(
     ignore_case: bool,
 ) -> Result<Changes, StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
-    let index_path = path::try_index().map_err(|source| StatusError::Workdir { source })?;
-    let index = Index::load(&index_path).map_err(|source| StatusError::IndexLoad {
-        path: index_path.clone(),
-        source,
-    })?;
-    let (mut visible, ignored) = changes_to_be_staged_split_with_index(
+    let snapshot = load_status_index_snapshot()?;
+    let (mut visible, ignored) = changes_to_be_staged_split_with_index_mtime(
         &workdir,
-        &index,
+        &snapshot.index,
+        snapshot.mtime,
         ignore_case,
         default_core_file_mode(),
     )?;
@@ -1164,25 +1161,28 @@ pub(crate) fn changes_to_be_staged_split_safe_with_ignore_case_and_file_mode(
     file_mode: bool,
 ) -> Result<(Changes, Changes), StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
-    let index_path = path::try_index().map_err(|source| StatusError::Workdir { source })?;
-    let index = Index::load(&index_path).map_err(|source| StatusError::IndexLoad {
-        path: index_path.clone(),
-        source,
-    })?;
-    changes_to_be_staged_split_with_index(&workdir, &index, ignore_case, file_mode)
+    let snapshot = load_status_index_snapshot()?;
+    changes_to_be_staged_split_with_index_mtime(
+        &workdir,
+        &snapshot.index,
+        snapshot.mtime,
+        ignore_case,
+        file_mode,
+    )
 }
 
 /// `changes_to_be_staged` with an explicit `core.fileMode` value (FM-04).
 pub fn changes_to_be_staged_with_file_mode(file_mode: bool) -> Result<Changes, StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
     let ignore_case = effective_ignore_case_for_workdir(&workdir)?;
-    let index_path = path::try_index().map_err(|source| StatusError::Workdir { source })?;
-    let index = Index::load(&index_path).map_err(|source| StatusError::IndexLoad {
-        path: index_path.clone(),
-        source,
-    })?;
-    let (visible, _) =
-        changes_to_be_staged_split_with_index(&workdir, &index, ignore_case, file_mode)?;
+    let snapshot = load_status_index_snapshot()?;
+    let (visible, _) = changes_to_be_staged_split_with_index_mtime(
+        &workdir,
+        &snapshot.index,
+        snapshot.mtime,
+        ignore_case,
+        file_mode,
+    )?;
     Ok(visible)
 }
 
@@ -1258,17 +1258,20 @@ pub(crate) fn changes_to_be_staged_split_force_with_ignore_case_and_file_mode(
     file_mode: bool,
 ) -> Result<(Changes, Changes), StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
-    let index_path = path::try_index().map_err(|source| StatusError::Workdir { source })?;
-    let index = Index::load(&index_path).map_err(|source| StatusError::IndexLoad {
-        path: index_path.clone(),
-        source,
-    })?;
-    changes_to_be_staged_split_force_with_index(&workdir, &index, ignore_case, file_mode)
+    let snapshot = load_status_index_snapshot()?;
+    changes_to_be_staged_split_force_with_index(
+        &workdir,
+        &snapshot.index,
+        snapshot.mtime,
+        ignore_case,
+        file_mode,
+    )
 }
 
 fn changes_to_be_staged_split_force_with_index(
     workdir: &PathBuf,
     index: &Index,
+    index_file_mtime: Option<std::time::SystemTime>,
     ignore_case: bool,
     file_mode: bool,
 ) -> Result<(Changes, Changes), StatusError> {
@@ -1288,19 +1291,16 @@ fn changes_to_be_staged_split_force_with_index(
                 path: workdir.clone(),
                 source,
             })?;
-    let index_file_mtime = path::try_index()
-        .ok()
-        .and_then(|path| std::fs::metadata(path).ok())
-        .and_then(|stat| stat.modified().ok());
     for file in tracked_files.iter() {
         // §B.6.1: skip the keyed comparisons for an undecodable name rather
         // than failing the whole status (see `collect_tracked_worktree_changes`).
         let Some(file_str) = file.to_str() else {
             continue;
         };
+        let stage0_entry = index.get(file_str, 0);
         // Gitlinks have no working-tree blob to compare (see
         // `changes_to_be_staged_split_with_index`).
-        if is_gitlink_index_entry(index, file_str) {
+        if stage0_entry.is_some_and(|entry| entry.mode == 0o160000) {
             match workdir.join(file).symlink_metadata() {
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                     continue;
@@ -1333,40 +1333,43 @@ fn changes_to_be_staged_split_force_with_index(
                 let mode_only_change = file_mode
                     && metadata.is_file()
                     && !metadata.file_type().is_symlink()
-                    && index.get(file_str, 0).is_some_and(|entry| {
+                    && stage0_entry.is_some_and(|entry| {
                         entry.mode & 0o100000 == 0o100000
                             && (entry.mode & 0o111 != 0) != worktree_exec_bit(&metadata)
                     });
-                let type_change = index.get(file_str, 0).is_some_and(|entry| {
+                let type_change = stage0_entry.is_some_and(|entry| {
                     (entry.mode & 0o170000 == 0o120000) != metadata.file_type().is_symlink()
                         || metadata.is_dir()
                 });
                 if mode_only_change || type_change {
                     visible.modified.push(file.clone());
-                } else if !policy_valid
-                    || crate::command::status_untracked::index_stat_differs(
-                        index,
-                        file_str,
-                        &crate::command::status_io_worker::CapturedStat::from_raw_lstat(
-                            &crate::utils::beneath::RawLstat::from_metadata(&metadata).map_err(
-                                |source| StatusError::FileHash {
-                                    path: file_abs.clone(),
-                                    source,
-                                },
-                            )?,
-                        ),
-                        index_file_mtime,
-                    )
-                {
-                    let file_hash =
-                        conversion
-                            .hash(&file_abs)
-                            .map_err(|source| StatusError::FileHash {
+                } else {
+                    let captured = crate::command::status_io_worker::CapturedStat::from_raw_lstat(
+                        &crate::utils::beneath::RawLstat::from_metadata(&metadata).map_err(
+                            |source| StatusError::FileHash {
                                 path: file_abs.clone(),
                                 source,
-                            })?;
-                    if !index.verify_hash(file_str, 0, &file_hash) {
-                        visible.modified.push(file.clone());
+                            },
+                        )?,
+                    );
+                    let stat_differs = stage0_entry.is_none_or(|entry| {
+                        crate::command::status_untracked::entry_stat_differs(
+                            entry,
+                            &captured,
+                            index_file_mtime,
+                        )
+                    });
+                    if !policy_valid || stat_differs {
+                        let file_hash =
+                            conversion
+                                .hash(&file_abs)
+                                .map_err(|source| StatusError::FileHash {
+                                    path: file_abs.clone(),
+                                    source,
+                                })?;
+                        if stage0_entry.is_none_or(|entry| entry.hash != file_hash) {
+                            visible.modified.push(file.clone());
+                        }
                     }
                 }
             }
@@ -1570,6 +1573,7 @@ pub(crate) fn changes_to_be_staged_split_with_index_observation(
             let (visible, ignored) = changes_to_be_staged_split_with_index_inner(
                 workdir,
                 index,
+                None,
                 ignore_case,
                 file_mode,
                 None,
@@ -1613,6 +1617,7 @@ pub(crate) fn changes_to_be_staged_split_with_index_observation(
     let (visible, ignored) = changes_to_be_staged_split_with_index_inner(
         workdir,
         index,
+        None,
         ignore_case,
         file_mode,
         Some(&mut stamps),
@@ -1628,10 +1633,31 @@ pub(crate) fn changes_to_be_staged_split_with_index(
     ignore_case: bool,
     file_mode: bool,
 ) -> Result<(Changes, Changes), StatusError> {
+    let fallback_mtime = path::try_index()
+        .ok()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|stat| stat.modified().ok());
+    changes_to_be_staged_split_with_index_mtime(
+        workdir,
+        index,
+        fallback_mtime,
+        ignore_case,
+        file_mode,
+    )
+}
+
+pub(crate) fn changes_to_be_staged_split_with_index_mtime(
+    workdir: &PathBuf,
+    index: &Index,
+    index_file_mtime: Option<std::time::SystemTime>,
+    ignore_case: bool,
+    file_mode: bool,
+) -> Result<(Changes, Changes), StatusError> {
     let mut changed_budget = STATUS_CHANGED_CAPTURE_BUDGET;
     changes_to_be_staged_split_with_index_inner(
         workdir,
         index,
+        index_file_mtime,
         ignore_case,
         file_mode,
         None,
@@ -1640,9 +1666,11 @@ pub(crate) fn changes_to_be_staged_split_with_index(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn changes_to_be_staged_split_with_index_inner(
     workdir: &PathBuf,
     index: &Index,
+    index_file_mtime: Option<std::time::SystemTime>,
     ignore_case: bool,
     file_mode: bool,
     mut stamps: Option<&mut WorktreeStamps>,
@@ -1670,23 +1698,17 @@ fn changes_to_be_staged_split_with_index_inner(
                 path: workdir.clone(),
                 source,
             })?;
-    let index_file_mtime = path::try_index()
-        .ok()
-        .and_then(|path| std::fs::metadata(path).ok())
-        .and_then(|stat| stat.modified().ok());
     for file in tracked_files.iter() {
         // §B.6.1: skip the keyed comparisons for an undecodable name rather
         // than failing the whole status (see `collect_tracked_worktree_changes`).
         let Some(file_str) = file.to_str() else {
             continue;
         };
+        let stage0_entry = index.get(file_str, 0);
         // ADR-SW-04 item 1: a skip-worktree entry is a sparse-checkout path —
         // its worktree copy may legitimately be absent or stale, so neither
         // shape is a change. add -u/-A and commit -a share this computation.
-        if index
-            .get(file_str, 0)
-            .is_some_and(|entry| entry.flags.skip_worktree)
-        {
+        if stage0_entry.is_some_and(|entry| entry.flags.skip_worktree) {
             continue;
         }
         // A `160000` gitlink names a SUBMODULE commit, not a blob of this
@@ -1699,7 +1721,7 @@ fn changes_to_be_staged_split_with_index_inner(
         // (never materialized) and a directory (checked out by the user) — are
         // left alone. A plain file or symlink there is neither, and stays
         // visible as a modification rather than being silently ignored.
-        if is_gitlink_index_entry(index, file_str) {
+        if stage0_entry.is_some_and(|entry| entry.mode == 0o160000) {
             match workdir.join(file).symlink_metadata() {
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                     continue;
@@ -1771,11 +1793,11 @@ fn changes_to_be_staged_split_with_index_inner(
                 let mode_only_change = file_mode
                     && metadata.is_file()
                     && !metadata.file_type().is_symlink()
-                    && index.get(file_str, 0).is_some_and(|entry| {
+                    && stage0_entry.is_some_and(|entry| {
                         entry.mode & 0o100000 == 0o100000
                             && (entry.mode & 0o111 != 0) != worktree_exec_bit(&metadata)
                     });
-                let type_change = index.get(file_str, 0).is_some_and(|entry| {
+                let type_change = stage0_entry.is_some_and(|entry| {
                     (entry.mode & 0o170000 == 0o120000) != metadata.file_type().is_symlink()
                         || metadata.is_dir()
                 });
@@ -1783,19 +1805,20 @@ fn changes_to_be_staged_split_with_index_inner(
                     visible.modified.push(file.clone());
                     capture_changed_stamp(&mut stamps, stamp_root, changed_budget, file);
                 } else if !policy_valid
-                    || crate::command::status_untracked::index_stat_differs(
-                        index,
-                        file_str,
-                        &crate::command::status_io_worker::CapturedStat::from_raw_lstat(
-                            &crate::utils::beneath::RawLstat::from_metadata(&metadata).map_err(
-                                |source| StatusError::FileHash {
-                                    path: file_abs.clone(),
-                                    source,
-                                },
-                            )?,
-                        ),
-                        index_file_mtime,
-                    )
+                    || stage0_entry.is_none_or(|entry| {
+                        let Ok(raw_lstat) =
+                            crate::utils::beneath::RawLstat::from_metadata(&metadata)
+                        else {
+                            return true;
+                        };
+                        crate::command::status_untracked::entry_stat_differs(
+                            entry,
+                            &crate::command::status_io_worker::CapturedStat::from_raw_lstat(
+                                &raw_lstat,
+                            ),
+                            index_file_mtime,
+                        )
+                    })
                 {
                     // The path's identity and metadata are captured before the
                     // classification, and its content is classified and hashed
@@ -1834,7 +1857,7 @@ fn changes_to_be_staged_split_with_index_inner(
                                 source,
                             })?;
                     rewrite_in_classification_window();
-                    let modified = !index.verify_hash(file_str, 0, &file_hash);
+                    let modified = stage0_entry.is_none_or(|entry| entry.hash != file_hash);
                     // The second hash and the observation checks exist only for
                     // a caller that asked for fence observations: the ordinary
                     // status scan must not reread every modified path.

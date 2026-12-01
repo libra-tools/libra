@@ -1614,7 +1614,7 @@ async fn reinitialize_existing(
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let inspect_conn =
-                crate::internal::db::open_database_without_migrations(&database_path)
+                crate::internal::db::open_database_readonly_without_migrations(&database_path)
                     .await
                     .map_err(InitError::Io)?;
             let val = read_config_string(&inspect_conn, "core.objectformat")

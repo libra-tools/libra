@@ -5,7 +5,7 @@
 ## 用法
 
 ```text
-libra fast-import [--input <file>] [--max-count <n>] [--quiet]
+libra fast-import [<file>] [--input <file>] [--dry-run] [--max-count <n>] [--quiet] [--stats] [--no-stats] [--force] [--done] [--big-file-threshold <n>[k|m|g]]
 ```
 
 ## 说明
@@ -46,18 +46,27 @@ Without a from line, a commit continues from the tip that this stream last set f
 
 | 选项 | 说明 |
 |---|---|
+| `<file>` | 位置流文件参数，等价于 `--input`（Libra 扩展；Git 不支持位置 `<file>` 参数）。 |
 | `--input <file>` | 从文件而非 stdin 读取。 |
+| `--dry-run` | 解析并预览将导入的内容但不更新 refs（对象仍会写入；Libra 扩展，Git 不支持 `--dry-run`）。 |
 | `--max-count <n>` | 设置顶层导入对象数量上限。 |
-| `--quiet` | 抑制末尾人读汇总。 |
+| `--quiet` | 抑制 stderr 末尾统计输出（与 `--stats`/`--no-stats` 同用时后者生效）。 |
+| `--stats` | 在 stderr 输出结束统计（默认开启；覆盖更早的 `--quiet` / `--no-stats`）。 |
+| `--no-stats` | 关闭 stderr 结束统计（覆盖更早的 `--stats`）。 |
+| `--force` | 允许对已有分支执行非快进更新（等价 `feature force`）。未指定时对非快进分支输出 stderr 警告、跳过该分支、照常更新其余 refs，并以退出码 `1` 结束。 |
+| `--done` | 要求输入流以 `done` 指令结束（等价 `feature done`）；缺失时以 `128` 失败且不发布缓冲的 refs。 |
+| `--big-file-threshold <n>[k\|m\|g]` | 校验并接受大文件阈值（支持 `k`/`m`/`g` 后缀）；Libra 以松散对象存储、不做 delta 链，与 Git 语义等价；非法值退出 `129`。 |
 
-即使设置全局 JSON/machine flag，导入协议仍为原始格式；程序消费 stdout 时使用 `--quiet`。
+`progress <text>` 指令输出到 stdout。结束统计块（含 `Total objects`、`blobs`、`trees`、`commits`、`tags`、`Total branches`、`marks` 与汇总行）输出到 stderr；Git 的内存分配器统计行（`Alloc'd objects`、`pools`、`Memory total`、`pack_report`）为有意差异、不输出。即使设置全局 JSON/machine flag，导入协议仍为原始格式。
 
 ## 退出码
 
 | 退出码 | 含义 |
 |---|---|
-| `0` | 流完成，最后一批变更已发布。 |
-| `128` | 输入损坏/不支持、配置/ref/path/object 非法、资源超限，或仓库/事务/IO 失败。 |
+| `0` | 流完成，全部变更已发布。 |
+| `1` | 未指定 `--force` / `feature force` 时存在非快进分支更新被跳过（已输出警告，其余合法 refs 仍更新）。 |
+| `128` | 输入损坏/不支持、`--done`/`feature done` 缺少 `done`、配置/ref/path/object 非法、资源超限，或仓库/事务/IO 失败。 |
+| `129` | 非法 CLI 选项值（如非法 `--big-file-threshold`）。 |
 
 ## 示例
 

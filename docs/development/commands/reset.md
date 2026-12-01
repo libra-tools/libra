@@ -2,11 +2,11 @@
 
 ## 命令实现目标
 
-`libra reset` 的目标是移动 HEAD、索引和工作区到指定状态，覆盖 hard/mixed/soft/merge/keep 与 pathspec reset（含 `--pathspec-from-file` / `--pathspec-file-nul` / `--no-refresh`），并提供结构化输出。`--merge`/`--keep` 以完整预检与精确 snapshot rollback 保护本地变更。`reset -p` 的 Unstage 与 Apply 两种模式复用 `src/internal/patch_mode/`：对 HEAD/`@` 反向撤销暂存，对其它 tree-ish 把反向 diff 应用到索引；HEAD 与工作树不写。
+`libra reset` 的目标是移动 HEAD、索引和工作区到指定状态，覆盖 hard/mixed/soft/merge/keep 与 pathspec reset（含 `--pathspec-from-file` / `--pathspec-file-nul` / `--refresh` / `--no-refresh`），并提供结构化输出。`--merge`/`--keep` 以完整预检与精确 snapshot rollback 保护本地变更。`reset -p` 的 Unstage 与 Apply 两种模式复用 `src/internal/patch_mode/`：对 HEAD/`@` 反向撤销暂存，对其它 tree-ish 把反向 diff 应用到索引；HEAD 与工作树不写。
 
 ## 对比 Git 与兼容性
 
-- 兼容级别：`partial`。`--soft` / `--mixed` / `--hard` / `--merge` / `--keep` 和路径 reset 已支持；`--pathspec-from-file` / `--pathspec-file-nul` 与 `--no-refresh` 也已支持。`--merge` 保护 unstaged 变化并将未合并路径重置为目标（对齐 Git）；`--keep` 对 target-vs-HEAD 变化路径上的任何 local change fail-closed。
+- 兼容级别：`partial`。`--soft` / `--mixed` / `--hard` / `--merge` / `--keep` 和路径 reset 已支持；`--pathspec-from-file` / `--pathspec-file-nul` 与 `--refresh` / `--no-refresh`（最后者生效）也已支持。`--merge` 保护 unstaged 变化并将未合并路径重置为目标（对齐 Git）；`--keep` 对 target-vs-HEAD 变化路径上的任何 local change fail-closed。对于未改动条目，reset --hard 会把 ctime、mtime、dev、ino 与 size 刷新为 Git index 编码（I660-04）。
 
 - 当前矩阵承诺常用 Git 行为已支持；新增语义必须同步矩阵、用户文档和测试。
 

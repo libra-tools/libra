@@ -602,16 +602,23 @@ impl clap::FromArgMatches for HeaderCliArgs {
     }
 }
 
-/// Command-line notes event recorded in exact appearance order.
+/// Sentinel value used by clap for bare `--notes` (with no `=<REF>`) so
+/// `NotesCliArgs` can distinguish default notes (`Notes:`) from explicit
+/// `--notes=<ref>` (matching Git's `use_default_notes` vs `extra_notes_refs`).
+const DEFAULT_NOTES_SENTINEL: &str = "\0";
+
+/// Command-line or config notes event recorded in exact appearance order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NotesCliEvent {
+    DefaultNotes,
     Notes(String),
     NoNotes,
 }
 
-/// Ordered `--notes[=<REF>]` / `--no-notes` flags so `--no-notes` clears
-/// previously accumulated notes refs and repeated `--notes=<ref>` entries
-/// preserve first-appearance order.
+/// Ordered `--notes[=<REF>]` / `--no-notes` flags (and `format.notes` config
+/// entries prepended before CLI flags) so `--no-notes` / `format.notes=false`
+/// clears previously accumulated notes refs and repeated entries preserve
+/// first-appearance order.
 #[derive(Debug, Default, Clone)]
 pub struct NotesCliArgs {
     pub(crate) events: Vec<NotesCliEvent>,
@@ -625,7 +632,7 @@ impl clap::Args for NotesCliArgs {
                 .value_name("REF")
                 .num_args(0..=1)
                 .require_equals(true)
-                .default_missing_value("commits")
+                .default_missing_value(DEFAULT_NOTES_SENTINEL)
                 .action(clap::ArgAction::Append)
                 .help(
                     "Append each commit's notes after the `---` line. Repeatable; bare `--notes` \
@@ -659,7 +666,12 @@ impl clap::FromArgMatches for NotesCliArgs {
             matches.get_many::<String>("notes"),
         ) {
             for (idx, val) in indices.zip(values) {
-                indexed.push((idx, NotesCliEvent::Notes(val.clone())));
+                let event = if val == DEFAULT_NOTES_SENTINEL {
+                    NotesCliEvent::DefaultNotes
+                } else {
+                    NotesCliEvent::Notes(val.clone())
+                };
+                indexed.push((idx, event));
             }
         }
         if matches.get_count("no_notes") > 0
@@ -1630,17 +1642,27 @@ async fn format_patch_body(
     Ok(out)
 }
 
-/// Resolve ordered `--notes[=<ref>]` / `--no-notes` CLI events into a
-/// deduplicated list of full `refs/notes/...` refnames in first-appearance order.
+/// Resolve ordered `format.notes` config and `--notes[=<ref>]` / `--no-notes`
+/// CLI events into a deduplicated list of full `refs/notes/...` refnames in
+/// Git's display order (default `refs/notes/commits` first when enabled, then
+/// extra refs in first-appearance order).
 fn resolve_notes_refs(notes_cli: &NotesCliArgs) -> Result<Vec<String>, CliError> {
+    let mut use_default = false;
     let mut active_raw: Vec<&str> = Vec::new();
     for event in &notes_cli.events {
         match event {
+            NotesCliEvent::DefaultNotes => use_default = true,
             NotesCliEvent::Notes(raw) => active_raw.push(raw.as_str()),
-            NotesCliEvent::NoNotes => active_raw.clear(),
+            NotesCliEvent::NoNotes => {
+                use_default = false;
+                active_raw.clear();
+            }
         }
     }
-    let mut resolved = Vec::with_capacity(active_raw.len());
+    let mut resolved = Vec::with_capacity(active_raw.len() + usize::from(use_default));
+    if use_default {
+        resolved.push("refs/notes/commits".to_string());
+    }
     for raw_ref in active_raw {
         let notes_ref = notes::normalize_notes_ref(raw_ref)
             .map_err(|e| CliError::command_usage(format!("invalid --notes ref: {e}")))?;
@@ -3546,6 +3568,32 @@ async fn resolve_format_config(args: &mut FormatPatchArgs) -> Result<(), FormatP
             _ => None,
         })
         .collect();
+    // `format.notes`: Git evaluates every configured value in cascade order
+    // (system -> global -> local, insertion order within each layer) before CLI
+    // `--notes`/`--no-notes`: truthy Git booleans enable default notes, falsy
+    // booleans or empty strings clear previously accumulated notes, and any
+    // other value appends a notes ref in appearance order.
+    let notes_values = read_format_config_values("format.notes").await?;
+    if !notes_values.is_empty() {
+        let mut config_events =
+            Vec::with_capacity(notes_values.len() + args.notes_cli.events.len());
+        for value in notes_values {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                config_events.push(NotesCliEvent::NoNotes);
+            } else if let Some(enabled) = crate::internal::config::parse_git_config_bool(trimmed) {
+                if enabled {
+                    config_events.push(NotesCliEvent::DefaultNotes);
+                } else {
+                    config_events.push(NotesCliEvent::NoNotes);
+                }
+            } else {
+                config_events.push(NotesCliEvent::Notes(trimmed.to_string()));
+            }
+        }
+        config_events.extend(std::mem::take(&mut args.notes_cli.events));
+        args.notes_cli.events = config_events;
+    }
     Ok(())
 }
 

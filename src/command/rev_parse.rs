@@ -1200,6 +1200,8 @@ fn rev_parse_target_error(spec: &str, error: CommitBaseError) -> CliError {
         CommitBaseError::InvalidReference(detail) => {
             if detail.starts_with("no upstream configured for branch ")
                 || detail == "HEAD does not point to a branch"
+                || detail.starts_with("no @{-")
+                || detail.starts_with("invalid prior checkout selector ")
             {
                 CliError::fatal(detail)
                     .with_exit_code(128)

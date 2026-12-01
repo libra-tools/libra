@@ -167,7 +167,7 @@ pub struct TagArgs {
     #[clap(long = "no-sign", overrides_with = "sign")]
     pub no_sign: bool,
 
-    /// Verify the PGP signature of the named annotated tag.
+    /// Verify the PGP signature of zero or more named annotated tags.
     #[clap(short = 'v', long = "verify", group = "action")]
     pub verify: bool,
 }
@@ -316,6 +316,21 @@ pub struct DeletedTagEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct VerifiedTagEntry {
+    pub name: String,
+    pub good: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct VerifyFailureEntry {
+    name: String,
+    error_code: String,
+    message: String,
+    #[serde(skip_serializing)]
+    stable_code: StableErrorCode,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "action")]
 pub enum TagOutput {
     #[serde(rename = "list")]
@@ -336,7 +351,13 @@ pub enum TagOutput {
         tags: Vec<DeletedTagEntry>,
     },
     #[serde(rename = "verify")]
-    Verify { name: String, good: bool },
+    Verify {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        good: Option<bool>,
+        tags: Vec<VerifiedTagEntry>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -387,6 +408,21 @@ pub async fn execute_safe(args: TagArgs, output: &OutputConfig) -> CliResult<()>
                 &not_found,
                 &duplicates,
             ))
+        }
+        Err(TagError::VerifyBatchFailure { verified, failed }) => {
+            if !output.is_json() {
+                if !output.quiet {
+                    for name in &verified {
+                        println!("Good signature for tag '{name}'");
+                    }
+                }
+                if failed.len() > 1 {
+                    for failure in &failed[..failed.len() - 1] {
+                        eprintln!("error: {}", failure.message);
+                    }
+                }
+            }
+            Err(verify_batch_failure_cli_error(&verified, &failed))
         }
         Err(err) => Err(CliError::from(err)),
     }
@@ -524,6 +560,7 @@ enum TagError {
     #[error("tag '{0}' already exists")]
     AlreadyExists(String),
 
+    #[allow(dead_code)]
     #[error("tag '{0}' not found")]
     NotFound(String),
 
@@ -532,9 +569,6 @@ enum TagError {
 
     #[error("Cannot create tag: HEAD does not point to a commit")]
     HeadUnborn,
-
-    #[error("the <commit> argument '{0}' is only valid when creating a tag")]
-    TargetRequiresCreate(String),
 
     #[error("too many arguments")]
     TooManyArguments,
@@ -645,11 +679,11 @@ enum TagError {
     #[error("failed to sign tag: {0}")]
     VaultSign(String),
 
-    #[error("{0}")]
-    VerifyFailed(String),
-
-    #[error("tag '{0}' has a bad signature")]
-    BadSignature(String),
+    #[error("failed to verify one or more tags")]
+    VerifyBatchFailure {
+        verified: Vec<String>,
+        failed: Vec<VerifyFailureEntry>,
+    },
 
     #[error("no editor configured for `-e`/`--edit`")]
     NoEditor,
@@ -661,11 +695,47 @@ enum TagError {
     EmptyEditedMessage,
 }
 
-fn map_verify_tag_error(error: tag::VerifyTagError) -> TagError {
+fn classify_verify_failure(
+    name: &str,
+    error: Option<tag::VerifyTagError>,
+) -> (String, StableErrorCode) {
     match error {
-        tag::VerifyTagError::NotFound(name) => TagError::NotFound(name),
-        other => TagError::VerifyFailed(other.to_string()),
+        None => (
+            format!("tag '{name}' has a bad signature"),
+            StableErrorCode::ConflictOperationBlocked,
+        ),
+        Some(tag::VerifyTagError::NotFound(missing)) => (
+            format!("tag '{missing}' not found."),
+            StableErrorCode::CliInvalidTarget,
+        ),
+        Some(other) => (other.to_string(), StableErrorCode::CliInvalidTarget),
     }
+}
+
+fn verify_batch_failure_cli_error(verified: &[String], failed: &[VerifyFailureEntry]) -> CliError {
+    let verified_json = serde_json::Value::Array(
+        verified
+            .iter()
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect(),
+    );
+    let failed_json =
+        serde_json::to_value(failed).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+    let (message, stable_code) = failed
+        .last()
+        .map(|last| (last.message.clone(), last.stable_code))
+        .unwrap_or_else(|| {
+            (
+                "failed to verify one or more tags".to_string(),
+                StableErrorCode::CliInvalidTarget,
+            )
+        });
+    CliError::failure(message)
+        .with_stable_code(stable_code)
+        .with_exit_code(1)
+        .with_detail("verified", verified_json)
+        .with_detail("failed", failed_json)
 }
 
 fn classify_tag_load_error(error: &anyhow::Error) -> StableErrorCode {
@@ -710,9 +780,6 @@ impl From<TagError> for CliError {
             TagError::HeadUnborn => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("create a commit first before tagging HEAD."),
-            TagError::TargetRequiresCreate(_) => CliError::command_usage(message)
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_hint("list, delete and verify take a single tag name or pattern."),
             TagError::TooManyArguments => {
                 CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
             }
@@ -801,12 +868,9 @@ impl From<TagError> for CliError {
             TagError::VaultSign(_) => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("ensure the vault is initialized and signing is configured"),
-            TagError::VerifyFailed(_) => {
-                CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidTarget)
+            TagError::VerifyBatchFailure { verified, failed } => {
+                verify_batch_failure_cli_error(&verified, &failed)
             }
-            // A bad signature is a verification failure, not a usage error: exit 1.
-            TagError::BadSignature(_) => CliError::failure(message)
-                .with_stable_code(StableErrorCode::ConflictOperationBlocked),
             TagError::NoEditor => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("set GIT_EDITOR, core.editor, VISUAL, or EDITOR")
@@ -916,18 +980,11 @@ fn clean_tag_message(raw: &str) -> String {
 
 /// Validate positional argument counts across modes:
 /// - List mode accepts any number of pattern arguments (union semantics).
-/// - Delete (`-d`) accepts zero or more tag names.
-/// - Verify (`-v`) currently takes a single tag name.
+/// - Delete (`-d`) and verify (`-v`) accept zero or more tag names.
 /// - Create mode accepts `<name>` and an optional `<commit>`; more than two
 ///   positional arguments fail with `too many arguments`.
 fn validate_target_create_only(args: &TagArgs) -> Result<(), TagError> {
-    if args.delete {
-        return Ok(());
-    }
-    if args.verify {
-        if let Some(extra) = args.names().get(1) {
-            return Err(TagError::TargetRequiresCreate(extra.clone()));
-        }
+    if args.delete || args.verify {
         return Ok(());
     }
     if tag_requests_list(args) {
@@ -1014,17 +1071,7 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
     util::require_repo().map_err(|_| TagError::NotInRepo)?;
 
     if args.verify {
-        let name = args.names().first().map(String::as_str).ok_or_else(|| {
-            TagError::MissingName("tag name is required for --verify".to_string())
-        })?;
-        let good = tag::verify(name).await.map_err(map_verify_tag_error)?;
-        if !good {
-            return Err(TagError::BadSignature(name.to_string()));
-        }
-        return Ok(TagOutput::Verify {
-            name: name.to_string(),
-            good: true,
-        });
+        return run_verify_tags(args.names()).await;
     }
 
     if tag_is_list_mode(args) {
@@ -1251,9 +1298,11 @@ fn render_tag_output(
                 print_deleted_tag_line(entry);
             }
         }
-        TagOutput::Verify { name, good } => {
-            if *good {
-                println!("Good signature for tag '{name}'");
+        TagOutput::Verify { tags, .. } => {
+            for entry in tags {
+                if entry.good {
+                    println!("Good signature for tag '{}'", entry.name);
+                }
             }
         }
     }
@@ -1354,6 +1403,58 @@ async fn run_create_tag(
         },
         message: created.message,
     })
+}
+
+async fn run_verify_tags(names: &[String]) -> Result<TagOutput, TagError> {
+    if names.is_empty() {
+        return Ok(TagOutput::Verify {
+            name: None,
+            good: None,
+            tags: Vec::new(),
+        });
+    }
+
+    let mut verified: Vec<String> = Vec::new();
+    let mut failed: Vec<VerifyFailureEntry> = Vec::new();
+
+    for name in names {
+        match tag::verify(name).await {
+            Ok(true) => verified.push(name.clone()),
+            Ok(false) => {
+                let (message, stable_code) = classify_verify_failure(name, None);
+                failed.push(VerifyFailureEntry {
+                    name: name.clone(),
+                    error_code: stable_code.as_str().to_string(),
+                    message,
+                    stable_code,
+                });
+            }
+            Err(error) => {
+                let (message, stable_code) = classify_verify_failure(name, Some(error));
+                failed.push(VerifyFailureEntry {
+                    name: name.clone(),
+                    error_code: stable_code.as_str().to_string(),
+                    message,
+                    stable_code,
+                });
+            }
+        }
+    }
+
+    if !failed.is_empty() {
+        return Err(TagError::VerifyBatchFailure { verified, failed });
+    }
+
+    let tags: Vec<VerifiedTagEntry> = verified
+        .into_iter()
+        .map(|name| VerifiedTagEntry { name, good: true })
+        .collect();
+    let (name, good) = if tags.len() == 1 {
+        (Some(tags[0].name.clone()), Some(tags[0].good))
+    } else {
+        (None, None)
+    };
+    Ok(TagOutput::Verify { name, good, tags })
 }
 
 async fn run_delete_tags(names: &[String]) -> Result<TagOutput, TagError> {
@@ -2390,6 +2491,51 @@ mod tests {
                 args.verify || tag_is_list_mode(&args) || (args.delete && args.args.is_empty()),
                 "read-only is verify, list, or zero-arg delete for {argv:?}"
             );
+        }
+    }
+
+    #[test]
+    fn verify_failure_messages_and_codes() {
+        let cases: &[(Option<tag::VerifyTagError>, &str, StableErrorCode)] = &[
+            (
+                Some(tag::VerifyTagError::NotFound("x".to_string())),
+                "tag 'x' not found.",
+                StableErrorCode::CliInvalidTarget,
+            ),
+            (
+                Some(tag::VerifyTagError::NotSigned("x".to_string())),
+                "tag 'x' is not signed",
+                StableErrorCode::CliInvalidTarget,
+            ),
+            (
+                Some(tag::VerifyTagError::NotAnnotated("x".to_string())),
+                "tag 'x' is not an annotated tag",
+                StableErrorCode::CliInvalidTarget,
+            ),
+            (
+                None,
+                "tag 'x' has a bad signature",
+                StableErrorCode::ConflictOperationBlocked,
+            ),
+        ];
+
+        for (err, expected_msg, expected_code) in cases {
+            let err_clone = match err {
+                Some(tag::VerifyTagError::NotFound(n)) => {
+                    Some(tag::VerifyTagError::NotFound(n.clone()))
+                }
+                Some(tag::VerifyTagError::NotSigned(n)) => {
+                    Some(tag::VerifyTagError::NotSigned(n.clone()))
+                }
+                Some(tag::VerifyTagError::NotAnnotated(n)) => {
+                    Some(tag::VerifyTagError::NotAnnotated(n.clone()))
+                }
+                None => None,
+                _ => unreachable!("table only contains the four verify failure kinds"),
+            };
+            let (msg, code) = classify_verify_failure("x", err_clone);
+            assert_eq!(msg, *expected_msg);
+            assert_eq!(code, *expected_code);
         }
     }
 }

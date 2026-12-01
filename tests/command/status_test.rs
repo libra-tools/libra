@@ -5320,3 +5320,217 @@ fn git_dir_env_overrides_cwd() {
     assert_cli_success(&explicit_work, "explicit work tree wins");
     assert!(String::from_utf8_lossy(&explicit_work.stdout).contains("?? u.txt"));
 }
+
+/// SP-04 AC1: a single `status` invocation loads the repository index exactly
+/// once and reuses that snapshot across staged, unstaged, rename detection,
+/// and porcelain v2 / JSON rendering.
+#[test]
+fn status_index_snapshot_single_load_across_staged_and_unstaged() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], &repo), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo),
+        "commit initial",
+    );
+
+    // Create staged, unstaged, and untracked changes so every status phase runs.
+    fs::write(repo.join("staged.txt"), "staged\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "staged.txt"], &repo),
+        "add staged",
+    );
+    fs::write(repo.join("base.txt"), "modified\n").unwrap();
+    fs::write(repo.join("untracked.txt"), "untracked\n").unwrap();
+
+    for (label, args) in [
+        ("short", vec!["status", "--short"]),
+        ("porcelain-v2", vec!["status", "--porcelain=v2"]),
+        ("json", vec!["--json", "status"]),
+    ] {
+        let log_path = temp.path().join(format!("index-load-{label}.log"));
+        let log_str = log_path.to_string_lossy().into_owned();
+        let output = run_libra_command_with_env(
+            &args,
+            &repo,
+            &[("LIBRA_TEST_STATUS_INDEX_LOAD_LOG", &log_str)],
+        );
+        assert_cli_success(&output, &format!("status {label}"));
+        if cfg!(debug_assertions) {
+            let log = fs::read_to_string(&log_path).expect("index load log written");
+            let loads = log.lines().filter(|line| *line == "loaded").count();
+            assert_eq!(
+                loads, 1,
+                "status ({label}) must load the index snapshot exactly once, got {loads}"
+            );
+        }
+    }
+}
+
+/// SP-04 AC3: atomically replacing `.libra/index` between staged and unstaged
+/// computation does not mix two index versions within a single `status` run
+/// (neither in short output nor in porcelain v2 metadata rendering).
+#[test]
+fn status_index_snapshot_atomic_replace_does_not_mix_staged_and_unstaged() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("a.txt"), "a-v1\n").unwrap();
+    fs::write(repo.join("b.txt"), "b-v1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt"], &repo),
+        "add initial",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo),
+        "commit initial",
+    );
+
+    // Prepare index V2 (only b.txt staged-modified, a.txt clean) and save aside.
+    fs::write(repo.join("b.txt"), "b-v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], &repo), "stage b-v2");
+    let v2_bytes = fs::read(repo.join(".libra/index")).unwrap();
+
+    // Restore index to HEAD, then prepare index V1 (only a.txt staged-modified).
+    assert_cli_success(
+        &run_libra_command(&["read-tree", "HEAD"], &repo),
+        "reset index to HEAD",
+    );
+    fs::write(repo.join("b.txt"), "b-v1\n").unwrap();
+    fs::write(repo.join("a.txt"), "a-v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "stage a-v2");
+    let v1_bytes = fs::read(repo.join(".libra/index")).unwrap();
+
+    // Run both `--short` and `--porcelain=v2` while atomically swapping V2 over
+    // `.libra/index` mid-invocation between staged and unstaged phases.
+    for (label, args) in [
+        ("short", vec!["status", "--short", "--no-branch"]),
+        ("porcelain-v2", vec!["status", "--porcelain=v2"]),
+    ] {
+        fs::write(repo.join(".libra/index"), &v1_bytes).unwrap();
+        let swap_src = temp.path().join(format!("next-index-{label}"));
+        fs::write(&swap_src, &v2_bytes).unwrap();
+        let swap_str = swap_src.to_string_lossy().into_owned();
+
+        let output = run_libra_command_with_env(
+            &args,
+            &repo,
+            &[("LIBRA_TEST_STATUS_INDEX_SWAP_FILE", &swap_str)],
+        );
+        assert_cli_success(&output, &format!("status {label} with mid-run index swap"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        // Under V1: a.txt is staged-modified (`M ` / `1 M.`), b.txt is clean.
+        // If unstaged had reloaded V2, a.txt would show `MM` (staged from V1,
+        // unstaged vs V2) and b.txt would show ` M` (unstaged vs V2).
+        if label == "short" {
+            assert_eq!(
+                stdout.trim(),
+                "M  a.txt",
+                "single status must not mix V1 staged and V2 unstaged: {stdout:?}"
+            );
+        } else {
+            assert!(
+                stdout.contains("1 M. ") && stdout.contains(" a.txt"),
+                "porcelain v2 must report V1 staged-only a.txt cleanly: {stdout:?}"
+            );
+            assert!(
+                !stdout.contains("b.txt"),
+                "porcelain v2 must not leak V2 b.txt into V1 snapshot: {stdout:?}"
+            );
+        }
+    }
+}
+
+/// SP-04 AC2: racy-clean evaluation uses the mtime of the loaded index inode,
+/// NOT a post-load `metadata(index_path)` read that may observe a newer
+/// atomically replaced index file.
+#[test]
+fn status_index_snapshot_racy_uses_loaded_version_mtime_after_atomic_swap() {
+    use std::time::Duration;
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+
+    let racy_path = repo.join("racy.txt");
+    fs::write(&racy_path, "aaaa\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "racy.txt"], &repo), "add racy");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo),
+        "commit initial",
+    );
+
+    let index_path = repo.join(".libra/index");
+    let v1_bytes = fs::read(&index_path).unwrap();
+    let racy_mtime = fs::metadata(&racy_path).unwrap().modified().unwrap();
+
+    // Mutate racy.txt to DIFFERENT bytes of the EXACT SAME length and restore
+    // its mtime to match index V1's mtime (classic racily-clean file).
+    fs::write(&racy_path, "bbbb\n").unwrap();
+    let set_file_mtime = |path: &Path, time: std::time::SystemTime| {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    set_file_mtime(&racy_path, racy_mtime);
+    set_file_mtime(&index_path, racy_mtime);
+
+    // Prepare a replacement index file with a STRICTLY NEWER mtime (+30s).
+    // If `status` re-statted `.libra/index` after opening V1, it would read
+    // `racy_mtime + 30s`, conclude `racy.txt` is strictly older than the index,
+    // trust the cached stat triple, and FALSELY report clean!
+    let swap_src = temp.path().join("newer-index");
+    fs::write(&swap_src, &v1_bytes).unwrap();
+    set_file_mtime(&swap_src, racy_mtime + Duration::from_secs(30));
+    let swap_str = swap_src.to_string_lossy().into_owned();
+
+    let output = run_libra_command_with_env(
+        &["status", "--short", "--no-branch"],
+        &repo,
+        &[("LIBRA_TEST_STATUS_INDEX_SWAP_AFTER_OPEN", &swap_str)],
+    );
+    assert_cli_success(&output, "status racy check with post-open index swap");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(" M racy.txt"),
+        "racy file must still be detected as modified using V1's inode mtime: {stdout:?}"
+    );
+}
+
+/// SP-04 AC4: a corrupt index file preserves the existing non-zero exit code
+/// and error behavior in both human and JSON modes.
+#[test]
+fn status_index_snapshot_corrupt_index_preserves_error_contract() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+
+    fs::write(repo.join(".libra/index"), b"NOT_A_VALID_DIRC_INDEX").unwrap();
+
+    let human = run_libra_command(&["status"], &repo);
+    assert_eq!(
+        human.status.code(),
+        Some(128),
+        "corrupt index must fail with exit 128: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let (_h, report) = parse_cli_error_stderr(&human.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002");
+
+    let json = run_libra_command(&["--json", "status"], &repo);
+    assert_eq!(json.status.code(), Some(128));
+    assert!(json.stdout.is_empty());
+    let (_h, report) = parse_cli_error_stderr(&json.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002");
+}

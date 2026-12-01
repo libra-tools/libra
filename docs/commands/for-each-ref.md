@@ -7,7 +7,7 @@ List local refs with filtering and custom formatting.
 ## Synopsis
 
 ```sh
-libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--format=<format>] [--sort=<key>] [--count=<n>] [--points-at=<object>] [--shell | --perl | --python | --tcl] [<pattern>...]
+libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--format=<format>] [--sort=<key>] [--count=<n>] [--points-at=<object>] [--start-after=<marker>] [--shell | --perl | --python | --tcl] [<pattern>...]
 ```
 
 ## Description
@@ -101,6 +101,7 @@ The `%(if[:equals=<v>|:notequals=<v>])` … `%(then)` … [`%(else)` …] `%(end
 | `--merged=<commit>` / `--no-merged=<commit>` | Keep (or exclude) refs whose tip is reachable from `<commit>` (already merged into it). |
 | `--shell` / `--perl` / `--python` / `--tcl` | Quote each interpolated field as a string literal of the named language so the output can be `eval`-ed/sourced. Mutually exclusive. |
 | `--exclude=<pattern>` | Do not list refs matching `<pattern>` (repeatable; applied after the positional include patterns). |
+| `--start-after=<marker>` | Resume listing strictly after `<marker>` in lexicographical byte order on full ref names (pagination cursor; works with `--exclude`, `--count`, `--json`, and `--machine`). Mutually exclusive with positional `<pattern>...` (`fatal: cannot use --start-after with patterns`, exit 128) and `--sort` (`fatal: cannot use --start-after with custom sort options`, exit 128). |
 | `<pattern>...` | Keep refs whose full name matches, contains, or ends with the pattern. |
 
 ## Examples

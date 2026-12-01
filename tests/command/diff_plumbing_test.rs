@@ -3038,3 +3038,415 @@ fn diff_files_patch_with_stat_repeated_raw_and_no_patch() {
     assert!(l_ac8.stderr.is_empty());
     assert_eq!(out_str(&l_ac8), out_str(&g_ac8));
 }
+
+// ---------------------------------------------------------------------------
+// issues/544 DFF-04: `--patch-with-raw`, stat-dirty double-LF contract, and
+// structured/porcelain/`diff.external` isolation (16 verification gates)
+// ---------------------------------------------------------------------------
+
+fn dff04_run_git(repo: &std::path::Path, args: &[&str]) -> Output {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("spawn git")
+}
+
+fn dff04_paired_modified_repos() -> (TempDir, TempDir) {
+    let libra_repo = repo_with_target_and_tracked_modified();
+
+    let git_repo = TempDir::new().expect("git repo");
+    assert!(
+        dff04_run_git(git_repo.path(), &["init", "-q"])
+            .status
+            .success()
+    );
+    assert!(
+        dff04_run_git(git_repo.path(), &["config", "user.name", "Test User"])
+            .status
+            .success()
+    );
+    assert!(
+        dff04_run_git(
+            git_repo.path(),
+            &["config", "user.email", "test@example.com"]
+        )
+        .status
+        .success()
+    );
+    fs::write(git_repo.path().join("target"), "target-v1\n").expect("write target");
+    fs::write(git_repo.path().join("tracked.txt"), "tracked-v1\n").expect("write tracked");
+    assert!(
+        dff04_run_git(git_repo.path(), &["add", "target", "tracked.txt"])
+            .status
+            .success()
+    );
+    assert!(
+        dff04_run_git(git_repo.path(), &["commit", "-q", "-m", "initial"])
+            .status
+            .success()
+    );
+    fs::write(git_repo.path().join("target"), "target-v2\n").expect("modify target");
+    fs::write(git_repo.path().join("tracked.txt"), "tracked-v2\n").expect("modify tracked");
+
+    (libra_repo, git_repo)
+}
+
+#[test]
+fn dff04_patch_with_raw_emits_raw_then_patch() {
+    let (libra_repo, git_repo) = dff04_paired_modified_repos();
+    let g_out = dff04_run_git(
+        git_repo.path(),
+        &["diff-files", "--no-patch", "--patch-with-raw"],
+    );
+    assert!(g_out.status.success());
+    let l_out = run_libra_command(
+        &["diff-files", "--no-patch", "--patch-with-raw"],
+        libra_repo.path(),
+    );
+    assert_cli_success(&l_out, "diff-files --no-patch --patch-with-raw");
+    assert!(l_out.stderr.is_empty());
+    assert_eq!(out_str(&l_out), out_str(&g_out));
+}
+
+#[test]
+fn dff04_patch_with_raw_then_no_patch_is_empty() {
+    let repo = repo_with_target_and_tracked_modified();
+    let out = run_libra_command(
+        &["diff-files", "--patch-with-raw", "--no-patch"],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn dff04_explicit_patch_raw_matches_alias() {
+    let repo = repo_with_target_and_tracked_modified();
+    let alias = run_libra_command(&["diff-files", "--patch-with-raw"], repo.path());
+    let explicit = run_libra_command(&["diff-files", "-p", "--raw"], repo.path());
+    assert_cli_success(&alias, "diff-files --patch-with-raw");
+    assert_cli_success(&explicit, "diff-files -p --raw");
+    assert_eq!(explicit.stdout, alias.stdout);
+}
+
+#[test]
+fn dff04_raw_patch_reverse_matches_alias() {
+    let repo = repo_with_target_and_tracked_modified();
+    let alias = run_libra_command(&["diff-files", "--patch-with-raw"], repo.path());
+    let reverse = run_libra_command(&["diff-files", "--raw", "-p"], repo.path());
+    assert_cli_success(&alias, "diff-files --patch-with-raw");
+    assert_cli_success(&reverse, "diff-files --raw -p");
+    assert_eq!(reverse.stdout, alias.stdout);
+}
+
+#[test]
+fn dff04_s_p_raw_ends_combined() {
+    let repo = repo_with_target_and_tracked_modified();
+    let alias = run_libra_command(&["diff-files", "--patch-with-raw"], repo.path());
+    let seq = run_libra_command(&["diff-files", "-s", "-p", "--raw"], repo.path());
+    assert_cli_success(&alias, "diff-files --patch-with-raw");
+    assert_cli_success(&seq, "diff-files -s -p --raw");
+    assert_eq!(seq.stdout, alias.stdout);
+}
+
+#[test]
+fn dff04_clean_tree_combined_empty_exits_zero() {
+    let repo = TempDir::new().expect("tempdir");
+    init_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+    fs::write(repo.path().join("clean.txt"), "clean\n").expect("write");
+    assert_cli_success(
+        &run_libra_command(&["add", "clean.txt"], repo.path()),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], repo.path()),
+        "commit",
+    );
+    let out = run_libra_command(&["diff-files", "--patch-with-raw"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn dff04_path_filtered_combined_empty_exits_zero() {
+    let repo = repo_with_target_and_tracked_modified();
+    fs::write(repo.path().join("clean.txt"), "clean\n").expect("write clean");
+    assert_cli_success(
+        &run_libra_command(&["add", "clean.txt"], repo.path()),
+        "add clean",
+    );
+    let out = run_libra_command(
+        &["diff-files", "--patch-with-raw", "--", "clean.txt"],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn dff04_stat_dirty_raw_followed_by_empty_line() {
+    let libra_repo = repo_with_stat_dirty_tracked_file();
+    let raw_only = run_libra_command(&["diff-files", "--raw", "--", "foo"], libra_repo.path());
+    assert_cli_success(&raw_only, "diff-files --raw on stat-dirty");
+    let raw_str = out_str(&raw_only);
+    assert!(!raw_str.is_empty(), "stat-dirty must emit a raw record");
+    assert!(raw_str.ends_with('\n') && !raw_str.ends_with("\n\n"));
+
+    let combined = run_libra_command(
+        &["diff-files", "--patch-with-raw", "--", "foo"],
+        libra_repo.path(),
+    );
+    assert_eq!(combined.status.code(), Some(0));
+    assert!(combined.stderr.is_empty());
+    let combined_str = out_str(&combined);
+    // P-DFF-09: stat-dirty non-empty raw with empty patch ends with TWO LFs.
+    assert_eq!(
+        combined_str,
+        format!("{raw_str}\n"),
+        "expected raw line followed by blank line (two trailing LFs)"
+    );
+    assert!(combined_str.ends_with("\n\n"));
+}
+
+#[test]
+fn dff05_json_composition_schema_unchanged() {
+    let repo = repo_with_target_and_tracked_modified();
+    let base = run_libra_command(&["--json", "diff-files"], repo.path());
+    let combo = run_libra_command(&["--json", "diff-files", "--patch-with-raw"], repo.path());
+    assert_cli_success(&base, "--json diff-files");
+    assert_cli_success(&combo, "--json diff-files --patch-with-raw");
+    let base_v: serde_json::Value = serde_json::from_str(&out_str(&base)).expect("base json");
+    let combo_v: serde_json::Value = serde_json::from_str(&out_str(&combo)).expect("combo json");
+    assert_eq!(combo_v["ok"], base_v["ok"]);
+    assert_eq!(combo_v["command"], base_v["command"]);
+    assert_eq!(
+        combo_v["data"]["files_changed"],
+        base_v["data"]["files_changed"]
+    );
+    let base_keys: std::collections::BTreeSet<&str> = base_v["data"]
+        .as_object()
+        .expect("base data obj")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let combo_keys: std::collections::BTreeSet<&str> = combo_v["data"]
+        .as_object()
+        .expect("combo data obj")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(combo_keys, base_keys);
+}
+
+#[test]
+fn dff05_json_composition_no_text_leak() {
+    let repo = repo_with_target_and_tracked_modified();
+    let out = run_libra_command(&["--json", "diff-files", "--patch-with-raw"], repo.path());
+    assert_cli_success(&out, "--json diff-files --patch-with-raw");
+    assert!(out.stderr.is_empty());
+    let stdout = out_str(&out);
+    assert!(!stdout.starts_with(':'));
+    assert!(!stdout.starts_with("diff --git"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout must be pure JSON");
+    assert_eq!(parsed["ok"], serde_json::json!(true));
+}
+
+#[test]
+fn dff05_machine_composition_schema_unchanged() {
+    let repo = repo_with_target_and_tracked_modified();
+    let base = run_libra_command(&["--machine", "diff-files"], repo.path());
+    let combo = run_libra_command(
+        &["--machine", "diff-files", "--patch-with-raw"],
+        repo.path(),
+    );
+    assert_cli_success(&base, "--machine diff-files");
+    assert_cli_success(&combo, "--machine diff-files --patch-with-raw");
+    let base_v: serde_json::Value = serde_json::from_str(&out_str(&base)).expect("base machine");
+    let combo_v: serde_json::Value = serde_json::from_str(&out_str(&combo)).expect("combo machine");
+    assert_eq!(combo_v["ok"], base_v["ok"]);
+    assert_eq!(combo_v["command"], base_v["command"]);
+    assert_eq!(
+        combo_v["data"]["files_changed"],
+        base_v["data"]["files_changed"]
+    );
+    let base_keys: std::collections::BTreeSet<&str> = base_v["data"]
+        .as_object()
+        .expect("base data obj")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let combo_keys: std::collections::BTreeSet<&str> = combo_v["data"]
+        .as_object()
+        .expect("combo data obj")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(combo_keys, base_keys);
+}
+
+#[test]
+fn dff05_machine_composition_no_text_leak() {
+    let repo = repo_with_target_and_tracked_modified();
+    let out = run_libra_command(
+        &["--machine", "diff-files", "--patch-with-raw"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--machine diff-files --patch-with-raw");
+    assert!(out.stderr.is_empty());
+    let stdout = out_str(&out);
+    assert_eq!(
+        stdout.lines().count(),
+        1,
+        "machine output must be single line"
+    );
+    assert!(!stdout.starts_with(':'));
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout must be pure JSON");
+    assert_eq!(parsed["ok"], serde_json::json!(true));
+}
+
+#[test]
+fn dff05_porcelain_diff_raw_output_unchanged() {
+    let (libra_repo, git_repo) = dff04_paired_modified_repos();
+    let g_raw = dff04_run_git(git_repo.path(), &["diff", "--raw"]);
+    assert!(g_raw.status.success());
+    let l_raw = run_libra_command(&["diff", "--raw"], libra_repo.path());
+    assert_cli_success(&l_raw, "diff --raw");
+    assert!(l_raw.stderr.is_empty());
+    let stdout = out_str(&l_raw);
+    assert!(
+        !stdout.contains("diff --git "),
+        "porcelain diff --raw must not emit patch"
+    );
+    assert_eq!(stdout, out_str(&g_raw));
+}
+
+#[test]
+fn dff05_porcelain_diff_raw_driver_behavior_unchanged() {
+    let repo = repo_with_target_and_tracked_modified();
+    let marker = repo.path().join("porcelain-ext-marker.txt");
+    let script = repo.path().join("ext-driver.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho invoked > \"{}\"\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .expect("write driver");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let baseline = run_libra_command(&["diff", "--raw"], repo.path());
+    assert_cli_success(&baseline, "baseline diff --raw");
+
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "diff.external", script.to_str().expect("utf8")],
+            repo.path(),
+        ),
+        "set diff.external",
+    );
+    let with_cfg = run_libra_command(&["diff", "--raw"], repo.path());
+    assert_cli_success(&with_cfg, "diff --raw with diff.external");
+    assert_eq!(with_cfg.stdout, baseline.stdout);
+    assert!(
+        !marker.exists(),
+        "porcelain diff --raw must keep bypassing diff.external"
+    );
+}
+
+#[test]
+fn dff05_configured_external_diff_bypassed_for_composition() {
+    let repo = repo_with_target_and_tracked_modified();
+    let expected = run_libra_command(&["diff-files", "--patch-with-raw"], repo.path());
+    assert_cli_success(&expected, "baseline diff-files --patch-with-raw");
+
+    let marker = repo.path().join("composition-ext-marker.txt");
+    let script = repo.path().join("ext-driver.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho invoked > \"{}\"\necho EXTERNAL_DIFF_BODY\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .expect("write driver");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "diff.external", script.to_str().expect("utf8")],
+            repo.path(),
+        ),
+        "set diff.external",
+    );
+
+    let out = run_libra_command(&["diff-files", "--patch-with-raw"], repo.path());
+    assert_cli_success(&out, "diff-files --patch-with-raw with diff.external");
+    assert!(
+        !marker.exists(),
+        "diff-files --patch-with-raw must bypass diff.external"
+    );
+    assert_eq!(
+        out_str(&out),
+        out_str(&expected),
+        "stdout must equal full internal combined snapshot"
+    );
+}
+
+#[test]
+fn dff05_failing_external_diff_does_not_break_composition() {
+    let repo = repo_with_target_and_tracked_modified();
+    let expected = run_libra_command(&["diff-files", "--patch-with-raw"], repo.path());
+    assert_cli_success(&expected, "baseline diff-files --patch-with-raw");
+
+    let marker = repo.path().join("failing-ext-marker.txt");
+    let script = repo.path().join("fail-driver.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho failed > \"{}\"\nexit 1\n",
+            marker.display()
+        ),
+    )
+    .expect("write failing driver");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "diff.external", script.to_str().expect("utf8")],
+            repo.path(),
+        ),
+        "set failing diff.external",
+    );
+
+    let out = run_libra_command(&["diff-files", "--patch-with-raw"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    assert!(
+        !marker.exists(),
+        "failing diff.external must not be invoked by diff-files --patch-with-raw"
+    );
+    assert_eq!(
+        out_str(&out),
+        out_str(&expected),
+        "stdout must equal full internal combined snapshot"
+    );
+}

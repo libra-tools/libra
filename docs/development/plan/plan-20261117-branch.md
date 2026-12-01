@@ -751,7 +751,7 @@
 ### Task BR-07: 支持 `@{-N}` 与 `@{-1}@{upstream}` 修订与分支名解释（#685）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 Wave-I `E1`：在 `crates/libra-core/src/utils/util.rs` 新增 `@{-N}`（`N >= 1`）与链式 `@{-N}@{upstream}`/`@{-N}~<k>` 修订解析与分支名解析 `resolve_prior_branch_name`（`@{-0}` 与越界索引 fail-closed 返回 `CommitBaseError::InvalidReference`，在 `src/command/rev_parse.rs` 映射为退出码 128）；在 `src/command/branch.rs` 为 `--set-upstream-to` 与 `--unset-upstream` 接入 `interpret_upstream_target_branch_name`；新增 `previous_branch_nth_revision` 与 `branch_previous_branch_upstream`，同步 `branch`/`rev-parse` EN/zh-CN/开发文档。验证：SQLite（含 `worktree-fuse`）与 Redb 双后端 2/2 卡特有用例全绿、`cargo clippy -p libra --lib --bins` 0 新增告警、`rustfmt +nightly --edition 2024 --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md`/`rev-parse.en.md` 交协调器收口。）
 **Description:** 解决 Issue #685：在 `src/utils/util.rs` 的修订解析与分支名解释 helper 中支持 `@{-N}`（`N >= 1`）与链式 `@{-1}@{upstream}` / `@{-1}~1`，并接入 `src/command/branch.rs` 的 `--set-upstream-to`/`--unset-upstream` 分支名参数路径（`#685` 验收项）；创建与 `-f` 路径的 `@{-N}` 分支名解释不在本卡（`DEFER-BR-07`）。
 **Out of scope:** `@{upstream}`/`@{u}` 基础解析（由 `BR-06`/`BR-31` 交付）；`@{push}`（由 `BR-25` 交付）。
 **Current evidence:**
@@ -759,15 +759,15 @@
 |---|---|
 | `resolve_revision_expression_typed` 拒绝 `-1` 等非纯数字索引，且 `branch` 的 `-u`/`--unset-upstream` 未通过分支名解释器解析 `@{-1}` | `src/utils/util.rs:2652-2656`、`src/command/branch.rs:1495-1687` |
 **Acceptance criteria:**
-- [ ] 检出历史为 `main` → `third` → `other` → `main` 时，`libra rev-parse @{-1}` 的 stdout 为 `other` 的提交 ID（`o1`）（执行条件：退出码 0）。
-- [ ] 同一历史下 `libra rev-parse @{-2}` 的 stdout 为 `third` 的提交 ID（执行条件：退出码 0）。
-- [ ] `libra rev-parse @{-1}@{upstream}` 的 stdout 为 `other` 的上游 `base` 的提交 ID（执行条件：退出码 0）。
-- [ ] `libra rev-parse @{-1}~1` 的 stdout 为 `other` 提交的父提交 ID（执行条件：退出码 0）。
-- [ ] 仓库 Y 中 `libra branch --set-upstream-to base @{-1}` 后 `branch.other.merge` 的值为 `refs/heads/base`（`#685` Acceptance 1）（执行条件：退出码 0）。
-- [ ] 随后 `libra branch --unset-upstream @{-1}@{upstream}` 后 `branch.base.merge` 不存在（`t3204#16`；`#685` 文案里的 `branch.upstream-branch` 是笔误）（执行条件：退出码 0）。
-- [ ] 检出历史不足 5 次时 `libra rev-parse @{-5}` 的退出码为 128（pinned Git 实测 128）。
-- [ ] `libra rev-parse @{-0}` 的退出码为 128（pinned Git 实测 128）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 检出历史为 `main` → `third` → `other` → `main` 时，`libra rev-parse @{-1}` 的 stdout 为 `other` 的提交 ID（`o1`）（执行条件：退出码 0）。
+- [x] 同一历史下 `libra rev-parse @{-2}` 的 stdout 为 `third` 的提交 ID（执行条件：退出码 0）。
+- [x] `libra rev-parse @{-1}@{upstream}` 的 stdout 为 `other` 的上游 `base` 的提交 ID（执行条件：退出码 0）。
+- [x] `libra rev-parse @{-1}~1` 的 stdout 为 `other` 提交的父提交 ID（执行条件：退出码 0）。
+- [x] 仓库 Y 中 `libra branch --set-upstream-to base @{-1}` 后 `branch.other.merge` 的值为 `refs/heads/base`（`#685` Acceptance 1）（执行条件：退出码 0）。
+- [x] 随后 `libra branch --unset-upstream @{-1}@{upstream}` 后 `branch.base.merge` 不存在（`t3204#16`；`#685` 文案里的 `branch.upstream-branch` 是笔误）（执行条件：退出码 0）。
+- [x] 检出历史不足 5 次时 `libra rev-parse @{-5}` 的退出码为 128（pinned Git 实测 128）。
+- [x] `libra rev-parse @{-0}` 的退出码为 128（pinned Git 实测 128）。
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子；仓内 `branch`/`rev-parse` EN/zh-CN/dev 文档已完成，`COMPATIBILITY.md` 与网站页交协调器统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 仓库 X（AC1–AC4、AC7、AC8）：F0；`main` 上提交 `c1`、`c2`（`main` 在 `c2`）；分支 `base` 在 `c1`；`third` 自 `c1` 新增提交 `t1`；`other` 自 `c1` 新增提交 `o0`、`o1`（在 `o1`），预置上游 `branch.other.remote=.`、`branch.other.merge=refs/heads/base`；依次 `libra switch third`、`libra switch other`、`libra switch main`。五个被比较的提交 `c1`、`c2`、`t1`、`o0`、`o1` 两两不同。
 - 仓库 Y（AC5、AC6，按 `t3204#16` 形态）：同形但 `other` 不预置上游，`base` 预置上游 `branch.base.remote=.`、`branch.base.merge=refs/heads/main`；同样依次 `switch third`、`switch other`、`switch main`；AC5 先于 AC6。
@@ -775,8 +775,8 @@
 - AC5、AC6 → `command::branch_test::branch_previous_branch_upstream`：AC5 判据 `libra config get branch.other.merge` 输出 `refs/heads/base`；AC6 判据经 SNAP 的同一连接读取 `config_kv` 中键为 `branch.base.merge` 的行数为 0。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::previous_branch_nth_revision)'`（卡特有用例，new；覆盖 AC1–AC4、AC7、AC8）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::branch_previous_branch_upstream)'`（卡特有用例，new；覆盖 AC5、AC6）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::previous_branch_nth_revision)'`（SQLite & Redb 双后端 PASS；覆盖 AC1–AC4、AC7、AC8）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::branch_previous_branch_upstream)'`（SQLite & Redb 双后端 PASS；覆盖 AC5、AC6）
 **Full-suite trigger:** T-1: 修改共享修订解析 helper `src/utils/util.rs`
 **Dependencies:** BR-31, DEP-BR-08, DEP-BR-09, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A

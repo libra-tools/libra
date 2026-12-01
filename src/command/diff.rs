@@ -262,6 +262,20 @@ pub struct DiffArgs {
     #[clap(long)]
     pub raw: bool,
 
+    /// Synonym for `-p --raw`: emit raw records, a blank line, and the unified patch.
+    #[clap(
+        long = "patch-with-raw",
+        overrides_with_all = ["patch_with_raw", "no_patch"]
+    )]
+    pub patch_with_raw: bool,
+
+    /// Synonym for `-p --stat`: emit the diffstat summary, a blank line, and the unified patch.
+    #[clap(
+        long = "patch-with-stat",
+        overrides_with_all = ["patch_with_stat", "no_patch"]
+    )]
+    pub patch_with_stat: bool,
+
     /// Add creation, deletion, symlink, and executable-mode metadata to the
     /// diffstat. Implies `--stat`.
     #[clap(long = "compact-summary")]
@@ -329,7 +343,7 @@ pub struct DiffArgs {
     pub dirstat: Option<String>,
 
     /// Synonym for `--dirstat=cumulative` (enables `--dirstat` when given alone).
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["cumulative", "no_patch"])]
     pub cumulative: bool,
 
     /// Plumbing raw output: full-length object ids and full-width zero ids for
@@ -363,7 +377,11 @@ pub struct DiffArgs {
 
     /// Suppress the patch (diff body) output. Combine with `--exit-code` for a
     /// status-only check.
-    #[clap(short = 's', long = "no-patch")]
+    #[clap(
+        short = 's',
+        long = "no-patch",
+        overrides_with_all = ["patch_with_raw", "patch_with_stat", "cumulative", "no_patch"]
+    )]
     pub no_patch: bool,
 
     /// NUL-terminate output records (for `--raw`/`--name-only`/`--name-status`/
@@ -3323,7 +3341,10 @@ fn line_count(text: &str) -> usize {
 /// `-s`/`--check` modes render from the internal diff and bypass external
 /// drivers (matching Git, which never runs `diff.external` for those modes).
 fn patch_body_is_shown(args: &DiffArgs) -> bool {
-    if (args.plumbing_stat_with_patch || args.plumbing_raw_with_patch)
+    if (args.plumbing_stat_with_patch
+        || args.plumbing_raw_with_patch
+        || args.patch_with_raw
+        || args.patch_with_stat)
         && !args.no_patch
         && !args.name_only
         && !args.name_status
@@ -5549,6 +5570,8 @@ async fn diff_text(
         plumbing_raw: false,
         plumbing_raw_with_patch: false,
         plumbing_stat_with_patch: false,
+        patch_with_raw: false,
+        patch_with_stat: false,
         stat_name_width: None,
         inter_hunk_context: None,
         ignore_matching_lines: None,

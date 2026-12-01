@@ -20,7 +20,7 @@ libra reset --recover <uuid> [--confirm <path>]
 
 - **`--soft`**: moves HEAD only. The index and working tree are untouched, so all differences between the old HEAD and the target appear as staged changes. Useful for squashing commits.
 - **`--mixed`** (default): moves HEAD and resets the index. The working tree is untouched, so changes appear as unstaged modifications. Useful for un-staging files.
-- **`--hard`**: moves HEAD, resets the index, and restores the working tree. All uncommitted changes are discarded. Any unmerged index paths (stages 1–3, such as modify/delete conflicts) that do not exist in the target tree are removed from the working tree rather than left behind as untracked files; gitlink (`160000`) entries remain excluded. To guard against concurrent writes and crashes, `--hard` uses backup-first atomic no-replace isolation under `<gitdir>/info/reset-recovery/<uuid>/backups/`, fsynced per-phase recovery manifests (`INTENT`/`BACKED_UP`/`INSTALLED`/`COMMITTED`/`ROLLED_BACK`), worktree `ScopeLease` lock-held verification, and a single-transaction atomic ref CAS + reflog + `operation_journal` commit receipt on both Redb and SQLite; concurrent in-place edits or path recreations fail closed (`LBR-CONFLICT-002`, preserving both contents), external ref moves after commit are never overwritten or rolled back, and quarantined backups remain on disk until explicitly confirmed. Useful for fully reverting to a known state.
+- **`--hard`**: moves HEAD, resets the index, and restores the working tree. All uncommitted changes are discarded. After restoring the working tree, `reset --hard refreshes ctime, mtime, dev, ino, and size to the Git index encoding` for unchanged entries so `libra diff-files --name-only` is empty. Any unmerged index paths (stages 1–3, such as modify/delete conflicts) that do not exist in the target tree are removed from the working tree rather than left behind as untracked files; gitlink (`160000`) entries remain excluded. To guard against concurrent writes and crashes, `--hard` uses backup-first atomic no-replace isolation under `<gitdir>/info/reset-recovery/<uuid>/backups/`, fsynced per-phase recovery manifests (`INTENT`/`BACKED_UP`/`INSTALLED`/`COMMITTED`/`ROLLED_BACK`), worktree `ScopeLease` lock-held verification, and a single-transaction atomic ref CAS + reflog + `operation_journal` commit receipt on both Redb and SQLite; concurrent in-place edits or path recreations fail closed (`LBR-CONFLICT-002`, preserving both contents), external ref moves after commit are never overwritten or rolled back, and quarantined backups remain on disk until explicitly confirmed. Useful for fully reverting to a known state.
 - **`--merge`**: resets HEAD/index and updates paths changed between the old HEAD and target, while preserving unstaged changes whose index entry already matches the target. It refuses before mutation when a target/index change would overwrite an unstaged path. Like Git, `--merge` resets unmerged paths to the target (from merge, cherry-pick, or rebase conflicts): conflicted worktree files are replaced with the target content and paths absent from the target are deleted, making `libra reset --merge HEAD` the standard way to abort a merge. Migration note: callers that relied on earlier versions preserving conflict markers in the worktree should save those files before running `--merge`.
 - **`--keep`**: resets HEAD/index and updates paths changed between the old HEAD and target, but refuses when any such path has staged or unstaged local changes. Local changes on unaffected paths are preserved.
 
@@ -80,7 +80,8 @@ Revert currently stores textual conflicts as stage-0 blobs. A whole-tree reset a
 | | `<pathspec>...` | positional, optionally after `--` | Specific files to reset in the index |
 | | `--pathspec-from-file` | `<file>` | Read pathspecs from a file (`-` for stdin) instead of the command line. Mutually exclusive with command-line pathspecs |
 | | `--pathspec-file-nul` | | Treat `--pathspec-from-file` input as NUL-separated rather than line-separated. No-op without `--pathspec-from-file` |
-| | `--no-refresh` | | Accepted for Git compatibility; a no-op in Libra (see below) |
+| | `--refresh` | | Refresh the index after reset (default; last one wins with `--no-refresh`) |
+| | `--no-refresh` | | Skip refreshing the index after a mixed reset (last one wins with `--refresh`; mixed stat refresh pending #660) |
 | `-p` | `--patch` | optional `[<tree-ish>]` | Interactively unstage or apply hunks to the index. `--[no-]auto-advance` last-wins |
 | | `--recover` | optional `<uuid>` | Inspect or recover an interrupted `reset --hard` operation (pair with `--list` or `<uuid> [--confirm <path>]`) |
 | | `--list` | | With `--recover`, list recovery manifests, statuses, and remaining backup paths |
@@ -102,9 +103,9 @@ In a bare repository (`core.bare=true`), only `--soft` is permitted:
 - `--mixed`, default mode, and pathspec resets refuse before any write with `fatal: mixed reset is not allowed in a bare repository` (`LBR-REPO-003`, exit 128, matching Git).
 - An invalid `core.bare` value fails closed with `LBR-CLI-002` (exit 129; Git exits 128), and an unreadable `core.bare` config fails closed with `LBR-IO-001` (exit 128). Target resolution and pathspec mode conflicts are reported before the bare-repository check, matching Git.
 
-### Why `--no-refresh` is a no-op
+### `--refresh` and `--no-refresh`
 
-In Git, a `--mixed` reset refreshes the index stat cache afterwards, and `--no-refresh` skips that step. Libra's reset never refreshes the index (it has no stat-refresh pass), so `--no-refresh` has nothing to skip — it is accepted purely so scripts can pass it, and it has no effect. There is no `--refresh` counterpart.
+Both `--refresh` and `--no-refresh` are accepted and follow last-one-wins resolution (defaulting to `--refresh`). `reset --hard` refreshes index stat metadata (`ctime`, `mtime`, `dev`, `ino`, and `size`) to the Git index encoding for unchanged entries; full `--mixed` / pathspec stat refresh and `--no-refresh` gating are tracked in #660, so `--refresh` and `--no-refresh` do not yet alter `--mixed` output.
 
 ### Flag examples
 
@@ -266,7 +267,7 @@ Mixed mode is the safest general-purpose reset: it un-stages changes without dis
 | Keep reset | `git reset --keep <target>` | `libra reset --keep <target>` | N/A |
 | Pathspec from file | `git reset --pathspec-from-file=<f>` | `libra reset --pathspec-from-file=<f>` (literal paths; no C-style quote decoding) | N/A |
 | Pathspec file NUL | `git reset --pathspec-file-nul` | `libra reset --pathspec-file-nul` | N/A |
-| Index refresh control | `git reset --[no-]refresh` | `--no-refresh` accepted as a no-op; no `--refresh` | N/A |
+| Index refresh control | `git reset --[no-]refresh` | `--refresh` and `--no-refresh` accepted, last wins (`--hard` refreshes stat; `--mixed` stat refresh pending #660) | N/A |
 | Default target | HEAD | HEAD | N/A |
 | Structured output | No | `--json` / `--machine` | `--template` |
 | Pathspec + soft | Rejected | Rejected (`LBR-CLI-002`) | N/A |

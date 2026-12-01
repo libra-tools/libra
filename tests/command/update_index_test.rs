@@ -182,17 +182,6 @@ fn invalid_cacheinfo_mode_is_an_error() {
 }
 
 #[test]
-fn invalid_cacheinfo_object_id_is_an_error() {
-    let repo = init_repo();
-    // Too-short object id for a SHA-1 repo.
-    let upd = run_libra_command(
-        &["update-index", "--cacheinfo", "100644,deadbeef,f.txt"],
-        repo.path(),
-    );
-    assert_eq!(upd.status.code(), Some(128));
-}
-
-#[test]
 fn cacheinfo_rejects_path_traversal() {
     let repo = init_repo();
     let spec = format!("100644,{},../escape.txt", "0".repeat(40));
@@ -1301,4 +1290,945 @@ fn ux03_info_only_clears_ita() {
     let out = run_libra_command(&["update-index", "--info-only", "c"], repo.path());
     assert!(out.status.success());
     assert_eq!(ux03_status_line(&repo, "c"), "A  c");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #540 UX-01: `--cacheinfo` legacy 3-argument form & parameter syntax
+// (GC-UX-04 fixtures, GC-UX-05 `ux_refusal_gates!` macro, 139 integration gates)
+// ---------------------------------------------------------------------------
+
+struct UxBaseFixture {
+    repo: tempfile::TempDir,
+    oid: String,
+    oid0: String,
+    extra_oid: String,
+    hex_len: usize,
+}
+
+fn ux_fixture_base() -> UxBaseFixture {
+    let repo = tempdir().expect("tempdir");
+    super::init_repo_via_cli(repo.path());
+    fs::write(repo.path().join("keep"), "keep\n").unwrap();
+    fs::write(repo.path().join("file"), "content\n").unwrap();
+    fs::write(repo.path().join("extra"), "extra\n").unwrap();
+    let stage = run_libra_command(&["update-index", "--add", "keep", "file"], repo.path());
+    assert!(
+        stage.status.success(),
+        "F-BASE stage failed: {}",
+        String::from_utf8_lossy(&stage.stderr)
+    );
+    let hash_file = run_libra_command(&["hash-object", "-w", "file"], repo.path());
+    assert!(
+        hash_file.status.success(),
+        "F-BASE hash-object file failed: {}",
+        String::from_utf8_lossy(&hash_file.stderr)
+    );
+    let oid = stdout_trimmed(&hash_file);
+    let hex_len = oid.len();
+    let oid0 = format!("{oid}0");
+
+    let hash_extra = run_libra_command(&["hash-object", "extra"], repo.path());
+    assert!(
+        hash_extra.status.success(),
+        "F-BASE hash-object extra failed: {}",
+        String::from_utf8_lossy(&hash_extra.stderr)
+    );
+    let extra_oid = stdout_trimmed(&hash_extra);
+
+    UxBaseFixture {
+        repo,
+        oid,
+        oid0,
+        extra_oid,
+        hex_len,
+    }
+}
+
+fn ux_file_snapshot(path: &std::path::Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    if !path.exists() {
+        return None;
+    }
+    let bytes = fs::read(path).expect("read snapshot file");
+    let digest = Sha256::digest(&bytes);
+    Some(hex::encode(digest))
+}
+
+fn ux_run_argv(repo: &std::path::Path, prefix: &[&str], argv: &[String]) -> std::process::Output {
+    let mut full: Vec<&str> = Vec::with_capacity(prefix.len() + argv.len());
+    full.extend_from_slice(prefix);
+    full.extend(argv.iter().map(String::as_str));
+    run_libra_command(&full, repo)
+}
+
+fn ux_assert_refusal_msg(stderr: &[u8], expected_first_line: &str) {
+    let text = String::from_utf8_lossy(stderr);
+    let first = text.lines().next().unwrap_or("");
+    assert_eq!(first, expected_first_line, "full stderr:\n{text}");
+}
+
+fn ux_assert_refusal_code(stderr: &[u8], expected_code: &str) {
+    let text = String::from_utf8_lossy(stderr);
+    let second = text.lines().nth(1).unwrap_or("");
+    assert_eq!(
+        second,
+        format!("Error-Code: {expected_code}"),
+        "full stderr:\n{text}"
+    );
+}
+
+fn ux_assert_refusal_hints(stderr: &[u8], expected_hints: &[String]) {
+    let text = String::from_utf8_lossy(stderr);
+    let actual: Vec<String> = text
+        .lines()
+        .filter(|line| line.starts_with("Hint: "))
+        .map(ToString::to_string)
+        .collect();
+    let expected: Vec<String> = expected_hints
+        .iter()
+        .map(|h| format!("Hint: {h}"))
+        .collect();
+    assert_eq!(actual, expected, "full stderr:\n{text}");
+}
+
+fn ux_expected_json_u(msg: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-002",
+        "category": "cli",
+        "exit_code": 129,
+        "severity": "error",
+        "message": msg,
+    })
+}
+
+fn ux_expected_json_h(
+    code: &str,
+    category: &str,
+    msg: &str,
+    hints: &[String],
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "error_code": code,
+        "category": category,
+        "exit_code": 128,
+        "severity": "fatal",
+        "message": msg,
+        "hints": hints,
+    })
+}
+
+macro_rules! ux_refusal_gates {
+    // U-type: 8 gates (msg, code, exit, stdout, index, json, machine_lines, machine_json)
+    (U, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], |$fx:ident| $argv:expr, $msg:expr) => {
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_msg() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let msg: String = ($msg).into();
+            let out = ux_run_argv($fx.repo.path(), &[], &argv);
+            ux_assert_refusal_msg(&out.stderr, &format!("error: {msg}"));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_code() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let out = ux_run_argv($fx.repo.path(), &[], &argv);
+            ux_assert_refusal_code(&out.stderr, "LBR-CLI-002");
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_exit() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let out = ux_run_argv($fx.repo.path(), &[], &argv);
+            assert_eq!(
+                out.status.code(),
+                Some(129),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_stdout() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let out = ux_run_argv($fx.repo.path(), &[], &argv);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_index() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let idx = $fx.repo.path().join(".libra/index");
+            let before = ux_file_snapshot(&idx);
+            let _ = ux_run_argv($fx.repo.path(), &[], &argv);
+            let after = ux_file_snapshot(&idx);
+            assert_eq!(before, after, "default index must remain unchanged");
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_json() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let msg: String = ($msg).into();
+            let out = ux_run_argv($fx.repo.path(), &["--json"], &argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let actual: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|e| panic!("invalid JSON stderr: {e}\n{stderr}"));
+            assert_eq!(actual, ux_expected_json_u(&msg));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mlines() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let out = ux_run_argv($fx.repo.path(), &["--machine"], &argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+            assert_eq!(lines.len(), 1, "machine stderr must be 1 line: {stderr}");
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mjson() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let msg: String = ($msg).into();
+            let out = ux_run_argv($fx.repo.path(), &["--machine"], &argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            let actual: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid machine JSON: {e}\n{stderr}"));
+            assert_eq!(actual, ux_expected_json_u(&msg));
+        }
+    };
+    // UA-type: U-type + __alt_index (9 gates)
+    (UA, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_alt:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], alt = $alt:expr, |$fx:ident| $argv:expr, $msg:expr) => {
+        ux_refusal_gates!(
+            U,
+            [
+                $f_msg, $f_code, $f_exit, $f_stdout, $f_index, $f_json, $f_mlines, $f_mjson
+            ],
+            |$fx| $argv,
+            $msg
+        );
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_alt() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let alt_path = $fx.repo.path().join($alt);
+            let before = ux_file_snapshot(&alt_path);
+            let _ = ux_run_argv($fx.repo.path(), &[], &argv);
+            let after = ux_file_snapshot(&alt_path);
+            assert_eq!(before, after, "alt index '{}' must remain unchanged", $alt);
+        }
+    };
+    // H-type: 9 gates (msg, code, exit, stdout, index, hint, json, machine_lines, machine_json)
+    (H, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_hint:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], code = $code:expr, cat = $cat:expr, |$fx:ident| $argv:expr, $msg:expr, $hint:expr) => {
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_msg() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let msg: String = ($msg).into();
+            let out = ux_run_argv($fx.repo.path(), &[], &argv);
+            ux_assert_refusal_msg(&out.stderr, &format!("fatal: {msg}"));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_code() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let out = ux_run_argv($fx.repo.path(), &[], &argv);
+            ux_assert_refusal_code(&out.stderr, $code);
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_exit() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let out = ux_run_argv($fx.repo.path(), &[], &argv);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_stdout() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let out = ux_run_argv($fx.repo.path(), &[], &argv);
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_index() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let idx = $fx.repo.path().join(".libra/index");
+            let before = ux_file_snapshot(&idx);
+            let _ = ux_run_argv($fx.repo.path(), &[], &argv);
+            let after = ux_file_snapshot(&idx);
+            assert_eq!(before, after, "default index must remain unchanged");
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_hint() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let hint: String = ($hint).into();
+            let out = ux_run_argv($fx.repo.path(), &[], &argv);
+            ux_assert_refusal_hints(&out.stderr, &[hint]);
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_json() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let msg: String = ($msg).into();
+            let hint: String = ($hint).into();
+            let out = ux_run_argv($fx.repo.path(), &["--json"], &argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let actual: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|e| panic!("invalid JSON stderr: {e}\n{stderr}"));
+            assert_eq!(actual, ux_expected_json_h($code, $cat, &msg, &[hint]));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mlines() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let out = ux_run_argv($fx.repo.path(), &["--machine"], &argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+            assert_eq!(lines.len(), 1, "machine stderr must be 1 line: {stderr}");
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mjson() {
+            let $fx = ux_fixture_base();
+            let argv: Vec<String> = $argv;
+            let msg: String = ($msg).into();
+            let hint: String = ($hint).into();
+            let out = ux_run_argv($fx.repo.path(), &["--machine"], &argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            let actual: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid machine JSON: {e}\n{stderr}"));
+            assert_eq!(actual, ux_expected_json_h($code, $cat, &msg, &[hint]));
+        }
+    };
+}
+
+// 6 U-type refusals (48 gates)
+ux_refusal_gates!(
+    U,
+    [
+        ux01_missing_all__msg,
+        ux01_missing_all__code,
+        ux01_missing_all__exit,
+        ux01_missing_all__stdout,
+        ux01_missing_all__index,
+        ux01_missing_all__json,
+        ux01_missing_all__machine_lines,
+        ux01_missing_all__machine_json
+    ],
+    |_fx| vec!["update-index".into(), "--cacheinfo".into()],
+    "option 'cacheinfo' expects <mode>,<sha1>,<path>"
+);
+ux_refusal_gates!(
+    U,
+    [
+        ux01_missing_two__msg,
+        ux01_missing_two__code,
+        ux01_missing_two__exit,
+        ux01_missing_two__stdout,
+        ux01_missing_two__index,
+        ux01_missing_two__json,
+        ux01_missing_two__machine_lines,
+        ux01_missing_two__machine_json
+    ],
+    |_fx| vec!["update-index".into(), "--cacheinfo".into(), "100644".into()],
+    "option 'cacheinfo' expects <mode>,<sha1>,<path>"
+);
+ux_refusal_gates!(
+    U,
+    [
+        ux01_missing_one__msg,
+        ux01_missing_one__code,
+        ux01_missing_one__exit,
+        ux01_missing_one__stdout,
+        ux01_missing_one__index,
+        ux01_missing_one__json,
+        ux01_missing_one__machine_lines,
+        ux01_missing_one__machine_json
+    ],
+    |fx| vec![
+        "update-index".into(),
+        "--cacheinfo".into(),
+        "100644".into(),
+        fx.oid.clone()
+    ],
+    "option 'cacheinfo' expects <mode>,<sha1>,<path>"
+);
+ux_refusal_gates!(
+    U,
+    [
+        ux01_malformed_comma__msg,
+        ux01_malformed_comma__code,
+        ux01_malformed_comma__exit,
+        ux01_malformed_comma__stdout,
+        ux01_malformed_comma__index,
+        ux01_malformed_comma__json,
+        ux01_malformed_comma__machine_lines,
+        ux01_malformed_comma__machine_json
+    ],
+    |fx| vec![
+        "update-index".into(),
+        "--cacheinfo".into(),
+        format!("100644,{}x,p", fx.oid)
+    ],
+    "option 'cacheinfo' expects <mode>,<sha1>,<path>"
+);
+ux_refusal_gates!(
+    U,
+    [
+        ux01_equals_form__msg,
+        ux01_equals_form__code,
+        ux01_equals_form__exit,
+        ux01_equals_form__stdout,
+        ux01_equals_form__index,
+        ux01_equals_form__json,
+        ux01_equals_form__machine_lines,
+        ux01_equals_form__machine_json
+    ],
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        format!("--cacheinfo=100644,{},eq", fx.oid)
+    ],
+    "option `cacheinfo' takes no value"
+);
+ux_refusal_gates!(
+    U,
+    [
+        ux01_legacy_operand_flag__msg,
+        ux01_legacy_operand_flag__code,
+        ux01_legacy_operand_flag__exit,
+        ux01_legacy_operand_flag__stdout,
+        ux01_legacy_operand_flag__index,
+        ux01_legacy_operand_flag__json,
+        ux01_legacy_operand_flag__machine_lines,
+        ux01_legacy_operand_flag__machine_json
+    ],
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        "100644".into(),
+        fx.oid.clone(),
+        "--verbose".into()
+    ],
+    "option 'cacheinfo' operand '--verbose' starts with '-'; use --cacheinfo <mode>,<object>,<path>"
+);
+
+// 1 UA-type refusal (9 gates)
+ux_refusal_gates!(
+    UA,
+    [
+        ux01_legacy_operand_index_file__msg,
+        ux01_legacy_operand_index_file__code,
+        ux01_legacy_operand_index_file__exit,
+        ux01_legacy_operand_index_file__stdout,
+        ux01_legacy_operand_index_file__index,
+        ux01_legacy_operand_index_file__alt_index,
+        ux01_legacy_operand_index_file__json,
+        ux01_legacy_operand_index_file__machine_lines,
+        ux01_legacy_operand_index_file__machine_json
+    ],
+    alt = "scratch.idx",
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        "100644".into(),
+        fx.oid.clone(),
+        "--index-file=scratch.idx".into()
+    ],
+    "option 'cacheinfo' operand '--index-file=scratch.idx' starts with '-'; use --cacheinfo <mode>,<object>,<path>"
+);
+
+// 8 H-type (C-class) refusals (72 gates)
+ux_refusal_gates!(
+    H,
+    [
+        ux01_bad_mode_digit__msg,
+        ux01_bad_mode_digit__code,
+        ux01_bad_mode_digit__exit,
+        ux01_bad_mode_digit__stdout,
+        ux01_bad_mode_digit__index,
+        ux01_bad_mode_digit__hint,
+        ux01_bad_mode_digit__json,
+        ux01_bad_mode_digit__machine_lines,
+        ux01_bad_mode_digit__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        "9".into(),
+        fx.oid.clone(),
+        "m9".into()
+    ],
+    "git update-index: --cacheinfo cannot add 9",
+    "invalid mode '9'"
+);
+ux_refusal_gates!(
+    H,
+    [
+        ux01_bad_mode_hyphen__msg,
+        ux01_bad_mode_hyphen__code,
+        ux01_bad_mode_hyphen__exit,
+        ux01_bad_mode_hyphen__stdout,
+        ux01_bad_mode_hyphen__index,
+        ux01_bad_mode_hyphen__hint,
+        ux01_bad_mode_hyphen__json,
+        ux01_bad_mode_hyphen__machine_lines,
+        ux01_bad_mode_hyphen__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        "-1".into(),
+        fx.oid.clone(),
+        "mn".into()
+    ],
+    "git update-index: --cacheinfo cannot add -1",
+    "invalid mode '-1'"
+);
+ux_refusal_gates!(
+    H,
+    [
+        ux01_bad_mode_overflow__msg,
+        ux01_bad_mode_overflow__code,
+        ux01_bad_mode_overflow__exit,
+        ux01_bad_mode_overflow__stdout,
+        ux01_bad_mode_overflow__index,
+        ux01_bad_mode_overflow__hint,
+        ux01_bad_mode_overflow__json,
+        ux01_bad_mode_overflow__machine_lines,
+        ux01_bad_mode_overflow__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        "40000000000".into(),
+        fx.oid.clone(),
+        "mo".into()
+    ],
+    "git update-index: --cacheinfo cannot add 40000000000",
+    "invalid mode '40000000000'"
+);
+ux_refusal_gates!(
+    H,
+    [
+        ux01_bad_oid_hex__msg,
+        ux01_bad_oid_hex__code,
+        ux01_bad_oid_hex__exit,
+        ux01_bad_oid_hex__stdout,
+        ux01_bad_oid_hex__index,
+        ux01_bad_oid_hex__hint,
+        ux01_bad_oid_hex__json,
+        ux01_bad_oid_hex__machine_lines,
+        ux01_bad_oid_hex__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        "100644".into(),
+        "zzzz".into(),
+        "bo".into()
+    ],
+    "git update-index: --cacheinfo cannot add zzzz",
+    format!(
+        "invalid object id 'zzzz' (expected {} hex digits)",
+        fx.hex_len
+    )
+);
+ux_refusal_gates!(
+    H,
+    [
+        ux01_bad_oid_trailing__msg,
+        ux01_bad_oid_trailing__code,
+        ux01_bad_oid_trailing__exit,
+        ux01_bad_oid_trailing__stdout,
+        ux01_bad_oid_trailing__index,
+        ux01_bad_oid_trailing__hint,
+        ux01_bad_oid_trailing__json,
+        ux01_bad_oid_trailing__machine_lines,
+        ux01_bad_oid_trailing__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        "100644".into(),
+        fx.oid0.clone(),
+        "bt".into()
+    ],
+    format!("git update-index: --cacheinfo cannot add {}", fx.oid0),
+    format!(
+        "invalid object id '{}' (expected {} hex digits)",
+        fx.oid0, fx.hex_len
+    )
+);
+ux_refusal_gates!(
+    H,
+    [
+        ux01_bad_path_legacy__msg,
+        ux01_bad_path_legacy__code,
+        ux01_bad_path_legacy__exit,
+        ux01_bad_path_legacy__stdout,
+        ux01_bad_path_legacy__index,
+        ux01_bad_path_legacy__hint,
+        ux01_bad_path_legacy__json,
+        ux01_bad_path_legacy__machine_lines,
+        ux01_bad_path_legacy__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        "100644".into(),
+        fx.oid.clone(),
+        "../x".into()
+    ],
+    "git update-index: --cacheinfo cannot add ../x",
+    "invalid path '../x' (empty, absolute, drive-letter or '..' components are not allowed)"
+);
+ux_refusal_gates!(
+    H,
+    [
+        ux01_bad_path_comma__msg,
+        ux01_bad_path_comma__code,
+        ux01_bad_path_comma__exit,
+        ux01_bad_path_comma__stdout,
+        ux01_bad_path_comma__index,
+        ux01_bad_path_comma__hint,
+        ux01_bad_path_comma__json,
+        ux01_bad_path_comma__machine_lines,
+        ux01_bad_path_comma__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        format!("100644,{},dir/", fx.oid)
+    ],
+    "git update-index: --cacheinfo cannot add dir/",
+    "invalid path 'dir/' (empty, absolute, drive-letter or '..' components are not allowed)"
+);
+ux_refusal_gates!(
+    H,
+    [
+        ux01_mode_outside_whitelist__msg,
+        ux01_mode_outside_whitelist__code,
+        ux01_mode_outside_whitelist__exit,
+        ux01_mode_outside_whitelist__stdout,
+        ux01_mode_outside_whitelist__index,
+        ux01_mode_outside_whitelist__hint,
+        ux01_mode_outside_whitelist__json,
+        ux01_mode_outside_whitelist__machine_lines,
+        ux01_mode_outside_whitelist__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        "100600".into(),
+        fx.oid.clone(),
+        "m6".into()
+    ],
+    "git update-index: --cacheinfo cannot add m6",
+    "unsupported mode 100600 (expected 100644, 100755, 120000 or 160000)"
+);
+
+// 10 success gates
+#[test]
+fn ux01_legacy_add() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &fx.oid,
+            "n1",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "n1"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tn1", fx.oid));
+}
+
+#[test]
+fn ux01_legacy_white_space() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &fx.oid,
+            "white space",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "white space"], fx.repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {} 0\twhite space", fx.oid)
+    );
+}
+
+#[test]
+fn ux01_legacy_comma_path() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &fx.oid,
+            "a,b",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "a,b"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\ta,b", fx.oid));
+}
+
+#[test]
+fn ux01_legacy_then_positional() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &fx.oid,
+            "x1",
+            "extra",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "x1", "extra"], fx.repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {} 0\textra\n100644 {} 0\tx1", fx.extra_oid, fx.oid)
+    );
+}
+
+#[test]
+fn ux01_comma_then_positional() {
+    let fx = ux_fixture_base();
+    let spec = format!("100644,{},x2", fx.oid);
+    let out = run_libra_command(
+        &["update-index", "--add", "--cacheinfo", &spec, "extra"],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "x2", "extra"], fx.repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {} 0\textra\n100644 {} 0\tx2", fx.extra_oid, fx.oid)
+    );
+}
+
+#[test]
+fn ux01_two_forms() {
+    let fx = ux_fixture_base();
+    let spec2 = format!("100644,{},t2", fx.oid);
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &fx.oid,
+            "t1",
+            "--cacheinfo",
+            &spec2,
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "t1", "t2"], fx.repo.path());
+    assert_eq!(
+        stdout_trimmed(&ls),
+        format!("100644 {} 0\tt1\n100644 {} 0\tt2", fx.oid, fx.oid)
+    );
+}
+
+#[test]
+fn ux01_legacy_uppercase_oid() {
+    let fx = ux_fixture_base();
+    let upper = fx.oid.to_ascii_uppercase();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &upper,
+            "up",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "up"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tup", fx.oid));
+}
+
+#[test]
+fn ux01_legacy_mode_plus() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "+100644",
+            &fx.oid,
+            "mplus",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "mplus"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tmplus", fx.oid));
+}
+
+#[test]
+fn ux01_legacy_mode_leading_space() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            " 100644",
+            &fx.oid,
+            "mspace",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "mspace"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tmspace", fx.oid));
+}
+
+#[test]
+fn ux01_no_add_still_accepted() {
+    let fx = ux_fixture_base();
+    let spec = format!("100644,{},fresh", fx.oid);
+    let out = run_libra_command(&["update-index", "--cacheinfo", &spec], fx.repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "fresh"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tfresh", fx.oid));
 }

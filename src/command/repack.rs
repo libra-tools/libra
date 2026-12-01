@@ -50,6 +50,7 @@ EXAMPLES:
     libra repack               Pack loose reachable objects into a single pack
     libra repack -a            Pack all reachable objects (loose and already packed)
     libra repack -a -d         Repack everything, then drop redundant loose objects and old packs
+    libra repack -A -d         Repack everything, loosen unreachable objects from old packs, then drop old packs
     libra repack -a -d -l      Same, but skip objects that live only in an alternate
     libra repack -a -d --window=0      Consolidate without delta compression
     libra repack -a -d --window=50 --depth=100  Spend more time on delta search";
@@ -61,8 +62,12 @@ pub struct RepackArgs {
     /// Pack all reachable objects, including those already stored in a pack.
     #[arg(short = 'a', long = "all")]
     pub all: bool,
-    /// Remove loose objects that end up in the new pack (and, with `--all`,
-    /// fully-covered old packs).
+    /// Pack all reachable objects like `-a`, and with `-d` loosen unreachable
+    /// objects from candidate old packs before removing those old packs.
+    #[arg(short = 'A')]
+    pub all_unreachable: bool,
+    /// Remove loose objects that end up in the new pack (and, with `--all` /
+    /// `-A`, old packs that are covered or whose unreachable objects were loosened).
     #[arg(short = 'd', long = "delete")]
     pub delete: bool,
     /// Suppress informational output.
@@ -130,7 +135,8 @@ pub async fn execute_safe(args: RepackArgs, output: &OutputConfig) -> CliResult<
         .filter_map(|(hash_str, _)| parse_object_hash(hash_str))
         .collect();
 
-    let to_pack: Vec<ObjectHash> = if args.all {
+    let pack_all = args.all || args.all_unreachable;
+    let to_pack: Vec<ObjectHash> = if pack_all {
         let mut hashes: Vec<ObjectHash> = reachable.iter().copied().collect();
         if args.local {
             hashes = retain_local_objects(&hashes).await?;
@@ -248,11 +254,17 @@ pub async fn execute_safe(args: RepackArgs, output: &OutputConfig) -> CliResult<
                 }
             }
         }
-        // ADR-MX-08: `-a -d` also deletes old packs that are now fully covered
-        // by the new pack. Every old-pack object must be in `to_pack` (the new
-        // pack's object set); a single uncovered object keeps that pack. A
-        // `.keep` sentinel pins a pack unconditionally.
-        if args.all {
+        // ADR-MX-08 / ADR-674-02:
+        // - `-A -d`: loosen any unreachable objects from candidate old packs
+        //   as durable loose objects (verified OID + type + fsync) before
+        //   removing the old `.pack`/`.idx`; `.keep` packs are still retained.
+        // - `-a -d`: delete only old packs whose every object is covered by
+        //   the new pack; any uncovered object keeps that pack.
+        if args.all_unreachable {
+            packs_removed =
+                delete_packs_loosening_unreachable(&storage, &pack_path, &to_pack, hash_kind)
+                    .await?;
+        } else if args.all {
             packs_removed = delete_covered_packs(&pack_path, &to_pack, hash_kind)?;
         }
     }
@@ -394,6 +406,371 @@ fn delete_covered_packs(
     Ok(removed)
 }
 
+/// Delete candidate old packs under `-A -d` after durably materializing every
+/// unreachable object from each old pack as a loose object (ADR-674-02).
+///
+/// Runs only after the new pack and its index are durable and under the
+/// exclusive maintenance hold (with live borrowers already refused). Each
+/// candidate old pack is checked for a `.keep` sentinel first; any unreachable
+/// object in the pack is decoded one at a time (O(single object) memory),
+/// verified against its expected OID, and written via durable atomic loose
+/// persistence (`fsync = true`). Any failure aborts immediately and leaves the
+/// old `.pack` and `.idx` untouched.
+async fn delete_packs_loosening_unreachable(
+    storage: &ClientStorage,
+    new_pack_path: &std::path::Path,
+    new_pack_hashes: &[ObjectHash],
+    hash_kind: git_internal::hash::HashKind,
+) -> CliResult<usize> {
+    let objects_dir = path::objects();
+    let pack_dir = objects_dir.join("pack");
+    let covered: HashSet<ObjectHash> = new_pack_hashes.iter().copied().collect();
+
+    let mut old_packs: Vec<std::path::PathBuf> = match std::fs::read_dir(&pack_dir) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "pack"))
+            .filter(|p| p != new_pack_path)
+            .collect(),
+        Err(e) => {
+            return Err(CliError::fatal(format!(
+                "failed to read pack directory: {e}"
+            )));
+        }
+    };
+    old_packs.sort();
+
+    let mut removed = 0usize;
+    for old_pack in old_packs {
+        if old_pack.with_extension("keep").exists() {
+            continue;
+        }
+        let idx_path = old_pack.with_extension("idx");
+        let idx_bytes = match std::fs::read(&idx_path) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        let Some(hashes) = parse_idx_entries(&idx_bytes, hash_kind) else {
+            continue;
+        };
+
+        for hash in hashes {
+            if covered.contains(&hash) {
+                continue;
+            }
+            if test_failpoint_enabled("LIBRA_TEST_REPACK_FAIL_LOOSEN") {
+                return Err(CliError::fatal(format!(
+                    "test-injected loose-object materialization failure for {hash}"
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed));
+            }
+            let (payload, obj_type) = Storage::get(storage, &hash).await.map_err(|e| {
+                CliError::fatal(format!(
+                    "failed to decode unreachable object {hash} from old pack: {e}"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            let recomputed = ObjectHash::from_type_and_data_for_kind(hash_kind, obj_type, &payload)
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to recompute OID for unreachable object {hash}: {e}"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+            if recomputed != hash {
+                return Err(CliError::fatal(format!(
+                    "recomputed OID {recomputed} does not match expected {hash} while loosening"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+            write_loose_object_durable(&objects_dir, &hash, obj_type, &payload)?;
+        }
+
+        if let Err(e) = std::fs::remove_file(&old_pack) {
+            return Err(CliError::fatal(format!(
+                "failed to remove old pack {}: {e}",
+                old_pack.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        if let Err(e) = std::fs::remove_file(&idx_path) {
+            return Err(CliError::fatal(format!(
+                "failed to remove old pack index {}: {e}",
+                idx_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        removed += 1;
+    }
+
+    Ok(removed)
+}
+
+fn write_loose_object_durable(
+    objects_dir: &std::path::Path,
+    hash: &ObjectHash,
+    obj_type: git_internal::internal::object::types::ObjectType,
+    payload: &[u8],
+) -> CliResult<std::path::PathBuf> {
+    use std::io::Write as _;
+
+    let hex = hash.to_string();
+    if hex.len() < 3 {
+        return Err(
+            CliError::fatal(format!("invalid object hash length for {hex}"))
+                .with_stable_code(StableErrorCode::RepoCorrupt),
+        );
+    }
+    let shard = &hex[..2];
+    let rest = &hex[2..];
+    let loose_rel = std::path::PathBuf::from(shard).join(rest);
+    let loose_path = objects_dir.join(&loose_rel);
+
+    let header = format!("{obj_type} {}\0", payload.len());
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(header.as_bytes()).map_err(|e| {
+        CliError::fatal(format!("failed to encode loose header for {hash}: {e}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    encoder.write_all(payload).map_err(|e| {
+        CliError::fatal(format!("failed to encode loose payload for {hash}: {e}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    let compressed = encoder.finish().map_err(|e| {
+        CliError::fatal(format!(
+            "failed to finish loose compression for {hash}: {e}"
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    // Pin `objects_dir` no-follow so neither `objects/` nor its 2-hex shard directory
+    // can traverse a symlink outside the object store.
+    let objects_root = libra_core::utils::beneath::open_root(objects_dir).map_err(|e| {
+        CliError::fatal(format!(
+            "refusing to write loose object {hash}: objects root '{}' is invalid or symlinked: {e}",
+            objects_dir.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    let shard_rel = std::path::Path::new(shard);
+    match libra_core::utils::beneath::lstat_beneath(&objects_root, shard_rel) {
+        Ok(meta) if meta.is_symlink || !meta.is_dir => {
+            return Err(CliError::fatal(format!(
+                "refusing to write loose object {hash} through symlink or non-directory shard '{}'",
+                objects_dir.join(shard).display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::{ffi::CString, os::unix::io::AsRawFd};
+                let c_shard = CString::new(shard).map_err(|_| {
+                    CliError::fatal(format!("invalid object shard '{shard}'"))
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                // SAFETY: `objects_root` is a pinned open directory fd and `c_shard` is a valid C string.
+                let rc =
+                    unsafe { libc::mkdirat(objects_root.as_raw_fd(), c_shard.as_ptr(), 0o777) };
+                if rc != 0 {
+                    let mk_err = std::io::Error::last_os_error();
+                    if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(CliError::fatal(format!(
+                            "failed to create object shard '{}': {mk_err}",
+                            objects_dir.join(shard).display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoWriteFailed));
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Err(mk_err) = std::fs::create_dir(objects_dir.join(shard))
+                    && mk_err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(CliError::fatal(format!(
+                        "failed to create object shard '{}': {mk_err}",
+                        objects_dir.join(shard).display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed));
+                }
+            }
+        }
+        Err(e) => {
+            return Err(CliError::fatal(format!(
+                "failed to inspect object shard '{}': {e}",
+                objects_dir.join(shard).display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+    }
+
+    // Re-open the shard strictly beneath `objects_root` without following symlinks.
+    let shard_dir = libra_core::utils::beneath::open_beneath(&objects_root, shard_rel).map_err(|e| {
+        CliError::fatal(format!(
+            "refusing to write loose object {hash}: shard '{}' is not a real directory beneath objects: {e}",
+            objects_dir.join(shard).display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    // Reject a pre-existing symlink or directory at the target loose object path.
+    match libra_core::utils::beneath::lstat_beneath(&objects_root, &loose_rel) {
+        Ok(meta) if meta.is_symlink || !meta.is_file => {
+            return Err(CliError::fatal(format!(
+                "refusing to overwrite symlink or non-regular loose object '{}'",
+                loose_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(CliError::fatal(format!(
+                "failed to inspect loose object '{}': {e}",
+                loose_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::{
+            ffi::CString,
+            os::unix::io::{AsRawFd, FromRawFd},
+        };
+        let pid = std::process::id();
+        let mut tmp_name = String::new();
+        let mut tmp_file: Option<std::fs::File> = None;
+        for attempt in 0u32..16 {
+            let candidate = format!(".{rest}.tmp-{pid}-{attempt}");
+            let c_candidate = CString::new(candidate.as_str()).map_err(|_| {
+                CliError::fatal(format!("invalid temp loose object name for {hash}"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            // SAFETY: `shard_dir` is a pinned directory fd; `O_CREAT|O_EXCL|O_NOFOLLOW` creates a new regular file strictly inside `shard_dir`.
+            let fd = unsafe {
+                libc::openat(
+                    shard_dir.as_raw_fd(),
+                    c_candidate.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o444,
+                )
+            };
+            if fd >= 0 {
+                tmp_name = candidate;
+                // SAFETY: `fd` was freshly opened and uniquely owned here.
+                tmp_file = Some(unsafe { std::fs::File::from_raw_fd(fd) });
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(CliError::fatal(format!(
+                    "failed to create temporary loose object for {hash}: {err}"
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed));
+            }
+        }
+        let Some(mut file) = tmp_file else {
+            return Err(CliError::fatal(format!(
+                "failed to allocate unique temporary loose object for {hash}"
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        };
+        let c_tmp = CString::new(tmp_name.as_str()).map_err(|_| {
+            CliError::fatal(format!("invalid temp loose object name for {hash}"))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        let c_rest = CString::new(rest).map_err(|_| {
+            CliError::fatal(format!("invalid loose object name for {hash}"))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        if let Err(e) = file.write_all(&compressed).and_then(|()| file.sync_all()) {
+            drop(file);
+            // SAFETY: `shard_dir` and `c_tmp` are valid.
+            unsafe {
+                libc::unlinkat(shard_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(CliError::fatal(format!(
+                "failed to durably write loose object {hash} to {}: {e}",
+                loose_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        drop(file);
+        // SAFETY: `shard_dir`, `c_tmp`, and `c_rest` are valid; `renameat` atomically installs inside pinned `shard_dir`.
+        if unsafe {
+            libc::renameat(
+                shard_dir.as_raw_fd(),
+                c_tmp.as_ptr(),
+                shard_dir.as_raw_fd(),
+                c_rest.as_ptr(),
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: best-effort cleanup of temp file in `shard_dir`.
+            unsafe {
+                libc::unlinkat(shard_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(CliError::fatal(format!(
+                "failed to install durable loose object {hash} to {}: {err}",
+                loose_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        // SAFETY: fsync pinned shard directory so the rename is durable.
+        if unsafe { libc::fsync(shard_dir.as_raw_fd()) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(
+                CliError::fatal(format!("failed to fsync object shard for {hash}: {err}"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed),
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        drop(shard_dir);
+        libra_core::utils::beneath::write_regular_file_beneath(
+            &objects_root,
+            &loose_rel,
+            &compressed,
+            true,
+        )
+        .map_err(|e| {
+            CliError::fatal(format!(
+                "failed to durably write loose object {hash} to {}: {e}",
+                loose_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    }
+
+    // Re-verify strictly beneath `objects_root` that the installed entry is a regular non-symlink file.
+    match libra_core::utils::beneath::lstat_beneath(&objects_root, &loose_rel) {
+        Ok(meta) if meta.is_file && !meta.is_symlink => Ok(loose_path),
+        Ok(_) => Err(CliError::fatal(format!(
+            "loose object path is not a regular file after durable write: {}",
+            loose_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)),
+        Err(e) => Err(CliError::fatal(format!(
+            "loose object path missing after durable write: {}: {e}",
+            loose_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)),
+    }
+}
+
 /// Parse a pack index's object list (v2 for any hash kind, v1 only for sha1).
 /// Returns `None` for an unreadable/mismatched index so the caller keeps the
 /// pack rather than deleting what cannot be verified.
@@ -499,6 +876,22 @@ mod tests {
         assert!(RepackArgs::try_parse_from(["repack", "--window=-1"]).is_err());
         assert!(RepackArgs::try_parse_from(["repack", "--depth=nope"]).is_err());
         assert!(RepackArgs::try_parse_from(["repack", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn repack_args_accept_uppercase_all() {
+        let parsed = RepackArgs::try_parse_from(["repack", "-A"]).expect("-A must be accepted");
+        assert!(parsed.all_unreachable);
+        assert!(!parsed.all);
+        assert!(!parsed.delete);
+    }
+
+    #[test]
+    fn repack_args_accept_uppercase_all_delete() {
+        let parsed = RepackArgs::try_parse_from(["repack", "-Ad"]).expect("-Ad must be accepted");
+        assert!(parsed.all_unreachable);
+        assert!(parsed.delete);
+        assert!(!parsed.all);
     }
 
     #[test]

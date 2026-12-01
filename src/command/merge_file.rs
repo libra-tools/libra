@@ -16,6 +16,7 @@ use std::{
 
 use clap::Parser;
 use diffy::ConflictStyle;
+use libra_core::internal::scoped_config::{ConfigScope, ScopedConfig};
 use serde::Serialize;
 
 use crate::{
@@ -108,10 +109,93 @@ pub async fn execute(args: MergeFileArgs) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfiguredMergeFileStyle {
+    Merge,
+    Diff3,
+    ZDiff3,
+}
+
+fn should_skip_config_read_error(scope: ConfigScope, error: &str) -> bool {
+    match scope {
+        ConfigScope::System => true,
+        ConfigScope::Global | ConfigScope::Worktree => {
+            error.starts_with("NOT_FOUND:")
+                || error.contains("Could not determine config path")
+                || error.contains("is newer than this Libra binary supports")
+        }
+        ConfigScope::Local => false,
+    }
+}
+
+/// Resolve `merge.conflictStyle` across active config scopes (System -> Global,
+/// plus Local -> Worktree when inside a repository) before applying explicit
+/// CLI flags, matching Git's config-first validation order (M554-01).
+async fn resolve_merge_file_conflict_style(
+    in_repo: bool,
+    explicit_diff3: bool,
+) -> CliResult<ConflictStyle> {
+    let scopes: &[ConfigScope] = if in_repo {
+        &ConfigScope::SYSTEM_TO_LOCAL_ORDER
+    } else {
+        &[ConfigScope::System, ConfigScope::Global]
+    };
+
+    let mut configured = ConfiguredMergeFileStyle::Merge;
+    for &scope in scopes {
+        let entry =
+            match ScopedConfig::get_var_case_insensitive(scope, "merge.", "conflictStyle").await {
+                Ok(entry) => entry,
+                Err(err) if should_skip_config_read_error(scope, &err) => continue,
+                Err(err) => {
+                    return Err(CliError::fatal(format!(
+                        "failed to read merge.conflictStyle config: {err}"
+                    ))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoReadFailed));
+                }
+            };
+        if let Some(entry) = entry {
+            let normalized = entry.value.trim().to_ascii_lowercase();
+            configured = match normalized.as_str() {
+                "" | "merge" => ConfiguredMergeFileStyle::Merge,
+                "diff3" => ConfiguredMergeFileStyle::Diff3,
+                "zdiff3" => ConfiguredMergeFileStyle::ZDiff3,
+                other => {
+                    return Err(CliError::fatal(format!(
+                        "unknown style '{other}' given for 'merge.conflictStyle'"
+                    ))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments));
+                }
+            };
+        }
+    }
+
+    if explicit_diff3 {
+        return Ok(ConflictStyle::Diff3);
+    }
+
+    match configured {
+        ConfiguredMergeFileStyle::Merge => Ok(ConflictStyle::Merge),
+        ConfiguredMergeFileStyle::Diff3 => Ok(ConflictStyle::Diff3),
+        ConfiguredMergeFileStyle::ZDiff3 => Err(CliError::fatal(
+            "merge.conflictStyle 'zdiff3' is not supported by merge-file yet",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::Unsupported)),
+    }
+}
+
 /// Safe entry point. Exit codes follow `git merge-file`: 0 on a clean merge,
 /// 1 on conflicts (Libra fixes this at 1 regardless of conflict count, per the
 /// grit-gap plan), and 128 on error (missing/unreadable/binary inputs).
 pub async fn execute_safe(args: MergeFileArgs, output: &OutputConfig) -> CliResult<()> {
+    let in_repo = util::try_get_storage_path(None).is_ok();
+    // M554-01: read and validate `merge.conflictStyle` across active config
+    // scopes before applying CLI overrides, matching Git.
+    let style = resolve_merge_file_conflict_style(in_repo, args.diff3).await?;
+
     let current = read_input(&args.current)?;
     let base = read_input(&args.base)?;
     let other = read_input(&args.other)?;
@@ -131,7 +215,6 @@ pub async fn execute_safe(args: MergeFileArgs, output: &OutputConfig) -> CliResu
         }
     }
 
-    let in_repo = util::try_get_storage_path(None).is_ok();
     let default_driver = if in_repo {
         merge::read_merge_default_driver().await.map_err(|detail| {
             CliError::fatal(format!("failed to read merge.default config: {detail}"))
@@ -145,11 +228,6 @@ pub async fn execute_safe(args: MergeFileArgs, output: &OutputConfig) -> CliResu
         builtin_merge_driver_for_path(Path::new(&args.current), default_driver.as_deref())
     } else {
         BuiltinMergeDriver::Text
-    };
-    let style = if args.diff3 {
-        ConflictStyle::Diff3
-    } else {
-        ConflictStyle::Merge
     };
     // MX-13 (issues/481): `--ours`/`--theirs`/`--union` pick a conflict
     // resolution; `-L` renames the marker labels (Git defaults to the file

@@ -4051,9 +4051,7 @@ fn commit_partial_commit_options_are_classified() {
 
     for args in [
         vec!["commit", "--only", "-m", "x"],
-        vec!["commit", "-o", "a.txt", "-m", "x"],
         vec!["commit", "--pathspec-from-file", "list", "-m", "x"],
-        vec!["commit", "a.txt", "-m", "x"],
     ] {
         let out = run_libra_command(&args, root);
         assert_eq!(
@@ -5872,4 +5870,272 @@ fn vault_signing_failures_leave_commit_count_unchanged() {
     assert_eq!(rev_list_count(&repo, env_root.path()), count_before);
 
     fs::rename(&keys_off, &keys_dir).expect("restore vault-keys");
+}
+
+// ===========================================================================
+// CS-15 (#757): `commit <pathspec>...` and `-o`/`--only` isolated partial commit
+// ===========================================================================
+
+fn cs15_setup_partial_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create cs15 tempdir");
+    let root = dir.path();
+    init_repo_via_cli(root);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "CS15 Tester"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "cs15@example.com"], root),
+        "config user.email",
+    );
+    fs::write(root.join("a"), "A0\n").unwrap();
+    fs::write(root.join("b"), "B0\n").unwrap();
+    fs::write(root.join("-hello 2"), "H0\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "--", "a", "b", "./-hello 2"], root),
+        "add init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "initial commit",
+    );
+
+    // Stage A1 and B1, then modify `a` in worktree to A2 and `-hello 2` to H1.
+    fs::write(root.join("a"), "A1\n").unwrap();
+    fs::write(root.join("b"), "B1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "a", "b"], root),
+        "stage A1 and B1",
+    );
+    fs::write(root.join("a"), "A2\n").unwrap();
+    fs::write(root.join("-hello 2"), "H1\n").unwrap();
+    dir
+}
+
+#[test]
+fn commit_partial_pathspec_only() {
+    use git_internal::internal::index::Index;
+
+    // AC1–AC4: `libra commit -m x -- a`
+    let repo1 = cs15_setup_partial_fixture();
+    let root1 = repo1.path();
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root1).stdout)
+            .trim()
+            .to_string();
+    let head_b_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:b"], root1).stdout)
+            .trim()
+            .to_string();
+    let index_before = Index::load(root1.join(".libra/index")).expect("load index before");
+    let b_entry_before = format!("{}", index_before.get("b", 0).expect("b entry before"));
+    let h_entry_before = format!(
+        "{}",
+        index_before
+            .get("-hello 2", 0)
+            .expect("-hello 2 entry before")
+    );
+
+    let commit_out = run_libra_command(&["commit", "-m", "x", "--", "a"], root1);
+    assert_cli_success(&commit_out, "AC1 commit -m x -- a");
+
+    let head_after =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root1).stdout)
+            .trim()
+            .to_string();
+    assert_ne!(head_after, head_before, "HEAD must advance");
+
+    // AC1: HEAD tree `a` has blob content A2.
+    let head_a_content = run_libra_command(&["cat-file", "-p", "HEAD:a"], root1);
+    assert_cli_success(&head_a_content, "cat-file HEAD:a");
+    assert_eq!(String::from_utf8_lossy(&head_a_content.stdout), "A2\n");
+
+    // AC2: HEAD tree `b` equals original HEAD's `b` (B0, NOT staged B1).
+    let head_b_after =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:b"], root1).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_b_after, head_b_before, "AC2: HEAD:b must stay B0");
+
+    // AC3: main index entry for `a` equals new commit's `a` OID.
+    let head_a_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:a"], root1).stdout)
+            .trim()
+            .to_string();
+    let index_after = Index::load(root1.join(".libra/index")).expect("load index after");
+    let a_entry_after = index_after.get("a", 0).expect("a entry after");
+    assert_eq!(
+        a_entry_after.hash.to_string(),
+        head_a_oid,
+        "AC3: main index entry for `a` must match committed A2 OID"
+    );
+
+    // AC4: untouched main index entries (`b` with B1, `-hello 2`) keep ALL fields & flags,
+    // and worktree files stay completely unchanged.
+    let b_entry_after = index_after.get("b", 0).expect("b entry after");
+    let h_entry_after = index_after
+        .get("-hello 2", 0)
+        .expect("-hello 2 entry after");
+    assert_eq!(
+        format!("{b_entry_after}"),
+        b_entry_before,
+        "AC4: main index entry `b` must be completely unchanged"
+    );
+    assert_eq!(
+        format!("{h_entry_after}"),
+        h_entry_before,
+        "AC4: main index entry `-hello 2` must be completely unchanged"
+    );
+    assert_eq!(fs::read_to_string(root1.join("a")).unwrap(), "A2\n");
+    assert_eq!(fs::read_to_string(root1.join("b")).unwrap(), "B1\n");
+    assert_eq!(fs::read_to_string(root1.join("-hello 2")).unwrap(), "H1\n");
+
+    let tree_ac1 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], root1).stdout)
+            .trim()
+            .to_string();
+
+    // AC5: `libra commit -o -m x -- a` on identical fixture copy yields the exact same tree OID.
+    let repo2 = cs15_setup_partial_fixture();
+    let root2 = repo2.path();
+    let only_out = run_libra_command(&["commit", "-o", "-m", "x", "--", "a"], root2);
+    assert_cli_success(&only_out, "AC5 commit -o -m x -- a");
+    let tree_ac5 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], root2).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        tree_ac5, tree_ac1,
+        "AC5: -o must match positional partial commit tree OID"
+    );
+
+    // AC6: `libra commit -m x -- "./-hello 2"` changes ONLY `-hello 2` relative to original HEAD.
+    let repo3 = cs15_setup_partial_fixture();
+    let root3 = repo3.path();
+    let hello_out = run_libra_command(&["commit", "-m", "x", "--", "./-hello 2"], root3);
+    assert_cli_success(&hello_out, "AC6 commit -- ./-hello 2");
+    let changed = run_libra_command(
+        &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+        root3,
+    );
+    assert_cli_success(&changed, "AC6 diff-tree");
+    assert_eq!(
+        String::from_utf8_lossy(&changed.stdout).trim(),
+        "-hello 2",
+        "AC6: only `-hello 2` may change relative to original HEAD"
+    );
+
+    // AC7: failing `pre-commit` hook fails with `LBR-REPO-003` and leaves main index, HEAD, and worktree intact.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo4 = cs15_setup_partial_fixture();
+        let root4 = repo4.path();
+        let hooks_dir = root4.join(".libra/hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let hook_path = hooks_dir.join("pre-commit");
+        fs::write(&hook_path, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let head_pre =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root4).stdout)
+                .trim()
+                .to_string();
+        let index_bytes_pre = fs::read(root4.join(".libra/index")).unwrap();
+
+        let hook_fail = run_libra_command(&["commit", "-m", "x", "--", "a"], root4);
+        assert!(
+            !hook_fail.status.success(),
+            "AC7: failing pre-commit must fail partial commit"
+        );
+        let stderr = String::from_utf8_lossy(&hook_fail.stderr);
+        assert!(
+            stderr.contains("LBR-REPO-003"),
+            "AC7: expected LBR-REPO-003 on pre-commit failure, got:\n{stderr}"
+        );
+        let head_post =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root4).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(head_post, head_pre, "AC7: HEAD must remain unchanged");
+        assert_eq!(
+            fs::read(root4.join(".libra/index")).unwrap(),
+            index_bytes_pre,
+            "AC7: main index bytes must remain completely unchanged on pre-commit failure"
+        );
+        assert_eq!(fs::read_to_string(root4.join("a")).unwrap(), "A2\n");
+        assert_eq!(fs::read_to_string(root4.join("b")).unwrap(), "B1\n");
+    }
+}
+
+#[test]
+fn commit_partial_pathspec_scaling() {
+    use std::time::{Duration, Instant};
+
+    fn bench_scale(file_count: usize) -> Duration {
+        let dir = tempfile::tempdir().expect("create scaling repo");
+        let root = dir.path();
+        init_repo_via_cli(root);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Bench"], root),
+            "config name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "bench@example.com"], root),
+            "config email",
+        );
+
+        let payload = "0123456789abcdef\n";
+        for idx in 0..file_count {
+            let bucket = idx / 250;
+            let subdir = root.join(format!("d{bucket:02}"));
+            if idx % 250 == 0 {
+                fs::create_dir_all(&subdir).unwrap();
+            }
+            fs::write(subdir.join(format!("f{idx:05}.txt")), payload).unwrap();
+        }
+        assert_cli_success(&run_libra_command(&["add", "."], root), "add all");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "seed", "--no-verify"], root),
+            "seed commit",
+        );
+
+        let target = "d00/f00000.txt";
+        let mut samples = Vec::with_capacity(10);
+        for iter in 0..13usize {
+            fs::write(root.join(target), format!("iter-{iter:02}-payload\n")).unwrap();
+            let start = Instant::now();
+            let out = run_libra_command(
+                &[
+                    "commit",
+                    "-m",
+                    &format!("iter {iter}"),
+                    "--no-verify",
+                    "--",
+                    target,
+                ],
+                root,
+            );
+            let elapsed = start.elapsed();
+            assert_cli_success(&out, "partial commit iteration");
+            if iter >= 3 {
+                samples.push(elapsed);
+            }
+        }
+        samples.sort();
+        samples[samples.len() / 2]
+    }
+
+    let med_1k = bench_scale(1_000);
+    let med_10k = bench_scale(10_000);
+    let ratio = med_10k.as_secs_f64() / med_1k.as_secs_f64().max(1e-6);
+    eprintln!(
+        "CS-15 scaling: 1k median={:?}, 10k median={:?}, ratio={:.2}x",
+        med_1k, med_10k, ratio
+    );
+    assert!(
+        ratio <= 20.0,
+        "AC8: 10,000-entry median ({med_10k:?}) exceeded 20x of 1,000-entry median ({med_1k:?}); ratio={ratio:.2}x"
+    );
 }

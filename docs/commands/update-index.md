@@ -12,6 +12,7 @@ libra update-index [--index-file <PATH>] [OPTIONS]
 libra update-index --add <path>...
 libra update-index --remove <path>...
 libra update-index --cacheinfo <mode>,<object>,<path>...
+libra update-index --add --cacheinfo <mode> <object> <path>
 libra update-index --skip-worktree <path>...
 libra update-index --refresh
 libra update-index --index-info < <(printf '100644 <oid>\t<path>\n')
@@ -31,15 +32,28 @@ than alternatives: `--remove` alone drops each named path from the index,
 route per path by whether it still exists — an existing path is staged, a
 missing one is dropped.
 
-- `--cacheinfo <mode>,<object>,<path>` inserts/updates an entry directly. The
-  object **need not exist yet** (matching Git), so you can build an index from
-  hashes computed with `hash-object`. `<mode>` is an octal file mode:
-  `100644` (file), `100755` (executable), `120000` (symlink), `160000`
-  (gitlink). The object id length must match the repository hash format. The
-  path is an index key — absolute paths and `..` traversal are rejected. A later
-  `write-tree` or `commit` validates object existence/type and fails with
-  `LBR-REPO-002` if a blob/tree entry still points at a missing or wrong-type
-  object.
+- `--cacheinfo <mode>,<object>,<path>` or the legacy 3-argument form
+  `--cacheinfo <mode> <object> <path>` inserts/updates an entry directly.
+  Following Git's selection rule, if the token immediately after `--cacheinfo`
+  parses as `<mode>,<object>,<path>` (optional ASCII whitespace, optional `+`,
+  octal digits fitting in `u32`, `,`, exact repository-hash hex digits, `,`,
+  and path), Libra consumes 1 token; otherwise it requires 3 tokens (`<mode>`,
+  `<object>`, `<path>`). Too few tokens, `--cacheinfo=<value>`, or a legacy
+  `<object>`/`<path>` operand starting with `-` fail with exit 129 (`LBR-CLI-002`)
+  before any index is selected or loaded. Token or entry failures fail with
+  `fatal: git update-index: --cacheinfo cannot add <token>` (exit 128,
+  `LBR-CLI-002`). Unlike Git, registering an untracked path via `--cacheinfo`
+  does not require `--add` (Libra relaxation); intentional differences from Git:
+  negative mode tokens like `-0` are rejected, legacy `<object>` tokens must
+  match the exact hash hex length with no trailing characters, and legacy
+  `<object>`/`<path>` operands starting with `-` are rejected (use the comma
+  form instead). The object **need not exist yet** (matching Git), so you can
+  build an index from hashes computed with `hash-object`. `<mode>` is an octal
+  file mode: `100644` (file), `100755` (executable), `120000` (symlink),
+  `160000` (gitlink). The path is an index key — empty, absolute, drive-letter,
+  and `..` traversal paths are rejected. A later `write-tree` or `commit`
+  validates object existence/type and fails with `LBR-REPO-002` if a blob/tree
+  entry still points at a missing or wrong-type object.
 - `--add <path>...` (re)stages files from the working tree, allowing paths not
   yet tracked. Re-staging a path that was staged with intent-to-add clears that
   bit, so it becomes an ordinary staged addition.
@@ -91,7 +105,7 @@ agent cleanup fail closed while repair remains pending. With
 | `--skip-worktree` | Mark tracked paths with the skip-worktree bit (index v3): status/diff ignore the working-tree copy; default add/update-index path updates skip it. `libra add --sparse` can explicitly stage a changed, existing path while preserving the bit. Untracked paths fail with exit 128. | `libra update-index --skip-worktree s.txt` |
 | `--no-skip-worktree` | Clear the skip-worktree bit again; the index returns to v2 when no extended flags remain. | `libra update-index --no-skip-worktree s.txt` |
 | `--add --remove` | Both permissions at once: stage what exists, drop what is gone. | `libra update-index --add --remove a.txt gone.txt` |
-| `--cacheinfo <mode>,<object>,<path>` | Register an entry from an object id (repeatable). | `libra update-index --cacheinfo 100644,<oid>,dir/f.txt` |
+| `--cacheinfo <mode>,<object>,<path>` / `--cacheinfo <mode> <object> <path>` | Register an entry from an object id using either the comma form or legacy 3-argument form (repeatable; `--cacheinfo=<value>` is refused with exit 129). | `libra update-index --add --cacheinfo 100644 <oid> dir/f.txt` |
 | `--refresh` | Re-stat the index against the working tree: stat-only drift is refreshed silently; a modified or missing file prints `<path>: needs update` and exits 1. Unmerged entries print `<path>: needs merge`. Options `-q` (suppress output and the exit code), `--ignore-missing`, and `--unmerged` must precede `--refresh`. | `libra update-index --refresh` |
 | `--really-refresh` | Same as `--refresh` (Libra has no assume-unchanged bit). Both clear a leftover assume-unchanged (`CE_VALID`) bit; see [Legacy assume-unchanged bits](#legacy-assume-unchanged-bits). | `libra update-index --really-refresh` |
 | `--chmod=(+\|-)-x` | Flip the executable bit on the positional (and `--stdin`) paths that follow it until overridden. The working-tree file is untouched. | `libra update-index --chmod=+x a.sh` |
@@ -109,8 +123,9 @@ agent cleanup fail closed while repair remains pending. With
 | `0` | The index was updated and saved. |
 | `1` | `--refresh` found entries needing update/merge; the index (with refreshed stat fields) was saved. |
 | `9` / `LBR-WARN-001` | The local index was saved, but cloud index repair remains pending and `--exit-code-on-warning` was used. |
-| `128` | Not inside a repository, a usage error (bad `--cacheinfo`, untracked path without `--add`, malformed `--index-info` line), a missing working-tree file, or `--skip-worktree`/`--no-skip-worktree` on a path that is not in the index. |
+| `128` | Not inside a repository, `--cacheinfo cannot add <token>` (invalid mode/oid/path), untracked path without `--add`, malformed `--index-info` line, a missing working-tree file, or `--skip-worktree`/`--no-skip-worktree` on a path that is not in the index. |
 | `128` / `LBR-IO-002` | Working-tree blob or durable cloud index-marker persistence failed; fix storage permissions and retry. |
+| `129` | CLI usage error: `--cacheinfo` with too few tokens, `--cacheinfo=<value>`, a legacy `--cacheinfo` `<object>`/`<path>` operand starting with `-`, or `--stdin`/`--index-info` not given as the last argument. |
 
 ## Examples
 
@@ -118,6 +133,7 @@ agent cleanup fail closed while repair remains pending. With
 # Build an index entry from an object id, then write the tree
 OID=$(libra hash-object -w data.bin)
 libra update-index --cacheinfo 100644,"$OID",assets/data.bin
+libra update-index --add --cacheinfo 100644 "$OID" assets/data-legacy.bin
 libra write-tree
 
 # A missing cacheinfo object may be registered, but write-tree will reject it

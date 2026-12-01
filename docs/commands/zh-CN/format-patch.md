@@ -96,9 +96,12 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 ## 配置
 
 未给对应 CLI option 时，`format.subjectPrefix`、`format.signOff`、
-`format.outputDirectory`、`format.suffix` 按严格的 local → global → system
-级联读取。CLI 值优先（包括 `--no-signoff`）；`--stdout` 与 `--output` 不读取
-`format.outputDirectory`。无效 Git boolean 或配置读取失败会明确报错，不会静默回退。
+`format.outputDirectory`、`format.suffix`、`format.notes` 按严格的 local →
+global → system 级联读取。CLI 值优先（包括 `--no-signoff` 与 `--no-notes`）；
+`--stdout` 与 `--output` 不读取 `format.outputDirectory`。`format.notes` 按级联
+顺序逐项求值：真值布尔启用默认 notes ref，假值或空串清空此前累积的 refs，其余
+值按出现顺序追加对应 notes ref。无效 Git boolean 或配置读取失败会明确报错，不会
+静默回退。
 
 ## 示例
 

@@ -2029,7 +2029,11 @@ pub(crate) async fn resolve_branch_mode(args: &BranchArgs) -> BranchMode {
     } = &mode
     {
         let target = match branch {
-            Some(name) => Some(name.clone()),
+            Some(name) => Some(
+                interpret_upstream_target_branch_name(name)
+                    .await
+                    .unwrap_or_else(|_| name.clone()),
+            ),
             None => match Head::current().await {
                 Head::Branch(name) => Some(name),
                 Head::Detached(_) => None,
@@ -2713,6 +2717,28 @@ async fn plan_create_tracking(
 ///   name and fails closed with [`BranchError::InvalidName`] without updating
 ///   any reference (`t3204#4`).
 /// - Plain branch names pass through untouched.
+fn map_branch_name_interpret_error(
+    raw: &str,
+    error: crate::utils::util::CommitBaseError,
+) -> BranchError {
+    match error {
+        crate::utils::util::CommitBaseError::ReadFailure(detail) => BranchError::DelegatedCli(
+            CliError::fatal(detail).with_stable_code(StableErrorCode::IoReadFailed),
+        ),
+        crate::utils::util::CommitBaseError::CorruptReference(detail) => BranchError::DelegatedCli(
+            CliError::fatal(detail).with_stable_code(StableErrorCode::RepoCorrupt),
+        ),
+        crate::utils::util::CommitBaseError::InvalidReference(detail)
+            if detail == "HEAD does not point to a branch" =>
+        {
+            BranchError::DelegatedCli(
+                CliError::fatal(detail).with_stable_code(StableErrorCode::RepoStateInvalid),
+            )
+        }
+        _ => BranchError::InvalidName(raw.to_string()),
+    }
+}
+
 async fn interpret_local_branch_name(raw: &str) -> Result<String, BranchError> {
     match crate::utils::util::resolve_upstream_spec(raw).await {
         Ok(Some(crate::utils::util::UpstreamRef::Local(local_name))) => Ok(local_name),
@@ -2720,25 +2746,19 @@ async fn interpret_local_branch_name(raw: &str) -> Result<String, BranchError> {
             Err(BranchError::InvalidName(raw.to_string()))
         }
         Ok(None) => Ok(raw.to_string()),
-        Err(crate::utils::util::CommitBaseError::ReadFailure(detail)) => {
-            Err(BranchError::DelegatedCli(
-                CliError::fatal(detail).with_stable_code(StableErrorCode::IoReadFailed),
-            ))
-        }
-        Err(crate::utils::util::CommitBaseError::CorruptReference(detail)) => {
-            Err(BranchError::DelegatedCli(
-                CliError::fatal(detail).with_stable_code(StableErrorCode::RepoCorrupt),
-            ))
-        }
-        Err(crate::utils::util::CommitBaseError::InvalidReference(detail))
-            if detail == "HEAD does not point to a branch" =>
-        {
-            Err(BranchError::DelegatedCli(
-                CliError::fatal(detail).with_stable_code(StableErrorCode::RepoStateInvalid),
-            ))
-        }
-        Err(_) => Err(BranchError::InvalidName(raw.to_string())),
+        Err(error) => Err(map_branch_name_interpret_error(raw, error)),
     }
+}
+
+/// Interpret `@{-N}`, `@{-N}@{upstream}`, `@{upstream}`, or `<branch>@{upstream}`
+/// as a local branch name for `--set-upstream-to` / `--unset-upstream` (BR-07 / #685).
+async fn interpret_upstream_target_branch_name(raw: &str) -> Result<String, BranchError> {
+    match crate::utils::util::resolve_prior_branch_name(raw).await {
+        Ok(Some(local_name)) => return Ok(local_name),
+        Ok(None) => {}
+        Err(error) => return Err(map_branch_name_interpret_error(raw, error)),
+    }
+    interpret_local_branch_name(raw).await
 }
 
 async fn create_branch_with_optional_track(
@@ -3376,7 +3396,7 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
                 return Err(BranchError::TooManyUpstreamArgs);
             }
             let branch = match branch {
-                Some(name) => name,
+                Some(name) => interpret_upstream_target_branch_name(&name).await?,
                 None => match Head::current().await {
                     Head::Branch(name) => name,
                     Head::Detached(_) => return Err(detached_head_branch_error()),
@@ -3440,7 +3460,7 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
                     Head::Branch(name) => name,
                     Head::Detached(_) => return Err(detached_head_branch_error()),
                 },
-                Some(branch) => branch.to_string(),
+                Some(raw) => interpret_upstream_target_branch_name(raw).await?,
             };
             unset_upstream_impl(&branch).await?;
             Ok(BranchOutput::UnsetUpstream { branch })

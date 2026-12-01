@@ -865,6 +865,32 @@ async fn get_db_conn_for_path(db_path: &Path) -> io::Result<DatabaseConnection> 
     establish_connection(db_path).await
 }
 
+/// Build the SQLite connection URL for a strictly read-only connection (`mode=ro`).
+pub fn sqlite_readonly_url(db_path: &str) -> String {
+    let normalized_path = normalize_path_for_sqlite(db_path);
+    format!("sqlite://{normalized_path}?mode=ro")
+}
+
+/// Open an existing SQLite database strictly read-only (`mode=ro`) without
+/// running schema migrations or creating the file if missing.
+pub async fn open_database_readonly_without_migrations(
+    db_path: &Path,
+) -> io::Result<DatabaseConnection> {
+    if !db_path.exists() {
+        return Err(IOError::new(
+            ErrorKind::NotFound,
+            format!("Database file does not exist: {}", db_path.display()),
+        ));
+    }
+    let db_path = db_path.to_str().ok_or_else(|| {
+        IOError::new(
+            ErrorKind::InvalidData,
+            format!("Database path is not valid UTF-8: {}", db_path.display()),
+        )
+    })?;
+    connect_database_readonly(db_path).await
+}
+
 /// Open an existing SQLite database without applying any schema changes.
 ///
 /// Used by read-only inspection paths (e.g. schema-version queries and the
@@ -1067,6 +1093,15 @@ async fn connect_database(db_path: &str) -> io::Result<DatabaseConnection> {
     let normalized_path = normalize_path_for_sqlite(db_path);
     let mut option = ConnectOptions::new(format!("sqlite://{normalized_path}"));
     option.sqlx_logging(false); // TODO use better option
+    option.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
+    Database::connect(option)
+        .await
+        .map_err(|err| IOError::other(format!("Database connection error: {err:?}")))
+}
+
+async fn connect_database_readonly(db_path: &str) -> io::Result<DatabaseConnection> {
+    let mut option = ConnectOptions::new(sqlite_readonly_url(db_path));
+    option.sqlx_logging(false);
     option.map_sqlx_sqlite_pool_opts(sqlite_pool_options);
     Database::connect(option)
         .await

@@ -7,8 +7,10 @@
 ## 对比 Git 与兼容性
 
 - 兼容级别：`partial`。
-- 已支持：`-a`/`--all`（打包全部可达对象；默认只打包 reachable-loose 对象）、`-d`/`--delete`（删除已入包的 loose 对象；**绝不**删除既有 pack，故不会遗留悬挂对象）、`-q`/`--quiet`、`--json`/`--machine`（`data.pack` / `objects_packed` / `loose_removed`）。可达性来源与 gc 一致（refs / reflogs / index）。
-- 有意收窄（未实现）：几何式 repack（`--geometric`）、bitmap 与 `.keep`。`-a -d` 会在新 pack/index 落盘后删除被完全覆盖的旧 pack（部分覆盖或 borrower 保护时保留）；`-l/--local` 跳过 alternates 对象；`--window`/`--depth` 已接入共享编码器。
+- Synopsis：`libra repack [-a|--all] [-A] [-d|--delete] [-l|--local] [-q|--quiet] [--window <N>] [--depth <N>]`。
+- 已支持：`-a`/`--all`（打包全部可达对象；默认只打包 reachable-loose 对象）、`-A`、`-d`/`--delete`（删除已入包的 loose 对象；与 `-a` 组合时删除被完全覆盖的旧 pack，部分覆盖或 `.keep`/borrower 保护时保留）、`-l`/`--local`（跳过 alternates 对象）、`--window`/`--depth`（已接入共享编码器）、`-q`/`--quiet`、`--json`/`--machine`（`data.pack` / `objects_packed` / `loose_removed` / `packs_removed` / `window` / `depth`）。可达性来源与 gc 一致（refs / reflogs / index）。
+- `repack -A` 语义（I674-01 / #674）：repack -A is not an alias of -a. With -d it writes unreachable objects from candidate old packs as durable loose objects before deleting the old .pack and .idx. Without -d the packing set matches -a. Failure keeps both old files. A .keep sentinel still retains the pack.
+- 有意收窄（未实现）：几何式 repack（`--geometric`）、bitmap 生成。
 - 退出码：`0`（完成，含「无可打包对象」的 no-op）；非零（仓库外运行、或写包失败）。
 - 新增语义必须同步 [`COMPATIBILITY.md`](../../../COMPATIBILITY.md)、用户文档 [`docs/commands/repack.md`](../../commands/repack.md) 和测试。
 
