@@ -197,7 +197,11 @@ unified diff
 
 The `-- ` footer defaults to the libra version; `--signature <text>` replaces
 it with custom text, `--signature-file <file>` reads the footer text from a
-file, and `--no-signature` omits the footer entirely. `--encode-email-headers`
+file, and `--no-signature` omits the footer entirely. Matching Git's
+`print_signature`, each signature block ends with a newline (unless the text
+already ends with one) followed by one trailing blank line, and `--stdout` /
+`--output` inserts a single blank separator line only between consecutive patch
+emails (never after a cover letter or after the final email). `--encode-email-headers`
 RFC 2047 Q-encodes `From`/`Subject` header values that contain non-ASCII
 characters. It is off by default in Libra (which has no `format.encodeEmailHeaders`
 config knob); Git derives its default from that config, which is itself off

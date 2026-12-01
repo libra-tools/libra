@@ -1046,6 +1046,7 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
         )?;
         rendered.push(RenderedPatch {
             number: 0,
+            is_cover_letter: true,
             commit: "0000000000000000000000000000000000000000".to_string(),
             subject: "*** SUBJECT HERE ***".to_string(),
             slug: String::new(),
@@ -1084,6 +1085,7 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
         let slug = patch_slug(commit, &args);
         rendered.push(RenderedPatch {
             number: patch_num,
+            is_cover_letter: false,
             commit: commit.id.to_string(),
             subject: commit_subject_line(commit),
             slug,
@@ -1094,7 +1096,7 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
     // 7. Persist only after every message has rendered successfully. Each file
     // uses temp+rename atomicity; stdout uses the shared BrokenPipe policy.
     if let Some(raw_output) = args.output.as_deref() {
-        write_single_output_file(raw_output, &rendered, total, start_num)?;
+        write_single_output_file(raw_output, &rendered)?;
         if output.is_json() {
             let records: Vec<PatchRecord> = rendered
                 .into_iter()
@@ -1113,7 +1115,9 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
 
     let out_dir = resolve_output_dir(&args)?;
     let mut records = Vec::with_capacity(rendered.len());
-    for patch in rendered {
+    let rendered_len = rendered.len();
+    for (idx, patch) in rendered.into_iter().enumerate() {
+        let needs_stdout_separator = !patch.is_cover_letter && idx + 1 < rendered_len;
         let path = write_patch_file(
             &args,
             &out_dir,
@@ -1122,6 +1126,7 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
             start_num,
             &patch.slug,
             &patch.body,
+            needs_stdout_separator,
         )?;
         if !output.quiet && !output.is_json() && !args.stdout {
             // Git prints generated paths to stdout; without an explicit output
@@ -1173,6 +1178,7 @@ struct PatchRecord {
 
 struct RenderedPatch {
     number: usize,
+    is_cover_letter: bool,
     commit: String,
     subject: String,
     slug: String,
@@ -1628,15 +1634,16 @@ async fn format_patch_body(
                 out.push('\n');
             }
         }
-        push_signature(&mut out, args);
-        // Git ends a patch message with exactly one newline; the diff engine's
-        // trailing blank line is not part of the mailable patch.
+        // Normalize trailing blank lines left by the diff engine before
+        // appending the signature block (which emits its own trailing blank
+        // line matching Git's `print_signature`).
         while out.ends_with("\n\n") {
             out.pop();
         }
         if !out.ends_with('\n') {
             out.push('\n');
         }
+        push_signature(&mut out, args);
     }
 
     Ok(out)
@@ -1736,18 +1743,25 @@ async fn render_notes_block(
     }
 }
 
-/// Append the patch signature footer (`-- \n<sig>\n`), mirroring Git:
-/// `--no-signature` omits it entirely; `--signature <s>` sets the text;
-/// otherwise the libra version is used (Git uses its own version here).
+/// Append the patch signature footer (`-- \n<sig>\n\n`), mirroring Git's
+/// `print_signature`: `--no-signature` omits it entirely; `--signature <s>`
+/// sets the text; otherwise the libra version is used. If the signature text
+/// already ends with `\n`, no extra newline is added before the trailing blank
+/// line.
 fn push_signature(out: &mut String, args: &FormatPatchArgs) {
     if args.no_signature {
         return;
     }
+    let sig = match &args.signature {
+        Some(sig) => sig.as_str(),
+        None => env!("CARGO_PKG_VERSION"),
+    };
     out.push_str("-- \n");
-    match &args.signature {
-        Some(sig) => out.push_str(&format!("{sig}\n")),
-        None => out.push_str(&format!("{}\n", env!("CARGO_PKG_VERSION"))),
+    out.push_str(sig);
+    if !sig.ends_with('\n') {
+        out.push('\n');
     }
+    out.push('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -2459,12 +2473,7 @@ fn format_cover_letter(
     // (those only affect the individual patches).
     if let Some(stat) = series_stat {
         out.push_str(stat);
-        out.push('\n');
-        // Git separates the diffstat from a following base trailer or
-        // signature with a blank line.
-        if !args.no_signature || base_block.is_some() || interdiff.is_some() {
-            out.push('\n');
-        }
+        out.push_str("\n\n");
     }
 
     if let Some(interdiff) = interdiff {
@@ -2968,12 +2977,7 @@ fn format_output_open_error(raw_output: &str, err: &std::io::Error) -> CliError 
 /// parent directories; the parent is verified before staging. Any write,
 /// failpoint, or atomic-replace failure drops the staging `NamedTempFile` and
 /// leaves the original destination untouched.
-fn write_single_output_file(
-    raw_output: &str,
-    rendered: &[RenderedPatch],
-    total: usize,
-    start_num: usize,
-) -> Result<(), CliError> {
+fn write_single_output_file(raw_output: &str, rendered: &[RenderedPatch]) -> Result<(), CliError> {
     if raw_output.is_empty() {
         return Err(
             CliError::fatal("could not open '' for writing: No such file or directory")
@@ -3013,15 +3017,18 @@ fn write_single_output_file(
     .map_err(|err| format_output_open_error(raw_output, &err))?;
 
     let mut staged_bytes: usize = 0;
-    for patch in rendered {
+    let rendered_len = rendered.len();
+    for (idx, patch) in rendered.iter().enumerate() {
         let bytes = patch.body.as_bytes();
         writer.write_all(bytes).map_err(|err| {
             CliError::fatal(format!("could not write '{raw_output}': {err}"))
                 .with_stable_code(StableErrorCode::IoWriteFailed)
         })?;
         staged_bytes += bytes.len();
-        let is_last = total > 0 && patch.number >= start_num + total - 1;
-        if !is_last {
+        // Git separates consecutive patch emails with one blank line, but does
+        // not insert an extra separator after the cover letter or the final
+        // message (`builtin/log.c` `shown_one` loop).
+        if !patch.is_cover_letter && idx + 1 < rendered_len {
             writer.write_all(b"\n").map_err(|err| {
                 CliError::fatal(format!("could not write '{raw_output}': {err}"))
                     .with_stable_code(StableErrorCode::IoWriteFailed)
@@ -3060,6 +3067,7 @@ fn write_single_output_file(
 /// bare sequence number under `--numbered-files`) or stdout when `--stdout`
 /// is set.
 /// Returns the display path.
+#[allow(clippy::too_many_arguments)]
 fn write_patch_file(
     args: &FormatPatchArgs,
     out_dir: &Path,
@@ -3068,16 +3076,16 @@ fn write_patch_file(
     start_num: usize,
     slug: &str,
     body: &str,
+    needs_stdout_separator: bool,
 ) -> Result<PathBuf, CliError> {
     if args.stdout {
         let mut stdout = std::io::stdout().lock();
         stdout
             .write_all(body.as_bytes())
             .map_err(|error| stdout_write_error("write format-patch output", error))?;
-        // Git separates consecutive patches with one blank line but does not
-        // append an extra newline after the final patch.
-        let is_last = total > 0 && patch_num >= start_num + total - 1;
-        if !is_last {
+        // Git inserts a blank line only between consecutive patch emails (not
+        // after the cover letter and not after the final message).
+        if needs_stdout_separator {
             stdout
                 .write_all(b"\n")
                 .map_err(|error| stdout_write_error("finish format-patch output", error))?;

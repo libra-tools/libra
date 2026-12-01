@@ -503,9 +503,11 @@ libra log --decorate --decorate-refs-exclude='heads/*'
 
 log --graph draws Git-style connector rows for merges and forks
 
+log --graph keeps topological order across interleaved dates
+
 按 Git 的列分配规则绘制基于文本的提交历史图形：分叉以 `|/` 汇合，双亲合并输出
-`|\`，octopus 合并输出 `*-.` 及其展开行，多行格式（例如 `--format=%s%n%b`）的续行与正文行均补齐当前列前缀（`| `）。`--graph` 隐含 Git 的拓扑（图）顺序：
-提交只在其全部子提交之后输出（即使父提交时间戳晚于子提交）；时间并列时按图顺序栈（最近就绪者优先）。`--date-order`
+`|\`，octopus 合并输出 `*-.` 及其展开行，多行格式（例如 `--format=%s%n%b`）的续行与正文行均补齐当前列前缀（`| `）。`--graph` 在 `--skip` 与 `-n` 截断之前先应用 Git 的拓扑（图）顺序（因此 `--skip` 与 `-n` 对拓扑序列切片而非原始提交者日期序列）：
+提交只在其全部子提交之后输出（即使父提交时间戳晚于子提交，或合并分支具有交错的提交者日期）；显式传入多个起点时按输入顺序在图栈上 LIFO 弹出。`--date-order`
 与 `--author-date-order` 可接受，但当前复用同一图顺序。
 
 `--all` 从 `refs/` 下的全部引用（本地与远程跟踪分支、tag、`refs/notes/*`）以及

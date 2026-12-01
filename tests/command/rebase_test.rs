@@ -9956,3 +9956,64 @@ fn rebase_sign_failpoint_inert_without_libra_test() {
     sa08j_assert_index_and_workdir_match(p, &m_t3, &fx.notes_hash, &env, "AC108-AC110");
     sa08j_verify_replayed_signatures(p, &replayed, &fx.upstream, &env);
 }
+
+/// I1041-06: `src/command/rebase.rs` routes production index publishing through `index_tx::publish`.
+#[test]
+fn rebase_routes_index_publish() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+
+    std::fs::write(p.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "feat"], p),
+        "switch feat",
+    );
+    std::fs::write(p.join("feat.txt"), "feat\n").expect("write feat");
+    assert_cli_success(&run_libra_command(&["add", "feat.txt"], p), "add feat");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "feat", "--no-verify"], p),
+        "commit feat",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    std::fs::write(p.join("main.txt"), "main\n").expect("write main");
+    assert_cli_success(&run_libra_command(&["add", "main.txt"], p), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], p),
+        "commit main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "feat"], p),
+        "switch back feat",
+    );
+
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        std::fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+    let before = read_epoch();
+
+    assert_cli_success(&run_libra_command(&["rebase", "main"], p), "rebase main");
+    let after = read_epoch();
+    assert!(
+        after > before,
+        "rebase must bump index-tx epoch (before={before}, after={after})"
+    );
+}

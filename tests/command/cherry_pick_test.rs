@@ -6566,3 +6566,57 @@ fn vault_signing_failure_leaves_commit_count_unchanged() {
     );
     fs::rename(&keys_off, &keys_dir).expect("restore keys");
 }
+
+/// I1041-06: `src/command/cherry_pick.rs` routes production index publishing through `index_tx::publish`.
+#[test]
+fn cherry_pick_routes_index_publish() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+
+    std::fs::write(p.join("a.txt"), "a\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], p),
+        "switch side",
+    );
+    std::fs::write(p.join("b.txt"), "b\n").expect("write b");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add b");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], p),
+        "commit side",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        std::fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+    let before = read_epoch();
+
+    assert_cli_success(
+        &run_libra_command(&["cherry-pick", "side"], p),
+        "cherry-pick side",
+    );
+    let after = read_epoch();
+    assert!(
+        after > before,
+        "cherry-pick must bump index-tx epoch (before={before}, after={after})"
+    );
+}

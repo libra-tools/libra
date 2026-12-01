@@ -8,7 +8,7 @@ conflict markers are identical.
 ## Synopsis
 
 ```
-libra merge-file [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--theirs|--union] [-L <label>]... [--marker-size=<n>] <current> <base> <other>
+libra merge-file [--object-id] [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--theirs|--union] [-L <label>]... [--marker-size=<n>] <current> <base> <other>
 ```
 
 ## Description
@@ -62,10 +62,11 @@ a NUL byte is still rejected before driver dispatch.
 
 | Option | Description | Example |
 |--------|-------------|---------|
+| `--object-id` | Treat `<current>`, `<base>`, and `<other>` as object identifiers rather than working-tree files. Current stage supports read-only clean `-p` merges of three full 40-hex SHA-1 blob OIDs inside a normal worktree (missing or non-blob OIDs fail with exit `128` before merging, and object store/index/refs/worktree remain unchanged). Pre-parse validation explicitly rejects absolute paths, `..` traversal, stage specs `:0:`–`:3:`, revision/tree expressions, and search expressions without falling back to filesystem paths. Index `:path` specs, SHA-256 repositories, linked worktrees, conflicts, non-`-p` blob writes, and `--json`/`--machine` with `--object-id` are explicitly rejected as not yet implemented. | `libra merge-file --object-id -p <ours-oid> <base-oid> <theirs-oid>` |
 | `-p`, `--stdout` | Print the merged result to stdout; do not modify `<current>`. | `libra merge-file -p a b c` |
 | `--diff3` | Include the `<base>` section in conflict markers. | `libra merge-file --diff3 -p a b c` |
 | `-q`, `--quiet` | Suppress conflict warnings; `merge-file` already stays silent like Git, so this is a no-op. | `libra merge-file -q a b c` |
-| `--json` / `--machine` | Structured output: `{ conflict, written, merged? }` (`merged` only with `-p`). | `libra --json merge-file -p a b c` |
+| `--json` / `--machine` | Structured output: `{ conflict, written, merged? }` (`merged` only with `-p`). Rejected with `--object-id` in the current stage. | `libra --json merge-file -p a b c` |
 
 ## Exit codes
 

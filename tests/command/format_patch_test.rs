@@ -13185,3 +13185,235 @@ fn format_notes_cli_interaction() {
         assert_eq!(l_notes, g_notes, "AC8 notes section mismatch");
     }
 }
+
+/// FPG-54: Signature block trailing blank line and `--stdout` mail separator
+/// match Git's `print_signature` and `shown_one` loop across patch files,
+/// multi-patch stdout (with and without signature), single-patch stdout, and
+/// cover letter stdout.
+#[test]
+fn signature_block_layout_matches_git() {
+    let libra_repo = tempdir().expect("libra repo");
+    let git_repo = tempdir().expect("git repo");
+
+    let init_fixture = |root: &std::path::Path, is_libra: bool| {
+        let run = |args: &[&str]| {
+            let out = if is_libra {
+                run_libra_command(args, root)
+            } else {
+                Command::new("git")
+                    .args(args)
+                    .current_dir(root)
+                    .env("HOME", root)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .output()
+                    .expect("git")
+            };
+            assert!(
+                out.status.success(),
+                "{} {args:?} failed: {}",
+                if is_libra { "libra" } else { "git" },
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        if is_libra {
+            run(&["init", "."]);
+            run(&["config", "set", "user.name", "Alice"]);
+            run(&["config", "set", "user.email", "alice@example.com"]);
+        } else {
+            run(&["init", "-q", "-b", "main", "."]);
+            run(&["config", "user.name", "Alice"]);
+            run(&["config", "user.email", "alice@example.com"]);
+        }
+        for (content, msg) in [
+            ("1\n2\n3\n", "base"),
+            ("1\n2a\n3\n", "first change"),
+            ("1\n2b\n3\n", "second change"),
+        ] {
+            fs::write(root.join("f"), content).expect("write f");
+            run(&["add", "f"]);
+            run(&["commit", "-m", msg]);
+        }
+    };
+
+    init_fixture(libra_repo.path(), true);
+    init_fixture(git_repo.path(), false);
+
+    let split_mails = |s: &str| -> Vec<String> {
+        let mut mails = Vec::new();
+        let mut rest = s;
+        while let Some(idx) = rest[1..].find("\nFrom ") {
+            let split_at = idx + 2; // include the '\n' terminating the preceding mail
+            mails.push(rest[..split_at].to_string());
+            rest = &rest[split_at..];
+        }
+        mails.push(rest.to_string());
+        mails
+    };
+
+    let tail_from_last_sig = |mail: &str| -> String {
+        let idx = mail
+            .rfind("\n-- \n")
+            .map(|i| i + 1)
+            .expect("signature separator `-- ` must exist");
+        mail[idx..].to_string()
+    };
+
+    let run_git = |args: &[&str]| -> std::process::Output {
+        let mut full = vec!["format-patch"];
+        full.extend_from_slice(args);
+        Command::new("git")
+            .args(&full)
+            .current_dir(git_repo.path())
+            .env("HOME", git_repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git format-patch")
+    };
+
+    let run_libra = |args: &[&str]| -> std::process::Output {
+        let mut full = vec!["format-patch"];
+        full.extend_from_slice(args);
+        run_libra_command(&full, libra_repo.path())
+    };
+
+    // AC1: `-o d -1 --signature="my sig"` ends patch file with `-- \nmy sig\n\n`.
+    {
+        let l_out = run_libra(&["-o", "d", "-1", "--signature=my sig"]);
+        assert_cli_success(&l_out, "AC1 libra");
+        let g_out = run_git(&["-o", "d", "-1", "--signature=my sig"]);
+        assert!(g_out.status.success(), "AC1 git");
+
+        let l_file = fs::read_dir(libra_repo.path().join("d"))
+            .expect("read libra d")
+            .next()
+            .expect("libra patch")
+            .expect("entry")
+            .path();
+        let g_file = fs::read_dir(git_repo.path().join("d"))
+            .expect("read git d")
+            .next()
+            .expect("git patch")
+            .expect("entry")
+            .path();
+        let l_tail = tail_from_last_sig(&fs::read_to_string(l_file).expect("read libra patch"));
+        let g_tail = tail_from_last_sig(&fs::read_to_string(g_file).expect("read git patch"));
+        assert_eq!(l_tail, "-- \nmy sig\n\n", "AC1 libra signature block");
+        assert_eq!(l_tail, g_tail, "AC1 must match Git");
+    }
+
+    // AC2 & AC3: `-2 --stdout --signature="my sig"` adds a separator blank line
+    // after the first patch's signature block, and none after the final patch.
+    {
+        let l_out = run_libra(&["-2", "--stdout", "--signature=my sig"]);
+        assert_cli_success(&l_out, "AC2/AC3 libra");
+        let g_out = run_git(&["-2", "--stdout", "--signature=my sig"]);
+        assert!(g_out.status.success(), "AC2/AC3 git");
+
+        let l_text = String::from_utf8(l_out.stdout).expect("utf8");
+        let g_text = String::from_utf8(g_out.stdout).expect("utf8");
+        let l_mails = split_mails(&l_text);
+        let g_mails = split_mails(&g_text);
+        assert_eq!(l_mails.len(), 2, "AC2/AC3 expected 2 mails");
+        assert_eq!(g_mails.len(), 2, "AC2/AC3 git expected 2 mails");
+
+        let l_first_tail = tail_from_last_sig(&l_mails[0]);
+        let g_first_tail = tail_from_last_sig(&g_mails[0]);
+        assert_eq!(
+            l_first_tail, "-- \nmy sig\n\n\n",
+            "AC2 first mail ends with signature + trailing blank line + separator blank line"
+        );
+        assert_eq!(l_first_tail, g_first_tail, "AC2 must match Git");
+
+        let l_last_tail = tail_from_last_sig(&l_text);
+        let g_last_tail = tail_from_last_sig(&g_text);
+        assert_eq!(
+            l_last_tail, "-- \nmy sig\n\n",
+            "AC3 final mail has no extra trailing separator blank line"
+        );
+        assert_eq!(l_last_tail, g_last_tail, "AC3 must match Git");
+    }
+
+    // AC4: `-2 --stdout --no-signature` puts exactly one blank line between mails.
+    {
+        let l_out = run_libra(&["-2", "--stdout", "--no-signature"]);
+        assert_cli_success(&l_out, "AC4 libra");
+        let g_out = run_git(&["-2", "--stdout", "--no-signature"]);
+        assert!(g_out.status.success(), "AC4 git");
+
+        let l_mails = split_mails(&String::from_utf8(l_out.stdout).expect("utf8"));
+        let g_mails = split_mails(&String::from_utf8(g_out.stdout).expect("utf8"));
+        assert_eq!(l_mails.len(), 2, "AC4 expected 2 mails");
+        assert_eq!(g_mails.len(), 2, "AC4 git expected 2 mails");
+
+        fn last_two_lines(mail: &str) -> Vec<&str> {
+            let lines: Vec<&str> = mail.split('\n').collect();
+            // `mail` ends with '\n', so the trailing empty element after split
+            // is the terminator of the last line.
+            assert_eq!(lines.last().copied(), Some(""));
+            lines[lines.len() - 3..lines.len() - 1].to_vec()
+        }
+        assert_eq!(
+            last_two_lines(&l_mails[0]),
+            vec![" 3", ""],
+            "AC4 first mail ends with ` 3` and one separator blank line"
+        );
+        assert_eq!(
+            last_two_lines(&l_mails[0]),
+            last_two_lines(&g_mails[0]),
+            "AC4 must match Git"
+        );
+    }
+
+    // AC5: `-1 --stdout --no-signature` ends directly with the last diff line.
+    {
+        let l_out = run_libra(&["-1", "--stdout", "--no-signature"]);
+        assert_cli_success(&l_out, "AC5 libra");
+        let g_out = run_git(&["-1", "--stdout", "--no-signature"]);
+        assert!(g_out.status.success(), "AC5 git");
+
+        let l_text = String::from_utf8(l_out.stdout).expect("utf8");
+        let g_text = String::from_utf8(g_out.stdout).expect("utf8");
+        assert!(
+            l_text.ends_with("\n 3\n") && !l_text.ends_with("\n\n"),
+            "AC5 stdout must end with ` 3\\n` and no trailing blank line: {:?}",
+            &l_text[l_text.len().saturating_sub(20)..]
+        );
+        assert_eq!(
+            l_text.lines().last(),
+            Some(" 3"),
+            "AC5 last line must be ` 3`"
+        );
+        assert_eq!(
+            l_text.ends_with("\n 3\n"),
+            g_text.ends_with("\n 3\n"),
+            "AC5 must match Git"
+        );
+        assert_eq!(
+            l_text.ends_with("\n\n"),
+            g_text.ends_with("\n\n"),
+            "AC5 trailing newline count must match Git"
+        );
+    }
+
+    // AC6: `--cover-letter -1 --stdout --signature="my sig"` emits no extra
+    // separator blank line between the cover letter and patch 1.
+    {
+        let l_out = run_libra(&["--cover-letter", "-1", "--stdout", "--signature=my sig"]);
+        assert_cli_success(&l_out, "AC6 libra");
+        let g_out = run_git(&["--cover-letter", "-1", "--stdout", "--signature=my sig"]);
+        assert!(g_out.status.success(), "AC6 git");
+
+        let l_mails = split_mails(&String::from_utf8(l_out.stdout).expect("utf8"));
+        let g_mails = split_mails(&String::from_utf8(g_out.stdout).expect("utf8"));
+        assert_eq!(l_mails.len(), 2, "AC6 expected cover letter + 1 patch");
+        assert_eq!(g_mails.len(), 2, "AC6 git expected cover letter + 1 patch");
+
+        let l_cover_tail = tail_from_last_sig(&l_mails[0]);
+        let g_cover_tail = tail_from_last_sig(&g_mails[0]);
+        assert_eq!(
+            l_cover_tail, "-- \nmy sig\n\n",
+            "AC6 cover letter must end with `-- \\nmy sig\\n\\n` (no extra separator blank line)"
+        );
+        assert_eq!(l_cover_tail, g_cover_tail, "AC6 must match Git");
+    }
+}

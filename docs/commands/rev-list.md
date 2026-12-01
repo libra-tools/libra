@@ -23,8 +23,8 @@ the commit object.
 
 | Flag | Description |
 |------|-------------|
-| `-n <N>`, `--max-count <N>` | Limit output to at most `N` commits after the walk (or after filters on the full-path pipeline). On an eligible single-tip call, the date-priority walk stops after producing `skip + N` commits. |
-| `--skip <N>` | Skip the first `N` commits before output or counting. |
+| `-<N>`, `-n <N>`, `--max-count <N>` | Limit output to at most `N` commits after the walk (or after filters on the full-path pipeline). Accepts signed 32-bit integers (optional leading whitespace and `+`/`-`); negative values mean unlimited; repeated forms are validated in argv order and the last valid value wins. Non-integer values fail with `'<v>': not an integer` (`LBR-CLI-002`, exit 129; Git exits 128). On an eligible single-tip call, the date-priority walk stops after producing `skip + N` commits. |
+| `--skip <N>` | Skip the first `N` commits before output or counting. Accepts signed 32-bit integers; negative values normalize to `0`; repeated occurrences are validated in order and the last wins. |
 | `--reverse` | Output the selected commits in reverse order. Commit limiting (`--max-count`/`--skip`) is applied first, then the result is reversed. |
 | `--all` | Seed the walk with every ref (branches, remote-tracking branches, and tags) and the current HEAD, in addition to any explicit `<SPEC>`. |
 | `--date-order` | Show commits in committer-date priority order (newest first). Accepted as a parity no-op for Libra's default single-tip walk. Unlike Git, Libra does not add the topo "no parent before its children" constraint (only observable under committer-date skew). |
@@ -33,8 +33,8 @@ the commit object.
 | `--until <DATE>`, `--before <DATE>` | Print commits whose committer timestamp is at or before `DATE`. |
 | `--merges` | Print only commits with at least two parents. |
 | `--no-merges` | Omit commits with at least two parents. |
-| `--min-parents <N>` | Print only commits with at least `N` parents. |
-| `--max-parents <N>` | Print only commits with at most `N` parents. |
+| `--min-parents <N>` | Print only commits with at least `N` parents. Accepts signed 32-bit integers; negative values normalize to `0`; repeated occurrences are validated in order and the last wins. |
+| `--max-parents <N>` | Print only commits with at most `N` parents. Accepts signed 32-bit integers; negative values mean unlimited; repeated occurrences are validated in order and the last wins. |
 | `--no-min-parents` | Clear the lower parent-count bound. |
 | `--no-max-parents` | Clear the upper parent-count bound. |
 | `--first-parent` | Follow only the first parent when walking through merge commits. |
@@ -68,6 +68,7 @@ the commit object.
 libra rev-list
 libra rev-list HEAD
 libra rev-list --count HEAD
+libra rev-list -3 HEAD
 libra rev-list -n 5 HEAD
 libra rev-list --reverse HEAD
 libra rev-list --all
@@ -287,6 +288,7 @@ Everything else — filters (`--merges`, `--author`, `--grep`, `--since`, …), 
 | Scenario | StableErrorCode | Exit |
 |----------|-----------------|------|
 | Invalid target ref | `LBR-CLI-003` | 129 |
+| Non-integer count option (`'<v>': not an integer`; Git exits 128) | `LBR-CLI-002` | 129 |
 | Invalid date filter | `LBR-CLI-002` | 129 |
 | Invalid grep regex | `LBR-CLI-002` | 129 |
 | Conflicting side/cherry flags | `LBR-CLI-002` | 129 |

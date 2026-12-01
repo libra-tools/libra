@@ -61,9 +61,9 @@ missing one is dropped.
   `LBR-REPO-002` if a non-null blob/tree entry still points at a missing or
   wrong-type object.
 - `--add <path>...` (re)stages files from the working tree, allowing paths not
-  yet tracked. Re-staging a path that was staged with intent-to-add clears that
-  bit, so it becomes an ordinary staged addition.
-  yet tracked. Working-tree symlinks are staged as mode `120000` blobs whose
+  yet tracked. Re-staging a path clears the intent-to-add bit, turning an
+  intent-to-add entry into an ordinary staged addition (matching Git).
+  Working-tree symlinks are staged as mode `120000` blobs whose
   content is the link target bytes; the target is not followed. Without
   `--add`, a positional path must already be tracked.
 - `--remove <path>...` drops the named paths from the index. Given together with
@@ -191,6 +191,12 @@ libra update-index --index-file=scratch.idx --force-remove -- file
 
 Deferred (not exposed): `--assume-unchanged`/`--no-assume-unchanged`,
 `--unresolve`, `--again`, and other Git flags.
+
+Known differences from Git:
+- Re-staging via positional paths, `--stdin`, or `--info-only` clears the
+  intent-to-add bit (matching Git), whereas `--cacheinfo` currently preserves
+  existing extended flags (`skip-worktree`, `intent-to-add`) and higher stages
+  instead of clearing them (deferred, `DEFER-UX-04`).
 
 ### Legacy assume-unchanged bits
 

@@ -145,7 +145,8 @@ This mode is enabled explicitly by `--single-branch`, or implicitly by
 `--no-single-branch` is given (matching `git clone`). A mirror does not enable
 single-branch mode; its ref coverage follows the mirror refspec below. A
 single-branch clone writes
-`remote.<name>.fetch=+refs/heads/<branch>:refs/remotes/<name>/<branch>`. Only Git remotes
+`remote.<name>.fetch=+refs/heads/<branch>:refs/remotes/<name>/<branch>`. Over a
+transport (`file://`, `--no-local`, or network remotes), a single-branch clone follows only tags that point into the fetched history; a plain local filesystem path uses local-clone semantics and fetches all tags. Only Git remotes
 support this transport optimization.
 
 ```bash
@@ -379,7 +380,10 @@ libra clone --dissociate git@github.com:user/repo.git
 
 ### `--tags` / `--no-tags`
 
-`libra clone` fetches **all** tags by default (matching Git). `--no-tags` clones
+`libra clone` fetches **all** tags by default (matching Git), except that over a
+transport (`file://`, `--no-local`, or network remotes) a single-branch clone
+follows only tags that point into the fetched history (plain local filesystem
+paths keep all tags). `--no-tags` clones
 without any tags and records `remote.<name>.tagOpt=--no-tags` (the remote name is
 `origin` by default, or the `-o`/`--origin` value), so subsequent
 `libra fetch` calls also skip tags. `--tags` is accepted for compatibility and to

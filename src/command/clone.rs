@@ -2564,16 +2564,6 @@ async fn clone_into_destination(
         name: remote_name.clone(),
         url: remote_url.to_string(),
     };
-    // `git clone` fetches ALL tags by default; `--no-tags` skips them and records
-    // `remote.<name>.tagOpt=--no-tags` so later fetches also skip tags.
-    let clone_tag_mode = if args.revision.is_some() {
-        fetch::TagFetchMode::NoTags
-    } else if args.no_tags {
-        let _ = ConfigKv::set(&format!("remote.{remote_name}.tagOpt"), "--no-tags", false).await;
-        fetch::TagFetchMode::NoTags
-    } else {
-        fetch::TagFetchMode::All
-    };
     // Capture the fetch result so the clone can report transfer counts
     // (`objects_fetched`/`bytes_received`) in its structured output. `dry_run`
     // and `force` are always false for a clone into a fresh repository.
@@ -2585,6 +2575,21 @@ async fn clone_into_destination(
     // A plain local Git path ignores `--depth` (git local-clone). `file://`
     // and `--no-local` keep the transport depth.
     let local_clone = uses_local_clone_semantics(args, remote_client);
+    // `git clone` fetches ALL tags by default; `--no-tags` skips them and records
+    // `remote.<name>.tagOpt=--no-tags` so later fetches also skip tags.
+    // Single-branch transport clones follow only tags pointing into the fetched
+    // history (ADR-CLN-03), whereas local-clone semantics and non-single-branch
+    // clones keep all tags.
+    let clone_tag_mode = if args.revision.is_some() {
+        fetch::TagFetchMode::NoTags
+    } else if args.no_tags {
+        let _ = ConfigKv::set(&format!("remote.{remote_name}.tagOpt"), "--no-tags", false).await;
+        fetch::TagFetchMode::NoTags
+    } else if single_branch && !local_clone {
+        fetch::TagFetchMode::AutoFollow
+    } else {
+        fetch::TagFetchMode::All
+    };
     let fetch_depth = if local_clone { None } else { args.depth };
     // A plain local path copies every object, so an object filter cannot apply;
     // the local-clone warning already reports that, and no promisor rows are

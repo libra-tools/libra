@@ -3398,13 +3398,22 @@ fn resolve_tree_path_typed(
     root: ObjectHash,
     path_spec: &str,
     display_name: &str,
+    relative_tree_path: bool,
 ) -> Result<ObjectHash, CommitBaseError> {
     let mut current = peel_object_to_type_typed(root, Some(ObjectType::Tree), display_name)?;
-    if path_spec.is_empty() {
+    let resolved_path;
+    let effective_path =
+        if relative_tree_path && (path_spec.starts_with("./") || path_spec.starts_with("../")) {
+            resolved_path = repo_relative_spec_path(path_spec)?;
+            resolved_path.as_str()
+        } else {
+            path_spec
+        };
+    if effective_path.is_empty() {
         return Ok(current);
     }
 
-    let components = path_spec.split('/').collect::<Vec<_>>();
+    let components = effective_path.split('/').collect::<Vec<_>>();
     if components
         .iter()
         .any(|component| component.is_empty() || *component == "." || *component == "..")
@@ -3426,7 +3435,7 @@ fn resolve_tree_path_typed(
             .find(|item| item.name == *component)
             .ok_or_else(|| {
                 CommitBaseError::InvalidReference(format!(
-                    "path '{path_spec}' does not exist in '{display_name}'"
+                    "path '{effective_path}' does not exist in '{display_name}'"
                 ))
             })?;
         current = validate_referenced_object(
@@ -3441,6 +3450,34 @@ fn resolve_tree_path_typed(
         )?;
     }
     Ok(current)
+}
+
+/// Convert a `./` or `../`-prefixed object-spec path relative to the current
+/// directory into a repository-relative `/` path (Git `resolve_relative_path`,
+/// ADR-CF-04). Paths that escape the repository worktree are rejected. Paths
+/// without a leading `./` or `../` are returned unchanged.
+pub fn repo_relative_spec_path(path_spec: &str) -> Result<String, CommitBaseError> {
+    if path_spec.starts_with("./") || path_spec.starts_with("../") {
+        let worktree = working_dir();
+        let absolute = normalize_abs_path(&cur_dir().join(path_spec));
+        // Git's `resolve_relative_path` contract: `./` / `../` specs that
+        // escape the worktree are rejected, never resolved against the index
+        // or tree.
+        if !is_sub_path(&absolute, &worktree) {
+            return Err(CommitBaseError::InvalidReference(format!(
+                "'{path_spec}' is outside repository at '{}'",
+                worktree.display()
+            )));
+        }
+        let rel = to_relative(absolute, worktree);
+        let mut rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str == "." {
+            rel_str.clear();
+        }
+        Ok(rel_str)
+    } else {
+        Ok(path_spec.to_string())
+    }
 }
 
 /// Parse a `:<path>` / `:<n>:<path>` index-path spec into `(stage, path)`.
@@ -3466,22 +3503,7 @@ async fn resolve_index_path_typed(name: &str) -> Result<ObjectHash, CommitBaseEr
     let rest = &name[1..];
     let (stage, path_spec) = parse_index_path_spec(rest);
 
-    let repo_relative = if path_spec.starts_with("./") || path_spec.starts_with("../") {
-        let worktree = working_dir();
-        let absolute = normalize_abs_path(&cur_dir().join(path_spec));
-        // Git's `resolve_relative_path` contract: `./` / `../` specs that
-        // escape the worktree are rejected, never resolved against the index.
-        if !is_sub_path(&absolute, &worktree) {
-            return Err(CommitBaseError::InvalidReference(format!(
-                "'{path_spec}' is outside repository at '{}'",
-                worktree.display()
-            )));
-        }
-        to_relative(absolute, worktree)
-    } else {
-        PathBuf::from(path_spec)
-    };
-    let path_name = repo_relative.to_string_lossy().into_owned();
+    let path_name = repo_relative_spec_path(path_spec)?;
 
     let index_file = path::index();
     let hash_kind = git_internal::hash::get_hash_kind();
@@ -3742,13 +3764,56 @@ pub fn split_tree_path_spec(name: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Resolve one strict Git object specification to its concrete object id.
-///
-/// Supported forms include refs, unique object-id prefixes, `@`, numeric reflog
-/// selectors, parent/ancestor navigation, typed or recursive peel suffixes, and
-/// `<tree-ish>:<path>`. Parsing consumes the entire input; trailing garbage is
-/// never ignored.
-pub async fn resolve_object_spec_typed(name: &str) -> Result<ObjectHash, CommitBaseError> {
+/// Explicit opt-in options for [`resolve_object_spec_with_options_typed`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObjectSpecOptions {
+    /// Whether `AUTO_MERGE` and `MERGE_AUTOSTASH` pseudo-refs are projected.
+    pub auto_merge: bool,
+    /// Whether `<rev>:./<path>` and `<rev>:../<path>` tree paths resolve
+    /// relative to the current directory (ADR-CF-04).
+    pub relative_tree_path: bool,
+}
+
+/// Single implementation for strict Git object specification resolution with
+/// explicit opt-in options (`auto_merge` and `relative_tree_path`).
+pub async fn resolve_object_spec_with_options_typed(
+    name: &str,
+    options: ObjectSpecOptions,
+) -> Result<ObjectHash, CommitBaseError> {
+    if options.auto_merge {
+        for pseudo in [
+            crate::internal::pseudo_ref::PseudoRef::AutoMerge,
+            crate::internal::pseudo_ref::PseudoRef::MergeAutostash,
+        ] {
+            let spelling = pseudo.name();
+            let Some(suffix) = name.strip_prefix(spelling) else {
+                continue;
+            };
+            if !(suffix.is_empty() || matches!(suffix.as_bytes().first(), Some(b'^' | b'~' | b':')))
+            {
+                continue;
+            }
+            let refs = crate::internal::pseudo_ref::WorktreePseudoRefs::for_request();
+            return match refs.resolve(pseudo).await {
+                Ok(Some(value)) => {
+                    let projected_spec = format!("{}{suffix}", value.oid);
+                    Box::pin(resolve_object_spec_with_options_typed(
+                        &projected_spec,
+                        ObjectSpecOptions {
+                            auto_merge: false,
+                            relative_tree_path: options.relative_tree_path,
+                        },
+                    ))
+                    .await
+                }
+                Ok(None) => Err(invalid_reference(name)),
+                Err(detail) => Err(CommitBaseError::ReadFailure(format!(
+                    "failed to resolve {name}: {detail}"
+                ))),
+            };
+        }
+    }
+
     // `:<path>` / `:<n>:<path>` (RV-01): the second character is not `/`.
     if let Some(rest) = name.strip_prefix(':')
         && !rest.starts_with('/')
@@ -3764,9 +3829,19 @@ pub async fn resolve_object_spec_typed(name: &str) -> Result<ObjectHash, CommitB
             return Err(invalid_reference(name));
         }
         let root = resolve_revision_expression_typed(revision).await?;
-        return resolve_tree_path_typed(root, tree_path, name);
+        return resolve_tree_path_typed(root, tree_path, name, options.relative_tree_path);
     }
     resolve_revision_expression_typed(name).await
+}
+
+/// Resolve one strict Git object specification to its concrete object id.
+///
+/// Supported forms include refs, unique object-id prefixes, `@`, numeric reflog
+/// selectors, parent/ancestor navigation, typed or recursive peel suffixes, and
+/// `<tree-ish>:<path>`. Parsing consumes the entire input; trailing garbage is
+/// never ignored.
+pub async fn resolve_object_spec_typed(name: &str) -> Result<ObjectHash, CommitBaseError> {
+    resolve_object_spec_with_options_typed(name, ObjectSpecOptions::default()).await
 }
 
 /// Resolve the sole public pseudo-ref that is deliberately opt-in. Keeping
@@ -3775,30 +3850,14 @@ pub async fn resolve_object_spec_typed(name: &str) -> Result<ObjectHash, CommitB
 pub async fn resolve_object_spec_with_auto_merge_typed(
     name: &str,
 ) -> Result<ObjectHash, CommitBaseError> {
-    for pseudo in [
-        crate::internal::pseudo_ref::PseudoRef::AutoMerge,
-        crate::internal::pseudo_ref::PseudoRef::MergeAutostash,
-    ] {
-        let spelling = pseudo.name();
-        let Some(suffix) = name.strip_prefix(spelling) else {
-            continue;
-        };
-        if !(suffix.is_empty() || matches!(suffix.as_bytes().first(), Some(b'^' | b'~' | b':'))) {
-            continue;
-        }
-        let refs = crate::internal::pseudo_ref::WorktreePseudoRefs::for_request();
-        return match refs.resolve(pseudo).await {
-            Ok(Some(value)) => {
-                let projected_spec = format!("{}{suffix}", value.oid);
-                resolve_object_spec_typed(&projected_spec).await
-            }
-            Ok(None) => Err(invalid_reference(name)),
-            Err(detail) => Err(CommitBaseError::ReadFailure(format!(
-                "failed to resolve {name}: {detail}"
-            ))),
-        };
-    }
-    resolve_object_spec_typed(name).await
+    resolve_object_spec_with_options_typed(
+        name,
+        ObjectSpecOptions {
+            auto_merge: true,
+            relative_tree_path: false,
+        },
+    )
+    .await
 }
 
 /// Resolve a tree-ish expression and peel commits or annotated tags to a tree.
@@ -6476,6 +6535,26 @@ mod test {
             peel_chain_typed(commit.id, "commit").expect("peel commit directly"),
             vec![commit.id]
         );
+    }
+
+    #[test]
+    fn cf03_split_spec_inner_colon() {
+        assert_eq!(split_tree_path_spec("HEAD:a:b"), Some(("HEAD", "a:b")));
+    }
+
+    #[test]
+    fn cf03_split_spec_index_form() {
+        assert_eq!(split_tree_path_spec(":p"), Some(("", "p")));
+    }
+
+    #[test]
+    fn cf03_split_spec_no_colon() {
+        assert_eq!(split_tree_path_spec("HEAD"), None);
+    }
+
+    #[test]
+    fn cf03_split_spec_empty_path() {
+        assert_eq!(split_tree_path_spec("HEAD:"), Some(("HEAD", "")));
     }
 }
 

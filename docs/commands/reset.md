@@ -79,7 +79,7 @@ Revert currently stores textual conflicts as stage-0 blobs. A whole-tree reset a
 | | `--keep` | | Reset HEAD/index while refusing to overwrite local changes on affected paths |
 | | `<pathspec>...` | positional, optionally after `--` | Specific files to reset in the index |
 | | `--pathspec-from-file` | `<file>` | Read pathspecs from a file (`-` for stdin) instead of the command line. Mutually exclusive with command-line pathspecs |
-| | `--pathspec-file-nul` | | Treat `--pathspec-from-file` input as NUL-separated rather than line-separated. No-op without `--pathspec-from-file` |
+| | `--pathspec-file-nul` | | Treat `--pathspec-from-file` input as NUL-separated rather than line-separated. Must be paired with `--pathspec-from-file` (otherwise refused with `the option '--pathspec-file-nul' requires '--pathspec-from-file'`, exit 128) |
 | | `--refresh` | | Refresh the index after reset (default; last one wins with `--no-refresh`) |
 | | `--no-refresh` | | Skip refreshing the index after a mixed reset (last one wins with `--refresh`) |
 | | `--end-of-options` | | Stop parsing options; subsequent arguments (until `--`, if any) are treated as positional operands even if they start with `-` (useful for branch names starting with `-`) |
@@ -90,11 +90,11 @@ Revert currently stores textual conflicts as stage-0 blobs. A whole-tree reset a
 
 ### Reading pathspecs from a file
 
-`--pathspec-from-file=<file>` reads the pathspec list from a file (or from stdin when `<file>` is `-`), which is convenient for un-staging a large or scripted set of paths. Items are newline-separated by default (a trailing `\r` is stripped so CRLF files work, and blank lines are ignored); with `--pathspec-file-nul` they are NUL-separated instead.
+`--pathspec-from-file=<file>` reads the pathspec list from a file (or from stdin when `<file>` is `-`), which is convenient for un-staging a large or scripted set of paths. Items are newline-separated by default (a trailing `\r` is stripped so CRLF files work, and blank lines are ignored); with `--pathspec-file-nul` they are NUL-separated instead. `--pathspec-file-nul` requires `--pathspec-from-file`.
 
-Each item is taken **literally**. Unlike Git's default line mode, Libra does **not** perform C-style quoted-path decoding — a line such as `"a b.txt"` is interpreted as a path that literally contains the quote characters, not as `a b.txt`. For paths with special characters (spaces, newlines), use `--pathspec-file-nul` and emit the raw bytes. This matches Libra's existing literal handling of command-line pathspecs.
+In default line mode, newline mode decodes C-style quoted items (entries beginning with `"`) via the same `unquote_c_style` decoder used by `libra add` (retaining its two documented divergences: accepting 1–3 octal digits and rejecting trailing bytes after the closing quote). Malformed quoting fails before any write with `LBR-IO-001` (exit 128), and a quoted item that decodes to the empty string (`""`) fails with `LBR-CLI-003` (exit 129; Git exits 128) so an empty-quoted list cannot fall through to a whole-tree reset. With `--pathspec-file-nul`, items are never quote-decoded.
 
-Supplying both `--pathspec-from-file` and command-line pathspecs is a usage error (`LBR-CLI-002`). Every pathspec — from either source — is normalised relative to the working directory and rejected if it escapes the repository (`../` traversal → `LBR-CLI-002`).
+Combining `--pathspec-from-file` with `--patch` or with command-line pathspecs, passing `--pathspec-file-nul` without `--pathspec-from-file`, or combining `--soft`/`--hard`/`--merge`/`--keep` with pathspecs (from either source) fails closed with Git's `fatal:` wording, `LBR-CLI-002`, and exit 128. Every pathspec — from either source — is normalised relative to the working directory and rejected if it escapes the repository (`../` traversal → `LBR-CLI-002`). An unmatched pathspec is still refused with `LBR-CLI-003` (exit 129), whereas Git exits 0 (intentional divergence, ADR-RS-12).
 
 ### Bare repositories
 
@@ -106,7 +106,7 @@ In a bare repository (`core.bare=true`), only `--soft` is permitted:
 
 ### `--refresh` and `--no-refresh`
 
-Both `--refresh` and `--no-refresh` are accepted and follow last-one-wins resolution (defaulting to `--refresh`). `reset --hard` refreshes index stat metadata (`ctime`, `mtime`, `dev`, `ino`, and `size`) to the Git index encoding for unchanged entries; furthermore, reset --merge and reset --mixed clear diff-files for unchanged paths; a real content change stays visible; a stat failure rolls back (mapping non-`NotFound` worktree stat/read errors to `LBR-IO-001` with non-zero exit while restoring the pre-mutation index and dirty worktree). Pathspec stat refresh and `--no-refresh` gating are tracked in follow-up cards of #660.
+Both `--refresh` and `--no-refresh` are accepted and follow last-one-wins resolution (defaulting to `--refresh`). `reset --hard` refreshes index stat metadata (`ctime`, `mtime`, `dev`, `ino`, and `size`) to the Git index encoding for unchanged entries; reset --merge refreshes ctime, mtime, dev, ino, and size to the Git index encoding; furthermore, reset --merge and reset --mixed clear diff-files for unchanged paths; a real content change stays visible; a stat failure rolls back (mapping non-`NotFound` worktree stat/read errors to `LBR-IO-001` with non-zero exit while restoring the pre-mutation index and dirty worktree). Pathspec stat refresh and `--no-refresh` gating are tracked in follow-up cards of #660.
 
 ### `--end-of-options`
 
@@ -270,9 +270,9 @@ Mixed mode is the safest general-purpose reset: it un-stages changes without dis
 | Un-stage files | `git reset <file>` / `git reset HEAD -- <file>` | `libra reset <file>` / `libra reset HEAD -- <file>` | N/A (no staging area) |
 | Merge reset | `git reset --merge <target>` | `libra reset --merge <target>` | N/A |
 | Keep reset | `git reset --keep <target>` | `libra reset --keep <target>` | N/A |
-| Pathspec from file | `git reset --pathspec-from-file=<f>` | `libra reset --pathspec-from-file=<f>` (literal paths; no C-style quote decoding) | N/A |
-| Pathspec file NUL | `git reset --pathspec-file-nul` | `libra reset --pathspec-file-nul` | N/A |
-| Index refresh control | `git reset --[no-]refresh` | `--refresh` and `--no-refresh` accepted, last wins (`--hard` refreshes stat; `--mixed` stat refresh pending #660) | N/A |
+| Pathspec from file | `git reset --pathspec-from-file=<f>` | `libra reset --pathspec-from-file=<f>` (newline mode decodes C-style quoted items; NUL mode literal) | N/A |
+| Pathspec file NUL | `git reset --pathspec-file-nul` | `libra reset --pathspec-file-nul` (requires `--pathspec-from-file`) | N/A |
+| Index refresh control | `git reset --[no-]refresh` | `--refresh` and `--no-refresh` accepted, last wins (`--hard`/`--merge` refresh exact Git index stat; `--mixed` clears `diff-files`) | N/A |
 | Default target | HEAD | HEAD | N/A |
 | Structured output | No | `--json` / `--machine` | `--template` |
 | Pathspec + soft | Rejected | Rejected (`LBR-CLI-002`) | N/A |
@@ -306,12 +306,16 @@ Mixed mode is the safest general-purpose reset: it un-stages changes without dis
 | Working tree read failure | `LBR-IO-001` | -- |
 | Working tree restore failure | `LBR-IO-002` | -- |
 | Invalid path encoding | `LBR-CLI-002` | "rename the path or invoke libra from a path representable as UTF-8." |
-| `--soft` with pathspecs | `LBR-CLI-002` | "--soft only moves HEAD; use --mixed to reset index for specific paths." |
-| `--hard` with pathspecs | `LBR-CLI-002` | "--hard updates the working tree; omit pathspecs or use --mixed for specific paths." |
-| `--merge`/`--keep` with pathspecs | `LBR-CLI-002` | "--merge/--keep operate on the whole tree; omit pathspecs or use --mixed for specific paths." |
+| `--soft` with pathspecs (`fatal: Cannot do soft reset with paths.`) | `LBR-CLI-002` | "--soft only moves HEAD; use --mixed to reset index for specific paths." (exit 128) |
+| `--hard` with pathspecs (`fatal: Cannot do hard reset with paths.`) | `LBR-CLI-002` | "--hard updates the working tree; omit pathspecs or use --mixed for specific paths." (exit 128) |
+| `--merge`/`--keep` with pathspecs (`fatal: Cannot do <merge\|keep> reset with paths.`) | `LBR-CLI-002` | "--merge/--keep operate on the whole tree; omit pathspecs or use --mixed for specific paths." (exit 128) |
 | Local changes would be overwritten by `--merge`/`--keep` | `LBR-CONFLICT-002` | "commit or stash the local changes, then retry the reset." |
-| Pathspec not matched | `LBR-CLI-003` | "check the path and try again." |
-| `--pathspec-from-file` with command-line pathspecs | `LBR-CLI-002` | "provide pathspecs either on the command line or via --pathspec-from-file, not both." |
+| Pathspec not matched (intentional divergence from Git exit 0, ADR-RS-12) | `LBR-CLI-003` | "check the path and try again." (exit 129) |
+| `--pathspec-from-file` with `--patch` (`fatal: options '--pathspec-from-file' and '--patch' cannot be used together`) | `LBR-CLI-002` | -- (exit 128) |
+| `--pathspec-file-nul` without `--pathspec-from-file` (`fatal: the option '--pathspec-file-nul' requires '--pathspec-from-file'`) | `LBR-CLI-002` | -- (exit 128) |
+| `--pathspec-from-file` with command-line pathspecs (`fatal: '--pathspec-from-file' and pathspec arguments cannot be used together`) | `LBR-CLI-002` | "provide pathspecs either on the command line or via --pathspec-from-file, not both." (exit 128) |
+| Badly quoted line in `--pathspec-from-file` | `LBR-IO-001` | -- (exit 128) |
+| Decoded empty string (`""`) in `--pathspec-from-file` | `LBR-CLI-003` | -- (exit 129; Git exits 128) |
 | Pathspec escapes the working directory | `LBR-CLI-002` | "pathspecs must stay within the repository working directory." |
 | Pathspec file/stdin read failure | `LBR-IO-001` | "check that the pathspec file exists and is readable." |
 | `--hard`/`--merge`/`--keep` in a bare repository (`this operation must be run in a work tree`) | `LBR-REPO-003` | -- (exit 128, matches Git) |

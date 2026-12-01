@@ -245,13 +245,21 @@ pub struct GrepArgs {
     #[clap(long)]
     column: bool,
 
-    /// Recurse into submodules. Accepted for Git parity and is a no-op until
-    /// submodule search lands.
-    #[clap(long = "recurse-submodules")]
+    /// Recurse into submodules. Accepted for Git parity; silently skips
+    /// unpopulated gitlinks and refuses populated submodules in scope until
+    /// submodule search lands. Paired with `--no-recurse-submodules`; last wins.
+    #[clap(
+        long = "recurse-submodules",
+        overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
+    )]
     recurse_submodules: bool,
 
     /// Do not recurse into submodules (the default; accepted for Git parity).
-    #[clap(long = "no-recurse-submodules")]
+    /// Paired with `--recurse-submodules`; last wins.
+    #[clap(
+        long = "no-recurse-submodules",
+        overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
+    )]
     no_recurse_submodules: bool,
 
     /// Show the 0-based byte offset of the first match on each line.
@@ -1539,6 +1547,11 @@ async fn run_grep(
             .with_stable_code(StableErrorCode::Unsupported)
             .with_hint("use 'libra grep -l <pattern>' and open the listed files yourself"));
     }
+    if args.recurse_submodules && !args.no_index && args.untracked {
+        return Err(grep_usage_error(
+            "--untracked not supported with --recurse-submodules",
+        ));
+    }
     let dialect = resolve_grep_pattern_type(args).await?;
     let patterns = resolved.patterns;
     let expression = resolved.expression;
@@ -2077,13 +2090,21 @@ async fn get_search_files(
             0,
         )
     } else if !revs.is_empty() {
-        (get_revision_files(revs, pathspec)?, None, 0)
+        (
+            get_revision_files(revs, pathspec, args.recurse_submodules)?,
+            None,
+            0,
+        )
     } else if let Some(tree_ref) = &args.tree {
         // Search in a specific tree/commit
-        (get_tree_files(tree_ref, pathspec).await?, None, 0)
+        (
+            get_tree_files(tree_ref, pathspec, args.recurse_submodules).await?,
+            None,
+            0,
+        )
     } else if args.cached {
         // Search in index (staged files)
-        let (files, index) = get_index_files(pathspec)?;
+        let (files, index) = get_index_files(pathspec, args.recurse_submodules)?;
         (files, Some(index), 1)
     } else if args.untracked {
         // Search tracked files plus untracked working-tree files. Untracked
@@ -2094,7 +2115,7 @@ async fn get_search_files(
         (files, Some(index), 1)
     } else {
         // Search in working tree
-        let (files, index) = get_working_tree_files(pathspec)?;
+        let (files, index) = get_working_tree_files(pathspec, args.recurse_submodules)?;
         (files, Some(index), 1)
     };
 
@@ -2624,7 +2645,11 @@ fn get_no_index_files(pathspec: &[String], apply_ignore: bool) -> CliResult<Vec<
     Ok(files)
 }
 
-fn get_revision_files(revs: &[ResolvedGrepRev], pathspec: &[String]) -> CliResult<Vec<SearchFile>> {
+fn get_revision_files(
+    revs: &[ResolvedGrepRev],
+    pathspec: &[String],
+    recurse_submodules: bool,
+) -> CliResult<Vec<SearchFile>> {
     use git_internal::internal::object::tree::{Tree, TreeItemMode};
 
     let mut files = Vec::new();
@@ -2658,19 +2683,50 @@ fn get_revision_files(revs: &[ResolvedGrepRev], pathspec: &[String]) -> CliResul
                     .map_err(|e| {
                         grep_corrupt_error(format!("failed to expand tree '{}': {}", tree_id, e))
                     })?;
+                let gitlinks: Vec<PathBuf> = all_items
+                    .iter()
+                    .filter(|(_, _, mode)| *mode == TreeItemMode::Commit)
+                    .map(|(path, _, _)| path.clone())
+                    .collect();
                 all_items.retain(|(_, _, mode)| *mode != TreeItemMode::Commit);
                 all_items.sort_by(|a, b| a.0.cmp(&b.0));
 
-                let pathspecs = if *apply_cwd_scope {
-                    Some(compile_repo_pathspecs(pathspec)?)
+                let (pathspecs, cur_dir, working_dir) = if *apply_cwd_scope {
+                    let cur = util::cur_dir();
+                    let work = util::working_dir();
+                    (
+                        Some(scoped_repo_pathspecs(pathspec, &cur, &work)?),
+                        cur,
+                        work,
+                    )
                 } else if pathspec.is_empty() {
-                    None
+                    (None, PathBuf::new(), PathBuf::new())
                 } else {
-                    Some(
-                        PathspecSet::from_workdir(pathspec, Path::new(""), Path::new(""))
-                            .map_err(pathspec_error_to_cli)?,
+                    (
+                        Some(
+                            PathspecSet::from_workdir(pathspec, Path::new(""), Path::new(""))
+                                .map_err(pathspec_error_to_cli)?,
+                        ),
+                        PathBuf::new(),
+                        PathBuf::new(),
                     )
                 };
+
+                if recurse_submodules && !gitlinks.is_empty() {
+                    let effective_set = match &pathspecs {
+                        Some(set) => set.clone(),
+                        None => PathspecSet::from_workdir(&[], Path::new(""), Path::new(""))
+                            .map_err(pathspec_error_to_cli)?,
+                    };
+                    check_populated_gitlinks(
+                        true,
+                        &gitlinks,
+                        &effective_set,
+                        pathspec,
+                        &cur_dir,
+                        &working_dir,
+                    )?;
+                }
 
                 for (item_path, blob_hash, _) in all_items {
                     if let Some(ref set) = pathspecs
@@ -2707,7 +2763,7 @@ fn get_working_tree_files_with_untracked(
     let index = load_index()?;
     let pathspecs = compile_repo_pathspecs(pathspec)?;
 
-    let mut files = tracked_files_from_index(&index, &pathspecs, false);
+    let (mut files, _) = tracked_files_from_index(&index, &pathspecs, false);
     let tracked: std::collections::HashSet<PathBuf> =
         files.iter().map(|file| file.path.clone()).collect();
 
@@ -2745,10 +2801,12 @@ fn get_working_tree_files_with_untracked(
     Ok((files, index))
 }
 
-async fn get_tree_files(tree_ref: &str, pathspec: &[String]) -> CliResult<Vec<SearchFile>> {
-    use git_internal::internal::object::tree::Tree;
-
-    use crate::utils::object_ext::TreeExt;
+async fn get_tree_files(
+    tree_ref: &str,
+    pathspec: &[String],
+    recurse_submodules: bool,
+) -> CliResult<Vec<SearchFile>> {
+    use git_internal::internal::object::tree::{Tree, TreeItemMode};
 
     let commit_hash = util::get_commit_base(tree_ref).await.map_err(|_| {
         CliError::command_usage(format!("invalid revision: {}", tree_ref))
@@ -2767,15 +2825,37 @@ async fn get_tree_files(tree_ref: &str, pathspec: &[String]) -> CliResult<Vec<Se
             .with_stable_code(StableErrorCode::RepoCorrupt)
     })?;
 
-    // Get all files from the tree with their blob hashes.
-    let all_files: Vec<(PathBuf, git_internal::hash::ObjectHash)> = tree.get_plain_items()?;
+    // Expand tree entries without emitting gitlink warnings; separate out
+    // gitlinks (`160000`) for silent skipping / `--recurse-submodules` checks.
+    let mut all_items =
+        crate::utils::object_ext::try_get_plain_items_with_mode(&tree).map_err(|e| {
+            CliError::fatal(format!("failed to expand tree '{}': {}", commit.tree_id, e))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+    let gitlinks: Vec<PathBuf> = all_items
+        .iter()
+        .filter(|(_, _, mode)| *mode == TreeItemMode::Commit)
+        .map(|(path, _, _)| path.clone())
+        .collect();
+    all_items.retain(|(_, _, mode)| *mode != TreeItemMode::Commit);
+    all_items.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let pathspecs = compile_repo_pathspecs(pathspec)?;
+    let cur_dir = util::cur_dir();
+    let working_dir = util::working_dir();
+    let pathspecs = scoped_repo_pathspecs(pathspec, &cur_dir, &working_dir)?;
+    check_populated_gitlinks(
+        recurse_submodules,
+        &gitlinks,
+        &pathspecs,
+        pathspec,
+        &cur_dir,
+        &working_dir,
+    )?;
 
     let files: Vec<SearchFile> = if pathspecs.is_empty() {
-        all_files
+        all_items
             .into_iter()
-            .map(|(path, blob_hash)| SearchFile {
+            .map(|(path, blob_hash, _)| SearchFile {
                 path,
                 revision: None,
                 apply_cwd_display: true,
@@ -2786,10 +2866,10 @@ async fn get_tree_files(tree_ref: &str, pathspec: &[String]) -> CliResult<Vec<Se
             })
             .collect()
     } else {
-        all_files
+        all_items
             .into_iter()
-            .filter(|(p, _)| pathspecs.matches_path(p))
-            .map(|(path, blob_hash)| SearchFile {
+            .filter(|(p, _, _)| pathspecs.matches_path(p))
+            .map(|(path, blob_hash, _)| SearchFile {
                 path,
                 revision: None,
                 apply_cwd_display: true,
@@ -2805,18 +2885,44 @@ async fn get_tree_files(tree_ref: &str, pathspec: &[String]) -> CliResult<Vec<Se
 }
 
 /// Get files from the index (staged files).
-fn get_index_files(pathspec: &[String]) -> CliResult<(Vec<SearchFile>, Index)> {
+fn get_index_files(
+    pathspec: &[String],
+    recurse_submodules: bool,
+) -> CliResult<(Vec<SearchFile>, Index)> {
     let index = load_index()?;
-    let pathspecs = compile_repo_pathspecs(pathspec)?;
-    let files = tracked_files_from_index(&index, &pathspecs, true);
+    let cur_dir = util::cur_dir();
+    let working_dir = util::working_dir();
+    let pathspecs = scoped_repo_pathspecs(pathspec, &cur_dir, &working_dir)?;
+    let (files, gitlinks) = tracked_files_from_index(&index, &pathspecs, true);
+    check_populated_gitlinks(
+        recurse_submodules,
+        &gitlinks,
+        &pathspecs,
+        pathspec,
+        &cur_dir,
+        &working_dir,
+    )?;
     Ok((files, index))
 }
 
 /// Get tracked files from the working tree while reading their current on-disk contents.
-fn get_working_tree_files(pathspec: &[String]) -> CliResult<(Vec<SearchFile>, Index)> {
+fn get_working_tree_files(
+    pathspec: &[String],
+    recurse_submodules: bool,
+) -> CliResult<(Vec<SearchFile>, Index)> {
     let index = load_index()?;
-    let pathspecs = compile_repo_pathspecs(pathspec)?;
-    let files = tracked_files_from_index(&index, &pathspecs, false);
+    let cur_dir = util::cur_dir();
+    let working_dir = util::working_dir();
+    let pathspecs = scoped_repo_pathspecs(pathspec, &cur_dir, &working_dir)?;
+    let (files, gitlinks) = tracked_files_from_index(&index, &pathspecs, false);
+    check_populated_gitlinks(
+        recurse_submodules,
+        &gitlinks,
+        &pathspecs,
+        pathspec,
+        &cur_dir,
+        &working_dir,
+    )?;
     Ok((files, index))
 }
 
@@ -2827,16 +2933,173 @@ fn load_index() -> CliResult<Index> {
     })
 }
 
+const GITLINK_MODE_MASK: u32 = 0o170000;
+const GITLINK_MODE_VALUE: u32 = 0o160000;
+
+fn is_gitlink_mode(mode: u32) -> bool {
+    (mode & GITLINK_MODE_MASK) == GITLINK_MODE_VALUE
+}
+
+fn normalize_repo_rel_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn path_has_component_prefix(candidate: &str, prefix: &str, icase: bool) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let eq = |a: &str, b: &str| {
+        if icase {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    if eq(candidate, prefix) {
+        return true;
+    }
+    let Some(head) = candidate.get(..prefix.len()) else {
+        return false;
+    };
+    eq(head, prefix) && candidate.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+
+fn wildcard_literal_prefix(pattern: &str) -> String {
+    let mut out = String::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' | '?' | '[' => break,
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                } else {
+                    out.push('\\');
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn gitlink_in_scope(
+    gitlink_path: &Path,
+    pathspecs: &PathspecSet,
+    raw_pathspecs: &[String],
+    cur_dir: &Path,
+    working_dir: &Path,
+) -> CliResult<bool> {
+    let gitlink_norm = normalize_repo_rel_path(gitlink_path);
+    if gitlink_norm.is_empty() {
+        return Ok(false);
+    }
+    if pathspecs.is_empty() {
+        return Ok(true);
+    }
+
+    let mut has_raw_positive = false;
+    let mut positive_matches = false;
+    for raw in raw_pathspecs {
+        let single = PathspecSet::from_workdir(std::slice::from_ref(raw), cur_dir, working_dir)
+            .map_err(pathspec_error_to_cli)?;
+        if !single.has_positive() {
+            if !single.matches_path(&gitlink_norm) {
+                return Ok(false);
+            }
+            continue;
+        }
+        has_raw_positive = true;
+        if positive_matches {
+            continue;
+        }
+        if single.matches_path(&gitlink_norm) {
+            positive_matches = true;
+            continue;
+        }
+        if let Some((spec_norm, icase)) = single.positive_spec_match_path(raw) {
+            let spec_norm = spec_norm.trim_end_matches('/');
+            if !single.positive_prefixes().is_empty() {
+                if path_has_component_prefix(spec_norm, &gitlink_norm, icase) {
+                    positive_matches = true;
+                }
+            } else {
+                let lit_prefix = wildcard_literal_prefix(spec_norm);
+                let gitlink_dir = format!("{gitlink_norm}/");
+                let prefix_overlap = if icase {
+                    let a = lit_prefix.to_ascii_lowercase();
+                    let b = gitlink_dir.to_ascii_lowercase();
+                    a.starts_with(&b) || b.starts_with(&a)
+                } else {
+                    lit_prefix.starts_with(&gitlink_dir) || gitlink_dir.starts_with(&lit_prefix)
+                };
+                if prefix_overlap {
+                    positive_matches = true;
+                }
+            }
+        }
+    }
+
+    if !has_raw_positive {
+        return Ok(pathspecs.matches_path(&gitlink_norm));
+    }
+
+    Ok(positive_matches)
+}
+
+fn check_populated_gitlinks(
+    recurse_submodules: bool,
+    gitlinks: &[PathBuf],
+    pathspecs: &PathspecSet,
+    raw_pathspecs: &[String],
+    cur_dir: &Path,
+    working_dir: &Path,
+) -> CliResult<()> {
+    if !recurse_submodules || gitlinks.is_empty() {
+        return Ok(());
+    }
+    let mut sorted = gitlinks.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    for gitlink in sorted {
+        if !gitlink_in_scope(&gitlink, pathspecs, raw_pathspecs, cur_dir, working_dir)? {
+            continue;
+        }
+        let abs = util::workdir_to_absolute(&gitlink);
+        if abs.join(".git").exists() || abs.join(".libra").exists() {
+            let display = normalize_repo_rel_path(&gitlink);
+            return Err(CliError::failure(format!(
+                "--recurse-submodules cannot search populated submodule '{display}'"
+            ))
+            .with_stable_code(StableErrorCode::Unsupported)
+            .with_hint(
+                "Libra does not search submodules yet; run libra grep inside the submodule",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn tracked_files_from_index(
     index: &Index,
     pathspecs: &PathspecSet,
     include_blob_hash: bool,
-) -> Vec<SearchFile> {
-    index
-        .tracked_entries(0)
-        .into_iter()
-        .filter(|entry| pathspecs.matches_path(&entry.name))
-        .map(|entry| SearchFile {
+) -> (Vec<SearchFile>, Vec<PathBuf>) {
+    let mut files = Vec::new();
+    let mut gitlinks = Vec::new();
+    for entry in index.tracked_entries(0) {
+        if is_gitlink_mode(entry.mode) {
+            gitlinks.push(PathBuf::from(&entry.name));
+            continue;
+        }
+        if !pathspecs.matches_path(&entry.name) {
+            continue;
+        }
+        files.push(SearchFile {
             path: PathBuf::from(&entry.name),
             revision: None,
             apply_cwd_display: true,
@@ -2844,8 +3107,9 @@ fn tracked_files_from_index(
             read_override: None,
             attr_mode: GrepAttrMode::WorktreeOrIndex,
             attr_path: None,
-        })
-        .collect()
+        });
+    }
+    (files, gitlinks)
 }
 
 /// Build the effective repository-mode pathspec set (ADR-GR-02): when no

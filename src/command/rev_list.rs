@@ -38,12 +38,13 @@ mod rev_list_spec;
 use rev_list_cherry::{RevListSelectedCommit, apply_cherry_filters, attach_cherry_metadata};
 use rev_list_children::build_rev_list_children;
 #[cfg(test)]
-use rev_list_filter::ParentCountFilter;
+use rev_list_filter::{ParentCountFilter, parse_rev_list_count};
 use rev_list_filter::{
-    commit_matches_author, commit_matches_committer, commit_matches_message,
+    ResolvedRevListCounts, commit_matches_author, commit_matches_committer, commit_matches_message,
     commit_matches_parent_count, commit_matches_time_window, filter_commits_by_pathspecs,
-    parent_count_filter, rev_list_author_filter, rev_list_committer_filter,
-    rev_list_message_filter, rev_list_time_window, sort_rev_list_commits,
+    parent_count_filter, resolve_rev_list_counts, rev_list_author_filter,
+    rev_list_committer_filter, rev_list_message_filter, rev_list_time_window,
+    sort_rev_list_commits,
 };
 use rev_list_output::{
     REV_LIST_EXAMPLES, RevListEntry, RevListObject, RevListOutput, emit_human_rev_list,
@@ -71,13 +72,24 @@ pub enum MissingAction {
 #[derive(Parser, Debug)]
 #[command(after_help = REV_LIST_EXAMPLES)]
 pub struct RevListArgs {
-    /// Limit output to at most N commits
-    #[clap(short = 'n', long = "max-count", value_name = "N")]
-    pub max_count: Option<usize>,
+    /// Limit output to at most N commits (negative values mean unlimited; last wins)
+    #[clap(
+        short = 'n',
+        long = "max-count",
+        value_name = "N",
+        allow_hyphen_values = true,
+        action = clap::ArgAction::Append
+    )]
+    pub max_count: Vec<String>,
 
-    /// Skip the first N commits before output or counting
-    #[clap(long, value_name = "N", default_value_t = 0)]
-    pub skip: usize,
+    /// Skip the first N commits before output or counting (negative values mean 0; last wins)
+    #[clap(
+        long,
+        value_name = "N",
+        allow_hyphen_values = true,
+        action = clap::ArgAction::Append
+    )]
+    pub skip: Vec<String>,
 
     /// Output the selected commits in reverse order. Commit limiting
     /// (`--max-count`/`--skip`) is applied first, then the result is reversed.
@@ -216,13 +228,23 @@ pub struct RevListArgs {
     #[clap(long = "no-merges")]
     pub no_merges: bool,
 
-    /// Print only commits with at least N parents
-    #[clap(long = "min-parents", value_name = "N")]
-    pub min_parents: Option<usize>,
+    /// Print only commits with at least N parents (negative values mean 0; last wins)
+    #[clap(
+        long = "min-parents",
+        value_name = "N",
+        allow_hyphen_values = true,
+        action = clap::ArgAction::Append
+    )]
+    pub min_parents: Vec<String>,
 
-    /// Print only commits with at most N parents
-    #[clap(long = "max-parents", value_name = "N")]
-    pub max_parents: Option<usize>,
+    /// Print only commits with at most N parents (negative values mean unlimited; last wins)
+    #[clap(
+        long = "max-parents",
+        value_name = "N",
+        allow_hyphen_values = true,
+        action = clap::ArgAction::Append
+    )]
+    pub max_parents: Vec<String>,
 
     /// Clear the lower parent-count bound
     #[clap(long = "no-min-parents")]
@@ -399,6 +421,8 @@ pub async fn execute(args: RevListArgs) -> Result<(), String> {
 
 pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult<()> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    // GC-RL-02 / RL-01: validate all count arguments before any commit walk or output.
+    let counts = resolve_rev_list_counts(&args)?;
     if let Some(order) = args.no_walk.as_deref()
         && !matches!(order, "sorted" | "unsorted")
     {
@@ -422,7 +446,7 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
         .with_hint("drop --objects, or count without the marked-count modes"));
     }
 
-    let result = resolve_rev_list(&args).await?;
+    let result = resolve_rev_list(&args, counts).await?;
 
     if let Some(format) = &args.disk_usage {
         let bytes = disk_usage_bytes(&result.commits, args.objects).await?;
@@ -451,7 +475,10 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
     }
 }
 
-async fn resolve_rev_list(args: &RevListArgs) -> CliResult<RevListOutput> {
+async fn resolve_rev_list(
+    args: &RevListArgs,
+    counts: ResolvedRevListCounts,
+) -> CliResult<RevListOutput> {
     // Reuse the BRL-03 load-count hook so eligible walker calls can assert
     // exact fixture load counts via `LIBRA_TEST_LOG_COMMITS_LOADED_PATH`.
     log::reset_log_debug_counters();
@@ -474,7 +501,8 @@ async fn resolve_rev_list(args: &RevListArgs) -> CliResult<RevListOutput> {
     let no_walk = !args.do_walk && args.no_walk.is_some();
     let unsorted = !args.do_walk && args.no_walk.as_deref() == Some("unsorted");
     let selection = if let Some(tip) = date_priority_walker_tip(args) {
-        collect_date_priority_selection(&tip, args.first_parent, args.skip, args.max_count).await?
+        collect_date_priority_selection(&tip, args.first_parent, counts.skip, counts.max_count)
+            .await?
     } else {
         let mut selection =
             resolve_revision_selection(&specs, args.first_parent, !args.all, no_walk).await?;
@@ -492,7 +520,7 @@ async fn resolve_rev_list(args: &RevListArgs) -> CliResult<RevListOutput> {
     let author_filter = rev_list_author_filter(args);
     let committer_filter = rev_list_committer_filter(args);
     let message_filter = rev_list_message_filter(args).await?;
-    let parent_filter = parent_count_filter(args);
+    let parent_filter = parent_count_filter(args, &counts);
 
     let mut commits = commits
         .into_iter()
@@ -501,8 +529,8 @@ async fn resolve_rev_list(args: &RevListArgs) -> CliResult<RevListOutput> {
         .filter(|selected| commit_matches_message(&selected.commit, message_filter.as_ref()))
         .filter(|selected| commit_matches_time_window(&selected.commit, time_window))
         .filter(|selected| commit_matches_parent_count(&selected.commit, parent_filter))
-        .skip(args.skip)
-        .take(args.max_count.unwrap_or(usize::MAX))
+        .skip(counts.skip)
+        .take(counts.max_count.unwrap_or(usize::MAX))
         .collect::<Vec<_>>();
     // `--boundary`: the frontier — the parents of a listed commit that are NOT
     // themselves listed (excluded by a `^spec`/range start, or beyond the
@@ -723,12 +751,12 @@ async fn resolve_rev_list(args: &RevListArgs) -> CliResult<RevListOutput> {
         until: args.until.clone(),
         merges: args.merges,
         no_merges: args.no_merges,
-        min_parents: args.min_parents,
-        max_parents: args.max_parents,
+        min_parents: counts.min_parents,
+        max_parents: counts.max_parents,
         no_min_parents: args.no_min_parents,
         no_max_parents: args.no_max_parents,
-        max_count: args.max_count,
-        skip: args.skip,
+        max_count: counts.max_count,
+        skip: counts.skip,
     })
 }
 
@@ -762,8 +790,8 @@ fn date_priority_walker_tip(args: &RevListArgs) -> Option<String> {
         || args.until.is_some()
         || args.merges
         || args.no_merges
-        || args.min_parents.is_some()
-        || args.max_parents.is_some()
+        || !args.min_parents.is_empty()
+        || !args.max_parents.is_empty()
         || args.no_min_parents
         || args.no_max_parents
         || !args.pathspecs.is_empty();

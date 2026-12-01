@@ -56,8 +56,10 @@ impl StatusData {
             || !self.intent_to_add.is_empty()
             || self.merge_state.is_some()
             || !self.unmerged.is_empty()
-            // §B.6.0.1: "cannot inspect" must never report clean.
+            // §B.6.0.1 / MC-33: an incomplete or I/O-blocked base scan must
+            // never report `is_clean = true`.
             || !self.io_blocked.is_empty()
+            || self.base_scan_blocked
     }
 }
 
@@ -67,6 +69,22 @@ pub(super) async fn collect_status_data(
     args: &StatusArgs,
     extras: StatusConfigExtras,
     warning_ctx: &InvocationWarningCtx,
+) -> CliResult<StatusData> {
+    let mut budget = status_untracked::ScanPathBudget::unbounded();
+    collect_status_data_with_budget(args, extras, warning_ctx, &mut budget).await
+}
+
+/// Collect status data under a shared path-retention budget (`MC-33`).
+///
+/// When `budget` is unbounded, behavior is identical to [`collect_status_data`].
+/// When bounded, discovery stops once `budget.retained()` reaches `max_paths`
+/// and `base_scan_blocked` is set to `true` so both `base_scan_complete` and
+/// `complete` report `false`.
+pub(super) async fn collect_status_data_with_budget(
+    args: &StatusArgs,
+    extras: StatusConfigExtras,
+    warning_ctx: &InvocationWarningCtx,
+    budget: &mut status_untracked::ScanPathBudget,
 ) -> CliResult<StatusData> {
     // lore.md 2.4: layer-overlay paths are excluded from status like ignored
     // files (a no-op with no layers). W1 §C.4.1.1: refreshed with this
@@ -108,8 +126,12 @@ pub(super) async fn collect_status_data(
         .transpose()
         .map_err(CliError::from)?;
 
-    let mut staged =
-        changes_to_be_committed_with_head(&index_snapshot.index, head_tree.as_ref()).to_relative();
+    let mut staged = changes_to_be_committed_with_head_bounded(
+        &index_snapshot.index,
+        head_tree.as_ref(),
+        budget,
+    )
+    .to_relative();
 
     // Debug-only test hook (SP-04): atomically replace `.libra/index` between
     // staged and unstaged computation so tests can prove a single `status`
@@ -125,12 +147,13 @@ pub(super) async fn collect_status_data(
     // ADR-FM-05 (FM-04): mode-only worktree changes are reported only when
     // core.fileMode is enabled.
     let file_mode = crate::internal::config::core_file_mode().await?;
-    let worktree = status_untracked::collect_status_worktree_changes_with_snapshot(
+    let worktree = status_untracked::collect_status_worktree_changes_with_snapshot_bounded(
         &index_snapshot,
         args.untracked_files.unwrap_or(UntrackedFiles::Normal),
         args.ignored,
         ignore_case,
         file_mode,
+        budget,
     )
     .map_err(CliError::from)?;
     let mut unstaged = status_untracked::changes_to_current_directory(worktree.unstaged);
@@ -139,7 +162,7 @@ pub(super) async fn collect_status_data(
         .into_iter()
         .map(|path| util::workdir_to_current(&path))
         .collect();
-    let unmerged = unmerged::collect(&index_snapshot.index)
+    let unmerged = unmerged::collect_bounded(&index_snapshot.index, budget)
         .into_iter()
         .map(|entry| {
             let current_path = util::workdir_to_current(&entry.path);
@@ -162,7 +185,7 @@ pub(super) async fn collect_status_data(
         })
         .collect();
     let mut io_blocked = worktree.io_blocked;
-    let base_scan_blocked = !io_blocked.is_empty();
+    let base_scan_blocked = !io_blocked.is_empty() || budget.is_exhausted();
     // Tracked separately from `base_scan_blocked`: a block during the
     // BASE scan does not mean rename detection degraded, and reporting
     // both flags false for one base-scan EACCES tells consumers the

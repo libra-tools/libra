@@ -6507,3 +6507,126 @@ fn tg09_bad_config_cleared() {
         "v1.0\nv2.0\nv3.0\nv4.0\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// TG-10 (issues/533.md): version sort keys (`version:refname`, `v:refname`,
+// `version:tag`, `v:tag`)
+// ---------------------------------------------------------------------------
+
+fn tag533_fver() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    for name in [
+        "v1.001", "v1.01", "v1.010", "v1.09", "v1.0", "v1.0-rc1", "v1.0.0", "v1.0a", "v1.1",
+        "v1.9", "v1.10",
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["tag", name], repo.path()),
+            "create fver tag",
+        );
+    }
+    repo
+}
+
+#[test]
+fn tg10_version_refname() {
+    let repo = tag533_fsort();
+    let out = run_libra_command(
+        &["tag", "-l", "--sort=version:refname", "foo*"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "tg10_version_refname");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "foo1.3\nfoo1.6\nfoo1.10\nfooa1.2\n"
+    );
+}
+
+#[test]
+fn tg10_reverse_v_refname() {
+    let repo = tag533_fsort();
+    let out = run_libra_command(&["tag", "-l", "--sort=-v:refname", "foo*"], repo.path());
+    assert_cli_success(&out, "tg10_reverse_v_refname");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "fooa1.2\nfoo1.10\nfoo1.6\nfoo1.3\n"
+    );
+}
+
+#[test]
+fn tg10_config_v_refname() {
+    let repo = tag533_fsort_with_config("v:refname");
+    let out = run_libra_command(&["tag", "-l", "foo*"], repo.path());
+    assert_cli_success(&out, "tg10_config_v_refname");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "foo1.3\nfoo1.6\nfoo1.10\nfooa1.2\n"
+    );
+}
+
+#[test]
+fn tg10_cli_overrides_config() {
+    let repo = tag533_fsort_with_config("v:refname");
+    let out = run_libra_command(&["tag", "-l", "--sort=-refname", "foo*"], repo.path());
+    assert_cli_success(&out, "tg10_cli_overrides_config");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "fooa1.2\nfoo1.6\nfoo1.3\nfoo1.10\n"
+    );
+}
+
+#[test]
+fn tg10_version_tag() {
+    let repo = tag533_fsort();
+    let out = run_libra_command(&["tag", "-l", "--sort=version:tag", "foo*"], repo.path());
+    assert_cli_success(&out, "tg10_version_tag");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "foo1.10\nfoo1.3\nfoo1.6\nfooa1.2\n"
+    );
+}
+
+#[test]
+fn tg10_reverse_version_tag() {
+    let repo = tag533_fsort();
+    let out = run_libra_command(&["tag", "-l", "--sort=-version:tag", "foo*"], repo.path());
+    assert_cli_success(&out, "tg10_reverse_version_tag");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "fooa1.2\nfoo1.10\nfoo1.3\nfoo1.6\n"
+    );
+}
+
+#[test]
+fn tg10_annotated_version_tag() {
+    let repo = tag533_fsort();
+    for (name, msg) in [
+        ("vsample-1.0", "sample 1.0"),
+        ("vsample-2.0", "sample 2.0"),
+        ("vsample-10.0", "sample 10.0"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["tag", "-m", msg, name], repo.path()),
+            "create annotated vsample tag",
+        );
+    }
+    let out = run_libra_command(
+        &["tag", "--list", "--sort=version:tag", "vsample-*"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "tg10_annotated_version_tag");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "vsample-1.0\nvsample-2.0\nvsample-10.0\n"
+    );
+}
+
+#[test]
+fn tg10_leading_zero_vector() {
+    let repo = tag533_fver();
+    let out = run_libra_command(&["tag", "-l", "--sort=version:refname"], repo.path());
+    assert_cli_success(&out, "tg10_leading_zero_vector");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "v1.001\nv1.01\nv1.010\nv1.09\nv1.0\nv1.0-rc1\nv1.0.0\nv1.0a\nv1.1\nv1.9\nv1.10\n"
+    );
+}

@@ -963,11 +963,9 @@ async fn run_batch(
         let spec = if in_delim == b'\0' {
             line.as_slice()
         } else {
-            let trimmed = trim_batch_line(&line);
-            if trimmed.is_empty() {
-                continue;
-            }
-            trimmed
+            // ADR-CF-05: strip only the `\r` preceding `\n`; do not trim other
+            // whitespace and do not skip empty lines (`\n` -> ` missing\n`).
+            line.strip_suffix(b"\r").unwrap_or(line.as_slice())
         };
         let buf = build_batch_object(spec, include_content, format, out_delim, &storage).await?;
         if !out.emit(&buf)? {
@@ -1280,24 +1278,30 @@ async fn resolve_object_safe(object_ref: &str, storage: &ClientStorage) -> CliRe
     {
         let _ = crate::command::try_lazy_fetch_object(&oid);
     }
-    util::resolve_object_spec_with_auto_merge_typed(object_ref)
-        .await
-        .map_err(|error| match error {
-            util::CommitBaseError::Ambiguous { name, candidates } => {
-                util::ambiguous_short_oid_error(&name, &candidates)
-            }
-            util::CommitBaseError::HeadUnborn | util::CommitBaseError::InvalidReference(_) => {
-                invalid_object_name_error(object_ref)
-            }
-            util::CommitBaseError::ReadFailure(detail) => {
-                CliError::fatal(format!("failed to resolve '{object_ref}': {detail}"))
-                    .with_stable_code(StableErrorCode::IoReadFailed)
-            }
-            util::CommitBaseError::CorruptReference(detail) => {
-                CliError::fatal(format!("failed to resolve '{object_ref}': {detail}"))
-                    .with_stable_code(StableErrorCode::RepoCorrupt)
-            }
-        })
+    util::resolve_object_spec_with_options_typed(
+        object_ref,
+        util::ObjectSpecOptions {
+            auto_merge: true,
+            relative_tree_path: true,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        util::CommitBaseError::Ambiguous { name, candidates } => {
+            util::ambiguous_short_oid_error(&name, &candidates)
+        }
+        util::CommitBaseError::HeadUnborn | util::CommitBaseError::InvalidReference(_) => {
+            invalid_object_name_error(object_ref)
+        }
+        util::CommitBaseError::ReadFailure(detail) => {
+            CliError::fatal(format!("failed to resolve '{object_ref}': {detail}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        }
+        util::CommitBaseError::CorruptReference(detail) => {
+            CliError::fatal(format!("failed to resolve '{object_ref}': {detail}"))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        }
+    })
 }
 
 fn emit_pretty_print_json(

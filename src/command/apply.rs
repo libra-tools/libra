@@ -1048,8 +1048,7 @@ fn stage_prepared_index(prepared: &PreparedPatch) -> CliResult<()> {
     storage
         .flush_object_index_batch()
         .map_err(|error| CliError::fatal(format!("failed to flush stored objects: {error}")))?;
-    index
-        .save(&index_path)
+    crate::utils::index_tx::publish(&index, &index_path)
         .map_err(|error| CliError::fatal(format!("failed to save the index: {error}")))?;
     Ok(())
 }
@@ -1091,8 +1090,7 @@ fn stage_conflict_sides(sides: &HashMap<String, ConflictSides>) -> CliResult<()>
     storage
         .flush_object_index_batch()
         .map_err(|error| CliError::fatal(format!("failed to flush stored objects: {error}")))?;
-    index
-        .save(&index_path)
+    crate::utils::index_tx::publish(&index, &index_path)
         .map_err(|error| CliError::fatal(format!("failed to save the index: {error}")))?;
     Ok(())
 }
@@ -1157,8 +1155,7 @@ fn stage_apply_modes(overrides: &[(String, u32)]) -> CliResult<()> {
         changed = true;
     }
     if changed {
-        index
-            .save(&index_path)
+        crate::utils::index_tx::publish(&index, &index_path)
             .map_err(|error| CliError::fatal(format!("failed to save the index: {error}")))?;
     }
     Ok(())

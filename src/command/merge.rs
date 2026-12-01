@@ -4946,7 +4946,7 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
         state.save()?;
     }
 
-    if let Err(error) = index.save(path::index()) {
+    if let Err(error) = crate::utils::index_tx::publish(&index, &path::index()) {
         if !input.squash {
             let _ = MergeState::cleanup();
         }
@@ -11000,8 +11000,8 @@ fn reset_index_and_workdir_to_tree(tree_id: &ObjectHash) -> Result<(), PullMerge
     reset::rebuild_index_from_tree(&tree, &mut new_index, "")
         .map_err(PullMergeError::TreeCreate)?;
     reset_workdir_tracked_only(&current_index, &new_index)?;
-    new_index
-        .save(path::index())
+    crate::utils::index_tx::publish(&new_index, &path::index())
+        .map(|_| ())
         .map_err(|error| PullMergeError::IndexSave(error.to_string()))
 }
 

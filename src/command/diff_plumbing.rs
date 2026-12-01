@@ -75,10 +75,13 @@ pub struct DiffTreeArgs {
     /// `--quiet`).
     #[clap(long)]
     pub quiet: bool,
-    /// Combined-diff spelling. Libra renders the unmerged/combined form for
-    /// merge commits through the shared engine; the flag is otherwise accepted.
+    /// Combined-diff spelling (accepted; combined merge rendering is
+    /// intentionally unsupported, see DEFER-DTR-01).
     #[clap(short = 'c', long = "cc")]
     pub cc: bool,
+    /// Write diff output to a specific file instead of stdout.
+    #[clap(long, value_name = "FILENAME")]
+    pub output: Option<String>,
     /// `--root`: show the initial commit as a diff against the empty tree.
     #[clap(long)]
     pub root: bool,
@@ -503,6 +506,9 @@ pub async fn execute_tree_safe(mut args: DiffTreeArgs, output: &OutputConfig) ->
         Some(value) => Some(parse_diff_tree_header_format(value)?),
         None => None,
     };
+    if util::require_repo().is_err() {
+        return Err(CliError::repo_not_found());
+    }
     let tree_a = normalize_diff_tree_args(&mut args).await?;
     let recursive = args.recurse || args.tree_entries || args.patch || args.stat;
     if args.patch || args.stat || args.name_only || args.name_status {
@@ -539,8 +545,42 @@ async fn normalize_diff_tree_args(args: &mut DiffTreeArgs) -> CliResult<String> 
     })
 }
 
+fn empty_diff_tree_output(new_ref: String) -> crate::command::diff::DiffOutput {
+    crate::command::diff::DiffOutput {
+        old_ref: String::new(),
+        new_ref,
+        files: Vec::new(),
+        files_changed: 0,
+        files_omitted: 0,
+        total_insertions: 0,
+        total_deletions: 0,
+        external_diff_applied: false,
+        binary_patch: false,
+    }
+}
+
+fn emit_empty_diff_tree(
+    new_ref: String,
+    args: &DiffTreeArgs,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    if args.quiet {
+        return Ok(());
+    }
+    if output.is_json() {
+        let empty = empty_diff_tree_output(new_ref);
+        crate::utils::output::emit_json_data("diff", &empty, output)?;
+        return Ok(());
+    }
+    if let Some(path) = &args.output {
+        crate::command::diff::render::write_diff_output_file(path, b"")?;
+    }
+    Ok(())
+}
+
 /// Delegating tail for patch/stat/name output: the shared diff engine renders
-/// the body, and the single-commit form adds Git's commit id line.
+/// both the optional single-commit header and the diff body through
+/// `OutputConfig`.
 async fn execute_tree_delegated(
     args: DiffTreeArgs,
     tree_a: String,
@@ -549,8 +589,12 @@ async fn execute_tree_delegated(
     header_format: Option<&DiffTreeHeaderFormat>,
 ) -> CliResult<()> {
     let mut argv = vec!["diff".to_string()];
-    let header = match &args.tree_b {
+    let header_line = match &args.tree_b {
         Some(tree_b) => {
+            // Validate both tree-ish operands upfront so revision/object
+            // errors match the raw path (`LBR-CLI-003` vs `LBR-REPO-002`).
+            let _ = resolve_tree_id(&tree_a).await?;
+            let _ = resolve_tree_id(tree_b).await?;
             argv.push("--old".to_string());
             argv.push(tree_a);
             argv.push("--new".to_string());
@@ -559,113 +603,81 @@ async fn execute_tree_delegated(
         }
         None => {
             let commit = resolve_commit(&tree_a).await?;
-            let header = if !args.no_commit_id && (!args.quiet || header_format.is_some()) {
+            let header_line = if !args.no_commit_id && (!args.quiet || header_format.is_some()) {
                 Some(match header_format {
-                    Some(format) => render_diff_tree_header(format, &commit),
-                    None => format!("{}\n", commit.id),
+                    Some(format) => render_diff_tree_header(format, &commit)
+                        .trim_end_matches('\n')
+                        .to_string(),
+                    None => commit.id.to_string(),
                 })
             } else {
                 None
             };
-            match commit.parent_commit_ids.first() {
-                Some(parent) => {
+            match commit.parent_commit_ids.as_slice() {
+                [] => {
+                    if !args.root {
+                        // Root commit without `--root` produces empty output
+                        // and exits 0, matching Git.
+                        return emit_empty_diff_tree(commit.id.to_string(), &args, output);
+                    }
+                    argv.push("--old".to_string());
+                    argv.push(commit.id.to_string());
+                    argv.push("--plumbing-empty-old".to_string());
+                    argv.push("--new".to_string());
+                    argv.push(commit.id.to_string());
+                    header_line
+                }
+                [parent] => {
+                    // Verify the parent commit object exists and loads so a
+                    // missing/corrupt parent reports `LBR-REPO-002` (128)
+                    // rather than degrading to `InvalidRevision`.
+                    crate::command::load_object::<git_internal::internal::object::commit::Commit>(
+                        parent,
+                    )
+                    .map_err(|error| {
+                        CliError::from(crate::command::diff::DiffError::ObjectLoad {
+                            kind: "commit",
+                            object_id: parent.to_string(),
+                            detail: error.to_string(),
+                        })
+                        .with_exit_code(128)
+                    })?;
                     argv.push("--old".to_string());
                     argv.push(parent.to_string());
                     argv.push("--new".to_string());
                     argv.push(commit.id.to_string());
-                    header
+                    header_line
                 }
-                None => {
-                    // A root commit has no parent; without `--root` Git shows
-                    // only the header, and `-p` prints nothing.
-                    if output.is_json() && !args.quiet {
-                        let empty = crate::command::diff::DiffOutput {
-                            old_ref: String::new(),
-                            new_ref: commit.id.to_string(),
-                            files: Vec::new(),
-                            files_changed: 0,
-                            files_omitted: 0,
-                            total_insertions: 0,
-                            total_deletions: 0,
-                            external_diff_applied: false,
-                            binary_patch: false,
-                        };
-                        crate::utils::output::emit_json_data("diff", &empty, output)?;
-                    } else if !args.no_patch
-                        && let Some(header) = header
-                    {
-                        print!("{header}");
-                    }
-                    return Ok(());
+                _ => {
+                    // Merge commit without parent selection produces empty
+                    // output and exits 0, matching Git.
+                    return emit_empty_diff_tree(commit.id.to_string(), &args, output);
                 }
             }
         }
     };
     let _ = recursive;
 
-    // Combined `--stat -p`: run the shared diff engine once, then render
-    // diffstat, a blank line, and the unified patch (t4150 / FIX-FP-DTR).
-    if args.stat && args.patch && !args.no_patch && !args.name_only && !args.name_status {
-        if let Some(score) = args.find_renames.as_deref() {
-            argv.insert(1, format!("--find-renames={score}"));
-        } else {
-            argv.insert(1, "--no-renames".to_string());
+    if let Some(header) = header_line {
+        argv.push("--plumbing-commit-id".to_string());
+        argv.push(header);
+        if header_format.is_some_and(diff_tree_header_blank_line) {
+            argv.push("--plumbing-header-blank-line".to_string());
         }
-        push_paths(&mut argv, &args.paths);
-        let diff_args = DiffArgs::try_parse_from(argv).map_err(|error| {
-            CliError::command_usage(format!("invalid diff request: {error}"))
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-        })?;
-        let result = crate::command::diff::run_diff_for_service(diff_args)
-            .await
-            .map_err(CliError::from)?;
-        if args.quiet {
-            if !output.is_json()
-                && header_format.is_some()
-                && let Some(header) = header
-            {
-                print!("{header}");
-            }
-            if result.files_changed > 0 {
-                return Err(CliError::silent_exit(1));
-            }
-            return Ok(());
+        if header_format.is_some() {
+            argv.push("--plumbing-header-on-quiet".to_string());
         }
-        if output.is_json() {
-            crate::utils::output::emit_json_data("diff", &result, output)?;
-            if args.exit_code && result.files_changed > 0 {
-                return Err(CliError::silent_exit(1));
-            }
-            return Ok(());
-        }
-        let stat = crate::command::diff::render::format_diff_stat_output(&result);
-        let patch = crate::command::diff::render::format_unified_diff(&result);
-        let rendered = match (stat.is_empty(), patch.is_empty()) {
-            (true, _) => patch,
-            (_, true) => stat,
-            (false, false) => format!("{stat}\n\n{patch}"),
-        };
-        if let Some(header) = header {
-            print!("{header}");
-            if header_format.is_some_and(diff_tree_header_blank_line) {
-                println!();
-            }
-        }
-        if !rendered.is_empty() {
-            let mut pager = crate::utils::pager::Pager::with_config(output)?;
-            pager.write_str(&format!("{rendered}\n"))?;
-            pager.finish()?;
-        }
-        if args.exit_code && result.files_changed > 0 {
-            return Err(CliError::silent_exit(1));
-        }
-        return Ok(());
+    }
+    if let Some(out_path) = &args.output {
+        argv.push("--output".to_string());
+        argv.push(out_path.clone());
     }
 
     push_output_mode(
         &mut argv,
         PlumbingOutputMode {
             patch: args.patch,
+            patch_with_stat: args.stat && args.patch,
             stat: args.stat,
             no_patch: args.no_patch,
             quiet: args.quiet,
@@ -676,14 +688,6 @@ async fn execute_tree_delegated(
         },
     );
     push_paths(&mut argv, &args.paths);
-    if !output.is_json()
-        && let Some(header) = header
-    {
-        print!("{header}");
-        if header_format.is_some_and(diff_tree_header_blank_line) && !args.no_patch && !args.quiet {
-            println!();
-        }
-    }
     run_via_diff(
         argv,
         output,
@@ -695,25 +699,57 @@ async fn execute_tree_delegated(
     .await
 }
 
+fn map_commit_base_error(spec: &str, error: util::CommitBaseError) -> CliError {
+    use crate::command::diff::DiffError;
+    match error {
+        util::CommitBaseError::CorruptReference(detail)
+        | util::CommitBaseError::ReadFailure(detail) => CliError::from(DiffError::ObjectLoad {
+            kind: "object",
+            object_id: spec.to_string(),
+            detail,
+        })
+        .with_exit_code(128),
+        util::CommitBaseError::HeadUnborn
+        | util::CommitBaseError::InvalidReference(_)
+        | util::CommitBaseError::Ambiguous { .. } => {
+            CliError::from(DiffError::InvalidRevision(spec.to_string())).with_exit_code(128)
+        }
+    }
+}
+
 async fn resolve_commit(spec: &str) -> CliResult<git_internal::internal::object::commit::Commit> {
-    let hash = crate::utils::util::get_commit_base(spec)
+    use crate::command::diff::DiffError;
+    let hash = crate::utils::util::get_commit_base_typed(spec)
         .await
-        .map_err(|_| CliError::fatal(format!("bad revision '{spec}'")))?;
-    crate::command::load_object::<git_internal::internal::object::commit::Commit>(&hash)
-        .map_err(|error| CliError::fatal(format!("failed to load commit '{spec}': {error}")))
+        .map_err(|error| map_commit_base_error(spec, error))?;
+    crate::command::load_object::<git_internal::internal::object::commit::Commit>(&hash).map_err(
+        |error| {
+            CliError::from(DiffError::ObjectLoad {
+                kind: "commit",
+                object_id: hash.to_string(),
+                detail: error.to_string(),
+            })
+            .with_exit_code(128)
+        },
+    )
 }
 
 async fn resolve_tree_id(spec: &str) -> CliResult<git_internal::hash::ObjectHash> {
-    use git_internal::internal::object::{commit::Commit, tree::Tree};
-    let hash = crate::utils::util::resolve_object_spec_typed(spec)
+    use git_internal::internal::object::tree::Tree;
+
+    use crate::command::diff::DiffError;
+    let tree_id = crate::utils::util::resolve_tree_ish_typed(spec)
         .await
-        .map_err(|_| CliError::fatal(format!("bad revision '{spec}'")))?;
-    if let Ok(commit) = crate::command::load_object::<Commit>(&hash) {
-        return Ok(commit.tree_id);
-    }
-    crate::command::load_object::<Tree>(&hash)
-        .map_err(|error| CliError::fatal(format!("bad revision '{spec}': {error}")))?;
-    Ok(hash)
+        .map_err(|error| map_commit_base_error(spec, error))?;
+    crate::command::load_object::<Tree>(&tree_id).map_err(|error| {
+        CliError::from(DiffError::ObjectLoad {
+            kind: "tree",
+            object_id: tree_id.to_string(),
+            detail: error.to_string(),
+        })
+        .with_exit_code(128)
+    })?;
+    Ok(tree_id)
 }
 
 fn tree_mode_value(mode: git_internal::internal::object::tree::TreeItemMode) -> u32 {
@@ -735,8 +771,15 @@ fn collect_tree_entries(
     out: &mut std::collections::BTreeMap<String, (u32, git_internal::hash::ObjectHash)>,
 ) -> CliResult<()> {
     use git_internal::internal::object::tree::{Tree, TreeItemMode};
-    let tree = crate::command::load_object::<Tree>(&tree_id)
-        .map_err(|error| CliError::fatal(format!("failed to load tree: {error}")))?;
+
+    use crate::command::diff::DiffError;
+    let tree = crate::command::load_object::<Tree>(&tree_id).map_err(|error| {
+        CliError::from(DiffError::ObjectLoad {
+            kind: "tree",
+            object_id: tree_id.to_string(),
+            detail: error.to_string(),
+        })
+    })?;
     for item in &tree.tree_items {
         let path = format!("{prefix}{}", item.name);
         let mode = tree_mode_value(item.mode);
@@ -937,10 +980,12 @@ async fn execute_tree_raw(
     args: DiffTreeArgs,
     tree_a: String,
     recursive: bool,
-    _output: &OutputConfig,
+    output: &OutputConfig,
     header_format: Option<&DiffTreeHeaderFormat>,
 ) -> CliResult<()> {
     use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::command::diff::DiffError;
 
     let path_specs = if args.paths.is_empty() {
         None
@@ -955,13 +1000,33 @@ async fn execute_tree_raw(
             .map_err(|error| CliError::command_usage(format!("invalid pathspec: {error}")))?
     };
 
-    let (old_tree, new_tree, root_commit, header) = match &args.tree_b {
-        Some(tree_b) => (
-            Some(resolve_tree_id(&tree_a).await?),
-            Some(resolve_tree_id(tree_b).await?),
-            false,
-            None,
-        ),
+    enum RawSource {
+        TwoTrees {
+            old_tree: git_internal::hash::ObjectHash,
+            new_tree: git_internal::hash::ObjectHash,
+            old_spec: String,
+            new_spec: String,
+        },
+        SingleCommit {
+            old_tree: Option<git_internal::hash::ObjectHash>,
+            new_tree: git_internal::hash::ObjectHash,
+            old_ref: Option<String>,
+            new_ref: String,
+            empty_old: bool,
+            header: Option<String>,
+        },
+        Empty {
+            new_ref: String,
+        },
+    }
+
+    let source = match &args.tree_b {
+        Some(tree_b) => RawSource::TwoTrees {
+            old_tree: resolve_tree_id(&tree_a).await?,
+            new_tree: resolve_tree_id(tree_b).await?,
+            old_spec: tree_a.clone(),
+            new_spec: tree_b.clone(),
+        },
         None => {
             let commit = resolve_commit(&tree_a).await?;
             let header = if !args.no_commit_id && (!args.quiet || header_format.is_some()) {
@@ -972,34 +1037,140 @@ async fn execute_tree_raw(
             } else {
                 None
             };
-            let parent_tree = match commit.parent_commit_ids.first() {
-                Some(parent) => {
-                    let parent = crate::command::load_object::<
+            match commit.parent_commit_ids.as_slice() {
+                [] => {
+                    if !args.root {
+                        RawSource::Empty {
+                            new_ref: commit.id.to_string(),
+                        }
+                    } else {
+                        RawSource::SingleCommit {
+                            old_tree: None,
+                            new_tree: commit.tree_id,
+                            old_ref: None,
+                            new_ref: commit.id.to_string(),
+                            empty_old: true,
+                            header,
+                        }
+                    }
+                }
+                [parent] => {
+                    let parent_commit = crate::command::load_object::<
                         git_internal::internal::object::commit::Commit,
                     >(parent)
                     .map_err(|error| {
-                        CliError::fatal(format!("failed to load parent commit: {error}"))
+                        CliError::from(DiffError::ObjectLoad {
+                            kind: "commit",
+                            object_id: parent.to_string(),
+                            detail: error.to_string(),
+                        })
                     })?;
-                    Some(parent.tree_id)
+                    RawSource::SingleCommit {
+                        old_tree: Some(parent_commit.tree_id),
+                        new_tree: commit.tree_id,
+                        old_ref: Some(parent.to_string()),
+                        new_ref: commit.id.to_string(),
+                        empty_old: false,
+                        header,
+                    }
                 }
-                None => None,
-            };
-            (
-                parent_tree,
-                Some(commit.tree_id),
-                parent_tree.is_none(),
-                header,
-            )
+                _ => RawSource::Empty {
+                    new_ref: commit.id.to_string(),
+                },
+            }
         }
     };
 
-    // A root commit without `--root` shows no raw records; with `--root` it
-    // diffs against the empty tree.
-    let show_diff = !args.no_patch && (!root_commit || args.root);
-    let has_diff = !root_commit || args.root;
+    if output.is_json() {
+        return match source {
+            RawSource::Empty { new_ref } => emit_empty_diff_tree(new_ref, &args, output),
+            RawSource::TwoTrees {
+                old_spec, new_spec, ..
+            } => {
+                let mut argv = vec![
+                    "diff".to_string(),
+                    "--old".to_string(),
+                    old_spec,
+                    "--new".to_string(),
+                    new_spec,
+                ];
+                push_output_mode(
+                    &mut argv,
+                    PlumbingOutputMode {
+                        no_patch: args.no_patch,
+                        quiet: args.quiet,
+                        raw: true,
+                        ..Default::default()
+                    },
+                );
+                push_paths(&mut argv, &args.paths);
+                run_via_diff(
+                    argv,
+                    output,
+                    args.exit_code || args.quiet,
+                    false,
+                    args.quiet,
+                    args.find_renames.as_deref(),
+                )
+                .await
+            }
+            RawSource::SingleCommit {
+                old_ref,
+                new_ref,
+                empty_old,
+                ..
+            } => {
+                let mut argv = vec!["diff".to_string()];
+                if empty_old {
+                    argv.push("--old".to_string());
+                    argv.push(new_ref.clone());
+                    argv.push("--plumbing-empty-old".to_string());
+                } else if let Some(old_ref) = old_ref {
+                    argv.push("--old".to_string());
+                    argv.push(old_ref);
+                }
+                argv.push("--new".to_string());
+                argv.push(new_ref);
+                push_output_mode(
+                    &mut argv,
+                    PlumbingOutputMode {
+                        no_patch: args.no_patch,
+                        quiet: args.quiet,
+                        raw: true,
+                        ..Default::default()
+                    },
+                );
+                push_paths(&mut argv, &args.paths);
+                run_via_diff(
+                    argv,
+                    output,
+                    args.exit_code || args.quiet,
+                    false,
+                    args.quiet,
+                    args.find_renames.as_deref(),
+                )
+                .await
+            }
+        };
+    }
+
+    let (old_tree, new_tree, header) = match source {
+        RawSource::Empty { new_ref } => return emit_empty_diff_tree(new_ref, &args, output),
+        RawSource::TwoTrees {
+            old_tree, new_tree, ..
+        } => (Some(old_tree), Some(new_tree), None),
+        RawSource::SingleCommit {
+            old_tree,
+            new_tree,
+            header,
+            ..
+        } => (old_tree, Some(new_tree), header),
+    };
+
+    let show_diff = !args.no_patch;
     let mut body = String::new();
     let mut differences = false;
-    if has_diff {
+    {
         let mut old_entries: BTreeMap<String, (u32, git_internal::hash::ObjectHash)> =
             BTreeMap::new();
         let mut new_entries: BTreeMap<String, (u32, git_internal::hash::ObjectHash)> =
@@ -1060,25 +1231,43 @@ async fn execute_tree_raw(
         }
     }
 
-    // Git omits the commit header when the filtered diff has no records, but
-    // a root commit without `--root` keeps its legacy id header.
-    let show_header = header.is_some() && (differences || (root_commit && !args.root));
+    // Git omits the commit header whenever the filtered diff has no records.
+    let show_header = header.is_some() && differences;
     if args.quiet {
-        if show_header && let Some(header) = &header {
-            print!("{header}");
+        if header_format.is_some()
+            && show_header
+            && let Some(header) = &header
+        {
+            if let Some(path) = &args.output {
+                crate::command::diff::render::write_diff_output_file(path, header.as_bytes())?;
+            } else {
+                let mut pager = crate::utils::pager::Pager::with_config(output)?;
+                pager.write_str(header)?;
+                pager.finish()?;
+            }
         }
         if differences {
             return Err(CliError::silent_exit(1));
         }
         return Ok(());
     }
+
+    let mut rendered = String::new();
     if show_header && let Some(header) = header {
-        print!("{header}");
+        rendered.push_str(&header);
         if show_diff && header_format.is_some_and(diff_tree_header_blank_line) {
-            println!();
+            rendered.push('\n');
         }
     }
-    print!("{body}");
+    rendered.push_str(&body);
+
+    if let Some(path) = &args.output {
+        crate::command::diff::render::write_diff_output_file(path, rendered.as_bytes())?;
+    } else if !rendered.is_empty() {
+        let mut pager = crate::utils::pager::Pager::with_config(output)?;
+        pager.write_str(&rendered)?;
+        pager.finish()?;
+    }
     if args.exit_code && differences {
         return Err(CliError::silent_exit(1));
     }

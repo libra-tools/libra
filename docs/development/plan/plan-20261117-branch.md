@@ -924,7 +924,7 @@
 ### Task BR-34: 修复重命名时的 D/F ref 冲突检查、错误点名与源排除（#689）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 Wave-K `K1`：`crates/libra-core/src/internal/branch.rs::find_df_conflict_branch` 与 `src/command/branch.rs::rename_branch_impl` 在 SQLite 事务与 Redb 原子重命名路径均以 `exclude = Some(&old_name)` 执行层级 D/F 冲突检查，冲突时退出 128 并点名 `'refs/heads/<conflicting>' exists`，同时允许 `branch -m m m/m` 移动并移除 `refs/heads/m`；在 `tests/command/branch_test.rs` 新增 `ref_namespace_df_conflict_rename` 覆盖 AC1–AC6 并同步三份 `branch` 文档。验证：SQLite & Redb 双后端 `ref_namespace_df_conflict_rename` PASS、`libra-core internal::branch::tests::*` 9/9 PASS，`rustfmt +nightly --edition 2024 --check` 通过。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调者统一收口。）
 **Description:** 自 `BR-10` 拆出（G-09）。本卡只交付重命名轴：冲突时退出非零且 stderr 点名被碰撞的 ref，并且 `libra branch -m m m/m` 退出 0（源路径不把自己算成冲突）。本卡拆出 `BR-36`。本卡独立 `patch + 1`。
 **Out of scope:** 创建冲突（`BR-10`）；复制冲突（`BR-36`）。
 **Current evidence:**
@@ -932,20 +932,20 @@
 |---|---|
 | 冲突错误尚未稳定点名被碰撞的引用，源路径也未从冲突集排除 | `src/command/branch.rs:2274-2280` |
 **Acceptance criteria:**
-- [ ] 存在分支 `o/o` 与 `o/p` 时 `libra branch -m o/o o` 的退出码为 128（源 `o/o` 不计为冲突，`o/p` 仍冲突；pinned Git 实测 128）。
-- [ ] 上一条命令的 stderr 含 `'refs/heads/o/p' exists`（执行条件：以非零状态退出）。
-- [ ] 存在分支 `o` 与 `x` 时 `libra branch -m x o/p` 的退出码为 128。
-- [ ] 上一条命令的 stderr 含 `'refs/heads/o' exists`（执行条件：以非零状态退出）。
-- [ ] 存在分支 `m` 时 `libra branch -m m m/m` 后 `libra rev-parse m/m` 输出执行前 `m` 的提交 ID（源路径不把自己算成冲突；pinned Git 实测 exit 0）（执行条件：退出码 0）。
-- [ ] 上一条重命名后 `libra rev-parse --verify refs/heads/m` 以非零状态退出（旧名已移走）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 存在分支 `o/o` 与 `o/p` 时 `libra branch -m o/o o` 的退出码为 128（源 `o/o` 不计为冲突，`o/p` 仍冲突；pinned Git 实测 128）。
+- [x] 上一条命令的 stderr 含 `'refs/heads/o/p' exists`（执行条件：以非零状态退出）。
+- [x] 存在分支 `o` 与 `x` 时 `libra branch -m x o/p` 的退出码为 128。
+- [x] 上一条命令的 stderr 含 `'refs/heads/o' exists`（执行条件：以非零状态退出）。
+- [x] 存在分支 `m` 时 `libra branch -m m m/m` 后 `libra rev-parse m/m` 输出执行前 `m` 的提交 ID（源路径不把自己算成冲突；pinned Git 实测 exit 0）（执行条件：退出码 0）。
+- [x] 上一条重命名后 `libra rev-parse --verify refs/heads/m` 以非零状态退出（旧名已移走）。
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子；仓内 `branch` EN/zh-CN/dev 文档已完成，`COMPATIBILITY.md` 与网站页交协调者统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；仓库 A 建 `o/o`、`o/p`；仓库 B 建 `o`、`x`；仓库 C 建 `m`（记录其提交 ID）。
 - AC1–AC6 → `command::branch_test::ref_namespace_df_conflict_rename`：AC1、AC3 判据 `status.code() == Some(128)`；AC2、AC4 判据 stderr 含该片段；AC5 判据输出等于记录值；AC6 判据 `rev-parse --verify` 的退出码 ≠ 0。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::ref_namespace_df_conflict_rename)'`（卡特有用例，new；覆盖 AC1–AC6）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^internal::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::ref_namespace_df_conflict_rename)'`（SQLite & Redb 双后端 PASS；覆盖 AC1–AC6）
+- [x] `source .env.test && cargo nextest run -p libra-core --lib -E 'test(/^internal::branch::tests::/)'`（9/9 PASS；共享回归组，不计入 G-03 VER）
 **Full-suite trigger:** T-1: 修改共享 helper `src/internal/branch.rs`
 **Dependencies:** BR-10, DEP-BR-08, DEP-BR-11, DEP-BR-12, DEP-BR-14
 **Deliverables:** N/A

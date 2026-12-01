@@ -807,3 +807,70 @@ fn am_unborn_abort_refuses_when_branch_moved_before_delete() {
     let (_human, again_report) = parse_cli_error_stderr(&again.stderr);
     assert_eq!(again_report.error_code, "LBR-REPO-003");
 }
+
+/// I1041-06: `src/command/am.rs` routes production index publishing through `index_tx::publish`.
+#[test]
+fn am_routes_index_publish() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+
+    std::fs::write(p.join("script.sh"), "#!/bin/sh\necho hi\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "script.sh"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    // Apply a patch that changes file content AND executable mode so `am`
+    // exercises its own index mode-update publish site (`am.rs`).
+    let patch_path = p.join("mode.patch");
+    std::fs::write(
+        &patch_path,
+        concat!(
+            "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n",
+            "From: T <t@t>\n",
+            "Date: Mon, 1 Jan 2024 00:00:00 +0000\n",
+            "Subject: [PATCH] chmod script\n\n",
+            "---\n",
+            "diff --git a/script.sh b/script.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "--- a/script.sh\n",
+            "+++ b/script.sh\n",
+            "@@ -1,2 +1,2 @@\n",
+            " #!/bin/sh\n",
+            "-echo hi\n",
+            "+echo hello\n",
+        ),
+    )
+    .expect("write patch");
+
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        std::fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+    let before = read_epoch();
+
+    assert_cli_success(
+        &run_libra_command(&["am", patch_path.to_str().expect("utf8")], p),
+        "am mode.patch",
+    );
+    let after = read_epoch();
+    assert!(
+        after > before,
+        "am must bump index-tx epoch (before={before}, after={after})"
+    );
+}

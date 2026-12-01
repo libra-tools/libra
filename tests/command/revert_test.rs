@@ -2364,3 +2364,52 @@ fn revert_t3501_orphan_detach_leaves_no_state() {
         "AC8 no revert state"
     );
 }
+
+/// I1041-07: `src/command/revert.rs` routes production index publishing through `index_tx::publish`.
+#[test]
+fn revert_routes_index_publish() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+
+    std::fs::write(p.join("a.txt"), "a\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    std::fs::write(p.join("b.txt"), "b\n").expect("write b");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add b");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add b", "--no-verify"], p),
+        "commit b",
+    );
+
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        std::fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+    let before = read_epoch();
+
+    assert_cli_success(
+        &run_libra_command(&["revert", "--no-edit", "HEAD"], p),
+        "revert HEAD",
+    );
+    let after = read_epoch();
+    assert!(
+        after > before,
+        "revert must bump index-tx epoch (before={before}, after={after})"
+    );
+}

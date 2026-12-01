@@ -1190,12 +1190,13 @@ fn test_diff_tree_raw_and_patch_matrix() {
     );
     // The helper's initial commit contains only `tracked.txt`.
     assert!(root_text.contains("A\ttracked.txt"), "{root_text}");
-    // Without `--root`, a root commit prints only the id line.
+    // Without `--root`, a root commit produces empty output and exits 0 (matching Git, DTR-01 A12).
     let root_default = run_libra_command(&["diff-tree", &root], p);
-    assert_eq!(
-        out_str(&root_default).trim(),
-        root,
-        "root default is id only"
+    assert_cli_success(&root_default, "diff-tree <root>");
+    assert!(
+        out_str(&root_default).is_empty(),
+        "root default must be empty: {:?}",
+        out_str(&root_default)
     );
 }
 
@@ -1519,15 +1520,22 @@ fn diff_tree_format_delegated_and_quiet_interactions() {
         "base\n\n:000000 100644 0000000000000000000000000000000000000000 d00491fd7e5bb6fa28c517a0bb32b8b506539d4d A\ta.txt\n"
     );
 
-    // A root commit without `--root` keeps its legacy header, with no blank
-    // line and no records.
+    // A root commit without `--root` produces empty output (matching Git, DTR-01 A12).
     let root_header = run_libra_command(&["diff-tree", "--format=%s", &parent], p);
     assert_cli_success(&root_header, "root --format=%s");
-    assert_eq!(out_str(&root_header), "base\n");
+    assert!(
+        out_str(&root_header).is_empty(),
+        "root --format=%s must be empty: {:?}",
+        out_str(&root_header)
+    );
 
     let root_oneline = run_libra_command(&["diff-tree", "--format=oneline", &parent], p);
     assert_cli_success(&root_oneline, "root --format=oneline");
-    assert_eq!(out_str(&root_oneline), format!("{parent} base\n"));
+    assert!(
+        out_str(&root_oneline).is_empty(),
+        "root --format=oneline must be empty: {:?}",
+        out_str(&root_oneline)
+    );
 
     // Empty non-root commits suppress the formatted header, including `-s`.
     assert_cli_success(
@@ -3448,5 +3456,685 @@ fn dff05_failing_external_diff_does_not_break_composition() {
         out_str(&out),
         out_str(&expected),
         "stdout must equal full internal combined snapshot"
+    );
+}
+
+// =========================================================================
+// Issue #555 — DTR-01 (A01–A25, 13 named verification gates)
+// =========================================================================
+
+fn dtr01_repo_with_nested_commits() -> (TempDir, String, String, String) {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], p),
+        "user.email",
+    );
+
+    fs::create_dir_all(p.join("dir1/sub")).expect("mkdir dir1/sub");
+    fs::write(p.join("root.txt"), "root\n").expect("write root.txt");
+    fs::write(p.join("dir1/sub/x.txt"), "one\n").expect("write x.txt");
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = rev_parse(&repo, "HEAD");
+
+    fs::write(p.join("root.txt"), "root\nupdated\n").expect("update root.txt");
+    fs::write(p.join("dir1/sub/x.txt"), "one\ntwo\n").expect("update x.txt");
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "commit c2",
+    );
+    let c2 = rev_parse(&repo, "HEAD");
+
+    (repo, c1, c2, "root.txt".to_string())
+}
+
+fn dtr01_git_cmd(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git")
+}
+
+/// DTR-01 A01 & A02: single-commit raw stdout equals commit id + parent/commit raw body, exit 0.
+#[test]
+fn dtr01_single_commit_raw_includes_commit_id() {
+    let (repo, c1, c2, _) = dtr01_repo_with_nested_commits();
+    let p = repo.path();
+
+    let pair = run_libra_command(&["diff-tree", &c1, &c2], p);
+    assert_cli_success(&pair, "two-tree raw baseline");
+    let expected = format!("{c2}\n{}", out_str(&pair));
+
+    let single = run_libra_command(&["diff-tree", &c2], p);
+    assert_eq!(single.status.code(), Some(0), "A02 exit 0");
+    assert!(single.stderr.is_empty(), "unexpected stderr");
+    assert_eq!(out_str(&single), expected, "A01 full stdout snapshot");
+}
+
+/// DTR-01 A03 & A04: single-commit `-s` with differences keeps only the commit id, exit 0.
+#[test]
+fn dtr01_single_commit_s_keeps_only_commit_id() {
+    let (repo, _, c2, _) = dtr01_repo_with_nested_commits();
+    let p = repo.path();
+
+    let out = run_libra_command(&["diff-tree", "-s", &c2], p);
+    assert_eq!(out.status.code(), Some(0), "A04 exit 0");
+    assert!(out.stderr.is_empty(), "unexpected stderr");
+    assert_eq!(out_str(&out), format!("{c2}\n"), "A03 commit id only");
+}
+
+/// DTR-01 A05 & A06: single-commit `--quiet` and `--no-commit-id --quiet` have empty stdout and exit 1.
+#[test]
+fn dtr01_single_commit_quiet_is_silent_exits_one() {
+    let (repo, _, c2, _) = dtr01_repo_with_nested_commits();
+    let p = repo.path();
+
+    for args in [
+        vec!["diff-tree", "--quiet", &c2],
+        vec!["diff-tree", "--no-commit-id", "--quiet", &c2],
+        vec!["diff-tree", "-p", "--quiet", &c2],
+        vec!["--json", "diff-tree", "--quiet", &c2],
+        vec!["--machine", "diff-tree", "--quiet", &c2],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(out.status.code(), Some(1), "A06 exit 1 for {args:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "A05 stdout must be empty for {args:?}, got: {:?}",
+            out_str(&out)
+        );
+        assert!(out.stderr.is_empty(), "stderr empty for {args:?}");
+    }
+}
+
+/// DTR-01 A07 & A08: path-filtered single commit with no matching diffs emits empty stdout and exits 0.
+#[test]
+fn dtr01_path_filtered_single_commit_has_no_header_exits_zero() {
+    let (repo, _, c2, _) = dtr01_repo_with_nested_commits();
+    let p = repo.path();
+
+    for args in [
+        vec!["diff-tree", &c2, "--", "no-such-path.txt"],
+        vec!["diff-tree", "-p", &c2, "--", "no-such-path.txt"],
+        vec!["diff-tree", "-s", &c2, "--", "no-such-path.txt"],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(out.status.code(), Some(0), "A08 exit 0 for {args:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "A07 stdout must be empty for {args:?}, got: {:?}",
+            out_str(&out)
+        );
+        assert!(out.stderr.is_empty(), "stderr empty for {args:?}");
+    }
+}
+
+/// DTR-01 A09, A10, A11, A24: `--json` (pretty) and `--machine` (NDJSON) emit
+/// the existing `"diff"` envelope without text commit headers across raw, `-p`,
+/// `root`, and `-s`; `--output` writes exact text with empty stdout; structured
+/// modes combined with `--output` emit to stdout and ignore `--output`.
+#[test]
+fn dtr01_structured_and_output_single_commit_no_text_header() {
+    let (repo, _, c2, _) = dtr01_repo_with_nested_commits();
+    let p = repo.path();
+    let root = rev_parse(&repo, "HEAD~1");
+
+    // A09 (`--json`) & A10 (`--machine`) across raw, `-p`, root, and `-s`.
+    for (label, extra, expect_files_changed) in [
+        ("raw", vec!["diff-tree", c2.as_str()], true),
+        ("patch", vec!["diff-tree", "-p", c2.as_str()], true),
+        ("root", vec!["diff-tree", root.as_str()], false),
+        ("no-patch", vec!["diff-tree", "-s", c2.as_str()], true),
+    ] {
+        let mut json_args = vec!["--json"];
+        json_args.extend_from_slice(&extra);
+        let j_out = run_libra_command(&json_args, p);
+        assert_cli_success(&j_out, &format!("A09 --json {label}"));
+        let j_raw = out_str(&j_out);
+        assert!(
+            j_raw.starts_with("{\n") && j_raw.ends_with('\n'),
+            "A09 {label} must be Pretty JSON + newline: {j_raw:?}"
+        );
+        assert!(
+            !j_raw.starts_with(&c2) && !j_raw.starts_with(&root),
+            "A09 {label} must not contain text commit id header: {j_raw:?}"
+        );
+        let j_val: serde_json::Value = serde_json::from_str(&j_raw).expect("valid json");
+        assert_eq!(j_val["ok"], serde_json::json!(true), "A09 {label} ok");
+        assert_eq!(
+            j_val["command"],
+            serde_json::json!("diff"),
+            "A09 {label} cmd"
+        );
+        assert!(j_val["data"]["files"].is_array(), "A09 {label} data.files");
+        if expect_files_changed {
+            assert!(
+                j_val["data"]["files_changed"].as_u64().unwrap_or(0) > 0,
+                "A09 {label} files_changed > 0"
+            );
+        } else {
+            assert_eq!(
+                j_val["data"]["files_changed"],
+                serde_json::json!(0),
+                "A09 {label} root files_changed == 0"
+            );
+        }
+
+        let mut mach_args = vec!["--machine"];
+        mach_args.extend_from_slice(&extra);
+        let m_out = run_libra_command(&mach_args, p);
+        assert_cli_success(&m_out, &format!("A10 --machine {label}"));
+        let m_raw = out_str(&m_out);
+        assert!(
+            m_raw.ends_with('\n') && m_raw.lines().count() == 1,
+            "A10 {label} must be compact single-line NDJSON + newline: {m_raw:?}"
+        );
+        assert!(
+            !m_raw.starts_with(&c2) && !m_raw.starts_with(&root),
+            "A10 {label} must not contain text commit id header: {m_raw:?}"
+        );
+        let m_val: serde_json::Value =
+            serde_json::from_str(m_raw.trim_end()).expect("valid ndjson");
+        assert_eq!(m_val["ok"], serde_json::json!(true), "A10 {label} ok");
+        assert_eq!(
+            m_val["command"],
+            serde_json::json!("diff"),
+            "A10 {label} cmd"
+        );
+        assert_eq!(
+            m_val, j_val,
+            "A10 {label} machine data must match json data"
+        );
+    }
+
+    // A11: `--output <path>` on raw and delegated `-p` writes exact text and leaves stdout empty.
+    let raw_baseline = run_libra_command(&["diff-tree", &c2], p);
+    assert_cli_success(&raw_baseline, "raw baseline");
+    let raw_file = p.join("dtr01-raw.out");
+    let raw_to_file = run_libra_command(
+        &[
+            "diff-tree",
+            "--output",
+            raw_file.to_str().expect("utf8"),
+            &c2,
+        ],
+        p,
+    );
+    assert_eq!(
+        raw_to_file.status.code(),
+        Some(0),
+        "A11 raw --output exit 0"
+    );
+    assert!(
+        raw_to_file.stdout.is_empty(),
+        "A11 raw --output stdout empty"
+    );
+    assert_eq!(
+        fs::read_to_string(&raw_file).expect("read raw file"),
+        out_str(&raw_baseline),
+        "A11 raw --output exact bytes"
+    );
+
+    let patch_baseline = run_libra_command(&["diff-tree", "-p", &c2], p);
+    assert_cli_success(&patch_baseline, "patch baseline");
+    let patch_file = p.join("dtr01-patch.out");
+    let patch_to_file = run_libra_command(
+        &[
+            "diff-tree",
+            "-p",
+            "--output",
+            patch_file.to_str().expect("utf8"),
+            &c2,
+        ],
+        p,
+    );
+    assert_eq!(
+        patch_to_file.status.code(),
+        Some(0),
+        "A11 patch --output exit 0"
+    );
+    assert!(
+        patch_to_file.stdout.is_empty(),
+        "A11 patch --output stdout empty"
+    );
+    assert_eq!(
+        fs::read_to_string(&patch_file).expect("read patch file"),
+        out_str(&patch_baseline),
+        "A11 patch --output exact bytes"
+    );
+
+    // A24: `--json` and `--machine` with `--output <path>` emit envelope to stdout and do not create file.
+    for (flag, mode_args) in [
+        ("--json", vec!["diff-tree", "--output"]),
+        ("--machine", vec!["diff-tree", "--output"]),
+        ("--json", vec!["diff-tree", "-p", "--output"]),
+        ("--machine", vec!["diff-tree", "-p", "--output"]),
+    ] {
+        let ignored = p.join(format!(
+            "ignored-{}-{}.out",
+            flag.trim_start_matches('-'),
+            mode_args.len()
+        ));
+        let mut args = vec![flag];
+        args.extend_from_slice(&mode_args);
+        args.push(ignored.to_str().expect("utf8"));
+        args.push(c2.as_str());
+        let out = run_libra_command(&args, p);
+        assert_eq!(out.status.code(), Some(0), "A24 exit 0 for {args:?}");
+        assert!(
+            !ignored.exists(),
+            "A24 --output must not be created under {flag}: {ignored:?}"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(out_str(&out).trim()).expect("A24 valid json");
+        assert_eq!(
+            parsed["command"],
+            serde_json::json!("diff"),
+            "A24 diff envelope"
+        );
+    }
+}
+
+/// DTR-01 A12 & A13: root commit without `--root` outputs empty stdout and exits 0, matching Git.
+#[test]
+fn dtr06_root_commit_defaults_to_empty_exits_zero_matches_git() {
+    let libra_repo = tempfile::tempdir().expect("libra");
+    let git_repo = tempfile::tempdir().expect("git");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    assert_cli_success(&run_libra_command(&["init", "."], lp), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], lp),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], lp),
+        "email",
+    );
+    fs::write(lp.join("a.txt"), "hello\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], lp),
+        "commit",
+    );
+
+    assert!(
+        dtr01_git_cmd(gp, &["init", "-q", "-b", "main", "."])
+            .status
+            .success()
+    );
+    assert!(
+        dtr01_git_cmd(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        dtr01_git_cmd(gp, &["config", "user.email", "t@t"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("a.txt"), "hello\n").expect("write");
+    assert!(dtr01_git_cmd(gp, &["add", "a.txt"]).status.success());
+    assert!(
+        dtr01_git_cmd(gp, &["commit", "-q", "-m", "root"])
+            .status
+            .success()
+    );
+
+    for extra in [&["diff-tree", "HEAD"][..], &["diff-tree", "-p", "HEAD"][..]] {
+        let g = dtr01_git_cmd(gp, extra);
+        let l = run_libra_command(extra, lp);
+        assert_eq!(g.status.code(), Some(0), "git root exit 0");
+        assert_eq!(l.status.code(), Some(0), "A13 libra root exit 0");
+        assert!(g.stdout.is_empty(), "git root stdout empty");
+        assert_eq!(
+            out_str(&l),
+            String::from_utf8_lossy(&g.stdout),
+            "A12 root default must match Git empty output for {extra:?}"
+        );
+    }
+}
+
+/// DTR-01 A14: `--root` preserves raw (`-r --root`) and delegated patch (`--root -p`) creation diffs.
+#[test]
+fn dtr01_root_flag_preserves_raw_and_patch_output() {
+    let (repo, c1, _, _) = dtr01_repo_with_nested_commits();
+    let p = repo.path();
+
+    let raw = run_libra_command(&["diff-tree", "-r", "--root", &c1], p);
+    assert_cli_success(&raw, "A14 -r --root");
+    let raw_text = out_str(&raw);
+    assert!(raw_text.starts_with(&format!("{c1}\n")), "{raw_text}");
+    assert!(raw_text.contains("A\troot.txt"), "{raw_text}");
+    assert!(raw_text.contains("A\tdir1/sub/x.txt"), "{raw_text}");
+
+    let patch = run_libra_command(&["diff-tree", "--root", "-p", &c1], p);
+    assert_cli_success(&patch, "A14 --root -p");
+    let patch_text = out_str(&patch);
+    assert!(patch_text.starts_with(&format!("{c1}\n")), "{patch_text}");
+    assert!(
+        patch_text.contains("diff --git a/root.txt b/root.txt"),
+        "{patch_text}"
+    );
+    assert!(
+        patch_text.contains("--- /dev/null\n+++ b/root.txt\n"),
+        "{patch_text}"
+    );
+    assert!(patch_text.contains("+root\n"), "{patch_text}");
+    assert!(
+        patch_text.contains("diff --git a/dir1/sub/x.txt b/dir1/sub/x.txt"),
+        "{patch_text}"
+    );
+}
+
+/// DTR-01 A15 & A16: merge commit without parent selection outputs empty stdout and exits 0, matching Git.
+#[test]
+fn dtr06_merge_commit_defaults_to_empty_exits_zero_matches_git() {
+    let libra_repo = tempfile::tempdir().expect("libra");
+    let git_repo = tempfile::tempdir().expect("git");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // Seed Libra repo with a clean merge commit.
+    assert_cli_success(&run_libra_command(&["init", "."], lp), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], lp),
+        "n",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], lp),
+        "e",
+    );
+    fs::write(lp.join("base.txt"), "base\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], lp), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+        "base",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "-c", "side"], lp), "side");
+    fs::write(lp.join("side.txt"), "side\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "side.txt"], lp), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], lp),
+        "side commit",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], lp), "main");
+    fs::write(lp.join("main.txt"), "main\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "main.txt"], lp), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], lp),
+        "main commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["merge", "side", "-m", "merge side"], lp),
+        "merge side",
+    );
+
+    // Seed matching Git repo.
+    assert!(
+        dtr01_git_cmd(gp, &["init", "-q", "-b", "main", "."])
+            .status
+            .success()
+    );
+    assert!(
+        dtr01_git_cmd(gp, &["config", "user.name", "T"])
+            .status
+            .success()
+    );
+    assert!(
+        dtr01_git_cmd(gp, &["config", "user.email", "t@t"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("base.txt"), "base\n").expect("write");
+    assert!(dtr01_git_cmd(gp, &["add", "base.txt"]).status.success());
+    assert!(
+        dtr01_git_cmd(gp, &["commit", "-q", "-m", "base"])
+            .status
+            .success()
+    );
+    assert!(
+        dtr01_git_cmd(gp, &["checkout", "-q", "-b", "side"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("side.txt"), "side\n").expect("write");
+    assert!(dtr01_git_cmd(gp, &["add", "side.txt"]).status.success());
+    assert!(
+        dtr01_git_cmd(gp, &["commit", "-q", "-m", "side"])
+            .status
+            .success()
+    );
+    assert!(
+        dtr01_git_cmd(gp, &["checkout", "-q", "main"])
+            .status
+            .success()
+    );
+    fs::write(gp.join("main.txt"), "main\n").expect("write");
+    assert!(dtr01_git_cmd(gp, &["add", "main.txt"]).status.success());
+    assert!(
+        dtr01_git_cmd(gp, &["commit", "-q", "-m", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        dtr01_git_cmd(gp, &["merge", "-q", "--no-ff", "side", "-m", "merge side"])
+            .status
+            .success()
+    );
+
+    for extra in [&["diff-tree", "HEAD"][..], &["diff-tree", "-p", "HEAD"][..]] {
+        let g = dtr01_git_cmd(gp, extra);
+        let l = run_libra_command(extra, lp);
+        assert_eq!(g.status.code(), Some(0), "git merge exit 0");
+        assert_eq!(l.status.code(), Some(0), "A16 libra merge exit 0");
+        assert!(g.stdout.is_empty(), "git merge stdout empty");
+        assert_eq!(
+            out_str(&l),
+            String::from_utf8_lossy(&g.stdout),
+            "A15 merge default must match Git empty output for {extra:?}"
+        );
+    }
+}
+
+/// DTR-01 A17 & A18: empty commit emits empty stdout and exits 0.
+#[test]
+fn dtr06_empty_commit_has_no_header_exits_zero() {
+    let (repo, _, _, _) = dtr01_repo_with_nested_commits();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--allow-empty", "-m", "empty", "--no-verify"],
+            p,
+        ),
+        "empty commit",
+    );
+
+    for args in [
+        vec!["diff-tree", "HEAD"],
+        vec!["diff-tree", "-p", "HEAD"],
+        vec!["diff-tree", "-s", "HEAD"],
+        vec!["diff-tree", "--quiet", "HEAD"],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(out.status.code(), Some(0), "A18 exit 0 for {args:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "A17 empty commit stdout must be empty for {args:?}, got: {:?}",
+            out_str(&out)
+        );
+    }
+}
+
+/// DTR-01 A19 & A20: invalid revision returns `LBR-CLI-003` and exits 128 on raw
+/// and delegated paths (human, `--json`, `--machine`), with empty human stdout.
+#[test]
+fn dtr06_invalid_revision_fails_with_cli_003_exit_128() {
+    let (repo, _, _, _) = dtr01_repo_with_nested_commits();
+    let p = repo.path();
+
+    for base in [
+        vec!["diff-tree", "no-such-revision-xyz"],
+        vec!["diff-tree", "-p", "no-such-revision-xyz"],
+    ] {
+        // Human
+        let h = run_libra_command(&base, p);
+        assert_eq!(
+            h.status.code(),
+            Some(128),
+            "A20 human exit 128 for {base:?}"
+        );
+        assert!(h.stdout.is_empty(), "A20 human stdout empty for {base:?}");
+        let h_err = String::from_utf8_lossy(&h.stderr);
+        assert!(
+            h_err.contains("LBR-CLI-003"),
+            "A19 human stderr must contain LBR-CLI-003: {h_err}"
+        );
+
+        // JSON & machine
+        for mode in ["--json", "--machine"] {
+            let mut args = vec![mode];
+            args.extend_from_slice(&base);
+            let out = run_libra_command(&args, p);
+            assert_eq!(out.status.code(), Some(128), "A20 {mode} exit 128");
+            let err_text = String::from_utf8_lossy(&out.stderr);
+            let parsed: serde_json::Value =
+                serde_json::from_str(err_text.trim()).expect("structured error json");
+            assert_eq!(
+                parsed["error_code"],
+                serde_json::json!("LBR-CLI-003"),
+                "A19 {mode} error_code must be LBR-CLI-003: {err_text}"
+            );
+        }
+    }
+}
+
+/// DTR-01 A21 & A22: missing/corrupt object fails closed with `LBR-REPO-002` and
+/// exit 128 on raw and delegated paths (human, `--json`, `--machine`).
+#[test]
+fn dtr06_missing_object_fails_closed_with_repo_002_exit_128() {
+    let (repo, c1, c2, _) = dtr01_repo_with_nested_commits();
+    let p = repo.path();
+
+    // Remove the loose commit object for `c1` (the parent of `c2`) so loading
+    // `c2`'s parent fails on both raw and delegated paths.
+    let obj_path = p.join(".libra/objects").join(&c1[..2]).join(&c1[2..]);
+    assert!(obj_path.exists(), "expected loose object at {obj_path:?}");
+    fs::remove_file(&obj_path).expect("remove loose commit object");
+
+    for base in [vec!["diff-tree", &c2], vec!["diff-tree", "-p", &c2]] {
+        // Human
+        let h = run_libra_command(&base, p);
+        assert_eq!(
+            h.status.code(),
+            Some(128),
+            "A22 human exit 128 for {base:?}"
+        );
+        assert!(h.stdout.is_empty(), "A22 human stdout empty for {base:?}");
+        let h_err = String::from_utf8_lossy(&h.stderr);
+        assert!(
+            h_err.contains("LBR-REPO-002"),
+            "A21 human stderr must contain LBR-REPO-002: {h_err}"
+        );
+
+        // JSON & machine
+        for mode in ["--json", "--machine"] {
+            let mut args = vec![mode];
+            args.extend_from_slice(&base);
+            let out = run_libra_command(&args, p);
+            assert_eq!(out.status.code(), Some(128), "A22 {mode} exit 128");
+            let err_text = String::from_utf8_lossy(&out.stderr);
+            let parsed: serde_json::Value =
+                serde_json::from_str(err_text.trim()).expect("structured error json");
+            assert_eq!(
+                parsed["error_code"],
+                serde_json::json!("LBR-REPO-002"),
+                "A21 {mode} error_code must be LBR-REPO-002: {err_text}"
+            );
+        }
+    }
+}
+
+/// DTR-01 A23: non-recursive default raw, `-r` recursive raw, and `-r -t`
+/// tree-entry raw semantics remain intact after `OutputConfig` migration.
+#[test]
+fn dtr01_raw_recursion_and_tree_entries_preserved() {
+    let (repo, c1, c2, _) = dtr01_repo_with_nested_commits();
+    let p = repo.path();
+
+    let default_raw = run_libra_command(&["diff-tree", &c1, &c2], p);
+    assert_cli_success(&default_raw, "A23 default raw");
+    let d_text = out_str(&default_raw);
+    assert!(
+        d_text.contains(":040000 040000 ") && d_text.contains("M\tdir1\n"),
+        "{d_text}"
+    );
+    assert!(
+        !d_text.contains("dir1/sub/x.txt"),
+        "non-recursive default: {d_text}"
+    );
+
+    let rec_raw = run_libra_command(&["diff-tree", "-r", &c1, &c2], p);
+    assert_cli_success(&rec_raw, "A23 -r raw");
+    let r_text = out_str(&rec_raw);
+    assert!(r_text.contains("M\tdir1/sub/x.txt\n"), "{r_text}");
+    assert!(
+        !r_text.contains(":040000"),
+        "-r omits tree entries: {r_text}"
+    );
+
+    let tree_raw = run_libra_command(&["diff-tree", "-r", "-t", &c1, &c2], p);
+    assert_cli_success(&tree_raw, "A23 -r -t raw");
+    let t_text = out_str(&tree_raw);
+    assert!(t_text.contains("M\tdir1\n"), "{t_text}");
+    assert!(t_text.contains("M\tdir1/sub\n"), "{t_text}");
+    assert!(t_text.contains("M\tdir1/sub/x.txt\n"), "{t_text}");
+}
+
+/// DTR-01 A25: unwritable `--output` path fails closed with `LBR-IO-002`,
+/// exit 128, empty human stdout, and no partial file on both raw and delegated paths.
+#[test]
+fn dtr01_output_write_failure_fails_closed_exit_128() {
+    let (repo, _, c2, _) = dtr01_repo_with_nested_commits();
+    let p = repo.path();
+
+    let missing_parent_target = p.join("nonexistent-dir-dtr01/out.diff");
+    let dir_target = p.join("dir1");
+
+    for (path, extra) in [
+        (&missing_parent_target, vec!["diff-tree", "--output"]),
+        (&missing_parent_target, vec!["diff-tree", "-p", "--output"]),
+        (&dir_target, vec!["diff-tree", "--output"]),
+        (&dir_target, vec!["diff-tree", "-p", "--output"]),
+    ] {
+        let mut args = extra.clone();
+        args.push(path.to_str().expect("utf8"));
+        args.push(c2.as_str());
+        let out = run_libra_command(&args, p);
+        assert_eq!(out.status.code(), Some(128), "A25 exit 128 for {args:?}");
+        assert!(out.stdout.is_empty(), "A25 stdout empty for {args:?}");
+        let err_text = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err_text.contains("LBR-IO-002"),
+            "A25 stderr must contain LBR-IO-002 for {args:?}: {err_text}"
+        );
+    }
+    assert!(
+        !missing_parent_target.exists(),
+        "A25 must not leave partial output file"
     );
 }

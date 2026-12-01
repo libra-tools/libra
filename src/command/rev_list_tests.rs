@@ -9,7 +9,8 @@ use git_internal::{
 
 use super::{
     ParentCountFilter, RevListArgs, commit_matches_message, commit_matches_parent_count,
-    parent_count_filter, rev_list_message_filter, sort_rev_list_commits,
+    parent_count_filter, parse_rev_list_count, resolve_rev_list_counts, rev_list_message_filter,
+    sort_rev_list_commits,
 };
 
 fn test_signature(timestamp: usize) -> Signature {
@@ -66,8 +67,8 @@ fn test_rev_list_args_default() {
     assert!(!args.cherry_mark);
     assert!(!args.cherry);
     assert!(!args.children);
-    assert_eq!(args.min_parents, None);
-    assert_eq!(args.max_parents, None);
+    assert!(args.min_parents.is_empty());
+    assert!(args.max_parents.is_empty());
 }
 
 #[test]
@@ -88,8 +89,9 @@ fn test_rev_list_args_parse_count_controls() {
     let args =
         RevListArgs::try_parse_from(["rev-list", "-n", "2", "--skip", "1", "--count", "HEAD"])
             .unwrap();
-    assert_eq!(args.max_count, Some(2));
-    assert_eq!(args.skip, 1);
+    let counts = resolve_rev_list_counts(&args).unwrap();
+    assert_eq!(counts.max_count, Some(2));
+    assert_eq!(counts.skip, 1);
     assert!(args.count);
     assert_eq!(args.specs, vec!["HEAD"]);
 }
@@ -155,8 +157,9 @@ fn test_rev_list_args_parse_parent_count_filters() {
     .unwrap();
     assert!(args.merges);
     assert!(args.no_merges);
-    assert_eq!(args.min_parents, Some(1));
-    assert_eq!(args.max_parents, Some(2));
+    let counts = resolve_rev_list_counts(&args).unwrap();
+    assert_eq!(counts.min_parents, Some(1));
+    assert_eq!(counts.max_parents, Some(2));
     assert_eq!(args.specs, vec!["HEAD"]);
 }
 
@@ -182,13 +185,13 @@ fn test_rev_list_args_parse_parent_count_reset_filters() {
 fn test_parent_count_filter_combines_aliases_and_explicit_bounds() {
     let merges = RevListArgs::try_parse_from(["rev-list", "--merges"]).unwrap();
     assert_eq!(
-        parent_count_filter(&merges),
+        parent_count_filter(&merges, &resolve_rev_list_counts(&merges).unwrap()),
         ParentCountFilter { min: 2, max: None }
     );
 
     let no_merges = RevListArgs::try_parse_from(["rev-list", "--no-merges"]).unwrap();
     assert_eq!(
-        parent_count_filter(&no_merges),
+        parent_count_filter(&no_merges, &resolve_rev_list_counts(&no_merges).unwrap()),
         ParentCountFilter {
             min: 0,
             max: Some(1)
@@ -198,7 +201,10 @@ fn test_parent_count_filter_combines_aliases_and_explicit_bounds() {
     let empty_intersection =
         RevListArgs::try_parse_from(["rev-list", "--merges", "--no-merges"]).unwrap();
     assert_eq!(
-        parent_count_filter(&empty_intersection),
+        parent_count_filter(
+            &empty_intersection,
+            &resolve_rev_list_counts(&empty_intersection).unwrap()
+        ),
         ParentCountFilter {
             min: 2,
             max: Some(1)
@@ -208,14 +214,14 @@ fn test_parent_count_filter_combines_aliases_and_explicit_bounds() {
     let reset_min =
         RevListArgs::try_parse_from(["rev-list", "--merges", "--no-min-parents"]).unwrap();
     assert_eq!(
-        parent_count_filter(&reset_min),
+        parent_count_filter(&reset_min, &resolve_rev_list_counts(&reset_min).unwrap()),
         ParentCountFilter { min: 0, max: None }
     );
 
     let reset_max =
         RevListArgs::try_parse_from(["rev-list", "--no-merges", "--no-max-parents"]).unwrap();
     assert_eq!(
-        parent_count_filter(&reset_max),
+        parent_count_filter(&reset_max, &resolve_rev_list_counts(&reset_max).unwrap()),
         ParentCountFilter { min: 0, max: None }
     );
 }
@@ -280,4 +286,25 @@ fn test_sort_rev_list_commits_orders_newest_first() {
 
     assert_eq!(commits[0].id, new);
     assert_eq!(commits[1].id, old);
+}
+
+#[test]
+fn rl01_parse_count_leading_space() {
+    assert_eq!(parse_rev_list_count(" \t7").unwrap(), 7);
+}
+
+#[test]
+fn rl01_parse_count_sign() {
+    assert_eq!(parse_rev_list_count("+3").unwrap(), 3);
+}
+
+#[test]
+fn rl01_parse_count_trailing() {
+    let err = parse_rev_list_count("7 ").unwrap_err();
+    assert_eq!(err.message(), "'7 ': not an integer");
+}
+
+#[test]
+fn rl01_parse_count_overflow() {
+    assert!(parse_rev_list_count("2147483648").is_err());
 }

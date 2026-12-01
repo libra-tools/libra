@@ -8,7 +8,7 @@ rename defaults.
 
 ```
 libra diff-tree [-r] [-t] [-p] [--stat] [-M[<n>] | --find-renames[=<n>]] [-s] [--raw]
-                [--name-only] [--name-status] [--exit-code] [--quiet] [-c]
+                [--name-only] [--name-status] [--exit-code] [--quiet] [-c] [--output=<file>]
                 [--root] [--no-commit-id] [--format=<fmt> | --pretty=<fmt>] <tree-a> [<tree-b>] [-- <path>...]
 ```
 
@@ -33,8 +33,7 @@ prints `<full-commit-id> <subject>`; a bare template containing `%` (for example
 body; `format:<literal>` renders the literal text with no extra blank line. Only
 `oneline` is accepted as a named preset. An unknown bare preset such as `unknown`
 is rejected with `LBR-CLI-002` and exit 129 (Git exits 128 for the same input). `--root` shows an
-initial commit as a creation diff against the empty tree; without it a root
-commit prints only its header (the id line, or the rendered `--format` header). `-t` includes tree entries while recursing.
+initial commit as a creation diff against the empty tree (in both raw and `-p`/name modes); without `--root`, a root commit produces empty output and exits 0 (matching Git). Merge commits without parent selection likewise produce empty output and exit 0 (matching Git). `-t` includes tree entries while recursing.
 
 Raw records use full object ids (40-hex SHA-1 or 64-hex SHA-256) and `000000`
 modes / zero ids for the missing side. Pass `-p` for a patch (which implies
@@ -58,12 +57,13 @@ recursion).
 | `--name-status` | Print path names with status letters. | `libra diff-tree --name-status a b` |
 | `--exit-code` | Exit 1 when there are differences instead of the default 0. | `libra diff-tree --exit-code a b` |
 | `--quiet` | Print nothing and exit 1 when there are differences; an explicit `--format` header is still printed. | `libra diff-tree --quiet a b` |
-| `-s`, `--no-patch` | Suppress the diff body entirely. | `libra diff-tree -s a b` |
-| `-c`, `--cc` | Combined-diff spelling; accepted (unmerged/combined rendering is a documented narrowing). | `libra diff-tree -c a b` |
+| `-s`, `--no-patch` | Suppress the diff body entirely (retains the commit id header in single-commit form when there are differences). | `libra diff-tree -s HEAD` |
+| `-c`, `--cc` | Accepted spelling; combined merge rendering is intentionally unsupported (see DEFER-DTR-01). | `libra diff-tree -c a b` |
+| `--output=<file>` | Write human-readable diff output to `<file>` instead of stdout (ignored under `--json`/`--machine`; fails closed with `LBR-IO-002` / exit 128 on write error). | `libra diff-tree --output out.diff HEAD` |
 | `-- <path>...` | Limit the diff to paths. | `libra diff-tree a b -- src/` |
-| `--json` / `--machine` | Structured diff output (same envelope as `diff`). | `libra --json diff-tree a b` |
+| `--json` / `--machine` | Structured diff output using the shared `"diff"` command envelope (pretty JSON / single-line NDJSON; no text commit id header). | `libra --json diff-tree a b` |
 
-The remaining porcelain flag surface (`--stdin`, `-m`, `--cc` combined rendering) is not exposed.
+Intentionally unsupported (DEFER-DTR-01, owner: coordinator; revisit when full multi-parent combined-diff and plumbing stdin pipelines are scheduled): `--combined-all-paths`, `-c --raw` (including `-z` and special filenames), full combined (`-c`/`--cc`) merge rendering, `--stdin`, and `-m`.
 
 ## Exit codes
 
@@ -71,8 +71,8 @@ The remaining porcelain flag surface (`--stdin`, `-m`, `--cc` combined rendering
 |------|---------|
 | `0` | No differences, or differences without `--exit-code`/`--quiet`. |
 | `1` | There are differences and `--exit-code`/`--quiet` was given. |
-| `128` | Not inside a repository. |
-| `129` | Invalid arguments (`LBR-CLI-002`) or an unresolved revision (`LBR-CLI-003`). |
+| `128` | Not inside a repository (`LBR-REPO-001`), unresolved revision (`LBR-CLI-003`), missing/corrupt object (`LBR-REPO-002`), or output write failure (`LBR-IO-002`). |
+| `129` | Invalid arguments or unsupported format preset (`LBR-CLI-002`). |
 
 ## Examples
 
@@ -101,14 +101,7 @@ libra diff-tree --name-only HEAD~1 HEAD
 | Recurse with `-r` | `libra diff-tree -r a b` | `git diff-tree -r a b` |
 | Patch form | `libra diff-tree -p a b` | `git diff-tree -p a b` |
 
-Deferred: `--stdin`, named presets other than `oneline`, `tformat:` terminator
-semantics, and combined (`-c`/`--cc`) rendering. Use `libra diff` for richer
-options.
-
-On the delegated `-p`/`--name-only`/`--name-status` path, a root commit still
-emits only its header: the shared diff engine has no empty-tree input. Use the
-raw form (`--format` without `-p`/`--name-only`/`--name-status`) for a root
-creation diff. The delegated path also prints an explicit `--format` header
-when the filtered diff is empty, while the raw form suppresses the header like
-Git — except a root commit without `--root`, which keeps its legacy header.
-Use the raw form when a script needs Git's no-diff silence.
+Intentionally unsupported / deferred: `--stdin`, `-m`, `--combined-all-paths`,
+`-c --raw` (including `-z` and special filenames), full combined (`-c`/`--cc`)
+merge rendering (DEFER-DTR-01), named presets other than `oneline`, and
+`tformat:` terminator semantics. Use `libra diff` for richer options.

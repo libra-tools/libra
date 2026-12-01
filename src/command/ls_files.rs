@@ -213,6 +213,11 @@ impl CachedStat {
     }
 }
 
+struct LsFilesResult {
+    entries: Vec<FileEntry>,
+    unmatch_error: Option<CliError>,
+}
+
 pub async fn execute(args: LsFilesArgs) -> CliResult<()> {
     let output = OutputConfig::default();
     // W1 §C.4.1.1: the sparse view is per-worktree — filter with THIS
@@ -220,7 +225,10 @@ pub async fn execute(args: LsFilesArgs) -> CliResult<()> {
     let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
     let view = crate::internal::sparse::SparseView::load(&scope).await;
     let result = run_ls_files(&args, &view, output.is_json())?;
-    render_output(&result, &args, &output)?;
+    render_output(&result.entries, &args, &output)?;
+    if let Some(err) = result.unmatch_error {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -228,7 +236,10 @@ pub async fn execute_safe(args: LsFilesArgs, output: &OutputConfig) -> CliResult
     let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
     let view = crate::internal::sparse::SparseView::load(&scope).await;
     let result = run_ls_files(&args, &view, output.is_json())?;
-    render_output(&result, &args, output)?;
+    render_output(&result.entries, &args, output)?;
+    if let Some(err) = result.unmatch_error {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -236,7 +247,7 @@ fn run_ls_files(
     _args: &LsFilesArgs,
     view: &crate::internal::sparse::SparseView,
     json: bool,
-) -> CliResult<Vec<FileEntry>> {
+) -> CliResult<LsFilesResult> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
     let workdir = util::working_dir();
     let current_dir = util::cur_dir();
@@ -463,12 +474,19 @@ fn run_ls_files(
     }
 
     entries = filter_entries_by_pathspec(entries, &pathspecs);
-    if _args.error_unmatch {
-        ensure_error_unmatch(&pathspecs, &entries)?;
-    }
-
     entries.sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));
-    Ok(entries)
+    // LF-01: keep matched entries so the caller renders them to stdout before
+    // returning the exit-1 unmatched-pathspec error, matching `git ls-files`.
+    let unmatch_error = if _args.error_unmatch {
+        ensure_error_unmatch(&pathspecs, &entries).err()
+    } else {
+        None
+    };
+
+    Ok(LsFilesResult {
+        entries,
+        unmatch_error,
+    })
 }
 
 /// Collect the explicit exclude patterns for `-x`/`-X` in Git's precedence order.
@@ -682,6 +700,9 @@ fn render_output(
             .write_all(if args.nul_terminate { b"\0" } else { b"\n" })
             .map_err(|source| stdout_write_error("write ls-files output", source))?;
     }
+    stdout
+        .flush()
+        .map_err(|source| stdout_write_error("flush ls-files output", source))?;
 
     Ok(())
 }

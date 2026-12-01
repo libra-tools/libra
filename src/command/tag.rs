@@ -131,7 +131,9 @@ pub struct TagArgs {
     pub no_merged: Option<String>,
 
     /// Sort tags by key (may be repeated; last key is primary). Supported:
-    /// refname, -refname, creatordate, -creatordate, objecttype, -objecttype.
+    /// refname, -refname, creatordate, -creatordate, objecttype, -objecttype,
+    /// version:refname, -version:refname, v:refname, -v:refname, version:tag,
+    /// -version:tag, v:tag, -v:tag.
     #[clap(
         long,
         value_name = "key",
@@ -391,6 +393,9 @@ pub struct TagListEntry {
     pub tag_type: String,
     #[serde(skip_serializing)]
     pub object_type: &'static str,
+    /// Annotated tag object's `tag` header value; empty for lightweight tags.
+    #[serde(skip_serializing)]
+    pub tag_header: String,
     pub message: Option<String>,
     #[serde(skip_serializing)]
     pub display_message: Option<String>,
@@ -573,6 +578,8 @@ enum TagSortField {
     Refname,
     Creatordate,
     Objecttype,
+    VersionRefname,
+    VersionTag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,6 +598,8 @@ fn parse_sort_key(key: &str) -> Result<ParsedSortKey, TagError> {
         "refname" => TagSortField::Refname,
         "creatordate" => TagSortField::Creatordate,
         "objecttype" => TagSortField::Objecttype,
+        "version:refname" | "v:refname" => TagSortField::VersionRefname,
+        "version:tag" | "v:tag" => TagSortField::VersionTag,
         other => return Err(TagError::InvalidSortKey(other.to_string())),
     };
     Ok(ParsedSortKey { field, reverse })
@@ -940,12 +949,12 @@ impl From<TagError> for CliError {
             TagError::InvalidSortKey(_) => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint(
-                    "supported sort keys: refname, -refname, creatordate, -creatordate, objecttype, -objecttype",
+                    "supported sort keys: refname, -refname, creatordate, -creatordate, objecttype, -objecttype, version:refname, -version:refname, v:refname, -v:refname, version:tag, -version:tag, v:tag, -v:tag",
                 ),
             TagError::InvalidSortConfig { .. } => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint(
-                    "fix the offending value with 'libra config tag.sort <key>' (refname, -refname, creatordate, -creatordate, objecttype, -objecttype)",
+                    "fix the offending value with 'libra config tag.sort <key>' (refname, -refname, creatordate, -creatordate, objecttype, -objecttype, version:refname, -version:refname, v:refname, -v:refname, version:tag, -version:tag, v:tag, -v:tag)",
                 ),
             TagError::SortConfigRead { .. } => {
                 CliError::fatal(message).with_stable_code(StableErrorCode::IoReadFailed)
@@ -1760,6 +1769,12 @@ fn sort_tags_by_keys(tags: &mut [TagListEntry], keys: &[ParsedSortKey], ignore_c
                     // fall back to hash ordering as a stable approximation (DEFER-TG-05).
                     a.hash.cmp(&b.hash)
                 }
+                TagSortField::VersionRefname => {
+                    crate::utils::versioncmp::git_versioncmp(&a.name, &b.name)
+                }
+                TagSortField::VersionTag => {
+                    crate::utils::versioncmp::git_versioncmp(&a.tag_header, &b.tag_header)
+                }
             };
             let ordered = if key.reverse {
                 primary.reverse()
@@ -2022,11 +2037,17 @@ fn tag_object_to_list_entry(
         ),
     };
 
+    let tag_header = match &object {
+        TagObject::Tag(tag_object) => tag_object.tag_name.clone(),
+        _ => String::new(),
+    };
+
     TagListEntry {
         name: tag_name,
         hash,
         tag_type,
         object_type,
+        tag_header,
         message,
         display_message,
     }

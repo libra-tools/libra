@@ -1478,13 +1478,42 @@ async fn test_init_reinit_compare_uses_sqlite_mode_ro() {
     }
 }
 
-/// IN-02 (M-REINIT R4): an unknown stored `core.objectformat` is a 128
-/// repo-corrupt failure, not silently sha1.
+/// IN-02 / IN-13 (M-REINIT R4): an unknown stored `core.objectformat` is a 128
+/// repo-corrupt (`LBR-REPO-002`) failure before any layout top-up or schema
+/// migration, never silently treated as sha1.
 #[tokio::test]
 async fn test_init_reinit_unknown_stored_format() {
+    fn snapshot_tree(root: &Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let mut entries: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                let is_dir = fs::symlink_metadata(&path).unwrap().is_dir();
+                out.push(rel);
+                if is_dir {
+                    stack.push(path);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     let root = tempdir().unwrap();
     let repo = root.path().join("repo");
     super::init_repo_via_cli(&repo);
+    // Remove a top-up target (`info/exclude`) so we can prove reinit does not
+    // silently fall back to sha1 and top up layout files.
+    let exclude_path = repo.join(".libra").join("info").join("exclude");
+    if exclude_path.exists() {
+        fs::remove_file(&exclude_path).unwrap();
+    }
     // Overwrite the stored format with an unknown value.
     let store = open_repo_config_store_read_write(&repo.join(".libra"))
         .await
@@ -1495,10 +1524,53 @@ async fn test_init_reinit_unknown_stored_format() {
         .unwrap();
     drop(store);
 
-    let out = run_libra_command(&["init", "--object-format=sha256"], &repo);
-    assert_eq!(out.status.code(), Some(128));
-    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
-    assert_eq!(report.error_code, "LBR-REPO-002");
+    let before_tree = snapshot_tree(&repo);
+    let db_path = repo.join(".libra").join("libra.db");
+    let before_db_bytes = db_path.exists().then(|| fs::read(&db_path).unwrap());
+
+    // On SQLite/Unix, make libra.db read-only (0444) to prove no schema
+    // migrations or write opens happen during inspection.
+    #[cfg(unix)]
+    let orig_db_mode = if db_path.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&db_path).unwrap().permissions().mode();
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
+        Some(mode)
+    } else {
+        None
+    };
+
+    let out_plain = run_libra_command(&["init", "repo"], root.path());
+    let out_sha256 = run_libra_command(&["init", "--object-format=sha256", "repo"], root.path());
+
+    #[cfg(unix)]
+    if let Some(mode) = orig_db_mode {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    for (label, out) in [("plain reinit", out_plain), ("sha256 reinit", out_sha256)] {
+        assert_eq!(out.status.code(), Some(128), "{label}: {out:?}");
+        let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-REPO-002", "{label}: {report:?}");
+    }
+
+    assert!(
+        !exclude_path.exists(),
+        "reinit with unknown stored core.objectformat must not perform sha1 top-up"
+    );
+    assert_eq!(
+        snapshot_tree(&repo),
+        before_tree,
+        "target directory snapshot must be identical before and after failed reinit"
+    );
+    if let Some(before_bytes) = before_db_bytes {
+        assert_eq!(
+            fs::read(&db_path).unwrap(),
+            before_bytes,
+            "SQLite libra.db bytes must be unchanged (no schema migrations)"
+        );
+    }
 }
 
 /// IN-03 (M-EXIST E1/E2/E6): a pre-existing FILE where storage is required

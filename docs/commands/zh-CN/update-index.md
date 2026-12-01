@@ -122,6 +122,9 @@ libra update-index --index-file=scratch.idx --force-remove -- file
 
 延后（未公开）：`--assume-unchanged`/`--no-assume-unchanged`、`--unresolve`、`--again` 等 Git 标志。
 
+与 Git 的已知差异：
+- 通过位置路径、`--stdin` 或 `--info-only` 重新暂存会清除 intent-to-add 位（与 Git 一致）；但 `--cacheinfo` 当前仍继承已有条目的扩展标志（`skip-worktree`、`intent-to-add`）并保留高阶段，而不像 Git 那样清除它们（延后项 `DEFER-UX-04`）。
+
 ### index v3 与降级说明
 
 对路径执行 `--skip-worktree` 后，index 以 Git 索引格式 v3 写出（上游 Git 自 2006 年起

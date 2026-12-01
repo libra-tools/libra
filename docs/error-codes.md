@@ -99,7 +99,7 @@ structured report is always present.
 | `129` | `LBR-CLI-002` | `cli` | Invalid or missing CLI arguments | missing required flag, conflicting flags, `init` targeting the per-user Libra home as repository storage; `update-ref` fatals exit `128` instead, and `branch --column` + `-v` / `branch -m` with no branch name (`fatal: branch name required`, `BR-08`) exit `128` — see the notes below the table |
 | `129` | `LBR-CLI-003` | `cli` | Invalid object, revision, pathspec, or move target | bad ref, invalid pathspec, outside-repo move target, `update-ref <newvalue>` naming an unresolvable revision or an object that is not a commit ; `update-ref` fatals exit `128` instead — see the note below the table |
 | `128` | `LBR-REPO-001` | `repo` | Not inside a Libra repository | running repo commands outside `.libra` |
-| `128` | `LBR-REPO-002` | `repo` | Repository metadata is corrupt or incompatible | missing DB, corrupted metadata, missing/corrupt nested HEAD tree in `status` (affected OID and `libra fsck`/object-restoration hint; no partial status), `init` non-directory storage path collision (`.libra` for non-bare; `objects`/`info`/`hooks` for bare — bare `libra.db` is a file by design; exit 128 before reinit banner/writes, `IN-03`) |
+| `128` | `LBR-REPO-002` | `repo` | Repository metadata is corrupt or incompatible | missing DB, corrupted metadata, missing/corrupt nested HEAD tree in `status` (affected OID and `libra fsck`/object-restoration hint; no partial status), `init` non-directory storage path collision (`.libra` for non-bare; `objects`/`info`/`hooks` for bare — bare `libra.db` is a file by design; exit 128 before reinit banner/writes, `IN-03`), `init` re-initialization on a repository with an unknown stored `core.objectformat` (read-only no-migration check before layout top-up; never falls back to `sha1`, `IN-13`) |
 | `128` | `LBR-REPO-003` | `repo` | Repository state blocks the operation | no commits yet, detached state mismatch, missing configured remote, re-initializing an existing repository with a different `--object-format` (`attempt to reinitialize repository with different hash`, `IN-02`) |
 | `128` | `LBR-WORKTREE-001` | `repo` | Pagination cursor is malformed, foreign, or expired | `libra worktree doctor --cursor <garbage>` |
 | `128` | `LBR-WORKTREE-002` | `repo` | A worktree/workspace scope is corrupt or unreadable, so the diagnosis would be incomplete | `libra worktree doctor` where a `workspace_record` row or the worktree registry cannot be read |
@@ -182,6 +182,16 @@ structured report is always present.
 > `Error-Code: LBR-CLI-002` and exits `128`; `libra update-ref refs/heads/x 1111111111111111111111111111111111111111`
 > prints `Error-Code: LBR-CLI-003` and exits `128`. Aligning the implementation with the table
 > would change an already-published exit-code contract, so the table records the exception instead.
+>
+> **reset pathspec-conflict exit-code exception** — `src/command/reset.rs` stamps the six Git
+> `die()` pathspec option-conflict diagnostics (`options '--pathspec-from-file' and '--patch'
+> cannot be used together`, `the option '--pathspec-file-nul' requires '--pathspec-from-file'`,
+> `'--pathspec-from-file' and pathspec arguments cannot be used together`, `Cannot do soft reset
+> with paths.`, `Cannot do hard reset with paths.`, `Cannot do <merge|keep> reset with paths.`),
+> alongside the existing `--no-auto-advance`/`--auto-advance` requires `--patch` check, with
+> `LBR-CLI-002` and exit code **128** via `CliError::with_exit_code(128)` (matching Git's `fatal:`
+> convention). Per the `with_exit_code` rule above, these remain **128** under
+> `LIBRA_FINE_EXIT_CODES=1` (`RS-10`).
 >
 > **cat-file D-type exit-code exception** — `cat-file` content/type errors that correspond to Git
 > `die()` (exit `128`) use `LBR-CLI-002` with exit code **128** (instead of `129` used for U-type

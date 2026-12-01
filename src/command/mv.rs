@@ -748,7 +748,7 @@ fn perform_moves(
 
     // After performing all moves, save the index if there were any moves.
     if moved_count > 0
-        && let Err(e) = index.save(path::index())
+        && let Err(e) = crate::utils::index_tx::publish(index, &path::index())
     {
         return Err(format!("fatal: failed to save index after mv: {e}"));
     }

@@ -821,8 +821,7 @@ async fn restore_to_orig_head(orig_head_str: &str) -> Result<(), RevertError> {
         Index::load(path::index()).map_err(|e| RevertError::IndexLoad(e.to_string()))?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut new_index);
     reset_workdir_safely(&current_index, &new_index)?;
-    new_index
-        .save(path::index())
+    crate::utils::index_tx::publish(&new_index, &path::index())
         .map_err(|e| RevertError::IndexSave(e.to_string()))?;
     update_head(orig_head_str).await
 }
@@ -1635,8 +1634,7 @@ async fn revert_single_commit(
         Index::load(path::index()).map_err(|e| RevertError::IndexLoad(e.to_string()))?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut new_index);
     reset_workdir_safely(&current_index, &new_index)?;
-    new_index
-        .save(path::index())
+    crate::utils::index_tx::publish(&new_index, &path::index())
         .map_err(|e| RevertError::IndexSave(e.to_string()))?;
 
     // Conflicts: the index/worktree now hold the partially-reverted tree with
@@ -1736,8 +1734,7 @@ async fn revert_root_commit(params: &RevertParams) -> Result<SingleRevertOutcome
     };
 
     reset_workdir_safely(&current_index, &new_index)?;
-    new_index
-        .save(path::index())
+    crate::utils::index_tx::publish(&new_index, &path::index())
         .map_err(|e| RevertError::IndexSave(e.to_string()))?;
 
     // Reverting the root commit clears the tree entirely; there is no parent to

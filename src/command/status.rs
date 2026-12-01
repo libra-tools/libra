@@ -423,6 +423,430 @@ pub struct StatusData {
 // Public entry points
 // ---------------------------------------------------------------------------
 
+/// Serialize concurrent API / MCP status collections against the shared
+/// repository connection.
+static API_STATUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Default MCP scan-path budget (`MC-33`).
+pub const MCP_STATUS_MAX_PATHS: usize = 100_000;
+
+/// Default MCP per-array output entry cap (`MC-33`).
+pub const MCP_STATUS_MAX_ENTRIES: usize = 1_000;
+
+/// Scan-time and output-time limits for [`collect_status_json_envelope_bounded`] (`MC-33`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusCollectionBudget {
+    /// Maximum total paths retained across worktree/index change vectors before
+    /// stopping discovery and marking `base_scan_complete = false` / `complete = false`.
+    pub max_paths: usize,
+    /// Maximum number of entries emitted per dynamic JSON array in `data`.
+    pub max_entries: usize,
+}
+
+impl Default for StatusCollectionBudget {
+    fn default() -> Self {
+        Self {
+            max_paths: MCP_STATUS_MAX_PATHS,
+            max_entries: MCP_STATUS_MAX_ENTRIES,
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+static LAST_BOUNDED_STATUS_RETAINED_PATHS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Debug-only counter recording the total retained paths observed by the most
+/// recent [`collect_status_json_envelope_bounded`] invocation (`MC-33` AC-2).
+#[cfg(debug_assertions)]
+pub fn last_bounded_status_retained_paths() -> usize {
+    LAST_BOUNDED_STATUS_RETAINED_PATHS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn effective_bounded_max_paths(configured: usize) -> usize {
+    #[cfg(debug_assertions)]
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV)
+        .ok()
+        .as_deref()
+        == Some("1")
+        && let Ok(raw) = std::env::var("LIBRA_MCP_TEST_STATUS_MAX_PATHS")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+    {
+        return parsed;
+    }
+    configured
+}
+
+fn bounded_json_path_string(path: &Path, quote_path: bool) -> String {
+    match path.to_str() {
+        Some(text) => text.to_string(),
+        None => {
+            let quoted = quote_pathname(path, quote_path);
+            quoted
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .map(str::to_string)
+                .unwrap_or(quoted)
+        }
+    }
+}
+
+/// Build the `data` JSON object for `libra status --json`, capping every
+/// dynamic array (all 16 top-level and nested arrays) to at most `max_entries`
+/// elements and emitting `omitted_count: { "<array_path>": n }` only when at
+/// least one array exceeded `max_entries` (`MC-33`).
+///
+/// When no array exceeds `max_entries`, the returned value omits `omitted_count`
+/// and matches [`build_status_json`] identically.
+pub(crate) fn build_status_json_bounded(
+    data: &StatusData,
+    args: &StatusArgs,
+    max_entries: usize,
+) -> serde_json::Value {
+    let total_renames = data.staged.renamed.len() + data.unstaged.renamed.len();
+    let merge_conflicts_len = data
+        .merge_state
+        .as_ref()
+        .map_or(0, |ms| ms.conflicted_paths.len());
+
+    let any_exceeds = data.staged.new.len() > max_entries
+        || data.staged.modified.len() > max_entries
+        || data.staged.deleted.len() > max_entries
+        || data.staged.renamed.len() > max_entries
+        || data.intent_to_add.len() > max_entries
+        || data.unstaged.modified.len() > max_entries
+        || data.unstaged.deleted.len() > max_entries
+        || data.unstaged.renamed.len() > max_entries
+        || data.unmerged.len() > max_entries
+        || data.unstaged.new.len() > max_entries
+        || data.ignored_files.len() > max_entries
+        || data.warnings.len() > max_entries
+        || total_renames > max_entries
+        || data.io_blocked.len() > max_entries
+        || merge_conflicts_len > max_entries;
+
+    if !any_exceeds {
+        return build_status_json(data, args);
+    }
+
+    let needs_root_convert = !data.sort_base.as_os_str().is_empty();
+    let to_root = |path: &Path| -> PathBuf {
+        if needs_root_convert {
+            with_dir_marker(path, util::to_workdir_path(path))
+        } else {
+            path.to_path_buf()
+        }
+    };
+    let quote = data.quote_path;
+
+    let mut omitted = serde_json::Map::new();
+    let mut record_omitted = |key: &str, total: usize| {
+        if let Some(dropped) = total.checked_sub(max_entries)
+            && dropped > 0
+        {
+            omitted.insert(key.to_string(), serde_json::json!(dropped));
+        }
+    };
+
+    let cap_paths = |paths: &[PathBuf]| -> Vec<serde_json::Value> {
+        paths
+            .iter()
+            .take(max_entries)
+            .map(|p| {
+                let rooted = to_root(p);
+                serde_json::Value::String(bounded_json_path_string(&rooted, quote))
+            })
+            .collect()
+    };
+
+    let cap_renamed = |renamed: &[(PathBuf, PathBuf)]| -> Vec<serde_json::Value> {
+        renamed
+            .iter()
+            .take(max_entries)
+            .map(|(old, new)| {
+                let old_root = to_root(old);
+                let new_root = to_root(new);
+                serde_json::json!({
+                    "from": bounded_json_path_string(&old_root, quote),
+                    "to": bounded_json_path_string(&new_root, quote),
+                })
+            })
+            .collect()
+    };
+
+    record_omitted("staged.new", data.staged.new.len());
+    record_omitted("staged.modified", data.staged.modified.len());
+    record_omitted("staged.deleted", data.staged.deleted.len());
+    record_omitted("staged.renamed", data.staged.renamed.len());
+    record_omitted("unstaged.new", data.intent_to_add.len());
+    record_omitted("unstaged.intent_to_add", data.intent_to_add.len());
+    record_omitted("unstaged.modified", data.unstaged.modified.len());
+    record_omitted("unstaged.deleted", data.unstaged.deleted.len());
+    record_omitted("unstaged.renamed", data.unstaged.renamed.len());
+    record_omitted("unmerged", data.unmerged.len());
+    record_omitted("untracked", data.unstaged.new.len());
+    record_omitted("ignored", data.ignored_files.len());
+    record_omitted("warnings", data.warnings.len());
+    record_omitted("renames", total_renames);
+    record_omitted("io_blocked", data.io_blocked.len());
+    if data.merge_state.is_some() {
+        record_omitted("merge_state.conflicted_paths", merge_conflicts_len);
+    }
+
+    // Build sorted top-level `renames[]` while materializing JSON only for the
+    // retained `max_entries` elements.
+    let mut rename_keys: Vec<(String, bool, usize)> = Vec::with_capacity(total_renames);
+    for (idx, (_, new)) in data.staged.renamed.iter().enumerate() {
+        let new_root = to_root(new);
+        rename_keys.push((bounded_json_path_string(&new_root, quote), true, idx));
+    }
+    for (idx, (_, new)) in data.unstaged.renamed.iter().enumerate() {
+        let new_root = to_root(new);
+        rename_keys.push((bounded_json_path_string(&new_root, quote), false, idx));
+    }
+    rename_keys.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut renames: Vec<serde_json::Value> =
+        Vec::with_capacity(rename_keys.len().min(max_entries));
+    for (to_str, is_staged, idx) in rename_keys.into_iter().take(max_entries) {
+        let (pair, details) = if is_staged {
+            (&data.staged.renamed[idx], &data.staged_rename_details)
+        } else {
+            (&data.unstaged.renamed[idx], &data.unstaged_rename_details)
+        };
+        let (score, exact) = details.get(pair).copied().unwrap_or((100, true));
+        let from_root = to_root(&pair.0);
+        renames.push(serde_json::json!({
+            "from": bounded_json_path_string(&from_root, quote),
+            "to": to_str,
+            "score": score,
+            "exact": exact,
+            "staged": is_staged,
+            "unstaged": !is_staged,
+        }));
+    }
+
+    // O(1) lookup tables for `io_blocked[].staged` and `io_blocked[].rename`
+    // so bounded JSON serialization never degrades to O(N*M).
+    let staged_modified_set: HashSet<PathBuf> =
+        data.staged.modified.iter().map(|p| to_root(p)).collect();
+    let staged_new_set: HashSet<PathBuf> = data.staged.new.iter().map(|p| to_root(p)).collect();
+    let staged_deleted_set: HashSet<PathBuf> =
+        data.staged.deleted.iter().map(|p| to_root(p)).collect();
+    let mut staged_rename_by_dest: HashMap<PathBuf, (&PathBuf, &PathBuf, u32)> =
+        HashMap::with_capacity(data.staged.renamed.len());
+    for pair in &data.staged.renamed {
+        let dest_root = to_root(&pair.1);
+        let score = data
+            .staged_rename_details
+            .get(pair)
+            .map(|(pct, _)| *pct)
+            .unwrap_or(100);
+        staged_rename_by_dest
+            .entry(dest_root)
+            .or_insert((&pair.0, &pair.1, score));
+    }
+
+    let mut io_blocked_json: Vec<serde_json::Value> =
+        Vec::with_capacity(data.io_blocked.len().min(max_entries));
+    for event in data.io_blocked.iter().take(max_entries) {
+        let display = quote_pathname(&event.path, data.quote_path);
+        let raw_base64: serde_json::Value = match raw_path_base64(&event.path) {
+            Some(encoded) => serde_json::Value::String(encoded),
+            None => serde_json::Value::Null,
+        };
+        let staged_component = if staged_modified_set.contains(&event.path) {
+            serde_json::json!("M")
+        } else if staged_new_set.contains(&event.path) {
+            serde_json::json!("A")
+        } else if staged_deleted_set.contains(&event.path) {
+            serde_json::json!("D")
+        } else if staged_rename_by_dest.contains_key(&event.path) {
+            serde_json::json!("R")
+        } else {
+            serde_json::Value::Null
+        };
+        let rename = staged_rename_by_dest
+            .get(&event.path)
+            .map(|(from, to, score)| {
+                let from_root = to_root(from);
+                let to_root_path = to_root(to);
+                serde_json::json!({
+                    "from": bounded_json_path_string(&from_root, quote),
+                    "to": bounded_json_path_string(&to_root_path, quote),
+                    "score": score,
+                })
+            })
+            .unwrap_or(serde_json::Value::Null);
+        let (reason, _warning_code) = io_blocked_reason_and_code(event.reason);
+        io_blocked_json.push(serde_json::json!({
+            "path": { "display": display, "raw_base64": raw_base64 },
+            "staged": staged_component,
+            "reason": reason,
+            "rename": rename,
+        }));
+    }
+
+    let rename_detection_complete = !data.rename_scan_blocked
+        && !data.warnings.iter().any(|w| {
+            matches!(
+                w.code,
+                StatusWarningCode::ProbeTruncated
+                    | StatusWarningCode::RenameLimitProductSkipped
+                    | StatusWarningCode::SimilarityBudgetExceeded
+                    | StatusWarningCode::MetadataUnavailable
+                    | StatusWarningCode::MetadataBudgetExceeded
+                    | StatusWarningCode::WorktreeBudgetExceeded
+                    | StatusWarningCode::RenamePathEncodingUnsupported
+            )
+        });
+
+    let head = match &data.head {
+        Head::Branch(name) => serde_json::json!({"type": "branch", "name": name}),
+        Head::Detached(hash) => {
+            serde_json::json!({"type": "detached", "oid": hash.to_string()})
+        }
+    };
+
+    let upstream_json = match &data.upstream {
+        Some(u) => serde_json::json!({
+            "remote_ref": u.remote_ref,
+            "ahead": u.ahead,
+            "behind": u.behind,
+            "gone": u.gone,
+        }),
+        None => serde_json::Value::Null,
+    };
+
+    let unmerged_json: Vec<serde_json::Value> = data
+        .unmerged
+        .iter()
+        .take(max_entries)
+        .map(|entry| {
+            let rooted = to_root(&entry.path);
+            serde_json::Value::String(bounded_json_path_string(&rooted, quote))
+        })
+        .collect();
+    let warnings_json: Vec<StatusWarning> =
+        data.warnings.iter().take(max_entries).cloned().collect();
+
+    let mut json_data = serde_json::json!({
+        "head": head,
+        "has_commits": data.has_commits,
+        "upstream": upstream_json,
+        "staged": {
+            "new": cap_paths(&data.staged.new),
+            "modified": cap_paths(&data.staged.modified),
+            "deleted": cap_paths(&data.staged.deleted),
+            "renamed": cap_renamed(&data.staged.renamed),
+        },
+        "unstaged": {
+            "new": cap_paths(&data.intent_to_add),
+            "intent_to_add": cap_paths(&data.intent_to_add),
+            "modified": cap_paths(&data.unstaged.modified),
+            "deleted": cap_paths(&data.unstaged.deleted),
+            "renamed": cap_renamed(&data.unstaged.renamed),
+        },
+        "unmerged": unmerged_json,
+        "untracked": cap_paths(&data.unstaged.new),
+        "ignored": cap_paths(&data.ignored_files),
+        "warnings": warnings_json,
+        "renames": renames,
+        "io_blocked": io_blocked_json,
+        "base_scan_complete": !data.base_scan_blocked,
+        "rename_detection_complete": rename_detection_complete,
+        "complete": !data.base_scan_blocked && rename_detection_complete,
+        "is_clean": !data.is_dirty(),
+    });
+
+    if let Some(merge_state) = &data.merge_state
+        && let Some(map) = json_data.as_object_mut()
+    {
+        let capped_conflicts: Vec<String> = merge_state
+            .conflicted_paths
+            .iter()
+            .take(max_entries)
+            .cloned()
+            .collect();
+        map.insert(
+            "merge_state".to_string(),
+            serde_json::json!({
+                "target_ref": merge_state.target_ref,
+                "conflicted_paths": capped_conflicts,
+            }),
+        );
+    }
+
+    if let Some(stash_count) = data.stash_count
+        && let Some(map) = json_data.as_object_mut()
+    {
+        map.insert("stash_entries".to_string(), serde_json::json!(stash_count));
+    }
+
+    if !omitted.is_empty()
+        && let Some(map) = json_data.as_object_mut()
+    {
+        map.insert(
+            "omitted_count".to_string(),
+            serde_json::Value::Object(omitted),
+        );
+    }
+
+    json_data
+}
+
+/// Collect repository status under scan-path and per-array output bounds (`MC-33`).
+///
+/// Shares the same `{ok, command, data}` envelope as
+/// [`collect_status_json_envelope_for_api`]. When no array is truncated and the
+/// scan budget is not exhausted, `data` matches `libra --json status` exactly
+/// (no `omitted_count` key).
+pub async fn collect_status_json_envelope_bounded(
+    working_dir: &std::path::Path,
+    budget: StatusCollectionBudget,
+) -> CliResult<serde_json::Value> {
+    let _serialized = API_STATUS_LOCK.lock().await;
+
+    let mut args = StatusArgs::default();
+    let canon_working =
+        std::fs::canonicalize(working_dir).unwrap_or_else(|_| PathBuf::from(working_dir));
+    let canon_cwd = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| std::fs::canonicalize(&cwd).ok());
+    if canon_cwd.as_deref() != Some(canon_working.as_path()) {
+        return Err(CliError::fatal(format!(
+            "bounded status collection requires the libra process to run inside its repository root. Expected '{}', found '{}'.",
+            canon_working.display(),
+            canon_cwd
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unavailable>".to_string()),
+        )));
+    }
+
+    let extras = apply_status_config_defaults(&mut args).await?;
+    let effective_max_paths = effective_bounded_max_paths(budget.max_paths);
+    let mut scan_budget = status_untracked::ScanPathBudget::bounded(effective_max_paths);
+    let data = collect_status_data_with_budget(
+        &args,
+        extras,
+        &InvocationWarningCtx::empty(),
+        &mut scan_budget,
+    )
+    .await?;
+
+    #[cfg(debug_assertions)]
+    LAST_BOUNDED_STATUS_RETAINED_PATHS
+        .store(scan_budget.retained(), std::sync::atomic::Ordering::SeqCst);
+
+    let inner = build_status_json_bounded(&data, &args, budget.max_entries);
+    Ok(serde_json::json!({
+        "ok": true,
+        "command": "status",
+        "data": inner,
+    }))
+}
+
 /// Collect repository status and render it inside the same `{ok, command,
 /// data}` envelope that `libra status --json` prints, so `/api/repo/status`
 /// stays byte-compatible with the CLI output.
@@ -445,7 +869,6 @@ pub async fn collect_status_json_envelope_for_api(
     // and — worse — silently inconsistent snapshots (a staged-deletion side
     // observed empty mid-interleave). The API serves one same-cwd repository,
     // so a process-wide mutex is the correct, cheap consistency guarantee.
-    static API_STATUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _serialized = API_STATUS_LOCK.lock().await;
 
     let mut args = StatusArgs::default();
@@ -1045,25 +1468,34 @@ pub(crate) fn changes_to_be_committed_with_head(
     index: &Index,
     head_tree: Option<&HeadTreeSnapshot>,
 ) -> Changes {
+    let mut budget = status_untracked::ScanPathBudget::unbounded();
+    changes_to_be_committed_with_head_bounded(index, head_tree, &mut budget)
+}
+
+/// Bounded variant of [`changes_to_be_committed_with_head`] (`MC-33`): charges
+/// `budget` while collecting staged additions/modifications/deletions so peak
+/// memory stays bounded by `budget` instead of materializing all staged paths
+/// before truncating.
+pub(crate) fn changes_to_be_committed_with_head_bounded(
+    index: &Index,
+    head_tree: Option<&HeadTreeSnapshot>,
+    budget: &mut status_untracked::ScanPathBudget,
+) -> Changes {
     let mut changes = Changes::default();
     // WT-06/WT-07 (ADR-WT-05): an intent-to-add entry is an empty-blob
     // PLACEHOLDER for a new file, not staged content. Git never reports it as
     // `A ` and never writes it into a tree; excluding it here is the single
     // staged-side rule every consumer (status, commit, rm) shares.
-    let intent_to_add: HashSet<PathBuf> = index
-        .tracked_entries(0)
-        .into_iter()
-        .filter(|entry| entry.flags.intent_to_add)
-        .map(|entry| PathBuf::from(&entry.name))
-        .collect();
-    let tracked_files: Vec<PathBuf> = index
-        .tracked_files()
-        .into_iter()
-        .filter(|path| !intent_to_add.contains(path))
-        .collect();
-
     let Some(head_tree) = head_tree else {
-        changes.new = tracked_files;
+        for entry in index.tracked_entries(0) {
+            if entry.flags.intent_to_add {
+                continue;
+            }
+            if !budget.try_take() {
+                break;
+            }
+            changes.new.push(PathBuf::from(&entry.name));
+        }
         return changes;
     };
     let tree_files = &head_tree.items;
@@ -1078,27 +1510,50 @@ pub(crate) fn changes_to_be_committed_with_head(
         // on the index side. If HEAD has the path, that is a staged DELETION
         // (`D` in column 1) even though stage 0 holds the empty blob; the
         // worktree side then supplies the `A` (`DA` when the file exists).
-        if intent_to_add.contains(item_path) {
-            changes.deleted.push(item_path.clone());
-        } else if let Some(entry) = index.get(item_str, 0) {
-            // A staged change is either a content change (blob hash differs) OR a
-            // mode change (e.g. `add --chmod=+x`): the index records 100755 while
-            // the HEAD tree still has 100644, with the same blob.
-            let content_changed = &entry.hash != item_hash;
-            let mode_changed = index_mode_to_tree_item_mode(entry.mode) != *item_mode;
-            if content_changed || mode_changed {
-                changes.modified.push(item_path.clone());
+        match index.get(item_str, 0) {
+            Some(entry) if entry.flags.intent_to_add => {
+                if !budget.try_take() {
+                    return changes;
+                }
+                changes.deleted.push(item_path.clone());
             }
-        } else {
-            changes.deleted.push(item_path.clone());
+            Some(entry) => {
+                // A staged change is either a content change (blob hash differs) OR a
+                // mode change (e.g. `add --chmod=+x`): the index records 100755 while
+                // the HEAD tree still has 100644, with the same blob.
+                let content_changed = &entry.hash != item_hash;
+                let mode_changed = index_mode_to_tree_item_mode(entry.mode) != *item_mode;
+                if content_changed || mode_changed {
+                    if !budget.try_take() {
+                        return changes;
+                    }
+                    changes.modified.push(item_path.clone());
+                }
+            }
+            None => {
+                if !budget.try_take() {
+                    return changes;
+                }
+                changes.deleted.push(item_path.clone());
+            }
         }
     }
-    let tree_files_set: HashSet<PathBuf> =
-        tree_files.iter().map(|(path, _, _)| path.clone()).collect();
-    changes.new = tracked_files
-        .into_iter()
-        .filter(|path| !tree_files_set.contains(path))
+    let tree_files_set: HashSet<&Path> = tree_files
+        .iter()
+        .map(|(path, _, _)| path.as_path())
         .collect();
+    for entry in index.tracked_entries(0) {
+        if entry.flags.intent_to_add {
+            continue;
+        }
+        let path = Path::new(&entry.name);
+        if !tree_files_set.contains(path) {
+            if !budget.try_take() {
+                break;
+            }
+            changes.new.push(path.to_path_buf());
+        }
+    }
 
     changes
 }
@@ -2951,5 +3406,215 @@ mod seam_gate_test {
             std::env::remove_var("LIBRA_TEST_STATUS_COMPARISON_BUDGET");
             std::env::remove_var(crate::utils::pager::LIBRA_TEST_ENV);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_status_data_with_counts(
+        per_array: usize,
+        staged_renames: usize,
+        unstaged_renames: usize,
+    ) -> StatusData {
+        let make_paths = |prefix: &str, count: usize| -> Vec<PathBuf> {
+            (0..count)
+                .map(|i| PathBuf::from(format!("{prefix}_{i:04}.txt")))
+                .collect()
+        };
+        let make_renames = |prefix: &str, count: usize| -> Vec<(PathBuf, PathBuf)> {
+            (0..count)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("{prefix}_old_{i:04}.txt")),
+                        PathBuf::from(format!("{prefix}_new_{i:04}.txt")),
+                    )
+                })
+                .collect()
+        };
+
+        let staged_renamed = make_renames("sr", staged_renames);
+        let unstaged_renamed = make_renames("ur", unstaged_renames);
+        let staged_rename_details: RenameDetails = staged_renamed
+            .iter()
+            .cloned()
+            .map(|pair| (pair, (100, true)))
+            .collect();
+        let unstaged_rename_details: RenameDetails = unstaged_renamed
+            .iter()
+            .cloned()
+            .map(|pair| (pair, (95, false)))
+            .collect();
+
+        let unmerged: Vec<unmerged::UnmergedEntry> = (0..per_array)
+            .map(|i| {
+                unmerged::UnmergedEntry::new(
+                    PathBuf::from(format!("unmerged_{i:04}.txt")),
+                    [None, None, None],
+                )
+            })
+            .collect();
+
+        let warnings: Vec<StatusWarning> = (0..per_array)
+            .map(|i| StatusWarning {
+                code: StatusWarningCode::WorktreePermissionDenied,
+                message: format!("cannot inspect 'blocked_{i:04}': permission_denied"),
+                source: StatusWarningSource::Worktree,
+            })
+            .collect();
+
+        let io_blocked: Vec<crate::command::status_probe::IoBlockedEvent> = (0..per_array)
+            .map(|i| crate::command::status_probe::IoBlockedEvent {
+                path: PathBuf::from(format!("blocked_{i:04}")),
+                reason: crate::command::status_probe::IoBlockedReason::PermissionDenied,
+                absorbed: false,
+            })
+            .collect();
+
+        let conflicted_paths: Vec<String> = (0..per_array)
+            .map(|i| format!("conflict_{i:04}.txt"))
+            .collect();
+
+        StatusData {
+            head: Head::Branch("main".to_string()),
+            head_oid: None,
+            has_commits: true,
+            staged: Changes {
+                new: make_paths("sn", per_array),
+                modified: make_paths("sm", per_array),
+                deleted: make_paths("sd", per_array),
+                renamed: staged_renamed,
+            },
+            unstaged: Changes {
+                new: make_paths("untracked", per_array),
+                modified: make_paths("um", per_array),
+                deleted: make_paths("ud", per_array),
+                renamed: unstaged_renamed,
+            },
+            intent_to_add: make_paths("ita", per_array),
+            unmerged,
+            ignored_files: make_paths("ign", per_array),
+            stash_count: None,
+            upstream: None,
+            merge_state: Some(MergeStatusInfo {
+                target_ref: "feature".to_string(),
+                conflicted_paths,
+                unresolved_count: per_array,
+            }),
+            sequence_notice: None,
+            sparse_view_active: false,
+            porcelain_v2: None,
+            staged_rename_details,
+            unstaged_rename_details,
+            warnings,
+            quote_path: true,
+            io_blocked,
+            sort_base: PathBuf::new(),
+            mode_fix_candidates: Vec::new(),
+            rename_scan_blocked: false,
+            base_scan_blocked: false,
+        }
+    }
+
+    const ALL_16_ARRAY_PATHS: [&str; 16] = [
+        "staged.new",
+        "staged.modified",
+        "staged.deleted",
+        "staged.renamed",
+        "unstaged.new",
+        "unstaged.intent_to_add",
+        "unstaged.modified",
+        "unstaged.deleted",
+        "unstaged.renamed",
+        "unmerged",
+        "untracked",
+        "ignored",
+        "warnings",
+        "renames",
+        "io_blocked",
+        "merge_state.conflicted_paths",
+    ];
+
+    fn array_len_at(value: &serde_json::Value, path: &str) -> usize {
+        let mut current = value;
+        for part in path.split('.') {
+            current = current
+                .get(part)
+                .unwrap_or_else(|| panic!("missing JSON field '{path}' (segment '{part}')"));
+        }
+        current
+            .as_array()
+            .unwrap_or_else(|| panic!("JSON field '{path}' is not an array"))
+            .len()
+    }
+
+    /// MC-33 AC-3: every one of the 16 dynamic arrays (including nested arrays)
+    /// is capped at `max_entries` (1000) when constructed with 2000 entries.
+    #[test]
+    fn bounded_caps_every_dynamic_array() {
+        let data = synthetic_status_data_with_counts(2_000, 2_000, 2_000);
+        let json = build_status_json_bounded(&data, &StatusArgs::default(), MCP_STATUS_MAX_ENTRIES);
+
+        for path in ALL_16_ARRAY_PATHS {
+            let len = array_len_at(&json, path);
+            assert!(
+                len <= MCP_STATUS_MAX_ENTRIES,
+                "array '{path}' length {len} exceeded cap {MCP_STATUS_MAX_ENTRIES}"
+            );
+            assert_eq!(
+                len, MCP_STATUS_MAX_ENTRIES,
+                "array '{path}' should retain exactly {MCP_STATUS_MAX_ENTRIES} entries"
+            );
+        }
+    }
+
+    /// MC-33 AC-4: `omitted_count` contains an entry for every one of the 16
+    /// capped arrays with the exact omitted count.
+    #[test]
+    fn bounded_reports_omitted_per_array() {
+        // Case 1: every `StatusData` array has 2000 items (so `renames`, which
+        // merges staged + unstaged renames, has 4000 items -> 3000 omitted;
+        // all other 15 arrays have 2000 -> 1000 omitted).
+        let data = synthetic_status_data_with_counts(2_000, 2_000, 2_000);
+        let json = build_status_json_bounded(&data, &StatusArgs::default(), MCP_STATUS_MAX_ENTRIES);
+        let omitted = json
+            .get("omitted_count")
+            .and_then(serde_json::Value::as_object)
+            .expect("omitted_count object must be present when arrays are capped");
+
+        assert_eq!(
+            omitted.len(),
+            ALL_16_ARRAY_PATHS.len(),
+            "omitted_count must cover all 16 dynamic arrays: {omitted:?}"
+        );
+        for path in ALL_16_ARRAY_PATHS {
+            let expected = if path == "renames" { 3_000 } else { 1_000 };
+            assert_eq!(
+                omitted.get(path).and_then(serde_json::Value::as_u64),
+                Some(expected),
+                "unexpected omitted_count for '{path}'"
+            );
+        }
+
+        // Case 2: when total combined renames == 2000 (1000 staged + 1000 unstaged),
+        // `omitted_count["renames"]` is exactly 1000.
+        let data_2000_renames = synthetic_status_data_with_counts(2_000, 1_000, 1_000);
+        let json_2000 = build_status_json_bounded(
+            &data_2000_renames,
+            &StatusArgs::default(),
+            MCP_STATUS_MAX_ENTRIES,
+        );
+        let omitted_2000 = json_2000
+            .get("omitted_count")
+            .and_then(serde_json::Value::as_object)
+            .expect("omitted_count object must be present");
+        assert_eq!(
+            omitted_2000
+                .get("renames")
+                .and_then(serde_json::Value::as_u64),
+            Some(1_000),
+            "2000 total renames capped at 1000 must report omitted_count.renames = 1000"
+        );
     }
 }

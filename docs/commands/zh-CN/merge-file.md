@@ -5,7 +5,7 @@
 ## 用法
 
 ```
-libra merge-file [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--theirs|--union] [-L <label>]... [--marker-size=<n>] <current> <base> <other>
+libra merge-file [--object-id] [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--theirs|--union] [-L <label>]... [--marker-size=<n>] <current> <base> <other>
 ```
 
 ## 说明
@@ -39,10 +39,11 @@ attributes/config 来源，因此 `merge-file` 恒用 `text`。包含 NUL 字节
 
 | 选项 | 说明 | 示例 |
 |------|------|------|
+| `--object-id` | 将 `<current>`、`<base>` 与 `<other>` 按对象标识而非工作区文件路径处理。当前阶段支持普通 worktree 中三个完整 40 位 SHA-1 blob OID 的 `-p` 只读干净合并（缺失或非 blob OID 在合并前以退出码 `128` 失败，对象库/index/refs/工作树均不变）。解析前白名单明确拒绝绝对路径、`..` 越界、stage `:0:`–`:3:`、revision/tree 表达式与搜索表达式，且不会回退为文件路径读取。index `:path`、SHA-256 仓库、linked worktree、冲突输出、非 `-p` 写入以及 `--json`/`--machine` 与 `--object-id` 组合在当前阶段明确报暂未实现。 | `libra merge-file --object-id -p <ours-oid> <base-oid> <theirs-oid>` |
 | `-p`, `--stdout` | 把合并结果打印到 stdout；不修改 `<current>`。 | `libra merge-file -p a b c` |
 | `--diff3` | 在冲突标记中包含 `<base>` 段落。 | `libra merge-file --diff3 -p a b c` |
 | `-q`, `--quiet` | 不在 stderr 上提示冲突。 | `libra merge-file -q a b c` |
-| `--json` / `--machine` | 结构化输出：`{ conflict, written, merged? }`（`merged` 仅 `-p` 时有）。 | `libra --json merge-file -p a b c` |
+| `--json` / `--machine` | 结构化输出：`{ conflict, written, merged? }`（`merged` 仅 `-p` 时有）；当前阶段与 `--object-id` 组合时拒绝。 | `libra --json merge-file -p a b c` |
 
 ## 退出码
 
@@ -73,4 +74,4 @@ libra merge-file --diff3 -p ours.txt base.txt theirs.txt
 | 就地合并 | `libra merge-file a b c` | `git merge-file a b c` |
 | diff3 标记 | `libra merge-file --diff3 …` | `git merge-file --diff3 …` |
 
-差异与延后项：默认冲突标记标签为输入文件名（与 Git 一致），支持 `-L <label>`、`--ours` / `--theirs` / `--union` 与 `--marker-size`；冲突退出码固定为 `1`（Git 报告冲突数量）；`--object-id`、`--diff-algorithm` 与 `zdiff3` 暂未支持。
+差异与延后项：默认冲突标记标签为输入文件名（与 Git 一致），支持 `-L <label>`、`--ours` / `--theirs` / `--union` 与 `--marker-size`；冲突退出码固定为 `1`（Git 报告冲突数量）；`--object-id` 当前仅开放普通 worktree 下三个完整 SHA-1 blob OID 的 `-p` 干净合并（index `:path`、SHA-256、linked worktree、冲突、非 `-p` 持久化及结构化输出均暂未实现）；`--diff-algorithm` 与 `zdiff3` 暂未支持。

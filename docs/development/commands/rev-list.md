@@ -93,3 +93,9 @@ flowchart TD
 - `--no-walk` 升级为 `--no-walk[=sorted|unsorted]`（默认 sorted，unsorted 保留输入顺序）并新增 `--do-walk`；非法取值 `LBR-CLI-002`。`--objects-edge` 的 `-<oid>` 边界行改为位于提交行之前（对齐 Git t6000）。
 - `--disk-usage` 改为统计所选对象的存储大小：松散对象取压缩文件 `metadata.len()`，包内对象取 pack 条目大小（通过 idx 偏移表，不解压），`--objects` 时把 tree/blob 纳入；`human`（默认）/`raw` 输出，非法格式 `LBR-CLI-002`。对象存储压缩策略与 Git 不同的仓库可能得到不同字节数（记录为存储格式差异，不改变遍历/统计口径）。
 - 回归：`test_rev_list_no_walk_matrix`、`test_rev_list_disk_usage_matrix`、`test_rev_list_objects_edge_order`；`command_test` rev-list 87/87、`--lib command::rev_list` 19/19、`compat_ledger_schema`/`compat_version_surface_sync` 45/45。
+
+## 2026-12-01（RL-01 / issues/538）
+
+- 计数类选项取值文法与诊断（ADR-RL-03）：`max_count`（`-n`/`--max-count`/`-<n>`）、`skip`、`min_parents`、`max_parents` 改为 `allow_hyphen_values` + `ArgAction::Append` 的原始字符串向量，在 `execute_safe` 遍历前经 `rev_list_filter::parse_rev_list_count`（`strtol_i` 规则：前导 C 空白、可选 `+`/`-`、全十进制数字、无尾随字符、`i32` 范围）逐次校验并取末者归一化（负上限不限、负 `--skip`/`--min-parents` 为 `0`，JSON 仍输出归一化数值），非法值报 U 型 `'<v>': not an integer`（`LBR-CLI-002`，退出 129）。
+- 新增 `src/command/rev_list_input.rs::option_value_span`（按 clap 子命令元数据识别分离取值与短选项簇如 `-in -1`）与 `src/cli.rs::rewrite_rev_list_count_args`（仅在 `rev-list` 的 `--` 之前把 `-<digit>...` 改写为 `--max-count=<tail>`，跳过分离选项值与短选项簇值）。
+- 回归：`command_test::command::rev_list_test::rl538::rl01_*`（111 门，含 14 组 U 型 98 拒绝门 + 13 成功门）、`--lib command::rev_list::tests::rl01_*`（4 单元门）、`--lib cli::tests::rl01_*`（3 单元门）。

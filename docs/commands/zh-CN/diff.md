@@ -90,6 +90,7 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | 字符串 pickaxe | `-S <STRING>` | | 仅保留 STRING 的非重叠出现次数在两侧发生变化的 file pair；次数相同即使位置变化也不匹配。textconv 激活时搜索转换结果，否则搜索原始字节（包括二进制内容）。空 STRING 不匹配。与 `-G` 互斥。 |
 | 正则 pickaxe | `-G <REGEX>` | | REGEX 匹配 hunk 的新增或删除内容时保留 file pair（不匹配上下文或 patch 头）。使用 Rust `regex` 方言（线性时间，不支持 look-around/backreference）。无效表达式在扫描/输出前以 `LBR-CLI-002` 失败。与 `-S` 互斥。 |
 | 上下文行数 | `-U<n>` | `--unified=<n>` | patch 中每处变更周围的上下文行数（默认 3；未传该标志时 `diff.context` 配置默认生效——严格 local → global → system 级联、非负 Git 整数、可带 `k`/`m`/`g` 的 1024 倍后缀；无效或溢出值在进度与 diff 输出前以 `LBR-CLI-002` fail-closed）。`-U0` 下 hunk 头仅覆盖变更行（单行跨度省略 `,1`），并在文件末尾无换行时保留 `\ No newline at end of file` 标记，生成的补丁可被 `git apply --unidiff-zero --check` 接受。只改变周围上下文、不改变 `+`/`-` 行，故 `--stat`/`--name-only`/`--numstat` 计数不受影响；`--json` 的 hunk 范围与行数组随 `<n>` 变化。 |
+| 函数上下文 | `-W` | `--function-context` | 将 hunk 扩展到所在函数的完整区域，合并同一函数内的多处变更；若文件无默认函数头匹配则扩展到整个文件。同时支持仓库模式与 `--no-index`，并与 `--ignore-blank-lines` 及空白忽略标志复合。 |
 | 忽略空白 | `-w` | `--ignore-all-space` | 比较行时忽略所有空白。仅空白的变更不再报告（若这是文件唯一的变更则该文件不出现）；上下文行取新一侧。受影响文件会重新 diff，故 `--stat`/`--name-only`/`--numstat`/JSON 都反映忽略空白后的结果。遵循 `-U<n>`。 |
 | 忽略空白数量 | `-b` | `--ignore-space-change` | 只忽略空白*数量*的变化：连续空白视为单个空格、忽略行尾空白，但空白的有无仍然重要（`a  b` 等于 `a b`；`a b` 仍不同于 `ab`）。重新 diff/丢弃行为同 `-w`。二者同时给出时 `-w` 优先。 |
 | 忽略行尾空白 | | `--ignore-space-at-eol` | 只忽略行尾空白变化；前导与内部空白精确比较。重新 diff/丢弃行为同 `-w`。与 `-w`/`-b` 组合时后者优先。 |
@@ -454,4 +455,4 @@ Myers 既是 Git 默认算法，也是 Libra 底层内建 diff 在 post-pass 前
 | 无法读取索引或对象存储 | `LBR-REPO-002` | 128 |
 | 无法读取文件 | `LBR-IO-001` | 128 |
 | 无法写入输出文件 | `LBR-IO-002` | 128 |
-| 已识别但未实现的选项（`--stat-name-width`、`--inter-hunk-context`、`-I`/`--ignore-matching-lines`、`-B`/`--break-rewrites`、`--cc`、`-W`/`--function-context`） | `LBR-UNSUPPORTED-001` | 128 |
+| 已识别但未实现的选项（`--stat-name-width`、`--inter-hunk-context`、`-I`/`--ignore-matching-lines`、`-B`/`--break-rewrites`、`--cc`） | `LBR-UNSUPPORTED-001` | 128 |

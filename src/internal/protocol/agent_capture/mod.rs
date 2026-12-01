@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+pub mod auth;
+
 /// Canonical API prefix for the mounted Agent Capture endpoints (ADR-CAP-02).
 pub const API_V1_AGENT_CAPTURE_PREFIX: &str = "/api/v1/agent-capture";
 

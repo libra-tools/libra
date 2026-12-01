@@ -21,7 +21,7 @@ libra reset --recover <uuid> [--confirm <path>]
 - **`--soft`**：只移动 HEAD。索引和工作树保持不变，因此旧 HEAD 和目标之间的所有差异都会表现为已暂存更改。适合 squash commits。
 - **`--mixed`**（默认）：移动 HEAD 并重置索引。工作树保持不变，因此更改表现为未暂存修改。reset --merge 与 reset --mixed 会使未变路径的 diff-files 为空；真实内容变更仍可见；stat 失败会回滚（非 `NotFound` 错误映射为 `LBR-IO-001` 并以非零码退出，恢复执行前索引与脏工作树）。适合取消暂存文件。
 - **`--hard`**：移动 HEAD、重置索引并恢复工作树。所有未提交更改都会被丢弃；工作树恢复后，对于未改动条目，reset --hard 会把 ctime、mtime、dev、ino 与 size 刷新为 Git index 编码，使 `libra diff-files --name-only` 为空；当前索引中存在未合并条目（stage 1–3，例如 modify/delete 冲突）且目标树不含该路径时，工作区中对应文件也会一并删除，不再残留为 untracked（gitlink `160000` 条目仍保持排除）。为防并发写入与崩溃损坏，`--hard` 采用备份优先的平台原子 no-replace 隔离（备份存于 `<gitdir>/info/reset-recovery/<uuid>/backups/`）、逐阶段 fsync 持久化清单（`INTENT`/`BACKED_UP`/`INSTALLED`/`COMMITTED`/`ROLLED_BACK`）、`ScopeLease` 锁内二次核验，以及 Redb 与 SQLite 双后端单事务原子提交 ref CAS + reflog + `operation_journal` 权威回执；检测到并发原地编辑或删后重建时以 `LBR-CONFLICT-002` fail-closed 并保留双方内容，提交后 ref 被外部移动时不回滚也不覆盖后续 ref，隔离备份在显式确认前绝不自动删除。适合完全回到已知状态。
-- **`--merge`**：重置 HEAD/index，只更新可安全替换的路径并保留 unstaged 变更；若 target/index 变化会覆盖 unstaged 路径，则在写入前拒绝。未合并路径（合并、cherry-pick、rebase 冲突）会被重置为目标：工作树冲突文件被目标内容替换，目标没有的路径被删除；这是 Git 中止合并的标准用法。迁移提示：此前依赖旧行为在工作树保留冲突文件的用户，请在运行 `--merge` 前自行保存。
+- **`--merge`**：重置 HEAD/index，只更新可安全替换的路径并保留 unstaged 变更；若 target/index 变化会覆盖 unstaged 路径，则在写入前拒绝。未合并路径（合并、cherry-pick、rebase 冲突）会被重置为目标：工作树冲突文件被目标内容替换，目标没有的路径被删除；这是 Git 中止合并的标准用法。对于未改动条目，reset --merge 会把 ctime、mtime、dev、ino 与 size 刷新为 Git index 编码。迁移提示：此前依赖旧行为在工作树保留冲突文件的用户，请在运行 `--merge` 前自行保存。
 - **`--keep`**：重置 HEAD/index，但 target 与旧 HEAD 不同的路径只要存在 staged 或 unstaged 本地变更就拒绝；不受影响路径的本地变更会保留。
 
 两个保留模式都会先完整预检，并按不跟随符号链接的方式快照原始 index 字节及受影响工作树条目（含冲突文件的普通文件/可执行位/符号链接/缺失状态）；工作树写入或最终 ref 更新失败时精确恢复，避免部分 reset。工作树遍历绝不跟随 symlink ancestor（包括被 ignore 的 symlink）；不安全写入会失败并 rollback，不会触碰链接目标。逃出工作树或指向 `.libra` 元数据的损坏 index/tree 路径也会被拒绝。
@@ -78,8 +78,8 @@ libra reset --recover <uuid> [--confirm <path>]
 | | `--merge` | | 重置 HEAD/index，更新安全路径并保留 unstaged 变更 |
 | | `--keep` | | 受影响路径有本地变更时拒绝 reset |
 | | `<pathspec>...` | 位置参数，可放在 `--` 之后 | 要在索引中重置的特定文件 |
-| | `--pathspec-from-file` | `<file>` | 从文件（`-` 为 stdin）读取 pathspec；与 CLI pathspec 互斥 |
-| | `--pathspec-file-nul` | | 使用 NUL 分隔 pathspec |
+| | `--pathspec-from-file` | `<file>` | 从文件（`-` 为 stdin）读取 pathspec；行模式解码 C 风格引号（与 `libra add` 相同，含 1–3 位八进制与拒绝闭引号后多余字节两处已知差异；格式错误 → `LBR-IO-001`/128，解码为空串 `""` → `LBR-CLI-003`/129、Git 128）；NUL 模式不解码；与 `--patch` 或 CLI pathspec 互斥（`LBR-CLI-002`/128） |
+| | `--pathspec-file-nul` | | 使用 NUL 分隔 pathspec（必须与 `--pathspec-from-file` 同用，否则报 `fatal: the option '--pathspec-file-nul' requires '--pathspec-from-file'`、`LBR-CLI-002`/128） |
 | | `--refresh` | | 重置后刷新索引 stat（默认；与 `--no-refresh` 互斥，最后出现者生效） |
 | | `--no-refresh` | | 跳过 mixed reset 后的索引 stat 刷新（与 `--refresh` 互斥，最后出现者生效） |
 | | `--end-of-options` | | 结束选项解析：其后（直到可选的 `--` 之前）的参数一律按位置参数处理，即使以 `-` 开头（适用于 `-` 开头的分支名；错误输出扫描同样在此停止；位于 `--` 之后的 `--end-of-options` 视为普通路径） |
@@ -272,11 +272,16 @@ Mixed 模式是最安全的通用 reset：它取消暂存更改但不丢弃工�
 | 工作树读取失败 | `LBR-IO-001` | -- |
 | 工作树恢复失败 | `LBR-IO-002` | -- |
 | 无效路径编码 | `LBR-CLI-002` | "rename the path or invoke libra from a path representable as UTF-8." |
-| `--soft` 与 pathspec 组合 | `LBR-CLI-002` | "--soft only moves HEAD; use --mixed to reset index for specific paths." |
-| `--hard` 与 pathspec 组合 | `LBR-CLI-002` | "--hard updates the working tree; omit pathspecs or use --mixed for specific paths." |
-| `--merge`/`--keep` 与 pathspec 组合 | `LBR-CLI-002` | "--merge/--keep operate on the whole tree; omit pathspecs or use --mixed for specific paths." |
+| `--soft` 与 pathspec 组合（`fatal: Cannot do soft reset with paths.`） | `LBR-CLI-002` | "--soft only moves HEAD; use --mixed to reset index for specific paths."（退出码 128） |
+| `--hard` 与 pathspec 组合（`fatal: Cannot do hard reset with paths.`） | `LBR-CLI-002` | "--hard updates the working tree; omit pathspecs or use --mixed for specific paths."（退出码 128） |
+| `--merge`/`--keep` 与 pathspec 组合（`fatal: Cannot do <merge\|keep> reset with paths.`） | `LBR-CLI-002` | "--merge/--keep operate on the whole tree; omit pathspecs or use --mixed for specific paths."（退出码 128） |
 | `--merge`/`--keep` 会覆盖本地变更 | `LBR-CONFLICT-002` | "commit or stash the local changes, then retry the reset." |
-| Pathspec 不匹配 | `LBR-CLI-003` | "check the path and try again." |
+| Pathspec 不匹配（有意差异：Git 退出 0，见 ADR-RS-12） | `LBR-CLI-003` | "check the path and try again."（退出码 129） |
+| `--pathspec-from-file` 与 `--patch` 组合（`fatal: options '--pathspec-from-file' and '--patch' cannot be used together`） | `LBR-CLI-002` | --（退出码 128） |
+| `--pathspec-file-nul` 缺少 `--pathspec-from-file`（`fatal: the option '--pathspec-file-nul' requires '--pathspec-from-file'`） | `LBR-CLI-002` | --（退出码 128） |
+| `--pathspec-from-file` 与命令行 pathspec 组合（`fatal: '--pathspec-from-file' and pathspec arguments cannot be used together`） | `LBR-CLI-002` | "provide pathspecs either on the command line or via --pathspec-from-file, not both."（退出码 128） |
+| `--pathspec-from-file` 引号格式错误 | `LBR-IO-001` | --（退出码 128） |
+| `--pathspec-from-file` 解码为空串 `""` | `LBR-CLI-003` | --（退出码 129；Git 为 128） |
 | 裸仓库中运行 `--hard`/`--merge`/`--keep`（`this operation must be run in a work tree`） | `LBR-REPO-003` | --（退出码 128，与 Git 一致） |
 | 裸仓库中运行 `--mixed`、无模式或 pathspec 形式（`mixed reset is not allowed in a bare repository`） | `LBR-REPO-003` | --（退出码 128，与 Git 一致） |
 | 合并进行中或索引含未合并条目时运行 `--soft`/`--keep`（`Cannot do a <soft\|keep> reset in the middle of a merge.`） | `LBR-REPO-003` | --（退出码 128，与 Git 一致） |

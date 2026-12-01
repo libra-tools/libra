@@ -51,7 +51,7 @@ libra for-each-ref [--heads] [--tags] [--remotes] [--all] [--format=<format>] [-
 | `%(contents)` | commit/annotated-tag 对象的完整 message |
 | `%(contents:subject)` | 与 `%(subject)` 相同 |
 | `%(body)` / `%(contents:body)` | Message body — 第一段空行之后的全部内容 |
-| `%(contents:lines=N)` | commit/annotated-tag 消息的前 `N` 行（第 2 行起每行缩进 4 个空格，无末尾换行）。`N` 遵循 Git `strtoul_ui` 的 `u32` 语义（`0..=4294967295`，接受可选前导空白与 `+`，如 `+1`、` 1`；`0` 与 `>= 2^31` 如 `4294967295` 输出空串）。非法值（空值 `lines=`、负号 `lines=-1`、非数字 `lines=abc`、尾随空白 `lines=1 `、溢出 `lines=4294967296`）在任何输出之前拒绝（`fatal: positive value expected contents:lines=<raw>`，退出 128），包括零 refs 匹配时。 |
+| `%(contents:lines=N)` | commit/annotated-tag 消息的前 `N` 行（第 2 行起每行缩进 4 个空格，无末尾换行）。`N` 遵循 Git `strtoul_ui` 的 `u32` 语义（`0..=4294967295`，接受可选前导空白与 `+`，如 `+1`、` 1`；`0` 与 `>= 2^31` 如 `4294967295` 输出空串）。非法值（空值 `lines=`、负号 `lines=-1`、非数字 `lines=abc`、尾随空白 `lines=1 `、溢出 `lines=4294967296`）在任何输出之前拒绝（`fatal: positive value expected contents:lines=<raw>`，退出 128），包括零 refs 匹配以及共享入口 `branch --format`（有分支与零分支空列表）下。 |
 | `%(authorname)` | Commit author name（非 commit refs 例如 annotated tags 为空） |
 | `%(authoremail)` | Commit author email，带尖括号（例如 `<a@example.com>`）；非 commit refs 为空 |
 | `%(committername)` | Commit committer name；非 commit refs 为空 |

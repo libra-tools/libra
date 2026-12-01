@@ -53,7 +53,7 @@ branch 的**查询**形态（裸列表、`-l`/`-r`/`-a`、`--show-current`、`-v
 | | `--unset-upstream` | `[branch]` | 移除当前分支或指定分支（支持解析为本地分支的 `@{-N}` 与 `@{-N}@{upstream}` / `@{upstream}`）的上游追踪配置（`branch.<name>.remote` 与 `branch.<name>.merge`）；若目标分支未配置这两项则以退出码 128 失败并输出 `fatal: branch '<name>' has no upstream information`（`LBR-REPO-003`）。 |
 | | `--edit-description` | `[branch]` | 在配置的编辑器中编辑分支描述（`branch.<name>.description`）；空/仅注释的缓冲会清除该描述。默认当前分支。 |
 | | `--show-current` | | 打印当前分支名或 detached HEAD 状态 |
-| `-m` | `--move` | `[<old>] <new>` | 重命名分支；一个参数时重命名当前分支，零个参数时以退出码 128 报 `fatal: branch name required`。原子迁移源分支的 reflog（追加 `Branch: renamed refs/heads/<old> to refs/heads/<new>`）、分支元数据与全部非加密 `branch.<old>.*` 配置（reflog 写入失败时整批回滚）；配合 `-f`/`--force` 执行强制重命名 |
+| `-m` | `--move` | `[<old>] <new>` | 重命名分支；一个参数时重命名当前分支，零个参数时以退出码 128 报 `fatal: branch name required`。检查与其他分支的层级 ref 命名空间（D/F）冲突——冲突时退出 128 并点名被碰撞的引用（如 `'refs/heads/o/p' exists`），同时从冲突集排除源分支自身以允许 `branch -m m m/m` 成功重命名。原子迁移源分支的 reflog（追加 `Branch: renamed refs/heads/<old> to refs/heads/<new>`）、分支元数据与全部非加密 `branch.<old>.*` 配置（reflog 写入失败时整批回滚）；配合 `-f`/`--force` 执行强制重命名 |
 | `-M` | `--move-force` | `[<old>] <new>` | 强制重命名分支（等价于 `-m -f`），可覆盖非锁定已有目标或改名为缺失的 `main`；拒绝覆盖既有 `main`、AI 管理分支及被其它 worktree 检出的分支 |
 | `-c` | `--copy` | `<old> <new>` 或 `<new>` | 复制分支（连同上游配置）到新名称，保留源分支；目标已存在则失败 |
 | `-f` | `--force` | `[<name> [<start-point>]]` | 创建分支或重置未检出且未受 protect/archive 策略保护的已有分支（本地上游支持 `@{upstream}` 解释），或配合 `-m`/`--move` 强制重命名；不带 `-f` 时同名分支以 `fatal: a branch named '<name>' already exists` 拒绝 |
@@ -68,7 +68,7 @@ branch 的**查询**形态（裸列表、`-l`/`-r`/`-a`、`--show-current`、`-v
 | | `--merged` | `[commit]`（默认 HEAD） | 只列出已合并入该提交的分支（tip 可从其到达） |
 | | `--no-merged` | `[commit]`（默认 HEAD） | 只列出尚未合并入该提交的分支 |
 | | `--sort` | `<key>` | 按 `refname`、`version:refname`（`v:refname`）、`committerdate`/`creatordate`/`authordate`（tip 提交的 committer 日期，`authordate` 为 author 日期）、`objectsize`（tip 对象字节大小）或 `objectname`（tip 提交的对象 id）排序；前导 `-` 反转（dash 形式用 `--sort=-committerdate`）。优先于 `branch.sort` 配置默认 |
-| | `--format` | `<format>` | 以 for-each-ref 格式串渲染每个分支（如 `%(refname:short)`、`%(objectname)`、`%(HEAD)`、`%(upstream)`、`%(if)`…`%(end)`）。取代默认 `* name` 列表（及 `-v`/`--column`），复用 for-each-ref atom 引擎 |
+| | `--format` | `<format>` | 以 for-each-ref 格式串渲染每个分支（如 `%(refname:short)`、`%(objectname)`、`%(HEAD)`、`%(upstream)`、`%(contents:lines=N)`、`%(if)`…`%(end)`）。取代默认 `* name` 列表（及 `-v`/`--column`），复用 for-each-ref atom 引擎，支持 `%(contents:lines=N)` 的 Git `strtoul_ui` `u32` 解析（`0..=4294967295`，接受 `+1` 与前导空白，`0` 与 `>= 2^31` 输出空串）及输出前非法 `lines=<raw>`（`lines=`、`-1`、`abc`、`4294967296`、尾随空白）预检——在有分支与零分支空列表下均以退出码 128、零 stdout 拒绝 |
 | | `--column[=<mode>]` | `always` / `auto` / `never` | 将分支列表按列布局而非每行一个（bare `--column` 即 `always`；`auto` 仅在 stdout 为终端时）。列模式显示纯文本无颜色的名称。列布局按 Git 语义：槽宽为最宽渲染条目 + 1 个填充空格（按终端显示宽度计算，CJK/组合字符对齐），列数受 `COLUMNS`（默认 80）与条目数约束；单条目宽于 `COLUMNS` 时退化为每行一个完整名称，不截断。列模式实际启用时与 `-v`/`--verbose` 同时使用会以 exit 128 拒绝，并输出 `options '--column' and '--verbose' cannot be used together`；`--no-column`、`--column=never` 与非 TTY 的 `--column=auto` 不触发。 |
 | | `--no-column` | | 不按列布局列出分支（等价于 `--column=never`），撤销先前的 `--column`（最后出现者生效）。分支默认每行一个，故单独使用时为 no-op。 |
 | `-v` | `--verbose` | | 每个分支附带其 tip 的缩写对象 ID、非零时的 `[ahead N]`/`[behind M]` 计数与提交 subject。重复（`-vv`）时额外显示上游 tracking 段 `[<upstream>: ahead N, behind M]`（计数与 `status` 相同；remote-tracking ref 未 fetch 或计数无法计算时省略计数，后者会发出 warning；无配置上游的分支不显示）。与真正启用的 `--column` 同时使用会以 exit 128 拒绝；`--no-column`、`--column=never` 与非 TTY 的 `--column=auto` 仍有效。 |

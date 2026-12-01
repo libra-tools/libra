@@ -7032,3 +7032,194 @@ fn cln02_no_tags_non_single_branch_fetches_selected_tag() {
         "unrelated tag five must not be fetched under --no-tags: {tag_lines:?}"
     );
 }
+
+// =========================================================================
+// Issue #530 (CLN-03): single-branch clone tag selection (ADR-CLN-03)
+// =========================================================================
+
+struct Cln03FxL {
+    _root: tempfile::TempDir,
+    work: std::path::PathBuf,
+    src: std::path::PathBuf,
+    oid_c: String,
+}
+
+fn cln03_fx_l() -> Cln03FxL {
+    let root = tempdir().expect("tempdir");
+    let work = root.path().to_path_buf();
+    let home = work.join("git-home");
+    fs::create_dir_all(&home).expect("create isolated git home");
+    cln02_git(&work, &home, &["init", "-q", "-b", "main", "src"]);
+    let src = work.join("src");
+    for label in ["A", "B", "C"] {
+        fs::write(src.join(format!("{label}.t")), format!("{label}\n")).expect("write fixture");
+        cln02_git(&src, &home, &["add", &format!("{label}.t")]);
+        cln02_git(&src, &home, &["commit", "-qm", label]);
+        cln02_git(&src, &home, &["tag", label]);
+        cln02_git(&src, &home, &["branch", label]);
+    }
+    cln02_git(&src, &home, &["tag", "-a", "vA", "-m", "annotated", "A"]);
+    let oid_c = cln02_git(&src, &home, &["rev-parse", "C^{commit}"]);
+    Cln03FxL {
+        _root: root,
+        work,
+        src,
+        oid_c,
+    }
+}
+
+fn cln03_tag_refs(repo: &Path) -> std::collections::BTreeSet<String> {
+    let out = super::run_libra_command(&["for-each-ref", "--format=%(refname)", "refs/tags"], repo);
+    super::assert_cli_success(&out, "for-each-ref refs/tags");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn cln03_expected_tags(names: &[&str]) -> std::collections::BTreeSet<String> {
+    names.iter().map(|name| (*name).to_string()).collect()
+}
+
+#[test]
+fn cln03_file_url_single_branch_autofollows() {
+    let fx = cln03_fx_l();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &["clone", "--single-branch", "-b", "B", &url, "d"],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone --single-branch -b B file://.../src d");
+    assert_eq!(
+        cln03_tag_refs(&fx.work.join("d")),
+        cln03_expected_tags(&["refs/tags/A", "refs/tags/B", "refs/tags/vA"])
+    );
+}
+
+#[test]
+fn cln03_filter_single_branch_autofollows() {
+    let fx = cln03_fx_l();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &[
+            "clone",
+            "--single-branch",
+            "-b",
+            "B",
+            "--filter=blob:none",
+            &url,
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(
+        &out,
+        "clone --single-branch -b B --filter=blob:none file://.../src d",
+    );
+    assert_eq!(
+        cln03_tag_refs(&fx.work.join("d")),
+        cln03_expected_tags(&["refs/tags/A", "refs/tags/B", "refs/tags/vA"])
+    );
+}
+
+#[test]
+fn cln03_no_local_single_branch_autofollows() {
+    let fx = cln03_fx_l();
+    let out = super::run_libra_command(
+        &[
+            "clone",
+            "--single-branch",
+            "-b",
+            "B",
+            "--no-local",
+            "src",
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone --single-branch -b B --no-local src d");
+    assert_eq!(
+        cln03_tag_refs(&fx.work.join("d")),
+        cln03_expected_tags(&["refs/tags/A", "refs/tags/B", "refs/tags/vA"])
+    );
+}
+
+#[test]
+fn cln03_local_path_keeps_all_tags() {
+    let fx = cln03_fx_l();
+    let out = super::run_libra_command(
+        &["clone", "--single-branch", "-b", "B", "src", "d"],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone --single-branch -b B src d");
+    assert_eq!(
+        cln03_tag_refs(&fx.work.join("d")),
+        cln03_expected_tags(&["refs/tags/A", "refs/tags/B", "refs/tags/C", "refs/tags/vA"])
+    );
+}
+
+#[test]
+fn cln03_non_single_keeps_all_tags() {
+    let fx = cln03_fx_l();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(&["clone", "-b", "B", &url, "d"], &fx.work);
+    super::assert_cli_success(&out, "clone -b B file://.../src d");
+    assert_eq!(
+        cln03_tag_refs(&fx.work.join("d")),
+        cln03_expected_tags(&["refs/tags/A", "refs/tags/B", "refs/tags/C", "refs/tags/vA"])
+    );
+}
+
+#[test]
+fn cln03_head_single_branch_tags() {
+    let fx = cln03_fx_l();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(&["clone", "--single-branch", &url, "d"], &fx.work);
+    super::assert_cli_success(&out, "clone --single-branch file://.../src d");
+    assert_eq!(
+        cln03_tag_refs(&fx.work.join("d")),
+        cln03_expected_tags(&["refs/tags/A", "refs/tags/B", "refs/tags/C", "refs/tags/vA"])
+    );
+}
+
+#[test]
+fn cln03_no_tags_single_branch() {
+    let fx = cln03_fx_l();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &[
+            "clone",
+            "--single-branch",
+            "--no-tags",
+            "-b",
+            "B",
+            &url,
+            "d",
+        ],
+        &fx.work,
+    );
+    super::assert_cli_success(
+        &out,
+        "clone --single-branch --no-tags -b B file://.../src d",
+    );
+    assert!(cln03_tag_refs(&fx.work.join("d")).is_empty());
+}
+
+#[test]
+fn cln03_unfollowed_tag_objects_not_fetched() {
+    let fx = cln03_fx_l();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(
+        &["clone", "--single-branch", "-b", "B", &url, "d"],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone --single-branch -b B file://.../src d");
+    let check = super::run_libra_command(&["cat-file", "-e", &fx.oid_c], &fx.work.join("d"));
+    assert!(
+        !check.status.success(),
+        "commit C ({}) must not be fetched when tag C is not auto-followed",
+        fx.oid_c
+    );
+}

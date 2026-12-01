@@ -6161,3 +6161,278 @@ grep_refusal_gates!(
     env = &[],
     setup = gp_noop_setup
 );
+
+// =========================================================================
+// GP-10: gitlink entries and --recurse-submodules classification (ADR-GP-11)
+// =========================================================================
+
+const GP10_H4: &str = "Libra does not search submodules yet; run libra grep inside the submodule";
+
+fn gp10_setup_fxs(repo: &Path) {
+    let upd = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,1111111111111111111111111111111111111111,sm",
+        ],
+        repo,
+    );
+    assert_cli_success(&upd, "update-index add gitlink sm");
+    let commit = run_libra_command(&["commit", "-m", "sm"], repo);
+    assert_cli_success(&commit, "commit gitlink sm");
+    fs::create_dir_all(repo.join("sm")).expect("create sm dir");
+    fs::write(repo.join("sm/inner"), "text\n").expect("write sm/inner");
+}
+
+fn gp10_setup_fxs_populated(repo: &Path) {
+    gp10_setup_fxs(repo);
+    fs::create_dir_all(repo.join("sm/.git")).expect("create sm/.git");
+}
+
+#[test]
+fn gp10_worktree_skip_stdout() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs(&repo);
+    let out = run_libra_command(&["grep", "text"], &repo);
+    assert_cli_success(&out, "grep text");
+    assert_eq!(out.stdout, b"text.txt:text\n");
+}
+
+#[test]
+fn gp10_worktree_skip_stderr() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs(&repo);
+    let out = run_libra_command(&["grep", "text"], &repo);
+    assert_cli_success(&out, "grep text");
+    assert!(
+        out.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn gp10_cached_skip() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs(&repo);
+    let out = run_libra_command(&["grep", "--cached", "text"], &repo);
+    assert_cli_success(&out, "grep --cached text");
+    assert_eq!(out.stdout, b"text.txt:text\n");
+}
+
+#[test]
+fn gp10_rev_skip() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs(&repo);
+    let out = run_libra_command(&["grep", "text", "HEAD"], &repo);
+    assert_cli_success(&out, "grep text HEAD");
+    assert_eq!(out.stdout, b"HEAD:text.txt:text\n");
+}
+
+#[test]
+fn gp10_recurse_unpopulated() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs(&repo);
+    let out = run_libra_command(&["grep", "--recurse-submodules", "text"], &repo);
+    assert_cli_success(&out, "grep --recurse-submodules text");
+    assert_eq!(out.stdout, b"text.txt:text\n");
+}
+
+#[test]
+fn gp10_recurse_no_index_ignored() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs(&repo);
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--recurse-submodules",
+            "--no-index",
+            "-e",
+            "text",
+            "--",
+            "text.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(
+        &out,
+        "grep --recurse-submodules --no-index -e text -- text.txt",
+    );
+    assert_eq!(out.stdout, b"text.txt:text\n");
+}
+
+#[test]
+fn gp10_last_flag_wins() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs_populated(&repo);
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--recurse-submodules",
+            "--no-recurse-submodules",
+            "text",
+        ],
+        &repo,
+    );
+    assert_cli_success(
+        &out,
+        "grep --recurse-submodules --no-recurse-submodules text",
+    );
+    assert_eq!(out.stdout, b"text.txt:text\n");
+}
+
+#[test]
+fn gp10_rev_skip_stderr() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs(&repo);
+    let out = run_libra_command(&["grep", "text", "HEAD"], &repo);
+    assert_cli_success(&out, "grep text HEAD");
+    assert!(
+        out.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn gp10_tree_skip() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs(&repo);
+    let out = run_libra_command(&["grep", "--tree", "HEAD", "text"], &repo);
+    assert_cli_success(&out, "grep --tree HEAD text");
+    assert_eq!(out.stdout, b"text.txt:text\n");
+}
+
+#[test]
+fn gp10_tree_skip_stderr() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs(&repo);
+    let out = run_libra_command(&["grep", "--tree", "HEAD", "text"], &repo);
+    assert_cli_success(&out, "grep --tree HEAD text");
+    assert!(
+        out.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn gp10_populated_out_of_scope() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs_populated(&repo);
+    let out = run_libra_command(
+        &["grep", "--recurse-submodules", "text", "--", "text.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "grep --recurse-submodules text -- text.txt");
+    assert_eq!(out.stdout, b"text.txt:text\n");
+}
+
+#[test]
+fn gp10_populated_excluded() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs_populated(&repo);
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--recurse-submodules",
+            "text",
+            "--",
+            ".",
+            ":(exclude)sm",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "grep --recurse-submodules text -- . :(exclude)sm");
+    assert_eq!(out.stdout, b"text.txt:text\n");
+}
+
+grep_refusal_gates!(
+    U gp10_untracked__msg, gp10_untracked__code, gp10_untracked__exit,
+      gp10_untracked__stdout, gp10_untracked__json, gp10_untracked__machine_lines,
+      gp10_untracked__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "--untracked not supported with --recurse-submodules",
+    argv = &["grep", "--recurse-submodules", "--untracked", "text"],
+    env = &[],
+    setup = gp10_setup_fxs
+);
+
+grep_refusal_gates!(
+    X gp10_populated__msg, gp10_populated__code, gp10_populated__exit,
+      gp10_populated__stdout, gp10_populated__json, gp10_populated__machine_lines,
+      gp10_populated__machine_json, gp10_populated__hint;
+    msg = "--recurse-submodules cannot search populated submodule 'sm'",
+    hint = GP10_H4,
+    argv = &["grep", "--recurse-submodules", "text"],
+    env = &[],
+    setup = gp10_setup_fxs_populated
+);
+
+grep_refusal_gates!(
+    X gp10_populated_cached__msg, gp10_populated_cached__code, gp10_populated_cached__exit,
+      gp10_populated_cached__stdout, gp10_populated_cached__json, gp10_populated_cached__machine_lines,
+      gp10_populated_cached__machine_json, gp10_populated_cached__hint;
+    msg = "--recurse-submodules cannot search populated submodule 'sm'",
+    hint = GP10_H4,
+    argv = &["grep", "--recurse-submodules", "--cached", "text"],
+    env = &[],
+    setup = gp10_setup_fxs_populated
+);
+
+grep_refusal_gates!(
+    X gp10_populated_rev__msg, gp10_populated_rev__code, gp10_populated_rev__exit,
+      gp10_populated_rev__stdout, gp10_populated_rev__json, gp10_populated_rev__machine_lines,
+      gp10_populated_rev__machine_json, gp10_populated_rev__hint;
+    msg = "--recurse-submodules cannot search populated submodule 'sm'",
+    hint = GP10_H4,
+    argv = &["grep", "--recurse-submodules", "text", "HEAD"],
+    env = &[],
+    setup = gp10_setup_fxs_populated
+);
+
+grep_refusal_gates!(
+    X gp10_populated_inner_path__msg, gp10_populated_inner_path__code, gp10_populated_inner_path__exit,
+      gp10_populated_inner_path__stdout, gp10_populated_inner_path__json, gp10_populated_inner_path__machine_lines,
+      gp10_populated_inner_path__machine_json, gp10_populated_inner_path__hint;
+    msg = "--recurse-submodules cannot search populated submodule 'sm'",
+    hint = GP10_H4,
+    argv = &["grep", "--recurse-submodules", "text", "--", "sm/inner"],
+    env = &[],
+    setup = gp10_setup_fxs_populated
+);
+
+grep_refusal_gates!(
+    X gp10_populated_glob_inside__msg, gp10_populated_glob_inside__code, gp10_populated_glob_inside__exit,
+      gp10_populated_glob_inside__stdout, gp10_populated_glob_inside__json, gp10_populated_glob_inside__machine_lines,
+      gp10_populated_glob_inside__machine_json, gp10_populated_glob_inside__hint;
+    msg = "--recurse-submodules cannot search populated submodule 'sm'",
+    hint = GP10_H4,
+    argv = &["grep", "--recurse-submodules", "text", "--", "sm/*"],
+    env = &[],
+    setup = gp10_setup_fxs_populated
+);
+
+grep_refusal_gates!(
+    X gp10_populated_tree__msg, gp10_populated_tree__code, gp10_populated_tree__exit,
+      gp10_populated_tree__stdout, gp10_populated_tree__json, gp10_populated_tree__machine_lines,
+      gp10_populated_tree__machine_json, gp10_populated_tree__hint;
+    msg = "--recurse-submodules cannot search populated submodule 'sm'",
+    hint = GP10_H4,
+    argv = &["grep", "--recurse-submodules", "--tree", "HEAD", "text"],
+    env = &[],
+    setup = gp10_setup_fxs_populated
+);

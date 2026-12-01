@@ -7,7 +7,8 @@ use std::{fs, path::Path, process::Output};
 use tempfile::{TempDir, tempdir};
 
 use super::{
-    assert_cli_success, create_committed_repo_via_cli, parse_json_stdout, run_libra_command,
+    assert_cli_success, create_committed_repo_via_cli, parse_cli_error_stderr, parse_json_stdout,
+    run_libra_command, run_libra_command_with_stdin,
 };
 
 fn stdout_str(output: &Output) -> String {
@@ -869,4 +870,398 @@ fn issue_554_union_eof() {
         out, b"line1\nline2\nline3x\nline3y",
         "AC8: ours has LF, theirs lacks LF"
     );
+}
+
+fn hash_object_stdin(repo_root: &std::path::Path, content: &str) -> String {
+    let out = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], repo_root, content);
+    assert_cli_success(&out, "hash-object -w --stdin");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn snapshot_dir_files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    use std::collections::BTreeMap;
+    let mut map = BTreeMap::new();
+    fn walk(base: &std::path::Path, cur: &std::path::Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let Ok(entries) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let rel = p
+                .strip_prefix(base)
+                .expect("strip prefix")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if let Ok(bytes) = fs::read(&p) {
+                out.insert(rel, bytes);
+            }
+        }
+    }
+    if dir.exists() {
+        walk(dir, dir, &mut map);
+    }
+    map
+}
+
+fn snapshot_worktree_files(
+    repo_root: &std::path::Path,
+) -> std::collections::BTreeMap<String, Vec<u8>> {
+    use std::collections::BTreeMap;
+    let mut map = BTreeMap::new();
+    fn walk(base: &std::path::Path, cur: &std::path::Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let Ok(entries) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let rel = p
+                .strip_prefix(base)
+                .expect("strip prefix")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == ".libra" || rel.starts_with(".libra/") {
+                continue;
+            }
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if let Ok(bytes) = fs::read(&p) {
+                out.insert(rel, bytes);
+            }
+        }
+    }
+    walk(repo_root, repo_root, &mut map);
+    map
+}
+
+#[test]
+fn issue_554_object_spec_rejections() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+
+    let valid_oid = hash_object_stdin(root, "base\n");
+    // Real absolute file on disk to prove rejected absolute specs never fall back to filesystem reads.
+    let abs_file = root.join("real_file.txt");
+    fs::write(&abs_file, b"secret\n").expect("write abs_file");
+    let abs_str = abs_file.to_string_lossy().to_string();
+
+    let assert_rejected = |args: &[&str], expected_code: &str, label: &str| {
+        let out = run_libra_command(args, root);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{label}: expected exit 128, got {:?}, stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{label}: stdout must be empty on rejection, got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let (_, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, expected_code, "{label}: {report:?}");
+    };
+
+    // AC1: absolute path object spec rejected (never falls back to file read).
+    assert_rejected(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &abs_str,
+            &valid_oid,
+            &valid_oid,
+        ],
+        "LBR-CLI-002",
+        "AC1 absolute unix path",
+    );
+    assert_rejected(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            "C:/outside/file.txt",
+            &valid_oid,
+            &valid_oid,
+        ],
+        "LBR-CLI-002",
+        "AC1 absolute drive path",
+    );
+
+    // AC2: index spec with `..` escaping repo rejected.
+    assert_rejected(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":../outside.txt",
+            &valid_oid,
+            &valid_oid,
+        ],
+        "LBR-CLI-002",
+        "AC2 leading ..",
+    );
+    assert_rejected(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":sub/../../escape.txt",
+            &valid_oid,
+            &valid_oid,
+        ],
+        "LBR-CLI-002",
+        "AC2 nested ..",
+    );
+
+    // AC3: stage `:0:`..`:3:` index specs rejected under unified unsupported rule.
+    for stage in 0..=3 {
+        let spec = format!(":{stage}:orig.txt");
+        assert_rejected(
+            &[
+                "merge-file",
+                "--object-id",
+                "-p",
+                &spec,
+                &valid_oid,
+                &valid_oid,
+            ],
+            "LBR-UNSUPPORTED-001",
+            &format!("AC3 stage :{stage}:"),
+        );
+    }
+
+    // AC4: revision / tree expressions rejected.
+    for rev_expr in ["HEAD:orig.txt", "HEAD^{tree}", "main~1", "HEAD"] {
+        assert_rejected(
+            &[
+                "merge-file",
+                "--object-id",
+                "-p",
+                rev_expr,
+                &valid_oid,
+                &valid_oid,
+            ],
+            "LBR-CLI-002",
+            &format!("AC4 rev/tree {rev_expr}"),
+        );
+    }
+
+    // AC5: search expressions rejected.
+    for search_expr in [":/search-term", ":^/search-term"] {
+        assert_rejected(
+            &[
+                "merge-file",
+                "--object-id",
+                "-p",
+                search_expr,
+                &valid_oid,
+                &valid_oid,
+            ],
+            "LBR-CLI-002",
+            &format!("AC5 search {search_expr}"),
+        );
+    }
+
+    // AC6: `--json` object mode rejected.
+    assert_rejected(
+        &[
+            "--json",
+            "merge-file",
+            "--object-id",
+            "-p",
+            &valid_oid,
+            &valid_oid,
+            &valid_oid,
+        ],
+        "LBR-UNSUPPORTED-001",
+        "AC6 --json object mode",
+    );
+
+    // AC7: `--machine` object mode rejected.
+    assert_rejected(
+        &[
+            "--machine",
+            "merge-file",
+            "--object-id",
+            "-p",
+            &valid_oid,
+            &valid_oid,
+            &valid_oid,
+        ],
+        "LBR-UNSUPPORTED-001",
+        "AC7 --machine object mode",
+    );
+
+    // AC8: compliant `:path` index spec gives explicit not-yet-implemented diagnostic.
+    assert_rejected(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":orig.txt",
+            ":base.txt",
+            ":other.txt",
+        ],
+        "LBR-UNSUPPORTED-001",
+        "AC8 compliant index spec not yet implemented",
+    );
+}
+
+#[test]
+fn issue_554_sha1_oid_clean() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init sha1 repo");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], root),
+        "config user.email",
+    );
+
+    // Create an initial commit so we have real index, refs, and non-blob (commit/tree) OIDs.
+    fs::write(root.join("tracked.txt"), b"initial\n").expect("write tracked.txt");
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], root), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit",
+    );
+    let commit_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    let tree_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], root).stdout)
+            .trim()
+            .to_string();
+
+    // Write three SHA-1 blobs matching the Git clean merge fixture.
+    let base_oid = hash_object_stdin(root, "line1\nline2\nline3\n");
+    let ours_oid = hash_object_stdin(root, "line1-ours\nline2\nline3\n");
+    let theirs_oid = hash_object_stdin(root, "line1\nline2\nline3-theirs\n");
+    let conflict_ours_oid = hash_object_stdin(root, "line1\nours-conflict\nline3\n");
+    let conflict_theirs_oid = hash_object_stdin(root, "line1\ntheirs-conflict\nline3\n");
+
+    // Capture all four read-only snapshots BEFORE running merge-file --object-id.
+    let objects_before = snapshot_dir_files(&root.join(".libra/objects"));
+    let index_before = fs::read(root.join(".libra/index")).expect("read index before");
+    let refs_before = run_libra_command(&["show-ref"], root).stdout;
+    let head_before = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+    let worktree_before = snapshot_worktree_files(root);
+
+    // AC1 & AC2: three SHA-1 blob OIDs clean merge to stdout matches Git fixture and exits 0.
+    let clean = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &ours_oid,
+            &base_oid,
+            &theirs_oid,
+        ],
+        root,
+    );
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "AC2: clean SHA-1 oid merge must exit 0, stderr={}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    assert_eq!(
+        clean.stdout, b"line1-ours\nline2\nline3-theirs\n",
+        "AC1: stdout must match Git clean merge fixture"
+    );
+
+    // AC3: missing OID rejected before merge.
+    let missing_oid = "0123456789abcdef0123456789abcdef01234567";
+    let missing_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            missing_oid,
+            &base_oid,
+            &theirs_oid,
+        ],
+        root,
+    );
+    assert_eq!(missing_out.status.code(), Some(128));
+    assert!(missing_out.stdout.is_empty());
+    let (_, missing_report) = parse_cli_error_stderr(&missing_out.stderr);
+    assert_eq!(missing_report.error_code, "LBR-CLI-003");
+
+    // AC4: non-blob OIDs (commit and tree) rejected before merge.
+    for (kind, non_blob_oid) in [("commit", &commit_oid), ("tree", &tree_oid)] {
+        let non_blob_out = run_libra_command(
+            &[
+                "merge-file",
+                "--object-id",
+                "-p",
+                non_blob_oid,
+                &base_oid,
+                &theirs_oid,
+            ],
+            root,
+        );
+        assert_eq!(
+            non_blob_out.status.code(),
+            Some(128),
+            "AC4: non-blob {kind} oid must exit 128"
+        );
+        assert!(non_blob_out.stdout.is_empty());
+        let (_, report) = parse_cli_error_stderr(&non_blob_out.stderr);
+        assert_eq!(report.error_code, "LBR-CLI-003");
+        assert!(
+            report.message.contains("not a blob"),
+            "AC4 {kind}: {}",
+            report.message
+        );
+    }
+
+    // M554-12 boundaries: non-`-p` and conflict cases are explicitly rejected without writes.
+    let no_p = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            &ours_oid,
+            &base_oid,
+            &theirs_oid,
+        ],
+        root,
+    );
+    assert_eq!(no_p.status.code(), Some(128));
+    assert!(no_p.stdout.is_empty());
+
+    let conflict_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &conflict_ours_oid,
+            &base_oid,
+            &conflict_theirs_oid,
+        ],
+        root,
+    );
+    assert_eq!(conflict_out.status.code(), Some(128));
+    assert!(conflict_out.stdout.is_empty());
+
+    // AC5-AC8: all four snapshots remain completely unchanged after `-p` object operations.
+    let objects_after = snapshot_dir_files(&root.join(".libra/objects"));
+    let index_after = fs::read(root.join(".libra/index")).expect("read index after");
+    let refs_after = run_libra_command(&["show-ref"], root).stdout;
+    let head_after = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+    let worktree_after = snapshot_worktree_files(root);
+
+    assert_eq!(objects_before, objects_after, "AC5: object store unchanged");
+    assert_eq!(index_before, index_after, "AC6: index unchanged");
+    assert_eq!(refs_before, refs_after, "AC7: refs unchanged");
+    assert_eq!(head_before, head_after, "AC7: HEAD unchanged");
+    assert_eq!(worktree_before, worktree_after, "AC8: worktree unchanged");
 }

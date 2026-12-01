@@ -308,7 +308,7 @@ async fn stage_path(path: &str) -> CliResult<()> {
         }
     }
     if cleared {
-        index.save(&index_path).map_err(|error| {
+        crate::utils::index_tx::publish(&index, &index_path).map_err(|error| {
             CliError::fatal(format!("failed to save index: {error}"))
                 .with_exit_code(128)
                 .with_stable_code(StableErrorCode::RepoStateInvalid)

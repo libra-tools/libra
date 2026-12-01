@@ -20,16 +20,16 @@ libra rev-list [OPTIONS] [SPEC]
 
 | 标志 | 说明 |
 |------|-------------|
-| `-n <N>`, `--max-count <N>` | 遍历（或全量路径上过滤）后最多输出 `N` 个提交。合格的单一 tip 调用会在产出 `skip + N` 笔后停止载入。 |
-| `--skip <N>` | 输出或计数前跳过前 `N` 个提交。 |
+| `-<N>`, `-n <N>`, `--max-count <N>` | 遍历（或全量路径上过滤）后最多输出 `N` 个提交。接受有符号 32 位整数（允许前导空白与 `+`/`-`），负值表示不限；可重复指定，按 argv 顺序逐次校验并取末者生效；非整数取值报 `'<v>': not an integer`（`LBR-CLI-002`，退出 129，Git 为 128）。合格的单一 tip 调用会在产出 `skip + N` 笔后停止载入。 |
+| `--skip <N>` | 输出或计数前跳过前 `N` 个提交。接受有符号 32 位整数，负值视为 `0`；可重复指定并逐次校验，末者生效。 |
 | `--reverse` | 反转所选提交的输出顺序。先应用提交限制（`--max-count`/`--skip`），再反转结果。 |
 | `--all` | 以所有 ref（分支、远程跟踪分支和标签）和当前 HEAD 为遍历起点，叠加于任何显式 `<SPEC>`。 |
 | `--date-order` | 按提交者日期优先顺序（最新优先）显示提交。作为默认单一 tip walker 的 parity no-op。与 Git 不同，Libra 不额外施加 topo「父提交不先于其子提交」约束（仅在提交者日期发生偏斜时可观察到差异）。 |
 | `--count` | 只打印过滤后的提交数量。 |
 | `--merges` | 只打印至少有两个父提交的 merge commit。 |
 | `--no-merges` | 排除至少有两个父提交的 merge commit。 |
-| `--min-parents <N>` | 只打印至少有 `N` 个父提交的提交。 |
-| `--max-parents <N>` | 只打印最多有 `N` 个父提交的提交。 |
+| `--min-parents <N>` | 只打印至少有 `N` 个父提交的提交。接受有符号 32 位整数，负值视为 `0`；可重复指定并逐次校验，末者生效。 |
+| `--max-parents <N>` | 只打印最多有 `N` 个父提交的提交。接受有符号 32 位整数，负值表示不限；可重复指定并逐次校验，末者生效。 |
 | `--parents` | 在每个提交后打印父提交 ID。 |
 | `--timestamp` | 在每个提交前打印提交者时间戳，字段顺序与 Git 的 `timestamp commit [parents...]` 一致。 |
 | `--boundary` | 额外打印处于前沿的边界提交——被列出提交的、自身未被列出的父提交（被 `^spec`/范围起点排除，或在 `--max-count`/`--skip` 切割之外），每个以 `-` 前缀。通常置于列出提交之后；在 `--reverse` 下整个输出流被反转，因此边界提交会置于最前。边界提交经同一渲染路径输出，因此 `--parents`/`--children`/`--timestamp` 元数据会保留（两个与 Git 一致的合并细节：`--first-parent --parents` 下未被遍历的第二父边界以裸 `-id` 输出；`--children` 下边界提交的子提交从输出集派生）。`--count` 会把边界提交计入总数。 |
@@ -44,6 +44,7 @@ libra rev-list [OPTIONS] [SPEC]
 libra rev-list
 libra rev-list HEAD
 libra rev-list --count HEAD
+libra rev-list -3 HEAD
 libra rev-list -n 5 HEAD
 libra rev-list --reverse HEAD
 libra rev-list --all
@@ -163,5 +164,6 @@ def5678901234567890abcdef12345678abc1234
 | 场景 | StableErrorCode | 退出码 |
 |----------|-----------------|------|
 | 无效目标引用 | `LBR-CLI-003` | 129 |
+| 非整数计数选项（`'<v>': not an integer`；Git 为 128） | `LBR-CLI-002` | 129 |
 | 无法读取仓库元数据 | `LBR-IO-001` | 128 |
 | 存储的引用/对象损坏 | `LBR-REPO-002` | 128 |

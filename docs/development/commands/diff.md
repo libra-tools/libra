@@ -45,7 +45,7 @@ flowchart TD
 
 - 本节依据本地 main 分支提交历史重写，筛选与该命令实现、测试或文档路径直接相关的提交；以下是归纳后的实现脉络。
 - 2025-11-29 `4a66aa45`（`feat(blame, diff): add blame support, bump the git-internal version (#70)`）：基础实现节点：add blame support, bump the git-internal version (#70)；当前实现的主要轮廓可追溯到该提交。
-- 2026-06-05 `a9e6093e`（`feat(diff): add -W/--function-context hunk expansion`）：历史节点；`-W`/`--function-context` 当前并未在 `DiffArgs` 中公开，该行为已不在当前实现内。
+- 2026-06-05 `a9e6093e`（`feat(diff): add -W/--function-context hunk expansion`）：历史节点；随后在 `DIFF-08`（#852）重新公开并接入 `compute_unified_hunks_with_options` / `compute_unified_hunks_function_context_inner`（基于 `utils::funcname` 默认函数头规则，覆盖仓库模式、`--no-index`、重命名、textconv 与 `--ignore-blank-lines` 组合）。
 - 2026-06-05 `45de394f`（`feat(diff): add --word-diff with plain/color and configurable regex`）：历史节点。`--word-diff[=plain|color|porcelain|none]` 现已在 `DiffArgs` 中公开并实现（见下方专门行）；P1-08c1 已补 bare `--color-words`；P1-08c2 继续公开 regex-valued shorthand 与 `--word-diff-regex`。
 - 2026-06-07 `6ef353a3`（`fix(diff): close compatibility plan gaps`）：实现修正：close compatibility plan gaps；该节点把边界行为、错误处理或兼容差异纳入当前实现约束。
 - 2026-07-09（plan-20260708 P0-06）：stdout 下游提前关闭时经全局入口与 `Pager` 输出层静默正常终止，不打印 panic/backtrace/`Broken pipe` 诊断。回归覆盖：`compat_broken_pipe_output`。

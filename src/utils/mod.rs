@@ -22,6 +22,7 @@ pub mod convert;
 pub mod git_color;
 pub mod index_tx;
 pub mod test;
+pub(crate) mod versioncmp;
 
 #[cfg(test)]
 mod ignore_cli_tests;

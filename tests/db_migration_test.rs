@@ -376,7 +376,7 @@ async fn worktree_layout_capability_upgrade_is_metadata_only_and_idempotent() {
             .unwrap(),
         SchemaCompatibility::UpgradeRequired {
             current_version: Some(2026101902),
-            latest_version: 2026120101,
+            latest_version: 2026120102,
         }
     ));
 }
@@ -432,7 +432,7 @@ async fn worktree_layout_capability_is_present_in_a_fresh_repository() {
         db::schema::current_schema_version_for_role(&conn, DatabaseRole::Repository)
             .await
             .unwrap(),
-        Some(2026120101)
+        Some(2026120102)
     );
     conn.close().await.unwrap();
     let reopened =
@@ -454,8 +454,8 @@ async fn agent_session_commit_schema_is_repository_only_and_forward_only() {
     assert!(commit.down.is_none(), "CX-11 stays forward-only");
     assert_eq!(
         repository.last().map(|migration| migration.version),
-        Some(2026120101),
-        "SY-01 symbolic_reference is the repository tip after PM-01"
+        Some(2026120102),
+        "I1048-05 namespace_reference is the repository tip after SY-01"
     );
     for role in [
         DatabaseRole::GlobalConfig,
@@ -489,11 +489,20 @@ async fn agent_session_commit_schema_is_repository_only_and_forward_only() {
         db::schema::current_schema_version_for_role(&conn, DatabaseRole::Repository)
             .await
             .unwrap(),
-        Some(2026120101)
+        Some(2026120102)
     );
+    // Verify 2026102201 itself refuses rollback on a DB migrated up to 2026102201
+    // (newer forward-only migrations like 2026120102 would otherwise reject first).
+    let (_cx_dir, cx_url, _cx_path) = fresh_db_url();
+    let cx_conn = connect(&cx_url).await;
+    all_builtin_runner()
+        .unwrap()
+        .run_pending_up_to(&cx_conn, version)
+        .await
+        .unwrap();
     let error = all_builtin_runner()
         .unwrap()
-        .rollback_to(&conn, 2026101902)
+        .rollback_to(&cx_conn, 2026101902)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -503,7 +512,7 @@ async fn agent_session_commit_schema_is_repository_only_and_forward_only() {
             name: "agent_session_commit"
         }
     ));
-    assert!(table_exists(&conn, "agent_session_commit").await);
+    assert!(table_exists(&cx_conn, "agent_session_commit").await);
 }
 
 #[tokio::test]
@@ -6377,6 +6386,15 @@ async fn pre_hermes_repository() -> CheckRebuildRepo {
         String::from_utf8_lossy(&init.stderr)
     );
     let conn = connect(&repo.url()).await;
+    // Strip the forward-only I1048-05 (`2026120102_namespace_reference`) table
+    // and receipt from this synthetic pre-hermes test fixture so `rollback_to`
+    // can rewind the reversible migrations down to `PRE_HERMES_TIP`.
+    check_rebuild_exec(&conn, "DROP TABLE IF EXISTS namespace_reference").await;
+    check_rebuild_exec(
+        &conn,
+        "DELETE FROM schema_versions WHERE version = 2026120102",
+    )
+    .await;
     let rolled_back = all_builtin_runner()
         .expect("builtin registry")
         .rollback_to(&conn, PRE_HERMES_TIP)
@@ -8535,7 +8553,10 @@ async fn sy01_schema_and_unique_index() {
         )
         .unwrap();
     let current = old_runner.current_version_readonly(&conn).await.unwrap();
-    assert_eq!(current, Some(SY01_VERSION));
+    assert!(
+        current >= Some(SY01_VERSION),
+        "expected current version >= {SY01_VERSION}, got {current:?}"
+    );
     assert_eq!(old_runner.max_registered_version(), Some(PRE_SY01_VERSION));
     assert!(current > old_runner.max_registered_version());
 }
@@ -8635,8 +8656,11 @@ async fn sy01_fresh_and_upgrade_converge() {
     let newly_applied = runner
         .run_pending(&up_conn)
         .await
-        .expect("upgrade pre-SY-01 to SY-01");
-    assert_eq!(newly_applied, vec![SY01_VERSION]);
+        .expect("upgrade pre-SY-01 to tip");
+    assert!(
+        newly_applied.contains(&SY01_VERSION),
+        "upgrade must apply SY-01 ({SY01_VERSION}), applied: {newly_applied:?}"
+    );
 
     // Both converge to identical table columns, index SQL, and receipt version.
     assert_eq!(
@@ -8649,12 +8673,9 @@ async fn sy01_fresh_and_upgrade_converge() {
     );
     assert_eq!(
         runner.current_version(&fresh_conn).await.unwrap(),
-        Some(SY01_VERSION)
+        runner.current_version(&up_conn).await.unwrap()
     );
-    assert_eq!(
-        runner.current_version(&up_conn).await.unwrap(),
-        Some(SY01_VERSION)
-    );
+    assert!(runner.current_version(&fresh_conn).await.unwrap() >= Some(SY01_VERSION));
 }
 
 #[tokio::test]
@@ -8666,7 +8687,10 @@ async fn sy01_up_is_idempotent() {
         .run_pending_up_to(&conn, PRE_SY01_VERSION)
         .await
         .unwrap();
-    assert_eq!(runner.run_pending(&conn).await.unwrap(), vec![SY01_VERSION]);
+    assert_eq!(
+        runner.run_pending_up_to(&conn, SY01_VERSION).await.unwrap(),
+        vec![SY01_VERSION]
+    );
 
     conn.execute_unprepared(
         "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/topic', 'refs/heads/main', NULL)",
@@ -8677,8 +8701,14 @@ async fn sy01_up_is_idempotent() {
     let cols_before = sy01_table_columns(&conn).await;
     let idx_before = sy01_index_sql(&conn, "idx_symbolic_reference_name_scope").await;
 
-    // Second run_pending is a complete no-op.
-    assert!(runner.run_pending(&conn).await.unwrap().is_empty());
+    // Second run_pending_up_to(SY01_VERSION) is a complete no-op.
+    assert!(
+        runner
+            .run_pending_up_to(&conn, SY01_VERSION)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // Re-executing the raw forward SQL directly is also idempotent (IF NOT EXISTS).
     let sy01_sql = builtin_migrations()
         .into_iter()
@@ -8712,7 +8742,7 @@ async fn sy01_down_empty_and_nonempty_guard() {
     let (_dir, url, _path) = fresh_db_url();
     let conn = connect(&url).await;
     let runner = all_builtin_runner().unwrap();
-    runner.run_pending(&conn).await.unwrap();
+    runner.run_pending_up_to(&conn, SY01_VERSION).await.unwrap();
     assert!(table_exists(&conn, "symbolic_reference").await);
 
     // 1. Empty table `down` cleanly drops table, index, and receipt.
@@ -8734,7 +8764,10 @@ async fn sy01_down_empty_and_nonempty_guard() {
     );
 
     // 2. Re-apply `up`, insert a user row, and prove `down` fails closed preserving row & receipt.
-    assert_eq!(runner.run_pending(&conn).await.unwrap(), vec![SY01_VERSION]);
+    assert_eq!(
+        runner.run_pending_up_to(&conn, SY01_VERSION).await.unwrap(),
+        vec![SY01_VERSION]
+    );
     conn.execute_unprepared(
         "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/keep-me', 'nowhere', NULL)",
     )
@@ -8787,7 +8820,7 @@ async fn sy01_fault_injection_rolls_back() {
         .expect("inject colliding view");
 
     let err = runner
-        .run_pending(&conn)
+        .run_pending_up_to(&conn, SY01_VERSION)
         .await
         .expect_err("colliding view must cause SY-01 migration failure");
     assert!(
@@ -8823,11 +8856,387 @@ async fn sy01_fault_injection_rolls_back() {
     conn.execute_unprepared("DROP VIEW symbolic_reference")
         .await
         .unwrap();
-    assert_eq!(runner.run_pending(&conn).await.unwrap(), vec![SY01_VERSION]);
+    assert_eq!(
+        runner.run_pending_up_to(&conn, SY01_VERSION).await.unwrap(),
+        vec![SY01_VERSION]
+    );
     assert!(table_exists(&conn, "symbolic_reference").await);
     assert!(
         sy01_index_sql(&conn, "idx_symbolic_reference_name_scope")
             .await
             .is_some()
     );
+}
+
+// =========================================================================
+// Issue #1048 (I1048-05): Repository-only forward-only `namespace_reference`
+// migration (2026120102, monotonically after SY-01 2026120101)
+// =========================================================================
+
+const I1048_NS_VERSION: i64 = 2026120102;
+const PRE_I1048_NS_VERSION: i64 = 2026120101;
+static I1048_FAIL_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn i1048_snapshot_dir(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    fn walk(base: &Path, cur: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(cur).expect("read_dir") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).expect("symlink_metadata");
+            let rel = path.strip_prefix(base).expect("strip_prefix").to_path_buf();
+            if meta.is_dir() {
+                walk(base, &path, out);
+            } else {
+                out.insert(rel, std::fs::read(&path).expect("read bytes"));
+            }
+        }
+    }
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn i1048_run_libra(binary: &Path, cwd: &Path, home: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(binary)
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join("xdg"))
+        .env("LIBRA_CONFIG_GLOBAL_DB", home.join("global.db"))
+        .env("LIBRA_CONFIG_SYSTEM_DB", home.join("system.db"))
+        .env("LIBRA_STORAGE_BACKEND", "sqlite")
+        .env("LIBRA_TEST", "1")
+        .output()
+        .expect("spawn libra")
+}
+
+#[tokio::test]
+async fn namespace_reference_repository_allowlist() {
+    let repo_migrations = db::schema::migrations_for_role(DatabaseRole::Repository);
+    let entry = repo_migrations
+        .iter()
+        .find(|m| m.version == I1048_NS_VERSION && m.name == "namespace_reference")
+        .expect("Repository allowlist must include 2026120102_namespace_reference");
+    assert!(
+        entry.down.is_none(),
+        "I1048-05 namespace_reference migration must be forward-only"
+    );
+}
+
+#[tokio::test]
+async fn namespace_reference_failed_up_leaves_no_table() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner
+        .run_pending_up_to(&conn, PRE_I1048_NS_VERSION)
+        .await
+        .unwrap();
+
+    let err = {
+        let _lock = I1048_FAIL_ENV_LOCK.lock().await;
+        let _g1 = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _g2 = ScopedEnvVar::set(
+            "LIBRA_TEST_MIGRATION_FAIL_AFTER",
+            I1048_NS_VERSION.to_string(),
+        );
+        runner
+            .run_pending(&conn)
+            .await
+            .expect_err("injected failure after up must abort transaction")
+    };
+    assert!(
+        err.to_string().contains("LIBRA_TEST_MIGRATION_FAIL_AFTER"),
+        "expected injected failure message, got: {err}"
+    );
+    assert!(
+        !table_exists(&conn, "namespace_reference").await,
+        "rolled-back migration must leave no namespace_reference table"
+    );
+}
+
+#[tokio::test]
+async fn namespace_reference_failed_up_leaves_no_ledger_row() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner
+        .run_pending_up_to(&conn, PRE_I1048_NS_VERSION)
+        .await
+        .unwrap();
+
+    let err = {
+        let _lock = I1048_FAIL_ENV_LOCK.lock().await;
+        let _g1 = ScopedEnvVar::set("LIBRA_TEST", "1");
+        let _g2 = ScopedEnvVar::set(
+            "LIBRA_TEST_MIGRATION_FAIL_AFTER",
+            I1048_NS_VERSION.to_string(),
+        );
+        runner
+            .run_pending(&conn)
+            .await
+            .expect_err("injected failure after up must abort transaction")
+    };
+    assert!(
+        err.to_string().contains("LIBRA_TEST_MIGRATION_FAIL_AFTER"),
+        "expected injected failure message, got: {err}"
+    );
+    let count: i64 = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "SELECT COUNT(*) FROM schema_versions WHERE version = ?",
+            [I1048_NS_VERSION.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "rolled-back migration must leave no 2026120102 row in schema_versions"
+    );
+}
+
+#[tokio::test]
+async fn namespace_reference_global_receipt_unchanged() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let global_db = home.join("global.db");
+    let global_conn =
+        db::create_database_for_role(global_db.to_str().unwrap(), DatabaseRole::GlobalConfig)
+            .await
+            .expect("create isolated global config db");
+    let before =
+        db::schema::current_schema_version_for_role(&global_conn, DatabaseRole::GlobalConfig)
+            .await
+            .unwrap();
+    global_conn.close().await.unwrap();
+
+    let init = i1048_run_libra(
+        Path::new(env!("CARGO_BIN_EXE_libra")),
+        &repo,
+        &home,
+        &["init", "--vault", "false"],
+    );
+    assert!(
+        init.status.success(),
+        "libra init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let global_conn =
+        db::establish_connection_for_role(global_db.to_str().unwrap(), DatabaseRole::GlobalConfig)
+            .await
+            .expect("reopen isolated global config db");
+    let after =
+        db::schema::current_schema_version_for_role(&global_conn, DatabaseRole::GlobalConfig)
+            .await
+            .unwrap();
+    assert_eq!(
+        after, before,
+        "GlobalConfig receipt must be unchanged by Repository migration"
+    );
+    assert!(!table_exists(&global_conn, "namespace_reference").await);
+    global_conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn namespace_reference_system_receipt_unchanged() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let system_db = home.join("system.db");
+    let system_conn =
+        db::create_database_for_role(system_db.to_str().unwrap(), DatabaseRole::SystemConfig)
+            .await
+            .expect("create isolated system config db");
+    let before =
+        db::schema::current_schema_version_for_role(&system_conn, DatabaseRole::SystemConfig)
+            .await
+            .unwrap();
+    system_conn.close().await.unwrap();
+
+    let init = i1048_run_libra(
+        Path::new(env!("CARGO_BIN_EXE_libra")),
+        &repo,
+        &home,
+        &["init", "--vault", "false"],
+    );
+    assert!(
+        init.status.success(),
+        "libra init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let system_conn =
+        db::establish_connection_for_role(system_db.to_str().unwrap(), DatabaseRole::SystemConfig)
+            .await
+            .expect("reopen isolated system config db");
+    let after =
+        db::schema::current_schema_version_for_role(&system_conn, DatabaseRole::SystemConfig)
+            .await
+            .unwrap();
+    assert_eq!(
+        after, before,
+        "SystemConfig receipt must be unchanged by Repository migration"
+    );
+    assert!(!table_exists(&system_conn, "namespace_reference").await);
+    system_conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn namespace_reference_repository_ledger_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repository.db");
+    let conn = db::create_database_for_role(path.to_str().unwrap(), DatabaseRole::Repository)
+        .await
+        .expect("create repository db");
+    assert!(table_exists(&conn, "namespace_reference").await);
+    let recorded: Option<String> = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "SELECT name FROM schema_versions WHERE version = ?",
+            [I1048_NS_VERSION.into()],
+        ))
+        .await
+        .unwrap()
+        .map(|row| row.try_get_by_index(0).unwrap());
+    assert_eq!(
+        recorded.as_deref(),
+        Some("namespace_reference"),
+        "Repository schema_versions ledger must record 2026120102 namespace_reference"
+    );
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn namespace_reference_global_ledger_excludes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("global.db");
+    let conn = db::create_database_for_role(path.to_str().unwrap(), DatabaseRole::GlobalConfig)
+        .await
+        .expect("create global config db");
+    assert!(
+        !table_exists(&conn, "schema_versions").await,
+        "GlobalConfig must not contain Repository schema_versions table"
+    );
+    assert!(!table_exists(&conn, "namespace_reference").await);
+    let config_count: i64 = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "SELECT COUNT(*) FROM configuration_schema_versions WHERE version = ?",
+            [I1048_NS_VERSION.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(
+        config_count, 0,
+        "GlobalConfig configuration_schema_versions ledger must exclude 2026120102"
+    );
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn namespace_reference_old_binary_refuses() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let current = Path::new(env!("CARGO_BIN_EXE_libra"));
+    let init = i1048_run_libra(current, &repo, &home, &["init", "--vault", "false"]);
+    assert!(
+        init.status.success(),
+        "current binary init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let libra_dir = repo.join(".libra");
+    let db_path = libra_dir.join("libra.db");
+    assert!(db_path.exists(), "expected repository sqlite db");
+
+    // Verify pre-I1048-05 schema preflight rejects 2026120102 with zero writes.
+    let before_bytes = i1048_snapshot_dir(&libra_dir);
+    let url = format!("sqlite://{}", db_path.display());
+    let conn = Database::connect(&url).await.expect("connect repo db");
+    let mut pre_i1048_runner = MigrationRunner::new();
+    pre_i1048_runner
+        .extend(
+            builtin_migrations()
+                .into_iter()
+                .filter(|m| m.version <= PRE_I1048_NS_VERSION),
+        )
+        .unwrap();
+    let current_ver = pre_i1048_runner
+        .current_version_readonly(&conn)
+        .await
+        .unwrap();
+    let old_max = pre_i1048_runner.max_registered_version();
+    assert_eq!(current_ver, Some(I1048_NS_VERSION));
+    assert_eq!(old_max, Some(PRE_I1048_NS_VERSION));
+    assert!(
+        current_ver > old_max,
+        "migrated repository version {current_ver:?} must exceed pre-I1048-05 max {old_max:?}"
+    );
+    conn.close().await.unwrap();
+    assert_eq!(
+        i1048_snapshot_dir(&libra_dir),
+        before_bytes,
+        "readonly preflight check must not modify .libra bytes"
+    );
+
+    // If an older installed/pinned Libra binary is present (via
+    // `LIBRA_TEST_OLD_BINARY` or system `libra` in PATH), verify the real old
+    // binary also refuses the repository before any write.
+    let old_bin = std::env::var_os("LIBRA_TEST_OLD_BINARY")
+        .map(PathBuf::from)
+        .or_else(|| {
+            Command::new("which")
+                .arg("libra")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        });
+    if let Some(old_bin) = old_bin
+        && old_bin.is_file()
+        && std::fs::canonicalize(&old_bin).ok() != std::fs::canonicalize(current).ok()
+    {
+        for args in [
+            &["status"][..],
+            &["config", "set", "--local", "test.i1048", "must-not-write"][..],
+        ] {
+            let rejected = i1048_run_libra(&old_bin, &repo, &home, args);
+            assert!(
+                !rejected.status.success(),
+                "old binary {} unexpectedly succeeded on {args:?}",
+                old_bin.display()
+            );
+            let stderr = String::from_utf8_lossy(&rejected.stderr);
+            assert!(
+                stderr.contains("newer") || stderr.contains("LBR-REPO-002"),
+                "expected future-schema refusal from old binary on {args:?}, got:\n{stderr}"
+            );
+            assert_eq!(
+                i1048_snapshot_dir(&libra_dir),
+                before_bytes,
+                "old binary must not modify .libra bytes on {args:?}"
+            );
+        }
+    }
 }

@@ -4174,3 +4174,26 @@ fn previous_branch_nth_revision() {
         String::from_utf8_lossy(&ac8.stderr)
     );
 }
+
+#[test]
+fn cf03_rev_parse_relative_tree_path() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    fs::write(root.join("first.t"), "first\n").expect("write first.t");
+    fs::create_dir_all(root.join("sub")).expect("create sub");
+    fs::write(root.join("sub/x"), "x\n").expect("write sub/x");
+    assert_cli_success(
+        &run_libra_command(&["add", "first.t", "sub/x"], root),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "relative", "--no-verify"], root),
+        "commit",
+    );
+
+    let expected = run_libra_command(&["rev-parse", "HEAD:first.t"], root);
+    assert_cli_success(&expected, "rev-parse HEAD:first.t");
+    let actual = run_libra_command(&["rev-parse", "HEAD:../first.t"], &root.join("sub"));
+    assert_cli_success(&actual, "rev-parse HEAD:../first.t in sub");
+    assert_eq!(actual.stdout, expected.stdout);
+}

@@ -505,7 +505,15 @@ async fn run_rev_parse_filter(args: &RevParseArgs, output: &OutputConfig) -> Cli
         let resolved = if after_dashdash {
             None
         } else {
-            match util::resolve_object_spec_typed(arg).await {
+            match util::resolve_object_spec_with_options_typed(
+                arg,
+                util::ObjectSpecOptions {
+                    auto_merge: false,
+                    relative_tree_path: true,
+                },
+            )
+            .await
+            {
                 Ok(object_id) => Some(object_id),
                 // Expected "not a revision" → treat as a path.
                 Err(CommitBaseError::InvalidReference(_) | CommitBaseError::HeadUnborn) => None,
@@ -753,9 +761,15 @@ async fn resolve_rev_parse(spec: &str, args: &RevParseArgs) -> CliResult<RevPars
     // semantics: a full-length object id is accepted without checking that the
     // object exists in the object database; peel, parent, and tree-path forms
     // still load the object and fail when it is absent (RP-01 / ADR-RP-02).
-    let object_id = util::resolve_object_spec_with_auto_merge_typed(spec)
-        .await
-        .map_err(|err| rev_parse_target_error(spec, err))?;
+    let object_id = util::resolve_object_spec_with_options_typed(
+        spec,
+        util::ObjectSpecOptions {
+            auto_merge: true,
+            relative_tree_path: true,
+        },
+    )
+    .await
+    .map_err(|err| rev_parse_target_error(spec, err))?;
     let value = if let Some(short_len) = &args.short {
         let requested_len: usize = short_len.parse().map_err(|_| {
             CliError::command_usage(format!("invalid --short length: '{short_len}'"))
@@ -910,7 +924,15 @@ async fn resolve_symbolic_full_name(spec: &str) -> CliResult<String> {
     // failure propagates with its own code; anything else is an unresolvable spec
     // (fatal, exit 128). The strict shared resolver accepts commit navigation,
     // typed peel, reflog selectors, tree paths, and object ids of any Git type.
-    match util::resolve_object_spec_typed(spec).await {
+    match util::resolve_object_spec_with_options_typed(
+        spec,
+        util::ObjectSpecOptions {
+            auto_merge: false,
+            relative_tree_path: true,
+        },
+    )
+    .await
+    {
         Ok(_) => return Ok(String::new()),
         Err(CommitBaseError::ReadFailure(detail)) => {
             return Err(

@@ -17,6 +17,7 @@ pub use libra_core::internal::{
 pub mod completion;
 pub mod protocol;
 pub mod repo_hooks;
+pub mod symbolic_ref;
 
 #[cfg(test)]
 #[path = "../../crates/libra-core/src/internal/source_scan.rs"]

@@ -1218,8 +1218,7 @@ fn restore_current_head_tree(state: &RebaseState) -> Result<(), RebaseError> {
     rebuild_index_from_tree(&current_tree, &mut index, "")
         .map_err(|error| RebaseError::IndexRebuild(error.to_string()))?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut index);
-    index
-        .save(&index_file)
+    crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|error| RebaseError::IndexSave(error.to_string()))?;
     reset_workdir_tracked_only(&current_index, &index)
         .map_err(|error| RebaseError::WorkdirReset(error.to_string()))
@@ -3870,8 +3869,7 @@ async fn run_rebase_start(
             }
         }
 
-        index
-            .save(&index_file)
+        crate::utils::index_tx::publish(&index, &index_file)
             .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
         reset_workdir_tracked_only(&current_index, &index).map_err(RebaseError::WorkdirReset)?;
 
@@ -4406,8 +4404,7 @@ async fn finalize_rebase(
     reset_workdir_tracked_only(&current_index, &index)
         .map_err(|error| anyhow::anyhow!(error))
         .context("failed to reset working directory after rebase")?;
-    index
-        .save(&index_file)
+    crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|error| anyhow::anyhow!(error))
         .context("failed to save index after rebase")?;
 
@@ -4886,8 +4883,7 @@ async fn run_rebase_abort() -> Result<RebaseOutput, RebaseError> {
     rebuild_index_from_tree(&orig_tree, &mut index, "").map_err(RebaseError::IndexRebuild)?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut index);
     reset_workdir_tracked_only(&current_index, &index).map_err(RebaseError::WorkdirReset)?;
-    index
-        .save(&index_file)
+    crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|error| RebaseError::IndexSave(error.to_string()))?;
 
     // Restore HEAD to original branch
@@ -5190,8 +5186,7 @@ async fn run_rebase_skip(output: &OutputConfig) -> Result<RebaseOutput, RebaseEr
     rebuild_index_from_tree(&current_tree, &mut index, "")
         .map_err(|e| RebaseError::IndexRebuild(e.to_string()))?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut index);
-    index
-        .save(&index_file)
+    crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
     reset_workdir_tracked_only(&current_index, &index)
         .map_err(|e| RebaseError::WorkdirReset(e.to_string()))?;
@@ -6273,7 +6268,7 @@ fn restore_replay_index_and_workdir(
         ));
     }
     crate::utils::index_ext::preserve_skip_worktree_from(current_index, &mut index);
-    if let Err(e) = index.save(index_file) {
+    if let Err(e) = crate::utils::index_tx::publish(&index, index_file) {
         return Err(ReplayResult::internal(
             ReplayErrorKind::IndexSave,
             e.to_string(),

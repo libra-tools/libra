@@ -6586,3 +6586,206 @@ fn rename_df_conflict_rejected_and_source_excluded() {
         "renamed branch refs/heads/topic/sub must exist",
     );
 }
+
+// ---------------------------------------------------------------------------
+// BR-34 (plan-20261117-branch.md / #689): D/F ref conflict on branch rename
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ref_namespace_df_conflict_rename() {
+    // Repo A: `o/o` and `o/p` exist -> `libra branch -m o/o o` exits 128 naming `'refs/heads/o/p' exists`.
+    let repo_a = create_committed_repo_via_cli();
+    let root_a = repo_a.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "o/o"], root_a),
+        "create branch o/o",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "o/p"], root_a),
+        "create branch o/p",
+    );
+    let out_a = run_libra_command(&["branch", "-m", "o/o", "o"], root_a);
+    let stderr_a = String::from_utf8_lossy(&out_a.stderr);
+    assert_eq!(out_a.status.code(), Some(128), "AC1 stderr: {stderr_a}");
+    assert!(
+        stderr_a.contains("'refs/heads/o/p' exists"),
+        "AC2 stderr missing conflicting ref name: {stderr_a}"
+    );
+
+    // Repo B: `o` and `x` exist -> `libra branch -m x o/p` exits 128 naming `'refs/heads/o' exists`.
+    let repo_b = create_committed_repo_via_cli();
+    let root_b = repo_b.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "o"], root_b),
+        "create branch o",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "x"], root_b),
+        "create branch x",
+    );
+    let out_b = run_libra_command(&["branch", "-m", "x", "o/p"], root_b);
+    let stderr_b = String::from_utf8_lossy(&out_b.stderr);
+    assert_eq!(out_b.status.code(), Some(128), "AC3 stderr: {stderr_b}");
+    assert!(
+        stderr_b.contains("'refs/heads/o' exists"),
+        "AC4 stderr missing conflicting ref name: {stderr_b}"
+    );
+
+    // Repo C: `m` exists -> `libra branch -m m m/m` excludes source `m`, succeeds (exit 0),
+    // moves commit ID to `m/m`, and removes `refs/heads/m`.
+    let repo_c = create_committed_repo_via_cli();
+    let root_c = repo_c.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "m"], root_c),
+        "create branch m",
+    );
+    let before_out = run_libra_command(&["rev-parse", "m"], root_c);
+    assert_cli_success(&before_out, "rev-parse m before rename");
+    let expected_oid = String::from_utf8_lossy(&before_out.stdout)
+        .trim()
+        .to_string();
+
+    let rename_out = run_libra_command(&["branch", "-m", "m", "m/m"], root_c);
+    assert_cli_success(&rename_out, "AC5 rename m -> m/m");
+    let after_out = run_libra_command(&["rev-parse", "m/m"], root_c);
+    assert_cli_success(&after_out, "rev-parse m/m after rename");
+    assert_eq!(
+        String::from_utf8_lossy(&after_out.stdout).trim(),
+        expected_oid,
+        "AC5 rev-parse m/m must equal pre-rename commit ID of m"
+    );
+
+    let old_verify = run_libra_command(&["rev-parse", "--verify", "refs/heads/m"], root_c);
+    assert!(
+        !old_verify.status.success(),
+        "AC6 rev-parse --verify refs/heads/m must exit non-zero after rename"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F553-07 & F553-08 (issues/553.md): `branch --format %(contents:lines=N)`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn issue_553_contents_lines_shared() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "line1\nline2\nline3",
+                "--no-verify",
+            ],
+            root,
+        ),
+        "commit multi-line message",
+    );
+
+    // AC1: N=1
+    let out_1 = run_libra_command(&["branch", "--format=[%(contents:lines=1)]"], root);
+    assert_cli_success(&out_1, "AC1 branch --format=[%(contents:lines=1)]");
+    assert_eq!(
+        String::from_utf8_lossy(&out_1.stdout),
+        "[line1]\n",
+        "AC1 N=1 output mismatch"
+    );
+
+    // AC2: N=+1
+    let out_plus1 = run_libra_command(&["branch", "--format=[%(contents:lines=+1)]"], root);
+    assert_cli_success(&out_plus1, "AC2 branch --format=[%(contents:lines=+1)]");
+    assert_eq!(
+        String::from_utf8_lossy(&out_plus1.stdout),
+        "[line1]\n",
+        "AC2 N=+1 output mismatch"
+    );
+
+    // AC3: N=4294967295 (u32::MAX; Git casts to int <= 0 and emits empty string)
+    let out_max = run_libra_command(&["branch", "--format=[%(contents:lines=4294967295)]"], root);
+    assert_cli_success(
+        &out_max,
+        "AC3 branch --format=[%(contents:lines=4294967295)]",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_max.stdout),
+        "[]\n",
+        "AC3 N=4294967295 output mismatch"
+    );
+
+    // AC4-AC7: With branches, invalid N rejected before any stdout with exit 128 and Git-aligned message.
+    for raw in ["", "-1", "abc", "4294967296"] {
+        let fmt = format!("--format=%(refname) %(contents:lines={raw})");
+        let out = run_libra_command(&["branch", &fmt], root);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "invalid N={raw:?} must exit 128, stderr: {stderr}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "invalid N={raw:?} must emit zero stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let expected = format!("fatal: positive value expected contents:lines={raw}");
+        assert!(
+            stderr.lines().next() == Some(expected.as_str()),
+            "invalid N={raw:?} expected first stderr line {expected:?}, got: {stderr}"
+        );
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "invalid N={raw:?} expected LBR-CLI-002, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn issue_553_contents_lines_empty_branch_invalid() {
+    // Case A: freshly initialized repo (zero branches, unborn HEAD).
+    let empty_repo = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init"], empty_repo.path()),
+        "init empty repo",
+    );
+
+    // Case B: committed repo with a non-matching `--list` pattern (zero listed branches).
+    let committed_repo = create_committed_repo_via_cli();
+
+    let invalid_cases = ["", "-1", "abc", "4294967296"];
+    for raw in invalid_cases {
+        let fmt = format!("--format=%(refname) %(contents:lines={raw})");
+        let expected = format!("fatal: positive value expected contents:lines={raw}");
+
+        for (label, args, cwd) in [
+            ("unborn", vec!["branch", fmt.as_str()], empty_repo.path()),
+            (
+                "empty-pattern",
+                vec!["branch", "--list", "__no_such_branch__", fmt.as_str()],
+                committed_repo.path(),
+            ),
+        ] {
+            let out = run_libra_command(&args, cwd);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "{label} invalid N={raw:?} must exit 128, stderr: {stderr}"
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "{label} invalid N={raw:?} must emit zero stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(
+                stderr.lines().next() == Some(expected.as_str()),
+                "{label} invalid N={raw:?} expected first stderr line {expected:?}, got: {stderr}"
+            );
+            assert!(
+                stderr.contains("Error-Code: LBR-CLI-002"),
+                "{label} invalid N={raw:?} expected LBR-CLI-002, got: {stderr}"
+            );
+        }
+    }
+}

@@ -600,3 +600,93 @@ fn rerere_remaining_lists_two_paths_and_clears_after_staging() {
     assert!(!out(&cleared).contains("tracked.txt"), "{}", out(&cleared));
     assert!(!out(&cleared).contains("other.txt"), "{}", out(&cleared));
 }
+
+/// I1041-07: `src/command/rerere.rs` routes production index publishing through `index_tx::publish`.
+#[test]
+fn rerere_routes_index_publish() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "rerere.enabled", "true"], p),
+        "rerere.enabled",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "rerere.autoUpdate", "true"], p),
+        "rerere.autoUpdate",
+    );
+
+    std::fs::write(p.join("conflict.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], p),
+        "switch side",
+    );
+    std::fs::write(p.join("conflict.txt"), "theirs\n").expect("write theirs");
+    assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], p),
+        "commit side",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    std::fs::write(p.join("conflict.txt"), "ours\n").expect("write ours");
+    assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], p),
+        "commit main",
+    );
+
+    // First conflict: record preimage and resolution.
+    assert!(!run_libra_command(&["merge", "side"], p).status.success());
+    assert_cli_success(&run_libra_command(&["rerere"], p), "rerere preimage");
+    std::fs::write(p.join("conflict.txt"), "resolved\n").expect("resolve");
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], p),
+        "stage resolved",
+    );
+    assert_cli_success(&run_libra_command(&["rerere"], p), "rerere record");
+    assert_cli_success(&run_libra_command(&["merge", "--abort"], p), "merge abort");
+
+    // Second conflict: replay via `merge --rerere-autoupdate` so `rerere::stage_path`
+    // stages the resolved file and clears unmerged stages through `index_tx::publish`.
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        std::fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+    let before = read_epoch();
+
+    let replay_merge = run_libra_command(&["merge", "--rerere-autoupdate", "side"], p);
+    assert!(
+        !replay_merge.status.success(),
+        "replayed merge still stops for commit"
+    );
+    let after = read_epoch();
+    assert!(
+        after >= before + 2,
+        "merge + rerere autoUpdate must bump index-tx epoch (before={before}, after={after})"
+    );
+    assert!(
+        run_libra_command(&["ls-files", "-u"], p).stdout.is_empty(),
+        "rerere autoUpdate must clear unmerged stages"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("conflict.txt")).expect("read resolved"),
+        "resolved\n"
+    );
+}

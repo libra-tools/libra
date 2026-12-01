@@ -28,6 +28,7 @@ pub mod config_kv;
 pub mod layer;
 pub mod layer_path;
 pub mod metadata_kv;
+pub mod namespace_reference;
 pub mod object_index;
 pub mod object_obliteration;
 pub mod operation;
@@ -41,6 +42,7 @@ pub mod revision_ordinal_meta;
 pub mod schema_version;
 pub mod source_call_log;
 pub mod sparse_view;
+pub mod symbolic_reference;
 pub mod working_dirty;
 pub mod working_dirty_meta;
 

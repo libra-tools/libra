@@ -579,3 +579,86 @@ fn mergetool_refuses_a_parent_swapped_to_a_symlink_while_the_tool_runs() {
         "a refused write-back leaves the conflict stages untouched"
     );
 }
+
+/// I1041-07: `src/command/mergetool.rs` routes production index publishing through `index_tx::publish`.
+#[test]
+fn mergetool_routes_index_publish() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+
+    std::fs::write(p.join("conflict.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], p),
+        "switch side",
+    );
+    std::fs::write(p.join("conflict.txt"), "theirs\n").expect("write theirs");
+    assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], p),
+        "commit side",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    std::fs::write(p.join("conflict.txt"), "ours\n").expect("write ours");
+    assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], p),
+        "commit main",
+    );
+
+    let merge_out = run_libra_command(&["merge", "side"], p);
+    assert!(!merge_out.status.success(), "expected merge conflict");
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "mergetool.custom.cmd",
+                "cp \"$LOCAL\" \"$MERGED\"",
+            ],
+            p,
+        ),
+        "set mergetool.custom.cmd",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "mergetool.custom.trustExitCode", "true"],
+            p,
+        ),
+        "set trustExitCode",
+    );
+
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        std::fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+    let before = read_epoch();
+
+    assert_cli_success(
+        &run_libra_command(&["mergetool", "--tool", "custom"], p),
+        "mergetool resolve",
+    );
+    let after = read_epoch();
+    assert!(
+        after > before,
+        "mergetool must bump index-tx epoch (before={before}, after={after})"
+    );
+}

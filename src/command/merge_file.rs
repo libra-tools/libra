@@ -16,6 +16,7 @@ use std::{
 
 use clap::Parser;
 use diffy::ConflictStyle;
+use git_internal::{errors::GitError, hash::HashKind, internal::object::types::ObjectType};
 use libra_core::internal::scoped_config::{ConfigScope, ScopedConfig};
 use serde::Serialize;
 
@@ -25,9 +26,10 @@ use crate::{
         builtin_merge_driver_for_path, merge_bytes_with_driver_impl,
     },
     utils::{
+        client_storage::ClientStorage,
         error::{CliError, CliResult, StableErrorCode},
         output::{OutputConfig, emit_json_data},
-        util,
+        path, util,
     },
 };
 
@@ -37,12 +39,18 @@ EXAMPLES:
     libra merge-file -p ours.txt base.txt theirs.txt   Print the merged result
     libra merge-file ours.txt base.txt theirs.txt      Merge in place into ours.txt
     libra merge-file --diff3 -p a b c                  Include the base in conflict markers
+    libra merge-file --object-id -p <o> <b> <t>        Merge three SHA-1 blob OIDs to stdout
     libra --json merge-file -p a b c                   Structured { conflict, written }";
 
 /// Three-way merge `<current>` and `<other>` relative to `<base>`.
 #[derive(Parser, Debug)]
 #[command(after_help = MERGE_FILE_EXAMPLES)]
 pub struct MergeFileArgs {
+    /// Treat `<CURRENT>`, `<BASE>`, and `<OTHER>` as object identifiers rather
+    /// than working-tree filenames (Git's `--object-id`).
+    #[clap(long = "object-id")]
+    pub object_id: bool,
+
     /// Send the merged result to stdout instead of overwriting `<current>`.
     #[clap(short = 'p', long = "stdout")]
     pub stdout: bool,
@@ -187,10 +195,313 @@ async fn resolve_merge_file_conflict_style(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ObjectIdSpec {
+    FullOid(String),
+    IndexPath(String),
+}
+
+fn is_windows_drive_absolute(spec: &str) -> bool {
+    let bytes = spec.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+/// Pre-parse whitelist for `merge-file --object-id` (M554-16 / ADR-554-01).
+///
+/// Only full hex blob OIDs (40 or 64 hex chars) and canonical repo-root
+/// `:path` index specs are allowed through the grammar check; absolute paths,
+/// `..` traversals, stage specs `:0:`..`:3:`, search expressions, and
+/// revision/tree expressions are explicitly rejected before any repository
+/// object or filesystem lookup.
+fn parse_object_id_spec(spec: &str) -> CliResult<ObjectIdSpec> {
+    if spec.is_empty() {
+        return Err(
+            CliError::fatal("invalid object spec '': empty object specifier")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+
+    if spec.starts_with('/') || spec.starts_with('\\') || is_windows_drive_absolute(spec) {
+        return Err(CliError::fatal(format!(
+            "absolute path '{spec}' is not allowed with --object-id"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+
+    if let Some(rest) = spec.strip_prefix(':') {
+        // Stage specs `:0:`..`:3:` follow the unified unsupported contract.
+        if let Some(stage_char) = rest.as_bytes().first().copied()
+            && matches!(stage_char, b'0'..=b'3')
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return Err(CliError::fatal(format!(
+                "index stage spec '{spec}' is not supported with --object-id"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::Unsupported));
+        }
+
+        // Git commit-message search expressions `:/<text>` or `:^/<text>`.
+        if rest.starts_with('/') || rest.starts_with("^/") {
+            return Err(CliError::fatal(format!(
+                "search expression '{spec}' is not supported with --object-id"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+
+        if rest.starts_with('\\') || is_windows_drive_absolute(rest) {
+            return Err(CliError::fatal(format!(
+                "absolute path '{spec}' is not allowed with --object-id"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+
+        if rest.is_empty() {
+            return Err(CliError::fatal(format!(
+                "invalid empty index spec '{spec}' with --object-id"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+
+        if rest.contains('\\') {
+            return Err(CliError::fatal(format!(
+                "non-canonical index spec '{spec}' is not allowed with --object-id"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+
+        for segment in rest.split('/') {
+            if segment == ".." {
+                return Err(CliError::fatal(format!(
+                    "index spec '{spec}' contains '..' path traversal which is not allowed with --object-id"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            }
+            if segment.is_empty() || segment == "." {
+                return Err(CliError::fatal(format!(
+                    "non-canonical index spec '{spec}' is not allowed with --object-id"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            }
+        }
+
+        return Ok(ObjectIdSpec::IndexPath(rest.to_string()));
+    }
+
+    if (spec.len() == 40 || spec.len() == 64) && spec.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(ObjectIdSpec::FullOid(spec.to_ascii_lowercase()));
+    }
+
+    Err(CliError::fatal(format!(
+        "revision or tree expression '{spec}' is not supported with --object-id"
+    ))
+    .with_exit_code(128)
+    .with_stable_code(StableErrorCode::CliInvalidArguments))
+}
+
+fn read_blob_object(storage: &ClientStorage, oid_str: &str) -> CliResult<Vec<u8>> {
+    let hash = crate::internal::object_format::parse_repo_oid(oid_str).map_err(|err| {
+        CliError::fatal(format!("invalid object id '{oid_str}': {err}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+    let obj_type = storage.get_object_type(&hash).map_err(|err| match err {
+        GitError::ObjectNotFound(_) => CliError::fatal(format!("object '{oid_str}' not found"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget),
+        other => CliError::fatal(format!("failed to inspect object '{oid_str}': {other}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed),
+    })?;
+    if obj_type != ObjectType::Blob {
+        return Err(
+            CliError::fatal(format!("object '{oid_str}' is a {obj_type}, not a blob"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget),
+        );
+    }
+    storage.get(&hash).map_err(|err| match err {
+        GitError::ObjectNotFound(_) => CliError::fatal(format!("object '{oid_str}' not found"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget),
+        other => CliError::fatal(format!("failed to read blob '{oid_str}': {other}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed),
+    })
+}
+
+async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliResult<()> {
+    // M554-16 / M554-12: structured output modes (`--json` / `--machine`) are
+    // not yet supported with `--object-id` (scheduled for M554-14/15).
+    if output.is_json() {
+        return Err(CliError::fatal(
+            "merge-file --object-id is not supported with --json or --machine yet",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::Unsupported));
+    }
+
+    // M554-16: validate all three object specs against the strict pre-parse
+    // whitelist before touching repository objects or the filesystem.
+    let current_spec = parse_object_id_spec(&args.current)?;
+    let base_spec = parse_object_id_spec(&args.base)?;
+    let other_spec = parse_object_id_spec(&args.other)?;
+
+    // M554-12 supports full SHA-1 blob OIDs only; `:path` index specs land in M554-03.
+    let (current_oid, base_oid, other_oid) = match (current_spec, base_spec, other_spec) {
+        (
+            ObjectIdSpec::FullOid(current_oid),
+            ObjectIdSpec::FullOid(base_oid),
+            ObjectIdSpec::FullOid(other_oid),
+        ) => (current_oid, base_oid, other_oid),
+        _ => {
+            return Err(CliError::fatal(
+                "merge-file --object-id index path ':path' input is not implemented yet",
+            )
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::Unsupported));
+        }
+    };
+
+    if util::current_worktree_id().is_some() {
+        return Err(CliError::fatal(
+            "merge-file --object-id in a linked worktree is not implemented yet",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::Unsupported));
+    }
+
+    let hash_kind = git_internal::hash::get_hash_kind();
+    if hash_kind != HashKind::Sha1 {
+        return Err(CliError::fatal(
+            "merge-file --object-id with SHA-256 repositories is not implemented yet",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::Unsupported));
+    }
+
+    if !args.stdout {
+        return Err(CliError::fatal(
+            "merge-file --object-id without -p/--stdout is not implemented yet",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::Unsupported));
+    }
+
+    let expected_hex_len = hash_kind.hex_len();
+    for oid in [&current_oid, &base_oid, &other_oid] {
+        if oid.len() != expected_hex_len {
+            return Err(CliError::fatal(format!(
+                "object id '{oid}' length ({}) does not match repository hash format ({hash_kind})",
+                oid.len()
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+    }
+
+    // M554-01 config validation still runs before merging.
+    let style = resolve_merge_file_conflict_style(true, args.diff3).await?;
+
+    let storage = ClientStorage::try_init(path::objects())?;
+    let current = read_blob_object(&storage, &current_oid)?;
+    let base = read_blob_object(&storage, &base_oid)?;
+    let other = read_blob_object(&storage, &other_oid)?;
+
+    for (label, bytes) in [
+        (&current_oid, &current),
+        (&base_oid, &base),
+        (&other_oid, &other),
+    ] {
+        if bytes.contains(&0) {
+            return Err(
+                CliError::fatal(format!("cannot merge binary objects: {label}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::Unsupported),
+            );
+        }
+    }
+
+    let favor = if args.ours {
+        Some(MergeFavor::Ours)
+    } else if args.theirs {
+        Some(MergeFavor::Theirs)
+    } else {
+        None
+    };
+    let extra_marker_size = args.marker_size.saturating_sub(7);
+    let labels = [
+        args.labels
+            .first()
+            .map(String::as_str)
+            .unwrap_or(&current_oid),
+        args.labels.get(1).map(String::as_str).unwrap_or(&base_oid),
+        args.labels.get(2).map(String::as_str).unwrap_or(&other_oid),
+    ];
+    let effective_driver = if args.union {
+        BuiltinMergeDriver::Union
+    } else {
+        BuiltinMergeDriver::Text
+    };
+    let (merged, conflict) = match merge_bytes_with_driver_impl(
+        effective_driver,
+        &base,
+        &current,
+        &other,
+        favor,
+        style.into(),
+        extra_marker_size,
+        true,
+        ConflictMarkerLabels {
+            ours: labels[0],
+            base: labels[1],
+            theirs: labels[2],
+        },
+    )
+    .map_err(|detail| {
+        CliError::fatal(format!("failed to merge '{current_oid}': {detail}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })? {
+        BuiltinMergeOutcome::Clean(bytes) => (bytes, false),
+        BuiltinMergeOutcome::Conflict(bytes) => (bytes, true),
+    };
+
+    if conflict {
+        return Err(CliError::fatal(
+            "merge-file --object-id conflict output is not implemented yet",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::Unsupported));
+    }
+
+    io::stdout().write_all(&merged).map_err(|error| {
+        CliError::fatal(format!("failed to write merged output: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    Ok(())
+}
+
 /// Safe entry point. Exit codes follow `git merge-file`: 0 on a clean merge,
 /// 1 on conflicts (Libra fixes this at 1 regardless of conflict count, per the
 /// grit-gap plan), and 128 on error (missing/unreadable/binary inputs).
 pub async fn execute_safe(args: MergeFileArgs, output: &OutputConfig) -> CliResult<()> {
+    if args.object_id {
+        return execute_object_id(args, output).await;
+    }
+
     let in_repo = util::try_get_storage_path(None).is_ok();
     // M554-01: read and validate `merge.conflictStyle` across active config
     // scopes before applying CLI overrides, matching Git.

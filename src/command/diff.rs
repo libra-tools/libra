@@ -333,7 +333,8 @@ pub struct DiffArgs {
     #[clap(long = "cc", hide = true)]
     pub combined_diff: bool,
 
-    #[clap(short = 'W', long = "function-context", hide = true)]
+    /// Show whole function as context lines for changes (`-W`, `--function-context`).
+    #[clap(short = 'W', long = "function-context")]
     pub function_context: bool,
 
     /// Show a per-directory change distribution (`--dirstat[=<param>,...]`, `-X`).
@@ -374,6 +375,25 @@ pub struct DiffArgs {
     /// global quiet flag instead.
     #[clap(long = "plumbing-quiet", hide = true)]
     pub plumbing_quiet: bool,
+
+    /// Plumbing single-commit header line (commit id or formatted header)
+    /// prepended to human output when differences exist (`diff-tree <commit>`).
+    #[clap(long = "plumbing-commit-id", allow_hyphen_values = true, hide = true)]
+    pub plumbing_commit_id: Option<String>,
+
+    /// Plumbing flag: insert a blank line between `plumbing_commit_id` and a
+    /// non-empty diff body (used by `diff-tree --format=<bare %>`).
+    #[clap(long = "plumbing-header-blank-line", hide = true)]
+    pub plumbing_header_blank_line: bool,
+
+    /// Plumbing flag: emit `plumbing_commit_id` even under `--plumbing-quiet`
+    /// (used only when `diff-tree --format=<fmt>` is explicitly given).
+    #[clap(long = "plumbing-header-on-quiet", hide = true)]
+    pub plumbing_header_on_quiet: bool,
+
+    /// Plumbing flag: treat the old side as the empty tree (`diff-tree --root`).
+    #[clap(long = "plumbing-empty-old", hide = true)]
+    pub plumbing_empty_old: bool,
 
     /// Suppress the patch (diff body) output. Combine with `--exit-code` for a
     /// status-only check.
@@ -867,17 +887,12 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
             "--cc",
             "combined (merge) diff output is not implemented; use '--raw' or a per-parent diff",
         ),
-        (
-            "--function-context/-W",
-            "function-boundary context expansion is not implemented",
-        ),
     ] {
         let requested = match flag {
             "--stat-name-width" => args.stat_name_width.is_some(),
             "--inter-hunk-context" => args.inter_hunk_context.is_some(),
             "--ignore-matching-lines/-I" => args.ignore_matching_lines.is_some(),
             "--cc" => args.combined_diff,
-            "--function-context/-W" => args.function_context,
             _ => args.break_rewrites.is_some(),
         };
         if requested {
@@ -975,6 +990,21 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
     }
     let diff_algorithm = resolve_diff_algorithm(args).map_err(CliError::from)?;
     let context = args.unified.unwrap_or(3);
+    let ws_normalize: Option<fn(&str) -> String> = if args.check {
+        None
+    } else if args.ignore_all_space {
+        Some(normalize_ignore_all_space)
+    } else if args.ignore_space_change {
+        Some(normalize_ignore_space_change)
+    } else if args.ignore_space_at_eol {
+        Some(normalize_ignore_space_at_eol)
+    } else if args.ignore_cr_at_eol {
+        Some(normalize_ignore_cr_at_eol)
+    } else {
+        None
+    };
+    let ignore_blank = !args.check && args.ignore_blank_lines;
+    let function_context = !args.check && args.function_context;
     let left = PathBuf::from(&paths[0]);
     let right = PathBuf::from(&paths[1]);
 
@@ -1032,7 +1062,18 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
         } else {
             let a_text = String::from_utf8_lossy(&a_bytes);
             let b_text = String::from_utf8_lossy(&b_bytes);
-            let hunks = compute_unified_hunks(&a_text, &b_text, context, &diff_algorithm);
+            let hunks = compute_unified_hunks_with_options(
+                &a_text,
+                &b_text,
+                context,
+                &diff_algorithm,
+                ws_normalize,
+                ignore_blank,
+                function_context,
+            );
+            if hunks.trim().is_empty() && status == "modified" {
+                continue;
+            }
             let mut raw = format!("diff --git a/{label} b/{label}\n");
             if a.is_none() {
                 raw.push_str("new file mode 100644\n");
@@ -3491,6 +3532,7 @@ fn build_rename_entry(
     context: usize,
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
+    function_context: bool,
     diff_algorithm: &DiffAlgorithm,
 ) -> DiffFileStat {
     let mut raw = format!(
@@ -3505,33 +3547,15 @@ fn build_rename_entry(
         let new_text = String::from_utf8_lossy(new_content);
         // Honor the active whitespace / blank-line / context rules so a rename's
         // content diff matches `libra diff` for the same flags.
-        let hunks = if ignore_blank {
-            match ws_normalize {
-                Some(normalize) => compute_unified_hunks_ignore_blank_normalized(
-                    &old_text,
-                    &new_text,
-                    context,
-                    diff_algorithm,
-                    normalize,
-                ),
-                None => compute_unified_hunks_ignore_blank(
-                    &old_text,
-                    &new_text,
-                    context,
-                    diff_algorithm,
-                ),
-            }
-        } else if let Some(normalize) = ws_normalize {
-            compute_unified_hunks_normalized(
-                &old_text,
-                &new_text,
-                context,
-                diff_algorithm,
-                normalize,
-            )
-        } else {
-            compute_unified_hunks(&old_text, &new_text, context, diff_algorithm)
-        };
+        let hunks = compute_unified_hunks_with_options(
+            &old_text,
+            &new_text,
+            context,
+            diff_algorithm,
+            ws_normalize,
+            ignore_blank,
+            function_context,
+        );
         // A rename that differs only in ignored whitespace/blank lines has an
         // empty body: emit just the rename headers (no `index`/`---`/`+++`).
         if !hunks.trim().is_empty() {
@@ -3657,6 +3681,7 @@ fn apply_textconv(
     context: usize,
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
+    function_context: bool,
     diff_algorithm: &DiffAlgorithm,
     pickaxe_needle: Option<&[u8]>,
 ) -> Result<TextconvOutcome, DiffError> {
@@ -3686,22 +3711,15 @@ fn apply_textconv(
         }
     };
     let regen = |old: &str, new: &str| -> String {
-        if ignore_blank {
-            match ws_normalize {
-                Some(n) => compute_unified_hunks_ignore_blank_normalized(
-                    old,
-                    new,
-                    context,
-                    diff_algorithm,
-                    n,
-                ),
-                None => compute_unified_hunks_ignore_blank(old, new, context, diff_algorithm),
-            }
-        } else if let Some(n) = ws_normalize {
-            compute_unified_hunks_normalized(old, new, context, diff_algorithm, n)
-        } else {
-            compute_unified_hunks(old, new, context, diff_algorithm)
-        }
+        compute_unified_hunks_with_options(
+            old,
+            new,
+            context,
+            diff_algorithm,
+            ws_normalize,
+            ignore_blank,
+            function_context,
+        )
     };
 
     // Pass 1: load + convert both sides (so a read error can propagate — this
@@ -5056,6 +5074,381 @@ struct DiffChangeGroup {
     ignore: bool,
 }
 
+pub(crate) fn compute_unified_hunks_with_options(
+    old_text: &str,
+    new_text: &str,
+    context: usize,
+    diff_algorithm: &DiffAlgorithm,
+    ws_normalize: Option<fn(&str) -> String>,
+    ignore_blank: bool,
+    function_context: bool,
+) -> String {
+    if function_context {
+        compute_unified_hunks_function_context_inner(
+            old_text,
+            new_text,
+            context,
+            diff_algorithm,
+            ws_normalize,
+            ignore_blank,
+        )
+    } else if ignore_blank {
+        match ws_normalize {
+            Some(normalize) => compute_unified_hunks_ignore_blank_normalized(
+                old_text,
+                new_text,
+                context,
+                diff_algorithm,
+                normalize,
+            ),
+            None => compute_unified_hunks_ignore_blank(old_text, new_text, context, diff_algorithm),
+        }
+    } else if let Some(normalize) = ws_normalize {
+        compute_unified_hunks_normalized(old_text, new_text, context, diff_algorithm, normalize)
+    } else {
+        compute_unified_hunks(old_text, new_text, context, diff_algorithm)
+    }
+}
+
+/// Mirror Git's `xdl_get_hunk` merge loop starting at `start`, returning the
+/// index of the last change group included in the hunk.
+fn extend_hunk_group(groups: &[DiffChangeGroup], start: usize, context: usize) -> usize {
+    let max_common = context.saturating_mul(2);
+    let max_ignorable = context;
+    let mut lxch = start;
+    let mut ignored = 0usize;
+    let mut prev = start;
+    let mut idx = start + 1;
+    while idx < groups.len() {
+        let distance = groups[idx].i1 - (groups[prev].i1 + groups[prev].chg1);
+        if distance > max_common {
+            break;
+        }
+        if distance < max_ignorable && (!groups[idx].ignore || lxch == prev) {
+            lxch = idx;
+            ignored = 0;
+        } else if distance < max_ignorable && groups[idx].ignore {
+            ignored += groups[idx].chg2;
+        } else if lxch != prev
+            && groups[idx].i1 + ignored > groups[lxch].i1 + groups[lxch].chg1 + max_common
+        {
+            break;
+        } else if !groups[idx].ignore {
+            lxch = idx;
+            ignored = 0;
+        } else {
+            ignored += groups[idx].chg2;
+        }
+        prev = idx;
+        idx += 1;
+    }
+    lxch
+}
+
+/// Compute unified-diff hunks expanded to enclosing function boundaries
+/// (`-W` / `--function-context`), porting Git's `xdl_emit_diff`
+/// `XDL_EMIT_FUNCCONTEXT` expansion using `utils::funcname`'s default header
+/// rule and composing with `--ignore-blank-lines` and whitespace normalizers.
+fn compute_unified_hunks_function_context_inner(
+    old_text: &str,
+    new_text: &str,
+    context: usize,
+    diff_algorithm: &DiffAlgorithm,
+    normalize: Option<fn(&str) -> String>,
+    ignore_blank: bool,
+) -> String {
+    let old_lines: Vec<&str> = if old_text.is_empty() {
+        Vec::new()
+    } else {
+        old_text.split('\n').collect()
+    };
+    let new_lines: Vec<&str> = if new_text.is_empty() {
+        Vec::new()
+    } else {
+        new_text.split('\n').collect()
+    };
+    let old_has_trailing_nl = old_text.is_empty() || old_text.ends_with('\n');
+    let new_has_trailing_nl = new_text.is_empty() || new_text.ends_with('\n');
+    let nrec1 = old_lines
+        .len()
+        .saturating_sub(old_text.ends_with('\n') as usize);
+    let nrec2 = new_lines
+        .len()
+        .saturating_sub(new_text.ends_with('\n') as usize);
+    let old_recs = &old_lines[..nrec1];
+    let new_recs = &new_lines[..nrec2];
+
+    let to_cmp = |recs: &[&str]| -> Vec<String> {
+        match normalize {
+            Some(normalize) => recs.iter().map(|l| normalize(l)).collect(),
+            None => recs.iter().map(|l| l.to_string()).collect(),
+        }
+    };
+    let cmp_old = to_cmp(old_recs);
+    let cmp_new = to_cmp(new_recs);
+    let old_ref: Vec<&str> = cmp_old.iter().map(String::as_str).collect();
+    let new_ref: Vec<&str> = cmp_new.iter().map(String::as_str).collect();
+    let indexed_changes = match diff_algorithm {
+        DiffAlgorithm::Anchored(anchors) => {
+            let anchor_lines = raw_anchor_records(new_text);
+            anchored_indexed_changes(&old_ref, &new_ref, &anchor_lines, anchors)
+        }
+        _ => {
+            let mut changes = Vec::with_capacity(old_ref.len() + new_ref.len());
+            append_similar_range(
+                &old_ref,
+                0..old_ref.len(),
+                &new_ref,
+                0..new_ref.len(),
+                diff_algorithm.backend(),
+                &mut changes,
+            );
+            changes
+        }
+    };
+
+    let mut groups: Vec<DiffChangeGroup> = Vec::new();
+    let mut old_pos = 0usize;
+    let mut new_pos = 0usize;
+    let mut cur: Option<DiffChangeGroup> = None;
+    for change in indexed_changes {
+        match change.tag() {
+            ChangeTag::Equal => {
+                if let Some(g) = cur.take() {
+                    groups.push(g);
+                }
+                old_pos += 1;
+                new_pos += 1;
+            }
+            ChangeTag::Delete => {
+                let g = cur.get_or_insert(DiffChangeGroup {
+                    i1: old_pos,
+                    chg1: 0,
+                    i2: new_pos,
+                    chg2: 0,
+                    ignore: false,
+                });
+                g.chg1 += 1;
+                old_pos += 1;
+            }
+            ChangeTag::Insert => {
+                let g = cur.get_or_insert(DiffChangeGroup {
+                    i1: old_pos,
+                    chg1: 0,
+                    i2: new_pos,
+                    chg2: 0,
+                    ignore: false,
+                });
+                g.chg2 += 1;
+                new_pos += 1;
+            }
+        }
+    }
+    if let Some(g) = cur.take() {
+        groups.push(g);
+    }
+
+    if ignore_blank {
+        let raw_blank = |recs: &[&str]| recs.iter().all(|l| l.trim().is_empty());
+        for g in groups.iter_mut() {
+            let (old_blank, new_blank) = if normalize.is_some() {
+                (
+                    raw_blank(&old_recs[g.i1..g.i1 + g.chg1]),
+                    raw_blank(&new_recs[g.i2..g.i2 + g.chg2]),
+                )
+            } else {
+                (
+                    cmp_old[g.i1..g.i1 + g.chg1].iter().all(|l| l.is_empty()),
+                    cmp_new[g.i2..g.i2 + g.chg2].iter().all(|l| l.is_empty()),
+                )
+            };
+            g.ignore = old_blank && new_blank;
+        }
+    }
+
+    let is_func_line = |idx: usize| -> bool {
+        old_recs
+            .get(idx)
+            .is_some_and(|line| crate::utils::funcname::is_default_function_header(line))
+    };
+    let is_empty_line = |idx: usize| -> bool {
+        old_recs
+            .get(idx)
+            .is_some_and(|line| line.trim_end_matches('\r').is_empty())
+    };
+
+    let max_ignorable = context;
+    let mut out = String::with_capacity(((old_text.len() + new_text.len()) / 16).max(256));
+    let mut prev_e1 = 0usize;
+    let mut prev_end_group = 0usize;
+    let mut start = 0usize;
+
+    while start < groups.len() {
+        if ignore_blank {
+            let mut p = start;
+            while p < groups.len() && groups[p].ignore {
+                let cur = &groups[p];
+                let far_or_end = match groups.get(p + 1) {
+                    None => true,
+                    Some(next) => next.i1 - (cur.i1 + cur.chg1) >= max_ignorable,
+                };
+                if far_or_end {
+                    start = p + 1;
+                }
+                p += 1;
+            }
+            if start >= groups.len() {
+                break;
+            }
+        }
+
+        let mut lxch = extend_hunk_group(&groups, start, context);
+
+        let first = &groups[start];
+        let last = &groups[lxch];
+        let mut s1 = first.i1.saturating_sub(context);
+        let mut s2 = first.i2.saturating_sub(context);
+        if s1 < prev_e1 {
+            let shift = prev_e1 - s1;
+            s1 = prev_e1;
+            s2 = s2.saturating_add(shift).min(first.i2);
+        }
+        let tail1 = nrec1 - (last.i1 + last.chg1);
+        let tail2 = nrec2 - (last.i2 + last.chg2);
+        let lctx = context.min(tail1).min(tail2);
+        let mut e1 = last.i1 + last.chg1 + lctx;
+        let mut e2 = last.i2 + last.chg2 + lctx;
+
+        // Expand backward to the enclosing function header unless the normal
+        // pre-context (up through the first changed line) already includes one.
+        let has_header_before_change =
+            nrec1 > 0 && s1 < nrec1 && (s1..=groups[start].i1.min(nrec1 - 1)).any(is_func_line);
+        if !has_header_before_change && nrec1 > 0 && s1 > prev_e1 {
+            let mut fs1 = s1.min(nrec1 - 1);
+            while fs1 > prev_e1 && !is_func_line(fs1) {
+                fs1 -= 1;
+            }
+            while start > prev_end_group && groups[start - 1].i1 >= fs1 {
+                start -= 1;
+            }
+            s1 = fs1;
+            s2 = groups[start]
+                .i2
+                .saturating_sub(groups[start].i1.saturating_sub(s1));
+        }
+
+        // Expand forward to the next function header (or EOF), merging any
+        // intervening change groups within the same function.
+        loop {
+            let post_start = groups[lxch].i1 + groups[lxch].chg1;
+            if (post_start..e1.min(nrec1)).any(is_func_line) {
+                break;
+            }
+            let mut fe1 = e1;
+            let mut merged_next = false;
+            while fe1 < nrec1 {
+                if let Some(next_g) = groups.get(lxch + 1)
+                    && next_g.i1 <= fe1
+                    && !(next_g.i1 == fe1 && next_g.chg1 > 0 && is_func_line(fe1))
+                {
+                    lxch = extend_hunk_group(&groups, lxch + 1, context);
+                    let new_last = &groups[lxch];
+                    let tail1 = nrec1 - (new_last.i1 + new_last.chg1);
+                    let tail2 = nrec2 - (new_last.i2 + new_last.chg2);
+                    let lctx = context.min(tail1).min(tail2);
+                    e1 = new_last.i1 + new_last.chg1 + lctx;
+                    e2 = new_last.i2 + new_last.chg2 + lctx;
+                    merged_next = true;
+                    break;
+                }
+                if is_func_line(fe1) {
+                    let mut end1 = fe1;
+                    while end1 > e1 && is_empty_line(end1 - 1) {
+                        end1 -= 1;
+                    }
+                    let delta = end1 - e1;
+                    e1 = end1;
+                    e2 += delta;
+                    break;
+                }
+                fe1 += 1;
+            }
+            if merged_next {
+                continue;
+            }
+            if fe1 >= nrec1 {
+                if let Some(next_g) = groups.get(lxch + 1)
+                    && next_g.i1 <= nrec1
+                {
+                    lxch = extend_hunk_group(&groups, lxch + 1, context);
+                    let new_last = &groups[lxch];
+                    let tail1 = nrec1 - (new_last.i1 + new_last.chg1);
+                    let tail2 = nrec2 - (new_last.i2 + new_last.chg2);
+                    let lctx = context.min(tail1).min(tail2);
+                    e1 = new_last.i1 + new_last.chg1 + lctx;
+                    e2 = new_last.i2 + new_last.chg2 + lctx;
+                    continue;
+                }
+                let delta = nrec1.saturating_sub(e1);
+                e1 = nrec1;
+                e2 = (e2 + delta).min(nrec2);
+            }
+            break;
+        }
+
+        let old_count = e1 - s1;
+        let new_count = e2 - s2;
+        let old_start = if old_count == 0 { s1 } else { s1 + 1 };
+        let new_start = if new_count == 0 { s2 } else { s2 + 1 };
+        let _ = writeln!(
+            out,
+            "{}",
+            crate::utils::diff_format::format_hunk_header(
+                old_start, old_count, new_start, new_count,
+            )
+        );
+
+        let mut pos2 = s2;
+        for g in &groups[start..=lxch] {
+            for (offset, line) in new_recs[pos2..g.i2].iter().enumerate() {
+                let _ = writeln!(out, " {line}");
+                let new_idx = pos2 + offset;
+                if new_idx + 1 == nrec2 && !new_has_trailing_nl {
+                    let _ = writeln!(out, "\\ No newline at end of file");
+                }
+            }
+            for (offset, line) in old_recs[g.i1..g.i1 + g.chg1].iter().enumerate() {
+                let _ = writeln!(out, "-{line}");
+                let old_idx = g.i1 + offset;
+                if old_idx + 1 == nrec1 && !old_has_trailing_nl {
+                    let _ = writeln!(out, "\\ No newline at end of file");
+                }
+            }
+            for (offset, line) in new_recs[g.i2..g.i2 + g.chg2].iter().enumerate() {
+                let _ = writeln!(out, "+{line}");
+                let new_idx = g.i2 + offset;
+                if new_idx + 1 == nrec2 && !new_has_trailing_nl {
+                    let _ = writeln!(out, "\\ No newline at end of file");
+                }
+            }
+            pos2 = g.i2 + g.chg2;
+        }
+        for (offset, line) in new_recs[pos2..e2].iter().enumerate() {
+            let _ = writeln!(out, " {line}");
+            let new_idx = pos2 + offset;
+            if new_idx + 1 == nrec2 && !new_has_trailing_nl {
+                let _ = writeln!(out, "\\ No newline at end of file");
+            }
+        }
+
+        prev_e1 = e1;
+        prev_end_group = lxch + 1;
+        start = lxch + 1;
+    }
+
+    append_function_context(out, old_text)
+}
+
 /// Compute the unified-diff hunk body for `--ignore-blank-lines`, faithfully
 /// porting Git's `xdl_get_hunk` blank-aware hunk selection (xdiff/xemit.c).
 ///
@@ -5664,6 +6057,10 @@ async fn diff_text(
         shortstat: false,
         exit_code: false,
         plumbing_quiet: false,
+        plumbing_commit_id: None,
+        plumbing_header_blank_line: false,
+        plumbing_header_on_quiet: false,
+        plumbing_empty_old: false,
         no_patch: false,
         null: false,
         check: false,

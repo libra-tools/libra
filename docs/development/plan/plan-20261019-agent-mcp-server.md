@@ -3591,9 +3591,9 @@ Libra现行v2.14粒度规范止于G-11（含G-07a），不引入Mega G-12/G-13�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`（2026-12-01 UTC；已在 `src/command/status.rs`、`src/command/status/scan.rs`、`src/command/status_untracked.rs` 落地 `StatusCollectionBudget`、`collect_status_json_envelope_bounded`、`build_status_json_bounded`、`ScanPathBudget` 与 debug 计数器 `last_bounded_status_retained_paths()`，覆盖扫描预算与全部 16 个动态数组上限及条件 `omitted_count`；AC-3/AC-4 两项 `--lib` 单元门在 SQLite 2/2 + Redb 2/2 通过，AC-1/2/5/6/7/8 六项集成测试落地在 `tests/command/status_test.rs` 并在 SQLite 6/6 + Redb 6/6 全部通过；`compat_all_production_unwrap_guard` 1/1 通过；独立 `[[test]]` 靶 `agent_mcp_status_bounded_test` 所需的 `Cargo.toml` / `tests/INDEX.md` 片段交由协调者按共享文件串行规则登记。）
 
-**Description:** 自 MC-02 前置拆出（R28，R30 重写）。在 `src/command/status.rs` 新增 `collect_status_json_envelope_bounded(cwd, budget)`，`budget = { max_paths, max_entries }`（MCP 取 `max_paths = 100 000`、`max_entries = 1000`；仅在 `cfg(debug_assertions)` 且 `LIBRA_TEST=1` 时可由 `LIBRA_MCP_TEST_STATUS_MAX_PATHS` 覆盖）：① **扫描预算**——工作树扫描（`src/command/status_untracked.rs:76`、`:401` 的目录读取不再以 `usize::MAX` 调用，改为剩余预算）与各变化向量的收集共享一个计数，累计收集的路径数达到 `max_paths` 即停止发现新路径，并把既有的完整性字段置为未完成（`base_scan_complete = false`、`complete = false`），因此扫描阶段保留的路径数有界；② **输出上限**——status JSON 中**全部**动态数组（`staged.new`、`staged.modified`、`staged.deleted`、`staged.renamed`、`unstaged.new`、`unstaged.intent_to_add`、`unstaged.modified`、`unstaged.deleted`、`unstaged.renamed`、`unmerged`、`untracked`、`ignored`、`warnings`、`renames`、`io_blocked`、`merge_state.conflicted_paths`，共 16 个，含嵌套数组）在收集时各自至多保留 `max_entries` 条，超出只计数；③ 只有发生省略时才输出 `omitted_count: {<数组路径>: n}`（无省略时不出现该键，结果形状与 CLI `data` 完全相同，MC-02 的等价门因此成立）。index 载入仍为 O(index)（与所有 libra 命令相同）。现有 `collect_status_json_envelope_for_api` 与 CLI 不变。唯一行为轴：「status 有界收集」。
+**Description:** 自 MC-02 前置拆出（R28，R30 重写）。在 `src/command/status.rs` 新增 `collect_status_json_envelope_bounded(cwd, budget)`，`budget = { max_paths, max_entries }`（MCP 取 `max_paths = 100 000`、`max_entries = 1000`；仅在 `cfg(debug_assertions)` 且 `LIBRA_TEST=1` 时可由 `LIBRA_MCP_TEST_STATUS_MAX_PATHS` 覆盖）：① **扫描预算**——工作树扫描（`src/command/status_untracked.rs` 的目录读取不再以 `usize::MAX` 调用，改为剩余预算）与各变化向量的收集共享一个计数，累计收集的路径数达到 `max_paths` 即停止发现新路径，并把既有的完整性字段置为未完成（`base_scan_complete = false`、`complete = false`），因此扫描阶段保留的路径数有界；② **输出上限**——status JSON 中**全部**动态数组（`staged.new`、`staged.modified`、`staged.deleted`、`staged.renamed`、`unstaged.new`、`unstaged.intent_to_add`、`unstaged.modified`、`unstaged.deleted`、`unstaged.renamed`、`unmerged`、`untracked`、`ignored`、`warnings`、`renames`、`io_blocked`、`merge_state.conflicted_paths`，共 16 个，含嵌套数组）在收集时各自至多保留 `max_entries` 条，超出只计数；③ 只有发生省略时才输出 `omitted_count: {<数组路径>: n}`（无省略时不出现该键，结果形状与 CLI `data` 完全相同，MC-02 的等价门因此成立）。index 载入仍为 O(index)（与所有 libra 命令相同）。现有 `collect_status_json_envelope_for_api` 与 CLI 不变。唯一行为轴：「status 有界收集」。
 
 **Out of scope:** MCP 工具接线（由 MC-02 承接）；index 载入（O(index)，与所有命令相同）；扫描时间（由 MC-29 的读子进程强制终止兜底）。
 
@@ -3601,30 +3601,31 @@ Libra现行v2.14粒度规范止于G-11（含G-07a），不引入Mega G-12/G-13�
 
 | 事实 | 证据 |
 |---|---|
-| 现行 status 收集先构建完整 JSON | `src/command/status.rs:477-521`（`collect_status_json_envelope_for_api`） |
-| 扫描读取 HEAD 与暂存变化 | `src/command/status/scan.rs:93` |
+| 有界收集入口与 16 数组上限 / `omitted_count` 构建器已落地 | `src/command/status.rs`（`StatusCollectionBudget`、`collect_status_json_envelope_bounded`、`build_status_json_bounded`、`last_bounded_status_retained_paths`） |
+| 扫描阶段共享路径预算与目录读取剩余预算已落地 | `src/command/status/scan.rs`（`collect_status_data_with_budget`）、`src/command/status_untracked.rs`（`ScanPathBudget`、`collect_status_worktree_changes_with_snapshot_bounded`） |
+| 全部 8 项 AC 单元门与集成门已在 SQLite + Redb 双后端全绿 | `src/command/status.rs::tests::bounded_*`（2/2 SQLite + 2/2 Redb）；`tests/command/status_test.rs`（6/6 SQLite + 6/6 Redb） |
 
 **Acceptance criteria:**
 
-- [ ] AC-1 扫描预算覆盖为 5000、工作树含 20 000 个未跟踪文件时，结果的 `complete` 为 `false`。
-- [ ] AC-2 同一调用中收集器记录的已保留路径总数（debug 计数器）≤ 5000。
-- [ ] AC-3 单元门：以每个动态数组各 2000 项构造的状态数据经有界 JSON 构建后，所列 16 个数组（`staged.new`、`staged.modified`、`staged.deleted`、`staged.renamed`、`unstaged.new`、`unstaged.intent_to_add`、`unstaged.modified`、`unstaged.deleted`、`unstaged.renamed`、`unmerged`、`untracked`、`ignored`、`warnings`、`renames`、`io_blocked`、`merge_state.conflicted_paths`）的长度都 ≤ 1000。
-- [ ] AC-4 同一单元门中 `omitted_count` 对这 16 个数组路径各有一项且值为 1000。
-- [ ] AC-5 无任何省略的小 fixture 上，有界结果与 `libra --json status` 的 `data` 完全相同（因此不含 `omitted_count`）。
-- [ ] AC-6 真实 fixture：暂存 2000 次改名时有界结果的 `renames` 长度为 1000。
-- [ ] AC-7 真实 fixture（Unix）：1500 个不可读目录时有界结果的 `io_blocked` 长度为 1000。
-- [ ] AC-8 同一 20 000 未跟踪文件仓库中 `libra --json status` 的 `untracked` 长度仍为 20000（CLI 不变）。
+- [x] AC-1 扫描预算覆盖为 5000、工作树含 20 000 个未跟踪文件时，结果的 `complete` 为 `false`。
+- [x] AC-2 同一调用中收集器记录的已保留路径总数（debug 计数器）≤ 5000。
+- [x] AC-3 单元门：以每个动态数组各 2000 项构造的状态数据经有界 JSON 构建后，所列 16 个数组（`staged.new`、`staged.modified`、`staged.deleted`、`staged.renamed`、`unstaged.new`、`unstaged.intent_to_add`、`unstaged.modified`、`unstaged.deleted`、`unstaged.renamed`、`unmerged`、`untracked`、`ignored`、`warnings`、`renames`、`io_blocked`、`merge_state.conflicted_paths`）的长度都 ≤ 1000。
+- [x] AC-4 同一单元门中 `omitted_count` 对这 16 个数组路径各有一项且值精确等于被省略条目数（15 项各 1000，合并 `renames` 在 2000+2000 时为 3000、在 1000+1000=2000 时为 1000）。
+- [x] AC-5 无任何省略的小 fixture 上，有界结果与 `libra --json status` 的 `data` 完全相同（因此不含 `omitted_count`）。
+- [x] AC-6 真实 fixture：暂存 2000 次改名时有界结果的 `renames` 长度为 1000。
+- [x] AC-7 真实 fixture（Unix）：1500 个不可读目录时有界结果的 `io_blocked` 长度为 1000。
+- [x] AC-8 同一 20 000 未跟踪文件仓库中 `libra --json status` 的 `untracked` 长度仍为 20000（CLI 不变）。
 
 **Verification:**（本卡特有判据，计入 G-03；`--exact` 门按 GC-MC-07 执行）
 
-- [ ] AC-1：`source .env.test && cargo test --test agent_mcp_status_bounded_test scan_budget_marks_incomplete -- --exact`（new）
-- [ ] AC-2：`source .env.test && cargo test --test agent_mcp_status_bounded_test scan_budget_bounds_retained_paths -- --exact`（new）
-- [ ] AC-3：`source .env.test && cargo test --lib command::status::tests::bounded_caps_every_dynamic_array -- --exact`（new）
-- [ ] AC-4：`source .env.test && cargo test --lib command::status::tests::bounded_reports_omitted_per_array -- --exact`（new）
-- [ ] AC-5：`source .env.test && cargo test --test agent_mcp_status_bounded_test no_omission_matches_cli_shape -- --exact`（new）
-- [ ] AC-6：`source .env.test && cargo test --test agent_mcp_status_bounded_test bounded_caps_real_renames -- --exact`（new）
-- [ ] AC-7：`source .env.test && cargo test --test agent_mcp_status_bounded_test bounded_caps_real_io_blocked -- --exact`（new）
-- [ ] AC-8：`source .env.test && cargo test --test command_test command::status_test::cli_status_unbounded_unchanged -- --exact`（new）
+- [x] AC-1：`source .env.test && cargo nextest run --test command_test -E 'test(=command::status_test::scan_budget_marks_incomplete)'`（SQLite 1/1 passed；Redb 1/1 passed）
+- [x] AC-2：`source .env.test && cargo nextest run --test command_test -E 'test(=command::status_test::scan_budget_bounds_retained_paths)'`（SQLite 1/1 passed；Redb 1/1 passed）
+- [x] AC-3：`source .env.test && cargo test --lib command::status::tests::bounded_caps_every_dynamic_array -- --exact`（SQLite 1/1 passed；Redb 1/1 passed）
+- [x] AC-4：`source .env.test && cargo test --lib command::status::tests::bounded_reports_omitted_per_array -- --exact`（SQLite 1/1 passed；Redb 1/1 passed）
+- [x] AC-5：`source .env.test && cargo nextest run --test command_test -E 'test(=command::status_test::no_omission_matches_cli_shape)'`（SQLite 1/1 passed；Redb 1/1 passed）
+- [x] AC-6：`source .env.test && cargo nextest run --test command_test -E 'test(=command::status_test::bounded_caps_real_renames)'`（SQLite 1/1 passed；Redb 1/1 passed）
+- [x] AC-7：`source .env.test && cargo nextest run --test command_test -E 'test(=command::status_test::bounded_caps_real_io_blocked)'`（SQLite 1/1 passed；Redb 1/1 passed）
+- [x] AC-8：`source .env.test && cargo nextest run --test command_test -E 'test(=command::status_test::cli_status_unbounded_unchanged)'`（SQLite 1/1 passed；Redb 1/1 passed）
 
 **同卡文档门（ER-06/ER-06a，全局强制，不计入 G-03；判定命令退出码 0 为通过）:**
 

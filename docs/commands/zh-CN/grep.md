@@ -76,6 +76,7 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 | Only matching | `-o` | `--only-matching` | 只打印行中匹配的部分，每个匹配一行（上下文行被抑制）。 |
 | Pathspec | | 尾随位置参数 | 将搜索限制到匹配给定路径的文件。 |
 | Tree | | `--tree <REVISION>` | 在指定提交树中搜索，不加 `<rev>:` 前缀（Libra 扩展；与位置 `<rev>` 互斥）。 |
+| Recurse submodules | | `--recurse-submodules` / `--no-recurse-submodules` | 互覆盖开关（后出现者生效）。所有仓库模式（工作树、`--cached`、位置 `<rev>`、`--tree`）均静默跳过 gitlink（`160000`）条目。启用 `--recurse-submodules` 时，范围内若存在已检出的子模块（工作树中 `<path>/.git` 或 `<path>/.libra` 存在），以 `LBR-UNSUPPORTED-001`（退出码 2）显式拒绝（#552），未检出的 gitlink 照常跳过；与 `--untracked` 互斥（`--untracked not supported with --recurse-submodules`，`LBR-CLI-002`，退出码 2；Git 为 128）；`--no-index` 下忽略该标志。 |
 | Cached | | `--cached` | 在索引（暂存区）中搜索，而不是工作树。不能与位置 `<rev>` 同用。 |
 | Untracked | | `--untracked` | 除已跟踪文件外，还搜索工作树中未跟踪、非忽略的文件。加 `--no-exclude-standard` 时也包含被忽略的文件。不能与 `--cached`、`--tree` 或位置 `<rev>` 同用。 |
 | No index | | `--no-index` | 直接搜索文件系统（给定 pathspec 或当前目录），不使用仓库或索引。路径按 pathspec 解析（支持通配符与 `:(literal)`/`:(top)`/`:(icase)`/`:(exclude)` 等魔法；重叠根只搜索一次；`--` 后缺失的字面路径按无匹配处理）。可在仓库外使用，递归遍历每个文件（包括被忽略的，跳过 `.git`/`.libra`），显示相对当前目录的路径。加 `--exclude-standard` 时套用标准忽略规则（见下）。不能与 `--cached`、`--untracked`、`--tree` 或位置 `<rev>` 同用。 |
@@ -508,3 +509,5 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | `color.grep.<slot>` 颜色值无效（`invalid color value '<value>' for 'color.grep.<slot>'`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
 | `-O`/`--open-files-in-pager` 与 `--cached`、位置 `<rev>` 或 `--tree` 同用（`--open-files-in-pager only works on the worktree`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
 | `-O`/`--open-files-in-pager` 用于工作树或 `--no-index`（`--open-files-in-pager is not supported`） | `LBR-UNSUPPORTED-001`（Unsupported） | 2 |
+| `--recurse-submodules` 与 `--untracked` 同用（`--untracked not supported with --recurse-submodules`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
+| `--recurse-submodules` 范围内存在已检出子模块（`--recurse-submodules cannot search populated submodule '<path>'`） | `LBR-UNSUPPORTED-001`（Unsupported） | 2 |

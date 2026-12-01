@@ -7,9 +7,10 @@
 ## 对比 Git 与兼容性
 
 - 兼容级别：`partial`。
-- 已支持：`diff-tree <tree-a> <tree-b> [-- <path>...]`、`-r`、`-t`、`-p`/`--patch`、`--stat`（含 `--stat -p` 单次 diff 输出 diffstat + 空行 + patch）、`-M[<n>]`/`--find-renames[=<n>]`（默认关闭且忽略 `diff.renames`）、`-s`/`--no-patch`、`--raw`、`--name-only`、`--name-status`、`--exit-code`、`--quiet`、`-c`/`--cc`（接受拼写）、单提交 `<commit>`（对比第一父）、`--root`、`--no-commit-id`、`--format=<fmt>`/`--pretty=<fmt>`。ADR-PL-09：默认有差异也 0，`--exit-code`/`--quiet` 才转 1。
+- 已支持：`diff-tree <tree-a> <tree-b> [-- <path>...]`、默认非递归 raw、`-r`（递归子树）、`-t`（递归并列出 tree 条目）、`-p`/`--patch`、`--stat`（含 `--stat -p` 单次 diff 输出 diffstat + 空行 + patch）、`-M[<n>]`/`--find-renames[=<n>]`（默认关闭且忽略 `diff.renames`）、`-s`/`--no-patch`、`--raw`、`--name-only`、`--name-status`、`--exit-code`、`--quiet`（默认全静默有差异退出 1；显式 `--format` 时输出格式头）、`-c`/`--cc`（仅接受拼写，combined 渲染按 `DEFER-DTR-01` 明确不支持）、`--output <FILENAME>`（raw 与委托均原子写文件、`--json`/`--machine` 忽略、失败返 `LBR-IO-002`/128）、单提交 `<commit>`（恰一父时对比父提交；无 `--root` 的 root 或无父选择的 merge 均空输出退出 0）、`--root`（raw 与委托 `--plumbing-empty-old` 均对空树全量创建）、`--no-commit-id`、`--format=<fmt>`/`--pretty=<fmt>`。ADR-PL-09：默认有差异也 0，`--exit-code`/`--quiet` 才转 1。
+- 共享渲染与结构化隔离（`DTR-01` / ADR-DTR-02）：委托路径通过隐藏 `--plumbing-commit-id` / `--plumbing-header-blank-line` / `--plumbing-header-on-quiet` / `--plumbing-empty-old` 统一走 `render_diff_output` 与 `OutputConfig`；raw 路径的 `--json` / `--machine` 统一输出既有 `"diff"` 命令信封（Pretty JSON / 单行 NDJSON，不含文本 commit id 头部），人读路径走 `Pager::with_config` 或 `--output`。未知 revision 统一映射 `LBR-CLI-003`（128），缺失/损坏对象统一映射 `LBR-REPO-002`（128），不得退化为空成功。
 - `--format` 适配层：仅接受预设 `oneline`；`%s`-only 模板（`%s`、`prefix %s`）与 `format:` 字面量直接渲染，含其它占位符的模板才走共享日志格式化器（`%b`/`%B` 保留真实正文）；未知裸预设以 `LBR-CLI-002`、退出 129 拒绝（Git 128，已在用户文档记录）。
-- 未公开（延后）：`--stdin`、其它命名预设与 `tformat:` 终止符语义（`DEFER-DIFF-17`）。
+- 明确不支持 / 延后：`--combined-all-paths`、`-c --raw`（含 `-z` 与特殊文件名）、完整 combined（`-c`/`--cc`）合并渲染、`--stdin`、`-m`（`DEFER-DTR-01`，责任人：协调者；重启条件：多父 combined diff 与 plumbing stdin 排期时）；其它命名预设与 `tformat:` 终止符语义（`DEFER-DIFF-17`）。
 
 ## 设计方案
 
@@ -31,7 +32,7 @@
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 兼容差异项 | 单提交 vs 父、`-t`/`--stdin` | `-r`、raw、`--name-only`/`--name-status`、`--exit-code`/`--quiet` 已公开。 |
+| 明确不支持（`DEFER-DTR-01`） | `--stdin`、`-m`、`--combined-all-paths`、`-c --raw`（含 `-z` 与特殊文件名）、完整 combined（`-c`/`--cc`）合并渲染 | 已在用户文档与 `COMPATIBILITY.md` 分类登记；默认非递归 raw、`-r`、`-t`、单提交、`--root`、`--output`、`--stat`、`-M`、`--format` 均已公开。 |
 
 ## 维护要求
 

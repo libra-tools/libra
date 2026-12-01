@@ -1645,12 +1645,22 @@ async fn run_commit_partial_only(
         }
     }
 
+    struct IsolatedIndexSidecarCleanup(PathBuf);
+    impl Drop for IsolatedIndexSidecarCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(crate::utils::index_tx::lock_path(&self.0));
+            let _ = std::fs::remove_file(crate::utils::index_tx::epoch_path(&self.0));
+            let _ = std::fs::remove_file(crate::utils::index_tx::journal_path(&self.0));
+        }
+    }
+
     let isolated_index = tempfile::NamedTempFile::new_in(parent_dir)
         .map_err(|error| CommitError::IndexSave(error.to_string()))?;
-    partial_index.save(isolated_index.path()).map_err(|error| {
+    let isolated_path = isolated_index.path().to_path_buf();
+    let _sidecar_cleanup = IsolatedIndexSidecarCleanup(isolated_path.clone());
+    crate::utils::index_tx::publish(&partial_index, &isolated_path).map_err(|error| {
         CommitError::IndexSave(format!("failed to save partial index: {error}"))
     })?;
-    let isolated_path = isolated_index.path().to_path_buf();
 
     let commit_output = path::with_index_override(
         isolated_path,
@@ -1676,8 +1686,7 @@ async fn run_commit_partial_only(
                 }
             }
         }
-        original_index
-            .save(&live_index_path)
+        crate::utils::index_tx::publish(&original_index, &live_index_path)
             .map_err(|error| CommitError::IndexSave(format!("failed to save index: {error}")))?;
         let _ = crate::utils::shared_perm::adjust_shared_perm_for_index(&live_index_path);
     }
@@ -4567,8 +4576,7 @@ fn auto_stage_tracked_changes(
     };
     if pending.modified.is_empty() && pending.deleted.is_empty() {
         if stat_refreshed {
-            index
-                .save(&index_path)
+            crate::utils::index_tx::publish(&index, &index_path)
                 .map_err(|e| CommitError::IndexSave(format!("failed to save index: {}", e)))?;
             let _ = crate::utils::shared_perm::adjust_shared_perm_for_index(&index_path);
         }
@@ -4638,8 +4646,7 @@ fn auto_stage_tracked_changes(
     }
 
     if touched || stat_refreshed {
-        index
-            .save(&index_path)
+        crate::utils::index_tx::publish(&index, &index_path)
             .map_err(|e| CommitError::IndexSave(format!("failed to save index: {}", e)))?;
         let _ = crate::utils::shared_perm::adjust_shared_perm_for_index(&index_path);
     }

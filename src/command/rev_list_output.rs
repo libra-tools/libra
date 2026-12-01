@@ -20,6 +20,7 @@ pub const REV_LIST_EXAMPLES: &str = "\
 EXAMPLES:
     libra rev-list                  Walk ancestry from HEAD (one hash per line)
     libra rev-list --count HEAD     Count reachable commits after filters
+    libra rev-list -3 HEAD          Limit output to the first three commits (shorthand)
     libra rev-list -n 5 HEAD        Limit output to the first five commits
     libra rev-list --reverse HEAD   Print reachable commits oldest first
     libra rev-list --all            Walk every branch, remote-tracking, and tag ref

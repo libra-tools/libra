@@ -3644,7 +3644,6 @@ fn diff_unimplemented_options_are_classified() {
         vec!["diff", "-I", "needle"],
         vec!["diff", "-B"],
         vec!["diff", "--cc", "--raw"],
-        vec!["diff", "-W"],
     ] {
         let out = run_libra_command(&args, root);
         assert_eq!(
@@ -4762,5 +4761,318 @@ fn u0_matches_git_on_t4024_samples() {
     assert_eq!(
         libra_concat, git_concat,
         "AC5 t4024 sample -U0 output mismatch vs Git"
+    );
+}
+
+fn diff08_base_fc() -> &'static str {
+    concat!(
+        "int a(void)\n",
+        "{\n",
+        "\treturn 1;\n",
+        "}\n",
+        "\n",
+        "int b(void)\n",
+        "{\n",
+        "\tint v1 = 1;\n",
+        "\tint v2 = 2;\n",
+        "\tint v3 = 3;\n",
+        "\tint v4 = 4;\n",
+        "\tint v5 = 5;\n",
+        "\tint v6 = 6;\n",
+        "\tint v7 = 7;\n",
+        "\tint v8 = 8;\n",
+        "\tint v9 = 9;\n",
+        "\tint v10 = 10;\n",
+        "\treturn v1;\n",
+        "}\n",
+        "\n",
+        "int c(void)\n",
+        "{\n",
+        "\treturn 3;\n",
+        "}\n",
+    )
+}
+
+fn diff08_base_plain() -> String {
+    (1..=12).map(|i| format!("{i}\n")).collect()
+}
+
+fn diff08_init_pair() -> (tempfile::TempDir, tempfile::TempDir) {
+    let libra_repo = tempdir().expect("libra repo");
+    let git_repo = tempdir().expect("git repo");
+    let fc = diff08_base_fc();
+    let plain = diff08_base_plain();
+
+    assert_cli_success(
+        &run_libra_command(&["init", "."], libra_repo.path()),
+        "libra init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], libra_repo.path()),
+        "libra user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "user.email", "test@example.com"],
+            libra_repo.path(),
+        ),
+        "libra user.email",
+    );
+    fs::write(libra_repo.path().join("f.c"), fc).expect("write libra f.c");
+    fs::write(libra_repo.path().join("plain.txt"), &plain).expect("write libra plain.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "f.c", "plain.txt"], libra_repo.path()),
+        "libra add",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "initial", "--no-verify"],
+            libra_repo.path(),
+        ),
+        "libra commit",
+    );
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(git_repo.path())
+            .env("HOME", git_repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q", "-b", "main", "."]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    fs::write(git_repo.path().join("f.c"), fc).expect("write git f.c");
+    fs::write(git_repo.path().join("plain.txt"), &plain).expect("write git plain.txt");
+    run_git(&["add", "f.c", "plain.txt"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    (libra_repo, git_repo)
+}
+
+fn diff08_git(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git diff")
+}
+
+fn diff08_hunk_section(stdout: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stdout);
+    let idx = text.find("@@").expect("expected @@ hunk header");
+    text[idx..].to_string()
+}
+
+/// DIFF-08 (V1 / AC1–AC6): `-W` / `--function-context` expands hunks to whole
+/// enclosing functions, merges multiple edits inside one function, works under
+/// `--no-index`, expands to the whole file when no function header matches, and
+/// appears in `libra diff --help`.
+#[test]
+fn function_context_expands_hunk_to_whole_function() {
+    let (libra_repo, git_repo) = diff08_init_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    let fc = diff08_base_fc();
+    let plain = diff08_base_plain();
+
+    // AC1 & AC2 (subcase W1): change line 12 (`int v5 = 5;` -> `int v5 = 50;`).
+    let w1 = fc.replace("int v5 = 5;", "int v5 = 50;");
+    fs::write(lp.join("f.c"), &w1).expect("write libra W1");
+    fs::write(gp.join("f.c"), &w1).expect("write git W1");
+
+    let g_ctrl_w1 = diff08_git(gp, &["diff", "--", "f.c"]);
+    let g_long = diff08_git(gp, &["diff", "--function-context", "--", "f.c"]);
+    let l_long = run_libra_command(&["diff", "--function-context", "--", "f.c"], lp);
+    assert_cli_success(&l_long, "AC1 libra --function-context");
+    assert!(l_long.stderr.is_empty(), "AC1 stderr not empty");
+    assert_ne!(
+        g_long.stdout, g_ctrl_w1.stdout,
+        "AC1/AC2 fixture control: -W must differ from default -U3"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&l_long.stdout),
+        String::from_utf8_lossy(&g_long.stdout),
+        "AC1 --function-context must match Git verbatim"
+    );
+
+    let g_short = diff08_git(gp, &["diff", "-W", "--", "f.c"]);
+    let l_short = run_libra_command(&["diff", "-W", "--", "f.c"], lp);
+    assert_cli_success(&l_short, "AC2 libra -W");
+    assert!(l_short.stderr.is_empty(), "AC2 stderr not empty");
+    assert_eq!(
+        String::from_utf8_lossy(&l_short.stdout),
+        String::from_utf8_lossy(&g_short.stdout),
+        "AC2 -W must match Git verbatim"
+    );
+
+    // AC3 (subcase W2): two edits inside `int b(void)` merge into one hunk.
+    let w2 = fc
+        .replace("int v1 = 1;", "int v1 = 100;")
+        .replace("int v10 = 10;", "int v10 = 1000;");
+    fs::write(lp.join("f.c"), &w2).expect("write libra W2");
+    fs::write(gp.join("f.c"), &w2).expect("write git W2");
+
+    let g_ctrl_w2 = diff08_git(gp, &["diff", "--", "f.c"]);
+    let g_w2 = diff08_git(gp, &["diff", "-W", "--", "f.c"]);
+    let l_w2 = run_libra_command(&["diff", "-W", "--", "f.c"], lp);
+    assert_cli_success(&l_w2, "AC3 libra -W W2");
+    assert!(l_w2.stderr.is_empty(), "AC3 stderr not empty");
+    assert_ne!(
+        g_w2.stdout, g_ctrl_w2.stdout,
+        "AC3 fixture control: -W must merge the two hunks"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&g_ctrl_w2.stdout)
+            .lines()
+            .filter(|l| l.starts_with("@@ "))
+            .count(),
+        2,
+        "AC3 default diff should produce 2 hunks"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&l_w2.stdout)
+            .lines()
+            .filter(|l| l.starts_with("@@ "))
+            .count(),
+        1,
+        "AC3 -W must merge into 1 hunk"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&l_w2.stdout),
+        String::from_utf8_lossy(&g_w2.stdout),
+        "AC3 merged hunk must match Git verbatim"
+    );
+
+    // AC4: `--no-index -W old.c new.c` with untracked files inside the repo.
+    fs::write(lp.join("old.c"), fc).expect("write libra old.c");
+    fs::write(lp.join("new.c"), &w1).expect("write libra new.c");
+    fs::write(gp.join("old.c"), fc).expect("write git old.c");
+    fs::write(gp.join("new.c"), &w1).expect("write git new.c");
+
+    let g_ctrl_ni = diff08_git(gp, &["diff", "--no-index", "old.c", "new.c"]);
+    let g_ni = diff08_git(gp, &["diff", "--no-index", "-W", "old.c", "new.c"]);
+    let l_ni = run_libra_command(&["diff", "--no-index", "-W", "old.c", "new.c"], lp);
+    assert_eq!(l_ni.status.code(), Some(1), "AC4 exit 1");
+    assert!(l_ni.stderr.is_empty(), "AC4 stderr not empty");
+    assert_ne!(
+        diff08_hunk_section(&g_ni.stdout),
+        diff08_hunk_section(&g_ctrl_ni.stdout),
+        "AC4 fixture control: --no-index -W must differ from default"
+    );
+    assert_eq!(
+        diff08_hunk_section(&l_ni.stdout),
+        diff08_hunk_section(&g_ni.stdout),
+        "AC4 --no-index -W hunk section must match Git"
+    );
+
+    // AC5 (subcase T): file with no function headers expands to whole file.
+    let plain_edited = plain.replace("\n6\n", "\n66\n");
+    fs::write(lp.join("plain.txt"), &plain_edited).expect("write libra plain");
+    fs::write(gp.join("plain.txt"), &plain_edited).expect("write git plain");
+
+    let g_ctrl_t = diff08_git(gp, &["diff", "--", "plain.txt"]);
+    let g_t = diff08_git(gp, &["diff", "-W", "--", "plain.txt"]);
+    let l_t = run_libra_command(&["diff", "-W", "--", "plain.txt"], lp);
+    assert_cli_success(&l_t, "AC5 libra -W plain.txt");
+    assert!(l_t.stderr.is_empty(), "AC5 stderr not empty");
+    assert_ne!(
+        g_t.stdout, g_ctrl_t.stdout,
+        "AC5 fixture control: -W on plain.txt must differ from default"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&l_t.stdout),
+        String::from_utf8_lossy(&g_t.stdout),
+        "AC5 whole-file expansion must match Git verbatim"
+    );
+
+    // AC6: `libra diff --help` mentions `--function-context`.
+    let help = run_libra_command(&["diff", "--help"], lp);
+    assert_cli_success(&help, "AC6 diff --help");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_text.contains("--function-context"),
+        "AC6 --help must list --function-context:\n{help_text}"
+    );
+}
+
+/// DIFF-08 (V2 / AC7–AC8): `-W` / `--function-context` composes with
+/// `--ignore-blank-lines` across both `--no-index` (t4015:2428) and repo diffs.
+#[test]
+fn function_context_with_ignore_blank_lines() {
+    let (libra_repo, git_repo) = diff08_init_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC7: replicate Git's `t4015-diff-whitespace.sh:2428` fixture inside repo.
+    let a = "function1 {\n\ta\n\tb\n}\n\nfunction2 {\n\tc\n\td\n}\n";
+    let b = "function1 {\n\ta\n\n\tb\n}\n\nfunction2 {\n\tc\n\td\n\te\n}\n";
+    fs::write(lp.join("a"), a).expect("write libra a");
+    fs::write(lp.join("b"), b).expect("write libra b");
+    fs::write(gp.join("a"), a).expect("write git a");
+    fs::write(gp.join("b"), b).expect("write git b");
+
+    let g_ac7 = diff08_git(
+        gp,
+        &[
+            "diff",
+            "--no-index",
+            "--ignore-blank-lines",
+            "--function-context",
+            "a",
+            "b",
+        ],
+    );
+    let l_ac7 = run_libra_command(
+        &[
+            "diff",
+            "--no-index",
+            "--ignore-blank-lines",
+            "--function-context",
+            "a",
+            "b",
+        ],
+        lp,
+    );
+    assert_eq!(l_ac7.status.code(), Some(1), "AC7 exit 1");
+    assert!(l_ac7.stderr.is_empty(), "AC7 stderr not empty");
+    assert_eq!(
+        diff08_hunk_section(&l_ac7.stdout),
+        diff08_hunk_section(&g_ac7.stdout),
+        "AC7 --no-index --ignore-blank-lines --function-context hunk mismatch vs Git"
+    );
+
+    // AC8 (subcase W3): blank-only change in `int a(void)` is discarded while
+    // `int c(void)` function context is emitted.
+    let fc_w3 = diff08_base_fc()
+        .replacen("int a(void)\n{\n", "int a(void)\n{\n\n", 1)
+        .replace("\treturn 3;", "\treturn 30;");
+    fs::write(lp.join("f.c"), &fc_w3).expect("write libra W3");
+    fs::write(gp.join("f.c"), &fc_w3).expect("write git W3");
+
+    let g_ctrl_w3 = diff08_git(gp, &["diff", "-W", "--", "f.c"]);
+    let g_w3 = diff08_git(gp, &["diff", "--ignore-blank-lines", "-W", "--", "f.c"]);
+    let l_w3 = run_libra_command(&["diff", "--ignore-blank-lines", "-W", "--", "f.c"], lp);
+    assert_cli_success(&l_w3, "AC8 libra --ignore-blank-lines -W");
+    assert!(l_w3.stderr.is_empty(), "AC8 stderr not empty");
+    assert_ne!(
+        g_w3.stdout, g_ctrl_w3.stdout,
+        "AC8 fixture control: --ignore-blank-lines -W must discard blank-only function hunk"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&l_w3.stdout),
+        String::from_utf8_lossy(&g_w3.stdout),
+        "AC8 --ignore-blank-lines -W must match Git verbatim"
     );
 }

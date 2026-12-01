@@ -11133,3 +11133,120 @@ fn log_issue1040_graph_parent_after_child() {
         .collect();
     assert_eq!(lines, vec!["* child-older-ts", "* parent-newer-ts"]);
 }
+
+/// I1040-07 shared fixture: Root -> A1 -> A2 (on `main`) and Root -> B1 -> B2
+/// (on `side`), with interleaved committer dates (`A1 < B1 < B2 < A2 < M`),
+/// then `main` merges `side` to form `M`. Date order is `M, A2, B2, B1, A1, Root`,
+/// whereas topological (`--graph`) order is `M, B2, B1, A2, A1, Root`.
+fn i1040_setup_interleaved_merge_repo() -> tempfile::TempDir {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+
+    i1040_commit_at(p, "root.txt", "root\n", "Root", base + 60, Some("Root"));
+    i1040_commit_at(p, "a.txt", "a1\n", "A1", base + 120, Some("A1"));
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side", "Root"], p),
+        "checkout side from Root",
+    );
+    i1040_commit_at(p, "b.txt", "b1\n", "B1", base + 180, Some("B1"));
+    i1040_commit_at(p, "b.txt", "b2\n", "B2", base + 240, Some("B2"));
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    i1040_commit_at(p, "a.txt", "a2\n", "A2", base + 300, Some("A2"));
+
+    let ts_merge = format!("{} +0000", base + 360);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "--no-ff", "side", "-m", "M", "--no-verify"],
+            p,
+            &[
+                ("GIT_AUTHOR_DATE", &ts_merge),
+                ("GIT_COMMITTER_DATE", &ts_merge),
+            ],
+        ),
+        "merge side into main as M",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "M"], p), "tag M");
+    repo
+}
+
+/// Extract commit subjects from `log --graph --format=%s` output (skipping
+/// pure connector rows that carry no `*` commit marker).
+fn i1040_extract_graph_subjects(stdout: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| {
+            let star = line.find('*')?;
+            let after_star = &line[star + 1..];
+            // Skip octopus edge marker `-.` if any, then take trimmed subject.
+            let subject = after_star
+                .trim_start_matches([' ', '-', '.', '|', '/', '\\'])
+                .trim();
+            (!subject.is_empty()).then(|| subject.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn log_issue1040_graph_interleaved_dates() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_interleaved_merge_repo();
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], repo.path());
+    assert_cli_success(&out, "log --graph --format=%s --all interleaved");
+    let subjects = i1040_extract_graph_subjects(&out.stdout);
+    assert_eq!(subjects, vec!["M", "B2", "B1", "A2", "A1", "Root"]);
+}
+
+#[test]
+fn log_issue1040_graph_multi_tip_lifo() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_interleaved_merge_repo();
+    let p = repo.path();
+
+    let out_ab = run_libra_command(&["log", "--graph", "--format=%s", "A2", "B2"], p);
+    assert_cli_success(&out_ab, "log --graph A2 B2");
+    let subjects_ab = i1040_extract_graph_subjects(&out_ab.stdout);
+    assert_eq!(subjects_ab.first().map(String::as_str), Some("B2"));
+
+    let out_ba = run_libra_command(&["log", "--graph", "--format=%s", "B2", "A2"], p);
+    assert_cli_success(&out_ba, "log --graph B2 A2");
+    let subjects_ba = i1040_extract_graph_subjects(&out_ba.stdout);
+    assert_eq!(subjects_ba.first().map(String::as_str), Some("A2"));
+}
+
+#[test]
+fn log_issue1040_graph_skip() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_interleaved_merge_repo();
+    let out = run_libra_command(
+        &["log", "--graph", "--format=%s", "--skip", "1", "--all"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --graph --skip 1 --all");
+    let subjects = i1040_extract_graph_subjects(&out.stdout);
+    assert_eq!(subjects.first().map(String::as_str), Some("B2"));
+}
+
+#[test]
+fn log_issue1040_graph_limit() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_interleaved_merge_repo();
+    let out = run_libra_command(
+        &["log", "--graph", "--format=%s", "-n", "2", "--all"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --graph -n 2 --all");
+    let subjects = i1040_extract_graph_subjects(&out.stdout);
+    assert_eq!(subjects, vec!["M", "B2"]);
+}

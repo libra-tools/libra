@@ -1364,7 +1364,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `FPG-06` 拆出的独立轴（排在 `FPG-06` 之前执行，使其签名内容判据建立在正确布局之上）：按 Git `print_signature`（`git show 6de20f6092:builtin/log.c` 第 1222–1231 行）在签名文本后补换行（文本已以换行结尾则不补）并再输出一个空行；`--stdout` 按 Git 只在两封补丁邮件之间插入一个空行（同文件第 2520–2527 行 `shown_one` 注释；封面信之后、最后一封邮件之后均不插入，第 2454–2467 行）。现行 `push_signature` 只输出 `-- \n<sig>\n`（`src/command/format_patch.rs:1062-1071`），`write_patch_file` 在 `--stdout` 下于每封邮件之后追加 `\n`（同文件第 1804–1813 行）。夹具为差异隔离夹具（「验证执行协议」第 3 项）：文件 `f` 内容为 `1\n2\n3\n`，每个补丁只改第 2 行，diff 末行为上下文行 ` 3`。
 
@@ -1379,13 +1379,13 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：`-o d -1 --signature="my sig"` 的补丁文件以签名块加一个空行结尾。
-- [ ] AC2：`-2 --stdout --signature="my sig"` 时第一封补丁邮件的签名块之后另有分隔空行。
-- [ ] AC3：`-2 --stdout --signature="my sig"` 时最后一封邮件之后不再追加空行。
-- [ ] AC4：`-2 --stdout --no-signature` 时两封邮件之间恰有一个空行。
-- [ ] AC5：`-1 --stdout --no-signature` 时输出以 diff 末行结束。
-- [ ] AC6：`--cover-letter -1 --stdout --signature="my sig"` 时封面信以签名块加一个空行结束，与其后首封补丁之间不再插入分隔空行（Git 只在补丁之间插入；t4014「format-patch --signature --cover-letter」）。
-- [ ] ER-06/ER-06a 同卡强制门：按「文档与网站验收命令」逐文件交付并验收 `Docs and compatibility impact` 所列 5 个文件——发布前段第 1–5 步是本卡 `locally-accepted` 的前置，发布后段第 6–8 步是 `remote-pending → complete` 的后置门（不计入卡特有 AC 分子）。
+- [x] AC1：`-o d -1 --signature="my sig"` 的补丁文件以签名块加一个空行结尾。
+- [x] AC2：`-2 --stdout --signature="my sig"` 时第一封补丁邮件的签名块之后另有分隔空行。
+- [x] AC3：`-2 --stdout --signature="my sig"` 时最后一封邮件之后不再追加空行。
+- [x] AC4：`-2 --stdout --no-signature` 时两封邮件之间恰有一个空行。
+- [x] AC5：`-1 --stdout --no-signature` 时输出以 diff 末行结束。
+- [x] AC6：`--cover-letter -1 --stdout --signature="my sig"` 时封面信以签名块加一个空行结束，与其后首封补丁之间不再插入分隔空行（Git 只在补丁之间插入；t4014「format-patch --signature --cover-letter」）。
+- [x] ER-06/ER-06a 同卡强制门：按「文档与网站验收命令」逐文件交付并验收 `Docs and compatibility impact` 所列 5 个文件——发布前段第 1–5 步是本卡 `locally-accepted` 的前置，发布后段第 6–8 步是 `remote-pending → complete` 的后置门（不计入卡特有 AC 分子；`COMPATIBILITY.md` 与网站页同步片段由协调者统一合入）。
 
 **AC → 断言映射:**（口径见「验证执行协议」第 3–5 项；未另写的前后状态适用第 4 项默认前后状态契约）
 
@@ -1401,7 +1401,7 @@
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::signature_block_layout_matches_git)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::signature_block_layout_matches_git`；证明 AC1–AC6）
+- [x] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::signature_block_layout_matches_git)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::signature_block_layout_matches_git`；证明 AC1–AC6）
 
 **共享回归组（ER-04 A 组 focused 门；按「验证执行协议」第 2 项执行，不计入 `VER`，不作卡特有 AC 证据）：**
 

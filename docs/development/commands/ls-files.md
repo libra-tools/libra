@@ -62,3 +62,5 @@
 - 2026-11-23（PM-12 / #1022）：stage 选择改为——`-u` 仍只列 1/2/3；其余缓存列表（无标志、`-c`、`-z`、`--json`）与 `-v` 一律遍历 0/1/2/3，未合并路径逐 stage 输出一行，`-v` 标 `M`（Git `show_files`）。回归：`ls_files_lists_each_unmerged_stage`（AC1–AC6）；`ls_files_test` 43/43。
 
 - 2026-11-25（I668-01 / #668）：`ls-files` 无显式 pathspec 时隐式按当前目录子树过滤，并在文本输出中投影为 cwd 相对路径；`--full-name` 改为仓库根相对表示但不扩大隐式作用域；显式 cwd 外条目（`../root.txt`、`:(top)root.txt`）输出 `../…`；`-s/--stage/-t/--debug/-o/-c/-i` 全部使用同一投影；JSON/machine 保持根相对 `path` 合同且遵守隐式作用域；`--error-unmatch` 按 cwd 相对解析。回归：18 条 `ls_files_test::subdir_*`/`root_default_remains_repo_relative` 用例，`ls_files_test` 61/61；`compat_pathspec_magic`、`compat_machine_porcelain_contract`、`compat_symlink_basic`、`compat_conflict_status_diff` 全绿。
+
+- 2026-12-01（LF-01 / #542）：`run_ls_files` 改为返回 `LsFilesResult { entries, unmatch_error }`，使 `execute`/`execute_safe` 在 `--error-unmatch` 遇到未匹配正向 pathspec 时先调用 `render_output` 输出已匹配记录（覆盖 cached、others、`-z` 以及 `--json`/`--machine` 的既有 `data` 信封）并刷新 stdout，再返回退出码 1 / `LBR-CLI-003`。回归：`ls_files_test::{lf01_partial_cached,lf01_partial_others,lf01_machine_error_unmatch,lf01_read_only}`。

@@ -162,48 +162,6 @@ fn test_reset_json_hard_head_reports_actual_restored_files() {
 }
 
 #[test]
-fn test_reset_hard_with_pathspec_returns_usage_error() {
-    let repo = create_committed_repo_via_cli();
-    fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
-
-    let output = run_libra_command(
-        &["reset", "--hard", "HEAD", "--", "tracked.txt"],
-        repo.path(),
-    );
-    let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-
-    assert_eq!(output.status.code(), Some(129));
-    assert_eq!(report.error_code, "LBR-CLI-002");
-    assert!(
-        stderr.contains("Cannot do hard reset with paths."),
-        "unexpected stderr: {stderr}"
-    );
-}
-
-#[test]
-fn test_reset_soft_with_pathspec_returns_usage_error() {
-    // PathspecWithSoft is documented in docs/development/commands/reset.md and mapped
-    // to CliInvalidArguments (LBR-CLI-002, exit 129). The --hard variant
-    // already has coverage above; this pins the --soft side too.
-    let repo = create_committed_repo_via_cli();
-    fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
-
-    let output = run_libra_command(
-        &["reset", "--soft", "HEAD", "--", "tracked.txt"],
-        repo.path(),
-    );
-    let (stderr, report) = parse_cli_error_stderr(&output.stderr);
-
-    assert_eq!(output.status.code(), Some(129));
-    assert_eq!(report.error_code, "LBR-CLI-002");
-    assert!(
-        stderr.contains("is not compatible with --soft reset")
-            || stderr.contains("--soft only moves HEAD"),
-        "unexpected stderr: {stderr}"
-    );
-}
-
-#[test]
 fn test_reset_onto_locked_branch_rejects_intent() {
     // Libra refuses to `reset` onto its managed AI branches
     // (`intent`, `traces`, `agent-traces`) — see
@@ -442,31 +400,6 @@ fn reset_bare_revision_path_ambiguity_errors_like_git() {
     let status = run_libra_command(&["status", "--short"], repo.path());
     assert_cli_success(&status, "status --short");
     assert_eq!(String::from_utf8_lossy(&status.stdout), "M  feature\n");
-}
-
-#[test]
-fn test_reset_json_hard_with_pathspec_returns_usage_error() {
-    let repo = create_committed_repo_via_cli();
-    fs::write(repo.path().join("tracked.txt"), "tracked\nupdated\n").unwrap();
-
-    let output = run_libra_command(
-        &["--json", "reset", "--hard", "HEAD", "--", "tracked.txt"],
-        repo.path(),
-    );
-    let report: serde_json::Value =
-        serde_json::from_slice(&output.stderr).expect("expected stderr JSON in --json mode");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert_eq!(output.status.code(), Some(129));
-    assert!(
-        output.stdout.is_empty(),
-        "stdout should stay empty on JSON error"
-    );
-    assert_eq!(report["error_code"], "LBR-CLI-002");
-    assert!(
-        stderr.contains("Cannot do hard reset with paths."),
-        "unexpected stderr: {stderr}"
-    );
 }
 
 #[tokio::test]
@@ -2020,64 +1953,6 @@ fn reset_pathspec_file_newline_default() {
 }
 
 #[test]
-fn reset_pathspec_from_file_treats_quotes_literally() {
-    let repo = create_committed_repo_via_cli();
-    fs::write(repo.path().join("tracked.txt"), "tracked\nmore\n").unwrap();
-    let out = run_libra_command(&["add", "tracked.txt"], repo.path());
-    assert_cli_success(&out, "failed to stage tracked.txt");
-    // A double-quoted line is taken literally (no Git C-style decoding), so it
-    // does NOT resolve to `tracked.txt`; the literal path is unmatched.
-    fs::write(repo.path().join("paths.txt"), "\"tracked.txt\"\n").unwrap();
-    let out = run_libra_command(
-        &["--json", "reset", "--pathspec-from-file=paths.txt"],
-        repo.path(),
-    );
-    assert_eq!(out.status.code(), Some(129));
-    let report: serde_json::Value =
-        serde_json::from_slice(&out.stderr).expect("expected stderr JSON in --json mode");
-    assert_eq!(report["error_code"], "LBR-CLI-003");
-    assert!(
-        report["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("\"tracked.txt\""),
-        "literal quotes should appear in the unmatched path: {}",
-        report["message"]
-    );
-}
-
-#[test]
-fn reset_pathspec_from_file_conflicts_with_cli_pathspec() {
-    let repo = repo_with_two_staged_files();
-    fs::write(repo.path().join("paths.txt"), "a.txt\n").unwrap();
-    // Explicit `HEAD` target so the trailing `b.txt` is parsed as a pathspec
-    // (otherwise clap binds the first positional to <target>).
-    let out = run_libra_command(
-        &[
-            "--json",
-            "reset",
-            "HEAD",
-            "--pathspec-from-file=paths.txt",
-            "--",
-            "b.txt",
-        ],
-        repo.path(),
-    );
-    assert_eq!(out.status.code(), Some(129));
-    let report: serde_json::Value =
-        serde_json::from_slice(&out.stderr).expect("expected stderr JSON in --json mode");
-    assert_eq!(report["error_code"], "LBR-CLI-002");
-    assert!(
-        report["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("pathspec-from-file"),
-        "unexpected message: {}",
-        report["message"]
-    );
-}
-
-#[test]
 fn reset_pathspec_from_file_large_set() {
     let repo = create_committed_repo_via_cli();
     // A representative bulk set proving streaming parse + batch processing
@@ -2138,30 +2013,6 @@ fn reset_no_refresh_is_noop() {
     );
     let json = parse_json_stdout(&out);
     assert_eq!(json["data"]["mode"], "mixed");
-}
-
-#[test]
-fn reset_pathspec_file_nul_alone_is_noop() {
-    let repo = create_committed_repo_via_cli();
-    // `--pathspec-file-nul` without `--pathspec-from-file` only switches the
-    // separator; with no pathspec source it is an inert no-op (full reset).
-    let out = run_libra_command(
-        &["--json", "reset", "--pathspec-file-nul", "HEAD"],
-        repo.path(),
-    );
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let json = parse_json_stdout(&out);
-    assert_eq!(json["data"]["mode"], "mixed");
-    assert!(
-        json["data"]["pathspecs"]
-            .as_array()
-            .expect("pathspecs array")
-            .is_empty()
-    );
 }
 
 #[test]
@@ -4011,6 +3862,163 @@ macro_rules! reset_refusal_gates {
             category = "repo",
             exit = 128
         );
+    };
+    (
+        Q
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
+        $f_json:ident, $f_mlines:ident, $f_mjson:ident;
+        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
+    ) => {
+        reset_refusal_gates!(
+            @structured
+            $f_msg, $f_code, $f_exit, $f_stdout,
+            $f_head, $f_refs, $f_reflog, $f_index,
+            $f_merge, $f_revert, $f_seq, $f_tree,
+            $f_json, $f_mlines, $f_mjson,
+            fixture = $fixture,
+            argv = $argv,
+            envs = &[],
+            msg = $msg,
+            code = "LBR-IO-001",
+            category = "io",
+            exit = 128
+        );
+    };
+    (
+        P
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
+        $f_json:ident, $f_mlines:ident, $f_mjson:ident;
+        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
+    ) => {
+        reset_refusal_gates!(
+            @structured
+            $f_msg, $f_code, $f_exit, $f_stdout,
+            $f_head, $f_refs, $f_reflog, $f_index,
+            $f_merge, $f_revert, $f_seq, $f_tree,
+            $f_json, $f_mlines, $f_mjson,
+            fixture = $fixture,
+            argv = $argv,
+            envs = &[],
+            msg = $msg,
+            code = "LBR-CLI-003",
+            category = "cli",
+            exit = 129
+        );
+    };
+    (
+        U
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
+        $f_json:ident, $f_mlines:ident, $f_mjson:ident;
+        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
+    ) => {
+        reset_refusal_gates!(
+            @structured
+            $f_msg, $f_code, $f_exit, $f_stdout,
+            $f_head, $f_refs, $f_reflog, $f_index,
+            $f_merge, $f_revert, $f_seq, $f_tree,
+            $f_json, $f_mlines, $f_mjson,
+            fixture = $fixture,
+            argv = $argv,
+            envs = &[],
+            msg = $msg,
+            code = "LBR-CLI-002",
+            category = "cli",
+            exit = 128
+        );
+    };
+    (
+        UH
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident,
+        $f_json:ident, $f_mlines:ident, $f_mjson:ident, $f_hint:ident;
+        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr, hint = $hint:expr
+    ) => {
+        reset_refusal_gates!(
+            @common
+            $f_msg, $f_code, $f_exit, $f_stdout,
+            $f_head, $f_refs, $f_reflog, $f_index,
+            $f_merge, $f_revert, $f_seq, $f_tree,
+            fixture = $fixture,
+            argv = $argv,
+            envs = &[],
+            msg = $msg,
+            code = "LBR-CLI-002",
+            exit = 128
+        );
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_hint() {
+            let fx = $fixture();
+            let out = rs_run_argv(&fx.root, $argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected = format!("Hint: {}", $hint);
+            let matches = stderr.lines().filter(|line| *line == expected).count();
+            assert_eq!(matches, 1, "expected exactly one `{expected}` line in stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_json() {
+            let fx = $fixture();
+            let mut argv = vec!["--json"];
+            argv.extend_from_slice($argv);
+            let out = rs_run_argv(&fx.root, &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let actual: serde_json::Value =
+                serde_json::from_str(&stderr).expect("parse --json stderr");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-CLI-002",
+                "category": "cli",
+                "exit_code": 128,
+                "severity": "fatal",
+                "message": $msg,
+                "hints": [$hint],
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_mlines() {
+            let fx = $fixture();
+            let mut argv = vec!["--machine"];
+            argv.extend_from_slice($argv);
+            let out = rs_run_argv(&fx.root, &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "stderr={stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $f_mjson() {
+            let fx = $fixture();
+            let mut argv = vec!["--machine"];
+            argv.extend_from_slice($argv);
+            let out = rs_run_argv(&fx.root, &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().next().unwrap_or("");
+            let actual: serde_json::Value =
+                serde_json::from_str(line).expect("parse --machine stderr");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-CLI-002",
+                "category": "cli",
+                "exit_code": 128,
+                "severity": "fatal",
+                "message": $msg,
+                "hints": [$hint],
+            });
+            assert_eq!(actual, expected);
+        }
     };
     (
         V
@@ -8229,4 +8237,292 @@ fn reset_invalid_core_filemode_fails() {
         head_after, two,
         "HEAD must remain unchanged when config read fails"
     );
+}
+
+// ---------------------------------------------------------------------------
+// RS-09 (issues/536.md): `--pathspec-from-file` newline C-style quote decoding
+// ---------------------------------------------------------------------------
+
+fn rs_f_pff_with_list(list_bytes: &[u8]) -> RsFixture {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("fileA.t"), "A\n").unwrap();
+    fs::write(fx.root.join("fileB.t"), "B\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "fileA.t", "fileB.t"], &fx.root),
+        "add fileA.t fileB.t",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add fileA.t and fileB.t"], &fx.root),
+        "commit fileA.t and fileB.t",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rm", "fileA.t"], &fx.root),
+        "rm fileA.t",
+    );
+    fs::write(fx.root.join("list"), list_bytes).unwrap();
+    fx
+}
+
+fn rs_f_pff() -> RsFixture {
+    rs_f_pff_with_list(b"fileA.t\n")
+}
+
+fn rs_f_pff_badly_quoted() -> RsFixture {
+    rs_f_pff_with_list(b"\"bad\n")
+}
+
+fn rs_f_pff_empty_only() -> RsFixture {
+    rs_f_pff_with_list(b"\"\"\n")
+}
+
+fn rs_f_pff_empty_mixed() -> RsFixture {
+    rs_f_pff_with_list(b"fileA.t\n\"\"\n")
+}
+
+#[test]
+fn rs09_quoted_line_decoded() {
+    let fx = rs_f_pff_with_list(b"\"file\\101.t\"\n");
+    let out = run_libra_command(&["reset", "--pathspec-from-file=list"], &fx.root);
+    assert_cli_success(&out, "rs09_quoted_line_decoded");
+    let expected_blob = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD:fileA.t"], &fx.root).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(rs07_ls_files_blob_id(&fx.root, "fileA.t"), expected_blob);
+}
+
+#[test]
+fn rs09_nul_mode_not_decoded() {
+    let fx = rs_f_pff_with_list(b"\"file\\101.t\"\0");
+    let out = run_libra_command(
+        &["reset", "--pathspec-from-file=list", "--pathspec-file-nul"],
+        &fx.root,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "fatal: pathspec '\"file\\101.t\"' did not match any file(s) known to libra",
+        "stderr={stderr}"
+    );
+}
+
+const RS09_MSG_BADLY_QUOTED: &str =
+    "line is badly quoted in --pathspec-from-file: unterminated quoted path: \"bad";
+const RS09_MSG_EMPTY: &str =
+    "empty string is not a valid pathspec. please use . instead if you meant to match all paths";
+
+reset_refusal_gates!(
+    Q rs09_badly_quoted__msg, rs09_badly_quoted__code, rs09_badly_quoted__exit,
+      rs09_badly_quoted__stdout, rs09_badly_quoted__head, rs09_badly_quoted__refs,
+      rs09_badly_quoted__reflog, rs09_badly_quoted__index,
+      rs09_badly_quoted__merge_state, rs09_badly_quoted__revert_state,
+      rs09_badly_quoted__sequence, rs09_badly_quoted__tree,
+      rs09_badly_quoted__json, rs09_badly_quoted__machine_lines, rs09_badly_quoted__machine_json;
+    fixture = rs_f_pff_badly_quoted,
+    argv = &["reset", "--pathspec-from-file=list"],
+    msg = RS09_MSG_BADLY_QUOTED
+);
+
+reset_refusal_gates!(
+    P rs09_empty_only__msg, rs09_empty_only__code, rs09_empty_only__exit,
+      rs09_empty_only__stdout, rs09_empty_only__head, rs09_empty_only__refs,
+      rs09_empty_only__reflog, rs09_empty_only__index,
+      rs09_empty_only__merge_state, rs09_empty_only__revert_state,
+      rs09_empty_only__sequence, rs09_empty_only__tree,
+      rs09_empty_only__json, rs09_empty_only__machine_lines, rs09_empty_only__machine_json;
+    fixture = rs_f_pff_empty_only,
+    argv = &["reset", "HEAD~1", "--pathspec-from-file=list"],
+    msg = RS09_MSG_EMPTY
+);
+
+reset_refusal_gates!(
+    P rs09_empty_mixed__msg, rs09_empty_mixed__code, rs09_empty_mixed__exit,
+      rs09_empty_mixed__stdout, rs09_empty_mixed__head, rs09_empty_mixed__refs,
+      rs09_empty_mixed__reflog, rs09_empty_mixed__index,
+      rs09_empty_mixed__merge_state, rs09_empty_mixed__revert_state,
+      rs09_empty_mixed__sequence, rs09_empty_mixed__tree,
+      rs09_empty_mixed__json, rs09_empty_mixed__machine_lines, rs09_empty_mixed__machine_json;
+    fixture = rs_f_pff_empty_mixed,
+    argv = &["reset", "HEAD~1", "--pathspec-from-file=list"],
+    msg = RS09_MSG_EMPTY
+);
+
+// ---------------------------------------------------------------------------
+// RS-10 (issues/536.md): Git-aligned pathspec option conflict diagnostics
+// ---------------------------------------------------------------------------
+
+reset_refusal_gates!(
+    U rs10_pff_with_patch__msg, rs10_pff_with_patch__code, rs10_pff_with_patch__exit,
+      rs10_pff_with_patch__stdout, rs10_pff_with_patch__head, rs10_pff_with_patch__refs,
+      rs10_pff_with_patch__reflog, rs10_pff_with_patch__index,
+      rs10_pff_with_patch__merge_state, rs10_pff_with_patch__revert_state,
+      rs10_pff_with_patch__sequence, rs10_pff_with_patch__tree,
+      rs10_pff_with_patch__json, rs10_pff_with_patch__machine_lines, rs10_pff_with_patch__machine_json;
+    fixture = rs_f_pff,
+    argv = &["reset", "--pathspec-from-file=list", "--patch"],
+    msg = "options '--pathspec-from-file' and '--patch' cannot be used together"
+);
+
+reset_refusal_gates!(
+    U rs10_nul_without_pff__msg, rs10_nul_without_pff__code, rs10_nul_without_pff__exit,
+      rs10_nul_without_pff__stdout, rs10_nul_without_pff__head, rs10_nul_without_pff__refs,
+      rs10_nul_without_pff__reflog, rs10_nul_without_pff__index,
+      rs10_nul_without_pff__merge_state, rs10_nul_without_pff__revert_state,
+      rs10_nul_without_pff__sequence, rs10_nul_without_pff__tree,
+      rs10_nul_without_pff__json, rs10_nul_without_pff__machine_lines, rs10_nul_without_pff__machine_json;
+    fixture = rs_f_pff,
+    argv = &["reset", "--pathspec-file-nul"],
+    msg = "the option '--pathspec-file-nul' requires '--pathspec-from-file'"
+);
+
+reset_refusal_gates!(
+    UH rs10_pff_with_pathspec__msg, rs10_pff_with_pathspec__code, rs10_pff_with_pathspec__exit,
+       rs10_pff_with_pathspec__stdout, rs10_pff_with_pathspec__head, rs10_pff_with_pathspec__refs,
+       rs10_pff_with_pathspec__reflog, rs10_pff_with_pathspec__index,
+       rs10_pff_with_pathspec__merge_state, rs10_pff_with_pathspec__revert_state,
+       rs10_pff_with_pathspec__sequence, rs10_pff_with_pathspec__tree,
+       rs10_pff_with_pathspec__json, rs10_pff_with_pathspec__machine_lines,
+       rs10_pff_with_pathspec__machine_json, rs10_pff_with_pathspec__hint;
+    fixture = rs_f_pff,
+    argv = &["reset", "--pathspec-from-file=list", "--", "fileA.t"],
+    msg = "'--pathspec-from-file' and pathspec arguments cannot be used together",
+    hint = "provide pathspecs either on the command line or via --pathspec-from-file, not both."
+);
+
+reset_refusal_gates!(
+    UH rs10_soft_with_paths__msg, rs10_soft_with_paths__code, rs10_soft_with_paths__exit,
+       rs10_soft_with_paths__stdout, rs10_soft_with_paths__head, rs10_soft_with_paths__refs,
+       rs10_soft_with_paths__reflog, rs10_soft_with_paths__index,
+       rs10_soft_with_paths__merge_state, rs10_soft_with_paths__revert_state,
+       rs10_soft_with_paths__sequence, rs10_soft_with_paths__tree,
+       rs10_soft_with_paths__json, rs10_soft_with_paths__machine_lines,
+       rs10_soft_with_paths__machine_json, rs10_soft_with_paths__hint;
+    fixture = rs_f_pff,
+    argv = &["reset", "--soft", "--pathspec-from-file=list"],
+    msg = "Cannot do soft reset with paths.",
+    hint = "--soft only moves HEAD; use --mixed to reset index for specific paths."
+);
+
+reset_refusal_gates!(
+    UH rs10_hard_with_paths__msg, rs10_hard_with_paths__code, rs10_hard_with_paths__exit,
+       rs10_hard_with_paths__stdout, rs10_hard_with_paths__head, rs10_hard_with_paths__refs,
+       rs10_hard_with_paths__reflog, rs10_hard_with_paths__index,
+       rs10_hard_with_paths__merge_state, rs10_hard_with_paths__revert_state,
+       rs10_hard_with_paths__sequence, rs10_hard_with_paths__tree,
+       rs10_hard_with_paths__json, rs10_hard_with_paths__machine_lines,
+       rs10_hard_with_paths__machine_json, rs10_hard_with_paths__hint;
+    fixture = rs_f_pff,
+    argv = &["reset", "--hard", "--pathspec-from-file=list"],
+    msg = "Cannot do hard reset with paths.",
+    hint = "--hard updates the working tree; omit pathspecs or use --mixed for specific paths."
+);
+
+reset_refusal_gates!(
+    UH rs10_soft_with_cli_path__msg, rs10_soft_with_cli_path__code, rs10_soft_with_cli_path__exit,
+       rs10_soft_with_cli_path__stdout, rs10_soft_with_cli_path__head, rs10_soft_with_cli_path__refs,
+       rs10_soft_with_cli_path__reflog, rs10_soft_with_cli_path__index,
+       rs10_soft_with_cli_path__merge_state, rs10_soft_with_cli_path__revert_state,
+       rs10_soft_with_cli_path__sequence, rs10_soft_with_cli_path__tree,
+       rs10_soft_with_cli_path__json, rs10_soft_with_cli_path__machine_lines,
+       rs10_soft_with_cli_path__machine_json, rs10_soft_with_cli_path__hint;
+    fixture = rs_f_pff,
+    argv = &["reset", "--soft", "HEAD", "--", "fileB.t"],
+    msg = "Cannot do soft reset with paths.",
+    hint = "--soft only moves HEAD; use --mixed to reset index for specific paths."
+);
+
+reset_refusal_gates!(
+    UH rs10_hard_with_cli_path__msg, rs10_hard_with_cli_path__code, rs10_hard_with_cli_path__exit,
+       rs10_hard_with_cli_path__stdout, rs10_hard_with_cli_path__head, rs10_hard_with_cli_path__refs,
+       rs10_hard_with_cli_path__reflog, rs10_hard_with_cli_path__index,
+       rs10_hard_with_cli_path__merge_state, rs10_hard_with_cli_path__revert_state,
+       rs10_hard_with_cli_path__sequence, rs10_hard_with_cli_path__tree,
+       rs10_hard_with_cli_path__json, rs10_hard_with_cli_path__machine_lines,
+       rs10_hard_with_cli_path__machine_json, rs10_hard_with_cli_path__hint;
+    fixture = rs_f_pff,
+    argv = &["reset", "--hard", "HEAD", "--", "fileB.t"],
+    msg = "Cannot do hard reset with paths.",
+    hint = "--hard updates the working tree; omit pathspecs or use --mixed for specific paths."
+);
+
+reset_refusal_gates!(
+    UH rs10_merge_with_paths__msg, rs10_merge_with_paths__code, rs10_merge_with_paths__exit,
+       rs10_merge_with_paths__stdout, rs10_merge_with_paths__head, rs10_merge_with_paths__refs,
+       rs10_merge_with_paths__reflog, rs10_merge_with_paths__index,
+       rs10_merge_with_paths__merge_state, rs10_merge_with_paths__revert_state,
+       rs10_merge_with_paths__sequence, rs10_merge_with_paths__tree,
+       rs10_merge_with_paths__json, rs10_merge_with_paths__machine_lines,
+       rs10_merge_with_paths__machine_json, rs10_merge_with_paths__hint;
+    fixture = rs_f_pff,
+    argv = &["reset", "--merge", "HEAD", "--", "fileA.t"],
+    msg = "Cannot do merge reset with paths.",
+    hint = "--merge/--keep operate on the whole tree; omit pathspecs or use --mixed for specific paths."
+);
+
+reset_refusal_gates!(
+    UH rs10_keep_with_paths__msg, rs10_keep_with_paths__code, rs10_keep_with_paths__exit,
+       rs10_keep_with_paths__stdout, rs10_keep_with_paths__head, rs10_keep_with_paths__refs,
+       rs10_keep_with_paths__reflog, rs10_keep_with_paths__index,
+       rs10_keep_with_paths__merge_state, rs10_keep_with_paths__revert_state,
+       rs10_keep_with_paths__sequence, rs10_keep_with_paths__tree,
+       rs10_keep_with_paths__json, rs10_keep_with_paths__machine_lines,
+       rs10_keep_with_paths__machine_json, rs10_keep_with_paths__hint;
+    fixture = rs_f_pff,
+    argv = &["reset", "--keep", "HEAD", "--", "fileA.t"],
+    msg = "Cannot do keep reset with paths.",
+    hint = "--merge/--keep operate on the whole tree; omit pathspecs or use --mixed for specific paths."
+);
+
+// ---------------------------------------------------------------------------
+// I660-24 (issues/660.md): `reset --merge` exact Git index stat encoding
+// ---------------------------------------------------------------------------
+
+fn run_reset_stat_merge_fixture() -> (tempfile::TempDir, ParsedDebugStat, ParsedDebugStat) {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // Replace unchanged `file2` with an identical copy at a new inode so the
+    // pre-reset index stat is stale and `reset --merge` must actively refresh it.
+    let contents = fs::read(root.join("file2")).unwrap();
+    fs::write(root.join("file2.tmp"), &contents).unwrap();
+    fs::rename(root.join("file2.tmp"), root.join("file2")).unwrap();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", &one], root),
+        "reset --merge <one>",
+    );
+    let actual = parse_ls_files_debug_stat(root, "file2");
+    let expected = expected_git_index_stat(&root.join("file2"));
+    (repo, actual, expected)
+}
+
+#[test]
+fn reset_stat_merge_ctime_exact() {
+    let (_repo, actual, expected) = run_reset_stat_merge_fixture();
+    assert_eq!(actual.ctime, expected.ctime);
+}
+
+#[test]
+fn reset_stat_merge_mtime_exact() {
+    let (_repo, actual, expected) = run_reset_stat_merge_fixture();
+    assert_eq!(actual.mtime, expected.mtime);
+}
+
+#[test]
+fn reset_stat_merge_dev_exact() {
+    let (_repo, actual, expected) = run_reset_stat_merge_fixture();
+    assert_eq!(actual.dev, expected.dev);
+}
+
+#[test]
+fn reset_stat_merge_ino_exact() {
+    let (_repo, actual, expected) = run_reset_stat_merge_fixture();
+    assert_eq!(actual.ino, expected.ino);
+}
+
+#[test]
+fn reset_stat_merge_size_exact() {
+    let (_repo, actual, expected) = run_reset_stat_merge_fixture();
+    assert_eq!(actual.size, expected.size);
 }

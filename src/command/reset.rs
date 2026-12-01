@@ -109,7 +109,7 @@ pub struct ResetArgs {
     pub pathspec_from_file: Option<String>,
 
     /// Treat --pathspec-from-file input as NUL-separated instead of
-    /// line-separated. No-op without --pathspec-from-file.
+    /// line-separated. Requires --pathspec-from-file.
     #[clap(long)]
     pub pathspec_file_nul: bool,
 
@@ -272,6 +272,19 @@ async fn execute_safe_inner(
                 .with_exit_code(128)
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         );
+    }
+    if args.pathspec_from_file.is_some() && args.patch {
+        return Err(CliError::fatal(
+            "options '--pathspec-from-file' and '--patch' cannot be used together",
+        )
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if args.pathspec_from_file.is_some() && !args.pathspecs.is_empty() {
+        return Err(CliError::from(ResetError::PathspecSourceConflict));
+    }
+    if args.pathspec_file_nul && args.pathspec_from_file.is_none() {
+        return Err(CliError::from(ResetError::PathspecFileNulRequiresFromFile));
     }
     if args.patch {
         if args.soft || args.mixed || args.hard || args.merge || args.keep {
@@ -723,8 +736,8 @@ enum ResetError {
     #[error("path contains invalid UTF-8: {0}")]
     InvalidPathspecEncoding(String),
 
-    #[error("pathspec '{0}' is not compatible with --soft reset")]
-    PathspecWithSoft(String),
+    #[error("Cannot do soft reset with paths.")]
+    PathspecWithSoft,
 
     #[error("Cannot do hard reset with paths.")]
     PathspecWithHard,
@@ -738,8 +751,19 @@ enum ResetError {
     #[error("pathspec '{0}' did not match any file(s) known to libra")]
     PathspecNotMatched(String),
 
-    #[error("--pathspec-from-file cannot be combined with command-line pathspecs")]
+    #[error("'--pathspec-from-file' and pathspec arguments cannot be used together")]
     PathspecSourceConflict,
+
+    #[error("the option '--pathspec-file-nul' requires '--pathspec-from-file'")]
+    PathspecFileNulRequiresFromFile,
+
+    #[error("line is badly quoted in --pathspec-from-file: {reason}: {line}")]
+    BadlyQuotedPathspec { reason: String, line: String },
+
+    #[error(
+        "empty string is not a valid pathspec. please use . instead if you meant to match all paths"
+    )]
+    EmptyPathspec,
 
     #[error("pathspec '{0}' is outside the repository working directory")]
     PathspecOutsideWorkdir(String),
@@ -824,7 +848,7 @@ impl ResetError {
             Self::RevisionRead(_) => StableErrorCode::IoReadFailed,
             Self::RevisionCorrupt(_) => StableErrorCode::RepoCorrupt,
             Self::InvalidPathspecEncoding(_) => StableErrorCode::CliInvalidArguments,
-            Self::PathspecWithSoft(_) => StableErrorCode::CliInvalidArguments,
+            Self::PathspecWithSoft => StableErrorCode::CliInvalidArguments,
             Self::PathspecWithHard => StableErrorCode::CliInvalidArguments,
             Self::PathspecWithPreservingMode(_) => StableErrorCode::CliInvalidArguments,
             Self::LocalChangesWouldBeOverwritten { .. } => {
@@ -832,6 +856,9 @@ impl ResetError {
             }
             Self::PathspecNotMatched(_) => StableErrorCode::CliInvalidTarget,
             Self::PathspecSourceConflict => StableErrorCode::CliInvalidArguments,
+            Self::PathspecFileNulRequiresFromFile => StableErrorCode::CliInvalidArguments,
+            Self::BadlyQuotedPathspec { .. } => StableErrorCode::IoReadFailed,
+            Self::EmptyPathspec => StableErrorCode::CliInvalidTarget,
             Self::PathspecOutsideWorkdir(_) => StableErrorCode::CliInvalidArguments,
             Self::PathspecFileRead { .. } => StableErrorCode::IoReadFailed,
             Self::LockedTarget(_) => StableErrorCode::CliInvalidTarget,
@@ -870,7 +897,7 @@ impl ResetError {
             Self::InvalidPathspecEncoding(_) => {
                 Some("rename the path or invoke libra from a path representable as UTF-8.")
             }
-            Self::PathspecWithSoft(_) => {
+            Self::PathspecWithSoft => {
                 Some("--soft only moves HEAD; use --mixed to reset index for specific paths.")
             }
             Self::PathspecWithHard => Some(
@@ -911,6 +938,9 @@ impl ResetError {
             | Self::InvalidCoreBare(_)
             | Self::CoreBareRead(_)
             | Self::MiddleOfMerge(_)
+            | Self::PathspecFileNulRequiresFromFile
+            | Self::BadlyQuotedPathspec { .. }
+            | Self::EmptyPathspec
             | Self::ConcurrentWorktreeChange { .. }
             | Self::UnsupportedAtomicNoReplace(_)
             | Self::ExternalRefConflict(_)
@@ -922,14 +952,21 @@ impl ResetError {
 
     fn is_command_usage(&self) -> bool {
         match self {
-            Self::AmbiguousRevisionPath(_)
-            | Self::PathspecWithSoft(_)
+            Self::AmbiguousRevisionPath(_) | Self::PathspecOutsideWorkdir(_) => true,
+            Self::Rollback { primary, .. } => primary.is_command_usage(),
+            _ => false,
+        }
+    }
+
+    fn explicit_exit_code(&self) -> Option<i32> {
+        match self {
+            Self::PathspecWithSoft
             | Self::PathspecWithHard
             | Self::PathspecWithPreservingMode(_)
             | Self::PathspecSourceConflict
-            | Self::PathspecOutsideWorkdir(_) => true,
-            Self::Rollback { primary, .. } => primary.is_command_usage(),
-            _ => false,
+            | Self::PathspecFileNulRequiresFromFile => Some(128),
+            Self::Rollback { primary, .. } => primary.explicit_exit_code(),
+            _ => None,
         }
     }
 }
@@ -958,6 +995,10 @@ impl From<ResetError> for CliError {
                     CliError::fatal(message)
                 }
                 .with_stable_code(stable_code);
+
+                if let Some(code) = other.explicit_exit_code() {
+                    cli = cli.with_exit_code(code);
+                }
 
                 if let Some(hint) = other.hint() {
                     cli = cli.with_hint(hint);
@@ -1102,7 +1143,7 @@ async fn run_reset(
 
     if !request.pathspecs.is_empty() {
         if matches!(mode, ResetMode::Soft) {
-            return Err(ResetError::PathspecWithSoft(request.pathspecs.join(" ")));
+            return Err(ResetError::PathspecWithSoft);
         }
         if matches!(mode, ResetMode::Hard) {
             return Err(ResetError::PathspecWithHard);
@@ -1610,10 +1651,10 @@ fn reset_pathspec_set(raw: &[String]) -> Result<PathspecSet, ResetError> {
 /// Resolve the pathspecs the reset should operate on.
 ///
 /// Pathspecs come from exactly one source: the command line, or
-/// `--pathspec-from-file` (`-` reads stdin). Supplying both is a usage error
-/// ([`ResetError::PathspecSourceConflict`], exit 129) so a script cannot
-/// silently merge two lists. `--pathspec-file-nul` only switches the separator
-/// and is an inert no-op when `--pathspec-from-file` is absent (matching Git).
+/// `--pathspec-from-file` (`-` reads stdin). Supplying both is a fatal conflict
+/// ([`ResetError::PathspecSourceConflict`], exit 128), and `--pathspec-file-nul`
+/// requires `--pathspec-from-file` ([`ResetError::PathspecFileNulRequiresFromFile`],
+/// exit 128), matching Git.
 fn resolve_effective_pathspecs(args: &ResetArgs) -> Result<Vec<String>, ResetError> {
     match args.pathspec_from_file.as_deref() {
         Some(file) => {
@@ -1622,24 +1663,27 @@ fn resolve_effective_pathspecs(args: &ResetArgs) -> Result<Vec<String>, ResetErr
             }
             read_pathspec_from_file(file, args.pathspec_file_nul)
         }
-        None => Ok(args.pathspecs.clone()),
+        None => {
+            if args.pathspec_file_nul {
+                return Err(ResetError::PathspecFileNulRequiresFromFile);
+            }
+            Ok(args.pathspecs.clone())
+        }
     }
 }
 
 /// Read pathspecs from `path` (a file, or `-` for stdin), streaming.
 ///
 /// Items are separated by NUL when `nul` is set (`--pathspec-file-nul`),
-/// otherwise by newline (a trailing `\r` is stripped so CRLF files work). Empty
-/// items are dropped. Input is read incrementally via [`BufRead::read_until`]
-/// and bounded at [`MAX_PATHSPEC_FILE_BYTES`] as it is consumed, so even an
-/// unbounded stdin pipe cannot exhaust memory; exceeding the cap (or any read
-/// failure) returns [`ResetError::PathspecFileRead`] and non-UTF-8 input
-/// returns [`ResetError::InvalidPathspecEncoding`].
-///
-/// Each item is taken verbatim — Git's default-mode C-style quoted-path
-/// decoding is intentionally not performed (use `--pathspec-file-nul` for paths
-/// with special characters); the returned raw pathspecs are still normalised
-/// and containment-checked by [`reset_pathspecs`].
+/// otherwise by newline (a trailing `\r` is stripped so CRLF files work). Raw
+/// empty items are dropped. In newline mode, items starting with `"` are
+/// decoded via [`crate::utils::text::decode_c_quoted`]; malformed quotes fail
+/// with [`ResetError::BadlyQuotedPathspec`] (`LBR-IO-001`, exit 128), and an
+/// item that decodes to the empty string (`""`) fails with
+/// [`ResetError::EmptyPathspec`] (`LBR-CLI-003`, exit 129) so an empty-quoted
+/// list never falls through to a whole-tree reset. NUL mode does not decode
+/// quotes. Input is read incrementally via [`BufRead::read_until`] and bounded
+/// at [`MAX_PATHSPEC_FILE_BYTES`].
 fn read_pathspec_from_file(path: &str, nul: bool) -> Result<Vec<String>, ResetError> {
     let separator = if nul { b'\0' } else { b'\n' };
     let (label, reader): (String, Box<dyn Read>) = if path == "-" {
@@ -1704,7 +1748,25 @@ fn read_pathspec_from_file(path: &str, nul: bool) -> Result<Vec<String>, ResetEr
         }
         let item = std::str::from_utf8(&chunk)
             .map_err(|_| ResetError::InvalidPathspecEncoding(label.clone()))?;
-        items.push(item.to_string());
+        if nul {
+            items.push(item.to_string());
+        } else {
+            match crate::utils::text::decode_c_quoted(item) {
+                Ok(Some(decoded)) => {
+                    if decoded.is_empty() {
+                        return Err(ResetError::EmptyPathspec);
+                    }
+                    items.push(decoded);
+                }
+                Ok(None) => items.push(item.to_string()),
+                Err(reason) => {
+                    return Err(ResetError::BadlyQuotedPathspec {
+                        reason,
+                        line: item.to_string(),
+                    });
+                }
+            }
+        }
     }
     Ok(items)
 }
@@ -6300,8 +6362,8 @@ mod tests {
             "path contains invalid UTF-8: src/\\xff",
         );
         assert_eq!(
-            ResetError::PathspecWithSoft("src/foo.rs".to_string()).to_string(),
-            "pathspec 'src/foo.rs' is not compatible with --soft reset",
+            ResetError::PathspecWithSoft.to_string(),
+            "Cannot do soft reset with paths.",
         );
         assert_eq!(
             ResetError::PathspecNotMatched("src/missing.rs".to_string()).to_string(),
@@ -6309,7 +6371,23 @@ mod tests {
         );
         assert_eq!(
             ResetError::PathspecSourceConflict.to_string(),
-            "--pathspec-from-file cannot be combined with command-line pathspecs",
+            "'--pathspec-from-file' and pathspec arguments cannot be used together",
+        );
+        assert_eq!(
+            ResetError::PathspecFileNulRequiresFromFile.to_string(),
+            "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
+        );
+        assert_eq!(
+            ResetError::BadlyQuotedPathspec {
+                reason: "unterminated quoted path".to_string(),
+                line: "\"bad".to_string(),
+            }
+            .to_string(),
+            "line is badly quoted in --pathspec-from-file: unterminated quoted path: \"bad",
+        );
+        assert_eq!(
+            ResetError::EmptyPathspec.to_string(),
+            "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
         );
         assert_eq!(
             ResetError::PathspecOutsideWorkdir("../escape.txt".to_string()).to_string(),
@@ -6438,7 +6516,7 @@ mod tests {
             StableErrorCode::CliInvalidArguments,
         );
         assert_eq!(
-            ResetError::PathspecWithSoft("ignored".to_string()).stable_code(),
+            ResetError::PathspecWithSoft.stable_code(),
             StableErrorCode::CliInvalidArguments,
         );
         assert_eq!(
@@ -6464,6 +6542,22 @@ mod tests {
         assert_eq!(
             ResetError::PathspecSourceConflict.stable_code(),
             StableErrorCode::CliInvalidArguments,
+        );
+        assert_eq!(
+            ResetError::PathspecFileNulRequiresFromFile.stable_code(),
+            StableErrorCode::CliInvalidArguments,
+        );
+        assert_eq!(
+            ResetError::BadlyQuotedPathspec {
+                reason: "unterminated quoted path".to_string(),
+                line: "\"bad".to_string(),
+            }
+            .stable_code(),
+            StableErrorCode::IoReadFailed,
+        );
+        assert_eq!(
+            ResetError::EmptyPathspec.stable_code(),
+            StableErrorCode::CliInvalidTarget,
         );
         assert_eq!(
             ResetError::PathspecOutsideWorkdir("ignored".to_string()).stable_code(),

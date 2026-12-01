@@ -1398,32 +1398,44 @@ fn collect_git_repo_object_spool(
     )?;
     let mut commit_seeds: Vec<ObjectHash> = Vec::new();
 
-    // Resolve each want; peel annotated tags (spooling each tag object) down
-    // to the commit they target.
+    // Resolve each want:
+    // - Blob and tree wants (e.g. promisor lazy fetches) are spooled verbatim
+    //   instead of being walked as commits, mirroring `RepoType::LibraRepo`.
+    // - Annotated tags are peeled down to the commit they target (spooling each
+    //   tag object along the way).
+    // - Commits (and other wants) seed the commit graph walk.
     for spec in want {
         let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, spec) else {
             continue;
         };
-        if matches!(storage.get_object_type(&oid), Ok(ObjectType::Tag)) {
-            let mut current = oid;
-            for _ in 0..32 {
-                if !seen.insert(current) {
-                    break;
-                }
-                let tag = Tag::from_bytes(&storage.get(&current)?, current)?;
-                let target = tag.object_hash;
-                spool.push(current, ObjectType::Tag)?;
-                match storage.get_object_type(&target) {
-                    Ok(ObjectType::Tag) => current = target,
-                    Ok(ObjectType::Commit) => {
-                        commit_seeds.push(target);
-                        break;
-                    }
-                    _ => break,
+        match storage.get_object_type(&oid) {
+            Ok(obj_type @ (ObjectType::Blob | ObjectType::Tree)) => {
+                if seen.insert(oid) {
+                    spool.push(oid, obj_type)?;
                 }
             }
-        } else {
-            commit_seeds.push(oid);
+            Ok(ObjectType::Tag) => {
+                let mut current = oid;
+                for _ in 0..32 {
+                    if !seen.insert(current) {
+                        break;
+                    }
+                    let tag = Tag::from_bytes(&storage.get(&current)?, current)?;
+                    let target = tag.object_hash;
+                    spool.push(current, ObjectType::Tag)?;
+                    match storage.get_object_type(&target) {
+                        Ok(ObjectType::Tag) => current = target,
+                        Ok(ObjectType::Commit) => {
+                            commit_seeds.push(target);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            _ => {
+                commit_seeds.push(oid);
+            }
         }
     }
 

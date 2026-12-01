@@ -115,6 +115,7 @@ pub mod rerere;
 pub mod reset;
 pub mod restore;
 pub mod rev_list;
+pub(crate) mod rev_list_input;
 pub mod rev_parse;
 pub mod revert;
 pub mod revision;

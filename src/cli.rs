@@ -1887,6 +1887,75 @@ fn rewrite_short_number_args_to(
     out
 }
 
+/// Rewrite Git's `rev-list -<digit>...` count shorthand (`-1`, `-0`, `-1q`)
+/// into `--max-count=<tail>` (RL-01 / ADR-RL-03), only before `--` and never
+/// when the token is a separated option value (including short-option clusters
+/// like `-in -1` where `-n` consumes `-1`).
+fn rewrite_rev_list_count_args(
+    args: Vec<std::ffi::OsString>,
+    root_cmd: &clap::Command,
+) -> Vec<std::ffi::OsString> {
+    let subcommand = find_subcommand_index(&args);
+    let Some((rev_list_index, from_double_dash)) = subcommand else {
+        return args;
+    };
+    if !matches!(args.get(rev_list_index), Some(name) if name == "rev-list") {
+        return args;
+    }
+
+    let mut built = root_cmd.clone();
+    built.build();
+    let Some(rev_list_cmd) = built.find_subcommand("rev-list") else {
+        return args;
+    };
+
+    let mut out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len());
+    if from_double_dash {
+        for (idx, arg) in args.iter().enumerate().take(rev_list_index + 1) {
+            if idx + 1 == rev_list_index && arg == "--" {
+                continue;
+            }
+            out.push(arg.clone());
+        }
+    } else {
+        out.extend(args.iter().take(rev_list_index + 1).cloned());
+    }
+
+    let mut idx = rev_list_index + 1;
+    while idx < args.len() {
+        if args[idx] == "--" {
+            out.extend(args[idx..].iter().cloned());
+            break;
+        }
+        let span = command::rev_list_input::option_value_span(&args, idx, rev_list_cmd);
+        if span >= 2 {
+            out.push(args[idx].clone());
+            out.push(args[idx + 1].clone());
+            idx += 2;
+            continue;
+        }
+        if span == 1 {
+            out.push(args[idx].clone());
+            idx += 1;
+            continue;
+        }
+        if let Some(text) = args[idx].to_str()
+            && text.starts_with('-')
+            && text.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        {
+            out.push(std::ffi::OsString::from(format!(
+                "--max-count={}",
+                &text[1..]
+            )));
+        } else {
+            out.push(args[idx].clone());
+        }
+        idx += 1;
+    }
+
+    out
+}
+
 fn rewrite_index_pack_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let subcommand = find_subcommand_index(&args);
     let Some((index_pack_index, from_double_dash)) = subcommand else {
@@ -2938,9 +3007,6 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         | Commands::Clone(_)
         | Commands::Open(_)
         | Commands::LsRemote(_)
-        // `merge-file` is a standalone three-way text merge over files on disk;
-        // it touches no objects and works outside a repository, like Git.
-        | Commands::MergeFile(_)
         // `credential` is a Git credential helper: `fill` must be a clean miss
         // (exit 0, no output) even outside a repository, so it touches no objects
         // and skips the hash-kind preflight. It resolves the repo vault lazily.
@@ -2964,6 +3030,19 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         // it does not inspect repository state or object storage.
         | Commands::Mailinfo(_)
         | Commands::Sandbox(_) => Ok(CommandPreflight::none()),
+        // `merge-file` in normal file mode is a standalone three-way text merge
+        // over files on disk; it touches no objects and works outside a repository.
+        Commands::MergeFile(args) if !args.object_id => Ok(CommandPreflight::none()),
+        // M554-12: `merge-file --object-id` reads from the selected repository
+        // object store and pins the repository hash kind read-only without
+        // mutating schema.
+        Commands::MergeFile(args) if args.object_id => {
+            let storage = utils::util::try_get_storage_path(None)
+                .map_err(|error| repo_resolution_error(error, None))?;
+            Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
+                storage,
+            ))
+        }
         // `cache info` only inspects env/config-derived storage tunables and
         // works outside a repository; `cache evict` deletes local objects, so
         // it takes the standard repo + hash-kind preflight.
@@ -3448,6 +3527,15 @@ async fn operation_class_for_command(
         return MutationClass::ReadOnly;
     }
     if matches!(command, Commands::Merge(args) if args.dry_run) {
+        return MutationClass::ReadOnly;
+    }
+    // M554-12: `merge-file -p`/`--stdout` and read-only `--object-id` slices do
+    // not mutate the working tree or repository refs; keep them ReadOnly so the
+    // central operation boundary does not write snapshot blobs into `.libra/objects`.
+    if matches!(
+        command,
+        Commands::MergeFile(args) if args.stdout || args.object_id
+    ) {
         return MutationClass::ReadOnly;
     }
     // ADR-CO-05 (#483): preview invocations must not publish Operation Log
@@ -5114,6 +5202,7 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     // `--find-renames` grammar survives clap and the three rename spellings
     // obey true last-one-wins via the occurrence list.
     let root_cmd = <Cli as clap::CommandFactory>::command();
+    let argv = rewrite_rev_list_count_args(argv, &root_cmd);
     let status_resolution = command::status::normalize_status_argv(argv.clone(), &root_cmd);
     let grep_resolution =
         command::grep::argv::normalize_grep_argv(status_resolution.argv.clone(), &root_cmd);
@@ -8655,6 +8744,41 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn rl01_rewrite_dash_number() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let input: Vec<std::ffi::OsString> = ["libra", "rev-list", "-1q", "HEAD"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        let expected: Vec<std::ffi::OsString> = ["libra", "rev-list", "--max-count=1q", "HEAD"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        assert_eq!(rewrite_rev_list_count_args(input, &root_cmd), expected);
+    }
+
+    #[test]
+    fn rl01_rewrite_skips_separated_value() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let input: Vec<std::ffi::OsString> =
+            ["libra", "rev-list", "-n", "-1", "--skip", "-2", "HEAD"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect();
+        assert_eq!(rewrite_rev_list_count_args(input.clone(), &root_cmd), input);
+    }
+
+    #[test]
+    fn rl01_rewrite_skips_cluster_value() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let input: Vec<std::ffi::OsString> = ["libra", "rev-list", "-in", "-1", "HEAD"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        assert_eq!(rewrite_rev_list_count_args(input.clone(), &root_cmd), input);
     }
 }
 

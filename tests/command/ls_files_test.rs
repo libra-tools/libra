@@ -1828,3 +1828,244 @@ fn subdir_machine_keeps_root_relative_paths_with_scoped_set() {
     assert!(machine.contains("\"path\":\"sub/foo2\""), "{machine}");
     assert!(!machine.contains("root.txt"));
 }
+
+#[test]
+fn lf01_partial_cached() {
+    let repo = setup_ls_files_repo();
+
+    // Partial match: stdout prints matched cached path, exit code is 1, stderr reports LBR-CLI-003.
+    let partial = run_libra_command(
+        &["ls-files", "--error-unmatch", "tracked.txt", "missing.txt"],
+        repo.path(),
+    );
+    assert_eq!(partial.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&partial.stdout),
+        "tracked.txt\n",
+        "matched cached paths must be emitted to stdout before reporting unmatched error"
+    );
+    let (_, report) = parse_cli_error_stderr(&partial.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003");
+    assert!(report.message.contains("missing.txt"));
+
+    // `-s` and `-z` forms preserve the same render-before-error contract.
+    let partial_z = run_libra_command(
+        &[
+            "ls-files",
+            "-z",
+            "--error-unmatch",
+            "tracked.txt",
+            "missing.txt",
+        ],
+        repo.path(),
+    );
+    assert_eq!(partial_z.status.code(), Some(1));
+    assert_eq!(partial_z.stdout, b"tracked.txt\0");
+
+    // All unmatched: text stdout is empty, exit code is 1.
+    let all_missing = run_libra_command(
+        &[
+            "ls-files",
+            "--error-unmatch",
+            "missing1.txt",
+            "missing2.txt",
+        ],
+        repo.path(),
+    );
+    assert_eq!(all_missing.status.code(), Some(1));
+    assert!(
+        all_missing.stdout.is_empty(),
+        "stdout must be empty when all pathspecs are unmatched, got: {:?}",
+        String::from_utf8_lossy(&all_missing.stdout)
+    );
+    let (_, report) = parse_cli_error_stderr(&all_missing.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003");
+}
+
+#[test]
+fn lf01_partial_others() {
+    let repo = setup_ls_files_repo();
+
+    let partial = run_libra_command(
+        &[
+            "ls-files",
+            "--others",
+            "--error-unmatch",
+            "untracked.txt",
+            "missing.txt",
+        ],
+        repo.path(),
+    );
+    assert_eq!(partial.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&partial.stdout),
+        "untracked.txt\n",
+        "matched untracked paths must be emitted to stdout before reporting unmatched error"
+    );
+    let (_, report) = parse_cli_error_stderr(&partial.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003");
+    assert!(report.message.contains("missing.txt"));
+
+    let all_missing = run_libra_command(
+        &["ls-files", "--others", "--error-unmatch", "missing.txt"],
+        repo.path(),
+    );
+    assert_eq!(all_missing.status.code(), Some(1));
+    assert!(all_missing.stdout.is_empty());
+}
+
+#[test]
+fn lf01_machine_error_unmatch() {
+    let repo = setup_ls_files_repo();
+
+    // --json all unmatched -> stdout carries existing `data: []` envelope, exit 1, stderr LBR-CLI-003.
+    let json_none = run_libra_command(
+        &["--json", "ls-files", "--error-unmatch", "missing.txt"],
+        repo.path(),
+    );
+    assert_eq!(json_none.status.code(), Some(1));
+    let json_none_val = parse_json_stdout(&json_none);
+    assert_eq!(json_none_val["ok"], true);
+    assert_eq!(json_none_val["command"], "ls-files");
+    assert_eq!(json_none_val["data"].as_array().map(Vec::len), Some(0));
+    let (_, report) = parse_cli_error_stderr(&json_none.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003");
+
+    // --json partial unmatched -> stdout carries matched entry in `data`, exit 1.
+    let json_partial = run_libra_command(
+        &[
+            "--json",
+            "ls-files",
+            "--error-unmatch",
+            "tracked.txt",
+            "missing.txt",
+        ],
+        repo.path(),
+    );
+    assert_eq!(json_partial.status.code(), Some(1));
+    let json_partial_val = parse_json_stdout(&json_partial);
+    assert_eq!(json_partial_val["ok"], true);
+    let paths: Vec<&str> = json_partial_val["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .collect();
+    assert_eq!(paths, vec!["tracked.txt"]);
+    let (_, report) = parse_cli_error_stderr(&json_partial.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003");
+
+    // --machine all unmatched -> single-line JSON `data: []` on stdout, exit 1.
+    let machine_none = run_libra_command(
+        &["--machine", "ls-files", "--error-unmatch", "missing.txt"],
+        repo.path(),
+    );
+    assert_eq!(machine_none.status.code(), Some(1));
+    let machine_none_text = String::from_utf8_lossy(&machine_none.stdout);
+    let machine_none_lines: Vec<&str> = machine_none_text.lines().collect();
+    assert_eq!(machine_none_lines.len(), 1, "{machine_none_text}");
+    let machine_none_val: serde_json::Value =
+        serde_json::from_str(machine_none_lines[0]).expect("valid machine stdout json");
+    assert_eq!(machine_none_val["ok"], true);
+    assert_eq!(machine_none_val["data"].as_array().map(Vec::len), Some(0));
+    let (_, report) = parse_cli_error_stderr(&machine_none.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003");
+
+    // --machine partial unmatched -> single-line JSON with matched entry on stdout, exit 1.
+    let machine_partial = run_libra_command(
+        &[
+            "--machine",
+            "ls-files",
+            "--error-unmatch",
+            "tracked.txt",
+            "missing.txt",
+        ],
+        repo.path(),
+    );
+    assert_eq!(machine_partial.status.code(), Some(1));
+    let machine_partial_text = String::from_utf8_lossy(&machine_partial.stdout);
+    let machine_partial_lines: Vec<&str> = machine_partial_text.lines().collect();
+    assert_eq!(machine_partial_lines.len(), 1, "{machine_partial_text}");
+    let machine_partial_val: serde_json::Value =
+        serde_json::from_str(machine_partial_lines[0]).expect("valid machine stdout json");
+    let machine_paths: Vec<&str> = machine_partial_val["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .collect();
+    assert_eq!(machine_paths, vec!["tracked.txt"]);
+    let (_, report) = parse_cli_error_stderr(&machine_partial.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-003");
+}
+
+#[test]
+fn lf01_read_only() {
+    use std::collections::BTreeMap;
+
+    fn snapshot_tree(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        fn walk(
+            base: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut BTreeMap<String, Vec<u8>>,
+        ) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(base)
+                    .expect("strip prefix")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                // Skip transient lock/sqlite journal files outside tracked repo state.
+                if rel.ends_with(".lock")
+                    || rel.ends_with("-wal")
+                    || rel.ends_with("-shm")
+                    || rel.ends_with("-journal")
+                    || rel == ".libra/libra.db"
+                    || rel == ".libra/libra.redb"
+                    || rel.starts_with(".libra/redb/")
+                    || rel.starts_with(".libra/object-index-repair-locks")
+                {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else if let Ok(bytes) = fs::read(&path) {
+                    out.insert(rel, bytes);
+                }
+            }
+        }
+        walk(root, root, &mut out);
+        out
+    }
+
+    let repo = setup_ls_files_repo();
+    let head_before = run_libra_command(&["show-ref"], repo.path()).stdout;
+    let before = snapshot_tree(repo.path());
+
+    let out1 = run_libra_command(
+        &["ls-files", "--error-unmatch", "tracked.txt", "missing.txt"],
+        repo.path(),
+    );
+    assert_eq!(out1.status.code(), Some(1));
+    let out2 = run_libra_command(
+        &[
+            "ls-files",
+            "--others",
+            "--error-unmatch",
+            "untracked.txt",
+            "missing.txt",
+        ],
+        repo.path(),
+    );
+    assert_eq!(out2.status.code(), Some(1));
+
+    let head_after = run_libra_command(&["show-ref"], repo.path()).stdout;
+    let after = snapshot_tree(repo.path());
+    assert_eq!(head_before, head_after);
+    assert_eq!(before, after);
+}

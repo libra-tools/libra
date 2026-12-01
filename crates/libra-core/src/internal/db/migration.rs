@@ -613,6 +613,7 @@ const AGENT_KIND_WITH_HERMES: &[&str] = &[
 const AGENT_KIND_PI_VERSION: i64 = 2026103101;
 const SYMBOLIC_REF_VERSION: i64 = 2026111702;
 const SYMBOLIC_REFERENCE_VERSION: i64 = 2026120101;
+const NAMESPACE_REFERENCE_VERSION: i64 = 2026120102;
 const AGENT_KIND_WITH_PI: &[&str] = &[
     "claude_code",
     "cursor",
@@ -1922,6 +1923,23 @@ async fn apply_one_migration_guarded(
                     operation_v2_branch_convergence::apply(txn, up).await?;
                 } else {
                     txn.execute_raw(Statement::from_string(backend, up)).await?;
+                }
+                // I1048-05 test failure injection: compiled into the library
+                // (without `cfg(test)`) so integration tests in
+                // `tests/db_migration_test.rs` can verify transaction rollback
+                // after `up` DDL succeeds and before commit.
+                if version == NAMESPACE_REFERENCE_VERSION
+                    && std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
+                    && std::env::var("LIBRA_TEST_MIGRATION_FAIL_AFTER")
+                        .ok()
+                        .as_deref()
+                        == Some("2026120102")
+                {
+                    return Err(DbErr::Custom(
+                        "injected migration failure after 2026120102 up \
+                         (LIBRA_TEST_MIGRATION_FAIL_AFTER)"
+                            .to_string(),
+                    ));
                 }
                 if version == 2026072902 && history != RegistryLinkedHistory::Never {
                     // The registry witness the migration's SQL cannot see
@@ -3611,6 +3629,17 @@ pub(crate) fn repository_migrations() -> Vec<Migration> {
                 "/sql/migrations/2026120101_symbolic_reference_down.sql"
             )),
         ),
+        // I1048-05 / GC-13 (issues/1048): Repository-only, forward-only
+        // namespace reference table keyed uniquely by `(namespace, refname)`.
+        Migration {
+            version: NAMESPACE_REFERENCE_VERSION,
+            name: "namespace_reference",
+            up: include_str!(concat!(
+                env!("LIBRA_WORKSPACE_ROOT"),
+                "/sql/migrations/2026120102_namespace_reference.sql"
+            )),
+            down: None,
+        },
     ]
 }
 
@@ -4072,9 +4101,9 @@ mod tests {
         // `builtin_migrations()` so silent registry regressions surface
         // here in addition to `tests/db_migration_test.rs`.
         let runner = builtin_runner().expect("CEX-12.5 builtin registry must build clean");
-        assert_eq!(runner.len(), 75);
+        assert_eq!(runner.len(), 76);
         assert!(!runner.is_empty());
-        assert_eq!(runner.max_registered_version(), Some(2026120101));
+        assert_eq!(runner.max_registered_version(), Some(2026120102));
     }
 
     #[test]

@@ -1379,7 +1379,7 @@ fn stage_mode_overrides(overrides: &[(String, u32)]) -> CliResult<()> {
         changed = true;
     }
     if changed {
-        index.save(&index_path).map_err(|error| {
+        crate::utils::index_tx::publish(&index, &index_path).map_err(|error| {
             am_state_error(format!("failed to save index mode changes for am: {error}"))
         })?;
     }

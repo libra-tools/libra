@@ -26,6 +26,61 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ResolvedRevListCounts {
+    pub(super) max_count: Option<usize>,
+    pub(super) skip: usize,
+    pub(super) min_parents: Option<usize>,
+    pub(super) max_parents: Option<usize>,
+}
+
+/// Parse a `rev-list` count argument according to Git's `strtol_i` grammar
+/// (ADR-RL-03 / RL-01): optional leading C whitespace (` `, `\t`, `\n`, `\v`,
+/// `\f`, `\r`), optional `+`/`-`, at least one ASCII decimal digit, no trailing
+/// characters (including trailing whitespace), and within `i32` range.
+pub(super) fn parse_rev_list_count(raw: &str) -> CliResult<i32> {
+    let invalid = || {
+        CliError::fatal(format!("'{raw}': not an integer"))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    };
+    let trimmed = raw.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let digits = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    trimmed.parse::<i32>().map_err(|_| invalid())
+}
+
+fn parse_last_count(values: &[String]) -> CliResult<Option<i32>> {
+    let mut last = None;
+    for raw in values {
+        last = Some(parse_rev_list_count(raw)?);
+    }
+    Ok(last)
+}
+
+/// Validate every occurrence of `--max-count`/`-n`, `--skip`, `--min-parents`,
+/// and `--max-parents` in argv order, then normalize the last occurrence of
+/// each option (negative limits mean unlimited; negative `--skip` /
+/// `--min-parents` normalize to 0).
+pub(super) fn resolve_rev_list_counts(args: &RevListArgs) -> CliResult<ResolvedRevListCounts> {
+    let max_count =
+        parse_last_count(&args.max_count)?.and_then(|value| (value >= 0).then_some(value as usize));
+    let skip = parse_last_count(&args.skip)?.map_or(0, |value| value.max(0) as usize);
+    let min_parents = parse_last_count(&args.min_parents)?.map(|value| value.max(0) as usize);
+    let max_parents = parse_last_count(&args.max_parents)?
+        .and_then(|value| (value >= 0).then_some(value as usize));
+    Ok(ResolvedRevListCounts {
+        max_count,
+        skip,
+        min_parents,
+        max_parents,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ParentCountFilter {
     pub(super) min: usize,
     pub(super) max: Option<usize>,
@@ -42,19 +97,23 @@ pub(super) struct RevListMessageFilter {
     patterns: Vec<crate::utils::grep_pattern::GrepMatcher>,
 }
 
-pub(super) fn parent_count_filter(args: &RevListArgs) -> ParentCountFilter {
+pub(super) fn parent_count_filter(
+    args: &RevListArgs,
+    counts: &ResolvedRevListCounts,
+) -> ParentCountFilter {
     let no_merges = args.no_merges || args.cherry;
     let min = if args.no_min_parents {
         0
     } else {
-        args.min_parents
+        counts
+            .min_parents
             .unwrap_or(0)
             .max(usize::from(args.merges) * 2)
     };
     let max = if args.no_max_parents {
         None
     } else {
-        match (args.max_parents, no_merges) {
+        match (counts.max_parents, no_merges) {
             (Some(explicit), true) => Some(explicit.min(1)),
             (Some(explicit), false) => Some(explicit),
             (None, true) => Some(1),

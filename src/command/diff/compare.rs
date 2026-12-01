@@ -108,8 +108,16 @@ pub(crate) async fn run_diff(
     // the hint mid-scan, and the SAME handle is awaited afterwards — the
     // scan runs exactly once and a huge tree is never truncated (#466,
     // cf. #372). `finish()` erases the hint when the scan completes.
-    let old_side =
-        resolve_diff_side(&args.old, args.staged, false, &index, file_mode, false).await?;
+    let old_side = resolve_diff_side(
+        &args.old,
+        args.staged,
+        false,
+        &index,
+        file_mode,
+        false,
+        args.plumbing_empty_old,
+    )
+    .await?;
     let (mut new_side, index) = if scan_hint.enabled {
         // `Index` is not `Clone`; move it into the blocking task through an
         // `Arc` and take it back out afterwards.
@@ -162,6 +170,7 @@ pub(crate) async fn run_diff(
             &index,
             file_mode,
             args.plumbing_stat_only,
+            false,
         )
         .await?;
         (side, index)
@@ -431,7 +440,11 @@ pub(crate) async fn run_diff(
         requested_ws_normalize
     };
     let ignore_blank = !args.check && args.ignore_blank_lines;
-    let rediffs = ws_normalize.is_some() || ignore_blank || diff_algorithm.needs_backend_rediff();
+    let function_context = !args.check && args.function_context;
+    let rediffs = ws_normalize.is_some()
+        || ignore_blank
+        || function_context
+        || diff_algorithm.needs_backend_rediff();
 
     // `--relative` restricts WHICH files are diffed; apply that restriction now —
     // before rename detection — so a rename pair is only formed when BOTH sides
@@ -463,6 +476,7 @@ pub(crate) async fn run_diff(
             regen_context,
             ws_normalize,
             ignore_blank,
+            function_context,
             diff_algorithm,
         )?;
         if rename_skips.inexact_skipped_by_limit {
@@ -545,6 +559,7 @@ pub(crate) async fn run_diff(
                 regen_context,
                 ws_normalize,
                 ignore_blank,
+                function_context,
                 diff_algorithm,
                 match pickaxe {
                     Some(DiffPickaxe::StringCount(needle)) => Some(needle.as_slice()),
@@ -649,35 +664,17 @@ pub(crate) async fn run_diff(
                 let path = PathBuf::from(&file.path);
                 let old_text = blob_text(&first_map, &path);
                 let new_text = blob_text(&second_map, &path);
-                // `--ignore-blank-lines` composes with a whitespace normalizer when
-                // both are given (matching `git diff -w --ignore-blank-lines`).
-                let body = if ignore_blank {
-                    match ws_normalize {
-                        Some(normalize) => compute_unified_hunks_ignore_blank_normalized(
-                            &old_text,
-                            &new_text,
-                            regen_context,
-                            diff_algorithm,
-                            normalize,
-                        ),
-                        None => compute_unified_hunks_ignore_blank(
-                            &old_text,
-                            &new_text,
-                            regen_context,
-                            diff_algorithm,
-                        ),
-                    }
-                } else if let Some(normalize) = ws_normalize {
-                    compute_unified_hunks_normalized(
-                        &old_text,
-                        &new_text,
-                        regen_context,
-                        diff_algorithm,
-                        normalize,
-                    )
-                } else {
-                    compute_unified_hunks(&old_text, &new_text, regen_context, diff_algorithm)
-                };
+                // `--ignore-blank-lines` and `-W`/`--function-context` compose
+                // with a whitespace normalizer when given together.
+                let body = compute_unified_hunks_with_options(
+                    &old_text,
+                    &new_text,
+                    regen_context,
+                    diff_algorithm,
+                    ws_normalize,
+                    ignore_blank,
+                    function_context,
+                );
                 // No change survives the rule. Git still reports an added/deleted
                 // filepair or mode change (header, zero counts, no hunk) even when
                 // its only content is blank lines — only a content-only
@@ -1070,6 +1067,7 @@ pub(crate) fn resolve_worktree_side(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_diff_side(
     source: &Option<String>,
     staged: bool,
@@ -1077,7 +1075,17 @@ pub(crate) async fn resolve_diff_side(
     index: &Index,
     file_mode: bool,
     stat_only: bool,
+    plumbing_empty_old: bool,
 ) -> Result<DiffSide, DiffError> {
+    if plumbing_empty_old && !is_new {
+        return Ok(DiffSide {
+            label: String::new(),
+            blobs: Vec::new(),
+            modes: HashMap::new(),
+            worktree_entries: WorktreeContents::default(),
+            is_worktree: false,
+        });
+    }
     if let Some(source) = source {
         let (blobs, modes) = get_treeish_entries(source).await?;
         return Ok(DiffSide {
@@ -1266,6 +1274,7 @@ pub(crate) fn apply_rename_detection(
     context: usize,
     ws_normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
+    function_context: bool,
     diff_algorithm: &DiffAlgorithm,
 ) -> Result<RenameDetectionSkips, DiffError> {
     // NOTE: file-type eligibility (same kind for exact, non-empty regular
@@ -1525,6 +1534,7 @@ pub(crate) fn apply_rename_detection(
             context,
             ws_normalize,
             ignore_blank,
+            function_context,
             diff_algorithm,
         );
         // Insert at the added entry's position so output order stays stable.

@@ -169,7 +169,7 @@ unified diff
 <libra-version>
 ```
 
-`-- ` footer 默认是 libra version；`--signature <text>` 用自定义文本替换它，`--signature-file <file>` 从文件读取 footer 文本，`--no-signature` 完全省略 footer。`--encode-email-headers` 会对包含非 ASCII 字符的 `From`/`Subject` header 值做 RFC 2047 Q-encode。Libra 默认关闭它（没有 `format.encodeEmailHeaders` config knob）；Git 的默认值来自该 config，而该 config 自身默认也是关闭，除非显式设置。
+`-- ` footer 默认是 libra version；`--signature <text>` 用自定义文本替换它，`--signature-file <file>` 从文件读取 footer 文本，`--no-signature` 完全省略 footer。按 Git `print_signature` 语义，每个签名块在文本后按需补换行并追加一个尾随空行；`--stdout` / `--output` 仅在相邻两封补丁邮件之间插入一个分隔空行（封面信之后与最后一封邮件之后均不额外插入）。`--encode-email-headers` 会对包含非 ASCII 字符的 `From`/`Subject` header 值做 RFC 2047 Q-encode。Libra 默认关闭它（没有 `format.encodeEmailHeaders` config knob）；Git 的默认值来自该 config，而该 config 自身默认也是关闭，除非显式设置。
 
 带 `--json` 或 `--machine` 时，`data.patches` 列出每个生成的输出。设置 `--cover-letter` 时，列表会在 commit patch records 前包含 record number `0` 的 cover letter。其文件名为带配置 suffix 的 `0000-cover-letter`（默认 `.patch`），或在 `--numbered-files` 下为 `0`。
 

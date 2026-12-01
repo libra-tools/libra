@@ -200,6 +200,37 @@ pub(super) fn render_diff_check(result: &DiffOutput) -> CliResult<bool> {
     Ok(true)
 }
 
+/// Write diff output bytes to `path` atomically, failing closed with
+/// `DiffError::OutputWrite` (`LBR-IO-002`, exit 128) without leaving partial
+/// files behind.
+pub(crate) fn write_diff_output_file(path: &str, bytes: &[u8]) -> CliResult<()> {
+    let target = std::path::Path::new(path);
+    if target.is_dir() {
+        return Err(CliError::from(DiffError::OutputWrite {
+            path: path.to_string(),
+            detail: "is a directory".to_string(),
+        })
+        .with_exit_code(128));
+    }
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        return Err(CliError::from(DiffError::OutputWrite {
+            path: path.to_string(),
+            detail: "parent directory does not exist".to_string(),
+        })
+        .with_exit_code(128));
+    }
+    crate::utils::atomic_write::write_atomic(target, bytes, false).map_err(|e| {
+        CliError::from(DiffError::OutputWrite {
+            path: path.to_string(),
+            detail: e.to_string(),
+        })
+        .with_exit_code(128)
+    })
+}
+
 pub(super) fn render_diff_output(
     args: &DiffArgs,
     result: &DiffOutput,
@@ -223,10 +254,24 @@ pub(super) fn render_diff_output(
             Err(CliError::silent_exit(code))
         };
     }
-    // Plumbing `--quiet` promises an empty stdout, including under `--json`.
-    // The global quiet flag cannot do this: `--machine` sets quiet and still
-    // emits JSON.
+    // Plumbing `--quiet` promises an empty stdout, including under `--json`,
+    // except when an explicit `--format` header was requested on `diff-tree`
+    // (human output prints that header before exiting 1).
     if args.plumbing_quiet {
+        if !output.is_json()
+            && args.plumbing_header_on_quiet
+            && result.files_changed > 0
+            && let Some(header) = &args.plumbing_commit_id
+        {
+            let text = format!("{header}\n");
+            if let Some(path) = &args.output {
+                write_diff_output_file(path, text.as_bytes())?;
+            } else {
+                let mut pager = Pager::with_config(output)?;
+                pager.write_str(&text)?;
+                pager.finish()?;
+            }
+        }
         return if args.exit_code && result.files_changed > 0 {
             Err(CliError::silent_exit(1))
         } else {
@@ -340,13 +385,38 @@ pub(super) fn render_diff_output(
             rendered
         };
 
+    // `-z` records carry their own NUL terminators, and external-driver output is
+    // emitted byte-for-byte, so neither gets an appended trailing newline.
+    let z_records = args.null && (args.name_only || args.name_status || args.numstat || args.raw);
+    // The verbatim (no trailing-newline) write path applies only when the PATCH
+    // body is actually rendered — `--binary --stat`/`--numstat` still get the
+    // normal trailing newline even though `binary_patch` is set.
+    let verbatim_patch =
+        result.external_diff_applied || (result.binary_patch && patch_body_is_shown(args));
+    let prepend_plumbing_header = |body: String| -> String {
+        if result.files_changed == 0 {
+            return body;
+        }
+        let Some(header) = &args.plumbing_commit_id else {
+            return body;
+        };
+        if body.is_empty() {
+            header.clone()
+        } else if args.plumbing_header_blank_line {
+            format!("{header}\n\n{body}")
+        } else {
+            format!("{header}\n{body}")
+        }
+    };
+
     if let Some(path) = &args.output {
-        std::fs::write(path, rendered.as_bytes())
-            .map_err(|e| DiffError::OutputWrite {
-                path: path.clone(),
-                detail: e.to_string(),
-            })
-            .map_err(CliError::from)?;
+        let combined = prepend_plumbing_header(rendered);
+        let file_text = if combined.is_empty() || z_records || verbatim_patch {
+            combined
+        } else {
+            format!("{combined}\n")
+        };
+        write_diff_output_file(path, file_text.as_bytes())?;
         if output.quiet && result.files_changed > 0 {
             return Err(CliError::silent_exit(1));
         }
@@ -360,11 +430,7 @@ pub(super) fn render_diff_output(
         return Ok(());
     }
 
-    if rendered.is_empty() {
-        return diff_exit_result(args, result);
-    }
-    let mut pager = Pager::with_config(output)?;
-    let rendered = if args.name_only
+    let skip_color = args.name_only
         || args.name_status
         || args.numstat
         || args.stat
@@ -376,8 +442,8 @@ pub(super) fn render_diff_output(
         || args.patch_with_stat
         || word_diff_active(args)
         || result.external_diff_applied
-        || result.binary_patch
-    {
+        || result.binary_patch;
+    let body = if rendered.is_empty() || skip_color {
         rendered
     } else {
         // Honor `--color`: `always` forces color even when piped (the global
@@ -393,18 +459,15 @@ pub(super) fn render_diff_output(
             .unwrap_or_default();
         maybe_colorize_diff(&rendered, should_colorize, color_moved, moved_ws)
     };
-    // `-z` records carry their own NUL terminators, and external-driver output is
-    // emitted byte-for-byte, so neither gets an appended trailing newline.
-    let z_records = args.null && (args.name_only || args.name_status || args.numstat || args.raw);
-    // The verbatim (no trailing-newline) write path applies only when the PATCH
-    // body is actually rendered — `--binary --stat`/`--numstat` still get the
-    // normal trailing newline even though `binary_patch` is set.
-    let verbatim_patch =
-        result.external_diff_applied || (result.binary_patch && patch_body_is_shown(args));
+    let final_rendered = prepend_plumbing_header(body);
+    if final_rendered.is_empty() {
+        return diff_exit_result(args, result);
+    }
+    let mut pager = Pager::with_config(output)?;
     if z_records || verbatim_patch {
-        pager.write_str(&rendered)?;
+        pager.write_str(&final_rendered)?;
     } else {
-        pager.write_str(&format!("{rendered}\n"))?;
+        pager.write_str(&format!("{final_rendered}\n"))?;
     }
     pager.finish()?;
     diff_exit_result(args, result)

@@ -831,9 +831,7 @@ fn run_libra_with_stdin_bytes(
 ) -> std::process::Output {
     use std::process::Stdio;
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_libra"))
-        .current_dir(temp_path)
-        .args(args)
+    let mut child = super::base_libra_command(args, temp_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3234,4 +3232,186 @@ fn cf07_Z_embedded_newline() {
     );
     assert_cli_success(&out, "cf07_Z_embedded_newline");
     assert_eq!(out.stdout, format!("{empty_blob} blob 0\0").into_bytes());
+}
+
+// ── CF-03: <rev>:./<path> relative tree path (22 command_test gates) ────────
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf03_escape_root__msg,
+    code_fn = cf03_escape_root__code,
+    exit_fn = cf03_escape_root__exit,
+    stdout_fn = cf03_escape_root__stdout,
+    json_fn = cf03_escape_root__json,
+    machine_lines_fn = cf03_escape_root__machine_lines,
+    machine_json_fn = cf03_escape_root__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-003",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "-p".into(), "HEAD:../hello".into()],
+        "Not a valid object name HEAD:../hello".into(),
+    )
+);
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf03_inner_dot__msg,
+    code_fn = cf03_inner_dot__code,
+    exit_fn = cf03_inner_dot__exit,
+    stdout_fn = cf03_inner_dot__stdout,
+    json_fn = cf03_inner_dot__json,
+    machine_lines_fn = cf03_inner_dot__machine_lines,
+    machine_json_fn = cf03_inner_dot__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-003",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec!["cat-file".into(), "-p".into(), "HEAD:sub/./x".into()],
+        "Not a valid object name HEAD:sub/./x".into(),
+    )
+);
+
+#[test]
+fn cf03_dot_slash_root() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_command(&["cat-file", "-p", "HEAD:./first.t"], &f1.path);
+    assert_cli_success(&out, "cf03_dot_slash_root");
+    assert_eq!(out.stdout, b"first\ntwo\n");
+}
+
+#[test]
+fn cf03_dot_slash_subdir() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_command(&["cat-file", "-p", "HEAD:./x"], &f1.path.join("sub"));
+    assert_cli_success(&out, "cf03_dot_slash_subdir");
+    assert_eq!(out.stdout, b"x\n");
+}
+
+#[test]
+fn cf03_dotdot_subdir() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_command(&["cat-file", "-p", "HEAD:../hello"], &f1.path.join("sub"));
+    assert_cli_success(&out, "cf03_dotdot_subdir");
+    assert_eq!(out.stdout, b"Hello World");
+}
+
+#[test]
+fn cf03_dot_slash_is_dir_tree() {
+    let f1 = cf_f1_repo();
+    let expected = run_libra_command(&["rev-parse", "HEAD:sub"], &f1.path);
+    assert_cli_success(&expected, "rev-parse HEAD:sub");
+    let actual = run_libra_command(&["rev-parse", "HEAD:./"], &f1.path.join("sub"));
+    assert_cli_success(&actual, "rev-parse HEAD:./ in sub");
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
+fn cf03_type_mode_relative() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_command(&["cat-file", "blob", "first:./first.t"], &f1.path);
+    assert_cli_success(&out, "cf03_type_mode_relative");
+    assert_eq!(out.stdout, b"first\n");
+}
+
+#[test]
+fn cf03_tree_path_with_spaces_exists() {
+    let f1 = cf_f1_repo();
+    let tree = run_libra_command(&["rev-parse", "HEAD^{tree}"], &f1.path);
+    assert_cli_success(&tree, "rev-parse HEAD^{tree}");
+    let spec = format!(
+        "{}:path with spaces",
+        String::from_utf8_lossy(&tree.stdout).trim()
+    );
+    let out = run_libra_command(&["cat-file", "-e", &spec], &f1.path);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn cf03_tree_path_with_spaces_content() {
+    let f1 = cf_f1_repo();
+    let tree = run_libra_command(&["rev-parse", "HEAD^{tree}"], &f1.path);
+    assert_cli_success(&tree, "rev-parse HEAD^{tree}");
+    let spec = format!(
+        "{}:path with spaces",
+        String::from_utf8_lossy(&tree.stdout).trim()
+    );
+    let out = run_libra_command(&["cat-file", "-p", &spec], &f1.path);
+    assert_cli_success(&out, "cf03_tree_path_with_spaces_content");
+    assert_eq!(out.stdout, b"Hello World");
+}
+
+#[test]
+fn cf03_other_consumer_not_enabled() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_command(&["read-tree", "HEAD:./sub"], &f1.path);
+    assert!(
+        !out.status.success(),
+        "read-tree must reject relative tree path when not opted in"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first_line = stderr.lines().next().unwrap_or("");
+    assert_eq!(
+        first_line, "fatal: not a valid tree-ish 'HEAD:./sub': invalid tree path in 'HEAD:./sub'",
+        "stderr:\n{stderr}"
+    );
+}
+
+// ── CF-04: batch input framing (5 integration gates) ────────────────────────
+
+#[test]
+fn cf04_empty_line_batch_check() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(&f1.path, &["cat-file", "--batch-check"], b"\n");
+    assert_cli_success(&out, "cf04_empty_line_batch_check");
+    assert_eq!(out.stdout, b" missing\n");
+}
+
+#[test]
+fn cf04_empty_line_batch() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(&f1.path, &["cat-file", "--batch"], b"\n");
+    assert_cli_success(&out, "cf04_empty_line_batch");
+    assert_eq!(out.stdout, b" missing\n");
+}
+
+#[test]
+fn cf04_trailing_space_kept() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(&f1.path, &["cat-file", "--batch-check"], b"HEAD \n");
+    assert_cli_success(&out, "cf04_trailing_space_kept");
+    assert_eq!(out.stdout, b"HEAD  missing\n");
+}
+
+#[test]
+fn cf04_leading_space_kept() {
+    let f1 = cf_f1_repo();
+    let out = run_libra_with_stdin_bytes(&f1.path, &["cat-file", "--batch-check"], b"  HEAD\n");
+    assert_cli_success(&out, "cf04_leading_space_kept");
+    assert_eq!(out.stdout, b"  HEAD missing\n");
+}
+
+#[test]
+fn cf04_whole_line_is_name() {
+    let f1 = cf_f1_repo();
+    let payload = b"space content\n";
+    std::fs::write(f1.path.join("white space"), payload).expect("write white space");
+    assert_cli_success(
+        &run_libra_command(&["add", "white space"], &f1.path),
+        "add white space",
+    );
+    let rev = run_libra_command(&["rev-parse", ":white space"], &f1.path);
+    assert_cli_success(&rev, "rev-parse :white space");
+    let oid = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+    let out =
+        run_libra_with_stdin_bytes(&f1.path, &["cat-file", "--batch-check"], b":white space\n");
+    assert_cli_success(&out, "cf04_whole_line_is_name");
+    assert_eq!(
+        out.stdout,
+        format!("{oid} blob {}\n", payload.len()).into_bytes()
+    );
 }

@@ -19,13 +19,13 @@ Libra 用 `--ai*` 标志扩展了经典命令，用于检查存储在 `libra/int
 
 未给出任何模式标志时，双位置参数 `<type> <object>` 形式（如 `libra cat-file commit HEAD`）输出剥离到 `<type>`（`blob`/`tree`/`commit`/`tag`）的**原始字节**（不追加换行）：附注标签按目标逐层剥离（请求 `blob` 时可剥离指向 blob 的 tag），请求 `tree` 时把提交剥离到其 tree（tree 为二进制对象，不是 `-p` 列表）。先解析 `<object>` 再校验 `<type>`：对象名无法解析时以 `LBR-CLI-003`（退出 129）报 `Not a valid object name <object>`；类型名非法（区分大小写）时按 D 型以 `LBR-CLI-002`、退出 `128` 报 `invalid object type "<type>"`；无法剥离到该类型时按 T 型以 `LBR-CLI-003`（退出 129）报 `libra cat-file <object>: bad file`（与 Git 退出 128 属有意差异）。无模式标志给出 1 个或 3+ 个位置参数时以 `LBR-CLI-002`（退出 129）报 `only two arguments allowed in <type> <object> mode, not <n>`。Git 选项模式（`-t`/`-s`/`-p`/`-e`）缺对象时报 `<object> required with '-<c>'`，多于 1 个位置参数时报 `too many arguments`（均为 `LBR-CLI-002`、退出 129）。Batch 模式（`--batch`/`--batch-check`/`--batch-command`，含 `--batch-all-objects`）不接受位置参数，在读取 stdin 之前以 `LBR-CLI-002`（退出 129）报 `batch modes take no arguments`；`--json`/`--machine` 下 `<type> <object>` 输出 `{"mode":"raw","object":<参数>,"object_type":<type>,"hash":<oid>,"size":<字节数>,"content_base64":<标准 base64>}`。AI 模式（`--ai`/`--ai-type`/`--ai-list`/`--ai-list-types`）忽略单个位置 `OBJECT`（给 2+ 个位置参数仍以 `LBR-CLI-002` 拒绝），并在 AI history 分支上操作。
 
-Git 对象模式与 batch 输入复用 `rev-parse` 的严格 resolver：支持 ref/唯一 OID 前缀、`@`、parent 导航、typed/递归 peel、数字 reflog selector 与 `REV:path`。resolver 必须消费完整输入，因此 `HEAD^{tree}junk` 这类非法后缀会被拒绝，不会只解析一部分。
+Git 对象模式与 batch 输入复用 `rev-parse` 的严格 resolver：支持 ref/唯一 OID 前缀、`@`、parent 导航、typed/递归 peel、数字 reflog selector 与 `REV:path`，并启用前导 `./`/`../` 相对 tree path（相对当前目录解析，越出工作树时失败；其它命令暂不支持相对 tree path）。resolver 必须消费完整输入，因此 `HEAD^{tree}junk` 这类非法后缀会被拒绝，不会只解析一部分。
 
 Colons inside a ^{/pattern} search are not path separators.
 
 Batch 模式仅把不可解析或不存在的名称输出为 `<input> missing`。ref 数据库读取失败或对象损坏/不可读会让命令以结构化错误失败，避免把存储损坏静默伪装成缺失对象。
 
-Batch 模式逐行读取 stdin，并在读取下一行之前先输出当前行的结果。不带 `--buffer` 时每条结果立即 flush，因此调用方可以保持一个 `cat-file --batch` 进程常驻，通过管道交互式查询。输入按原始字节处理：非 UTF-8 的行无法命名任何对象（ref、对象 id 与 tree 条目名均为 UTF-8），会原样回显字节并输出 `<input> missing`，而不会中止整个 batch。
+Batch 模式逐行读取 stdin，并在读取下一行之前先输出当前行的结果。`--batch` 与 `--batch-check` 不会修剪输入行中的空白（仅去掉行尾 `\n` 与紧邻的 `\r`，对齐 Git）：首尾空格均保留为对象名的一部分，空行输出 ` missing`（此前依赖自动修剪空白的调用方需自行修剪输入）。不带 `--buffer` 时每条结果立即 flush，因此调用方可以保持一个 `cat-file --batch` 进程常驻，通过管道交互式查询。输入按原始字节处理：非 UTF-8 的行无法命名任何对象（ref、对象 id 与 tree 条目名均为 UTF-8），会原样回显字节并输出 `<input> missing`，而不会中止整个 batch。
 
 非 squash 合并因冲突暂停时，`AUTO_MERGE` 也可作为对象 spec，表示含冲突标记的自动结果 tree。它只在该 merge state 的生命周期内存在；干净合并和 squash 合并不会创建它。历史伪引用（`ORIG_HEAD`、`MERGE_HEAD`、`CHERRY_PICK_HEAD`、`REVERT_HEAD`、`REBASE_HEAD`、`FETCH_HEAD`）仍不参与对象解析。
 

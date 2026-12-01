@@ -6139,3 +6139,62 @@ fn commit_partial_pathspec_scaling() {
         "AC8: 10,000-entry median ({med_10k:?}) exceeded 20x of 1,000-entry median ({med_1k:?}); ratio={ratio:.2}x"
     );
 }
+
+/// I1041-06: `src/command/commit.rs` routes production index publishing through `index_tx::publish`.
+#[test]
+fn commit_routes_index_publish() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+
+    std::fs::write(p.join("a.txt"), "one\n").expect("write a");
+    std::fs::write(p.join("b.txt"), "one\n").expect("write b");
+    assert_cli_success(&run_libra_command(&["add", "a.txt", "b.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        std::fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+
+    // 1. `commit -a` auto-staging publishes through `index_tx::publish`.
+    std::fs::write(p.join("a.txt"), "two\n").expect("modify a");
+    let before_all = read_epoch();
+    assert_cli_success(
+        &run_libra_command(&["commit", "-a", "-m", "all", "--no-verify"], p),
+        "commit -a",
+    );
+    let after_all = read_epoch();
+    assert!(
+        after_all > before_all,
+        "commit -a must bump index-tx epoch (before={before_all}, after={after_all})"
+    );
+
+    // 2. Partial pathspec `commit <path>` also publishes through `index_tx::publish`.
+    std::fs::write(p.join("b.txt"), "two\n").expect("modify b");
+    let before_partial = read_epoch();
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "partial", "--no-verify", "b.txt"], p),
+        "commit b.txt",
+    );
+    let after_partial = read_epoch();
+    assert!(
+        after_partial > before_partial,
+        "commit <path> must bump index-tx epoch (before={before_partial}, after={after_partial})"
+    );
+}

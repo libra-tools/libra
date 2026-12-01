@@ -178,7 +178,7 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
         })?
     };
     let entries = index.tracked_entries(0).len();
-    index.save(&index_path).map_err(|error| {
+    crate::utils::index_tx::publish(&index, &index_path).map_err(|error| {
         CliError::fatal(format!("failed to save index: {error}"))
             .with_stable_code(StableErrorCode::IoWriteFailed)
     })?;

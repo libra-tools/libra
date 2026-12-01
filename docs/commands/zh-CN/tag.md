@@ -43,7 +43,7 @@ libra tag -d [<name>...]
 | | `--no-contains` | `<commit>` | 只列出 tip 不以 `<commit>` 为祖先的标签。每个标签沿整条标签链完全 peel（标签的标签 peel 到最终提交）；链终点为 tree 或 blob 的标签不参与该过滤。 |
 | | `--merged` | `<commit>` | 只列出可从 `<commit>` 到达的标签。每个标签沿整条标签链完全 peel（标签的标签 peel 到最终提交）；链终点为 tree 或 blob 的标签不参与该过滤。 |
 | | `--no-merged` | `<commit>` | 只列出不可从 `<commit>` 到达的标签。每个标签沿整条标签链完全 peel（标签的标签 peel 到最终提交）；链终点为 tree 或 blob 的标签不参与该过滤。 |
-| | `--sort` | `<key>` | 按键排序列表（`refname`、`-refname`、`creatordate`、`-creatordate`、`objecttype`、`-objecttype`——`creatordate` 以对象哈希序近似；附注标签的 `objecttype` 为 `tag`，轻量标签为其目标对象类型如 `commit`）。可重复给出：最后一个键为主键，前面的键按序破平，全部相等时按 `refname` 升序兜底（不受 `-` 影响）。配置的 `tag.sort`（严格 local → global → system 级联；重复配置值取胜出 scope 最后一个）排在命令行 `--sort` 键之前，除非被 `--no-sort` 清空；无效配置值以 `LBR-CLI-002`（`error: bad config value '<v>' for 'tag.sort'`）、不可读配置库以 `LBR-IO-001` 在任何列表输出前 fail-closed（schema 更新的全局库跳过并发一次警告，见 `LBR-CONFIG-001`）。有意差异：配置 `tag.sort` 只在列表模式读取与校验，不影响创建或删除 |
+| | `--sort` | `<key>` | 按键排序列表（`refname`、`-refname`、`creatordate`、`-creatordate`、`objecttype`、`-objecttype`、`version:refname`、`-version:refname`、`v:refname`、`-v:refname`、`version:tag`、`-version:tag`、`v:tag`、`-v:tag`——`creatordate` 以对象哈希序近似；附注标签的 `objecttype` 为 `tag`，轻量标签为其目标对象类型如 `commit`；`version:refname`/`v:refname` 与 `version:tag`/`v:tag` 使用 Git `versioncmp` 状态机比较标签名或附注标签的 `tag` 头——轻量标签为空串，不支持 `versionsort.suffix`/`versionsort.prereleaseSuffix` 配置）。可重复给出：最后一个键为主键，前面的键按序破平，全部相等时按 `refname` 升序兜底（不受 `-` 影响；`-i` 作用于字符串键与兜底，不作用于版本键）。配置的 `tag.sort`（严格 local → global → system 级联；重复配置值取胜出 scope 最后一个）排在命令行 `--sort` 键之前，除非被 `--no-sort` 清空；无效配置值以 `LBR-CLI-002`（`error: bad config value '<v>' for 'tag.sort'`）、不可读配置库以 `LBR-IO-001` 在任何列表输出前 fail-closed（schema 更新的全局库跳过并发一次警告，见 `LBR-CONFIG-001`）。有意差异：配置 `tag.sort` 只在列表模式读取与校验，不影响创建或删除 |
 | | `--no-sort` | | 清空此前命令行给出的全部 `--sort` 键与已配置的 `tag.sort`（其后再给 `--sort` 会重新追加） |
 | `-s` | `--sign` | | 用 vault PGP 密钥为附注标签签名（需要 `-m`；不与 Git GPG 互操作）。 |
 | | `--no-sign` | | 不签名标签，撤销先前的 `-s`/`--sign`（命令行最后出现者生效）。标签默认不签名，故单独使用时为 no-op。 |
@@ -248,8 +248,8 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | `-m`/`-F`/`-e` 与非创建模式（list/delete/verify/过滤）组合 | `LBR-CLI-002` | "-m/--message, -F/--file, and -e/--edit are only valid when creating a tag" |
 | `-n`/`--contains`/`--no-contains`/`--points-at`/`--merged`/`--no-merged` 与 `-d`/`-v` 同用："the '<opt>' option is only allowed in list mode" | `LBR-CLI-002` | --（退出码 129，Git 为 128；在打开仓库前的预检中按 Git 选项顺序检查，因此 `-d --points-at nosuch <tag>` 先报 `only allowed in list mode` 而非 `malformed object name`） |
 | 创建时标签名非法（`fatal: '<name>' is not a valid tag name.`） | `LBR-CLI-002` | --（退出码 129；Git 为 128；在解析 `<commit>`、读取 `-F`、打开编辑器或写入任何对象前拒绝） |
-| 非法 `--sort` 键（任意模式：创建、删除、验证或列表） | `LBR-CLI-002` | "supported sort keys: refname, -refname, creatordate, -creatordate, objecttype, -objecttype"（在任何写入前校验） |
-| 列表模式下无效的 `tag.sort` 配置值（`error: bad config value '<v>' for 'tag.sort'`） | `LBR-CLI-002` | "fix the offending value with 'libra config tag.sort <key>' (refname, -refname, creatordate, -creatordate, objecttype, -objecttype)"（可被 `--no-sort` 清除） |
+| 非法 `--sort` 键（任意模式：创建、删除、验证或列表） | `LBR-CLI-002` | "supported sort keys: refname, -refname, creatordate, -creatordate, objecttype, -objecttype, version:refname, -version:refname, v:refname, -v:refname, version:tag, -version:tag, v:tag, -v:tag"（在任何写入前校验） |
+| 列表模式下无效的 `tag.sort` 配置值（`error: bad config value '<v>' for 'tag.sort'`） | `LBR-CLI-002` | "fix the offending value with 'libra config tag.sort <key>' (refname, -refname, creatordate, -creatordate, objecttype, -objecttype, version:refname, -version:refname, v:refname, -v:refname, version:tag, -version:tag, v:tag, -v:tag)"（可被 `--no-sort` 清除） |
 | 编辑消息为空（`-e` 缓冲全为注释/空白） | `LBR-REPO-003` | "write a non-comment message in the editor, or pass -m/--message." |
 | `-e` 无可用编辑器（无 GIT_EDITOR/core.editor/VISUAL/EDITOR 且无 TTY） | `LBR-REPO-003` | "set GIT_EDITOR, core.editor, VISUAL, or EDITOR" |
 | 无法解析 HEAD | `LBR-IO-001` 或 `LBR-REPO-002` | -- |

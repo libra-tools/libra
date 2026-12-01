@@ -3654,7 +3654,16 @@ async fn execute_safe_with_diff_formats(
         }
         traversed_commits = kept;
     }
-    if args.reverse {
+    // ADR-LG-05 item 4 / I1040-07: `--graph` implies Git's graph (topological)
+    // order BEFORE `--skip` / `-n` truncation so skip and limit slice the
+    // topological sequence rather than the raw committer-date walk. `--reverse`
+    // then flips the resulting order.
+    let use_graph_topo = args.graph && !args.author_date_order && !args.date_order;
+    if use_graph_topo {
+        let shallow = load_walk_shallow()?;
+        let explicit_tip_lifo = (!args.all && ranges.len() > 1).then_some(no_walk_order.as_slice());
+        traversed_commits = graph_topo_order(traversed_commits, &shallow, explicit_tip_lifo);
+    } else if args.reverse {
         traversed_commits.reverse();
     }
 
@@ -3669,14 +3678,8 @@ async fn execute_safe_with_diff_formats(
         reuse_changed_files,
     )
     .await?;
-    // ADR-LG-05 item 4: `--graph` implies Git's graph (topological) order.
-    // `--reverse` then flips the resulting order.
-    if args.graph && !args.author_date_order && !args.date_order {
-        let shallow = load_walk_shallow()?;
-        selected_commits = graph_topo_order(selected_commits, &shallow);
-        if args.reverse {
-            selected_commits.reverse();
-        }
+    if use_graph_topo && args.reverse {
+        selected_commits.reverse();
     }
     let default_abbrev = if let Some(length) = full_set_abbrev {
         length
@@ -5460,45 +5463,73 @@ pub fn format_shortstat_output(stats: &[FileStat]) -> String {
 
 /// Reorder `commits` into Git's graph (`--topo-order`-like) order: a commit is
 /// emitted only after all of its children in the selected set, with the ready
-/// set processed LIFO (Git uses a stack for `REV_SORT_IN_GRAPH_ORDER`). The
-/// incoming order is the date-ordered walk, so it supplies the initial tip order.
+/// set processed LIFO (Git uses a stack for `REV_SORT_IN_GRAPH_ORDER`). When
+/// multiple explicit starting tips are supplied (`explicit_tip_lifo`), they are
+/// pushed onto the LIFO stack in input order so the last-specified tip pops
+/// first; otherwise the incoming date-ordered walk supplies the initial tip
+/// order.
 fn graph_topo_order(
-    commits: Vec<SelectedLogCommit>,
+    commits: Vec<TraversedLogCommit>,
     shallow: &ShallowSet,
-) -> Vec<SelectedLogCommit> {
+    explicit_tip_lifo: Option<&[ObjectHash]>,
+) -> Vec<TraversedLogCommit> {
     use std::collections::HashMap;
 
-    let ids: HashSet<ObjectHash> = commits.iter().map(|commit| commit.commit.id).collect();
+    let ids: HashSet<ObjectHash> = commits.iter().map(|entry| entry.commit.id).collect();
     let mut indegree: HashMap<ObjectHash, usize> =
-        commits.iter().map(|commit| (commit.commit.id, 1)).collect();
-    for commit in &commits {
-        for parent in history_parents(shallow, &commit.commit) {
+        commits.iter().map(|entry| (entry.commit.id, 1)).collect();
+    for entry in &commits {
+        for parent in history_parents(shallow, &entry.commit) {
             if let Some(count) = indegree.get_mut(parent) {
                 *count += 1;
             }
         }
     }
 
-    let ordered_ids: Vec<ObjectHash> = commits.iter().map(|commit| commit.commit.id).collect();
-    let mut by_id: HashMap<ObjectHash, SelectedLogCommit> = commits
+    let ordered_ids: Vec<ObjectHash> = commits.iter().map(|entry| entry.commit.id).collect();
+    let mut by_id: HashMap<ObjectHash, TraversedLogCommit> = commits
         .into_iter()
-        .map(|commit| (commit.commit.id, commit))
+        .map(|entry| (entry.commit.id, entry))
         .collect();
-    // Git reverses the initial tip queue so the date-ordered tips pop in order;
-    // a Vec popped from the end reproduces that stack behavior. Preserve the
-    // incoming date order (not HashMap iteration order).
-    let mut stack: Vec<ObjectHash> = ordered_ids
-        .into_iter()
-        .filter(|id| ids.contains(id) && indegree.get(id).copied() == Some(1))
-        .collect();
-    stack.reverse();
+    let mut stack: Vec<ObjectHash> = if let Some(tips) = explicit_tip_lifo {
+        let mut seen = HashSet::new();
+        let mut tip_stack = Vec::new();
+        let mut other_tips: Vec<ObjectHash> = ordered_ids
+            .into_iter()
+            .filter(|id| {
+                ids.contains(id) && indegree.get(id).copied() == Some(1) && !tips.contains(id)
+            })
+            .collect();
+        other_tips.reverse();
+        for id in other_tips {
+            if seen.insert(id) {
+                tip_stack.push(id);
+            }
+        }
+        for &id in tips {
+            if ids.contains(&id) && indegree.get(&id).copied() == Some(1) && seen.insert(id) {
+                tip_stack.push(id);
+            }
+        }
+        tip_stack
+    } else {
+        // Git reverses the initial tip queue so the date-ordered tips pop in order;
+        // a Vec popped from the end reproduces that stack behavior. Preserve the
+        // incoming date order (not HashMap iteration order).
+        let mut s: Vec<ObjectHash> = ordered_ids
+            .into_iter()
+            .filter(|id| ids.contains(id) && indegree.get(id).copied() == Some(1))
+            .collect();
+        s.reverse();
+        s
+    };
 
     let mut ordered = Vec::new();
     while let Some(id) = stack.pop() {
-        let Some(commit) = by_id.remove(&id) else {
+        let Some(entry) = by_id.remove(&id) else {
             continue;
         };
-        for parent in history_parents(shallow, &commit.commit) {
+        for parent in history_parents(shallow, &entry.commit) {
             if let Some(count) = indegree.get_mut(parent) {
                 *count -= 1;
                 if *count == 1 {
@@ -5506,7 +5537,7 @@ fn graph_topo_order(
                 }
             }
         }
-        ordered.push(commit);
+        ordered.push(entry);
     }
     // Cycles are impossible in commit history; keep any leftovers rather than
     // dropping output if a corrupt object graph ever produced one.

@@ -181,3 +181,7 @@ log -g rejects json and machine output
 - 2026-12-01（I1040-02 / #1040）：在既有 `GraphState`（保留 `render(&mut self, &Commit) -> GraphRender` 签名，不新增第二套渲染器）基础上新增 `GraphState::padding_line` 与 `apply_graph_to_message`，为多行格式（如 `--format=%s%n%b`）续行与正文行交错补齐 `trailing` / padding 列前缀，并以 `init --initial-branch=A` 的 `t6016` 全图历史逐行锁定 `t6016:53-72` 版面。
 log --graph draws Git-style connector rows for merges and forks
 回归：`log_test::log_issue1040_graph_{t6016_all,linear,merge_commit_row,merge_post_row,octopus_row,body_padding,render_prefix,parent_after_child}`（8 门）。
+
+- 2026-12-01（I1040-07 / #1040）：将 `graph_topo_order` 前移至 `select_log_commits` 之前运行（`--skip`/`-n` 按拓扑序列截断，而非按提交者日期序列），并在显式多 tip 输入（`!args.all && ranges.len() > 1`）时按 CLI 顺序将初始 tip 压入 LIFO 栈，保证交错日期合并历史、多 tip 顺序、`--skip` 与 `-n` 全部对齐拓扑顺序。
+log --graph keeps topological order across interleaved dates
+回归：`log_test::log_issue1040_graph_{interleaved_dates,multi_tip_lifo,skip,limit}`（4 门）。

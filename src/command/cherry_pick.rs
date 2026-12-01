@@ -2540,8 +2540,7 @@ async fn cherry_pick_single_commit(
                     })?,
             };
         ensure_no_untracked_overwrite(&current_index, &index)?;
-        index
-            .save(&index_file)
+        crate::utils::index_tx::publish(&index, &index_file)
             .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to save index: {e}")))?;
         // Sync the cleanly-applied stage-0 paths, then overlay conflict markers
         // onto each divergent path so the user can resolve them in the worktree.
@@ -2582,8 +2581,7 @@ async fn cherry_pick_single_commit(
 
     if args.no_commit {
         ensure_no_untracked_overwrite(&current_index, &index)?;
-        index
-            .save(&index_file)
+        crate::utils::index_tx::publish(&index, &index_file)
             .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to save index: {e}")))?;
         reset_workdir_tracked_only(&current_index, &index)?;
         return Ok(PickOutcome::Staged);
@@ -2622,8 +2620,7 @@ async fn cherry_pick_single_commit(
     }
 
     ensure_no_untracked_overwrite(&current_index, &index)?;
-    index
-        .save(&index_file)
+    crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to save index: {e}")))?;
     reset_workdir_tracked_only(&current_index, &index)?;
 

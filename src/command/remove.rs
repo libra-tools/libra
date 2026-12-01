@@ -444,7 +444,7 @@ async fn run_remove(args: RemoveArgs) -> CliResult<RemoveOutput> {
         })
         .collect();
 
-    if index.save(&idx_file).is_err() {
+    if crate::utils::index_tx::publish(&index, &idx_file).is_err() {
         return Err(CliError::fatal("failed to save index"));
     }
 

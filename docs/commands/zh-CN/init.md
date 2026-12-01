@@ -20,7 +20,7 @@ Libra 专有 ignore 规则时请自行创建（或转换现有 `.gitignore`）�
 
 提供 `--from-git-repository` 时，会从源 Git 仓库导入对象和 refs，并配置 `origin` 指向源分支布局。转换后的仓库会把源仓库实际 `HEAD` 分支报告为 `initial_branch`；不会使用 `init.defaultBranch` 重命名或错误报告导入分支。在源工作树或已 checkout 导入中发现的任何 `.gitignore` 文件都会复制为匹配的 `.libraignore` 文件。
 
-在已初始化的仓库中再次运行 `libra init` 是安全的：与 `git init` 一致，它会就地重新初始化，打印 `Reinitialized existing Libra repository in <path>`，补齐缺失的标准布局（模板、目录）并重新应用 `--shared`，同时保留现有仓库数据——配置、`HEAD`、refs、对象、vault 与仓库 id 均不受影响。打开数据库仍可能应用 schema 迁移；保留数据不等于保留旧数据库结构。当 `--initial-branch` 与现有 HEAD 不一致时会被忽略（并给出警告）；若 `--object-format` 与已存值不同，则在任何布局/数据库副作用前以 `LBR-REPO-003`（退出码 128）fail-closed 拒绝（SQLite 后端经 `mode=ro` 只读无迁移连接读取已存格式）。`--from-git-repository` 在已初始化的仓库上会被拒绝。
+在已初始化的仓库中再次运行 `libra init` 是安全的：与 `git init` 一致，它会就地重新初始化，打印 `Reinitialized existing Libra repository in <path>`，补齐缺失的标准布局（模板、目录）并重新应用 `--shared`，同时保留现有仓库数据——配置、`HEAD`、refs、对象、vault 与仓库 id 均不受影响。打开数据库仍可能应用 schema 迁移；保留数据不等于保留旧数据库结构。当 `--initial-branch` 与现有 HEAD 不一致时会被忽略（并给出警告）；若 `--object-format` 与已存值不同，则在任何布局/数据库副作用前以 `LBR-REPO-003`（退出码 128）fail-closed 拒绝（SQLite 后端经 `mode=ro` 只读无迁移连接读取已存格式）；若已有仓库持久化了未知的 `core.objectformat`，也会经同一只读无迁移检查以 `LBR-REPO-002`（退出码 128）fail-closed 拒绝，绝不回落为 `sha1` 或执行布局 top-up。`--from-git-repository` 在已初始化的仓库上会被拒绝。
 
 不能把用户级 Libra home（`LIBRA_HOME`，默认 `~/.libra`）或全局配置目录（`<XDG_CONFIG_HOME 或 ~/.config>/libra`）内的路径作为仓库存储根。该目录保存用户状态；全局配置保存在 `<XDG_CONFIG_HOME 或 ~/.config>/libra/config.db`（legacy `~/.libra/config.db` 在自动迁移前仍是回退，或 `LIBRA_CONFIG_GLOBAL_DB` 指定的位置）。检查同样适用于尚不存在的目录、路径别名和 linked worktree 的 `commondir` 目标。
 
@@ -78,7 +78,7 @@ libra init --object-format sha256
 libra init --object-format blake3
 ```
 
-Convert（`--from-git-repository`）仅允许 SHA-1 Git → SHA-1 Libra。与 Convert 同时传入 `--object-format sha256`/`blake3`，或转换 SHA-256 Git 源，都会在任何目标写盘前以 `LBR-CLI-002` fail-closed。对已有仓库再次 `init` 时，若 `--object-format` 与已存值不同，则在任何布局与数据库副作用前以 `LBR-REPO-003`（退出码 128）fail-closed 拒绝（SQLite 经 `mode=ro` 只读无迁移连接读取已存格式）；请改用新建仓库。
+Convert（`--from-git-repository`）仅允许 SHA-1 Git → SHA-1 Libra。与 Convert 同时传入 `--object-format sha256`/`blake3`，或转换 SHA-256 Git 源，都会在任何目标写盘前以 `LBR-CLI-002` fail-closed。对已有仓库再次 `init` 时，若 `--object-format` 与已存值不同，则在任何布局与数据库副作用前以 `LBR-REPO-003`（退出码 128）fail-closed 拒绝（SQLite 经 `mode=ro` 只读无迁移连接读取已存格式）；请改用新建仓库。若已有仓库中已存的 `core.objectformat` 为未知值，也会在任何布局 top-up 或 schema 迁移前以 `LBR-REPO-002`（退出码 128）fail-closed 拒绝，不会将其当成 `sha1` 处理。
 
 ### `--from-git-repository <PATH>`
 
@@ -302,6 +302,7 @@ jj（`jj git init`）包装 Git 后端，不创建自己的对象存储；它将
 | 仓库存储根为用户级 Libra home | `LBR-CLI-002` | 129 | 选择独立项目目录，例如 `libra init <project>` |
 | 在普通已初始化仓库上使用 `--from-git-repository` | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
 | 使用不同 `--object-format` 重新初始化已有仓库 | `LBR-REPO-003` | 128 | "create a new repository with `libra init --object-format <format>` instead" |
+| 已有仓库存储了未知的 `core.objectformat`（只读无迁移检查，任何布局 top-up 之前拒绝，绝不回落 `sha1`） | `LBR-REPO-002` | 128 | 检查或修复 `core.objectformat`（支持 `sha1`、`sha256`、`blake3`） |
 | 目录型存储路径已存在但不是目录（非 bare 检查 `.libra`；bare 检查 `objects`/`info`/`hooks`；在 reinit 检测与任何写入之前以失败终止；bare 的 `libra.db` 按设计为普通文件） | `LBR-REPO-002` | 128 | "remove or relocate the file, or choose a different target directory" |
 | 已有 Git 转换正在进行中时重试 `--from-git-repository` | `LBR-CONFLICT-002` | 128 | "let the running conversion finish, or terminate it and retry" |
 | 中断转换重试被拒（标记损坏/未知版本、存储根为符号链接、owner 无法验证或源不一致） | `LBR-REPO-003` | 128 | 手工恢复命令（`mv <storage> <storage>.incomplete-<ts>`） |

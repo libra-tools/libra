@@ -5534,3 +5534,432 @@ fn status_index_snapshot_corrupt_index_preserves_error_contract() {
     let (_h, report) = parse_cli_error_stderr(&json.stderr);
     assert_eq!(report.error_code, "LBR-REPO-002");
 }
+
+// ---------------------------------------------------------------------------
+// MC-33: bounded status collection (scan path budget + per-array output cap)
+// ---------------------------------------------------------------------------
+
+struct EnvRestoreGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvRestoreGuard {
+    fn set(pairs: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::with_capacity(pairs.len());
+        for &(key, val) in pairs {
+            saved.push((key, std::env::var_os(key)));
+            // SAFETY: callers hold `#[serial(cwd)]` / `#[serial(env)]` serialization.
+            unsafe {
+                std::env::set_var(key, val);
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvRestoreGuard {
+    fn drop(&mut self) {
+        for (key, orig) in self.saved.drain(..) {
+            // SAFETY: restoring previous test env state under serialization.
+            unsafe {
+                match orig {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+fn create_many_untracked_files(repo: &Path, count: usize) {
+    for i in 0..count {
+        let path = repo.join(format!("u_{i:05}.txt"));
+        fs::File::create(&path).expect("create untracked file");
+    }
+}
+
+/// MC-33 AC-1: with scan budget overridden to 5000 on a 20,000-untracked-file
+/// worktree, bounded status reports `complete = false` and `base_scan_complete = false`.
+#[tokio::test]
+#[serial(cwd)]
+async fn scan_budget_marks_incomplete() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+    create_many_untracked_files(&repo, 20_000);
+
+    let _cwd = ChangeDirGuard::new(&repo);
+    let _env = EnvRestoreGuard::set(&[
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_MCP_TEST_STATUS_MAX_PATHS", "5000"),
+    ]);
+
+    let envelope = libra::command::status::collect_status_json_envelope_bounded(
+        &repo,
+        libra::command::status::StatusCollectionBudget::default(),
+    )
+    .await
+    .expect("bounded status should succeed");
+
+    let data = &envelope["data"];
+    assert_eq!(
+        data["base_scan_complete"].as_bool(),
+        Some(false),
+        "base_scan_complete must be false when scan budget is exhausted: {data}"
+    );
+    assert_eq!(
+        data["complete"].as_bool(),
+        Some(false),
+        "complete must be false when scan budget is exhausted: {data}"
+    );
+}
+
+/// MC-33 AC-2: on the same 20,000-file worktree with scan budget 5000, the
+/// collector's debug retained-path counter is <= 5000 (and positive).
+#[tokio::test]
+#[serial(cwd)]
+async fn scan_budget_bounds_retained_paths() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+    create_many_untracked_files(&repo, 20_000);
+
+    let _cwd = ChangeDirGuard::new(&repo);
+    let _env = EnvRestoreGuard::set(&[
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_MCP_TEST_STATUS_MAX_PATHS", "5000"),
+    ]);
+
+    let envelope = libra::command::status::collect_status_json_envelope_bounded(
+        &repo,
+        libra::command::status::StatusCollectionBudget::default(),
+    )
+    .await
+    .expect("bounded status should succeed");
+
+    #[cfg(debug_assertions)]
+    {
+        let retained = libra::command::status::last_bounded_status_retained_paths();
+        assert!(
+            retained > 0 && retained <= 5_000,
+            "retained path count must be in 1..=5000, got {retained}"
+        );
+    }
+
+    let untracked_len = envelope["data"]["untracked"]
+        .as_array()
+        .expect("untracked array")
+        .len();
+    assert!(
+        untracked_len <= libra::command::status::MCP_STATUS_MAX_ENTRIES,
+        "untracked output array must obey max_entries cap, got {untracked_len}"
+    );
+}
+
+/// MC-33 AC-5: on a small fixture with no omissions, bounded status `data`
+/// matches `libra --json status` `data` identically (and omits `omitted_count`).
+#[tokio::test]
+#[serial(cwd)]
+async fn no_omission_matches_cli_shape() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("tracked.txt"), "v1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial"], &repo),
+        "commit",
+    );
+
+    fs::write(repo.join("tracked.txt"), "v2\n").unwrap();
+    fs::write(repo.join("staged.txt"), "new staged\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "staged.txt"], &repo),
+        "add staged",
+    );
+    fs::write(repo.join("untracked.txt"), "untracked\n").unwrap();
+
+    let cli_out = run_libra_command(&["--json", "status"], &repo);
+    assert_cli_success(&cli_out, "cli json status");
+    let cli_json: serde_json::Value =
+        serde_json::from_slice(&cli_out.stdout).expect("parse cli json");
+
+    let _cwd = ChangeDirGuard::new(&repo);
+    let bounded = libra::command::status::collect_status_json_envelope_bounded(
+        &repo,
+        libra::command::status::StatusCollectionBudget::default(),
+    )
+    .await
+    .expect("bounded status");
+
+    assert!(
+        bounded["data"].get("omitted_count").is_none(),
+        "omitted_count must be absent when nothing was omitted"
+    );
+    assert_eq!(
+        bounded["data"], cli_json["data"],
+        "bounded status data must match CLI --json status data identically when nothing is omitted"
+    );
+}
+
+/// MC-33 AC-6: real fixture with 2000 staged renames caps `renames` (and
+/// `staged.renamed`) to 1000 and records `omitted_count.renames = 1000`.
+#[tokio::test]
+#[serial(cwd)]
+async fn bounded_caps_real_renames() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+
+    let count = 2_000usize;
+    for i in 0..count {
+        fs::write(
+            repo.join(format!("old_{i:04}.txt")),
+            format!("unique-rename-payload-{i:04}\n"),
+        )
+        .unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add initial 2000");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base 2000 files"], &repo),
+        "commit 2000",
+    );
+
+    for i in 0..count {
+        fs::rename(
+            repo.join(format!("old_{i:04}.txt")),
+            repo.join(format!("new_{i:04}.txt")),
+        )
+        .unwrap();
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "-A"], &repo),
+        "stage 2000 renames",
+    );
+
+    let _cwd = ChangeDirGuard::new(&repo);
+    let bounded = libra::command::status::collect_status_json_envelope_bounded(
+        &repo,
+        libra::command::status::StatusCollectionBudget::default(),
+    )
+    .await
+    .expect("bounded status on 2000 staged renames");
+
+    let data = &bounded["data"];
+    assert_eq!(
+        data["renames"].as_array().map(Vec::len),
+        Some(1_000),
+        "renames array must be capped at 1000"
+    );
+    assert_eq!(
+        data["staged"]["renamed"].as_array().map(Vec::len),
+        Some(1_000),
+        "staged.renamed array must be capped at 1000"
+    );
+    assert_eq!(
+        data["omitted_count"]["renames"].as_u64(),
+        Some(1_000),
+        "omitted_count.renames must equal 1000"
+    );
+    assert_eq!(
+        data["omitted_count"]["staged.renamed"].as_u64(),
+        Some(1_000),
+        "omitted_count[staged.renamed] must equal 1000"
+    );
+}
+
+/// MC-33 AC-7 (Unix): real fixture with 1500 unreadable directories caps
+/// `io_blocked` to 1000 and records `omitted_count.io_blocked = 500`.
+#[cfg(unix)]
+#[tokio::test]
+#[serial(cwd)]
+async fn bounded_caps_real_io_blocked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct ChmodRestoreGuard(Vec<PathBuf>);
+    impl Drop for ChmodRestoreGuard {
+        fn drop(&mut self) {
+            for dir in &self.0 {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+
+    let count = 1_500usize;
+    let mut dirs = Vec::with_capacity(count);
+    for i in 0..count {
+        let d = repo.join(format!("unreadable_{i:04}"));
+        fs::create_dir(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o000)).unwrap();
+        dirs.push(d);
+    }
+    let _restore = ChmodRestoreGuard(dirs);
+
+    let _cwd = ChangeDirGuard::new(&repo);
+    let bounded = libra::command::status::collect_status_json_envelope_bounded(
+        &repo,
+        libra::command::status::StatusCollectionBudget::default(),
+    )
+    .await
+    .expect("bounded status on 1500 unreadable dirs");
+
+    let data = &bounded["data"];
+    assert_eq!(
+        data["io_blocked"].as_array().map(Vec::len),
+        Some(1_000),
+        "io_blocked must be capped at 1000"
+    );
+    assert_eq!(
+        data["omitted_count"]["io_blocked"].as_u64(),
+        Some(500),
+        "omitted_count.io_blocked must equal 500"
+    );
+}
+
+/// MC-33 AC-8: on a 20,000-untracked-file repository, `libra --json status`
+/// remains completely unbounded (`untracked.len() == 20000`, no `omitted_count`).
+#[test]
+fn cli_status_unbounded_unchanged() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+    create_many_untracked_files(&repo, 20_000);
+
+    let out = run_libra_command(&["--json", "status"], &repo);
+    assert_cli_success(&out, "cli json status on 20000 untracked files");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse status json");
+    assert_eq!(
+        json["data"]["untracked"].as_array().map(Vec::len),
+        Some(20_000),
+        "CLI status --json must remain unbounded"
+    );
+    assert!(
+        json["data"].get("omitted_count").is_none(),
+        "CLI status --json must never emit omitted_count"
+    );
+}
+
+/// MC-33 regression: when a bounded scan is truncated (including `max_paths = 0`
+/// on a dirty repository), `is_clean` must never report `true`.
+#[tokio::test]
+#[serial(cwd)]
+async fn bounded_incomplete_scan_never_reports_is_clean() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+    fs::write(repo.join("dirty.txt"), "staged\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "dirty.txt"], &repo), "add");
+
+    let _cwd = ChangeDirGuard::new(&repo);
+    let _env = EnvRestoreGuard::set(&[
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_MCP_TEST_STATUS_MAX_PATHS", "0"),
+    ]);
+
+    let envelope = libra::command::status::collect_status_json_envelope_bounded(
+        &repo,
+        libra::command::status::StatusCollectionBudget::default(),
+    )
+    .await
+    .expect("bounded status with max_paths=0 succeeds");
+    let data = &envelope["data"];
+    assert_eq!(data["base_scan_complete"].as_bool(), Some(false), "{data}");
+    assert_eq!(data["complete"].as_bool(), Some(false), "{data}");
+    assert_eq!(
+        data["is_clean"].as_bool(),
+        Some(false),
+        "incomplete bounded scan must never claim is_clean=true: {data}"
+    );
+}
+
+/// MC-33 regression: traversal of clean, ignored, and empty directories charges
+/// the scan budget and bounds the pending directory queue.
+#[tokio::test]
+#[serial(cwd)]
+async fn bounded_scan_caps_clean_and_ignored_directory_traversal() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+    fs::write(repo.join(".gitignore"), "ignored_*/\n").unwrap();
+    for i in 0..200 {
+        fs::create_dir_all(repo.join(format!("ignored_{i:03}/nested"))).unwrap();
+        fs::create_dir_all(repo.join(format!("empty_{i:03}/nested"))).unwrap();
+    }
+
+    let _cwd = ChangeDirGuard::new(&repo);
+    let _env = EnvRestoreGuard::set(&[
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_MCP_TEST_STATUS_MAX_PATHS", "50"),
+    ]);
+
+    let envelope = libra::command::status::collect_status_json_envelope_bounded(
+        &repo,
+        libra::command::status::StatusCollectionBudget::default(),
+    )
+    .await
+    .expect("bounded status over empty/ignored dirs succeeds");
+    let data = &envelope["data"];
+    assert_eq!(
+        data["base_scan_complete"].as_bool(),
+        Some(false),
+        "traversal over 400 ignored/empty dirs with budget 50 must mark incomplete: {data}"
+    );
+    assert_eq!(data["complete"].as_bool(), Some(false), "{data}");
+    assert_eq!(data["is_clean"].as_bool(), Some(false), "{data}");
+}
+
+/// MC-33 regression: the tracked-file worktree pass charges `try_visit()` for
+/// clean tracked entries so a large clean tracked tree cannot bypass `max_paths`.
+#[tokio::test]
+#[serial(cwd)]
+async fn bounded_scan_caps_clean_tracked_tree() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+    for i in 0..200 {
+        fs::write(repo.join(format!("tracked_{i:03}.txt")), format!("v{i}\n")).unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add 200 tracked");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "200 clean files"], &repo),
+        "commit 200 tracked",
+    );
+
+    let _cwd = ChangeDirGuard::new(&repo);
+    let _env = EnvRestoreGuard::set(&[
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_MCP_TEST_STATUS_MAX_PATHS", "50"),
+    ]);
+
+    let envelope = libra::command::status::collect_status_json_envelope_bounded(
+        &repo,
+        libra::command::status::StatusCollectionBudget::default(),
+    )
+    .await
+    .expect("bounded status over clean tracked tree succeeds");
+    let data = &envelope["data"];
+    assert_eq!(
+        data["base_scan_complete"].as_bool(),
+        Some(false),
+        "200 clean tracked files with budget 50 must mark incomplete: {data}"
+    );
+    assert_eq!(data["complete"].as_bool(), Some(false), "{data}");
+    assert_eq!(data["is_clean"].as_bool(), Some(false), "{data}");
+}

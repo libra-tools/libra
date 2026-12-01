@@ -50,9 +50,11 @@ two positional arguments fails with `LBR-CLI-002`).
 
 Git object modes and batch inputs use the same strict resolver as `rev-parse`:
 refs and unique OID prefixes, `@`, parent navigation, typed/recursive peel,
-numeric reflog selectors, and `REV:path` are accepted. The resolver consumes
-the whole input, so a malformed suffix such as `HEAD^{tree}junk` is rejected
-instead of being partially interpreted.
+numeric reflog selectors, and `REV:path` — including leading `./` and `../`
+relative tree paths resolved relative to the current directory (paths escaping
+the working tree fail; other commands do not enable relative tree paths yet).
+The resolver consumes the whole input, so a malformed suffix such as
+`HEAD^{tree}junk` is rejected instead of being partially interpreted.
 
 Colons inside a ^{/pattern} search are not path separators.
 
@@ -61,7 +63,11 @@ In batch modes, only an unresolvable or nonexistent name is rendered as
 fails the command with a structured error so storage damage is not hidden.
 
 Batch modes read stdin one line at a time and answer each line before
-reading the next. Without `--buffer`, every response is flushed immediately,
+reading the next. For `--batch` and `--batch-check`, input lines are not trimmed
+(only the trailing `\n` and an immediately preceding `\r` are stripped, matching
+Git): leading or trailing spaces remain part of the object name, and an empty
+line emits ` missing`. Callers that previously relied on whitespace trimming
+must trim their inputs themselves. Without `--buffer`, every response is flushed immediately,
 so a caller can keep one `cat-file --batch` process open and query it
 interactively through a pipe. Input is treated as raw bytes: a line that is
 not valid UTF-8 cannot name an object (refs, object ids, and tree entry names

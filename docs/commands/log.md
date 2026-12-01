@@ -727,15 +727,20 @@ becomes `--decorate-refs='tags/v1' --decorate-refs='tags/v2'`.
 
 log --graph draws Git-style connector rows for merges and forks
 
+log --graph keeps topological order across interleaved dates
+
 Draw a text-based graphical representation of the commit history using Git's
 column-allocation rules: branch forks collapse with `|/`, two-way merges print
 `|\`, octopus merges print `*-.` plus their expansion rows, and multi-line
 formats (such as `--format=%s%n%b`) prefix continuation and body lines with the
-active column padding (`| `). `--graph` implies Git's topological (graph) order,
-so a commit is printed only after all of its children (even when a parent
-commit carries a later timestamp than its child); equal-date commits follow the
-graph-order stack (the most recently ready commit first). `--date-order` and
-`--author-date-order` are accepted but currently use the same graph order.
+active column padding (`| `). `--graph` implies Git's topological (graph) order
+before `--skip` and `-n` truncation (so `--skip` and `-n` slice the topological
+sequence rather than the raw committer-date walk), so a commit is printed only
+after all of its children (even when a parent commit carries a later timestamp
+than its child or two merged branches have interleaved committer dates);
+explicit multi-tip arguments follow LIFO input order on the graph stack.
+`--date-order` and `--author-date-order` are accepted but currently use the
+same graph order.
 
 `--all` seeds the walk from every ref under `refs/` (local and remote-tracking
 branches, tags, and `refs/notes/*` references) plus `HEAD`, in refname order.

@@ -48,8 +48,10 @@ mean preserving the old database schema.
 `--initial-branch` that differs from the existing HEAD is ignored (with a warning).
 A different `--object-format` fails closed with `LBR-REPO-003` (exit 128) before any layout or
 database side effect (on SQLite, the comparison opens the repository database read-only with
-`mode=ro` and no schema migrations). `--from-git-repository` is rejected on an already-initialized
-repository.
+`mode=ro` and no schema migrations). If the existing repository carries an unknown stored
+`core.objectformat`, re-initialization also fails closed with `LBR-REPO-002` (exit 128) via the
+same read-only, no-migration check—never falling back to `sha1` or performing layout top-up.
+`--from-git-repository` is rejected on an already-initialized repository.
 
 Initializing a repository whose storage root is the Libra home itself (`$LIBRA_HOME`,
 default `~/.libra`), or a path inside the global configuration directory
@@ -157,7 +159,10 @@ source, fails closed with `LBR-CLI-002` before any target write. Re-running
 `init` on an existing repository with a different `--object-format` fails closed
 with `LBR-REPO-003` (exit 128) before any layout or database side effect (via a
 read-only `mode=ro`, no-migration comparison connection on SQLite); create a new
-repository instead.
+repository instead. If the existing repository stores an unrecognized
+`core.objectformat` value, re-initialization fails closed with `LBR-REPO-002`
+(exit 128) before any layout top-up or schema migration rather than treating it
+as `sha1`.
 
 ### `--from-git-repository <PATH>`
 
@@ -491,6 +496,7 @@ Every `InitError` variant maps to an explicit `StableErrorCode`.
 | Storage root is the Libra home (`~/.libra`) | `LBR-CLI-002` | 129 | "choose a project subdirectory, e.g. `libra init <project>`" |
 | `--from-git-repository` on an ordinary already-initialized repo | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
 | Re-initializing with a different `--object-format` | `LBR-REPO-003` | 128 | "create a new repository with `libra init --object-format <format>` instead" |
+| Re-initializing a repository whose stored `core.objectformat` is unknown (read-only, no-migration check before any layout top-up; never falls back to `sha1`) | `LBR-REPO-002` | 128 | inspect or repair `core.objectformat` (supported values: `sha1`, `sha256`, `blake3`) |
 | Required storage path exists but is not a directory (`.libra` for non-bare; `objects`, `info`, or `hooks` for bare; checked before reinit banner and writes; bare `libra.db` is a file by design) | `LBR-REPO-002` | 128 | "remove or relocate the file, or choose a different target directory" |
 | `--from-git-repository` while another Git conversion is in progress | `LBR-CONFLICT-002` | 128 | "let the running conversion finish, or terminate it and retry" |
 | `--from-git-repository` retry refused (corrupt/unknown marker, symlink storage root, unverifiable owner, or source mismatch) | `LBR-REPO-003` | 128 | manual recovery command (`mv <storage> <storage>.incomplete-<ts>`) |

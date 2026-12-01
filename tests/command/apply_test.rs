@@ -1073,3 +1073,53 @@ fn apply_threeway_binary_fallback() {
         "AC6: index must be unchanged after missing-post refusal"
     );
 }
+
+/// I1041-06: `src/command/apply.rs` routes production index publishing through `index_tx::publish`.
+#[test]
+fn apply_routes_index_publish() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+
+    std::fs::write(p.join("a.txt"), "one\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit",
+    );
+
+    let patch_path = p.join("change.diff");
+    std::fs::write(
+        &patch_path,
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n one\n+two\n",
+    )
+    .expect("write diff");
+
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        std::fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+    let before = read_epoch();
+
+    assert_cli_success(
+        &run_libra_command(&["apply", "--index", patch_path.to_str().expect("utf8")], p),
+        "apply --index",
+    );
+    let after = read_epoch();
+    assert!(
+        after > before,
+        "apply --index must bump index-tx epoch (before={before}, after={after})"
+    );
+}

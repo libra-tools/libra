@@ -1541,3 +1541,43 @@ fn rm_unmerged_path_removes_all_stages() {
     assert!(run_libra_command(&["ls-files", "-u"], p).stdout.is_empty());
     assert!(!p.join("a").exists());
 }
+
+/// I1041-07: `src/command/remove.rs` routes production index publishing through `index_tx::publish`.
+#[test]
+fn remove_routes_index_publish() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit",
+    );
+
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        std::fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+    let before = read_epoch();
+
+    assert_cli_success(&run_libra_command(&["rm", "a.txt"], p), "rm a.txt");
+    let after = read_epoch();
+    assert!(
+        after > before,
+        "remove must bump index-tx epoch (before={before}, after={after})"
+    );
+}
