@@ -2122,7 +2122,7 @@ fn remove_regular_file_beneath_platform(root: &fs::File, rel: &Path) -> io::Resu
     }
     let file = fs::File::from(owned);
     assert_handle_beneath(&file, &root_path)?;
-    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
     let set_ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle() as HANDLE,
@@ -2364,7 +2364,7 @@ fn remove_empty_dir_beneath_platform(root: &fs::File, rel: &Path) -> io::Result<
     }
     let file = fs::File::from(owned);
     assert_handle_beneath(&file, &root_path)?;
-    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
     let set_ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle() as HANDLE,
