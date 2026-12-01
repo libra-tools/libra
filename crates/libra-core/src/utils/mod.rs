@@ -24,6 +24,7 @@ pub mod grep_pattern;
 pub mod http_policy;
 pub mod ignore;
 pub mod index_ext;
+pub mod index_path;
 pub mod json;
 pub mod lfs;
 pub mod log_config;

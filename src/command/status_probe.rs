@@ -280,7 +280,7 @@ impl DestinationFilter<'_> {
         {
             return false;
         }
-        let Some(rel_str) = relative.to_str() else {
+        let Some(rel_str) = crate::utils::index_path::key_from_path(relative) else {
             // Non-UTF-8 paths stay out of rename candidacy in R0 (DEFER-02);
             // base D/A/`??` behavior is unaffected (§B.6.1) and the skip is
             // counted for one deduplicated
@@ -288,8 +288,8 @@ impl DestinationFilter<'_> {
             *encoding_skipped += 1;
             return false;
         };
-        if self.index.tracked(rel_str, 0)
-            || (1..=3).any(|stage| self.index.get(rel_str, stage).is_some())
+        if self.index.tracked(&rel_str, 0)
+            || (1..=3).any(|stage| self.index.get(&rel_str, stage).is_some())
         {
             return false;
         }

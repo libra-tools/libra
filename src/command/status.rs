@@ -1494,7 +1494,11 @@ pub(crate) fn changes_to_be_committed_with_head_bounded(
             if !budget.try_take() {
                 break;
             }
-            changes.new.push(PathBuf::from(&entry.name));
+            changes
+                .new
+                .push(crate::utils::index_path::native_path(Path::new(
+                    &entry.name,
+                )));
         }
         return changes;
     };
@@ -1503,14 +1507,14 @@ pub(crate) fn changes_to_be_committed_with_head_bounded(
     for (item_path, item_hash, item_mode) in tree_files.iter() {
         // §B.6.1: a tree path that is not valid UTF-8 cannot match an index
         // key, so it is skipped rather than made fatal.
-        let Some(item_str) = item_path.to_str() else {
+        let Some(item_str) = crate::utils::index_path::key_from_path(item_path) else {
             continue;
         };
         // WT-06 (t2203:18): Git treats an intent-to-add placeholder as ABSENT
         // on the index side. If HEAD has the path, that is a staged DELETION
         // (`D` in column 1) even though stage 0 holds the empty blob; the
         // worktree side then supplies the `A` (`DA` when the file exists).
-        match index.get(item_str, 0) {
+        match index.get(item_str.as_str(), 0) {
             Some(entry) if entry.flags.intent_to_add => {
                 if !budget.try_take() {
                     return changes;
@@ -1538,20 +1542,23 @@ pub(crate) fn changes_to_be_committed_with_head_bounded(
             }
         }
     }
-    let tree_files_set: HashSet<&Path> = tree_files
+    let tree_files_set: HashSet<String> = tree_files
         .iter()
-        .map(|(path, _, _)| path.as_path())
+        .filter_map(|(path, _, _)| crate::utils::index_path::key_from_path(path))
         .collect();
     for entry in index.tracked_entries(0) {
         if entry.flags.intent_to_add {
             continue;
         }
         let path = Path::new(&entry.name);
-        if !tree_files_set.contains(path) {
+        let key = crate::utils::index_path::normalize(&entry.name);
+        if !tree_files_set.contains(key.as_ref()) {
             if !budget.try_take() {
                 break;
             }
-            changes.new.push(path.to_path_buf());
+            changes
+                .new
+                .push(crate::utils::index_path::native_path(path));
         }
     }
 
@@ -1732,7 +1739,11 @@ fn changes_to_be_staged_split_force_with_index(
 ) -> Result<(Changes, Changes), StatusError> {
     let mut visible = Changes::default();
     let mut ignored = Changes::default();
-    let tracked_files = index.tracked_files();
+    let tracked_files: Vec<PathBuf> = index
+        .tracked_files()
+        .into_iter()
+        .map(|path| crate::utils::index_path::native_path(&path))
+        .collect();
     let tracked_fold = tracked_files_by_fold(&tracked_files, ignore_case);
     let conversion = crate::command::status_io_worker::ConversionScan::new(workdir, index)
         .map_err(|source| StatusError::FileHash {
@@ -1749,9 +1760,10 @@ fn changes_to_be_staged_split_force_with_index(
     for file in tracked_files.iter() {
         // §B.6.1: skip the keyed comparisons for an undecodable name rather
         // than failing the whole status (see `collect_tracked_worktree_changes`).
-        let Some(file_str) = file.to_str() else {
+        let Some(file_key) = crate::utils::index_path::key_from_path(file) else {
             continue;
         };
+        let file_str = file_key.as_str();
         let stage0_entry = index.get(file_str, 0);
         // Gitlinks have no working-tree blob to compare (see
         // `changes_to_be_staged_split_with_index`).
@@ -2139,7 +2151,11 @@ fn changes_to_be_staged_split_with_index_inner(
     // an extra raw capture, so clean paths cannot starve changed-path capture.
     // The fence's own byte budget is enforced by the row collector over the
     // retained changed state only.
-    let tracked_files = index.tracked_files();
+    let tracked_files: Vec<PathBuf> = index
+        .tracked_files()
+        .into_iter()
+        .map(|path| crate::utils::index_path::native_path(&path))
+        .collect();
     let tracked_fold = tracked_files_by_fold(&tracked_files, ignore_case);
     let conversion = crate::command::status_io_worker::ConversionScan::new(workdir, index)
         .map_err(|source| StatusError::FileHash {
@@ -2156,9 +2172,10 @@ fn changes_to_be_staged_split_with_index_inner(
     for file in tracked_files.iter() {
         // §B.6.1: skip the keyed comparisons for an undecodable name rather
         // than failing the whole status (see `collect_tracked_worktree_changes`).
-        let Some(file_str) = file.to_str() else {
+        let Some(file_key) = crate::utils::index_path::key_from_path(file) else {
             continue;
         };
+        let file_str = file_key.as_str();
         let stage0_entry = index.get(file_str, 0);
         // ADR-SW-04 item 1: a skip-worktree entry is a sparse-checkout path —
         // its worktree copy may legitimately be absent or stale, so neither

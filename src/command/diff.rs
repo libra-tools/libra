@@ -3371,7 +3371,8 @@ fn get_files_blobs_stat_only(
             if let Some(hash) = index_hash_if_worktree_stat_matches(p, index, index_file_mtime) {
                 return Ok((p.to_owned(), hash));
             }
-            if let Some(entry) = p.to_str().and_then(|name| index.get(name, 0))
+            if let Some(entry) =
+                crate::utils::index_path::key_from_path(p).and_then(|name| index.get(&name, 0))
                 && entry.flags.intent_to_add
             {
                 let absolute = util::workdir_to_absolute(p);
@@ -3397,7 +3398,8 @@ fn index_hash_if_worktree_stat_matches(
     index: &Index,
     index_file_mtime: Option<std::time::SystemTime>,
 ) -> Option<ObjectHash> {
-    let entry = index.get(path.to_str()?, 0)?;
+    let key = crate::utils::index_path::key_from_path(path)?;
+    let entry = index.get(&key, 0)?;
     let absolute = util::workdir_to_absolute(path);
     let metadata = std::fs::symlink_metadata(&absolute).ok()?;
     index_entry_matches_worktree_stat(entry, &metadata, index_file_mtime).then_some(entry.hash)

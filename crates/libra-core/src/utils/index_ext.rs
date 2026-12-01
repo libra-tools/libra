@@ -10,6 +10,8 @@
 
 use git_internal::internal::index::{Flags, Index, IndexEntry};
 
+use crate::utils::index_path;
+
 /// Which extended flags a replacement inherits from the entry it replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlagPreservation {
@@ -25,7 +27,9 @@ pub enum FlagPreservation {
 /// Replace the entry at the same `(path, stage)`, applying `policy` to the
 /// extended flags inherited from the entry being replaced.
 pub fn update_preserving(index: &mut Index, mut entry: IndexEntry, policy: FlagPreservation) {
-    if let Some(existing) = index.get(&entry.name, entry.flags.stage) {
+    index_path::canonicalize_entry(&mut entry);
+    let key = index_path::normalize(&entry.name);
+    if let Some(existing) = index.get(key.as_ref(), entry.flags.stage) {
         entry.flags.skip_worktree = existing.flags.skip_worktree;
         if policy == FlagPreservation::All {
             entry.flags.intent_to_add = existing.flags.intent_to_add;
@@ -43,9 +47,13 @@ pub fn update_preserving_flags(index: &mut Index, entry: IndexEntry) {
 /// (ADR-FM-04): the caller's worktree-derived mode is ignored — an existing
 /// entry keeps its recorded mode and a new path becomes a plain `100644`.
 pub fn update_preserving_file_mode(index: &mut Index, mut entry: IndexEntry, file_mode: bool) {
+    index_path::canonicalize_entry(&mut entry);
     if !file_mode {
         entry.mode = index
-            .get(&entry.name, entry.flags.stage)
+            .get(
+                index_path::normalize(&entry.name).as_ref(),
+                entry.flags.stage,
+            )
             .map(|existing| existing.mode)
             .unwrap_or(0o100644);
     }
@@ -61,9 +69,13 @@ pub fn update_preserving_file_mode_except_intent(
     mut entry: IndexEntry,
     file_mode: bool,
 ) {
+    index_path::canonicalize_entry(&mut entry);
     if !file_mode {
         entry.mode = index
-            .get(&entry.name, entry.flags.stage)
+            .get(
+                index_path::normalize(&entry.name).as_ref(),
+                entry.flags.stage,
+            )
             .map(|existing| existing.mode)
             .unwrap_or(0o100644);
     }
@@ -210,6 +222,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn canonicalizes_replacement_paths() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut index = Index::new();
+        let mut existing = entry("alpha/beta/file.txt", 0x11);
+        existing.flags.skip_worktree = true;
+        index.add(existing);
+        let fresh =
+            IndexEntry::new_from_blob(r"alpha\beta\file.txt".into(), entry("x", 0x22).hash, 0);
+        update_preserving_flags(&mut index, fresh);
+        assert!(index.get("alpha/beta/file.txt", 0).is_some());
+        assert!(index.get(r"alpha\beta\file.txt", 0).is_none());
+    }
     #[test]
     fn replacement_preserves_both_extended_flags() {
         let _guard = set_hash_kind_for_test(HashKind::Sha1);
