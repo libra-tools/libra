@@ -1,7 +1,7 @@
 //! Commit command that collects staged changes, builds tree and commit objects, validates messages (including GPG), and updates HEAD/refs.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{IsTerminal, Read, Write},
     path::PathBuf,
 };
@@ -829,12 +829,101 @@ impl From<CommitError> for CliError {
 // Structured output types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FilesChanged {
     pub total: usize,
     pub new: usize,
     pub modified: usize,
     pub deleted: usize,
+}
+
+type TreeFileMap = HashMap<PathBuf, (ObjectHash, u32)>;
+
+fn collect_tree_files(
+    tree_id: &ObjectHash,
+    prefix: &std::path::Path,
+    files: &mut TreeFileMap,
+) -> Result<(), CommitError> {
+    let tree = load_object::<Tree>(tree_id).map_err(|error| {
+        CommitError::TreeCreation(format!(
+            "cannot read tree {tree_id} while computing the commit summary: {error}"
+        ))
+    })?;
+    for item in tree.tree_items {
+        let path = prefix.join(&item.name);
+        let mode = match item.mode {
+            TreeItemMode::Tree => {
+                collect_tree_files(&item.id, &path, files)?;
+                continue;
+            }
+            TreeItemMode::Blob => 0o100644,
+            TreeItemMode::BlobExecutable => 0o100755,
+            TreeItemMode::Link => 0o120000,
+            TreeItemMode::Commit => 0o160000,
+        };
+        files.insert(path, (item.id, mode));
+    }
+    Ok(())
+}
+
+/// Count the final index delta against the first parent. The index is the
+/// exact snapshot used to build the commit tree, so the summary cannot drift
+/// from a separate status scan. Amending without staged content still reports
+/// the new commit's delta from its parent.
+fn files_changed_for_index(
+    base_commit: Option<&ObjectHash>,
+    index: &Index,
+) -> Result<FilesChanged, CommitError> {
+    let base_tree = base_commit
+        .map(|commit_id| {
+            load_object::<Commit>(commit_id)
+                .map(|commit| commit.tree_id)
+                .map_err(|error| CommitError::ParentCommitLoad {
+                    commit_id: commit_id.to_string(),
+                    detail: error.to_string(),
+                })
+        })
+        .transpose()?;
+
+    let mut old_files = TreeFileMap::new();
+    if let Some(base_tree) = base_tree.as_ref() {
+        collect_tree_files(base_tree, std::path::Path::new(""), &mut old_files)?;
+    }
+
+    let mut files_changed = FilesChanged {
+        total: 0,
+        new: 0,
+        modified: 0,
+        deleted: 0,
+    };
+    for entry in index.tracked_entries(0) {
+        if entry.flags.intent_to_add {
+            continue;
+        }
+        let path = PathBuf::from(&entry.name);
+        let mode = match entry.mode & 0o170000 {
+            0o100000 if entry.mode & 0o111 != 0 => 0o100755,
+            0o100000 => 0o100644,
+            0o120000 => 0o120000,
+            0o160000 => 0o160000,
+            mode => {
+                return Err(CommitError::TreeCreation(format!(
+                    "unsupported mode {mode:o} for {} while computing the commit summary",
+                    entry.name
+                )));
+            }
+        };
+        match old_files.remove(&path) {
+            None => files_changed.new += 1,
+            Some(old_entry) if old_entry != (entry.hash, mode) => {
+                files_changed.modified += 1;
+            }
+            Some(_) => {}
+        }
+    }
+    files_changed.deleted = old_files.len();
+    files_changed.total = files_changed.new + files_changed.modified + files_changed.deleted;
+    Ok(files_changed)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1620,17 +1709,11 @@ async fn run_commit_with_index(
                 .map_err(CommitError::LockPolicy)?;
         }
 
-        Ok::<_, CommitError>((
-            index,
-            storage,
-            staged_changes,
-            status_section,
-            porcelain_text,
-        ))
+        Ok::<_, CommitError>((index, storage, status_section, porcelain_text))
     }
     .await;
 
-    let (index, storage, staged_changes, status_section, mut porcelain_text) = prepared?;
+    let (index, storage, status_section, mut porcelain_text) = prepared?;
 
     // INVARIANT: hooks and message validation must run before creating the
     // commit object or updating HEAD; once those writes happen, hook failure can
@@ -1823,6 +1906,7 @@ async fn run_commit_with_index(
             acquire_bridge_commit_publish_lock().await?
         };
         let tree = create_tree_with_persistence(&index, &storage, "".into(), !dry_run).await?;
+        let files_changed = files_changed_for_index(grandpa_commit_id.first(), &index)?;
         let mut committer = committer;
         refresh_noop_amend_committer_timestamp(
             &parent_commit,
@@ -1845,7 +1929,7 @@ async fn run_commit_with_index(
                 build_commit_output(
                     &commit,
                     &commit_message,
-                    &staged_changes,
+                    &files_changed,
                     true,
                     is_signoff,
                     if is_conventional && !skip_conventional_check {
@@ -1984,7 +2068,7 @@ async fn run_commit_with_index(
             build_commit_output(
                 &commit,
                 &commit_message,
-                &staged_changes,
+                &files_changed,
                 is_amend,
                 is_signoff,
                 conventional_result,
@@ -2039,6 +2123,7 @@ async fn run_commit_with_index(
         acquire_bridge_commit_publish_lock().await?
     };
     let tree = create_tree_with_persistence(&index, &storage, "".into(), !dry_run).await?;
+    let files_changed = files_changed_for_index(parents_commit_ids.first(), &index)?;
 
     if dry_run {
         let commit = Commit::new(
@@ -2051,7 +2136,7 @@ async fn run_commit_with_index(
         let mut preview = build_commit_output(
             &commit,
             &commit_message,
-            &staged_changes,
+            &files_changed,
             false,
             is_signoff,
             if is_conventional && !skip_conventional_check {
@@ -2180,7 +2265,7 @@ async fn run_commit_with_index(
         build_commit_output(
             &commit,
             &commit_message,
-            &staged_changes,
+            &files_changed,
             is_amend,
             is_signoff,
             conventional_result,
@@ -3294,7 +3379,7 @@ fn parse_signature_offset(timezone: &str) -> Option<chrono::FixedOffset> {
 async fn build_commit_output(
     commit: &Commit,
     user_message: &str,
-    staged_changes: &status::Changes,
+    files_changed: &FilesChanged,
     amend: bool,
     signoff: bool,
     conventional: Option<bool>,
@@ -3319,14 +3404,7 @@ async fn build_commit_output(
         subject,
         root_commit: commit.parent_commit_ids.is_empty(),
         amend,
-        files_changed: FilesChanged {
-            total: staged_changes.new.len()
-                + staged_changes.modified.len()
-                + staged_changes.deleted.len(),
-            new: staged_changes.new.len(),
-            modified: staged_changes.modified.len(),
-            deleted: staged_changes.deleted.len(),
-        },
+        files_changed: files_changed.clone(),
         signoff,
         conventional,
         signed,
