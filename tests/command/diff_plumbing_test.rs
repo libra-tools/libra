@@ -1764,6 +1764,84 @@ fn dtr03_machine_stat_matches_baseline_snapshot() {
 }
 
 #[test]
+fn dtr03_stat_patch_output_file_exact_bytes() {
+    let (repo, c1, c2) = repo_with_two_commits();
+    let p = repo.path();
+
+    // Single-commit form: commit id + diffstat + blank line + patch written to file.
+    {
+        let out_file = p.join("dtr03-single.out");
+        let out_path = out_file.to_str().expect("utf8 output path");
+        let out = run_libra_command(&["diff-tree", "--stat", "-p", "--output", out_path, &c2], p);
+        assert_cli_success(&out, "diff-tree --stat -p --output <file> <commit>");
+        assert!(out.stdout.is_empty(), "stdout must be empty with --output");
+        assert!(
+            out.stderr.is_empty(),
+            "stderr must be empty: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let expected = format!(
+            "{c2}\n{}\n{}",
+            dtr03_expected_stat(),
+            dtr03_expected_patch()
+        );
+        let written = fs::read(&out_file).expect("read --output file");
+        assert_eq!(written, expected.as_bytes());
+    }
+
+    // Two-tree form: diffstat + blank line + patch written to file (no commit id).
+    {
+        let out_file = p.join("dtr03-two-tree.out");
+        let out_path = out_file.to_str().expect("utf8 output path");
+        let out = run_libra_command(
+            &["diff-tree", "--stat", "-p", "--output", out_path, &c1, &c2],
+            p,
+        );
+        assert_cli_success(&out, "diff-tree --stat -p --output <file> <c1> <c2>");
+        assert!(out.stdout.is_empty(), "stdout must be empty with --output");
+        assert!(
+            out.stderr.is_empty(),
+            "stderr must be empty: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let expected = format!("{}\n{}", dtr03_expected_stat(), dtr03_expected_patch());
+        let written = fs::read(&out_file).expect("read --output file");
+        assert_eq!(written, expected.as_bytes());
+    }
+
+    // Cited `--no-commit-id --stat -p --output <file> <commit>` form.
+    {
+        let out_file = p.join("dtr03-no-cid.out");
+        let out_path = out_file.to_str().expect("utf8 output path");
+        let out = run_libra_command(
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--stat",
+                "-p",
+                "--output",
+                out_path,
+                &c2,
+            ],
+            p,
+        );
+        assert_cli_success(
+            &out,
+            "diff-tree --no-commit-id --stat -p --output <file> <commit>",
+        );
+        assert!(out.stdout.is_empty(), "stdout must be empty with --output");
+        assert!(
+            out.stderr.is_empty(),
+            "stderr must be empty: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let expected = format!("{}\n{}", dtr03_expected_stat(), dtr03_expected_patch());
+        let written = fs::read(&out_file).expect("read --output file");
+        assert_eq!(written, expected.as_bytes());
+    }
+}
+
+#[test]
 fn diff_tree_find_renames() {
     use std::process::Command;
 
@@ -4168,33 +4246,33 @@ index {b1_short}..{b2_short} 100644\n\
 
 fn dtr02_expected_structured_value(c1: &str, c2: &str) -> serde_json::Value {
     serde_json::json!({
-        "ok": true,
         "command": "diff",
-        "exit_code": 0,
         "data": {
-            "old_ref": c1,
-            "new_ref": c2,
             "files": [
                 {
-                    "path": "tracked.txt",
-                    "status": "modified",
-                    "insertions": 1,
                     "deletions": 1,
                     "hunks": [
                         {
-                            "old_start": 1,
-                            "old_lines": 1,
-                            "new_start": 1,
+                            "lines": ["-tracked", "+second-content"],
                             "new_lines": 1,
-                            "lines": ["-tracked", "+second-content"]
+                            "new_start": 1,
+                            "old_lines": 1,
+                            "old_start": 1
                         }
-                    ]
+                    ],
+                    "insertions": 1,
+                    "path": "tracked.txt",
+                    "status": "modified"
                 }
             ],
-            "total_insertions": 1,
+            "files_changed": 1,
+            "new_ref": c2,
+            "old_ref": c1,
             "total_deletions": 1,
-            "files_changed": 1
-        }
+            "total_insertions": 1
+        },
+        "exit_code": 0,
+        "ok": true
     })
 }
 

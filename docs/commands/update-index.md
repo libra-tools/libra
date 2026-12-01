@@ -49,9 +49,15 @@ missing one is dropped.
   match the exact hash hex length with no trailing characters, and legacy
   `<object>`/`<path>` operands starting with `-` are rejected (use the comma
   form instead). The object **need not exist yet** (matching Git), so you can
-  build an index from hashes computed with `hash-object`. `<mode>` is an octal
-  file mode: `100644` (file), `100755` (executable), `120000` (symlink),
-  `160000` (gitlink). The path is an index key — empty, absolute, drive-letter,
+  build an index from hashes computed with `hash-object`. `<mode>` is normalized
+  following Git's `create_ce_mode` rules: symlink type bits (`0120000`) normalize
+  to `120000`, gitlink type bits (`0160000`) normalize to `160000`, and any other
+  non-directory mode normalizes to `100755` when the owner execute bit (`0100`)
+  is set or `100644` otherwise (e.g. `0644`, `644`, `0`, `100600` -> `100644`;
+  `777` -> `100755`). Intentional difference from Git: directory type bits
+  (`040000`, such as `040000` or `040755`) are rejected with `LBR-CLI-002`
+  (exit 128) because Libra does not register directory entries via `--cacheinfo`.
+  The path is an index key — empty, absolute, drive-letter,
   and `..` traversal paths are rejected. All-zero (null) object ids in any stage
   (0–3) are refused before the index is saved (`fatal: Unable to write new index
   file: cache entry has null sha1: <path>, …`, `LBR-CLI-003`, exit 128), leaving

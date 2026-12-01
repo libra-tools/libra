@@ -87,19 +87,20 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `--keep-subject` | `-k` | 逐字保留 commit subject，不添加 `[PATCH]` 前缀或 `n/m` 计数；与显式 `-n`、非空 `--rfc`、`--subject-prefix`（含空前缀）互斥；配置的 `format.subjectPrefix` 不冲突 | false |
 | `--suffix <SFX>` | | 生成 patch 的文件名后缀（例如 `.txt`）；`--numbered-files` 下忽略 | `.patch` |
 | `--zero-commit` | | 在每个 patch 的 `From <hash>` envelope line 中使用全零 hash | false |
-| `--signature <SIGNATURE>` | | 放在每个 patch 和 cover letter 的 `-- ` 行之后的文本；覆盖 `format.signature` | `libra <version>` |
-| `--no-signature` | | 完全省略 `-- `/signature footer；覆盖 `format.signature` | false |
-| `--signature-file <FILE>` | | 从文件原样读取 signature footer 文本（保留首尾空行，与 `--signature` 互斥，覆盖 `format.signature`） | |
-| `format.signature`（配置） | | 未传命令行签名选项时的默认签名文本；空字符串（`""`）禁用签名页脚。命令行 `--signature`、`--signature-file` 与 `--no-signature` 覆盖配置 | `libra <version>` |
+| `--signature <SIGNATURE>` | | 放在每个 patch 和 cover letter 的 `-- ` 行之后的文本；覆盖 `format.signature` 与 `format.signatureFile`；空值（`""`）省略签名块 | `libra <version>` |
+| `--no-signature` | | 完全省略 `-- `/signature footer；覆盖 `format.signature` 与 `format.signatureFile` | false |
+| `--signature-file <FILE>` | | 从普通文件原样读取 signature footer 文本（保留首尾空行，与 `--signature` 互斥，覆盖 `format.signature` 与 `format.signatureFile`） | |
+| `format.signature`（配置） | | 未传命令行签名选项时的默认签名文本；空字符串（`""`）禁用签名页脚；优先级高于 `format.signatureFile`。命令行 `--signature`、`--signature-file` 与 `--no-signature` 覆盖配置 | `libra <version>` |
+| `format.signatureFile`（配置） | | 未传命令行签名选项且未配置 `format.signature` 时，从该普通文件原样读取默认签名文本（不做 `~` 路径展开） | |
 | `--encode-email-headers` / `--no-encode-email-headers` | | 对包含非 ASCII 字符的 `From`/`Subject` header 值做 RFC 2047 Q-encode | off |
 | `--numbered-files` | | 用裸序号命名输出文件（不应用 suffix） | false |
 
 ## 配置
 
 未给对应 CLI option 时，`format.subjectPrefix`、`format.signOff`、
-`format.outputDirectory`、`format.suffix`、`format.signature`、`format.notes` 按严格的 local →
+`format.outputDirectory`、`format.suffix`、`format.signature`、`format.signatureFile`、`format.notes` 按严格的 local →
 global → system 级联读取。CLI 值优先（包括 `--no-signoff`、`--no-signature`、`--signature`、`--signature-file` 与 `--no-notes`）；
-`--stdout` 与 `--output` 不读取 `format.outputDirectory`。`format.signature=""` 会禁用签名页脚。`format.notes` 按级联
+`--stdout` 与 `--output` 不读取 `format.outputDirectory`。`format.signature=""` 与 `--signature=""` 会禁用签名页脚，`format.signature` 优先于 `format.signatureFile`。多行提交消息首段（首个空行前的全部非空行）会以单空格拼接作为 `Subject:` 与封面信提交列表（默认 shortlog、`modern`、`%s`），补丁正文从首个空行后开始，而补丁文件名 slug（`%f`）仍只取首行。`format.notes` 按级联
 顺序逐项求值：真值布尔启用默认 notes ref，假值或空串清空此前累积的 refs，其余
 值按出现顺序追加对应 notes ref。无效 Git boolean 或配置读取失败会明确报错，不会
 静默回退。

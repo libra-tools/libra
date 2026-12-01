@@ -13,10 +13,11 @@
 ## 范围与边界
 
 - **SC-01 交付：** enum 外精确识别、稳定错误码 `LBR-UNSUPPORTED-001`、D10 / 不物化主消息、默认 128 / fine 8 退出码、JSON/machine 最终退出码一致、仓库内外零写入、未知/已移除/非顶层命令回归（`tests/compat/matrix_alignment.rs` 中 `sc01_a01`..`sc01_a28` 共 28 门）。
+- **SC-05 交付：** 在 `DECLINED_TOP_LEVEL_COMMANDS` 的 `sparse-checkout` 条目上添加最多两条有限替代提示：第一条给出 `libra sparse-view set 'src/**' 'docs/**'`（明确保存视图配置、仅过滤展示、不物化工作树并指向 `docs/commands/sparse-checkout.md`），第二条给出 `libra update-index --skip-worktree <tracked-path>` 与 `libra add --sparse <tracked-path>`（明确仅限已跟踪 index 条目，未跟踪路径报错）；覆盖 `tests/compat/matrix_alignment.rs` 中 `sc05_a01`..`sc05_a06` 共 6 门。
 - **延后项：** 工作树物化与 `core.sparseCheckout`（DEFER-SC-01）、`clone --sparse`（DEFER-SC-02）、`mv`/`rm --sparse` 稀疏诊断（DEFER-SC-03）、未来若注册可见 variant 时的 EXAMPLES 三守卫（DEFER-SC-04）。
 
 ## 验收命令
 
 ```bash
-source .env.test && cargo nextest run --test compat_matrix_alignment --no-tests=fail -E 'test(/^sc01_a/)'
+source .env.test && cargo nextest run --test compat_matrix_alignment --no-tests=fail -E 'test(/^sc01_a/) or test(/^sc05_a/)'
 ```

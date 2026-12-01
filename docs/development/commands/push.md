@@ -81,6 +81,8 @@ discovery connectivity failures and transport configuration errors retain
 
 ## Receive-pack status reports
 
+When Libra acts as the hidden stdio server (`libra receive-pack` with `--namespace` / `GIT_NAMESPACE`, `I1048-06`), receive-pack applies namespace ref updates through report-status with single-ref CAS on SQLite `namespace_reference` (and default-namespace refs on SQLite/Redb) while advertising and reporting unprefixed client refnames.
+
 An unexpected receive-pack status line returns `LBR-NET-002` (exit 128), with
 `pkt-line protocol error: unexpected receive-pack status line`. The diagnostic
 does not echo that status line. Every report must reach an explicit `0000`

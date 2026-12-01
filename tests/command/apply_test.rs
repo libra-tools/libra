@@ -1248,3 +1248,247 @@ fn ap01_leading_parent_message() {
         "AC7 expected `unable to normalize directory` in stderr, got: {stderr}"
     );
 }
+
+// =========================================================================
+// AP-02: traditional `---`/`+++` old/new target selection & `/dev/null`
+// =========================================================================
+
+/// AP-02 AC1: when stripped shorter `old` is a prefix of stripped `new`,
+/// traditional unified diff selects `old`.
+#[test]
+fn ap02_traditional_prefix_prefers_old() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("foo"), "hello\n").expect("write foo");
+    let patch_path = p.join("prefix.patch");
+    std::fs::write(
+        &patch_path,
+        concat!(
+            "--- a/foo\n",
+            "+++ b/foo.new\n",
+            "@@ -1 +1,2 @@\n",
+            " hello\n",
+            "+world\n",
+        ),
+    )
+    .expect("write patch");
+
+    let out = run_libra_command(&["apply", patch_path.to_str().expect("utf8 path")], p);
+    assert_cli_success(&out, "AC1 apply traditional prefix patch");
+    assert_eq!(
+        std::fs::read_to_string(p.join("foo")).expect("read foo"),
+        "hello\nworld\n",
+        "AC1 must patch `foo` (the shorter old prefix)"
+    );
+    assert!(!p.join("foo.new").exists(), "AC1 must not create `foo.new`");
+}
+
+/// AP-02 AC2: when neither stripped name makes `old` a shorter prefix of `new`,
+/// traditional unified diff selects the resolved `new` path.
+#[test]
+fn ap02_traditional_non_prefix_uses_new() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("new.txt"), "hello\n").expect("write new.txt");
+    let patch_path = p.join("non-prefix.patch");
+    std::fs::write(
+        &patch_path,
+        concat!(
+            "--- a/old.txt\n",
+            "+++ b/new.txt\n",
+            "@@ -1 +1,2 @@\n",
+            " hello\n",
+            "+world\n",
+        ),
+    )
+    .expect("write patch");
+
+    let out = run_libra_command(&["apply", patch_path.to_str().expect("utf8 path")], p);
+    assert_cli_success(&out, "AC2 apply traditional non-prefix patch");
+    assert_eq!(
+        std::fs::read_to_string(p.join("new.txt")).expect("read new.txt"),
+        "hello\nworld\n",
+        "AC2 must patch `new.txt`"
+    );
+    assert!(
+        !p.join("old.txt").exists(),
+        "AC2 must not touch or create `old.txt`"
+    );
+}
+
+/// AP-02 AC3: when `new` lacks enough path components to strip under `-p<n>`
+/// while `old` strips cleanly, fall back to `old`.
+#[test]
+fn ap02_traditional_fallback_old_on_short_new() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::create_dir_all(p.join("sub")).expect("create sub/");
+    std::fs::write(p.join("sub/file.txt"), "hello\n").expect("write sub/file.txt");
+    let patch_path = p.join("short-new.patch");
+    std::fs::write(
+        &patch_path,
+        concat!(
+            "--- a/sub/file.txt\n",
+            "+++ file.txt\n",
+            "@@ -1 +1,2 @@\n",
+            " hello\n",
+            "+world\n",
+        ),
+    )
+    .expect("write patch");
+
+    let out = run_libra_command(
+        &["apply", "-p1", patch_path.to_str().expect("utf8 path")],
+        p,
+    );
+    assert_cli_success(&out, "AC3 apply traditional fallback to old");
+    assert_eq!(
+        std::fs::read_to_string(p.join("sub/file.txt")).expect("read sub/file.txt"),
+        "hello\nworld\n",
+        "AC3 must fall back to stripped old path `sub/file.txt`"
+    );
+}
+
+/// AP-02 AC4: traditional `--- /dev/null` creates the target file and
+/// `+++ /dev/null` deletes the target file.
+#[test]
+fn ap02_traditional_dev_null_create_delete() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("obsolete.txt"), "bye\n").expect("write obsolete.txt");
+
+    let create_patch = p.join("create.patch");
+    std::fs::write(
+        &create_patch,
+        concat!(
+            "--- /dev/null\n",
+            "+++ b/created.txt\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+line1\n",
+            "+line2\n",
+        ),
+    )
+    .expect("write create patch");
+
+    let delete_patch = p.join("delete.patch");
+    std::fs::write(
+        &delete_patch,
+        concat!(
+            "--- a/obsolete.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-bye\n",
+        ),
+    )
+    .expect("write delete patch");
+
+    let out_create = run_libra_command(&["apply", create_patch.to_str().expect("utf8 create")], p);
+    assert_cli_success(&out_create, "AC4 traditional --- /dev/null create");
+    assert_eq!(
+        std::fs::read_to_string(p.join("created.txt")).expect("read created.txt"),
+        "line1\nline2\n"
+    );
+
+    let out_delete = run_libra_command(&["apply", delete_patch.to_str().expect("utf8 delete")], p);
+    assert_cli_success(&out_delete, "AC4 traditional +++ /dev/null delete");
+    assert!(
+        !p.join("obsolete.txt").exists(),
+        "AC4 +++ /dev/null must remove obsolete.txt"
+    );
+}
+
+/// AP-02 AC5: `--stat` and `--check` select the traditional target strictly by
+/// syntax without probing the worktree to guess between `old` and `new`.
+#[test]
+fn ap02_traditional_no_worktree_probe() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    // Only `foo.new` exists on disk; `foo` does NOT exist. Syntax still
+    // selects `foo` because `foo` is a shorter prefix of `foo.new`.
+    std::fs::write(p.join("foo.new"), "hello\n").expect("write foo.new");
+    let patch_path = p.join("probe.patch");
+    std::fs::write(
+        &patch_path,
+        concat!(
+            "--- a/foo\n",
+            "+++ b/foo.new\n",
+            "@@ -1 +1,2 @@\n",
+            " hello\n",
+            "+world\n",
+        ),
+    )
+    .expect("write probe.patch");
+    let patch_arg = patch_path.to_str().expect("utf8 patch path");
+
+    let stat_out = run_libra_command(&["apply", "--stat", patch_arg], p);
+    assert_cli_success(&stat_out, "AC5 --stat");
+    let stat_stdout = String::from_utf8_lossy(&stat_out.stdout);
+    assert!(
+        stat_stdout.contains(" foo ") && !stat_stdout.contains("foo.new"),
+        "AC5 --stat must report syntax-selected `foo`, not worktree `foo.new`: {stat_stdout}"
+    );
+
+    let check_out = run_libra_command(&["apply", "--check", patch_arg], p);
+    assert!(
+        !check_out.status.success(),
+        "AC5 --check must fail because `foo` is missing rather than probing `foo.new`"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("foo.new")).expect("read foo.new"),
+        "hello\n",
+        "AC5 --check must not modify worktree"
+    );
+}
+
+/// AP-02 AC6: selected traditional targets containing `../` or `.libra/` are
+/// still rejected with zero worktree writes.
+#[test]
+fn ap02_traditional_escape_rejected() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+
+    // Parent-traversal escape via prefix-selected old path (`../evil` prefix of `../evil.new`).
+    let traversal_patch = p.join("escape-parent.patch");
+    std::fs::write(
+        &traversal_patch,
+        concat!(
+            "--- a/../evil\n",
+            "+++ b/../evil.new\n",
+            "@@ -0,0 +1 @@\n",
+            "+bad\n",
+        ),
+    )
+    .expect("write traversal patch");
+    let out_parent = run_libra_command(&["apply", traversal_patch.to_str().expect("utf8 path")], p);
+    assert!(
+        !out_parent.status.success(),
+        "AC6 `../` traditional target must be rejected"
+    );
+    assert!(
+        !p.parent().expect("parent").join("evil").exists(),
+        "AC6 must write zero files outside worktree"
+    );
+
+    // Internal `.libra/` metadata target via `--- /dev/null` creation.
+    let internal_patch = p.join("escape-libra.patch");
+    std::fs::write(
+        &internal_patch,
+        concat!(
+            "--- /dev/null\n",
+            "+++ b/.libra/pwned\n",
+            "@@ -0,0 +1 @@\n",
+            "+bad\n",
+        ),
+    )
+    .expect("write internal patch");
+    let out_internal =
+        run_libra_command(&["apply", internal_patch.to_str().expect("utf8 path")], p);
+    assert!(
+        !out_internal.status.success(),
+        "AC6 `.libra/` traditional target must be rejected"
+    );
+    assert!(
+        !p.join(".libra/pwned").exists(),
+        "AC6 must write zero files into `.libra/`"
+    );
+}

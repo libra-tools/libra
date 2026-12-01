@@ -5322,3 +5322,297 @@ fn inter_hunk_context_with_ignore_blank_lines() {
         );
     }
 }
+
+/// DIFF-10 (V1 / AC1–AC6): `libra diff --indent-heuristic` shifts ambiguous
+/// hunk boundaries via indentation scoring, honors last-wins against
+/// `--no-indent-heuristic`, keeps default off, and composes with `--patience`.
+#[test]
+fn indent_heuristic_flag_and_last_wins() {
+    let old_spaces = "1\n2\na\n  b\n  c\n  d\n3\n4\n";
+    let new_spaces = "1\n2\na\n  b\n  c\na\n  b\n  c\n  d\n3\n4\n";
+
+    // Subcase P: Myers matches the repeated `{ / int i = 0; / return; / }`
+    // lines across functions while Patience anchors on unique `void keep_me`.
+    let p1_alt = "\
+#include <stdio.h>
+
+void keep_me(void)
+{
+    int i = 0;
+    a();
+    return;
+}
+
+void drop_me(void)
+{
+    int i = 0;
+    b();
+    return;
+}
+";
+    let p2_alt = "\
+#include <stdio.h>
+
+void added(void)
+{
+    int i = 0;
+    x();
+    return;
+}
+
+void keep_me(void)
+{
+    int i = 0;
+    y();
+    return;
+}
+";
+
+    let (libra_repo, git_repo) = diff09_init_pair(&[("spaces.txt", old_spaces)]);
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    let rev_libra = |rev: &str| -> String {
+        let out = run_libra_command(&["rev-parse", rev], lp);
+        assert_cli_success(&out, "libra rev-parse");
+        String::from_utf8(out.stdout)
+            .expect("utf8 rev")
+            .trim()
+            .to_string()
+    };
+    let rev_git = |rev: &str| -> String {
+        let out = diff08_git(gp, &["rev-parse", rev]);
+        String::from_utf8(out.stdout)
+            .expect("utf8 git rev")
+            .trim()
+            .to_string()
+    };
+
+    let l_old = rev_libra("HEAD");
+    let g_old = rev_git("HEAD");
+
+    fs::write(lp.join("spaces.txt"), new_spaces).expect("write libra spaces.txt");
+    fs::write(gp.join("spaces.txt"), new_spaces).expect("write git spaces.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "spaces.txt"], lp),
+        "libra add new",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "new", "--no-verify"], lp),
+        "libra commit new",
+    );
+    diff08_git(gp, &["add", "spaces.txt"]);
+    diff08_git(gp, &["commit", "-q", "-m", "new"]);
+    let l_new = rev_libra("HEAD");
+    let g_new = rev_git("HEAD");
+
+    fs::write(lp.join("alt.c"), p1_alt).expect("write libra p1 alt.c");
+    fs::write(gp.join("alt.c"), p1_alt).expect("write git p1 alt.c");
+    assert_cli_success(&run_libra_command(&["add", "alt.c"], lp), "libra add p1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "p1", "--no-verify"], lp),
+        "libra commit p1",
+    );
+    diff08_git(gp, &["add", "alt.c"]);
+    diff08_git(gp, &["commit", "-q", "-m", "p1"]);
+    let l_p1 = rev_libra("HEAD");
+    let g_p1 = rev_git("HEAD");
+
+    fs::write(lp.join("alt.c"), p2_alt).expect("write libra p2 alt.c");
+    fs::write(gp.join("alt.c"), p2_alt).expect("write git p2 alt.c");
+    assert_cli_success(&run_libra_command(&["add", "alt.c"], lp), "libra add p2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "p2", "--no-verify"], lp),
+        "libra commit p2",
+    );
+    diff08_git(gp, &["add", "alt.c"]);
+    diff08_git(gp, &["commit", "-q", "-m", "p2"]);
+    let l_p2 = rev_libra("HEAD");
+    let g_p2 = rev_git("HEAD");
+
+    let g_indent = diff08_git(
+        gp,
+        &[
+            "diff",
+            "--indent-heuristic",
+            &g_old,
+            &g_new,
+            "--",
+            "spaces.txt",
+        ],
+    );
+    let g_no_indent = diff08_git(
+        gp,
+        &[
+            "diff",
+            "--no-indent-heuristic",
+            &g_old,
+            &g_new,
+            "--",
+            "spaces.txt",
+        ],
+    );
+    assert_ne!(
+        g_indent.stdout, g_no_indent.stdout,
+        "fixture control: Git --indent-heuristic must differ from --no-indent-heuristic on spaces.txt"
+    );
+
+    // AC1: `libra diff --indent-heuristic old new -- spaces.txt`
+    {
+        let l_out = run_libra_command(
+            &[
+                "diff",
+                "--indent-heuristic",
+                &l_old,
+                &l_new,
+                "--",
+                "spaces.txt",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_out, "AC1 --indent-heuristic");
+        assert!(l_out.stderr.is_empty(), "AC1 stderr must be empty");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_indent.stdout),
+            "AC1 must match Git --indent-heuristic verbatim"
+        );
+    }
+
+    // AC2: `--no-indent-heuristic --indent-heuristic` (last-wins -> enabled)
+    {
+        let l_out = run_libra_command(
+            &[
+                "diff",
+                "--no-indent-heuristic",
+                "--indent-heuristic",
+                &l_old,
+                &l_new,
+                "--",
+                "spaces.txt",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_out, "AC2 last-wins enable");
+        assert!(l_out.stderr.is_empty(), "AC2 stderr must be empty");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_indent.stdout),
+            "AC2 last-wins --indent-heuristic must match Git"
+        );
+    }
+
+    // AC3: `--indent-heuristic --no-indent-heuristic` (last-wins -> disabled)
+    {
+        let l_out = run_libra_command(
+            &[
+                "diff",
+                "--indent-heuristic",
+                "--no-indent-heuristic",
+                &l_old,
+                &l_new,
+                "--",
+                "spaces.txt",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_out, "AC3 last-wins disable");
+        assert!(l_out.stderr.is_empty(), "AC3 stderr must be empty");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_no_indent.stdout),
+            "AC3 last-wins --no-indent-heuristic must match Git"
+        );
+    }
+
+    // AC4: default (neither flag) matches Git `--no-indent-heuristic`
+    {
+        let l_out = run_libra_command(&["diff", &l_old, &l_new, "--", "spaces.txt"], lp);
+        assert_cli_success(&l_out, "AC4 default");
+        assert!(l_out.stderr.is_empty(), "AC4 stderr must be empty");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_no_indent.stdout),
+            "AC4 default diff must match Git --no-indent-heuristic"
+        );
+    }
+
+    // AC5: `--indent-heuristic --patience old new -- spaces.txt`
+    {
+        let g_out = diff08_git(
+            gp,
+            &[
+                "diff",
+                "--indent-heuristic",
+                "--patience",
+                &g_old,
+                &g_new,
+                "--",
+                "spaces.txt",
+            ],
+        );
+        let l_out = run_libra_command(
+            &[
+                "diff",
+                "--indent-heuristic",
+                "--patience",
+                &l_old,
+                &l_new,
+                "--",
+                "spaces.txt",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_out, "AC5 --indent-heuristic --patience spaces.txt");
+        assert!(l_out.stderr.is_empty(), "AC5 stderr must be empty");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_out.stdout),
+            "AC5 must match Git verbatim"
+        );
+    }
+
+    // AC6: `--indent-heuristic --patience p1 p2 -- alt.c` (subcase P where
+    // patience differs from default Myers under --indent-heuristic).
+    {
+        let g_myers = diff08_git(
+            gp,
+            &["diff", "--indent-heuristic", &g_p1, &g_p2, "--", "alt.c"],
+        );
+        let g_pat = diff08_git(
+            gp,
+            &[
+                "diff",
+                "--indent-heuristic",
+                "--patience",
+                &g_p1,
+                &g_p2,
+                "--",
+                "alt.c",
+            ],
+        );
+        assert_ne!(
+            g_pat.stdout, g_myers.stdout,
+            "AC6 fixture control: Git --indent-heuristic --patience must differ from Myers on alt.c"
+        );
+        let l_out = run_libra_command(
+            &[
+                "diff",
+                "--indent-heuristic",
+                "--patience",
+                &l_p1,
+                &l_p2,
+                "--",
+                "alt.c",
+            ],
+            lp,
+        );
+        assert_cli_success(&l_out, "AC6 --indent-heuristic --patience alt.c");
+        assert!(l_out.stderr.is_empty(), "AC6 stderr must be empty");
+        assert_eq!(
+            String::from_utf8_lossy(&l_out.stdout),
+            String::from_utf8_lossy(&g_pat.stdout),
+            "AC6 must match Git --indent-heuristic --patience verbatim"
+        );
+    }
+}

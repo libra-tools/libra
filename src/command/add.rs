@@ -230,6 +230,10 @@ pub enum AddError {
     /// `Index::refresh` could not stat a tracked file in `--refresh` mode.
     #[error("failed to refresh '{path}': {source}")]
     RefreshFailed { path: PathBuf, source: GitError },
+    /// Stat/read I/O error while refreshing unchanged tracked entries; the
+    /// on-disk index is left unchanged (`issues/660` I660-26).
+    #[error("failed to refresh '{path}': {detail}; index is not updated")]
+    RefreshIo { path: String, detail: String },
     /// Building an [`IndexEntry`] from a worktree file failed (typically an
     /// `lstat`/`open` error).
     #[error("failed to create index entry for '{path}': {source}")]
@@ -298,7 +302,7 @@ impl From<AddError> for CliError {
             AddError::IndexSave { .. } => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
             }
-            AddError::RefreshFailed { .. } => {
+            AddError::RefreshFailed { .. } | AddError::RefreshIo { .. } => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
             AddError::CreateIndexEntry { .. } => {
@@ -2013,28 +2017,30 @@ async fn run_add_with_invocation(
         // still matches (the racy entries refresh exists to clear). The
         // content-based status diff would miss exactly those, so the
         // candidates are the tracked-file set itself.
-        let tracked_files: Vec<PathBuf> = index
-            .tracked_files()
-            .iter()
-            .filter_map(|path| path.to_str().map(PathBuf::from))
-            .collect();
-        let tracked_modified = crate::command::refresh::filter_refresh_candidates(
-            &tracked_files,
-            &validated.pathspecs,
-        );
         if args.dry_run {
+            let tracked_files: Vec<PathBuf> = index
+                .tracked_files()
+                .iter()
+                .filter_map(|path| path.to_str().map(PathBuf::from))
+                .collect();
+            let tracked_modified = crate::command::refresh::filter_refresh_candidates(
+                &tracked_files,
+                &validated.pathspecs,
+            );
             add_output.refreshed = tracked_modified
                 .iter()
                 .map(|f| f.display().to_string())
                 .collect();
         } else {
-            let report = crate::command::refresh::refresh_candidates(
+            let outcome = refresh_unchanged_tracked_beneath_filtered(
                 &mut index,
-                &tracked_modified,
+                &validated.pathspecs,
+                &[],
                 &workdir,
-                &crate::command::refresh::RefreshOptions::for_add_refresh(file_mode),
-            );
-            add_output.refreshed = report
+                file_mode,
+                index_file_mtime,
+            )?;
+            add_output.refreshed = outcome
                 .refreshed
                 .iter()
                 .map(|f| f.display().to_string())
@@ -2364,14 +2370,14 @@ async fn run_add_with_invocation(
     // uncertainty into trust. Runs before `--chmod`, which deliberately
     // zeroes the stat of the entries it flips. The index is saved below
     // unconditionally, so the outcome is not needed here.
-    crate::command::refresh::refresh_unchanged_tracked(
+    refresh_unchanged_tracked_beneath_filtered(
         &mut index,
-        Some(&validated.pathspecs),
+        &validated.pathspecs,
         &files,
         &workdir,
         file_mode,
         index_file_mtime,
-    );
+    )?;
 
     // `--chmod=(+|-)x`: force the executable bit on the matched regular files'
     // index entries, even ones with no content change (Git's `--chmod`).
@@ -2416,6 +2422,158 @@ async fn run_add_with_invocation(
     save_index_with_resolve_undo(&index, &index_path, &resolve_undo_records)?;
 
     check_ignored_only_error(add_output)
+}
+
+fn clone_index_entry(existing: &IndexEntry) -> IndexEntry {
+    IndexEntry {
+        ctime: existing.ctime.clone(),
+        mtime: existing.mtime.clone(),
+        dev: existing.dev,
+        ino: existing.ino,
+        mode: existing.mode,
+        uid: existing.uid,
+        gid: existing.gid,
+        size: existing.size,
+        hash: existing.hash,
+        flags: git_internal::internal::index::Flags {
+            assume_valid: existing.flags.assume_valid,
+            extended: existing.flags.extended,
+            stage: existing.flags.stage,
+            name_length: existing.flags.name_length,
+            skip_worktree: existing.flags.skip_worktree,
+            intent_to_add: existing.flags.intent_to_add,
+        },
+        name: existing.name.clone(),
+    }
+}
+
+fn map_refresh_beneath_error(msg: String, candidates: &[String]) -> AddError {
+    const PREFIXES: &[&str] = &[
+        "failed to stat symlink ",
+        "failed to read symlink ",
+        "failed to stat ",
+        "failed to open ",
+        "failed to read ",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = msg.strip_prefix(prefix) {
+            for name in candidates {
+                if let Some(detail) = rest
+                    .strip_prefix(name.as_str())
+                    .and_then(|tail| tail.strip_prefix(": "))
+                {
+                    return AddError::RefreshIo {
+                        path: name.clone(),
+                        detail: detail.to_string(),
+                    };
+                }
+            }
+            if let Some((path, detail)) = rest.split_once(": ") {
+                return AddError::RefreshIo {
+                    path: path.to_string(),
+                    detail: detail.to_string(),
+                };
+            }
+        }
+    }
+    let detail = msg
+        .strip_prefix("failed to open working directory: ")
+        .unwrap_or(&msg)
+        .to_string();
+    AddError::RefreshIo {
+        path: ".".to_string(),
+        detail,
+    }
+}
+
+/// Single-pass, descriptor-relative unchanged-tracked stat refresh for `add`
+/// (`issues/660` I660-26).
+///
+/// Filters stage-0 matched candidates (excluding unmerged, intent-to-add, and
+/// `exclude` entries) into a staging [`Index`] and delegates to
+/// [`crate::command::refresh::refresh_unchanged_tracked_beneath`] so each file
+/// is opened, stated, and hashed through a single descriptor-relative handle
+/// without a pathname-reopen TOCTOU window. Missing files and type changes are
+/// skipped cleanly; unexpected I/O errors (or the `LIBRA_TEST` +
+/// `LIBRA_TEST_RESET_FAIL_STAT_REFRESH` fault-injection seam) abort without
+/// mutating `index` and report the repo-relative path with
+/// `"index is not updated"`.
+fn refresh_unchanged_tracked_beneath_filtered(
+    index: &mut Index,
+    pathspecs: &PathspecSet,
+    exclude: &[PathBuf],
+    workdir: &Path,
+    file_mode: bool,
+    index_file_mtime: Option<std::time::SystemTime>,
+) -> Result<crate::command::refresh::UnchangedRefresh, AddError> {
+    let exclude_set: std::collections::HashSet<&Path> =
+        exclude.iter().map(PathBuf::as_path).collect();
+    let mut sub_index = Index::new();
+    let mut candidate_names: Vec<String> = Vec::new();
+    let mut first_non_skip_worktree: Option<String> = None;
+
+    for entry in index.tracked_entries(0) {
+        if entry.flags.intent_to_add {
+            continue;
+        }
+        if [1u8, 2, 3]
+            .iter()
+            .any(|stage| index.get(&entry.name, *stage).is_some())
+        {
+            continue;
+        }
+        let rel = Path::new(&entry.name);
+        if exclude_set.contains(rel) || !pathspecs.matches_path(rel) {
+            continue;
+        }
+        candidate_names.push(entry.name.clone());
+        sub_index.update(clone_index_entry(entry));
+    }
+
+    if candidate_names.is_empty() {
+        return Ok(crate::command::refresh::UnchangedRefresh::default());
+    }
+    candidate_names.sort();
+    for name in &candidate_names {
+        if sub_index
+            .get(name, 0)
+            .is_some_and(|entry| !entry.flags.skip_worktree)
+        {
+            first_non_skip_worktree = Some(name.clone());
+            break;
+        }
+    }
+
+    if std::env::var_os("LIBRA_TEST").is_some()
+        && let Some(mode) = std::env::var_os("LIBRA_TEST_RESET_FAIL_STAT_REFRESH")
+    {
+        let mode = mode.to_string_lossy();
+        if !mode.is_empty()
+            && mode != "0"
+            && let Some(name) = first_non_skip_worktree
+        {
+            return Err(AddError::RefreshIo {
+                path: name,
+                detail: format!("injected stat refresh failure ({mode})"),
+            });
+        }
+    }
+
+    let outcome = crate::command::refresh::refresh_unchanged_tracked_beneath(
+        &mut sub_index,
+        workdir,
+        file_mode,
+        index_file_mtime,
+    )
+    .map_err(|msg| map_refresh_beneath_error(msg, &candidate_names))?;
+
+    for name in &candidate_names {
+        if let Some(updated) = sub_index.remove(name, 0) {
+            index.update(updated);
+        }
+    }
+
+    Ok(outcome)
 }
 
 /// Parse a `--chmod=(+|-)x` value into the index mode to record: `+x` ->

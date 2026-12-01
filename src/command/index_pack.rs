@@ -1,17 +1,36 @@
 use std::{
-    fs::OpenOptions,
-    io::{self, Write},
-    path::PathBuf,
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::{self, BufReader, BufWriter, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
+use byteorder::{BigEndian, WriteBytesExt};
 use clap::Parser;
+use git_internal::{
+    errors::GitError,
+    hash::{HashKind, ObjectHash},
+    internal::{
+        metadata::{EntryMeta, MetaAttached},
+        pack::{
+            Pack,
+            entry::Entry,
+            pack_index::{IdxBuilder, IndexEntry},
+        },
+    },
+};
 pub use index_pack_v1::build_index_v1;
 pub use index_pack_v2::build_index_v2;
 use serde::Serialize;
+use sha1::{Digest, Sha1};
 
 use crate::{
     command::{
-        index_pack_support::{format_io_error, index_pack_error, keep_file_path, write_keep_file},
+        index_pack_support::{
+            format_io_error, index_pack_error, index_write_error, keep_file_path, lock_state,
+            record_first_pack_error, take_arc_mutex, write_keep_file,
+        },
         index_pack_v1, index_pack_v2,
     },
     utils::{
@@ -250,4 +269,393 @@ fn read_stdin_to_pack_file(pack_file: &str) -> CliResult<()> {
         ))
         .with_stable_code(StableErrorCode::IoWriteFailed)
     })
+}
+
+/// Build a Git pack index directly from an already-opened pack file handle into
+/// an already-opened index file handle without reopening either file by path.
+///
+/// Selects v2 when `pack_index_is_v2(hash_kind)` holds (SHA-256 / BLAKE3) and
+/// v1 otherwise (SHA-1), matching [`build_index_v2`] and [`build_index_v1`].
+pub(crate) fn build_index_to_file(
+    pack_file: &fs::File,
+    index_file: &mut fs::File,
+    scratch_parent_dir: &Path,
+    hash_kind: HashKind,
+) -> Result<(), GitError> {
+    if crate::internal::object_format::pack_index_is_v2(hash_kind) {
+        build_index_v2_to_file(pack_file, index_file, scratch_parent_dir, hash_kind)
+    } else {
+        build_index_v1_to_file(pack_file, index_file, scratch_parent_dir)
+    }
+}
+
+/// Build a Git pack index v1 file directly from an already-opened SHA-1 pack
+/// handle into an already-opened index handle, never reopening either by path.
+pub(crate) fn build_index_v1_to_file(
+    pack_file: &fs::File,
+    index_file: &mut fs::File,
+    scratch_parent_dir: &Path,
+) -> Result<(), GitError> {
+    let tmp_dir = tempfile::Builder::new()
+        .prefix(".tmp_idx_")
+        .tempdir_in(scratch_parent_dir)?;
+
+    let mut pack_handle = pack_file.try_clone()?;
+    pack_handle.seek(SeekFrom::Start(0))?;
+    let mut pack_reader = BufReader::new(pack_handle);
+
+    let obj_map = Arc::new(Mutex::new(BTreeMap::new()));
+    let obj_map_c = obj_map.clone();
+    let err = Arc::new(Mutex::new(None));
+    let err_c = err.clone();
+    let mut pack = Pack::new_with_hash_kind(
+        HashKind::Sha1,
+        Some(8),
+        Some(1024 * 1024 * 1024),
+        Some(tmp_dir.path().to_path_buf()),
+        true,
+    );
+    pack.decode(
+        &mut pack_reader,
+        move |meta_entry: MetaAttached<Entry, EntryMeta>| {
+            let hash_key = meta_entry.inner.hash;
+            let Some(offset) = meta_entry.meta.pack_offset else {
+                record_first_pack_error(
+                    &err_c,
+                    GitError::ConversionError(
+                        "missing pack offset while building version 1 index".to_string(),
+                    ),
+                );
+                return;
+            };
+            match obj_map_c.lock() {
+                Ok(mut guard) => {
+                    guard.insert(hash_key, offset);
+                }
+                Err(_) => record_first_pack_error(
+                    &err_c,
+                    GitError::PackEncodeError("index entry map mutex poisoned".to_string()),
+                ),
+            }
+        },
+        None::<fn(ObjectHash)>,
+    )?;
+    if let Some(err) = lock_state(&err, "index-pack error slot")?.take() {
+        return Err(err);
+    }
+
+    let obj_map = take_arc_mutex(obj_map, "index entry map")?;
+    index_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| index_write_error("rewinding output file", e))?;
+    index_file
+        .set_len(0)
+        .map_err(|e| index_write_error("truncating output file", e))?;
+
+    let mut writer = BufWriter::new(&mut *index_file);
+    let mut index_hash = Sha1::new();
+
+    let mut fan_out = Vec::with_capacity(256 * 4);
+    let mut i: u8 = 0;
+    let mut cnt: u32 = 0;
+    for hash in obj_map.keys() {
+        let first_byte = hash.as_ref()[0];
+        while first_byte > i {
+            fan_out.write_u32::<BigEndian>(cnt)?;
+            i += 1;
+        }
+        cnt += 1;
+    }
+    loop {
+        fan_out.write_u32::<BigEndian>(cnt)?;
+        if i == 255 {
+            break;
+        }
+        i += 1;
+    }
+    index_hash.update(&fan_out);
+    writer
+        .write_all(&fan_out)
+        .map_err(|e| index_write_error("writing fan-out table", e))?;
+
+    for (hash, offset) in obj_map {
+        let offset_u32 = u32::try_from(offset).map_err(|_| {
+            GitError::InvalidPackFile(format!(
+                "pack offset {offset} exceeds 32-bit limit for index version 1"
+            ))
+        })?;
+        let mut entry_buf = [0u8; 24];
+        entry_buf[..4].copy_from_slice(&offset_u32.to_be_bytes());
+        entry_buf[4..].copy_from_slice(hash.as_ref());
+        index_hash.update(entry_buf);
+        writer
+            .write_all(&entry_buf)
+            .map_err(|e| index_write_error("writing object offsets", e))?;
+    }
+
+    index_hash.update(pack.signature.as_ref());
+    writer
+        .write_all(pack.signature.as_ref())
+        .map_err(|e| index_write_error("writing pack checksum", e))?;
+    let final_digest: [u8; 20] = index_hash.finalize().into();
+    writer
+        .write_all(&final_digest)
+        .map_err(|e| index_write_error("writing index checksum", e))?;
+    writer
+        .flush()
+        .map_err(|e| index_write_error("flushing index file", e))?;
+    Ok(())
+}
+
+async fn write_idx_v2_to_handle(
+    index_file: fs::File,
+    idx_entries: Vec<IndexEntry>,
+    pack_hash: ObjectHash,
+) -> Result<(), GitError> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+    let mut builder = IdxBuilder::new(idx_entries.len(), tx, pack_hash);
+    let mut idx_file = tokio::fs::File::from_std(index_file);
+    let writer = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+
+        while let Some(chunk) = rx.recv().await {
+            idx_file
+                .write_all(&chunk)
+                .await
+                .map_err(|e| index_write_error("writing index data", e))?;
+        }
+        idx_file
+            .flush()
+            .await
+            .map_err(|e| index_write_error("flushing index file", e))?;
+        Ok::<(), GitError>(())
+    });
+
+    builder.write_idx(idx_entries).await?;
+    let writer_result = writer
+        .await
+        .map_err(|e| GitError::PackEncodeError(format!("idx writer task join error: {e}")))?;
+    writer_result?;
+    Ok(())
+}
+
+fn write_idx_v2_sync_to_handle(
+    index_file: fs::File,
+    idx_entries: Vec<IndexEntry>,
+    pack_hash: ObjectHash,
+) -> Result<(), GitError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(write_idx_v2_to_handle(index_file, idx_entries, pack_hash))
+}
+
+/// Build a Git pack index v2 file directly from an already-opened pack handle
+/// into an already-opened index handle, never reopening either by path.
+pub(crate) fn build_index_v2_to_file(
+    pack_file: &fs::File,
+    index_file: &mut fs::File,
+    scratch_parent_dir: &Path,
+    hash_kind: HashKind,
+) -> Result<(), GitError> {
+    let tmp_dir = tempfile::Builder::new()
+        .prefix(".tmp_idx_")
+        .tempdir_in(scratch_parent_dir)?;
+
+    let mut pack_handle = pack_file.try_clone()?;
+    pack_handle.seek(SeekFrom::Start(0))?;
+    let mut pack_reader = BufReader::new(pack_handle);
+
+    let idx_entries = Arc::new(Mutex::new(Vec::new()));
+    let idx_entries_c = idx_entries.clone();
+    let err = Arc::new(Mutex::new(None));
+    let err_c = err.clone();
+
+    let mut pack = Pack::new_with_hash_kind(
+        hash_kind,
+        Some(8),
+        Some(1024 * 1024 * 1024),
+        Some(tmp_dir.path().to_path_buf()),
+        true,
+    );
+    pack.decode(
+        &mut pack_reader,
+        move |meta_entry: MetaAttached<Entry, EntryMeta>| match IndexEntry::try_from(&meta_entry) {
+            Ok(entry) => match idx_entries_c.lock() {
+                Ok(mut guard) => guard.push(entry),
+                Err(_) => record_first_pack_error(
+                    &err_c,
+                    GitError::PackEncodeError("index entry buffer mutex poisoned".to_string()),
+                ),
+            },
+            Err(e) => record_first_pack_error(&err_c, e),
+        },
+        None::<fn(ObjectHash)>,
+    )?;
+    if let Some(err) = lock_state(&err, "index-pack error slot")?.take() {
+        return Err(err);
+    }
+
+    let idx_entries = take_arc_mutex(idx_entries, "index entry buffer")?;
+    if idx_entries.len() != pack.number {
+        return Err(GitError::ConversionError(format!(
+            "decoded entries count {} != pack number {}",
+            idx_entries.len(),
+            pack.number
+        )));
+    }
+
+    index_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| index_write_error("rewinding output file", e))?;
+    index_file
+        .set_len(0)
+        .map_err(|e| index_write_error("truncating output file", e))?;
+    let out_handle = index_file
+        .try_clone()
+        .map_err(|e| index_write_error("cloning output file handle", e))?;
+    let pack_hash = pack.signature;
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let handle = std::thread::spawn(move || {
+            write_idx_v2_sync_to_handle(out_handle, idx_entries, pack_hash)
+        });
+        handle
+            .join()
+            .map_err(|_| GitError::PackEncodeError("idx writer thread panicked".to_string()))??;
+    } else {
+        write_idx_v2_sync_to_handle(out_handle, idx_entries, pack_hash)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use git_internal::{
+        hash::set_hash_kind_for_test,
+        internal::{object::blob::Blob, pack::encode::PackEncoder},
+    };
+    use serial_test::serial;
+
+    use super::*;
+
+    fn encode_test_pack(kind: HashKind) -> Vec<u8> {
+        let blob_a = Blob::from_content("alpha payload for handle-based index-pack");
+        let blob_b = Blob::from_content("beta payload for handle-based index-pack");
+        let entries = vec![
+            MetaAttached {
+                inner: Entry::from(blob_a),
+                meta: EntryMeta::new(),
+            },
+            MetaAttached {
+                inner: Entry::from(blob_b),
+                meta: EntryMeta::new(),
+            },
+        ];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        rt.block_on(async {
+            let (entry_tx, entry_rx) = tokio::sync::mpsc::channel(8);
+            let (pack_tx, mut pack_rx) = tokio::sync::mpsc::channel(8);
+            let mut encoder = PackEncoder::new(entries.len(), 0, pack_tx);
+            let producer = tokio::spawn(async move {
+                for entry in entries {
+                    entry_tx.send(entry).await.expect("send pack entry");
+                }
+            });
+            let collector = tokio::spawn(async move {
+                let mut out = Vec::new();
+                while let Some(chunk) = pack_rx.recv().await {
+                    out.extend_from_slice(&chunk);
+                }
+                out
+            });
+            encoder.encode(entry_rx).await.expect("encode test pack");
+            producer.await.expect("join producer");
+            let pack_bytes = collector.await.expect("join collector");
+            assert_eq!(git_internal::hash::get_hash_kind(), kind);
+            pack_bytes
+        })
+    }
+
+    #[test]
+    #[serial(hash_kind)]
+    fn handle_based_index_v1_matches_path_builder_without_paths() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let pack_bytes = encode_test_pack(HashKind::Sha1);
+
+        let pack_path = dir.path().join("ref.pack");
+        let ref_idx_path = dir.path().join("ref.idx");
+        fs::write(&pack_path, &pack_bytes).expect("write reference pack");
+        build_index_v1(
+            pack_path.to_str().expect("utf-8 pack path"),
+            ref_idx_path.to_str().expect("utf-8 idx path"),
+        )
+        .expect("build path-based v1 index");
+        let expected = fs::read(&ref_idx_path).expect("read reference v1 index");
+
+        // Use unnamed (unlinked on Unix) tempfiles: proves neither handle is reopened by path.
+        let mut unnamed_pack = tempfile::tempfile_in(dir.path()).expect("create unnamed pack");
+        unnamed_pack
+            .write_all(&pack_bytes)
+            .expect("write unnamed pack");
+        let mut unnamed_idx = tempfile::tempfile_in(dir.path()).expect("create unnamed idx");
+
+        build_index_v1_to_file(&unnamed_pack, &mut unnamed_idx, dir.path())
+            .expect("build handle-based v1 index");
+
+        unnamed_idx
+            .seek(SeekFrom::Start(0))
+            .expect("rewind unnamed idx");
+        let mut actual = Vec::new();
+        unnamed_idx
+            .read_to_end(&mut actual)
+            .expect("read handle-based v1 index");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[serial(hash_kind)]
+    fn handle_based_index_v2_matches_path_builder_for_sha1_and_sha256() {
+        for kind in [HashKind::Sha1, HashKind::Sha256] {
+            let _guard = set_hash_kind_for_test(kind);
+            let dir = tempfile::tempdir().expect("create tempdir");
+            let pack_bytes = encode_test_pack(kind);
+
+            let pack_path = dir.path().join("ref.pack");
+            let ref_idx_path = dir.path().join("ref.idx");
+            fs::write(&pack_path, &pack_bytes).expect("write reference pack");
+            build_index_v2(
+                pack_path.to_str().expect("utf-8 pack path"),
+                ref_idx_path.to_str().expect("utf-8 idx path"),
+            )
+            .expect("build path-based v2 index");
+            let expected = fs::read(&ref_idx_path).expect("read reference v2 index");
+
+            let mut unnamed_pack = tempfile::tempfile_in(dir.path()).expect("create unnamed pack");
+            unnamed_pack
+                .write_all(&pack_bytes)
+                .expect("write unnamed pack");
+            let mut unnamed_idx = tempfile::tempfile_in(dir.path()).expect("create unnamed idx");
+
+            build_index_v2_to_file(&unnamed_pack, &mut unnamed_idx, dir.path(), kind)
+                .expect("build handle-based v2 index");
+
+            unnamed_idx
+                .seek(SeekFrom::Start(0))
+                .expect("rewind unnamed idx");
+            let mut actual = Vec::new();
+            unnamed_idx
+                .read_to_end(&mut actual)
+                .expect("read handle-based v2 index");
+            assert_eq!(actual, expected, "v2 index mismatch for {kind:?}");
+        }
+    }
 }

@@ -1047,6 +1047,12 @@ pub(crate) struct Cli {
     #[arg(long, global = true, overrides_with = "literal_pathspecs")]
     no_literal_pathspecs: bool,
 
+    /// Set the Git ref namespace for hidden server plumbing commands
+    /// (`receive-pack`, `upload-pack`). Overrides `GIT_NAMESPACE` (including
+    /// `--namespace=""` to clear an inherited environment variable).
+    #[arg(long = "namespace", global = true, hide = true, value_name = "PATH")]
+    namespace: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -1499,6 +1505,11 @@ enum Commands {
         hide = true
     )]
     MultiPackIndex(command::multi_pack_index::MultiPackIndexArgs),
+    #[command(
+        about = "Receive what is pushed into the repository (internal plumbing)",
+        hide = true
+    )]
+    ReceivePack(command::receive_pack::ReceivePackArgs),
     #[command(
         about = "Compatibility entry for hook configurations installed by `libra agent enable`",
         hide = true
@@ -3431,6 +3442,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::IndexPack(_)
         | Commands::PackObjects(_)
         | Commands::MultiPackIndex(_)
+        | Commands::ReceivePack(_)
         | Commands::Bundle(_) => Repository,
         Commands::Cloud(args) => {
             if args.is_managed() {
@@ -3670,6 +3682,10 @@ fn command_has_existing_operation_boundary(command: &Commands) -> bool {
             | Commands::File(_)
             | Commands::HashObject(_)
             | Commands::IndexPack(_)
+            | Commands::Bundle(command::bundle::BundleArgs {
+                command: command::bundle::BundleSubcommand::Unbundle { .. },
+            })
+            | Commands::ReceivePack(_)
             | Commands::Service(_)
             | Commands::Agent(_)
             | Commands::Review(_)
@@ -3856,6 +3872,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
 
         // ── Explicitly allowed diagnostics, hooks, global/out-of-repo & pure reads ──
         Commands::Hooks(_)
+        | Commands::ReceivePack(_)
         | Commands::Fsck(_)
         | Commands::Init(_)
         | Commands::Clone(_)
@@ -4602,7 +4619,10 @@ pub struct DeclinedTopLevelCommand {
 pub const DECLINED_TOP_LEVEL_COMMANDS: &[DeclinedTopLevelCommand] = &[DeclinedTopLevelCommand {
     command: "sparse-checkout",
     message: "sparse-checkout is intentionally unsupported in Libra (D10): Libra does not materialize sparse working trees or evaluate core.sparseCheckout patterns",
-    hints: &[],
+    hints: &[
+        "to filter display output only (saves view config, does not materialize the working tree), run: libra sparse-view set 'src/**' 'docs/**' (see docs/commands/sparse-checkout.md)",
+        "to mark an already-tracked index entry with skip-worktree and stage explicit updates (index-only; untracked paths fail), run: libra update-index --skip-worktree <tracked-path> and libra add --sparse <tracked-path>",
+    ],
     docs_anchor: "D10",
 }];
 
@@ -5875,6 +5895,10 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             }
             Commands::MultiPackIndex(cmd_args) => {
                 command::multi_pack_index::execute_safe(cmd_args, &output).await?
+            }
+            Commands::ReceivePack(cmd_args) => {
+                command::receive_pack::execute_safe(cmd_args, args.namespace.as_deref(), &output)
+                    .await?
             }
             Commands::Fetch(cmd_args) => {
                 // Git runs auto-maintenance after a successful fetch. The
@@ -7838,8 +7862,13 @@ mod tests {
 
         // Curated allowlist of hidden commands (mirrors `hide = true`
         // attributes on `Commands::*` variants in this file).
-        const HIDDEN_COMMANDS: &[&str] =
-            &["index-pack", "hooks", "pack-objects", "multi-pack-index"];
+        const HIDDEN_COMMANDS: &[&str] = &[
+            "index-pack",
+            "hooks",
+            "pack-objects",
+            "multi-pack-index",
+            "receive-pack",
+        ];
 
         let cli = Cli::command();
         for subcommand in cli.get_subcommands() {

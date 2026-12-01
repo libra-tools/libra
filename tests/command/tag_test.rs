@@ -949,6 +949,7 @@ async fn test_force_tag() {
         no_sign: false,
         no_column: false,
         verify: false,
+        trailer: Vec::new(),
         format: None,
         omit_empty: false,
     })
@@ -1085,6 +1086,7 @@ async fn test_delete_tag() {
         no_sign: false,
         no_column: false,
         verify: false,
+        trailer: Vec::new(),
         format: None,
         omit_empty: false,
     })
@@ -1167,6 +1169,7 @@ async fn test_annotation_lines_tag() {
         no_sign: false,
         no_column: false,
         verify: false,
+        trailer: Vec::new(),
         format: None,
         omit_empty: false,
     })
@@ -1236,6 +1239,7 @@ async fn test_annotation_lines_tag() {
         no_sign: false,
         no_column: false,
         verify: false,
+        trailer: Vec::new(),
         format: None,
         omit_empty: false,
     })
@@ -2127,11 +2131,11 @@ fn tag_validate_cli_args_stable_code_unchanged_under_read_only() {
         ),
         (
             vec!["tag", "-l", "-m", "msg"],
-            "-m/--message, -F/--file, -e/--edit, and -a/--annotate are only valid when creating a tag",
+            "-m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag",
         ),
         (
             vec!["tag", "--contains", "HEAD", "-m", "msg", "v1"],
-            "-m/--message, -F/--file, -e/--edit, and -a/--annotate are only valid when creating a tag",
+            "-m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag",
         ),
     ];
 
@@ -6946,4 +6950,323 @@ fn tg11_format_lstrip_rstrip_i64_min_no_panic() {
         String::from_utf8_lossy(&out.stdout),
         "refs/tags/v1.0|refs/tags/v1.0\n"
     );
+}
+
+// ============================================================================
+// TG-12: `--trailer` (ADR-TG-08)
+// ============================================================================
+
+/// Read the tag message body from `libra cat-file -p <tag>`: everything after
+/// the first blank line, stripping one trailing newline (per TG-12 spec).
+fn tg12_tag_message(repo: &Path, tag_name: &str) -> String {
+    let raw = libra_stdout(&["cat-file", "-p", tag_name], repo);
+    let (_, body) = raw
+        .split_once("\n\n")
+        .unwrap_or_else(|| panic!("tag '{tag_name}' cat-file output missing blank line:\n{raw}"));
+    body.strip_suffix('\n').unwrap_or(body).to_string()
+}
+
+/// Create a tiny executable script in an isolated tempdir outside the repo that
+/// exits with `exit_code`, suitable for `GIT_EDITOR`.
+fn tg12_make_editor_script(exit_code: i32) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("create editor tempdir");
+    let script_path = dir.path().join(format!("editor_{exit_code}.sh"));
+    fs::write(&script_path, format!("#!/bin/sh\nexit {exit_code}\n")).expect("write editor script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod editor script");
+    }
+    let script_str = script_path.to_string_lossy().into_owned();
+    (dir, script_str)
+}
+
+tag_refusal_gates!(
+    U tg12_empty_arg__msg, tg12_empty_arg__code, tg12_empty_arg__exit, tg12_empty_arg__stdout,
+      tg12_empty_arg__state, tg12_empty_arg__state_sentinel, tg12_empty_arg__json,
+      tg12_empty_arg__machine_lines, tg12_empty_arg__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-m", "m", "--trailer", "", "t10"],
+    extra_tags = &["t10"],
+    msg = "empty --trailer argument"
+);
+
+tag_refusal_gates!(
+    U tg12_missing_key_eq__msg, tg12_missing_key_eq__code, tg12_missing_key_eq__exit,
+      tg12_missing_key_eq__stdout, tg12_missing_key_eq__state,
+      tg12_missing_key_eq__state_sentinel, tg12_missing_key_eq__json,
+      tg12_missing_key_eq__machine_lines, tg12_missing_key_eq__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-m", "m", "--trailer", "=value", "t11"],
+    extra_tags = &["t11"],
+    msg = "invalid trailer '=value': missing key before separator"
+);
+
+tag_refusal_gates!(
+    U tg12_missing_key_colon__msg, tg12_missing_key_colon__code, tg12_missing_key_colon__exit,
+      tg12_missing_key_colon__stdout, tg12_missing_key_colon__state,
+      tg12_missing_key_colon__state_sentinel, tg12_missing_key_colon__json,
+      tg12_missing_key_colon__machine_lines, tg12_missing_key_colon__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-m", "m", "--trailer", ":value", "t12"],
+    extra_tags = &["t12"],
+    msg = "invalid trailer ':value': missing key before separator"
+);
+
+tag_refusal_gates!(
+    R tg12_list_mode__code, tg12_list_mode__exit, tg12_list_mode__stdout, tg12_list_mode__state;
+    fixture = tag533_f1,
+    argv = &["tag", "-l", "--trailer", "a=b"],
+    envs = &[],
+    extra_tags = &[],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn tg12_list_mode__msg() {
+    let repo = tag533_f1();
+    let out = tag533_run(repo.path(), &["tag", "-l", "--trailer", "a=b"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: -m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag",
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg12_editor_failure__code() {
+    let repo = tag533_f1();
+    let (_ed_dir, editor) = tg12_make_editor_script(1);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "--trailer", "x=y", "t9"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let matches = stderr
+        .lines()
+        .filter(|line| *line == "Error-Code: LBR-IO-001")
+        .count();
+    assert_eq!(matches, 1, "stderr={stderr}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg12_editor_failure__exit() {
+    let repo = tag533_f1();
+    let (_ed_dir, editor) = tg12_make_editor_script(1);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "--trailer", "x=y", "t9"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg12_editor_failure__stdout() {
+    let repo = tag533_f1();
+    let (_ed_dir, editor) = tg12_make_editor_script(1);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "--trailer", "x=y", "t9"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected 0-byte stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn tg12_editor_failure__state() {
+    let repo = tag533_f1();
+    let (_ed_dir, editor) = tg12_make_editor_script(1);
+    let before = tag533_state(repo.path(), &["t9"]);
+    let before_tags = tag_write_snapshot(repo.path());
+    let _ = tag533_run(
+        repo.path(),
+        &["tag", "--trailer", "x=y", "t9"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    let after = tag533_state(repo.path(), &["t9"]);
+    let after_tags = tag_write_snapshot(repo.path());
+    // Post-editor refusal (mutating command): TAG_EDITMSG is written before
+    // launching the editor and Operation v2 records the failed op snapshot blob,
+    // so compare refs, tag objects, and reflogs (GC-TG-05 / ADR-TT-02).
+    assert_eq!(before.refs, after.refs);
+    assert_eq!(before_tags, after_tags);
+    assert_eq!(before.reflogs, after.reflogs);
+}
+
+#[test]
+fn tg12_inline_two() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &[
+            "tag",
+            "-m",
+            "m",
+            "--trailer",
+            "my-trailer=here",
+            "--trailer",
+            "alt-trailer=there",
+            "t1",
+        ],
+        &[],
+    );
+    assert_cli_success(&out, "tg12_inline_two");
+    assert_eq!(
+        tg12_tag_message(repo.path(), "t1"),
+        "m\n\nmy-trailer: here\nalt-trailer: there"
+    );
+}
+
+#[test]
+fn tg12_file() {
+    let repo = tag533_f1();
+    let msg_dir = tempfile::tempdir().expect("create msg tempdir");
+    let msg_file = msg_dir.path().join("msg.txt");
+    fs::write(&msg_file, "line1\n\nline2\nline3\n").expect("write message file");
+    let msg_path = msg_file.to_string_lossy().into_owned();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-F", msg_path.as_str(), "--trailer", "k=v", "t2"],
+        &[],
+    );
+    assert_cli_success(&out, "tg12_file");
+    assert_eq!(
+        tg12_tag_message(repo.path(), "t2"),
+        "line1\n\nline2\nline3\n\nk: v"
+    );
+}
+
+#[test]
+fn tg12_joins_block() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-m", "m\n\nAcked-by: x", "--trailer", "k=v", "t3"],
+        &[],
+    );
+    assert_cli_success(&out, "tg12_joins_block");
+    assert_eq!(
+        tg12_tag_message(repo.path(), "t3"),
+        "m\n\nAcked-by: x\nk: v"
+    );
+}
+
+#[test]
+fn tg12_token_only() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-m", "m", "--trailer", "foo", "t4"],
+        &[],
+    );
+    assert_cli_success(&out, "tg12_token_only");
+    assert_eq!(tg12_tag_message(repo.path(), "t4"), "m\n\nfoo:");
+}
+
+#[test]
+fn tg12_empty_value() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-m", "m", "--trailer", "k=", "t5"],
+        &[],
+    );
+    assert_cli_success(&out, "tg12_empty_value");
+    assert_eq!(tg12_tag_message(repo.path(), "t5"), "m\n\nk:");
+}
+
+#[test]
+fn tg12_empty_message() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-m", "", "--trailer", "k=v", "t6"],
+        &[],
+    );
+    assert_cli_success(&out, "tg12_empty_message");
+    assert_eq!(tg12_tag_message(repo.path(), "t6"), "k: v");
+}
+
+#[test]
+fn tg12_editor_template() {
+    let repo = tag533_f1();
+    let (_ed_dir, editor) = tg12_make_editor_script(0);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "--trailer", "x=y", "t7"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert_cli_success(&out, "tg12_editor_template");
+    assert_eq!(tg12_tag_message(repo.path(), "t7"), "x: y");
+}
+
+#[test]
+fn tg12_token_grammar() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-m", "m", "--trailer", "Key_with_under=x", "t13"],
+        &[],
+    );
+    assert_cli_success(&out, "tg12_token_grammar");
+    assert_eq!(
+        tg12_tag_message(repo.path(), "t13"),
+        "m\n\nKey_with_under=x:"
+    );
+}
+
+#[test]
+fn tg12_value_keeps_separator() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-m", "m", "--trailer", "k=v=w", "t14"],
+        &[],
+    );
+    assert_cli_success(&out, "tg12_value_keeps_separator");
+    assert_eq!(tg12_tag_message(repo.path(), "t14"), "m\n\nk: v=w");
+}
+
+#[test]
+fn tg12_spaced_token() {
+    let repo = tag533_f1();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-m", "m", "--trailer", "k = v", "t15"],
+        &[],
+    );
+    assert_cli_success(&out, "tg12_spaced_token");
+    assert_eq!(tg12_tag_message(repo.path(), "t15"), "m\n\nk: v");
+}
+
+#[test]
+fn tg12_edit_with_message() {
+    let repo = tag533_f1();
+    let (_ed_dir, editor) = tg12_make_editor_script(0);
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "--edit", "-m", "m", "--trailer", "k=v", "t8"],
+        &[("GIT_EDITOR", editor.as_str())],
+    );
+    assert_cli_success(&out, "tg12_edit_with_message");
+    assert_eq!(tg12_tag_message(repo.path(), "t8"), "m\n\nk: v");
 }

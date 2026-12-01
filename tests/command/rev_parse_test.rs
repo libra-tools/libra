@@ -4197,3 +4197,202 @@ fn cf03_rev_parse_relative_tree_path() {
     assert_cli_success(&actual, "rev-parse HEAD:../first.t in sub");
     assert_eq!(actual.stdout, expected.stdout);
 }
+
+/// Build fixture FP for BR-40 (`@{push}` transitional fail-closed guards):
+/// local repo + remote `origin` (`main`, `topic`, `feature`, `published`) +
+/// remote `other` (`main`), fetched into remote-tracking refs, with local
+/// `main` tracking `origin/main`.
+fn br_push_fixture_fp() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
+    let origin = tempdir().expect("origin tempdir");
+    init_repo_via_cli(origin.path());
+    configure_identity_via_cli(origin.path());
+    fs::write(origin.path().join("f.txt"), "origin-main\n").expect("write origin main");
+    assert_cli_success(
+        &run_libra_command(&["add", "f.txt"], origin.path()),
+        "origin add",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "origin main", "--no-verify"],
+            origin.path(),
+        ),
+        "origin commit main",
+    );
+    for (branch, content) in [
+        ("topic", "origin-topic\n"),
+        ("feature", "origin-feature\n"),
+        ("published", "origin-published\n"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", branch, "main"], origin.path()),
+            &format!("origin create {branch}"),
+        );
+        fs::write(origin.path().join("f.txt"), content).expect("write branch file");
+        assert_cli_success(
+            &run_libra_command(&["add", "f.txt"], origin.path()),
+            "origin branch add",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["commit", "-m", &format!("origin {branch}"), "--no-verify"],
+                origin.path(),
+            ),
+            &format!("origin commit {branch}"),
+        );
+    }
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], origin.path()),
+        "origin switch main",
+    );
+
+    let other = tempdir().expect("other tempdir");
+    init_repo_via_cli(other.path());
+    configure_identity_via_cli(other.path());
+    fs::write(other.path().join("o.txt"), "other-main\n").expect("write other main");
+    assert_cli_success(
+        &run_libra_command(&["add", "o.txt"], other.path()),
+        "other add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "other main", "--no-verify"], other.path()),
+        "other commit main",
+    );
+
+    let local = tempdir().expect("local tempdir");
+    init_repo_via_cli(local.path());
+    configure_identity_via_cli(local.path());
+    fs::write(local.path().join("local.txt"), "local-main\n").expect("write local main");
+    assert_cli_success(
+        &run_libra_command(&["add", "local.txt"], local.path()),
+        "local add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "local main", "--no-verify"], local.path()),
+        "local commit main",
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "remote",
+                "add",
+                "origin",
+                origin.path().to_str().expect("origin utf8"),
+            ],
+            local.path(),
+        ),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "remote",
+                "add",
+                "other",
+                other.path().to_str().expect("other utf8"),
+            ],
+            local.path(),
+        ),
+        "remote add other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], local.path()),
+        "fetch origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "other"], local.path()),
+        "fetch other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], local.path()),
+        "set branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "branch.main.merge", "refs/heads/main"],
+            local.path(),
+        ),
+        "set branch.main.merge",
+    );
+
+    (local, origin, other)
+}
+
+/// BR-40 (plan-20261117-branch.md / #684): transitional fail-closed guards for
+/// `@{push}` covering AC1–AC8 in fresh per-AC fixtures.
+#[test]
+fn push_transition_fail_closed_guards() {
+    struct PushGuardCase {
+        label: &'static str,
+        cfg: Option<(&'static str, &'static str)>,
+        expected_msg: &'static str,
+    }
+
+    let cases = [
+        PushGuardCase {
+            label: "AC1 remote.origin.push",
+            cfg: Some(("remote.origin.push", "refs/heads/main:refs/heads/published")),
+            expected_msg: "@{push} is not yet supported for remote.origin.push",
+        },
+        PushGuardCase {
+            label: "AC2 remote.origin.mirror",
+            cfg: Some(("remote.origin.mirror", "true")),
+            expected_msg: "@{push} is not yet supported for remote.origin.mirror",
+        },
+        PushGuardCase {
+            label: "AC3 unset push.default (defaults to simple)",
+            cfg: None,
+            expected_msg: "@{push} is not yet supported for push.default=simple",
+        },
+        PushGuardCase {
+            label: "AC4 push.default=simple",
+            cfg: Some(("push.default", "simple")),
+            expected_msg: "@{push} is not yet supported for push.default=simple",
+        },
+        PushGuardCase {
+            label: "AC5 push.default=nothing",
+            cfg: Some(("push.default", "nothing")),
+            expected_msg: "@{push} is not yet supported for push.default=nothing",
+        },
+        PushGuardCase {
+            label: "AC6 push.default=matching",
+            cfg: Some(("push.default", "matching")),
+            expected_msg: "@{push} is not yet supported for push.default=matching",
+        },
+        PushGuardCase {
+            label: "AC7 push.default=current",
+            cfg: Some(("push.default", "current")),
+            expected_msg: "@{push} is not yet supported for push.default=current",
+        },
+        PushGuardCase {
+            label: "AC8 push.default=upstream",
+            cfg: Some(("push.default", "upstream")),
+            expected_msg: "@{push} is not yet supported for push.default=upstream",
+        },
+    ];
+
+    for case in &cases {
+        let (local, _origin, _other) = br_push_fixture_fp();
+        if let Some((key, val)) = case.cfg {
+            assert_cli_success(
+                &run_libra_command(&["config", key, val], local.path()),
+                &format!("{}: set {key}={val}", case.label),
+            );
+        }
+        let out = run_libra_command(&["rev-parse", "@{push}"], local.path());
+        assert!(
+            !out.status.success(),
+            "{}: expected non-zero exit for `rev-parse @{{push}}`, stdout={}, stderr={}",
+            case.label,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(case.expected_msg),
+            "{}: expected stderr to contain `{}`, got:\n{stderr}",
+            case.label,
+            case.expected_msg
+        );
+    }
+}

@@ -751,7 +751,7 @@ fn sc01_a13() {
             let output = fixture.run(argv, false);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                !stderr.contains("similar subcommand") && !stderr.contains("sparse-view"),
+                !stderr.contains("similar subcommand") && !stderr.contains("did you mean"),
                 "A13 must not emit misleading sparse-view similarity hint for {argv:?}: {stderr}"
             );
         }
@@ -966,5 +966,138 @@ fn sc01_a28() {
             !stderr.contains("LBR-UNSUPPORTED-001"),
             "A28 non-top-level token {argv:?} must not trigger declined branch: {stderr}"
         );
+    }
+}
+
+fn sc05_hints_from_json(output: &std::process::Output) -> Vec<String> {
+    let json = parse_json_stderr(output);
+    assert_eq!(json["error_code"], "LBR-UNSUPPORTED-001");
+    json["hints"]
+        .as_array()
+        .expect("SC-05 hints must be a JSON array")
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .expect("each SC-05 hint must be a string")
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn sc05_a01() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(&prepend("--json", argv), false);
+            let hints = sc05_hints_from_json(&output);
+            assert!(
+                !hints.is_empty(),
+                "SC-05 A01 requires a first hint for {argv:?}"
+            );
+            assert!(
+                hints[0].contains("libra sparse-view set 'src/**' 'docs/**'"),
+                "SC-05 A01 first hint must provide sparse-view set with patterns: {}",
+                hints[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn sc05_a02() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(&prepend("--json", argv), false);
+            let hints = sc05_hints_from_json(&output);
+            let first = hints[0].to_lowercase();
+            assert!(
+                first.contains("saves view config")
+                    && first.contains("display output only")
+                    && first.contains("does not materialize"),
+                "SC-05 A02 first hint must clarify saved view config, display-only filtering, and non-materialization: {}",
+                hints[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn sc05_a03() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(&prepend("--json", argv), false);
+            let hints = sc05_hints_from_json(&output);
+            assert!(
+                hints.len() >= 2,
+                "SC-05 A03 requires a second hint for {argv:?}"
+            );
+            assert!(
+                hints[1].contains("libra update-index --skip-worktree <tracked-path>")
+                    && hints[1].to_lowercase().contains("already-tracked"),
+                "SC-05 A03 second hint must provide update-index --skip-worktree with tracked path: {}",
+                hints[1]
+            );
+        }
+    }
+}
+
+#[test]
+fn sc05_a04() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(&prepend("--json", argv), false);
+            let hints = sc05_hints_from_json(&output);
+            let second = hints[1].to_lowercase();
+            assert!(
+                hints[1].contains("libra add --sparse <tracked-path>")
+                    && second.contains("index-only")
+                    && second.contains("untracked paths fail"),
+                "SC-05 A04 second hint must provide add --sparse and index boundary: {}",
+                hints[1]
+            );
+        }
+    }
+}
+
+#[test]
+fn sc05_a05() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let json_output = fixture.run(&prepend("--json", argv), false);
+            let hints = sc05_hints_from_json(&json_output);
+            assert!(
+                hints.len() <= 2,
+                "SC-05 A05 allows at most two hints, got {}: {hints:?}",
+                hints.len()
+            );
+
+            let human_output = fixture.run(argv, false);
+            let stderr = String::from_utf8_lossy(&human_output.stderr);
+            let hint_lines = stderr
+                .lines()
+                .filter(|line| line.starts_with("Hint:"))
+                .count();
+            assert!(
+                hint_lines <= 2,
+                "SC-05 A05 human stderr allows at most two Hint lines, got {hint_lines}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sc05_a06() {
+    for fixture in [ScFixture::repo(), ScFixture::non_repo()] {
+        for argv in SC01_ARGVS {
+            let output = fixture.run(&prepend("--json", argv), false);
+            let hints = sc05_hints_from_json(&output);
+            assert!(
+                hints
+                    .iter()
+                    .any(|hint| hint.contains("docs/commands/sparse-checkout.md")),
+                "SC-05 A06 hints must link to sparse policy documentation: {hints:?}"
+            );
+        }
     }
 }

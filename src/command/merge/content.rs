@@ -462,6 +462,446 @@ pub(crate) fn merge_bytes_with_refined_driver_labeled(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeDiffAlgorithm {
+    Myers,
+    Histogram,
+}
+
+impl MergeDiffAlgorithm {
+    fn similar_algorithm(self) -> similar::Algorithm {
+        match self {
+            Self::Myers => similar::Algorithm::Myers,
+            Self::Histogram => similar::Algorithm::Histogram,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiffChange {
+    i1: usize,
+    chg1: usize,
+    i2: usize,
+    chg2: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XdMergeMode {
+    Conflict,
+    TakeOurs,
+    TakeTheirs,
+    TakeBoth,
+    Identical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct XdMergeHunk {
+    mode: XdMergeMode,
+    i0: usize,
+    chg0: usize,
+    i1: usize,
+    chg1: usize,
+    i2: usize,
+    chg2: usize,
+}
+
+fn lines_contain_alnum(lines: &[&[u8]]) -> bool {
+    lines
+        .iter()
+        .any(|line| line.iter().any(|byte| byte.is_ascii_alphanumeric()))
+}
+
+fn capture_change_script(
+    algorithm: similar::Algorithm,
+    old: &[&[u8]],
+    new: &[&[u8]],
+) -> Vec<DiffChange> {
+    let ops = similar::capture_diff_slices(algorithm, old, new);
+    let mut changes: Vec<DiffChange> = Vec::new();
+    for op in ops {
+        if op.tag() == similar::DiffTag::Equal {
+            continue;
+        }
+        let old_range = op.old_range();
+        let new_range = op.new_range();
+        let next = DiffChange {
+            i1: old_range.start,
+            chg1: old_range.len(),
+            i2: new_range.start,
+            chg2: new_range.len(),
+        };
+        if let Some(prev) = changes.last_mut()
+            && prev.i1 + prev.chg1 == next.i1
+            && prev.i2 + prev.chg2 == next.i2
+        {
+            prev.chg1 += next.chg1;
+            prev.chg2 += next.chg2;
+        } else {
+            changes.push(next);
+        }
+    }
+    changes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_xd_merge_hunk(
+    merges: &mut Vec<XdMergeHunk>,
+    mode: XdMergeMode,
+    i0: usize,
+    chg0: usize,
+    i1: usize,
+    chg1: usize,
+    i2: usize,
+    chg2: usize,
+) {
+    if let Some(last) = merges.last_mut()
+        && (i1 <= last.i1 + last.chg1 || i2 <= last.i2 + last.chg2)
+    {
+        if mode != last.mode {
+            last.mode = XdMergeMode::Conflict;
+        }
+        last.chg0 = i0 + chg0 - last.i0;
+        last.chg1 = i1 + chg1 - last.i1;
+        last.chg2 = i2 + chg2 - last.i2;
+    } else {
+        merges.push(XdMergeHunk {
+            mode,
+            i0,
+            chg0,
+            i1,
+            chg1,
+            i2,
+            chg2,
+        });
+    }
+}
+
+fn xdl_refine_merge_hunks(
+    ours: &[&[u8]],
+    theirs: &[&[u8]],
+    merges: Vec<XdMergeHunk>,
+    algorithm: similar::Algorithm,
+) -> Vec<XdMergeHunk> {
+    let mut refined = Vec::with_capacity(merges.len());
+    for hunk in merges {
+        if hunk.mode != XdMergeMode::Conflict || hunk.chg1 == 0 || hunk.chg2 == 0 {
+            refined.push(hunk);
+            continue;
+        }
+        let ours_slice = &ours[hunk.i1..hunk.i1 + hunk.chg1];
+        let theirs_slice = &theirs[hunk.i2..hunk.i2 + hunk.chg2];
+        let script = capture_change_script(algorithm, ours_slice, theirs_slice);
+        if script.is_empty() {
+            let mut identical = hunk;
+            identical.mode = XdMergeMode::Identical;
+            refined.push(identical);
+            continue;
+        }
+        for change in script {
+            refined.push(XdMergeHunk {
+                mode: XdMergeMode::Conflict,
+                i0: hunk.i0,
+                chg0: hunk.chg0,
+                i1: hunk.i1 + change.i1,
+                chg1: change.chg1,
+                i2: hunk.i2 + change.i2,
+                chg2: change.chg2,
+            });
+        }
+    }
+    refined
+}
+
+fn xdl_simplify_non_conflict_hunks(ours: &[&[u8]], merges: Vec<XdMergeHunk>) -> Vec<XdMergeHunk> {
+    let mut simplified: Vec<XdMergeHunk> = Vec::with_capacity(merges.len());
+    for next in merges {
+        if let Some(prev) = simplified.last_mut()
+            && prev.mode == XdMergeMode::Conflict
+            && next.mode == XdMergeMode::Conflict
+        {
+            let begin = prev.i1 + prev.chg1;
+            let end = next.i1;
+            let gap = if begin <= end {
+                &ours[begin..end]
+            } else {
+                &ours[0..0]
+            };
+            if gap.len() <= 3 || !lines_contain_alnum(gap) {
+                prev.chg1 = next.i1 + next.chg1 - prev.i1;
+                prev.chg2 = next.i2 + next.chg2 - prev.i2;
+                continue;
+            }
+        }
+        simplified.push(next);
+    }
+    simplified
+}
+
+fn xdl_refine_zdiff3_hunks(ours: &[&[u8]], theirs: &[&[u8]], merges: &mut [XdMergeHunk]) {
+    for hunk in merges.iter_mut() {
+        if hunk.mode != XdMergeMode::Conflict {
+            continue;
+        }
+        while hunk.chg1 > 0 && hunk.chg2 > 0 && ours[hunk.i1] == theirs[hunk.i2] {
+            hunk.i1 += 1;
+            hunk.i2 += 1;
+            hunk.chg1 -= 1;
+            hunk.chg2 -= 1;
+        }
+        while hunk.chg1 > 0
+            && hunk.chg2 > 0
+            && ours[hunk.i1 + hunk.chg1 - 1] == theirs[hunk.i2 + hunk.chg2 - 1]
+        {
+            hunk.chg1 -= 1;
+            hunk.chg2 -= 1;
+        }
+        if hunk.chg1 == 0 && hunk.chg2 == 0 {
+            hunk.mode = XdMergeMode::Identical;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_three_way_with_algorithm(
+    driver: BuiltinMergeDriver,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    favor: Option<MergeFavor>,
+    conflict_style: ConflictStyle,
+    marker_len: usize,
+    refine: bool,
+    labels: ConflictMarkerLabels<'_>,
+    algorithm: MergeDiffAlgorithm,
+) -> Result<BuiltinMergeOutcome, String> {
+    let base_lines = split_lines_preserving_eol(base);
+    let ours_lines = split_lines_preserving_eol(ours);
+    let theirs_lines = split_lines_preserving_eol(theirs);
+    let backend = algorithm.similar_algorithm();
+
+    let xscr1 = capture_change_script(backend, &base_lines, &ours_lines);
+    let xscr2 = capture_change_script(backend, &base_lines, &theirs_lines);
+    if xscr1.is_empty() {
+        return Ok(BuiltinMergeOutcome::Clean(theirs.to_vec()));
+    }
+    if xscr2.is_empty() {
+        return Ok(BuiltinMergeOutcome::Clean(ours.to_vec()));
+    }
+
+    let mut merges: Vec<XdMergeHunk> = Vec::new();
+    let mut idx1 = 0usize;
+    let mut idx2 = 0usize;
+
+    while idx1 < xscr1.len() && idx2 < xscr2.len() {
+        let c1 = xscr1[idx1];
+        let c2 = xscr2[idx2];
+
+        if c1.i1 + c1.chg1 < c2.i1 {
+            let i2 = (c2.i2 as isize - c2.i1 as isize + c1.i1 as isize) as usize;
+            append_xd_merge_hunk(
+                &mut merges,
+                XdMergeMode::TakeOurs,
+                c1.i1,
+                c1.chg1,
+                c1.i2,
+                c1.chg2,
+                i2,
+                c1.chg1,
+            );
+            idx1 += 1;
+            continue;
+        }
+        if c2.i1 + c2.chg1 < c1.i1 {
+            let i1 = (c1.i2 as isize - c1.i1 as isize + c2.i1 as isize) as usize;
+            append_xd_merge_hunk(
+                &mut merges,
+                XdMergeMode::TakeTheirs,
+                c2.i1,
+                c2.chg1,
+                i1,
+                c2.chg1,
+                c2.i2,
+                c2.chg2,
+            );
+            idx2 += 1;
+            continue;
+        }
+
+        let identical = c1.i1 == c2.i1
+            && c1.chg1 == c2.chg1
+            && c1.chg2 == c2.chg2
+            && ours_lines[c1.i2..c1.i2 + c1.chg2] == theirs_lines[c2.i2..c2.i2 + c2.chg2];
+        if !identical {
+            let off = c1.i1 as isize - c2.i1 as isize;
+            let ffo = off + c1.chg1 as isize - c2.chg1 as isize;
+            let (i0, i1, i2) = if off > 0 {
+                let shift = off as usize;
+                (c1.i1 - shift, c1.i2 - shift, c2.i2)
+            } else {
+                (c1.i1, c1.i2, (c2.i2 as isize + off) as usize)
+            };
+            let mut chg0 = c1.i1 + c1.chg1 - i0;
+            let mut chg1 = c1.i2 + c1.chg2 - i1;
+            let mut chg2 = c2.i2 + c2.chg2 - i2;
+            if ffo < 0 {
+                let extra = (-ffo) as usize;
+                chg0 += extra;
+                chg1 += extra;
+            } else {
+                chg2 += ffo as usize;
+            }
+            append_xd_merge_hunk(
+                &mut merges,
+                XdMergeMode::Conflict,
+                i0,
+                chg0,
+                i1,
+                chg1,
+                i2,
+                chg2,
+            );
+        }
+
+        let end1 = c1.i1 + c1.chg1;
+        let end2 = c2.i1 + c2.chg1;
+        if end1 >= end2 {
+            idx2 += 1;
+        }
+        if end2 >= end1 {
+            idx1 += 1;
+        }
+    }
+
+    while idx1 < xscr1.len() {
+        let c1 = xscr1[idx1];
+        let i2 =
+            (c1.i1 as isize + theirs_lines.len() as isize - base_lines.len() as isize) as usize;
+        append_xd_merge_hunk(
+            &mut merges,
+            XdMergeMode::TakeOurs,
+            c1.i1,
+            c1.chg1,
+            c1.i2,
+            c1.chg2,
+            i2,
+            c1.chg1,
+        );
+        idx1 += 1;
+    }
+
+    while idx2 < xscr2.len() {
+        let c2 = xscr2[idx2];
+        let i1 = (c2.i1 as isize + ours_lines.len() as isize - base_lines.len() as isize) as usize;
+        append_xd_merge_hunk(
+            &mut merges,
+            XdMergeMode::TakeTheirs,
+            c2.i1,
+            c2.chg1,
+            i1,
+            c2.chg1,
+            c2.i2,
+            c2.chg2,
+        );
+        idx2 += 1;
+    }
+
+    if refine && favor.is_none() && driver == BuiltinMergeDriver::Text {
+        match conflict_style {
+            ConflictStyle::ZDiff3 => {
+                xdl_refine_zdiff3_hunks(&ours_lines, &theirs_lines, &mut merges)
+            }
+            ConflictStyle::Merge => {
+                merges = xdl_refine_merge_hunks(&ours_lines, &theirs_lines, merges, backend);
+                merges = xdl_simplify_non_conflict_hunks(&ours_lines, merges);
+            }
+            ConflictStyle::Diff3 => {}
+        }
+    }
+
+    let eol = conflict_marker_eol_for_inputs(&[ours, theirs, base]);
+    let mut output = Vec::with_capacity(ours.len().max(theirs.len()) + 64);
+    let mut cursor = 0usize;
+    let mut has_conflicts = false;
+
+    for hunk in merges {
+        let effective_mode = if hunk.mode == XdMergeMode::Conflict {
+            match driver {
+                BuiltinMergeDriver::Union => XdMergeMode::TakeBoth,
+                BuiltinMergeDriver::Text => match favor {
+                    Some(MergeFavor::Ours) => XdMergeMode::TakeOurs,
+                    Some(MergeFavor::Theirs) => XdMergeMode::TakeTheirs,
+                    None => XdMergeMode::Conflict,
+                },
+                BuiltinMergeDriver::Binary => {
+                    return Err(
+                        "internal binary merge driver unexpectedly reached the text merger"
+                            .to_string(),
+                    );
+                }
+            }
+        } else {
+            hunk.mode
+        };
+
+        if effective_mode == XdMergeMode::Identical {
+            continue;
+        }
+
+        append_lines(&mut output, &ours_lines[cursor..hunk.i1]);
+        match effective_mode {
+            XdMergeMode::Conflict => {
+                has_conflicts = true;
+                let base_slice = match conflict_style {
+                    ConflictStyle::Merge => None,
+                    ConflictStyle::Diff3 | ConflictStyle::ZDiff3 => {
+                        Some(&base_lines[hunk.i0..hunk.i0 + hunk.chg0])
+                    }
+                };
+                append_conflict_block(
+                    &mut output,
+                    &ours_lines[hunk.i1..hunk.i1 + hunk.chg1],
+                    base_slice,
+                    &theirs_lines[hunk.i2..hunk.i2 + hunk.chg2],
+                    marker_len,
+                    eol,
+                    labels,
+                );
+            }
+            XdMergeMode::TakeOurs => {
+                append_lines(&mut output, &ours_lines[hunk.i1..hunk.i1 + hunk.chg1]);
+            }
+            XdMergeMode::TakeTheirs => {
+                append_lines(&mut output, &theirs_lines[hunk.i2..hunk.i2 + hunk.chg2]);
+            }
+            XdMergeMode::TakeBoth => {
+                let ours_slice = &ours_lines[hunk.i1..hunk.i1 + hunk.chg1];
+                let theirs_slice = &theirs_lines[hunk.i2..hunk.i2 + hunk.chg2];
+                append_lines(&mut output, ours_slice);
+                if ours_slice.last().is_some_and(|line| !line.ends_with(b"\n")) {
+                    let sep = if output.ends_with(b"\r\n")
+                        || (output.len() >= 2 && output.windows(2).any(|w| w == b"\r\n"))
+                    {
+                        b"\r\n".as_slice()
+                    } else {
+                        eol
+                    };
+                    output.extend_from_slice(sep);
+                }
+                append_lines(&mut output, theirs_slice);
+            }
+            XdMergeMode::Identical => {}
+        }
+        cursor = hunk.i1 + hunk.chg1;
+    }
+
+    append_lines(&mut output, &ours_lines[cursor..]);
+    Ok(if has_conflicts {
+        BuiltinMergeOutcome::Conflict(output)
+    } else {
+        BuiltinMergeOutcome::Clean(output)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn merge_bytes_with_driver_impl(
     driver: BuiltinMergeDriver,
@@ -473,6 +913,33 @@ pub(crate) fn merge_bytes_with_driver_impl(
     extra_marker_size: usize,
     refine: bool,
     labels: ConflictMarkerLabels<'_>,
+) -> Result<BuiltinMergeOutcome, String> {
+    merge_bytes_with_driver_and_algorithm(
+        driver,
+        base,
+        ours,
+        theirs,
+        favor,
+        conflict_style,
+        extra_marker_size,
+        refine,
+        labels,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_bytes_with_driver_and_algorithm(
+    driver: BuiltinMergeDriver,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    favor: Option<MergeFavor>,
+    conflict_style: ConflictStyle,
+    extra_marker_size: usize,
+    refine: bool,
+    labels: ConflictMarkerLabels<'_>,
+    diff_algorithm: Option<MergeDiffAlgorithm>,
 ) -> Result<BuiltinMergeOutcome, String> {
     // High-level merge consumers normally settle these OID-equality cases
     // before low-level dispatch. Keep the shared helper equally safe for
@@ -509,6 +976,20 @@ pub(crate) fn merge_bytes_with_driver_impl(
 
     let marker_len = super::conflict::conflict_marker_length(&[base, ours, theirs])
         .saturating_add(extra_marker_size);
+    if let Some(algorithm) = diff_algorithm {
+        return merge_three_way_with_algorithm(
+            driver,
+            base,
+            ours,
+            theirs,
+            favor,
+            conflict_style,
+            marker_len,
+            refine,
+            labels,
+            algorithm,
+        );
+    }
     let mut options = diffy::MergeOptions::new();
     options
         .set_conflict_style(if favor.is_some() || driver == BuiltinMergeDriver::Union {
@@ -690,92 +1171,6 @@ pub(crate) fn render_whole_file_conflict(
     output
 }
 
-pub(crate) fn append_refined_merge_block(
-    output: &mut Vec<u8>,
-    ours: &[u8],
-    theirs: &[u8],
-    marker_len: usize,
-    eol: &[u8],
-    labels: ConflictMarkerLabels<'_>,
-) -> bool {
-    let ours_lines = split_lines_preserving_eol(ours);
-    let theirs_lines = split_lines_preserving_eol(theirs);
-    if ours_lines.is_empty() || theirs_lines.is_empty() {
-        append_conflict_block(
-            output,
-            &ours_lines,
-            None,
-            &theirs_lines,
-            marker_len,
-            eol,
-            labels,
-        );
-        return true;
-    }
-
-    let operations =
-        similar::capture_diff_slices(similar::Algorithm::Myers, &ours_lines, &theirs_lines);
-    let first_change = operations
-        .iter()
-        .position(|operation| operation.tag() != similar::DiffTag::Equal);
-    let Some(first_change) = first_change else {
-        append_lines(output, &ours_lines);
-        return false;
-    };
-    let last_change = operations
-        .iter()
-        .rposition(|operation| operation.tag() != similar::DiffTag::Equal)
-        .unwrap_or(first_change);
-
-    let first_old = operations[first_change].old_range();
-    let first_new = operations[first_change].new_range();
-    append_lines(output, &ours_lines[..first_old.start]);
-    let mut group_old_start = first_old.start;
-    let mut group_new_start = first_new.start;
-
-    // XDL_MERGE_ZEALOUS re-diffs the two postimages, then folds equal runs of
-    // at most three lines back into the surrounding conflict. Longer runs stay
-    // visible as non-conflicting context between smaller conflict blocks.
-    if first_change < last_change {
-        for operation in &operations[(first_change + 1)..last_change] {
-            if operation.tag() != similar::DiffTag::Equal {
-                continue;
-            }
-            let old = operation.old_range();
-            let new = operation.new_range();
-            if old.len() <= 3 {
-                continue;
-            }
-            append_conflict_block(
-                output,
-                &ours_lines[group_old_start..old.start],
-                None,
-                &theirs_lines[group_new_start..new.start],
-                marker_len,
-                eol,
-                labels,
-            );
-            append_lines(output, &ours_lines[old.clone()]);
-            group_old_start = old.end;
-            group_new_start = new.end;
-        }
-    }
-
-    let last_old = operations[last_change].old_range();
-    let last_new = operations[last_change].new_range();
-    append_conflict_block(
-        output,
-        &ours_lines[group_old_start..last_old.end],
-        None,
-        &theirs_lines[group_new_start..last_new.end],
-        marker_len,
-        eol,
-        labels,
-    );
-    append_lines(output, &ours_lines[last_old.end..]);
-    true
-}
-
 pub(crate) fn append_zdiff3_block(
     output: &mut Vec<u8>,
     ours: &[u8],
@@ -843,6 +1238,141 @@ pub(crate) fn find_generated_marker(haystack: &[u8], start: usize, marker: &[u8]
     fallback
 }
 
+enum RefinedMergeSegment<'a> {
+    Context(Vec<&'a [u8]>),
+    Conflict {
+        ours: Vec<&'a [u8]>,
+        theirs: Vec<&'a [u8]>,
+    },
+}
+
+fn push_refined_context<'a>(segments: &mut Vec<RefinedMergeSegment<'a>>, lines: &[&'a [u8]]) {
+    if lines.is_empty() {
+        return;
+    }
+    if let Some(RefinedMergeSegment::Context(existing)) = segments.last_mut() {
+        existing.extend_from_slice(lines);
+    } else {
+        segments.push(RefinedMergeSegment::Context(lines.to_vec()));
+    }
+}
+
+fn push_refined_conflict<'a>(
+    segments: &mut Vec<RefinedMergeSegment<'a>>,
+    ours: &'a [u8],
+    theirs: &'a [u8],
+) {
+    let ours_lines = split_lines_preserving_eol(ours);
+    let theirs_lines = split_lines_preserving_eol(theirs);
+    if ours_lines.is_empty() || theirs_lines.is_empty() {
+        segments.push(RefinedMergeSegment::Conflict {
+            ours: ours_lines,
+            theirs: theirs_lines,
+        });
+        return;
+    }
+
+    let operations =
+        similar::capture_diff_slices(similar::Algorithm::Myers, &ours_lines, &theirs_lines);
+    let first_change = operations
+        .iter()
+        .position(|operation| operation.tag() != similar::DiffTag::Equal);
+    let Some(first_change) = first_change else {
+        push_refined_context(segments, &ours_lines);
+        return;
+    };
+    let last_change = operations
+        .iter()
+        .rposition(|operation| operation.tag() != similar::DiffTag::Equal)
+        .unwrap_or(first_change);
+
+    let first_old = operations[first_change].old_range();
+    let first_new = operations[first_change].new_range();
+    push_refined_context(segments, &ours_lines[..first_old.start]);
+    let mut group_old_start = first_old.start;
+    let mut group_new_start = first_new.start;
+
+    if first_change < last_change {
+        for operation in &operations[(first_change + 1)..last_change] {
+            if operation.tag() != similar::DiffTag::Equal {
+                continue;
+            }
+            let old = operation.old_range();
+            let new = operation.new_range();
+            segments.push(RefinedMergeSegment::Conflict {
+                ours: ours_lines[group_old_start..old.start].to_vec(),
+                theirs: theirs_lines[group_new_start..new.start].to_vec(),
+            });
+            push_refined_context(segments, &ours_lines[old.clone()]);
+            group_old_start = old.end;
+            group_new_start = new.end;
+        }
+    }
+
+    let last_old = operations[last_change].old_range();
+    let last_new = operations[last_change].new_range();
+    segments.push(RefinedMergeSegment::Conflict {
+        ours: ours_lines[group_old_start..last_old.end].to_vec(),
+        theirs: theirs_lines[group_new_start..last_new.end].to_vec(),
+    });
+    push_refined_context(segments, &ours_lines[last_old.end..]);
+}
+
+/// Apply Git's `XDL_MERGE_ZEALOUS_ALNUM` non-conflict simplification across
+/// consecutive conflict blocks (`xdiff/xmerge.c::xdl_simplify_non_conflicts`):
+/// any non-conflicting gap of at most 3 lines OR containing no ASCII
+/// alphanumeric bytes between two conflicts is absorbed into a single conflict.
+fn simplify_refined_merge_segments<'a>(
+    segments: Vec<RefinedMergeSegment<'a>>,
+) -> Vec<RefinedMergeSegment<'a>> {
+    let mut out: Vec<RefinedMergeSegment<'a>> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        match seg {
+            RefinedMergeSegment::Context(lines) => {
+                push_refined_context(&mut out, &lines);
+            }
+            RefinedMergeSegment::Conflict { ours, theirs } => {
+                let merge_with_gap = match out.as_slice() {
+                    [
+                        ..,
+                        RefinedMergeSegment::Conflict { .. },
+                        RefinedMergeSegment::Context(gap),
+                    ] => gap.len() <= 3 || !lines_contain_alnum(gap),
+                    _ => false,
+                };
+                if merge_with_gap {
+                    let gap = match out.pop() {
+                        Some(RefinedMergeSegment::Context(lines)) => lines,
+                        _ => Vec::new(),
+                    };
+                    if let Some(RefinedMergeSegment::Conflict {
+                        ours: prev_ours,
+                        theirs: prev_theirs,
+                    }) = out.last_mut()
+                    {
+                        prev_ours.extend_from_slice(&gap);
+                        prev_ours.extend(ours);
+                        prev_theirs.extend_from_slice(&gap);
+                        prev_theirs.extend(theirs);
+                        continue;
+                    }
+                }
+                if let Some(RefinedMergeSegment::Conflict {
+                    ours: prev_ours,
+                    theirs: prev_theirs,
+                }) = out.last_mut()
+                {
+                    prev_ours.extend(ours);
+                    prev_theirs.extend(theirs);
+                } else {
+                    out.push(RefinedMergeSegment::Conflict { ours, theirs });
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn refine_diffy_conflicts(
     conflicted: &[u8],
     marker_len: usize,
@@ -860,6 +1390,54 @@ pub(crate) fn refine_diffy_conflicts(
     let eol = conflict_marker_eol_for_inputs(&[ours_input, theirs_input, base_input]);
     let malformed = || "internal three-way merge produced malformed conflict markers".to_string();
 
+    if style == ConflictStyle::Merge {
+        let mut segments: Vec<RefinedMergeSegment<'_>> = Vec::new();
+        let mut cursor = 0usize;
+        let mut parsed = 0usize;
+        while let Some(open_start) = find_generated_marker(conflicted, cursor, &open) {
+            let context_lines = split_lines_preserving_eol(&conflicted[cursor..open_start]);
+            push_refined_context(&mut segments, &context_lines);
+            let ours_start = open_start + open.len();
+            let separator_start =
+                find_generated_marker(conflicted, ours_start, &separator).ok_or_else(malformed)?;
+            let theirs_start = separator_start + separator.len();
+            let close_start =
+                find_generated_marker(conflicted, theirs_start, &close).ok_or_else(malformed)?;
+            let ours = &conflicted[ours_start..separator_start];
+            let theirs = &conflicted[theirs_start..close_start];
+            push_refined_conflict(&mut segments, ours, theirs);
+            cursor = close_start + close.len();
+            parsed += 1;
+        }
+        if parsed == 0 {
+            return Err(malformed());
+        }
+        let trailing_lines = split_lines_preserving_eol(&conflicted[cursor..]);
+        push_refined_context(&mut segments, &trailing_lines);
+
+        let simplified = simplify_refined_merge_segments(segments);
+        let mut output = Vec::with_capacity(conflicted.len());
+        let mut has_conflicts = false;
+        for segment in simplified {
+            match segment {
+                RefinedMergeSegment::Context(lines) => append_lines(&mut output, &lines),
+                RefinedMergeSegment::Conflict { ours, theirs } => {
+                    has_conflicts = true;
+                    append_conflict_block(
+                        &mut output,
+                        &ours,
+                        None,
+                        &theirs,
+                        marker_len,
+                        eol,
+                        labels,
+                    );
+                }
+            }
+        }
+        return Ok((output, has_conflicts));
+    }
+
     let mut output = Vec::with_capacity(conflicted.len());
     let mut cursor = 0usize;
     let mut parsed = 0usize;
@@ -867,38 +1445,21 @@ pub(crate) fn refine_diffy_conflicts(
     while let Some(open_start) = find_generated_marker(conflicted, cursor, &open) {
         output.extend_from_slice(&conflicted[cursor..open_start]);
         let ours_start = open_start + open.len();
-        let (ours_end, base_range, separator_start) = match style {
-            ConflictStyle::Merge => {
-                let separator_start = find_generated_marker(conflicted, ours_start, &separator)
-                    .ok_or_else(malformed)?;
-                (separator_start, None, separator_start)
-            }
-            ConflictStyle::Diff3 | ConflictStyle::ZDiff3 => {
-                let original_start = find_generated_marker(conflicted, ours_start, &original)
-                    .ok_or_else(malformed)?;
-                let base_start = original_start + original.len();
-                let separator_start = find_generated_marker(conflicted, base_start, &separator)
-                    .ok_or_else(malformed)?;
-                (
-                    original_start,
-                    Some(base_start..separator_start),
-                    separator_start,
-                )
-            }
-        };
+        let original_start =
+            find_generated_marker(conflicted, ours_start, &original).ok_or_else(malformed)?;
+        let base_start = original_start + original.len();
+        let separator_start =
+            find_generated_marker(conflicted, base_start, &separator).ok_or_else(malformed)?;
         let theirs_start = separator_start + separator.len();
         let close_start =
             find_generated_marker(conflicted, theirs_start, &close).ok_or_else(malformed)?;
-        let ours = &conflicted[ours_start..ours_end];
+        let ours = &conflicted[ours_start..original_start];
+        let base = &conflicted[base_start..separator_start];
         let theirs = &conflicted[theirs_start..close_start];
         has_conflicts |= match style {
-            ConflictStyle::Merge => {
-                append_refined_merge_block(&mut output, ours, theirs, marker_len, eol, labels)
-            }
             ConflictStyle::Diff3 => {
-                let base_range = base_range.ok_or_else(malformed)?;
                 let ours_lines = split_lines_preserving_eol(ours);
-                let base_lines = split_lines_preserving_eol(&conflicted[base_range]);
+                let base_lines = split_lines_preserving_eol(base);
                 let theirs_lines = split_lines_preserving_eol(theirs);
                 append_conflict_block(
                     &mut output,
@@ -912,17 +1473,9 @@ pub(crate) fn refine_diffy_conflicts(
                 true
             }
             ConflictStyle::ZDiff3 => {
-                let base_range = base_range.ok_or_else(malformed)?;
-                append_zdiff3_block(
-                    &mut output,
-                    ours,
-                    &conflicted[base_range],
-                    theirs,
-                    marker_len,
-                    eol,
-                    labels,
-                )
+                append_zdiff3_block(&mut output, ours, base, theirs, marker_len, eol, labels)
             }
+            ConflictStyle::Merge => unreachable!("handled above"),
         };
         cursor = close_start + close.len();
         parsed += 1;

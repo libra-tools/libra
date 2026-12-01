@@ -7012,6 +7012,227 @@ fn branch_issue1040_compat_txn_snapshot() {
 }
 
 // ---------------------------------------------------------------------------
+// I1040-09 (issues/1040.md): `branch --git-compat` rejection boundaries & race
+// ---------------------------------------------------------------------------
+
+#[test]
+fn branch_issue1040_compat_one_arg() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "A"], root);
+    assert_cli_success(&out, "branch --git-compat -m A");
+    let cur = run_libra_command(&["branch", "--show-current"], root);
+    assert_cli_success(&cur, "branch --show-current after one-arg compat rename");
+    assert_eq!(String::from_utf8_lossy(&cur.stdout), "A\n");
+}
+
+#[test]
+fn branch_issue1040_compat_dest_exists() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["branch", "A"], root), "create A");
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], root);
+    assert!(
+        !out.status.success(),
+        "branch --git-compat -m main A must fail when destination A exists"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_other_worktree() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "create other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "linked", "other"], root),
+        "add linked worktree",
+    );
+    let linked = root.join(".libra/worktree/linked/linked");
+    assert!(
+        linked.is_dir(),
+        "expected linked worktree directory at {}",
+        linked.display()
+    );
+
+    // Case 1: main is checked out in the main worktree while running from the linked worktree.
+    let from_linked = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], &linked);
+    assert!(
+        !from_linked.status.success(),
+        "must reject compat rename when main is checked out in another worktree, stdout={}, stderr={}",
+        String::from_utf8_lossy(&from_linked.stdout),
+        String::from_utf8_lossy(&from_linked.stderr)
+    );
+
+    // Case 2: move `main` to the linked worktree and switch the main worktree to `other`,
+    // then attempt compat rename from the main worktree (main is checked out in `linked`).
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], &linked),
+        "detach linked worktree",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "other"], root),
+        "switch main worktree to other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &linked),
+        "switch linked worktree to main",
+    );
+    let from_main = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], root);
+    assert!(
+        !from_main.status.success(),
+        "must reject compat rename from main worktree when main is checked out in linked worktree, stdout={}, stderr={}",
+        String::from_utf8_lossy(&from_main.stdout),
+        String::from_utf8_lossy(&from_main.stderr)
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_source_not_main() {
+    // Variant 1: currently on a non-main branch (`other`).
+    let repo_other = setup_issue1040_main_repo();
+    let root_other = repo_other.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root_other),
+        "create other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "other"], root_other),
+        "switch other",
+    );
+    let out_other = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], root_other);
+    assert!(
+        !out_other.status.success(),
+        "must reject compat rename when current branch is not main"
+    );
+
+    // Variant 2: detached HEAD.
+    let repo_detached = setup_issue1040_main_repo();
+    let root_detached = repo_detached.path();
+    let head_oid = run_libra_command(&["rev-parse", "HEAD"], root_detached);
+    assert_cli_success(&head_oid, "rev-parse HEAD");
+    let oid = String::from_utf8_lossy(&head_oid.stdout).trim().to_string();
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &oid], root_detached),
+        "detach HEAD",
+    );
+    let out_detached = run_libra_command(
+        &["branch", "--git-compat", "-m", "main", "A"],
+        root_detached,
+    );
+    assert!(
+        !out_detached.status.success(),
+        "must reject compat rename when HEAD is detached"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_reserved_dest() {
+    let repo = setup_issue1040_main_repo();
+    let out = run_libra_command(
+        &["branch", "--git-compat", "-m", "main", "traces"],
+        repo.path(),
+    );
+    assert!(
+        !out.status.success(),
+        "branch --git-compat -m main traces must exit non-zero"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_rejects_force() {
+    let repo = setup_issue1040_main_repo();
+    let out = run_libra_command(&["branch", "--git-compat", "-M", "main", "A"], repo.path());
+    assert!(
+        !out.status.success(),
+        "branch --git-compat -M main A must exit non-zero"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_rejects_delete() {
+    let repo = setup_issue1040_main_repo();
+    let out = run_libra_command(&["branch", "--git-compat", "-d", "main"], repo.path());
+    assert!(
+        !out.status.success(),
+        "branch --git-compat -d main must exit non-zero"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_dest_race() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+
+    // Pick a distinct commit OID (`main~1`) for the concurrently injected target `A`.
+    let race_oid_out = run_libra_command(&["rev-parse", "main~1"], root);
+    assert_cli_success(&race_oid_out, "rev-parse main~1");
+    let race_oid = String::from_utf8_lossy(&race_oid_out.stdout)
+        .trim()
+        .to_string();
+
+    let pre_head_sym = run_libra_command(&["symbolic-ref", "HEAD"], root).stdout;
+    let pre_head_oid = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+    let pre_main_oid = run_libra_command(&["rev-parse", "refs/heads/main"], root).stdout;
+    let pre_main_meta =
+        run_libra_command(&["--json", "metadata", "list", "--branch", "main"], root).stdout;
+    let pre_main_reflog =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/main"], root).stdout;
+    let pre_head_reflog = run_libra_command(&["--json", "reflog", "show", "HEAD"], root).stdout;
+
+    let out = run_libra_command_with_env(
+        &["branch", "--git-compat", "-m", "main", "A"],
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BRANCH_RENAME_RACE", "create-dest-before-txn"),
+            ("LIBRA_TEST_BRANCH_RENAME_RACE_OID", race_oid.as_str()),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "concurrent destination creation before write txn must cause rename to fail"
+    );
+
+    // Injected target `A` and its OID must remain persisted.
+    let post_a = run_libra_command(&["rev-parse", "refs/heads/A"], root);
+    assert_cli_success(&post_a, "injected destination A must still exist");
+    assert_eq!(
+        String::from_utf8_lossy(&post_a.stdout).trim(),
+        race_oid,
+        "injected destination A must preserve its injected OID"
+    );
+
+    // `refs/heads/main`, `HEAD`, `main`'s metadata, and `main`'s/HEAD's reflog must equal pre-injection state.
+    assert_eq!(
+        run_libra_command(&["symbolic-ref", "HEAD"], root).stdout,
+        pre_head_sym
+    );
+    assert_eq!(
+        run_libra_command(&["rev-parse", "HEAD"], root).stdout,
+        pre_head_oid
+    );
+    assert_eq!(
+        run_libra_command(&["rev-parse", "refs/heads/main"], root).stdout,
+        pre_main_oid
+    );
+    assert_eq!(
+        run_libra_command(&["--json", "metadata", "list", "--branch", "main"], root).stdout,
+        pre_main_meta
+    );
+    assert_eq!(
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/main"], root).stdout,
+        pre_main_reflog
+    );
+    assert_eq!(
+        run_libra_command(&["--json", "reflog", "show", "HEAD"], root).stdout,
+        pre_head_reflog
+    );
+}
+
+// ---------------------------------------------------------------------------
 // F553-07 & F553-08 (issues/553.md): `branch --format %(contents:lines=N)`
 // ---------------------------------------------------------------------------
 
@@ -7288,5 +7509,95 @@ fn issue_553_contents_edges_shared() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "main|line1|line1\n    |line1\n    \n    line3\nnolf|no-lf-1|no-lf-1\n    no-lf-2|no-lf-1\n    no-lf-2\n"
+    );
+}
+
+#[test]
+fn issue_553_if_validation_shared() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "branch other",
+    );
+
+    let empty_repo = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init"], empty_repo.path()),
+        "init empty repo",
+    );
+
+    let assert_dup_then_rejected = |label: &str, args: &[&str], cwd: &Path| {
+        let out = run_libra_command(args, cwd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "{label}: expected exit 129, stderr={stderr}"
+        );
+        // AC4: No partial stdout on format error.
+        assert!(
+            out.stdout.is_empty(),
+            "{label}: expected 0-byte stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            stderr.contains("format: %(then) atom used more than once"),
+            "{label}: expected duplicate %(then) diagnostic, stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "{label}: expected LBR-CLI-002, stderr={stderr}"
+        );
+    };
+
+    // AC1: With branches, `branch --format` rejects duplicate `%(then)` before any output.
+    assert_dup_then_rejected(
+        "AC1 with branches (false cond)",
+        &["branch", "--format=%(if) %(then) %(then) %(end)"],
+        root,
+    );
+    assert_dup_then_rejected(
+        "AC1 with branches (true cond)",
+        &[
+            "branch",
+            "--format=%(refname) %(if)%(refname)%(then)a%(then)b%(end)",
+        ],
+        root,
+    );
+
+    // AC2: With zero branches (unborn repo AND empty `--list` pattern), rejects duplicate `%(then)` before any output.
+    assert_dup_then_rejected(
+        "AC2 zero branches (unborn)",
+        &["branch", "--format=%(if) %(then) %(then) %(end)"],
+        empty_repo.path(),
+    );
+    assert_dup_then_rejected(
+        "AC2 zero branches (empty --list match)",
+        &[
+            "branch",
+            "--list",
+            "__no_such_branch__",
+            "--format=%(if) %(then) %(then) %(end)",
+        ],
+        root,
+    );
+
+    // AC3: Unselected branch containing duplicate `%(then)` (both unselected else and unselected then) is rejected before any output.
+    assert_dup_then_rejected(
+        "AC3 unselected else-branch",
+        &[
+            "branch",
+            "--format=%(refname)%(if)%(refname)%(then)ok%(else)%(if) %(then) %(then) %(end)%(end)",
+        ],
+        root,
+    );
+    assert_dup_then_rejected(
+        "AC3 unselected then-branch",
+        &[
+            "branch",
+            "--format=%(refname)%(if) %(then)%(if) %(then) %(then) %(end)%(else)ok%(end)",
+        ],
+        root,
     );
 }

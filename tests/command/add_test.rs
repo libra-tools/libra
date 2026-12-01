@@ -6524,3 +6524,117 @@ fn test_shared_repo_index_chmod_failure_is_io_error() {
         "existing .libra/index must remain unchanged when index chmod fails"
     );
 }
+
+// ============================================================================
+// I660-26 (issues/660.md): `add` refresh I/O failure reports path, says
+// "index is not updated", exits non-zero, and preserves on-disk index bytes.
+// ============================================================================
+
+fn setup_i660_26_refresh_io_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+    fs::write(root.join("sub/tracked.txt"), "unchanged-body\n").expect("write tracked file");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/tracked.txt"], root),
+        "stage tracked file",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit tracked file",
+    );
+    // Stage-candidate companion file so `add .` enters the normal staging + refresh path
+    // and would otherwise rewrite `.libra/index` unless refresh fails closed before save.
+    fs::write(root.join("new.txt"), "pending-content\n").expect("write pending file");
+    repo
+}
+
+#[test]
+fn add_refresh_io_error_reports_path() {
+    let repo = setup_i660_26_refresh_io_repo();
+    let root = repo.path();
+    let out = super::run_libra_command_with_env(
+        &["add", "."],
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("sub/tracked.txt"),
+        "AC1: expected failing repo-relative path 'sub/tracked.txt' in stderr, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(&root.display().to_string()),
+        "security: error message must not leak absolute repo path '{}', got:\n{stderr}",
+        root.display()
+    );
+}
+
+#[test]
+fn add_refresh_io_error_says_index_not_updated() {
+    let repo = setup_i660_26_refresh_io_repo();
+    let out = super::run_libra_command_with_env(
+        &["add", "."],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("index is not updated"),
+        "AC2: expected 'index is not updated' in stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn add_refresh_io_error_nonzero_exit() {
+    let repo = setup_i660_26_refresh_io_repo();
+    let out = super::run_libra_command_with_env(
+        &["add", "."],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "AC3: expected non-zero exit status, got {:?}, stderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn add_refresh_io_error_preserves_index() {
+    let repo = setup_i660_26_refresh_io_repo();
+    let root = repo.path();
+    let index_path = root.join(".libra/index");
+    let before = fs::read(&index_path).expect("read .libra/index before add");
+
+    let out = super::run_libra_command_with_env(
+        &["add", "."],
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "precondition: add must fail on refresh I/O error"
+    );
+
+    let after = fs::read(&index_path).expect("read .libra/index after add");
+    assert_eq!(
+        before, after,
+        "AC4: .libra/index bytes must remain unchanged when refresh fails with an I/O error"
+    );
+}

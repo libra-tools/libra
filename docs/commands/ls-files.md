@@ -70,6 +70,7 @@ without printing panic/backtrace or `Broken pipe` diagnostics.
 | `--exclude-standard` | With `--others`, honor standard Git/Libra ignore sources (`.gitignore`, the worktree-local `info/exclude` — `.libra/info/exclude`, plus `.git/info/exclude` in Git- or dual-layout trees — `core.excludesFile`, and `.libraignore`). |
 | `-x`, `--exclude <pattern>` | Skip untracked files matching `<pattern>` (gitignore syntax) from the `--others` listing. Repeatable; supplements `--exclude-standard`. With `-i` the pattern instead defines the ignored set. |
 | `-X`, `--exclude-from <file>` | Read additional exclude patterns from `<file>` (one per line; `#` comments and blank lines skipped) and apply them like `-x`. Repeatable. |
+| `--exclude-per-directory <file>` | Read additional exclude patterns from `<file>` in each directory traversed for `--others` (stacked along the ancestor directory chain with parent-directory dominance and CRLF/negation support). Precedence is `-x`/`-X` > `--exclude-per-directory` > `--exclude-standard`. Missing rule files, directories at the rule path, and malformed lines such as unclosed `[` are skipped without error (matching Git). |
 | `--error-unmatch` | Render any matched records to stdout first (both cached and `--others`, including the existing `data` envelope under `--json`/`--machine`), then exit 1 with `LBR-CLI-003` on stderr if any explicit positive pathspec matches no files. |
 | `--debug` | Append Git's cached-stat block after each cached record: `ctime: <s>:<ns>`, `mtime: <s>:<ns>`, `dev`/`ino`, `uid`/`gid`, `size`/`flags`. Untracked (`-o`) rows have no cached stat and print the path only. Composes with `-s`/`-t`/`--eol`. |
 | `--eol` | Prefix each cached entry with `i/<eol> w/<eol> attr/<attr>` line-ending info: `<eol>` is `lf`/`crlf`/`mixed`/`none`/`-text` (binary) for the index blob (`i/`) and the worktree file (`w/`). Byte-compatible with `git ls-files --eol`; `attr/` is currently empty because line-ending attribute reporting is not implemented. |
@@ -90,6 +91,7 @@ libra ls-files --others --directory --no-empty-directory --exclude-standard
 libra ls-files --others --exclude-standard
 libra ls-files -o -x '*.log'              # untracked files except *.log
 libra ls-files -o -X .extra-excludes      # read extra exclude patterns from a file
+libra ls-files -o --exclude-per-directory=.gitignore  # read per-directory exclude files
 libra ls-files -i -o --exclude-standard   # only the ignored untracked files
 libra ls-files tracked-dir
 libra ls-files --others --exclude-standard others-dir

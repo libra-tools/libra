@@ -59,6 +59,7 @@ skip-worktree 条目（见 [`update-index`](update-index.md)）会出现在普�
 | `--exclude-standard` | 与 `--others` 一起使用时，遵循标准 Git/Libra ignore 来源（`.gitignore`、worktree 本地 `info/exclude`——`.libra/info/exclude`，Git 或双布局树还包括 `.git/info/exclude`——`core.excludesFile` 和 `.libraignore`）。 |
 | `-x`、`--exclude <pattern>` | 从 `--others` 列表中跳过匹配 `<pattern>`（gitignore 语法）的未跟踪文件。可重复；叠加 `--exclude-standard`。配合 `-i` 时该 pattern 改为定义 ignored 集。 |
 | `-X`、`--exclude-from <file>` | 从 `<file>` 读取额外 exclude 模式（每行一个；忽略 `#` 注释和空行）并按 `-x` 应用。可重复。 |
+| `--exclude-per-directory <file>` | 在 `--others` 遍历的每个目录中读取名为 `<file>` 的额外 exclude 规则文件（沿祖先目录链叠加生效、遵循父目录支配，支持 CRLF 换行与 `!` 取反）。来源优先级为 `-x`/`-X` > `--exclude-per-directory` > `--exclude-standard`。缺失规则文件、规则路径为目录及含未闭合 `[` 的规则行按 Git 语义跳过而不报错。 |
 | `--error-unmatch` | 先将已匹配的记录输出到 stdout（覆盖 cached 与 `--others`，且在 `--json`/`--machine` 下保留既有 `data` 信封），若任一显式正向 pathspec 无匹配，再以退出码 1 和 `LBR-CLI-003` 报错。 |
 | `--eol` | 为每个 cached 条目加前缀行尾信息 `i/<eol> w/<eol> attr/<attr>`：`<eol>` 为 index blob（`i/`）与工作树文件（`w/`）的 `lf`/`crlf`/`mixed`/`none`/`-text`（二进制）。与 `git ls-files --eol` 字节一致；line-ending attribute 报告尚未实现，因此 `attr/` 当前为空。 |
 | `-z` | 输出 NUL 分隔的文本记录而不是换行分隔；仅限文本模式，不能与 `--json` / `--machine` 组合。 |
@@ -78,6 +79,7 @@ libra ls-files --others --directory --no-empty-directory --exclude-standard
 libra ls-files --others --exclude-standard
 libra ls-files -o -x '*.log'              # 未跟踪文件，排除 *.log
 libra ls-files -o -X .extra-excludes      # 从文件读取额外 exclude 模式
+libra ls-files -o --exclude-per-directory=.gitignore  # 按目录读取额外 exclude 规则文件
 libra ls-files -i -o --exclude-standard   # 仅被忽略的未跟踪文件
 libra ls-files tracked-dir
 libra ls-files --others --exclude-standard others-dir

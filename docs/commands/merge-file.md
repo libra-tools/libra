@@ -8,7 +8,7 @@ conflict markers are identical.
 ## Synopsis
 
 ```
-libra merge-file [--object-id] [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--theirs|--union] [-L <label>]... [--marker-size=<n>] <current> <base> <other>
+libra merge-file [--object-id] [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--theirs|--union] [-L <label>]... [--marker-size=<n>] [--diff-algorithm=<algorithm>] <current> <base> <other>
 ```
 
 ## Description
@@ -32,9 +32,17 @@ outside a repository), the base section is included between `|||||||` and
 `=======`. Explicit `--diff3` overrides a valid `merge` config value. Invalid
 `merge.conflictStyle` values fail before CLI overrides take effect (exit `128`),
 and `merge.conflictStyle=zdiff3` is explicitly rejected as unsupported rather
-than falling back to `merge`. Note: config-driven `diff3` selects the same
-renderer as explicit `--diff3`; full Git conflict-hunk simplification remains
-tracked separately.
+than falling back to `merge`. In default `merge` conflict style, conflict
+refinement applies Git's `XDL_MERGE_ZEALOUS_ALNUM` rules: equal postimage runs
+within a conflict are refined, and consecutive conflict hunks separated by at
+most three non-conflicting lines or by lines containing no ASCII alphanumeric
+characters are collapsed into a single conflict block.
+
+With `--diff-algorithm=<algorithm>`, three-way merging runs on the selected
+diff backend (`myers` / `default`, or `histogram`, which can avoid spurious
+conflicts on structural C/code changes). Unknown algorithms fail before any
+file read or write (`LBR-CLI-002`, exit `129`); `minimal` and `patience` are
+explicitly rejected as not yet supported (`LBR-UNSUPPORTED-001`, exit `128`).
 
 With `--union` (or the `union` merge driver), conflicting hunks concatenate
 `<current>` then `<other>`; when `<current>` does not end with a newline, a
@@ -62,9 +70,10 @@ a NUL byte is still rejected before driver dispatch.
 
 | Option | Description | Example |
 |--------|-------------|---------|
-| `--object-id` | Treat `<current>`, `<base>`, and `<other>` as object identifiers rather than working-tree files. Current stage supports read-only clean `-p` merges inside a normal SHA-1 worktree using full 40-hex SHA-1 blob OIDs and/or canonical repo-root `:path` index specs (reading stage 0 from the selected repository's own index; missing/non-blob OIDs or missing index paths fail with exit `128` before merging, and object store/index/refs/worktree remain unchanged). Pre-parse validation explicitly rejects absolute paths, `..` traversal, stage specs `:0:`–`:3:`, revision/tree expressions, and search expressions without falling back to filesystem paths. SHA-256 repositories, linked worktrees, conflicts, non-`-p` blob writes, and `--json`/`--machine` with `--object-id` are explicitly rejected as not yet implemented. | `libra merge-file --object-id -p :ours.txt :orig.txt :theirs.txt` |
+| `--object-id` | Treat `<current>`, `<base>`, and `<other>` as object identifiers rather than working-tree files. Current stage supports read-only clean `-p` merges inside a normal SHA-1 or SHA-256 worktree using full blob OIDs (40-hex SHA-1 or 64-hex SHA-256 matching the selected repository's hash format) and/or canonical repo-root `:path` index specs (reading stage 0 from the selected repository's own index; missing/non-blob OIDs or missing index paths fail with exit `128` before merging, and object store/index/refs/worktree remain unchanged). Pre-parse validation explicitly rejects absolute paths, `..` traversal, stage specs `:0:`–`:3:`, revision/tree expressions, and search expressions without falling back to filesystem paths. Linked worktrees, conflicts, non-`-p` blob writes, and `--json`/`--machine` with `--object-id` are explicitly rejected as not yet implemented. | `libra merge-file --object-id -p :ours.txt :orig.txt :theirs.txt` |
 | `-p`, `--stdout` | Print the merged result to stdout; do not modify `<current>`. | `libra merge-file -p a b c` |
 | `--diff3` | Include the `<base>` section in conflict markers. | `libra merge-file --diff3 -p a b c` |
+| `--diff-algorithm <ALGORITHM>` | Select the diff backend for three-way merging: `myers` (or `default`) or `histogram`. Unknown values fail with exit `129` (`LBR-CLI-002`) before writing; `minimal` and `patience` fail with exit `128` (`LBR-UNSUPPORTED-001`). | `libra merge-file --diff-algorithm=histogram -p ours.c base.c theirs.c` |
 | `-q`, `--quiet` | Suppress conflict warnings; `merge-file` already stays silent like Git, so this is a no-op. | `libra merge-file -q a b c` |
 | `--json` / `--machine` | Structured output: `{ conflict, written, merged? }` (`merged` only with `-p`). Rejected with `--object-id` in the current stage. | `libra --json merge-file -p a b c` |
 
@@ -74,7 +83,8 @@ a NUL byte is still rejected before driver dispatch.
 |------|---------|
 | `0` | Clean merge (no conflicts). |
 | `1` | The merge produced conflicts (markers are still emitted). Fixed at `1` regardless of the number of conflicts. |
-| `128` | Error: a missing/unreadable input, or a binary file (a NUL byte was found). |
+| `128` | Error: a missing/unreadable input, binary file (NUL byte), unsupported option/value, or invalid `merge.conflictStyle`. |
+| `129` | Usage error: unknown `--diff-algorithm` or invalid CLI flag. |
 
 ## Examples
 
@@ -87,6 +97,9 @@ libra merge-file ours.txt base.txt theirs.txt
 
 # diff3-style markers that also show the common ancestor
 libra merge-file --diff3 -p ours.txt base.txt theirs.txt
+
+# Use the histogram diff algorithm to avoid spurious structural conflicts
+libra merge-file --diff-algorithm=histogram -p ours.c base.c theirs.c
 ```
 
 ## Comparison with Git
@@ -96,13 +109,18 @@ libra merge-file --diff3 -p ours.txt base.txt theirs.txt
 | Three-way merge to stdout | `libra merge-file -p a b c` | `git merge-file -p a b c` |
 | Merge in place | `libra merge-file a b c` | `git merge-file a b c` |
 | diff3 markers | `libra merge-file --diff3 …` | `git merge-file --diff3 …` |
+| Histogram diff algorithm | `libra merge-file --diff-algorithm=histogram …` | `git merge-file --diff-algorithm=histogram …` |
 
-Differences and deferred options: conflict markers are labelled `ours` / `theirs`
-(consistent with `libra merge`), not the file names; the conflict exit code is
-fixed at `1` (Git reports the conflict count); and `-L <label>`, `--ours` /
-`--theirs` / `--union`, and `--marker-size` are supported:
-`--ours`/`--theirs` resolve every conflict toward one side (clean result),
-`--union` concatenates both sides of a conflicting hunk (never reports a
-conflict), `-L <label>` (up to three times) renames the ours/base/theirs
-marker labels — the default labels are the FILE NAMES, matching Git — and
-`--marker-size <n>` widens the marker lines (default 7).
+Differences and deferred options: default conflict marker labels are the input
+file names (matching Git), overridable with up to three `-L <label>` options;
+`--ours`/`--theirs` resolve every conflict toward one side, `--union`
+concatenates both sides of a conflicting hunk (inserting a separator newline
+when `<current>` lacks a trailing newline), `--marker-size <n>` widens the
+marker lines (default 7), `--diff-algorithm` supports `myers`/`default` and
+`histogram` (`minimal`/`patience` deferred), and default `merge` style applies
+`XDL_MERGE_ZEALOUS_ALNUM` conflict hunk simplification. `--object-id` currently
+supports read-only clean `-p` merges in normal SHA-1 and SHA-256 worktrees for
+full blob OIDs and canonical `:path` index entries (linked worktrees, conflicts,
+non-`-p` persistence, and structured output with `--object-id` remain deferred).
+The conflict exit code is fixed at `1` (Git reports the conflict count), and
+`merge.conflictStyle=zdiff3` is not yet supported.

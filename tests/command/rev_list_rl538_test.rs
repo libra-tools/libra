@@ -7,7 +7,7 @@ use std::{fs, path::PathBuf, process::Output};
 
 use tempfile::TempDir;
 
-use super::{assert_cli_success, run_libra_command_with_env};
+use super::{assert_cli_success, run_libra_command_with_env, run_libra_command_with_stdin_and_env};
 
 struct RlFixture {
     _root: TempDir,
@@ -64,6 +64,24 @@ impl RlFixture {
         let out = self.run(&["rev-parse", spec]);
         assert_cli_success(&out, &format!("rev-parse {spec}"));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn run_with_stdin(&self, args: &[&str], stdin_body: &str) -> Output {
+        let home = self.home_dir.to_string_lossy().to_string();
+        let xdg = self.xdg_dir.to_string_lossy().to_string();
+        let global_db = self.global_db.to_string_lossy().to_string();
+        let system_db = self.system_db.to_string_lossy().to_string();
+        run_libra_command_with_stdin_and_env(
+            args,
+            &self.repo_dir,
+            stdin_body,
+            &[
+                ("HOME", &home),
+                ("XDG_CONFIG_HOME", &xdg),
+                ("LIBRA_CONFIG_GLOBAL_DB", &global_db),
+                ("LIBRA_CONFIG_SYSTEM_DB", &system_db),
+            ],
+        )
     }
 }
 
@@ -820,4 +838,376 @@ fn rl02_json_keeps_paths() {
         no_names_json["data"]["objects"],
         base_json["data"]["objects"]
     );
+}
+
+// --- RL-03: `--header` raw commit blocks (8 integration gates) ---
+
+const RL03_RAW_COMMIT_OID: &str = "f1a21be5232868bc3e3548c6b4d0cf982545e316";
+
+/// GC-RL-04 fixture `rl_f2h()`: `rl_f2()` plus the raw commit written via
+/// `hash-object -t commit -w --stdin` matching probe #14.
+fn rl_f2h() -> RlFixture {
+    let fx = rl_f2();
+    let raw_commit = concat!(
+        "tree 4158b467b3785792a82c1d90816426808b0558c2\n",
+        "author T <t@e> 1700000000 +0000\n",
+        "committer T <t@e> 1700000000 +0000\n",
+        "\n",
+        "\n",
+        "subj\n",
+        "\n",
+        "body line\n",
+        "  indented\n",
+        "\n",
+        "\n",
+    );
+    let out = fx.run_with_stdin(
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        raw_commit,
+    );
+    assert_cli_success(&out, "hash-object -t commit -w --stdin");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        RL03_RAW_COMMIT_OID
+    );
+    fx
+}
+
+#[test]
+fn rl03_raw_layout() {
+    let fx = rl_f2h();
+    let out = fx.run(&["rev-list", "--header", RL03_RAW_COMMIT_OID]);
+    assert_cli_success(&out, "rev-list --header raw commit");
+    let expected = concat!(
+        "f1a21be5232868bc3e3548c6b4d0cf982545e316\n",
+        "tree 4158b467b3785792a82c1d90816426808b0558c2\n",
+        "author T <t@e> 1700000000 +0000\n",
+        "committer T <t@e> 1700000000 +0000\n",
+        "\n",
+        "    subj\n",
+        "    \n",
+        "    body line\n",
+        "      indented\n",
+        "\0",
+    );
+    assert_eq!(out.stdout, expected.as_bytes());
+}
+
+#[test]
+fn rl03_nul_after_each() {
+    let fx = rl_f2h();
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "--header", "--max-count=2", "HEAD"]);
+    assert_cli_success(&out, "rev-list --header --max-count=2 HEAD");
+    let replaced = String::from_utf8_lossy(&out.stdout).replace('\0', "Q");
+    let q_lines: Vec<&str> = replaced
+        .lines()
+        .filter(|line| line.starts_with('Q'))
+        .collect();
+    let expected_first = format!("Q{head_prev}");
+    assert_eq!(q_lines, vec![expected_first.as_str(), "Q"]);
+}
+
+#[test]
+fn rl03_parents_line() {
+    let fx = rl_f2h();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "--header", "--parents", "-1", "HEAD"]);
+    assert_cli_success(&out, "rev-list --header --parents -1 HEAD");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    assert_eq!(first, format!("{head} {head_prev}"));
+}
+
+#[test]
+fn rl03_timestamp_line() {
+    let fx = rl_f2h();
+    let head = fx.rev_parse("HEAD");
+    let out = fx.run(&["rev-list", "--header", "--timestamp", "-1", "HEAD"]);
+    assert_cli_success(&out, "rev-list --header --timestamp -1 HEAD");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    assert_eq!(first, format!("1700000100 {head}"));
+}
+
+#[test]
+fn rl03_left_right_line() {
+    let fx = rl_f2h();
+    let head = fx.rev_parse("HEAD");
+    let out = fx.run(&[
+        "rev-list",
+        "--header",
+        "--left-right",
+        "-1",
+        "HEAD...HEAD~1",
+    ]);
+    assert_cli_success(&out, "rev-list --header --left-right -1 HEAD...HEAD~1");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap_or("");
+    assert_eq!(first, format!("<{head}"));
+}
+
+#[test]
+fn rl03_objects_follow_nul() {
+    let fx = rl_f2h();
+    let out = fx.run(&["rev-list", "--header", "--objects", "-1", "HEAD~1"]);
+    assert_cli_success(&out, "rev-list --header --objects -1 HEAD~1");
+    let nul_positions: Vec<usize> = out
+        .stdout
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &b)| (b == 0).then_some(idx))
+        .collect();
+    assert_eq!(nul_positions.len(), 1, "expected exactly one NUL byte");
+    let after_nul = &out.stdout[nul_positions[0] + 1..];
+    let expected = concat!(
+        "94cb0eb5dd7d7427095bdce335effc1f13582448 \n",
+        "637f0347d31dad180d6fc7f6720c187b05a8754c unwanted_file\n",
+        "ac3e272b72bbf89def8657766b855d0656630ed4 wanted_file\n",
+    );
+    assert_eq!(after_nul, expected.as_bytes());
+}
+
+#[test]
+fn rl03_count_ignores_header() {
+    let fx = rl_f2h();
+    let out = fx.run(&["rev-list", "--header", "--count", "HEAD"]);
+    assert_cli_success(&out, "rev-list --header --count HEAD");
+    assert_eq!(out.stdout, b"2\n");
+}
+
+#[test]
+fn rl03_json_unchanged() {
+    let fx = rl_f2h();
+    let baseline = fx.run(&["--json", "rev-list", "HEAD"]);
+    assert_cli_success(&baseline, "--json rev-list HEAD");
+    let with_header = fx.run(&["--json", "rev-list", "--header", "HEAD"]);
+    assert_cli_success(&with_header, "--json rev-list --header HEAD");
+    let base_json: serde_json::Value =
+        serde_json::from_slice(&baseline.stdout).expect("parse baseline json");
+    let header_json: serde_json::Value =
+        serde_json::from_slice(&with_header.stdout).expect("parse header json");
+    assert_eq!(header_json["data"], base_json["data"]);
+}
+
+// --- RL-04: `-z` NUL framing & incompatible combinations (56 refusal + 8 success = 64 gates) ---
+
+rl_refusal_gates!(
+    U,
+    (
+        rl04_timestamp__msg,
+        rl04_timestamp__code,
+        rl04_timestamp__exit,
+        rl04_timestamp__stdout,
+        rl04_timestamp__json,
+        rl04_timestamp__machine_lines,
+        rl04_timestamp__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "-z", "--timestamp", "HEAD"],
+    "-z option used with unsupported option"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl04_header__msg,
+        rl04_header__code,
+        rl04_header__exit,
+        rl04_header__stdout,
+        rl04_header__json,
+        rl04_header__machine_lines,
+        rl04_header__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "-z", "--header", "HEAD"],
+    "-z option used with unsupported option"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl04_disk_usage__msg,
+        rl04_disk_usage__code,
+        rl04_disk_usage__exit,
+        rl04_disk_usage__stdout,
+        rl04_disk_usage__json,
+        rl04_disk_usage__machine_lines,
+        rl04_disk_usage__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "-z", "--disk-usage", "HEAD"],
+    "-z option used with unsupported option"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl04_objects_edge__msg,
+        rl04_objects_edge__code,
+        rl04_objects_edge__exit,
+        rl04_objects_edge__stdout,
+        rl04_objects_edge__json,
+        rl04_objects_edge__machine_lines,
+        rl04_objects_edge__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "-z", "--objects-edge", "HEAD~1..HEAD"],
+    "-z option used with unsupported option"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl04_objects_edge_aggressive__msg,
+        rl04_objects_edge_aggressive__code,
+        rl04_objects_edge_aggressive__exit,
+        rl04_objects_edge_aggressive__stdout,
+        rl04_objects_edge_aggressive__json,
+        rl04_objects_edge_aggressive__machine_lines,
+        rl04_objects_edge_aggressive__machine_json
+    ),
+    rl_f2(),
+    [
+        "rev-list",
+        "-z",
+        "--objects-edge-aggressive",
+        "HEAD~1..HEAD"
+    ],
+    "-z option used with unsupported option"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl04_left_right__msg,
+        rl04_left_right__code,
+        rl04_left_right__exit,
+        rl04_left_right__stdout,
+        rl04_left_right__json,
+        rl04_left_right__machine_lines,
+        rl04_left_right__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "-z", "--left-right", "HEAD...HEAD~1"],
+    "-z option used with unsupported option"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl04_cherry_mark__msg,
+        rl04_cherry_mark__code,
+        rl04_cherry_mark__exit,
+        rl04_cherry_mark__stdout,
+        rl04_cherry_mark__json,
+        rl04_cherry_mark__machine_lines,
+        rl04_cherry_mark__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "-z", "--cherry-mark", "HEAD...HEAD~1"],
+    "-z option used with unsupported option"
+);
+rl_refusal_gates!(
+    U,
+    (
+        rl04_cherry__msg,
+        rl04_cherry__code,
+        rl04_cherry__exit,
+        rl04_cherry__stdout,
+        rl04_cherry__json,
+        rl04_cherry__machine_lines,
+        rl04_cherry__machine_json
+    ),
+    rl_f2(),
+    ["rev-list", "-z", "--cherry", "HEAD...HEAD~1"],
+    "-z option used with unsupported option"
+);
+
+#[test]
+fn rl04_commits() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "-z", "HEAD"]);
+    assert_cli_success(&out, "rev-list -z HEAD");
+    assert_eq!(out.stdout, format!("{head}\0{head_prev}\0").into_bytes());
+}
+
+#[test]
+fn rl04_objects() {
+    let fx = rl_f2();
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "-z", "--objects", "HEAD~1"]);
+    assert_cli_success(&out, "rev-list -z --objects HEAD~1");
+    let expected = format!(
+        "{head_prev}\0\
+94cb0eb5dd7d7427095bdce335effc1f13582448\0\
+637f0347d31dad180d6fc7f6720c187b05a8754c\0path=unwanted_file\0\
+ac3e272b72bbf89def8657766b855d0656630ed4\0path=wanted_file\0"
+    );
+    assert_eq!(out.stdout, expected.into_bytes());
+}
+
+#[test]
+fn rl04_objects_no_names() {
+    let fx = rl_f2();
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "-z", "--objects", "--no-object-names", "HEAD~1"]);
+    assert_cli_success(&out, "rev-list -z --objects --no-object-names HEAD~1");
+    let expected = format!(
+        "{head_prev}\0\
+94cb0eb5dd7d7427095bdce335effc1f13582448\0\
+637f0347d31dad180d6fc7f6720c187b05a8754c\0\
+ac3e272b72bbf89def8657766b855d0656630ed4\0"
+    );
+    assert_eq!(out.stdout, expected.into_bytes());
+}
+
+#[test]
+fn rl04_boundary() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "-z", "--boundary", "HEAD~1..HEAD"]);
+    assert_cli_success(&out, "rev-list -z --boundary HEAD~1..HEAD");
+    assert_eq!(
+        out.stdout,
+        format!("{head}\0{head_prev}\0boundary=yes\0").into_bytes()
+    );
+}
+
+#[test]
+fn rl04_parents() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "-z", "--parents", "HEAD"]);
+    assert_cli_success(&out, "rev-list -z --parents HEAD");
+    assert_eq!(
+        out.stdout,
+        format!("{head} {head_prev}\0{head_prev}\0").into_bytes()
+    );
+}
+
+#[test]
+fn rl04_reverse() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let head_prev = fx.rev_parse("HEAD~1");
+    let out = fx.run(&["rev-list", "-z", "--reverse", "HEAD"]);
+    assert_cli_success(&out, "rev-list -z --reverse HEAD");
+    assert_eq!(out.stdout, format!("{head_prev}\0{head}\0").into_bytes());
+}
+
+#[test]
+fn rl04_count() {
+    let fx = rl_f2();
+    let out = fx.run(&["rev-list", "-z", "--count", "HEAD"]);
+    assert_cli_success(&out, "rev-list -z --count HEAD");
+    assert_eq!(out.stdout, b"2\n");
+}
+
+#[test]
+fn rl04_left_only() {
+    let fx = rl_f2();
+    let head = fx.rev_parse("HEAD");
+    let out = fx.run(&["rev-list", "-z", "--left-only", "HEAD...HEAD~1"]);
+    assert_cli_success(&out, "rev-list -z --left-only HEAD...HEAD~1");
+    assert_eq!(out.stdout, format!("{head}\0").into_bytes());
 }

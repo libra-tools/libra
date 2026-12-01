@@ -26,7 +26,13 @@ use clap::Parser;
 use git_internal::{
     errors::GitError,
     hash::ObjectHash,
-    internal::object::{blob::Blob, commit::Commit, tree::Tree, types::ObjectType},
+    internal::object::{
+        ObjectTrait,
+        blob::Blob,
+        commit::Commit,
+        tree::{Tree, TreeItemMode},
+        types::ObjectType,
+    },
 };
 
 use crate::{
@@ -173,6 +179,18 @@ pub struct CatFileArgs {
     #[clap(long = "batch-all-objects")]
     pub batch_all_objects: bool,
 
+    /// Follows symbolic links inside the tree when resolving `<tree-ish>:<path>`
+    /// in batch modes (`--batch`, `--batch-check`, `--batch-command`). Index
+    /// paths (`:<path>`) are not followed. Overrides an earlier
+    /// `--no-follow-symlinks`. Requires a batch mode.
+    #[clap(long = "follow-symlinks", overrides_with = "no_follow_symlinks")]
+    pub follow_symlinks: bool,
+
+    /// Do not follow symbolic links when resolving `<tree-ish>:<path>` in batch
+    /// modes, overriding an earlier `--follow-symlinks`.
+    #[clap(long = "no-follow-symlinks", overrides_with = "follow_symlinks")]
+    pub no_follow_symlinks: bool,
+
     // ── AI object modes ─────────────────────────────────────────────────
     /// Pretty-print an AI object by ID across all stored AI types, or disambiguate with TYPE:ID.
     #[clap(long = "ai", value_name = "ID", group = "mode")]
@@ -213,6 +231,12 @@ impl CatFileArgs {
         } else {
             (b'\n', b'\n')
         }
+    }
+
+    /// Whether symlink following is enabled in batch modes (last of
+    /// `--follow-symlinks` / `--no-follow-symlinks` wins; `CF-09`).
+    pub(crate) fn follow_symlinks_enabled(&self) -> bool {
+        self.follow_symlinks
     }
 }
 
@@ -570,8 +594,14 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
             .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
+    if args.follow_symlinks && !is_batch_mode {
+        return Err(CliError::fatal("'--follow-symlinks' requires a batch mode")
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+
     let buffered = args.is_buffered();
     let (in_delim, out_delim) = args.batch_delimiters();
+    let follow_symlinks = args.follow_symlinks_enabled();
 
     if args.batch_all_objects {
         if !is_batch_mode {
@@ -613,15 +643,15 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
     }
 
     if let Some(fmt) = &args.batch_check {
-        return run_batch(false, fmt, buffered, in_delim, out_delim).await;
+        return run_batch(false, fmt, buffered, in_delim, out_delim, follow_symlinks).await;
     }
 
     if let Some(fmt) = &args.batch {
-        return run_batch(true, fmt, buffered, in_delim, out_delim).await;
+        return run_batch(true, fmt, buffered, in_delim, out_delim, follow_symlinks).await;
     }
 
     if let Some(fmt) = &args.batch_command {
-        return run_batch_command(fmt, buffered, in_delim, out_delim).await;
+        return run_batch_command(fmt, buffered, in_delim, out_delim, follow_symlinks).await;
     }
 
     // ── AI modes (single optional positional ignored; >=2 conflicts with `<type> <object>`) ──
@@ -1003,6 +1033,7 @@ async fn run_batch(
     buffer: bool,
     in_delim: u8,
     out_delim: u8,
+    follow_symlinks: bool,
 ) -> CliResult<()> {
     let mode = if include_content {
         "--batch"
@@ -1022,7 +1053,15 @@ async fn run_batch(
             // whitespace and do not skip empty lines (`\n` -> ` missing\n`).
             line.strip_suffix(b"\r").unwrap_or(line.as_slice())
         };
-        let buf = build_batch_object(spec, include_content, format, out_delim, &storage).await?;
+        let buf = build_batch_object(
+            spec,
+            include_content,
+            format,
+            out_delim,
+            follow_symlinks,
+            &storage,
+        )
+        .await?;
         if !out.emit(&buf)? {
             return Ok(());
         }
@@ -1040,6 +1079,216 @@ fn batch_missing_line(spec: &[u8], out_delim: u8) -> Vec<u8> {
     buf
 }
 
+/// Emit a `--follow-symlinks` special batch outcome (`dangling`, `loop`,
+/// `notdir`, or `symlink`): `<kind> <len><delim><payload><delim>`.
+fn batch_special_line(kind: &str, payload: &[u8], out_delim: u8) -> Vec<u8> {
+    let header = format!("{kind} {}", payload.len());
+    let mut buf = Vec::with_capacity(header.len() + payload.len() + 2);
+    buf.extend_from_slice(header.as_bytes());
+    buf.push(out_delim);
+    buf.extend_from_slice(payload);
+    buf.push(out_delim);
+    buf
+}
+
+/// Maximum number of symbolic link hops allowed per `<tree-ish>:<path>` lookup
+/// under `--follow-symlinks`, matching Git's `MAXSYMLINKS` (40).
+const MAX_SYMLINK_FOLLOWS: usize = 40;
+
+/// Split the next `/`-delimited byte component from `remaining` without
+/// normalizing repeated or trailing slashes (ADR-CF-08): returns
+/// `(component, has_sep, remainder)`.
+fn split_next_path_component(remaining: &[u8]) -> (&[u8], bool, &[u8]) {
+    match remaining.iter().position(|&b| b == b'/') {
+        Some(pos) => (&remaining[..pos], true, &remaining[pos + 1..]),
+        None => (remaining, false, &[]),
+    }
+}
+
+enum SymlinkFollowOutcome {
+    Found(ObjectHash),
+    Missing,
+    Dangling,
+    Loop,
+    NotDir,
+    SymlinkOutside(Vec<u8>),
+}
+
+fn read_storage_bytes_with_lazy_fetch(
+    storage: &ClientStorage,
+    hash: &ObjectHash,
+) -> Result<Vec<u8>, GitError> {
+    storage.get(hash).or_else(|error| {
+        if matches!(error, GitError::ObjectNotFound(_))
+            && crate::command::try_lazy_fetch_object(hash)
+        {
+            storage.get(hash)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+/// Follow symbolic links inside `<rev>:<path_part>` strictly against object
+/// trees (never touching the working-tree filesystem), matching Git's
+/// `get_tree_entry_follow_symlinks` (ADR-CF-08).
+async fn resolve_tree_entry_follow_symlinks(
+    spec: &str,
+    rev: &str,
+    path_part: &str,
+    storage: &ClientStorage,
+) -> CliResult<SymlinkFollowOutcome> {
+    let root_tree = match util::resolve_tree_ish_with_auto_merge_typed(rev).await {
+        Ok(hash) => hash,
+        Err(
+            util::CommitBaseError::HeadUnborn
+            | util::CommitBaseError::InvalidReference(_)
+            | util::CommitBaseError::Ambiguous { .. },
+        ) => return Ok(SymlinkFollowOutcome::Missing),
+        Err(util::CommitBaseError::ReadFailure(detail)) => {
+            return Err(
+                CliError::fatal(format!("failed to resolve '{spec}': {detail}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            );
+        }
+        Err(util::CommitBaseError::CorruptReference(detail)) => {
+            return Err(
+                CliError::fatal(format!("failed to resolve '{spec}': {detail}"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt),
+            );
+        }
+    };
+
+    let initial_path = if path_part.starts_with("./") || path_part.starts_with("../") {
+        match util::repo_relative_spec_path(path_part) {
+            Ok(rel) => rel,
+            Err(util::CommitBaseError::ReadFailure(detail)) => {
+                return Err(
+                    CliError::fatal(format!("failed to resolve '{spec}': {detail}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                );
+            }
+            Err(util::CommitBaseError::CorruptReference(detail)) => {
+                return Err(
+                    CliError::fatal(format!("failed to resolve '{spec}': {detail}"))
+                        .with_stable_code(StableErrorCode::RepoCorrupt),
+                );
+            }
+            Err(_) => return Ok(SymlinkFollowOutcome::Missing),
+        }
+    } else {
+        path_part.to_string()
+    };
+
+    let mut dir_stack = vec![root_tree];
+    let mut remaining = initial_path.into_bytes();
+    let mut follows: usize = 0;
+
+    loop {
+        let current_tree_hash = dir_stack.last().copied().ok_or_else(|| {
+            CliError::fatal(format!(
+                "internal error: empty tree stack while resolving '{spec}' in cat-file batch mode"
+            ))
+            .with_stable_code(StableErrorCode::InternalInvariant)
+        })?;
+        if remaining.is_empty() {
+            return Ok(SymlinkFollowOutcome::Found(current_tree_hash));
+        }
+
+        let (comp, has_sep, rest) = split_next_path_component(&remaining);
+        if comp.is_empty() {
+            remaining = rest.to_vec();
+            continue;
+        }
+        if comp == b".." {
+            if dir_stack.len() == 1 {
+                return Ok(SymlinkFollowOutcome::SymlinkOutside(remaining));
+            }
+            dir_stack.pop();
+            remaining = rest.to_vec();
+            continue;
+        }
+
+        let tree_bytes = match read_storage_bytes_with_lazy_fetch(storage, &current_tree_hash) {
+            Ok(bytes) => bytes,
+            Err(GitError::ObjectNotFound(_)) => {
+                return Ok(if follows == 0 {
+                    SymlinkFollowOutcome::Missing
+                } else {
+                    SymlinkFollowOutcome::Dangling
+                });
+            }
+            Err(error) => {
+                return Err(CliError::fatal(format!(
+                    "could not read tree '{current_tree_hash}' for '{spec}' in cat-file batch mode: {error}"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+        };
+        let tree = Tree::from_bytes(&tree_bytes, current_tree_hash).map_err(|error| {
+            CliError::fatal(format!(
+                "could not parse tree '{current_tree_hash}' for '{spec}' in cat-file batch mode: {error}"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+
+        let Some(item) = tree
+            .tree_items
+            .iter()
+            .find(|entry| entry.name.as_bytes() == comp)
+        else {
+            return Ok(if follows == 0 {
+                SymlinkFollowOutcome::Missing
+            } else {
+                SymlinkFollowOutcome::Dangling
+            });
+        };
+
+        match item.mode {
+            TreeItemMode::Tree => {
+                dir_stack.push(item.id);
+                remaining = rest.to_vec();
+            }
+            TreeItemMode::Link => {
+                follows += 1;
+                if follows > MAX_SYMLINK_FOLLOWS {
+                    return Ok(SymlinkFollowOutcome::Loop);
+                }
+                let target_bytes = match read_storage_bytes_with_lazy_fetch(storage, &item.id) {
+                    Ok(bytes) => bytes,
+                    Err(GitError::ObjectNotFound(_)) => {
+                        return Ok(SymlinkFollowOutcome::Dangling);
+                    }
+                    Err(error) => {
+                        return Err(CliError::fatal(format!(
+                            "could not read symlink blob '{}' for '{spec}' in cat-file batch mode: {error}",
+                            item.id
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed));
+                    }
+                };
+                if target_bytes.starts_with(b"/") {
+                    return Ok(SymlinkFollowOutcome::SymlinkOutside(target_bytes));
+                }
+                let mut next_remaining =
+                    Vec::with_capacity(target_bytes.len() + usize::from(has_sep) + rest.len());
+                next_remaining.extend_from_slice(&target_bytes);
+                if has_sep {
+                    next_remaining.push(b'/');
+                    next_remaining.extend_from_slice(rest);
+                }
+                remaining = next_remaining;
+            }
+            TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Commit => {
+                if has_sep {
+                    return Ok(SymlinkFollowOutcome::NotDir);
+                }
+                return Ok(SymlinkFollowOutcome::Found(item.id));
+            }
+        }
+    }
+}
+
 /// Build the batch output bytes for one object spec: the `<sha> <type> <size>`
 /// header (or `format`-expanded line), optionally followed by the raw contents
 /// and a trailing delimiter (`include_content`), or `<spec> missing` when the
@@ -1051,6 +1300,7 @@ async fn build_batch_object(
     include_content: bool,
     format: &str,
     out_delim: u8,
+    follow_symlinks: bool,
     storage: &ClientStorage,
 ) -> CliResult<Vec<u8>> {
     // Refs, object ids and tree entry names are all UTF-8, so input that is not
@@ -1058,8 +1308,35 @@ async fn build_batch_object(
     let Ok(spec) = std::str::from_utf8(spec) else {
         return Ok(batch_missing_line(spec, out_delim));
     };
+
+    let resolved_hash = if follow_symlinks
+        && let Some((rev, path_part)) = util::split_tree_path_spec(spec)
+        && !rev.is_empty()
+    {
+        match resolve_tree_entry_follow_symlinks(spec, rev, path_part, storage).await? {
+            SymlinkFollowOutcome::Found(hash) => Ok(hash),
+            SymlinkFollowOutcome::Missing => {
+                return Ok(batch_missing_line(spec.as_bytes(), out_delim));
+            }
+            SymlinkFollowOutcome::Dangling => {
+                return Ok(batch_special_line("dangling", spec.as_bytes(), out_delim));
+            }
+            SymlinkFollowOutcome::Loop => {
+                return Ok(batch_special_line("loop", spec.as_bytes(), out_delim));
+            }
+            SymlinkFollowOutcome::NotDir => {
+                return Ok(batch_special_line("notdir", spec.as_bytes(), out_delim));
+            }
+            SymlinkFollowOutcome::SymlinkOutside(path_bytes) => {
+                return Ok(batch_special_line("symlink", &path_bytes, out_delim));
+            }
+        }
+    } else {
+        resolve_object_safe(spec, storage).await
+    };
+
     let mut buf: Vec<u8> = Vec::new();
-    match resolve_object_safe(spec, storage).await {
+    match resolved_hash {
         Ok(hash) => match (storage.get_object_type(&hash), storage.get(&hash)) {
             (Ok(obj_type), Ok(data)) => {
                 let header = if format.is_empty() {
@@ -1124,6 +1401,7 @@ async fn run_batch_all_objects(
             include_content,
             format,
             out_delim,
+            false,
             &storage,
         )
         .await?;
@@ -1219,6 +1497,7 @@ async fn run_batch_command(
     buffer: bool,
     in_delim: u8,
     out_delim: u8,
+    follow_symlinks: bool,
 ) -> CliResult<()> {
     const MODE: &str = "--batch-command";
 
@@ -1241,8 +1520,15 @@ async fn run_batch_command(
                 if !buffer {
                     return Err(batch_command_fatal("flush is only for --buffer mode"));
                 }
-                if !run_queued_batch_commands(&mut queued, format, out_delim, &storage, &mut out)
-                    .await?
+                if !run_queued_batch_commands(
+                    &mut queued,
+                    format,
+                    out_delim,
+                    follow_symlinks,
+                    &storage,
+                    &mut out,
+                )
+                .await?
                     || !out.flush()?
                 {
                     return Ok(());
@@ -1254,13 +1540,30 @@ async fn run_batch_command(
             queued.push((include_content, arg.to_vec()));
             continue;
         }
-        let buf = build_batch_object(arg, include_content, format, out_delim, &storage).await?;
+        let buf = build_batch_object(
+            arg,
+            include_content,
+            format,
+            out_delim,
+            follow_symlinks,
+            &storage,
+        )
+        .await?;
         if !out.emit(&buf)? {
             return Ok(());
         }
     }
     // Run whatever was queued after the last explicit `flush`.
-    if run_queued_batch_commands(&mut queued, format, out_delim, &storage, &mut out).await? {
+    if run_queued_batch_commands(
+        &mut queued,
+        format,
+        out_delim,
+        follow_symlinks,
+        &storage,
+        &mut out,
+    )
+    .await?
+    {
         out.flush()?;
     }
     Ok(())
@@ -1272,11 +1575,20 @@ async fn run_queued_batch_commands<W: Write>(
     queued: &mut Vec<(bool, Vec<u8>)>,
     format: &str,
     out_delim: u8,
+    follow_symlinks: bool,
     storage: &ClientStorage,
     out: &mut BatchOutput<W>,
 ) -> CliResult<bool> {
     for (include_content, arg) in queued.drain(..) {
-        let buf = build_batch_object(&arg, include_content, format, out_delim, storage).await?;
+        let buf = build_batch_object(
+            &arg,
+            include_content,
+            format,
+            out_delim,
+            follow_symlinks,
+            storage,
+        )
+        .await?;
         if !out.emit(&buf)? {
             return Ok(false);
         }
@@ -2467,5 +2779,53 @@ mod tests {
     fn cf07_args_capital_z_wins() {
         let args = CatFileArgs::try_parse_from(["cat-file", "--batch-check", "-z", "-Z"]).unwrap();
         assert_eq!(args.batch_delimiters(), (b'\0', b'\0'));
+    }
+
+    #[test]
+    fn cf09_args_follow_then_no_follow() {
+        let args = CatFileArgs::try_parse_from([
+            "cat-file",
+            "--batch-check",
+            "--follow-symlinks",
+            "--no-follow-symlinks",
+        ])
+        .unwrap();
+        assert!(!args.follow_symlinks_enabled());
+    }
+
+    #[test]
+    fn cf09_args_no_follow_then_follow() {
+        let args = CatFileArgs::try_parse_from([
+            "cat-file",
+            "--batch-check",
+            "--no-follow-symlinks",
+            "--follow-symlinks",
+        ])
+        .unwrap();
+        assert!(args.follow_symlinks_enabled());
+    }
+
+    #[test]
+    fn cf09_component_remainder_bytes() {
+        assert_eq!(
+            split_next_path_component(b"..//child"),
+            (&b".."[..], true, &b"/child"[..])
+        );
+    }
+
+    #[test]
+    fn cf09_component_trailing_sep() {
+        assert_eq!(
+            split_next_path_component(b"a/"),
+            (&b"a"[..], true, &b""[..])
+        );
+    }
+
+    #[test]
+    fn cf09_component_no_sep() {
+        assert_eq!(
+            split_next_path_component(b"a"),
+            (&b"a"[..], false, &b""[..])
+        );
     }
 }

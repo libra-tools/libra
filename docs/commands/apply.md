@@ -19,7 +19,13 @@ are given), splits them into per-file sections, and for each file:
 1. parses the hunks (a malformed patch is a fatal error);
 2. resolves the target path, stripping `<n>` leading components (`-p<n>`,
    default 1) and rejecting any path that is absolute, contains NUL, or escapes
-   the worktree;
+   the worktree. For a traditional unified diff (without a `diff --git`
+   header), target selection is purely syntax-first (no working-tree probing,
+   matching Git `apply.c`): `--- /dev/null` selects the stripped `+++` path
+   (create), `+++ /dev/null` selects the stripped `---` path (delete), a
+   shorter stripped `old` that is a prefix of `new` selects `old`, and
+   otherwise the stripped `new` path is chosen (falling back to `old` when
+   `new` lacks enough components to strip);
 3. prepares the patched bytes in memory (so a multi-file patch fails before the
    first write), then atomically replaces each target.
 

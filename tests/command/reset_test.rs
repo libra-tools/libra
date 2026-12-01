@@ -8579,3 +8579,173 @@ fn reset_stat_mixed_size_exact() {
     let (_repo, actual, expected) = run_reset_stat_mixed_fixture();
     assert_eq!(actual.size, expected.size);
 }
+
+/// I1041-08: `src/command/reset.rs` routes production index publishing through
+/// `index_tx::publish` (updating the per-index epoch file).
+#[test]
+fn reset_routes_index_publish() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("a.txt"), "v1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+        "commit c1",
+    );
+
+    fs::write(root.join("a.txt"), "v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+
+    let index_path = root.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+
+    let before_mixed = read_epoch();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--mixed", "HEAD~1"], root),
+        "reset --mixed HEAD~1",
+    );
+    let after_mixed = read_epoch();
+    assert!(
+        after_mixed > before_mixed,
+        "reset --mixed must publish through index_tx::publish (before={before_mixed}, after={after_mixed})"
+    );
+
+    // Pathspec reset also publishes through `index_tx::publish`.
+    fs::write(root.join("a.txt"), "v3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add v3");
+    let before_pathspec = read_epoch();
+    assert_cli_success(
+        &run_libra_command(&["reset", "--", "a.txt"], root),
+        "reset -- a.txt",
+    );
+    let after_pathspec = read_epoch();
+    assert!(
+        after_pathspec > before_pathspec,
+        "reset -- <path> must publish through index_tx::publish (before={before_pathspec}, after={after_pathspec})"
+    );
+}
+
+/// I1041-08: `src/command/reset.rs` routes index deletion in
+/// `restore_index_snapshot` through `index_tx::remove_index`, and `remove_index`
+/// bumps the epoch while invalidating the resolve-undo journal.
+#[test]
+fn reset_routes_index_remove() {
+    // 1. Verify `index_tx::remove_index` bumps epoch, removes index, and
+    //    clears/invalidates resolve-undo validity under the same lock.
+    let dir = tempdir().unwrap();
+    let index_path = dir.path().join("index");
+    let idx = git_internal::internal::index::Index::new();
+    let s1 = libra::utils::index_tx::publish(&idx, &index_path).expect("publish initial index");
+    assert!(index_path.exists());
+    assert!(
+        libra::utils::index_tx::is_valid(&index_path).expect("is_valid before remove"),
+        "published index epoch must be valid before removal"
+    );
+
+    let s2 = libra::utils::index_tx::remove_index(&index_path).expect("remove_index");
+    assert!(
+        !index_path.exists(),
+        "remove_index must delete the index file"
+    );
+    assert!(
+        s2.epoch > s1.epoch,
+        "remove_index must bump epoch (before={}, after={})",
+        s1.epoch,
+        s2.epoch
+    );
+    assert!(
+        !libra::utils::index_tx::is_valid(&index_path).expect("is_valid after remove"),
+        "resolve-undo journal must be invalid after remove_index"
+    );
+
+    // 2. Verify `src/command/reset.rs` uses `index_tx::remove_index` (not raw
+    //    `fs::remove_file`) in `restore_index_snapshot`.
+    let reset_src = fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/command/reset.rs"),
+    )
+    .expect("read src/command/reset.rs");
+    let fn_start = reset_src
+        .find("fn restore_index_snapshot(")
+        .expect("restore_index_snapshot present in reset.rs");
+    let fn_body = &reset_src[fn_start..fn_start + 500];
+    assert!(
+        fn_body.contains("index_tx::remove_index"),
+        "restore_index_snapshot must delegate deletion to index_tx::remove_index:\n{fn_body}"
+    );
+    assert!(
+        fn_body.contains("index_tx::publish_raw_bytes"),
+        "restore_index_snapshot must delegate raw-byte restore to index_tx::publish_raw_bytes:\n{fn_body}"
+    );
+    assert!(
+        !fn_body.contains("remove_file"),
+        "restore_index_snapshot must not call fs::remove_file directly:\n{fn_body}"
+    );
+}
+
+/// I1041-08: `src/command/stash.rs` routes production index publishing through
+/// `index_tx::publish` (updating the per-index epoch file).
+#[test]
+fn stash_routes_index_publish() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit initial",
+    );
+
+    let index_path = root.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+
+    // Stage a change, edit worktree, and `stash push --keep-index`.
+    fs::write(root.join("base.txt"), "staged\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], root), "stage");
+    fs::write(root.join("base.txt"), "worktree\n").unwrap();
+
+    let before_push = read_epoch();
+    assert_cli_success(
+        &run_libra_command(&["stash", "push", "--keep-index"], root),
+        "stash push --keep-index",
+    );
+    let after_push = read_epoch();
+    assert!(
+        after_push > before_push,
+        "stash push --keep-index must publish through index_tx::publish (before={before_push}, after={after_push})"
+    );
+
+    // Reset staged change and `stash pop --index` to exercise stash apply index publish.
+    assert_cli_success(&run_libra_command(&["reset", "--hard"], root), "reset hard");
+    let before_pop = read_epoch();
+    assert_cli_success(
+        &run_libra_command(&["stash", "pop", "--index"], root),
+        "stash pop --index",
+    );
+    let after_pop = read_epoch();
+    assert!(
+        after_pop > before_pop,
+        "stash pop --index must publish through index_tx::publish (before={before_pop}, after={after_pop})"
+    );
+}

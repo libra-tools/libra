@@ -21,8 +21,15 @@ explicitly recognized outside the `Commands` enum and fails immediately with:
   active process exit code (`128` or `8`)
 - Zero writes: fails before touching the working tree, index, objects, SQLite
   database/WAL/SHM, or global/repository configuration
-- No misleading similar-subcommand suggestion (does not suggest `sparse-view`
-  as a typo match)
+- No misleading similar-subcommand suggestion (does not emit clap's
+  `a similar subcommand exists` suggestion for `sparse-view`)
+- Bounded alternative hints (at most two `Hint:` lines):
+  1. Display-only view configuration: `libra sparse-view set 'src/**' 'docs/**'`
+     (saves view config, filters display output only, does not materialize the
+     working tree; links to `docs/commands/sparse-checkout.md`)
+  2. Index-only `skip-worktree` bit: `libra update-index --skip-worktree <tracked-path>`
+     and `libra add --sparse <tracked-path>` (index-only; paths must already be
+     tracked and untracked paths fail)
 
 Unlisted unknown commands (such as `libra name-rev`) keep `LBR-CLI-001`
 (default exit `129`, fine exit `2`), and removed commands (`code`, `usage`,

@@ -118,7 +118,8 @@ Pathspec 参数会将 diff 过滤为只显示匹配文件或目录中的更改�
 | 不检测重命名 | | `--no-renames` | 关闭重命名检测，覆盖默认行为、`diff.renames` 与先前的 `-M`/`--find-renames`。 |
 | 相对路径 | | `--relative[=<path>]` | 将 diff 限定到某个目录并显示相对该目录的路径：带值时 `<path>` 相对当前目录解析，裸 `--relative` 用当前目录。该目录之外的文件被排除，显示路径剥离该前缀（`--stat` 与 JSON 同样如此）。配合外部 `diff.external` 驱动时，文件集仍按前缀过滤，但不对驱动的 verbatim 输出剥离前缀。 |
 | 不用相对路径 | | `--no-relative` | 显示完整的仓库根相对路径。这是 Libra 的默认行为；为 Git 兼容而接受，并优先于 `--relative`（两者同时给出时关闭相对输出）。 |
-| 不用 indent 启发式 | | `--no-indent-heuristic` | 禁用 hunk 边界的 indent 启发式。接受式 no-op：Libra 的 diff 不使用 Git 的 indent 启发式。（Git 的 `--indent-heuristic` 不支持。） |
+| Indent 启发式 | | `--indent-heuristic` | 启用基于缩进评分的 hunk 边界微调（对齐 Git `--indent-heuristic`，可与 `--patience` 等算法组合）。Libra 默认关闭（与 Git 默认开启不同）；与 `--no-indent-heuristic` 互为最后出现者生效。 |
+| 不用 indent 启发式 | | `--no-indent-heuristic` | 禁用 hunk 边界的 indent 启发式（Libra 默认行为）；与 `--indent-heuristic` 互为最后出现者生效。 |
 | Textconv | | `--textconv` | 运行 textconv 过滤器使内容可读地 diff：文件的 `diff=<driver>` 属性来自 Git/Libra attributes 来源，指向一个配置了 `diff.<driver>.textconv` 命令的 driver 时，diff 前先用该命令转换两侧内容。与 Git 一致，`diff` 默认开启；此 flag 为 `--no-textconv` 的显式反面。生成的补丁用于阅读，不可 apply。textconv 命令失败为致命错误；`--check` 或 `diff.external` 激活时不应用。 |
 | 不用 textconv | | `--no-textconv` | diff 原始内容，跳过 textconv 过滤器（countermand 先前的 `--textconv`）。 |
 | Exit code | | `--exit-code` | 仍打印 diff，但存在差异时退出码为 1（否则 0）。区别于 `--quiet`，不抑制 diff。与 `--check` 同时给出时两个状态码**相加**，见 `--check` 行。 |

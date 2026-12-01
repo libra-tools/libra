@@ -46,11 +46,11 @@ use rev_list_filter::{
     rev_list_committer_filter, rev_list_message_filter, rev_list_time_window,
     sort_rev_list_commits,
 };
-#[cfg(test)]
-use rev_list_output::format_rev_list_object;
 use rev_list_output::{
     REV_LIST_EXAMPLES, RevListEntry, RevListObject, RevListOutput, emit_human_rev_list,
 };
+#[cfg(test)]
+use rev_list_output::{format_rev_list_object, format_rev_list_object_nul, indent_commit_message};
 use rev_list_spec::{
     collect_date_priority_selection, resolve_revision_selection, single_positive_tip_spec,
 };
@@ -126,6 +126,17 @@ pub struct RevListArgs {
     /// Prefix each output line with the commit timestamp
     #[clap(long)]
     pub timestamp: bool,
+
+    /// Print each commit's raw header and 4-space-indented message, terminated
+    /// by a NUL byte (human output only; JSON is unchanged).
+    #[clap(long)]
+    pub header: bool,
+
+    /// Terminate human output records with NUL instead of newline, formatting
+    /// object names as `\0path=<path>` and boundary commits as `\0boundary=yes`
+    /// (`--count` and JSON are unchanged).
+    #[clap(short = 'z')]
+    pub nul_terminated: bool,
 
     /// Follow only the first parent of merge commits
     #[clap(long = "first-parent")]
@@ -447,6 +458,27 @@ pub(super) fn validate_disk_usage_format(format: &str) -> CliResult<()> {
     }
 }
 
+/// Validate `-z` incompatible option combinations before any revision resolution
+/// or walk (RL-04 / ADR-RL-04). Rejects combinations Git forbids with U-type
+/// `LBR-CLI-002` and exit 129.
+pub(super) fn validate_nul_terminated_combinations(args: &RevListArgs) -> CliResult<()> {
+    if args.nul_terminated
+        && (args.timestamp
+            || args.header
+            || args.disk_usage.is_some()
+            || args.objects_edge
+            || args.objects_edge_aggressive
+            || args.left_right
+            || args.cherry_mark
+            || args.cherry)
+    {
+        return Err(CliError::fatal("-z option used with unsupported option")
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(129));
+    }
+    Ok(())
+}
+
 pub async fn execute(args: RevListArgs) -> Result<(), String> {
     execute_safe(args, &OutputConfig::default())
         .await
@@ -461,6 +493,8 @@ pub async fn execute_safe(args: RevListArgs, output: &OutputConfig) -> CliResult
     if let Some(format) = args.disk_usage.as_deref() {
         validate_disk_usage_format(format)?;
     }
+    // GC-RL-02 / RL-04: validate `-z` incompatible options before any walk.
+    validate_nul_terminated_combinations(&args)?;
     if let Some(order) = args.no_walk.as_deref()
         && !matches!(order, "sorted" | "unsorted")
     {
@@ -769,6 +803,8 @@ async fn resolve_rev_list(
         count_only: args.count,
         objects_edge: args.objects_edge || args.objects_edge_aggressive,
         no_object_names: args.no_object_names,
+        header: args.header,
+        nul_terminated: args.nul_terminated,
         parents: args.parents,
         children: args.children,
         timestamp: args.timestamp,

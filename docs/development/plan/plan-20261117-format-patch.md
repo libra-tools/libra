@@ -1517,7 +1517,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01：`src/command/format_patch.rs` 在 `resolve_format_config` 中接入 `format.signatureFile` 并按 Git 优先级（`--signature`/`--no-signature` > `--signature-file` > `format.signature` > `format.signatureFile` > 默认版本串）选择签名，`--signature=""` 不输出签名块，并新增 `read_signature_file` 拒绝非普通文件及 1 MiB 以上读取上限；`tests/command/format_patch_test.rs` 新增 `format_signature_file_config`（AC1–AC6 + 非普通文件拒绝）。双后端全过：SQLite（含完整 `format_patch_test`）与 Redb（`--features storage-redb`）均通过，strict Clippy 与 rustfmt 通过。仓库侧 EN/zh-CN/开发文档已更新；`COMPATIBILITY.md`、`../libra-backend` 网站同步与 `plan-status.md` 交由协调者统一合入。）
 
 **Description:** 自 `FPG-06` 拆出的独立轴：读取 `format.signatureFile`（文件路径；`~` 等路径展开不在本卡范围，见 Out of scope），按 Git 优先级（`git show 6de20f6092:builtin/log.c` 第 2410–2433 行：`--signature`/`--no-signature` > `--signature-file` > `format.signature` > `format.signatureFile` > 默认版本串）选择签名；`--signature=""` 不输出签名块（`print_signature` 对空签名直接返回）；签名文件内容原样使用。`--signature` 与 `--signature-file` 同时给出的差异见 `DEFER-FPG-04`。夹具同 t4014「prepare mail-signature input」：签名文件 `mail-signature` 首行与末行为空行。
 
@@ -1592,7 +1592,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01：`src/command/format_patch.rs` 新增 `split_commit_message` 与 `commit_first_subject_line`：首段全部非空行按 Git 规则以单空格拼接供 `Subject:` 与封面信列表（shortlog、`modern`、`%s`）使用，正文自首个空行后开始，`patch_slug` 保持 `%f` 仅取首行；`tests/command/format_patch_test.rs` 新增 `multiline_subject_join`（AC1–AC3、AC5–AC8），`tests/compat/format_patch_mail_roundtrip_test.rs` 新增 `multiline_subject_roundtrips_with_git_am`（AC4）。双后端全过：SQLite 与 Redb（`--features storage-redb`）均通过，strict Clippy 与 rustfmt 通过。仓库侧 EN/zh-CN/开发文档已更新；`COMPATIBILITY.md`、`../libra-backend` 网站同步与 `plan-status.md` 交由协调者统一合入。）
 
 **Description:** 按 Git 规则将提交消息首段（首个空行之前的所有非空行）以空格拼接为完整 Subject，正文从首个空行之后开始（自本卡拆出 `FPG-29` 处理长 `Subject:` 邮件头折叠）。 `Subject:`、封面信列表（默认 shortlog、`modern` 与自定义格式中的 `%s`，现行三处分别调用只取首行的 `commit_subject_line`，`src/command/format_patch.rs:1497-1500,1552,1565,1632`）使用拼接后的首段；文件名 slug 仍按 Git `%f` 只取首行（`git show 6de20f6092:pretty.c` 第 1765–1768 行），不得让 `patch_slug` 复用拼接后的标题。
 

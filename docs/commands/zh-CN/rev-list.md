@@ -32,6 +32,8 @@ libra rev-list [OPTIONS] [SPEC]
 | `--max-parents <N>` | 只打印最多有 `N` 个父提交的提交。接受有符号 32 位整数，负值表示不限；可重复指定并逐次校验，末者生效。 |
 | `--parents` | 在每个提交后打印父提交 ID。 |
 | `--timestamp` | 在每个提交前打印提交者时间戳，字段顺序与 Git 的 `timestamp commit [parents...]` 一致。 |
+| `--header` | 按 Git 原始提交块格式输出：提交行后紧跟原始提交头（逐字节）、空行与四空格缩进的提交消息（跳过首尾空白行、中间空白行输出四个空格），以 NUL（`\0`）结束；`--objects` 行紧接在 NUL 之后。仅影响人读输出（`--count` 与 `--json` 不变）。 |
+| `-z` | 以 NUL（`\0`）代替换行符结束人读记录：提交行 `<commit>[ <parents\|children>]\0`，边界行 `<commit>[ <parents\|children>]\0boundary=yes\0`（无 `-` 前缀），`--objects` 行 `<oid>\0path=<path>\0`（根 tree 与 `--no-object-names` 仅输出 `<oid>\0`）。`--count`（仍以 `\n` 结束）与 `--json` 不受影响。与 `--timestamp`、`--header`、`--disk-usage`、`--objects-edge`、`--objects-edge-aggressive`、`--left-right`、`--cherry-mark`、`--cherry` 组合时在遍历前以 `-z option used with unsupported option` 失败（`LBR-CLI-002`，退出 129；Git 为 128）。 |
 | `--boundary` | 额外打印处于前沿的边界提交——被列出提交的、自身未被列出的父提交（被 `^spec`/范围起点排除，或在 `--max-count`/`--skip` 切割之外），每个以 `-` 前缀。通常置于列出提交之后；在 `--reverse` 下整个输出流被反转，因此边界提交会置于最前。边界提交经同一渲染路径输出，因此 `--parents`/`--children`/`--timestamp` 元数据会保留（两个与 Git 一致的合并细节：`--first-parent --parents` 下未被遍历的第二父边界以裸 `-id` 输出；`--children` 下边界提交的子提交从输出集派生）。`--count` 会把边界提交计入总数。 |
 | `--objects` | 在提交行之后，额外列出从打印的提交可达的、去重后的 tree 与 blob 对象，每个为 `<oid> <path>`。每个提交的根 tree 输出为 `<oid> `（尾随空格、空路径）；子 tree 与 blob 带其工作区相对路径。对象按 pre-order 遍历（先 tree 本身，再按 tree 顺序遍历每个条目，遇到子 tree 立即递归），与 `git rev-list --objects` 一致。对象行始终跟在提交/边界流之后，不受 `--reverse` 重排。从**被排除**提交（如 `A..B` 的 `A` 侧、或 `^rev`）可达的对象被视为 uninteresting 并省略，故范围只列出包含侧新增的对象。`-- <pathspec>` 限定会把遍历裁剪到通往 pathspec 路径上的 tree 以及其下全部内容（根 tree 始终保留）。gitlink/子模块（`160000`）条目被跳过。对象存在性以一次有界批量探测完成；`--missing=<action>` 决定对象缺失时的行为：`error`（默认）以 `LBR-REPO-002` 失败，`allow-any` 丢弃这些行，`print` 丢弃后再在所有普通对象行之后追加 `?<oid>` 行，`allow-promisor` 跳过可从任意已配置 promisor 远端（`remote.<name>.promisor=true`）的远端跟踪引用（`refs/remotes/<name>/*`）到达的预期缺失对象，对无法归因于 promisor 的缺失对象以 `LBR-REPO-002` 失败。存在性探测只检查对象是否存在，不读取对象内容，也不会在部分克隆上触发按需拉取（即使 promisor 远端可达）。与 Git 的有意差异：Libra 按 promisor 远端跟踪引用可达性而非 packfile `.promisor` 标记归因，因此 `remote prune` 删除远端跟踪引用后，仅由该引用可达的缺失对象将不再归因于 promisor。缺失的子树同样以 `?<oid>` 标记（遍历在该处停止）。存储层错误按错误上报，不当作缺失。`--count --objects` 把对象计入总数，但不能与 `--left-right`/`--cherry-mark`/`--cherry` 同用（对象无 side）。 |
 | `--objects-edge` | 隐含 `--objects`，并额外以 `-` 前缀打印被排除的边界提交（前沿），供 pack 构建器作为 edge 处理。 |
@@ -68,7 +70,7 @@ libra --json rev-list HEAD
 
 ## 人类可读输出
 
-默认输出为每行一个提交 ID。父提交数量过滤会在 `--skip`、`--max-count` 和 `--count` 前应用。使用 `--parents` 时，每行格式为 `commit parent...`；使用 `--timestamp` 时，每行格式为 `timestamp commit`；组合使用时为 `timestamp commit parent...`。使用 `--count` 时，输出仍为单行十进制数量，并忽略这些输出格式标志。
+默认输出为每行一个提交 ID。父提交数量过滤会在 `--skip`、`--max-count` 和 `--count` 前应用。使用 `--parents` 时，每行格式为 `commit parent...`；使用 `--timestamp` 时，每行格式为 `timestamp commit`；组合使用时为 `timestamp commit parent...`。使用 `--header` 时，每个提交输出提交行、原始提交头与四空格缩进的消息并以 NUL 结束（`--objects` 紧接其后，`--count` 与 JSON 不变）。使用 `-z` 时，记录以 NUL 结束，对象名写为 `\0path=<path>\0`（根 tree 与 `--no-object-names` 省略 `path=`），边界提交写为 `\0boundary=yes\0`（无 `-` 前缀，`--count` 与 JSON 不变）。使用 `--count` 时，输出仍为单行十进制数量，并忽略这些输出格式标志。
 
 ```text
 abc1234def5678901234567890abcdef12345678
@@ -168,5 +170,6 @@ def5678901234567890abcdef12345678abc1234
 | 无效目标引用 | `LBR-CLI-003` | 129 |
 | 非整数计数选项（`'<v>': not an integer`；Git 为 128） | `LBR-CLI-002` | 129 |
 | 非法 `--disk-usage=<format>`（`invalid value for '--disk-usage=<format>': '<v>', the only allowed format is 'human'`，遍历前校验；Git 为 128） | `LBR-CLI-002` | 129 |
+| `-z` 不兼容组合（`-z option used with unsupported option`，遍历前校验；Git 为 128） | `LBR-CLI-002` | 129 |
 | 无法读取仓库元数据 | `LBR-IO-001` | 128 |
 | 存储的引用/对象损坏 | `LBR-REPO-002` | 128 |

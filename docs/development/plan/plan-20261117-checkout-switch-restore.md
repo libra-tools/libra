@@ -736,7 +736,7 @@ PY
 ### Task CSR-03: 对齐 `checkout` 默认 `overlay` 语义与 `-p --overlay` 冲突诊断（#702 部分 4/4）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01：`src/command/checkout.rs` 新增 `--overlay` 并与 `--no-overlay` 通过 `overrides_with` 双向最后者生效，`restore_checkout_paths` 默认启用 Git overlay 语义（`overlay = !args.no_overlay`），`-p --overlay` 以 `LBR-CLI-002` + `options '-p' and '--overlay' cannot be used together` 拒绝，分支切换携带 `--overlay` 或 `--no-overlay` 以 `LBR-CLI-002` 拒绝；`tests/command/checkout_test.rs` 新增 `checkout_overlay_default_and_toggle`（AC1–AC4）与 `checkout_overlay_rejections`（AC5–AC8）并更新旧 `test_checkout_no_overlay_is_accepted_noop`。双后端全过：SQLite（含完整 `checkout_test`）与 Redb（`--features storage-redb`）均通过，strict Clippy 与 rustfmt 通过。仓库侧 EN/zh-CN/开发文档已更新；`COMPATIBILITY.md`、`../libra-backend` 网站同步与 `plan-status.md` 交由协调者统一合入。）
 **Description:** 解决 Issue #702 中 `--overlay` 部分（ADR-CSR-02；`REL-CSR-04` 子卡 4/4）：`checkout <tree-ish> -- <pathspec>` 默认改为 Git overlay 语义（不删除源树中缺失的已跟踪路径），注册 `--overlay` 并与 `--no-overlay` 以后出现者为准；`-p --overlay` 与分支切换携带 `--overlay` 或 `--no-overlay` 时按 Git 拒绝。
 **Out of scope:** `-p` 交互流程（`CSR-02`）；`--no-overlay <tag>` 的 tag 解析（`CSR-05`）。
 **Current evidence:**

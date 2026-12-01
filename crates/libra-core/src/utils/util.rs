@@ -4175,6 +4175,128 @@ async fn resolve_upstream_atom_typed(
     }
 }
 
+fn is_push_selector(selector: &str) -> bool {
+    selector.eq_ignore_ascii_case("push")
+}
+
+fn parse_git_bool_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "true" | "yes" | "on" | "1"
+    )
+}
+
+async fn resolve_push_remote_for_branch(branch_name: &str) -> Result<String, CommitBaseError> {
+    let branch_prefix = format!("branch.{branch_name}.");
+    if let Some(entry) = ConfigKv::get_var_case_insensitive(&branch_prefix, "pushRemote")
+        .await
+        .map_err(|error| {
+            CommitBaseError::ReadFailure(format!(
+                "failed to read config 'branch.{branch_name}.pushRemote' while resolving @{{push}}: {error}"
+            ))
+        })?
+        .filter(|entry| !entry.value.trim().is_empty())
+    {
+        return Ok(entry.value);
+    }
+
+    if let Some(entry) = ConfigKv::get_var_case_insensitive("remote.", "pushDefault")
+        .await
+        .map_err(|error| {
+            CommitBaseError::ReadFailure(format!(
+                "failed to read config 'remote.pushDefault' while resolving @{{push}}: {error}"
+            ))
+        })?
+        .filter(|entry| !entry.value.trim().is_empty())
+    {
+        return Ok(entry.value);
+    }
+
+    if let Some(entry) = ConfigKv::get_var_case_insensitive(&branch_prefix, "remote")
+        .await
+        .map_err(|error| {
+            CommitBaseError::ReadFailure(format!(
+                "failed to read config 'branch.{branch_name}.remote' while resolving @{{push}}: {error}"
+            ))
+        })?
+        .filter(|entry| !entry.value.trim().is_empty())
+    {
+        return Ok(entry.value);
+    }
+
+    let remotes = ConfigKv::all_remote_configs().await.map_err(|error| {
+        CommitBaseError::ReadFailure(format!(
+            "failed to read configured remotes while resolving @{{push}}: {error}"
+        ))
+    })?;
+    if remotes.len() == 1 {
+        return Ok(remotes[0].name.clone());
+    }
+    Ok("origin".to_string())
+}
+
+/// Minimal `@{push}` entry point with transitional fail-closed guards (BR-40).
+/// Checks `remote.<r>.push`, `remote.<r>.mirror`, and `push.default` in Git's
+/// `remote.c:1977-2004` order and returns a distinct diagnostic per guard until
+/// subsequent BR-25/BR-27/BR-26 cards implement each mode.
+async fn resolve_push_atom_typed(
+    branch_name: &str,
+    _display_name: &str,
+) -> Result<ResolvedAtom, CommitBaseError> {
+    let push_remote = resolve_push_remote_for_branch(branch_name).await?;
+    let remote_prefix = format!("remote.{push_remote}.");
+
+    // 1. Custom push refspecs (`remote.<r>.push`, Git `remote.c:1977-1990`).
+    let push_refspecs = ConfigKv::get_var_all_case_insensitive(&remote_prefix, "push")
+        .await
+        .map_err(|error| {
+            CommitBaseError::ReadFailure(format!(
+                "failed to read config 'remote.{push_remote}.push' while resolving @{{push}}: {error}"
+            ))
+        })?;
+    if push_refspecs
+        .iter()
+        .any(|entry| !entry.value.trim().is_empty())
+    {
+        return Err(CommitBaseError::InvalidReference(format!(
+            "@{{push}} is not yet supported for remote.{push_remote}.push"
+        )));
+    }
+
+    // 2. Mirror remote (`remote.<r>.mirror=true`, Git `remote.c:1992-1993`).
+    let mirror = ConfigKv::get_var_case_insensitive(&remote_prefix, "mirror")
+        .await
+        .map_err(|error| {
+            CommitBaseError::ReadFailure(format!(
+                "failed to read config 'remote.{push_remote}.mirror' while resolving @{{push}}: {error}"
+            ))
+        })?;
+    if mirror
+        .as_ref()
+        .is_some_and(|entry| parse_git_bool_truthy(&entry.value))
+    {
+        return Err(CommitBaseError::InvalidReference(format!(
+            "@{{push}} is not yet supported for remote.{push_remote}.mirror"
+        )));
+    }
+
+    // 3. `push.default` mode (unset defaults to `simple`).
+    let push_default = ConfigKv::get_var_case_insensitive("push.", "default")
+        .await
+        .map_err(|error| {
+            CommitBaseError::ReadFailure(format!(
+                "failed to read config 'push.default' while resolving @{{push}}: {error}"
+            ))
+        })?
+        .map(|entry| entry.value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "simple".to_string());
+
+    Err(CommitBaseError::InvalidReference(format!(
+        "@{{push}} is not yet supported for push.default={push_default}"
+    )))
+}
+
 async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, CommitBaseError> {
     if spec.is_empty() {
         return Err(invalid_reference(spec));
@@ -4217,6 +4339,26 @@ async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, Com
                     }
                 };
                 atom = Some(resolve_upstream_atom_typed(&branch_name, spec).await?);
+                rest = &selector[close + 1..];
+                continue;
+            }
+            if is_push_selector(index_text) {
+                let branch_name = if atom.is_none() && atom_text.is_empty() {
+                    resolve_current_head_branch_name(spec).await?
+                } else {
+                    match atom
+                        .as_ref()
+                        .and_then(|resolved| resolved.reflog_ref.as_deref())
+                    {
+                        Some("HEAD") => resolve_current_head_branch_name(spec).await?,
+                        Some(ref_name) => ref_name
+                            .strip_prefix("refs/heads/")
+                            .map(str::to_string)
+                            .ok_or_else(|| invalid_reference(spec))?,
+                        None => return Err(invalid_reference(spec)),
+                    }
+                };
+                atom = Some(resolve_push_atom_typed(&branch_name, spec).await?);
                 rest = &selector[close + 1..];
                 continue;
             }
@@ -5635,6 +5777,180 @@ pub fn exclude_matcher_verdict(
         Match::Whitelist(_) => Some(false),
         Match::None => None,
     }
+}
+
+/// Hard byte cap per per-directory exclude file read (16 MiB) to prevent
+/// unbounded memory growth from huge or special files.
+const MAX_PER_DIR_EXCLUDE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Cached per-directory exclude matcher for `ls-files --exclude-per-directory=<file>`
+/// (LF-04 / LF-04B).
+///
+/// Opens rule files through a descriptor-pinned worktree root (`beneath`) with
+/// `O_NOFOLLOW` and bounded reads so symlink swaps cannot escape the worktree,
+/// compiling each directory's rule file at most once per listing.
+pub struct PerDirectoryMatcher {
+    work_dir: PathBuf,
+    rule_filename: String,
+    root_fd: Option<fs::File>,
+    cache: Mutex<HashMap<PathBuf, Option<Arc<Gitignore>>>>,
+}
+
+impl PerDirectoryMatcher {
+    fn load_dir_matcher(&self, dir_rel: &Path) -> Result<Option<Arc<Gitignore>>, String> {
+        {
+            let cache = match self.cache.lock() {
+                Ok(cache) => cache,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = cache.get(dir_rel) {
+                return Ok(cached.clone());
+            }
+        }
+
+        let compiled = self.read_and_compile_dir_file(dir_rel)?;
+
+        let mut cache = match self.cache.lock() {
+            Ok(cache) => cache,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        cache.insert(dir_rel.to_path_buf(), compiled.clone());
+        Ok(compiled)
+    }
+
+    fn read_and_compile_dir_file(&self, dir_rel: &Path) -> Result<Option<Arc<Gitignore>>, String> {
+        let Some(root_fd) = self.root_fd.as_ref() else {
+            return Ok(None);
+        };
+        let rel_file = if dir_rel.as_os_str().is_empty() {
+            PathBuf::from(&self.rule_filename)
+        } else {
+            dir_rel.join(&self.rule_filename)
+        };
+
+        let file = match crate::utils::beneath::open_file_beneath_nonblocking(root_fd, &rel_file) {
+            Ok(file) => file,
+            Err(_) => {
+                // LF-04: missing (`NotFound`), directory (`IsADirectory` /
+                // non-regular), or symlink/unreadable sources are skipped
+                // without following symlinks outside the pinned worktree root.
+                // LF-04B will tighten non-whitelisted IO & containment errors
+                // to `Err(...)` on this same signature.
+                return Ok(None);
+            }
+        };
+
+        if let Ok(meta) = file.metadata()
+            && (!meta.is_file() || meta.len() > MAX_PER_DIR_EXCLUDE_FILE_BYTES)
+        {
+            return Ok(None);
+        }
+
+        let mut bytes = Vec::new();
+        if io::Read::read_to_end(
+            &mut io::Read::take(file, MAX_PER_DIR_EXCLUDE_FILE_BYTES.saturating_add(1)),
+            &mut bytes,
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        if (bytes.len() as u64) > MAX_PER_DIR_EXCLUDE_FILE_BYTES {
+            return Ok(None);
+        }
+
+        let dir_abs = if dir_rel.as_os_str().is_empty() {
+            self.work_dir.clone()
+        } else {
+            self.work_dir.join(dir_rel)
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut builder = GitignoreBuilder::new(&dir_abs);
+        let mut has_rule = false;
+        for line in text.lines() {
+            // LF-04 (Git 2.56.0 probe): skip malformed lines such as unclosed
+            // `[` without aborting valid rules in the same file.
+            if builder.add_line(None, line).is_ok() {
+                has_rule = true;
+            }
+        }
+        if !has_rule {
+            return Ok(None);
+        }
+        Ok(builder.build().ok().map(Arc::new))
+    }
+}
+
+/// Construct a cached per-directory exclude matcher for `rule_filename` rooted
+/// at `work_dir` (LF-04 / LF-04B).
+pub fn build_per_directory_matcher(
+    work_dir: &Path,
+    rule_filename: &str,
+) -> Result<PerDirectoryMatcher, String> {
+    let root_fd = crate::utils::beneath::open_root(work_dir).ok();
+    Ok(PerDirectoryMatcher {
+        work_dir: work_dir.to_path_buf(),
+        rule_filename: rule_filename.to_string(),
+        root_fd,
+        cache: Mutex::new(HashMap::new()),
+    })
+}
+
+/// Evaluate per-directory exclude rules along the ancestor directory chain for
+/// `abs_path` under `work_dir` (LF-04 / LF-04B).
+///
+/// - Honors Git parent-directory dominance: if an ancestor directory is
+///   excluded by rules at or above its parent, everything beneath it is
+///   excluded (`Ok(Some(true))`) regardless of deeper negations.
+/// - Evaluates rules from deepest containing directory up to the worktree root
+///   so deeper per-directory files override/negate shallower ones.
+/// - Returns `Ok(Some(true))` for excluded, `Ok(Some(false))` for explicitly
+///   negated/re-included, and `Ok(None)` when no per-directory rule matched.
+pub fn per_directory_verdict(
+    matcher: &PerDirectoryMatcher,
+    work_dir: &Path,
+    abs_path: &Path,
+    is_dir: bool,
+) -> Result<Option<bool>, String> {
+    let Ok(rel) = abs_path.strip_prefix(work_dir) else {
+        return Ok(None);
+    };
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() {
+        return Ok(None);
+    }
+
+    let eval_chain = |ancestor_dirs: &[PathBuf],
+                      target_abs: &Path,
+                      target_is_dir: bool|
+     -> Result<Option<bool>, String> {
+        for dir_rel in ancestor_dirs.iter().rev() {
+            if let Some(gi) = matcher.load_dir_matcher(dir_rel)? {
+                match gi.matched(target_abs, target_is_dir) {
+                    Match::Ignore(_) => return Ok(Some(true)),
+                    Match::Whitelist(_) => return Ok(Some(false)),
+                    Match::None => {}
+                }
+            }
+        }
+        Ok(None)
+    };
+
+    // Parent-directory dominance: check each strict ancestor directory top-down
+    // using the rules from its parent and shallower ancestors.
+    let mut ancestor_dirs = vec![PathBuf::new()];
+    let mut cur_rel = PathBuf::new();
+    let mut cur_abs = work_dir.to_path_buf();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur_rel.push(comp.as_os_str());
+        cur_abs.push(comp.as_os_str());
+        if eval_chain(&ancestor_dirs, &cur_abs, true)? == Some(true) {
+            return Ok(Some(true));
+        }
+        ancestor_dirs.push(cur_rel.clone());
+    }
+
+    eval_chain(&ancestor_dirs, abs_path, is_dir)
 }
 
 /// Whether any ignore file failed to read during this thread's active

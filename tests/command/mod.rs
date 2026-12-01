@@ -1175,6 +1175,7 @@ mod read_tree_test;
 #[cfg(unix)]
 mod rebase_interactive_test;
 mod rebase_test;
+mod receive_pack_test;
 mod reflog_test;
 mod remote_test;
 mod remove_test;

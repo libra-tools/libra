@@ -19,13 +19,14 @@
 - 对象转 `Entry` 时显式传播序列化错误，并在保留前按 raw data 累计 1 GiB cap；`encode_pack` 复用 `PackEncoder::new_with_hash_kind`（显式传仓库 kind，不依赖 spawn 内 thread-local），以固定 128 容量 channel 边生产边排空。header+pack 总输出也不得超过 cap。
 - create 使用同目录 UUID private temp + create_new，flush/sync_all 后 rename；失败清 temp，不追随可预测 temp symlink。
 - `read_bundle_bounded` 同时做 metadata 与 streaming growth cap。`validate_bundle_pack` 校验 magic/version 和 hash-kind-aware trailer checksum。
-- unbundle 写 UUID temp pack、sync、经 `pack_index_is_v2` 选择 build_index_v1(SHA-1)/v2(SHA-256|blake3)，先 rename pack 后 index，index 失败删除 pack。若 deterministic final pair 已存在，则逐字节核对 pack并重建 temp index核对 installed index，避免对损坏 pair 报成功。
+- unbundle 委托给 `pub(crate) async fn install_bundle_pack`（供 `bundle unbundle` 与 `--bundle-uri` 共享），全过程持有迁至 `src/utils/pack_install_lock.rs` 的 `PackInstallLock`（`pack-<checksum>.install.lock`，超时 30s）。锁内先清理同 checksum 的固定暂存文件（`.bundle-<checksum>.{pack,idx}.tmp`，不触碰其它 checksum 暂存文件）；若目标 pair 已存在则核对字节、索引与 heads 后保持不变；若仅 pack 存在且字节一致则重建索引完成中断恢复，不一致或仅 idx 存在则 `RepoCorrupt` 拒绝且不改动；全新安装写 `.bundle-<checksum>.pack.tmp`、经 `pack_index_is_v2` 构建 `.bundle-<checksum>.idx.tmp`、在发布前校验全部 heads、应用 `shared_perm::adjust_shared_perm_for_staged_pack`，再依次 rename pack 与 idx，任一步失败清理本次写出的暂存与已发布 pack。仅 debug 构建且 `LIBRA_TEST=1` 时支持测试注入点：`LIBRA_TEST_BUNDLE_INSTALL_FAILPOINT`（`write-pack`/`build-index`/`rename-pack`/`rename-index`）、`LIBRA_TEST_BUNDLE_INSTALL_PAUSE_FILE` 与 `LIBRA_TEST_BUNDLE_INSTALL_LOCK_WAIT_MARKER`。
 - unbundle 不修改 SQLite refs/HEAD/index/worktree；输出 heads 供调用者显式 `update-ref`。prerequisite 缺失/partial pair/checksum/index/rename error 均 fail-closed。
 
 ## 实现历史
 
 - 2026-06-30（GGT-13）：create explicit rev、basic verify/list-heads。
 - 2026-07-14（P1-11）：selectors、annotated tag closure、checksum、bounded IO、unbundle、private temp/installed pair validation、Git clone interop 与 SHA-256 smoke。
+- 2026-12-01（#530 CLN-10）：将 `PackInstallLock` 迁至 `src/utils/pack_install_lock.rs` 与 `fetch` 共用；抽取 `pub(crate) async fn install_bundle_pack` 在发布前校验 heads 并按 checksum 绑定暂存文件、支持中断恢复与失败全清理；补 38 个 `command::bundle_test::cln10_*` 门。
 
 ## 当前状态
 

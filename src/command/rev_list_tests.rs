@@ -9,9 +9,9 @@ use git_internal::{
 
 use super::{
     ParentCountFilter, RevListArgs, RevListObject, commit_matches_message,
-    commit_matches_parent_count, format_rev_list_object, parent_count_filter, parse_rev_list_count,
-    resolve_rev_list_counts, rev_list_message_filter, sort_rev_list_commits,
-    validate_disk_usage_format,
+    commit_matches_parent_count, format_rev_list_object, format_rev_list_object_nul,
+    indent_commit_message, parent_count_filter, parse_rev_list_count, resolve_rev_list_counts,
+    rev_list_message_filter, sort_rev_list_commits, validate_disk_usage_format,
 };
 
 fn test_signature(timestamp: usize) -> Signature {
@@ -328,5 +328,37 @@ fn rl02_render_object_without_name() {
     assert_eq!(
         format_rev_list_object(&obj, false),
         "94cb0eb5dd7d7427095bdce335effc1f13582448"
+    );
+}
+
+#[test]
+fn rl03_indent_message() {
+    assert_eq!(
+        indent_commit_message("\n\nsubj\n\nbody\n\n\n"),
+        "    subj\n    \n    body\n"
+    );
+}
+
+#[test]
+fn rl04_frame_object_with_path() {
+    let obj = RevListObject {
+        oid: "ac3e272b72bbf89def8657766b855d0656630ed4".to_string(),
+        path: "wanted_file".to_string(),
+    };
+    assert_eq!(
+        format_rev_list_object_nul(&obj, true),
+        b"ac3e272b72bbf89def8657766b855d0656630ed4\0path=wanted_file\0"
+    );
+}
+
+#[test]
+fn rl04_frame_root_tree() {
+    let obj = RevListObject {
+        oid: "94cb0eb5dd7d7427095bdce335effc1f13582448".to_string(),
+        path: String::new(),
+    };
+    assert_eq!(
+        format_rev_list_object_nul(&obj, true),
+        b"94cb0eb5dd7d7427095bdce335effc1f13582448\0"
     );
 }

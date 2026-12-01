@@ -3605,3 +3605,555 @@ fn cf05_prior_lines_flushed() {
         format!("{head_oid} commit {size}\n").into_bytes()
     );
 }
+
+// ── CF-09: --follow-symlinks / --no-follow-symlinks (37 integration gates) ──
+
+struct CfF2Repo {
+    f1: CfF1Repo,
+    link_tree: String,
+    hello_oid: String,
+    sub_oid: String,
+    sub_size: String,
+    x_oid: String,
+    samelink_oid: String,
+}
+
+fn cf_hash_blob(repo: &std::path::Path, data: &[u8]) -> String {
+    let out = run_libra_with_stdin_bytes(repo, &["hash-object", "-w", "--stdin"], data);
+    assert_cli_success(&out, "hash-object -w --stdin");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn cf_stage_symlink_cacheinfo(repo: &std::path::Path, path: &str, target: &str) {
+    let oid = cf_hash_blob(repo, target.as_bytes());
+    let spec = format!("120000,{oid},{path}");
+    let out = run_libra_command(&["update-index", "--add", "--cacheinfo", &spec], repo);
+    assert_cli_success(&out, &format!("update-index --cacheinfo {spec}"));
+}
+
+/// Fixture F2 (GC-CF-04): F1 plus committed non-looping symlinks and an
+/// index-only `LINKTREE` containing `loop1`/`loop2` and the 45-link chain
+/// `c1 -> c2 -> ... -> c45 -> hello`.
+fn cf_f2_repo() -> CfF2Repo {
+    let f1 = cf_f1_repo();
+    let repo = &f1.path;
+
+    let committed_links = [
+        ("samelink", "hello"),
+        ("link2", "samelink"),
+        ("dirlink", "sub"),
+        ("broken", "missing"),
+        ("outlink", "../outside"),
+        ("abslink", "/etc/passwd"),
+        ("sub/uplink", "../hello"),
+        ("sub/escape", "../../escape"),
+        ("sub/escdir", "../../"),
+        ("updown", "sub/../../hello"),
+    ];
+
+    #[cfg(unix)]
+    {
+        for (name, target) in committed_links {
+            std::os::unix::fs::symlink(target, repo.join(name))
+                .unwrap_or_else(|e| panic!("symlink {name} -> {target}: {e}"));
+            let out = run_libra_command(&["add", name], repo);
+            assert_cli_success(&out, &format!("F2 add {name}"));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        for (name, target) in committed_links {
+            cf_stage_symlink_cacheinfo(repo, name, target);
+        }
+    }
+
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "links"], repo),
+        "F2 commit links",
+    );
+
+    let hello_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:hello"], repo).stdout)
+            .trim()
+            .to_string();
+    let sub_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:sub"], repo).stdout)
+            .trim()
+            .to_string();
+    let sub_size =
+        String::from_utf8_lossy(&run_libra_command(&["cat-file", "-s", "HEAD:sub"], repo).stdout)
+            .trim()
+            .to_string();
+    let x_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:sub/x"], repo).stdout)
+            .trim()
+            .to_string();
+    let samelink_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:samelink"], repo).stdout)
+            .trim()
+            .to_string();
+
+    // Index-only cyclic links and 45-hop chain (never materialized in worktree).
+    cf_stage_symlink_cacheinfo(repo, "loop1", "loop2");
+    cf_stage_symlink_cacheinfo(repo, "loop2", "loop1");
+    for i in 1..45 {
+        cf_stage_symlink_cacheinfo(repo, &format!("c{i}"), &format!("c{}", i + 1));
+    }
+    cf_stage_symlink_cacheinfo(repo, "c45", "hello");
+
+    let tree_out = run_libra_command(&["write-tree"], repo);
+    assert_cli_success(&tree_out, "F2 write-tree LINKTREE");
+    let link_tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+    CfF2Repo {
+        f1,
+        link_tree,
+        hello_oid,
+        sub_oid,
+        sub_size,
+        x_oid,
+        samelink_oid,
+    }
+}
+
+cat_file_refusal_gates!(
+    base
+    msg_fn = cf09_requires_batch__msg,
+    code_fn = cf09_requires_batch__code,
+    exit_fn = cf09_requires_batch__exit,
+    stdout_fn = cf09_requires_batch__stdout,
+    json_fn = cf09_requires_batch__json,
+    machine_lines_fn = cf09_requires_batch__machine_lines,
+    machine_json_fn = cf09_requires_batch__machine_json;
+    prefix = "fatal",
+    severity = "fatal",
+    code = "LBR-CLI-002",
+    exit_code = 129,
+    stdin = b"",
+    build = |_f1: &CfF1Repo| (
+        vec![
+            "cat-file".into(),
+            "--follow-symlinks".into(),
+            "-p".into(),
+            "HEAD".into(),
+        ],
+        "'--follow-symlinks' requires a batch mode".into(),
+    )
+);
+
+#[test]
+fn cf09_same_dir_link() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:samelink\n",
+    );
+    assert_cli_success(&out, "cf09_same_dir_link");
+    assert_eq!(
+        out.stdout,
+        format!("{} blob 11\n", f2.hello_oid).into_bytes()
+    );
+}
+
+#[test]
+fn cf09_link_chain() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:link2\n",
+    );
+    assert_cli_success(&out, "cf09_link_chain");
+    assert_eq!(
+        out.stdout,
+        format!("{} blob 11\n", f2.hello_oid).into_bytes()
+    );
+}
+
+#[test]
+fn cf09_dir_link() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:dirlink\n",
+    );
+    assert_cli_success(&out, "cf09_dir_link");
+    assert_eq!(
+        out.stdout,
+        format!("{} tree {}\n", f2.sub_oid, f2.sub_size).into_bytes()
+    );
+}
+
+#[test]
+fn cf09_through_dir_link() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:dirlink/x\n",
+    );
+    assert_cli_success(&out, "cf09_through_dir_link");
+    assert_eq!(out.stdout, format!("{} blob 2\n", f2.x_oid).into_bytes());
+}
+
+#[test]
+fn cf09_parent_dir_link() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:sub/uplink\n",
+    );
+    assert_cli_success(&out, "cf09_parent_dir_link");
+    assert_eq!(
+        out.stdout,
+        format!("{} blob 11\n", f2.hello_oid).into_bytes()
+    );
+}
+
+#[test]
+fn cf09_dangling() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:broken\n",
+    );
+    assert_cli_success(&out, "cf09_dangling");
+    assert_eq!(out.stdout, b"dangling 11\nHEAD:broken\n");
+}
+
+#[test]
+fn cf09_loop() {
+    let f2 = cf_f2_repo();
+    let query = format!("{}:loop1", f2.link_tree);
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        format!("{query}\n").as_bytes(),
+    );
+    assert_cli_success(&out, "cf09_loop");
+    assert_eq!(
+        out.stdout,
+        format!("loop {}\n{query}\n", query.len()).into_bytes()
+    );
+}
+
+#[test]
+fn cf09_outside_relative() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:outlink\n",
+    );
+    assert_cli_success(&out, "cf09_outside_relative");
+    assert_eq!(out.stdout, b"symlink 10\n../outside\n");
+}
+
+#[test]
+fn cf09_outside_absolute() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:abslink\n",
+    );
+    assert_cli_success(&out, "cf09_outside_absolute");
+    assert_eq!(out.stdout, b"symlink 11\n/etc/passwd\n");
+}
+
+#[test]
+fn cf09_outside_nested() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:sub/escape\n",
+    );
+    assert_cli_success(&out, "cf09_outside_nested");
+    assert_eq!(out.stdout, b"symlink 9\n../escape\n");
+}
+
+#[test]
+fn cf09_outside_trailing_slash() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:sub/escdir\n",
+    );
+    assert_cli_success(&out, "cf09_outside_trailing_slash");
+    assert_eq!(out.stdout, b"symlink 3\n../\n");
+}
+
+#[test]
+fn cf09_outside_internal_dotdot() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:updown\n",
+    );
+    assert_cli_success(&out, "cf09_outside_internal_dotdot");
+    assert_eq!(out.stdout, b"symlink 8\n../hello\n");
+}
+
+#[test]
+fn cf09_outside_with_suffix() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:outlink/child\n",
+    );
+    assert_cli_success(&out, "cf09_outside_with_suffix");
+    assert_eq!(out.stdout, b"symlink 16\n../outside/child\n");
+}
+
+#[test]
+fn cf09_outside_query_trailing_slash() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:outlink/\n",
+    );
+    assert_cli_success(&out, "cf09_outside_query_trailing_slash");
+    assert_eq!(out.stdout, b"symlink 11\n../outside/\n");
+}
+
+#[test]
+fn cf09_absolute_drops_suffix() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:abslink/x\n",
+    );
+    assert_cli_success(&out, "cf09_absolute_drops_suffix");
+    assert_eq!(out.stdout, b"symlink 11\n/etc/passwd\n");
+}
+
+#[test]
+fn cf09_trailing_slash_with_suffix() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:sub/escdir/child\n",
+    );
+    assert_cli_success(&out, "cf09_trailing_slash_with_suffix");
+    assert_eq!(out.stdout, b"symlink 9\n..//child\n");
+}
+
+#[test]
+fn cf09_double_slash_suffix() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:outlink//child\n",
+    );
+    assert_cli_success(&out, "cf09_double_slash_suffix");
+    assert_eq!(out.stdout, b"symlink 17\n../outside//child\n");
+}
+
+#[test]
+fn cf09_blob_with_trailing_slash() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:samelink/\n",
+    );
+    assert_cli_success(&out, "cf09_blob_with_trailing_slash");
+    assert_eq!(out.stdout, b"notdir 14\nHEAD:samelink/\n");
+}
+
+#[test]
+fn cf09_dot_after_link() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:dirlink/./x\n",
+    );
+    assert_cli_success(&out, "cf09_dot_after_link");
+    assert_eq!(out.stdout, b"dangling 16\nHEAD:dirlink/./x\n");
+}
+
+#[test]
+fn cf09_dot_without_link() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:sub/./x\n",
+    );
+    assert_cli_success(&out, "cf09_dot_without_link");
+    assert_eq!(out.stdout, b"HEAD:sub/./x missing\n");
+}
+
+#[test]
+fn cf09_forty_links() {
+    let f2 = cf_f2_repo();
+    let query = format!("{}:c6\n", f2.link_tree);
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        query.as_bytes(),
+    );
+    assert_cli_success(&out, "cf09_forty_links");
+    assert_eq!(
+        out.stdout,
+        format!("{} blob 11\n", f2.hello_oid).into_bytes()
+    );
+}
+
+#[test]
+fn cf09_forty_one_links_loop() {
+    let f2 = cf_f2_repo();
+    let query = format!("{}:c5", f2.link_tree);
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        format!("{query}\n").as_bytes(),
+    );
+    assert_cli_success(&out, "cf09_forty_one_links_loop");
+    assert_eq!(
+        out.stdout,
+        format!("loop {}\n{query}\n", query.len()).into_bytes()
+    );
+}
+
+#[test]
+fn cf09_continues_after_loop() {
+    let f2 = cf_f2_repo();
+    let loop_q = format!("{}:c5", f2.link_tree);
+    let ok_q = format!("{}:hello", f2.link_tree);
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        format!("{loop_q}\n{ok_q}\n").as_bytes(),
+    );
+    assert_cli_success(&out, "cf09_continues_after_loop");
+    assert_eq!(
+        out.stdout,
+        format!(
+            "loop {}\n{loop_q}\n{} blob 11\n",
+            loop_q.len(),
+            f2.hello_oid
+        )
+        .into_bytes()
+    );
+}
+
+#[test]
+fn cf09_notdir() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b"HEAD:hello/x\n",
+    );
+    assert_cli_success(&out, "cf09_notdir");
+    assert_eq!(out.stdout, b"notdir 12\nHEAD:hello/x\n");
+}
+
+#[test]
+fn cf09_index_not_followed() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks"],
+        b":samelink\n",
+    );
+    assert_cli_success(&out, "cf09_index_not_followed");
+    assert_eq!(
+        out.stdout,
+        format!("{} blob 5\n", f2.samelink_oid).into_bytes()
+    );
+}
+
+#[test]
+fn cf09_batch_contents() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch", "--follow-symlinks"],
+        b"HEAD:samelink\n",
+    );
+    assert_cli_success(&out, "cf09_batch_contents");
+    assert_eq!(
+        out.stdout,
+        format!("{} blob 11\nHello World\n", f2.hello_oid).into_bytes()
+    );
+}
+
+#[test]
+fn cf09_batch_command_info() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-command", "--follow-symlinks"],
+        b"info HEAD:samelink\n",
+    );
+    assert_cli_success(&out, "cf09_batch_command_info");
+    assert_eq!(
+        out.stdout,
+        format!("{} blob 11\n", f2.hello_oid).into_bytes()
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn cf09_Z_dangling() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--batch-check", "--follow-symlinks", "-Z"],
+        b"HEAD:broken\0HEAD:outlink\0",
+    );
+    assert_cli_success(&out, "cf09_Z_dangling");
+    assert_eq!(
+        out.stdout,
+        b"dangling 11\0HEAD:broken\0symlink 10\0../outside\0"
+    );
+}
+
+#[test]
+fn cf09_no_follow_last_wins() {
+    let f2 = cf_f2_repo();
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &[
+            "cat-file",
+            "--batch-check",
+            "--follow-symlinks",
+            "--no-follow-symlinks",
+        ],
+        b"HEAD:samelink\n",
+    );
+    assert_cli_success(&out, "cf09_no_follow_last_wins");
+    assert_eq!(
+        out.stdout,
+        format!("{} blob 5\n", f2.samelink_oid).into_bytes()
+    );
+}
+
+#[test]
+fn cf09_no_follow_without_batch() {
+    let f2 = cf_f2_repo();
+    let expected = run_libra_command(&["cat-file", "-p", "HEAD"], &f2.f1.path);
+    assert_cli_success(&expected, "baseline cat-file -p HEAD");
+    let out = run_libra_with_stdin_bytes(
+        &f2.f1.path,
+        &["cat-file", "--no-follow-symlinks", "-p", "HEAD"],
+        b"",
+    );
+    assert_cli_success(&out, "cf09_no_follow_without_batch");
+    assert_eq!(out.stdout, expected.stdout);
+}

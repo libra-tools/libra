@@ -1201,15 +1201,22 @@ fn test_checkout_no_overlay_is_accepted_noop() {
         "create feature",
     );
 
-    // `--no-overlay` is accepted and a no-op: Libra's checkout is never in
-    // overlay mode (it already matches `--no-overlay`, the Git default), so the
-    // checkout proceeds normally.
+    // CSR-03: Git rejects `--no-overlay` when switching branches (it is only
+    // valid for path-checkout mode).
     let output = run_libra_command(&["checkout", "--no-overlay", "feature"], p);
-    assert_cli_success(&output, "checkout --no-overlay feature");
+    assert!(
+        !output.status.success(),
+        "checkout --no-overlay <branch> must be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Error-Code: LBR-CLI-002"),
+        "expected LBR-CLI-002, got stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let current = run_libra_command(&["branch", "--show-current"], p);
     assert!(
-        String::from_utf8_lossy(&current.stdout).contains("feature"),
-        "checkout --no-overlay switched to feature"
+        !String::from_utf8_lossy(&current.stdout).contains("feature"),
+        "rejected checkout must not switch to feature"
     );
 }
 
@@ -3410,4 +3417,285 @@ fn same_name_unborn_without_force_head_unborn() {
     let _ = run_libra_command(&["checkout", "--orphan", "orph"], repo.path());
     let rp = run_libra_command(&["rev-parse", "HEAD"], repo.path());
     assert!(matches!(rp.status.code(), Some(128 | 129)));
+}
+
+// =========================================================================
+// CSR-03: `checkout` default overlay semantics & `-p --overlay` / branch rejections
+// =========================================================================
+
+fn csr03_setup_pair() -> (tempfile::TempDir, tempfile::TempDir, String, String) {
+    let libra_repo = tempdir().expect("csr03 libra tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::create_dir_all(lp.join("d")).expect("create libra d/");
+    fs::write(lp.join("d/a.txt"), "1\n").expect("write libra C1 d/a.txt");
+    assert_cli_success(&run_libra_command(&["add", "d/a.txt"], lp), "libra add C1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "libra commit C1",
+    );
+    let l_c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+        .trim()
+        .to_string();
+    fs::write(lp.join("d/a.txt"), "2\n").expect("write libra C2 d/a.txt");
+    fs::write(lp.join("d/new.txt"), "N\n").expect("write libra C2 d/new.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "d/a.txt", "d/new.txt"], lp),
+        "libra add C2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+        "libra commit C2",
+    );
+
+    let git_repo = tempdir().expect("csr03 git tempdir");
+    let gp = git_repo.path();
+    for args in [
+        &["init", "-q", "-b", "main", "."][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.com"][..],
+    ] {
+        assert!(
+            csr27a_run_git(gp, args, None).status.success(),
+            "git {args:?}"
+        );
+    }
+    fs::create_dir_all(gp.join("d")).expect("create git d/");
+    fs::write(gp.join("d/a.txt"), "1\n").expect("write git C1 d/a.txt");
+    assert!(
+        csr27a_run_git(gp, &["add", "d/a.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr27a_run_git(gp, &["commit", "-q", "-m", "C1"], None)
+            .status
+            .success()
+    );
+    let g_c1 = String::from_utf8_lossy(&csr27a_run_git(gp, &["rev-parse", "HEAD"], None).stdout)
+        .trim()
+        .to_string();
+    fs::write(gp.join("d/a.txt"), "2\n").expect("write git C2 d/a.txt");
+    fs::write(gp.join("d/new.txt"), "N\n").expect("write git C2 d/new.txt");
+    assert!(
+        csr27a_run_git(gp, &["add", "d/a.txt", "d/new.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr27a_run_git(gp, &["commit", "-q", "-m", "C2"], None)
+            .status
+            .success()
+    );
+
+    (libra_repo, git_repo, l_c1, g_c1)
+}
+
+fn csr03_worktree_snapshot(root: &Path) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    let d_dir = root.join("d");
+    if d_dir.exists() {
+        for entry in fs::read_dir(&d_dir).expect("read d/") {
+            let entry = entry.expect("dir entry");
+            let name = format!("d/{}", entry.file_name().to_string_lossy());
+            let content = fs::read_to_string(entry.path()).expect("read file");
+            entries.push((name, content));
+        }
+    }
+    entries.sort();
+    entries
+}
+
+fn csr03_libra_index_snapshot(root: &Path) -> Vec<String> {
+    let out = run_libra_command(&["ls-files", "--stage"], root);
+    assert_cli_success(&out, "libra ls-files --stage");
+    let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines.sort();
+    lines
+}
+
+fn csr03_git_index_snapshot(root: &Path) -> Vec<String> {
+    let out = csr27a_run_git(root, &["ls-files", "--stage"], None);
+    assert!(out.status.success(), "git ls-files --stage");
+    let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// CSR-03 (V1 / AC1–AC4): `checkout <C1> -- d` defaults to overlay mode,
+/// `--no-overlay` removes tracked paths absent from `<C1>`, and
+/// `--overlay`/`--no-overlay` toggle with last-one-wins semantics.
+#[test]
+fn checkout_overlay_default_and_toggle() {
+    // Capture Git golden states for AC1 (default overlay) and AC2 (--no-overlay).
+    let (ac1_git_wt, ac1_git_idx) = {
+        let (_lr, git_repo, _lc1, g_c1) = csr03_setup_pair();
+        let gp = git_repo.path();
+        assert!(
+            csr27a_run_git(gp, &["checkout", &g_c1, "--", "d"], None)
+                .status
+                .success(),
+            "git AC1"
+        );
+        (csr03_worktree_snapshot(gp), csr03_git_index_snapshot(gp))
+    };
+    let (ac2_git_wt, ac2_git_idx) = {
+        let (_lr, git_repo, _lc1, g_c1) = csr03_setup_pair();
+        let gp = git_repo.path();
+        assert!(
+            csr27a_run_git(gp, &["checkout", "--no-overlay", &g_c1, "--", "d"], None)
+                .status
+                .success(),
+            "git AC2"
+        );
+        (csr03_worktree_snapshot(gp), csr03_git_index_snapshot(gp))
+    };
+    assert_ne!(
+        ac1_git_wt, ac2_git_wt,
+        "fixture control: Git overlay vs --no-overlay must differ in worktree"
+    );
+    assert_ne!(
+        ac1_git_idx, ac2_git_idx,
+        "fixture control: Git overlay vs --no-overlay must differ in index"
+    );
+
+    // AC1: default `libra checkout <C1> -- d` preserves `d/new.txt` (overlay).
+    {
+        let (libra_repo, _gr, l_c1, _gc1) = csr03_setup_pair();
+        let lp = libra_repo.path();
+        let out = run_libra_command(&["checkout", &l_c1, "--", "d"], lp);
+        assert_cli_success(&out, "AC1 libra checkout <C1> -- d");
+        assert_eq!(csr03_worktree_snapshot(lp), ac1_git_wt, "AC1 worktree");
+        assert_eq!(csr03_libra_index_snapshot(lp), ac1_git_idx, "AC1 index");
+    }
+
+    // AC2: `libra checkout --no-overlay <C1> -- d` removes `d/new.txt` from wt & index.
+    {
+        let (libra_repo, _gr, l_c1, _gc1) = csr03_setup_pair();
+        let lp = libra_repo.path();
+        let out = run_libra_command(&["checkout", "--no-overlay", &l_c1, "--", "d"], lp);
+        assert_cli_success(&out, "AC2 libra checkout --no-overlay <C1> -- d");
+        assert_eq!(csr03_worktree_snapshot(lp), ac2_git_wt, "AC2 worktree");
+        assert_eq!(csr03_libra_index_snapshot(lp), ac2_git_idx, "AC2 index");
+    }
+
+    // AC3: `--no-overlay --overlay` (last-wins -> overlay, matches AC1).
+    {
+        let (libra_repo, _gr, l_c1, _gc1) = csr03_setup_pair();
+        let lp = libra_repo.path();
+        let out = run_libra_command(
+            &["checkout", "--no-overlay", "--overlay", &l_c1, "--", "d"],
+            lp,
+        );
+        assert_cli_success(&out, "AC3 libra checkout --no-overlay --overlay");
+        assert_eq!(csr03_worktree_snapshot(lp), ac1_git_wt, "AC3 worktree");
+        assert_eq!(csr03_libra_index_snapshot(lp), ac1_git_idx, "AC3 index");
+    }
+
+    // AC4: `--overlay --no-overlay` (last-wins -> no-overlay, matches AC2).
+    {
+        let (libra_repo, _gr, l_c1, _gc1) = csr03_setup_pair();
+        let lp = libra_repo.path();
+        let out = run_libra_command(
+            &["checkout", "--overlay", "--no-overlay", &l_c1, "--", "d"],
+            lp,
+        );
+        assert_cli_success(&out, "AC4 libra checkout --overlay --no-overlay");
+        assert_eq!(csr03_worktree_snapshot(lp), ac2_git_wt, "AC4 worktree");
+        assert_eq!(csr03_libra_index_snapshot(lp), ac2_git_idx, "AC4 index");
+    }
+}
+
+/// CSR-03 (V2 / AC5–AC8): `-p --overlay` emits `LBR-CLI-002` with Git's
+/// diagnostic, and `--overlay`/`--no-overlay` with `-b foo` are rejected with
+/// `LBR-CLI-002` leaving repository state untouched.
+#[test]
+fn checkout_overlay_rejections() {
+    let (libra_repo, _gr, _l_c1, _g_c1) = csr03_setup_pair();
+    let lp = libra_repo.path();
+
+    let wt_before = csr03_worktree_snapshot(lp);
+    let idx_before = csr03_libra_index_snapshot(lp);
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], lp).stdout)
+            .trim()
+            .to_string();
+
+    // AC5 & AC6: `-p --overlay -- d` rejected with `LBR-CLI-002` and Git message.
+    {
+        let out = run_libra_command(&["checkout", "-p", "--overlay", "--", "d"], lp);
+        assert!(!out.status.success(), "AC5 -p --overlay must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "AC5 expected LBR-CLI-002, got stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("options '-p' and '--overlay' cannot be used together"),
+            "AC6 expected Git diagnostic, got stderr: {stderr}"
+        );
+        assert_eq!(csr03_worktree_snapshot(lp), wt_before, "AC5 wt unchanged");
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            idx_before,
+            "AC5 idx unchanged"
+        );
+    }
+
+    // AC7: `--overlay -b foo` rejected with `LBR-CLI-002`, no `refs/heads/foo`.
+    {
+        let out = run_libra_command(&["checkout", "--overlay", "-b", "foo"], lp);
+        assert!(!out.status.success(), "AC7 --overlay -b foo must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "AC7 expected LBR-CLI-002, got stderr: {stderr}"
+        );
+        let ref_check = run_libra_command(&["show-ref", "--verify", "refs/heads/foo"], lp);
+        assert!(!ref_check.status.success(), "AC7 must not create foo");
+        assert_eq!(
+            String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], lp).stdout)
+                .trim(),
+            head_before,
+            "AC7 HEAD unchanged"
+        );
+        assert_eq!(csr03_worktree_snapshot(lp), wt_before, "AC7 wt unchanged");
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            idx_before,
+            "AC7 idx unchanged"
+        );
+    }
+
+    // AC8: `--no-overlay -b foo` rejected with `LBR-CLI-002`, no `refs/heads/foo`.
+    {
+        let out = run_libra_command(&["checkout", "--no-overlay", "-b", "foo"], lp);
+        assert!(!out.status.success(), "AC8 --no-overlay -b foo must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "AC8 expected LBR-CLI-002, got stderr: {stderr}"
+        );
+        let ref_check = run_libra_command(&["show-ref", "--verify", "refs/heads/foo"], lp);
+        assert!(!ref_check.status.success(), "AC8 must not create foo");
+        assert_eq!(
+            String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], lp).stdout)
+                .trim(),
+            head_before,
+            "AC8 HEAD unchanged"
+        );
+        assert_eq!(csr03_worktree_snapshot(lp), wt_before, "AC8 wt unchanged");
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            idx_before,
+            "AC8 idx unchanged"
+        );
+    }
 }

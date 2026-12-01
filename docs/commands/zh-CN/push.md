@@ -68,6 +68,8 @@ refspec 可含单个 `*` 通配符：`refs/heads/feature/*` 把每个匹配的�
 | `--machine` | 紧凑单行 JSON；抑制进度（全局标志）。 | `libra push --machine` |
 | `--quiet` | 抑制 stdout 摘要；警告仍写入 stderr。 | `libra push --quiet` |
 
+作为隐藏 stdio 服务端启用 `--namespace` 或 `GIT_NAMESPACE` 时，receive-pack applies namespace ref updates through report-status（单引用 CAS 写入 SQLite `namespace_reference` 并向客户端返回无命名空间前缀的 `report-status` 帧）。
+
 ## 常用命令
 
 ```bash

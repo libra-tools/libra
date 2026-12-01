@@ -5,7 +5,7 @@
 ## 概要
 
 ```
-libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f]
+libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [--trailer <token>[(=|:)<value>]]... [-f]
 libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>]... [--no-sort] [--format=<format>] [--omit-empty] [--column[=<mode>]] [<pattern>...]
 libra tag -v [--format=<format>] [--omit-empty] [<name>...]
 libra tag -d [<name>...]
@@ -33,6 +33,7 @@ libra tag -d [<name>...]
 | `-m` | `--message` | `<msg>` | 使用给定消息创建附注标签 |
 | `-F` | `--file` | `<file>` | 创建附注标签，从文件读取消息（`-` 表示 stdin）。与 `-m` 互斥。 |
 | `-e` | `--edit` | | 打开编辑器撰写或编辑附注标签消息。有 `-m`/`-F` 时编辑器以该消息预填，否则撰写新消息。单独使用 `-a` 走同一编辑器路径。注释行被剥离；结果为空则中止。 |
+| | `--trailer` | `<token>[(=|:)<value>]` | 向附注标签消息追加 trailer 行（可重复给出；隐含附注标签）。按 Git `trailer.c` token 文法规范化（首字符起由 ASCII 字母数字与 `-` 构成 token，其后允许空白再接 `=` 或 `:` 切分为 `<token>: <value>`，值为空时写作 `<token>:`；首字符为空白或分隔符前含其它字符时，整串去首尾空白作为 token 且值为空）。全部 `--trailer` 参数在任何写入与编辑器启动前校验（空串报 `empty --trailer argument`，分隔符在首位报 `invalid trailer '<arg>': missing key before separator`）。按 `append_trailers` 规则并入既有 trailer 块或另起一段；未提供 `-m`/`-F` 或同时给出 `-e` 时进入编辑器模板。不支持 `trailer.<token>.*` 配置。 |
 | `-f` | `--force` | | 覆盖已有标签 |
 | `-n` | `--n-lines` | `[<num>]` | 列出时显示的附注行数（`-n[<num>]` / `--n-lines[=<num>]`：值须紧贴，单独 `-n` 默认 1，`-n0` 只显示名称）。迁移提示：`-n 2` 现在把 `2` 当作 pattern，请写 `-n2` |
 | `-i` | `--ignore-case` | | 列表模式下对通配符模式匹配与排序按 ASCII 大小写不敏感处理（仅在列表模式生效，创建模式下忽略） |
@@ -246,8 +247,10 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | 删除时重复的已有标签名（`error: could not delete references: multiple updates for ref 'refs/tags/<name>' not allowed`） | `LBR-CLI-002` | --（退出码 1；整批拒绝且一个都不删，`details.duplicates` 列出重复项） |
 | 无法解析的 `--points-at` 对象（`error: malformed object name '<x>'`） | `LBR-CLI-003` | --（退出码 129，与 Git 一致） |
 | 无法解析的 `--contains`/`--no-contains`/`--merged`/`--no-merged` 对象（`fatal: not a valid object name: '<x>'`） | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." |
-| --message/--file/--edit/--force 缺少标签名 | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag"（`--edit` 为 "tag name is required when using --edit"） |
-| `-m`/`-F`/`-e` 与非创建模式（list/delete/verify/过滤）组合 | `LBR-CLI-002` | "-m/--message, -F/--file, and -e/--edit are only valid when creating a tag" |
+| --message/--file/--edit/--annotate/--trailer/--force 缺少标签名 | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag"（`--edit` / `--annotate` / `--trailer` 分别提示对应选项需要标签名） |
+| `-m`/`-F`/`-e`/`-a`/`--trailer` 与非创建模式（list/delete/verify/过滤）组合 | `LBR-CLI-002` | "-m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag" |
+| 空 `--trailer` 参数（`fatal: empty --trailer argument`） | `LBR-CLI-002` | --（退出码 129，Git 为 128；在任何写入与编辑器启动前校验） |
+| `--trailer` 分隔符前缺少 key（`fatal: invalid trailer '<arg>': missing key before separator`） | `LBR-CLI-002` | --（退出码 129，Git 为 128；在任何写入与编辑器启动前校验） |
 | `-n`/`--contains`/`--no-contains`/`--points-at`/`--merged`/`--no-merged` 与 `-d`/`-v` 同用："the '<opt>' option is only allowed in list mode" | `LBR-CLI-002` | --（退出码 129，Git 为 128；在打开仓库前的预检中按 Git 选项顺序检查，因此 `-d --points-at nosuch <tag>` 先报 `only allowed in list mode` 而非 `malformed object name`） |
 | 创建时标签名非法（`fatal: '<name>' is not a valid tag name.`） | `LBR-CLI-002` | --（退出码 129；Git 为 128；在解析 `<commit>`、读取 `-F`、打开编辑器或写入任何对象前拒绝） |
 | 非法 `--sort` 键（任意模式：创建、删除、验证或列表） | `LBR-CLI-002` | "supported sort keys: refname, -refname, creatordate, -creatordate, objecttype, -objecttype, version:refname, -version:refname, v:refname, -v:refname, version:tag, -version:tag, v:tag, -v:tag"（在任何写入前校验） |

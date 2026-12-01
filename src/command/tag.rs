@@ -39,6 +39,7 @@ EXAMPLES:
     libra tag --points-at HEAD            List tags pointing at HEAD's commit
     libra tag -l --column                 List tags laid out in columns
     libra tag -l --format='%(refname:short) %(objecttype)'  Custom tag output format
+    libra tag -m \"Release v1.1\" --trailer Signed-off-by=\"Dev <d@e>\" v1.1  Append a trailer
     libra tag --json v1.0                 Structured JSON output for agents";
 
 #[derive(Parser, Debug)]
@@ -184,6 +185,16 @@ pub struct TagArgs {
     #[clap(short = 'v', long = "verify", group = "action")]
     pub verify: bool,
 
+    /// Append one or more trailer lines (`<token>[(=|:)<value>]`) to the
+    /// annotated-tag message (may be repeated; implies an annotated tag).
+    #[clap(
+        long = "trailer",
+        value_name = "token[(=|:)value]",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true
+    )]
+    pub trailer: Vec<String>,
+
     /// Format tag listing or verification output using `for-each-ref` atoms
     /// (e.g. `%(refname:short)`, `%(objecttype)`, `%(*objecttype)`, `%(color:...)`).
     /// Takes precedence over `-n`; ignored when creating, deleting, or emitting `--json`.
@@ -291,6 +302,7 @@ fn rewrite_tag_n_lines_tokens(tokens: &[std::ffi::OsString], out: &mut Vec<std::
                         | "--no-merged"
                         | "--sort"
                         | "--format"
+                        | "--trailer"
                         | "--progress"
                         | "--max-connections"
                 )
@@ -515,6 +527,7 @@ pub(crate) fn validate_cli_args(args: &TagArgs) -> CliResult<()> {
     validate_named_tag_action(args).map_err(CliError::from)?;
     validate_target_create_only(args).map_err(CliError::from)?;
     validate_create_tag_name(args).map_err(CliError::from)?;
+    parse_tag_trailers(&args.trailer).map_err(CliError::from)?;
     for key in &args.sort {
         if key != NO_SORT_SENTINEL {
             validate_sort_key(key).map_err(CliError::from)?;
@@ -676,9 +689,14 @@ pub(crate) fn tag_is_read_only_query(args: &TagArgs) -> bool {
 /// usage error rather than silently ignoring the message (or performing a
 /// delete).
 fn validate_message_source_create_only(args: &TagArgs) -> Result<(), TagError> {
-    // `-e`/`--edit` and `-a`/`--annotate` are annotated-tag creation modes, so
-    // they are create-only options just like `-m`/`-F`.
-    if args.message.is_none() && args.file.is_none() && !args.edit && !args.annotate {
+    // `-e`/`--edit`, `-a`/`--annotate`, and `--trailer` are annotated-tag
+    // creation modes, so they are create-only options just like `-m`/`-F`.
+    if args.message.is_none()
+        && args.file.is_none()
+        && !args.edit
+        && !args.annotate
+        && args.trailer.is_empty()
+    {
         return Ok(());
     }
     // `name.is_none()` is intentionally absent: bare `tag -m` must stay a
@@ -686,11 +704,23 @@ fn validate_message_source_create_only(args: &TagArgs) -> Result<(), TagError> {
     let non_create = args.delete || args.verify || tag_requests_list(args);
     if non_create {
         return Err(TagError::MessageOptionRequiresCreate(
-            "-m/--message, -F/--file, -e/--edit, and -a/--annotate are only valid when creating a tag"
+            "-m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag"
                 .to_string(),
         ));
     }
     Ok(())
+}
+
+/// Parse and normalize all `--trailer` arguments using Git's `trailer.c` token
+/// grammar before any repository write or editor launch (ADR-TG-08 / TG-12).
+fn parse_tag_trailers(raw_trailers: &[String]) -> Result<Vec<String>, TagError> {
+    raw_trailers
+        .iter()
+        .map(|arg| {
+            crate::internal::log::trailer::parse_trailer_arg(arg)
+                .map_err(TagError::InvalidTrailerArg)
+        })
+        .collect()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -808,6 +838,9 @@ enum TagError {
 
     #[error("'{0}' is not a valid tag name.")]
     InvalidTagName(String),
+
+    #[error("{0}")]
+    InvalidTrailerArg(#[from] crate::internal::log::trailer::TrailerArgError),
 
     #[error("unsupported tag sort key '{0}'")]
     InvalidSortKey(String),
@@ -1001,7 +1034,7 @@ impl From<TagError> for CliError {
             TagError::TagChainRead { .. } => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::IoReadFailed)
                 .with_hint("check that the repository is readable and retry."),
-            TagError::InvalidTagName(_) => {
+            TagError::InvalidTagName(_) | TagError::InvalidTrailerArg(_) => {
                 CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
             }
             TagError::InvalidSortKey(_) => CliError::command_usage(message)
@@ -1160,6 +1193,8 @@ fn validate_named_tag_action(args: &TagArgs) -> Result<(), TagError> {
         Some("tag name is required when using --edit")
     } else if args.annotate {
         Some("tag name is required when using --annotate")
+    } else if !args.trailer.is_empty() {
+        Some("tag name is required when using --trailer")
     } else if args.force {
         Some("tag name is required for --force")
     } else {
@@ -1222,6 +1257,7 @@ async fn run_tag_with_raw(
     validate_named_tag_action(args)?;
     validate_target_create_only(args)?;
     validate_create_tag_name(args)?;
+    let parsed_trailers = parse_tag_trailers(&args.trailer)?;
     for key in &args.sort {
         if key != NO_SORT_SENTINEL {
             validate_sort_key(key)?;
@@ -1330,13 +1366,24 @@ async fn run_tag_with_raw(
         Some(spec) => Some(resolve_tag_target(spec).await?),
         None => None,
     };
-    let base_message = resolve_tag_message(args)?;
-    // `-e`/`--edit` opens an editor on the (optional) base message. `-a` alone
-    // is the same editor path (ADR-HF-11). Combined with `-m`/`-F` the base
-    // message is used as-is (annotated). Without `-a`/`-e`/`-m`/`-F` the tag
-    // is lightweight.
-    let wants_editor =
-        args.edit || (args.annotate && args.message.is_none() && args.file.is_none());
+    let raw_base_message = resolve_tag_message(args)?;
+    let base_message = if parsed_trailers.is_empty() {
+        raw_base_message
+    } else {
+        Some(crate::command::commit::append_trailers(
+            raw_base_message.as_deref().unwrap_or(""),
+            &parsed_trailers,
+        ))
+    };
+    // `-e`/`--edit` opens an editor on the (optional) base message. `-a` or
+    // `--trailer` without `-m`/`-F` is the same editor path (ADR-HF-11 /
+    // ADR-TG-08). Combined with `-m`/`-F` the base message (with any trailers
+    // appended) is used as-is (annotated). Without `-a`/`-e`/`-m`/`-F`/
+    // `--trailer` the tag is lightweight.
+    let wants_editor = args.edit
+        || ((args.annotate || !parsed_trailers.is_empty())
+            && args.message.is_none()
+            && args.file.is_none());
     let message = if wants_editor {
         Some(compose_tag_message(name, base_message.as_deref()).await?)
     } else {

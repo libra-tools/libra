@@ -111,7 +111,9 @@ pub struct UpdateIndexArgs {
     /// Register an index entry directly from `<mode>,<object>,<path>` or the
     /// legacy 3-argument form `<mode> <object> <path>` without reading the
     /// working tree (the object need not exist yet). Repeatable.
-    /// `<mode>` is an octal file mode (`100644`, `100755`, `120000`, `160000`).
+    /// `<mode>` is normalized per Git's `create_ce_mode` (symlink -> `120000`,
+    /// gitlink -> `160000`, others -> `100755`/`100644` by owner execute bit;
+    /// directory mode type `040000` is rejected).
     #[clap(
         long,
         value_name = "<mode>,<object>,<path>",
@@ -332,7 +334,7 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
     // stages 0..=3 so Libra never writes a null-OID index that Git rejects.
     reject_null_object_ids(&index, args.index_file.as_deref())?;
 
-    index.save(&index_path).map_err(|error| {
+    crate::utils::index_tx::publish(&index, &index_path).map_err(|error| {
         CliError::fatal(format!("failed to save index: {error}"))
             .with_stable_code(StableErrorCode::RepoStateInvalid)
     })?;
@@ -877,11 +879,36 @@ fn cacheinfo_cannot_add(token: &str, hint: String) -> CliError {
         .with_hint(hint)
 }
 
+/// Normalize a `--cacheinfo` octal mode per Git's `create_ce_mode` (ADR-UX-03):
+/// - `0o120000` (symlink) -> `0o120000`
+/// - `0o160000` (gitlink) -> `0o160000`
+/// - `0o040000` (directory) -> rejected (intentional difference: Libra does not
+///   register directory entries via `--cacheinfo`)
+/// - any other file type bits -> `0o100755` if owner execute bit (`0o100`) is
+///   set, otherwise `0o100644`.
+fn canonical_cacheinfo_mode(m: u32) -> Result<u32, String> {
+    match m & 0o170000 {
+        0o120000 => Ok(0o120000),
+        0o160000 => Ok(0o160000),
+        0o040000 => Err(format!(
+            "unsupported mode {m:o} (directory entries cannot be registered)"
+        )),
+        _ => {
+            if (m & 0o100) != 0 {
+                Ok(0o100755)
+            } else {
+                Ok(0o100644)
+            }
+        }
+    }
+}
+
 /// Parse a `--cacheinfo` operation (comma or legacy 3-argument form) into an
-/// [`IndexEntry`] (ADR-UX-02). Validates the mode, the object id (length must
-/// match the repository hash kind), and rejects worktree-escaping paths.
+/// [`IndexEntry`] (ADR-UX-02, ADR-UX-03). Validates and normalizes the mode,
+/// checks the object id (length must match the repository hash kind), and
+/// rejects worktree-escaping paths.
 fn parse_cacheinfo_entry(spec: &CacheinfoOp) -> CliResult<IndexEntry> {
-    let mode = parse_cacheinfo_octal_mode(&spec.mode_str).ok_or_else(|| {
+    let raw_mode = parse_cacheinfo_octal_mode(&spec.mode_str).ok_or_else(|| {
         cacheinfo_cannot_add(&spec.mode_str, format!("invalid mode '{}'", spec.mode_str))
     })?;
 
@@ -905,12 +932,8 @@ fn parse_cacheinfo_entry(spec: &CacheinfoOp) -> CliResult<IndexEntry> {
         )
     })?;
 
-    if !matches!(mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) {
-        return Err(cacheinfo_cannot_add(
-            &spec.path_str,
-            format!("unsupported mode {mode:o} (expected 100644, 100755, 120000 or 160000)"),
-        ));
-    }
+    let mode = canonical_cacheinfo_mode(raw_mode)
+        .map_err(|hint| cacheinfo_cannot_add(&spec.path_str, hint))?;
 
     if validate_index_path(&spec.path_str).is_err() {
         return Err(cacheinfo_cannot_add(
@@ -1978,6 +2001,80 @@ mod tests {
         ])
         .expect("legacy cacheinfo followed by --add parses");
         assert!(args.add);
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #540 UX-06: 14 unit gates (`ux06_unit_*`)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ux06_unit_mode_644() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o644), Ok(0o100644));
+    }
+
+    #[test]
+    fn ux06_unit_mode_0() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o0), Ok(0o100644));
+    }
+
+    #[test]
+    fn ux06_unit_mode_777() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o777), Ok(0o100755));
+    }
+
+    #[test]
+    fn ux06_unit_mode_100600() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o100600), Ok(0o100644));
+    }
+
+    #[test]
+    fn ux06_unit_mode_10644() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o10644), Ok(0o100644));
+    }
+
+    #[test]
+    fn ux06_unit_mode_170000() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o170000), Ok(0o100644));
+    }
+
+    #[test]
+    fn ux06_unit_mode_120755() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o120755), Ok(0o120000));
+    }
+
+    #[test]
+    fn ux06_unit_mode_160644() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o160644), Ok(0o160000));
+    }
+
+    #[test]
+    fn ux06_unit_mode_100644() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o100644), Ok(0o100644));
+    }
+
+    #[test]
+    fn ux06_unit_mode_100755() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o100755), Ok(0o100755));
+    }
+
+    #[test]
+    fn ux06_unit_mode_120000() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o120000), Ok(0o120000));
+    }
+
+    #[test]
+    fn ux06_unit_mode_160000() {
+        assert_eq!(super::canonical_cacheinfo_mode(0o160000), Ok(0o160000));
+    }
+
+    #[test]
+    fn ux06_unit_mode_40000() {
+        assert!(super::canonical_cacheinfo_mode(0o40000).is_err());
+    }
+
+    #[test]
+    fn ux06_unit_mode_40755() {
+        assert!(super::canonical_cacheinfo_mode(0o40755).is_err());
     }
 
     // -----------------------------------------------------------------------

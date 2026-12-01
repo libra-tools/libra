@@ -141,7 +141,10 @@ terminal and `--dry-run` summaries.
 Ordinary staging also re-records stat data: `add <pathspec>`, `add -u`, `add -A`
 and `commit -a` refresh the stat of every matched tracked file whose content is
 unchanged, so a timestamp-only change no longer leaves `diff-files`/`diff-index`
-reporting the file as modified after staging.
+reporting the file as modified after staging. If an unexpected stat/read I/O
+error occurs while refreshing a tracked path, `add` fails closed with a non-zero
+exit status, reports the failing repository-relative path and states that the
+`index is not updated`, and leaves the on-disk `.libra/index` bytes unchanged.
 
 ### `-N, --intent-to-add`
 
@@ -588,7 +591,7 @@ staging operation returns exit 9 / `LBR-WARN-001`; retrying `add` is unnecessary
 | Invalid path encoding | `LBR-CLI-003` | 129 | "path contains invalid UTF-8 characters" |
 | Index file corrupted | `LBR-REPO-002` | 128 | "the index file may be corrupted; try 'libra status' to verify" |
 | Failed to save index | `LBR-IO-002` | 128 | "check disk space and file permissions" |
-| Refresh failed | `LBR-IO-001` | 128 | -- |
+| Refresh failed (stat/read I/O error) | `LBR-IO-001` | 128 | Reports the failing repo-relative path and `index is not updated`; leaves `.libra/index` unchanged |
 | Entry creation failed | `LBR-IO-002` | 128 | -- |
 | Object or durable index-marker write failed | `LBR-IO-002` | 128 | Check storage permissions and retry; the error is returned without a panic and the staging area is unchanged: the message says the object payloads were stored safely, no paths were staged, and a direct retry reuses the already-stored payloads without any lock-file cleanup. When the failure is a lock timeout, the message names the holder (its pid and purpose, e.g. `marker_publication`, `queued_update`, `replay`, `deletion_fence`) or says the holder could not be determined; wait for that process to finish and retry. Waiting uses a Git-style quadratic backoff and gives up after 10 seconds. Never delete the lock files under `.libra/object-index-repair-locks`: they exist only to arbitrate concurrent writers, do not block anything by themselves, and are released automatically when their owner exits. Read-only commands that replay pending cloud-index repair markers skip the replay (silently, without a warning) when the lock is busy and retry on the next command |
 | Paths staged but cloud index repair remains pending, with `--exit-code-on-warning` | `LBR-WARN-001` | 9 | Fix the reported database/marker error; the next repository command retries automatically |

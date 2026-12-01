@@ -1860,6 +1860,9 @@ fn read_patch(patches: &[String]) -> Result<String, String> {
 /// PD-09 ②: parsed git extended headers of one file section.
 #[derive(Debug, Default)]
 pub(crate) struct SectionHeaders {
+    /// Whether the section began with a `diff --git` header (as opposed to a
+    /// traditional `---`/`+++` unified diff).
+    is_git_diff: bool,
     /// `diff --git a/<old> b/<new>` sides, already `-p`-stripped.
     git_old: Option<String>,
     git_new: Option<String>,
@@ -1922,7 +1925,7 @@ impl SectionHeaders {
         if self.has_hunks {
             let patch = diffy::Patch::from_str(section)
                 .map_err(|error| format!("malformed patch: {error}"))?;
-            return patch_target(&patch, strip);
+            return patch_target(&patch, strip, self.is_git_diff);
         }
         if self.deleted_file_mode.is_some() {
             return self
@@ -1962,6 +1965,7 @@ fn parse_section_headers(section: &str, strip: u32) -> Result<SectionHeaders, St
             break;
         }
         if let Some(rest) = line.strip_prefix("diff --git ") {
+            headers.is_git_diff = true;
             let (old, new) = parse_diff_git_sides(rest, strip)?;
             headers.git_old = old;
             headers.git_new = new;
@@ -2363,24 +2367,88 @@ fn split_file_patches(patch: &str) -> Vec<String> {
     sections
 }
 
-/// Resolve the target path of a file patch (the modified side, or the original
-/// side for a deletion), stripping `strip` leading components.
-fn patch_target(patch: &diffy::Patch<'_, str>, strip: u32) -> Result<String, String> {
-    let deleted = patch.modified() == Some("/dev/null");
-    let raw = if deleted {
-        patch.original()
-    } else {
-        patch.modified()
-    };
-    let raw = raw.ok_or_else(|| "patch is missing a target filename".to_string())?;
-    // Validate the RAW path before `-p<n>` stripping: an absolute path must be
-    // rejected even when stripping would turn it into a relative one (e.g.
-    // `/abs/file` with `-p1` -> `abs/file`).
+/// Validate a raw header path (rejecting absolute paths and NUL bytes BEFORE
+/// `-p<n>` stripping) and strip `strip` leading components.
+fn strip_validated_raw_path(raw: &str, strip: u32) -> Result<Option<String>, String> {
     if Path::new(raw).is_absolute() || raw.contains('\0') {
         return Err(format!("refusing absolute or NUL patch path '{raw}'"));
     }
-    strip_path(raw, strip)
-        .ok_or_else(|| format!("cannot strip {strip} path component(s) from '{raw}'"))
+    Ok(strip_path(raw, strip))
+}
+
+/// Resolve the target path of a file patch, stripping `strip` leading
+/// components.
+///
+/// For `diff --git` sections, picks the modified side (or original side when
+/// modified is `/dev/null`).
+///
+/// For traditional (`---`/`+++` without `diff --git`) unified diffs, follows
+/// Git's syntax-first selection (`apply.c:666-714,732-753,868-912`, ADR-AP-02)
+/// without probing the working tree:
+/// - `--- /dev/null` selects the stripped `+++` (new) path (creation).
+/// - `+++ /dev/null` selects the stripped `---` (old) path (deletion).
+/// - When both sides resolve after `-p<n>` stripping and the shorter `old`
+///   path is a prefix of `new`, prefers `old`.
+/// - Otherwise selects the resolved `new` path, falling back to `old` when
+///   `new` lacks enough components to strip.
+fn patch_target(
+    patch: &diffy::Patch<'_, str>,
+    strip: u32,
+    is_git_diff: bool,
+) -> Result<String, String> {
+    let old_raw = patch.original();
+    let new_raw = patch.modified();
+
+    if old_raw == Some("/dev/null") && new_raw == Some("/dev/null") {
+        return Err("patch has '/dev/null' on both sides".to_string());
+    }
+
+    if is_git_diff {
+        let deleted = new_raw == Some("/dev/null");
+        let raw = if deleted { old_raw } else { new_raw };
+        let raw = raw.ok_or_else(|| "patch is missing a target filename".to_string())?;
+        return strip_validated_raw_path(raw, strip)?
+            .ok_or_else(|| format!("cannot strip {strip} path component(s) from '{raw}'"));
+    }
+
+    // Traditional unified diff: `/dev/null` unambiguously selects the other side.
+    if new_raw == Some("/dev/null") {
+        let raw = old_raw.ok_or_else(|| "patch is missing a target filename".to_string())?;
+        return strip_validated_raw_path(raw, strip)?
+            .ok_or_else(|| format!("cannot strip {strip} path component(s) from '{raw}'"));
+    }
+    if old_raw == Some("/dev/null") {
+        let raw = new_raw.ok_or_else(|| "patch is missing a target filename".to_string())?;
+        return strip_validated_raw_path(raw, strip)?
+            .ok_or_else(|| format!("cannot strip {strip} path component(s) from '{raw}'"));
+    }
+
+    let old_parsed = match old_raw {
+        Some(raw) => strip_validated_raw_path(raw, strip)?,
+        None => None,
+    };
+    let new_parsed = match new_raw {
+        Some(raw) => strip_validated_raw_path(raw, strip)?,
+        None => None,
+    };
+
+    match (old_parsed, new_parsed) {
+        (Some(old), Some(new)) => {
+            if old.len() < new.len() && new.starts_with(&old) {
+                Ok(old)
+            } else {
+                Ok(new)
+            }
+        }
+        (Some(old), None) => Ok(old),
+        (None, Some(new)) => Ok(new),
+        (None, None) => match new_raw.or(old_raw) {
+            Some(raw) => Err(format!(
+                "cannot strip {strip} path component(s) from '{raw}'"
+            )),
+            None => Err("patch is missing a target filename".to_string()),
+        },
+    }
 }
 
 /// Strip `n` leading slash-separated components from a patch path.

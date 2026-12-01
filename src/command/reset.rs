@@ -431,8 +431,7 @@ async fn run_reset_patch(args: &ResetArgs) -> CliResult<()> {
             }
         }
     }
-    index
-        .save(&index_path)
+    crate::utils::index_tx::publish(&index, &index_path)
         .map_err(|source| ResetError::IndexSave(source.to_string()))?;
     Ok(())
 }
@@ -1488,22 +1487,9 @@ fn clear_index_for_unborn_head() -> Result<usize, ResetError> {
             index_path.display()
         ))
     })?;
-    let tmp = parent.join(format!(".index-unborn-reset-{}.tmp", uuid::Uuid::new_v4()));
     let empty = Index::new();
-    if let Err(err) = empty.save(&tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(ResetError::IndexSave(err.to_string()));
-    }
-    if let Err(err) = fs::File::open(&tmp).and_then(|file| file.sync_all()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(ResetError::IndexSave(format!(
-            "failed to fsync staged index: {err}"
-        )));
-    }
-    fs::rename(&tmp, &index_path).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        ResetError::IndexSave(format!("failed to replace index: {err}"))
-    })?;
+    crate::utils::index_tx::publish(&empty, &index_path)
+        .map_err(|err| ResetError::IndexSave(err.to_string()))?;
 
     #[cfg(debug_assertions)]
     if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1")
@@ -1616,8 +1602,7 @@ async fn reset_pathspecs(
     }
 
     if changed {
-        index
-            .save(&index_file)
+        crate::utils::index_tx::publish(&index, &index_file)
             .map_err(|e| ResetError::IndexSave(e.to_string()))?;
     }
     Ok(changed_paths)
@@ -2325,10 +2310,13 @@ fn remove_empty_parents_after_guarded_delete(
 fn restore_index_snapshot(snapshot: &IndexSnapshot) -> Result<(), ResetError> {
     let index_path = path::index();
     if snapshot.existed {
-        crate::utils::atomic_write::write_atomic(&index_path, &snapshot.bytes, true)
+        crate::utils::index_tx::publish_raw_bytes(&snapshot.bytes, &index_path)
+            .map(|_| ())
             .map_err(|error| ResetError::IndexSave(error.to_string()))
     } else if index_path.exists() {
-        fs::remove_file(&index_path).map_err(|error| ResetError::IndexSave(error.to_string()))
+        crate::utils::index_tx::remove_index(&index_path)
+            .map(|_| ())
+            .map_err(|error| ResetError::IndexSave(error.to_string()))
     } else {
         Ok(())
     }
@@ -2531,8 +2519,7 @@ where
         maybe_inject_after_guarded_worktree_failure(stats.files_restored)?;
         post_worktree_check()?;
         index_written = true;
-        plan.target_index
-            .save(path::index())
+        crate::utils::index_tx::publish(&plan.target_index, &path::index())
             .map_err(|error| ResetError::IndexSave(error.to_string()))?;
         Ok(stats)
     })();
@@ -2609,8 +2596,7 @@ where
         )?;
         post_worktree_check()?;
         index_written = true;
-        plan.target_index
-            .save(path::index())
+        crate::utils::index_tx::publish(&plan.target_index, &path::index())
             .map_err(|error| ResetError::IndexSave(error.to_string()))?;
         Ok(stats)
     })();
@@ -3816,23 +3802,8 @@ fn save_index_atomic_fsync(index: &Index, index_path: &Path) -> Result<(), Reset
             index_path.display()
         ))
     })?;
-    let tmp = parent.join(format!(".index-reset-{}.tmp", uuid::Uuid::new_v4()));
-    if let Err(err) = index.save(&tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(ResetError::IndexSave(err.to_string()));
-    }
-    if let Ok(file) = fs::File::open(&tmp)
-        && let Err(err) = file.sync_all()
-    {
-        let _ = fs::remove_file(&tmp);
-        return Err(ResetError::IndexSave(format!(
-            "failed to fsync staged index: {err}"
-        )));
-    }
-    fs::rename(&tmp, index_path).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        ResetError::IndexSave(format!("failed to replace index: {err}"))
-    })?;
+    crate::utils::index_tx::publish(index, index_path)
+        .map_err(|err| ResetError::IndexSave(err.to_string()))?;
     crate::internal::worktree_io::recovery::fsync_dir(parent)
         .map_err(|err| ResetError::IndexSave(format!("failed to fsync index dir: {err}")))?;
     Ok(())
@@ -5623,8 +5594,7 @@ fn reset_index_to_commit_and_refresh_typed(
         index_file_mtime,
     )?;
 
-    index
-        .save(&index_file)
+    crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|e| ResetError::IndexSave(e.to_string()))?;
 
     Ok(())
@@ -5646,8 +5616,7 @@ fn reset_index_to_commit_typed(commit_id: &ObjectHash) -> Result<(), ResetError>
     // (intent-to-add is not preserved: the path now has tree content).
     crate::utils::index_ext::preserve_skip_worktree_from(&previous, &mut index);
 
-    index
-        .save(&index_file)
+    crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|e| ResetError::IndexSave(e.to_string()))?;
 
     Ok(())

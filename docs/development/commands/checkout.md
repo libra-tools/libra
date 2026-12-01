@@ -99,3 +99,7 @@ same-name unborn orphan with -f clears the index.
 same-name unborn orphan without -f clears the index.
 
 在 `src/command/switch.rs::switch_to_orphan_branch` 中，当调用方为 `NavigationCommand::Checkout` 且 `previous_branch == Some(new_branch_name)`、`previous_commit.is_none()` 时，允许同名 unborn orphan 重建（无论是否传 `-f`）：先通过 `symlink_metadata` 拒绝符号链接 index（不跟随、不替换），再将空 `Index::new()` 经同目录唯一临时文件读入字节并调用 `crate::utils::atomic_write::write_atomic(&index_path, &bytes, true)` 原子替换索引，成功后调用 `switch_head_to_unborn_branch`。`src/utils/atomic_write.rs` 在 debug 构建且 `LIBRA_TEST=1` 时提供 `LIBRA_TEST_ATOMIC_WRITE_FAIL=pre-replace|post-replace` 故障注入缝；`switch --orphan <same>` 与已提交同名分支继续返回 `LBR-CONFLICT-002`（exit 128）；普通新名称 `checkout --orphan <new-name>` 继续保留原索引。
+
+## 默认 `overlay` 语义与冲突诊断（CSR-03 / #702）
+
+`CheckoutArgs` 注册 `--overlay` 与 `--no-overlay`（clap `overrides_with` 双向最后者生效）：路径检出（`restore_checkout_paths`）默认传 `overlay = !args.no_overlay`（对齐 Git 默认 overlay，保留源树缺失的已跟踪路径；`--no-overlay` 从工作树与索引删除）。`-p --overlay` 在 `run_checkout` 中以 `LBR-CLI-002` 及 Git 诊断 `options '-p' and '--overlay' cannot be used together` 拒绝；分支切换路径携带 `--overlay` 或 `--no-overlay` 均以 `LBR-CLI-002`（`'--[no]-overlay' cannot be used with switching branches`）拒绝且不修改仓库状态。回归：`checkout_test::checkout_overlay_default_and_toggle` 与 `checkout_test::checkout_overlay_rejections`（AC1–AC8）。

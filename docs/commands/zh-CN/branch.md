@@ -32,7 +32,8 @@ libra branch --show-current
 
 强制重命名（`libra branch -M [<old>] <new>` 或 `libra branch -m -f [<old>] <new>`）可覆盖已有的非锁定目标分支，或将非锁定分支改名为尚未存在的 `main`；重命名当前分支时 HEAD 随之更新，若源分支或将被覆盖的目标分支在其它 worktree 中检出则在任何写入前拒绝。既有 `main` 与 AI 管理分支始终受保护，不能作为强制重命名的源或目标覆盖对象。强制删除请用 `-D`。
 
-默认 `main` 重命名保护保持不变；显式兼容入口：branch --git-compat renames only the current main branch（仅当当前 worktree 检出 `main` 时，在单次写事务内将 `main` 原子重命名为合法、非保留、尚不存在的目标并迁移 HEAD、元数据、配置与 reflog；不可与 `-M`/`-f`/`-d`/`-c` 或 AI 分支组合）。
+默认 `main` 重命名保护保持不变；显式兼容入口：branch --git-compat renames only the current main branch（仅当当前 worktree 检出 `main` 时，在单次写事务内将 `main` 原子重命名为合法、非保留、尚不存在的目标并迁移 HEAD、元数据、配置与 reflog）。
+branch --git-compat refuses reserved names, other worktrees, and forced renames（同时拒绝非 `main` 分支或分离 HEAD、已存在或事务前竞态创建的目标、`-d`/`-D` 与 `-c`/`-C`）。
 
 显式 --list 时，一个位置值是精确分支选择器。--abbrev、--abbrev=<n>、--no-abbrev 与 core.abbrev 只改变人类 -v/-vv 的对象 ID 宽度，且 CLI 优先于 core.abbrev。JSON 与 machine 保持完整对象 ID。非法或不可读的值在 stdout 之前 fail-closed。
 
@@ -72,7 +73,7 @@ branch 的**查询**形态（裸列表、`-l`/`-r`/`-a`、`--show-current`、`-v
 | | `--merged` | `[commit]`（默认 HEAD） | 只列出已合并入该提交的分支（tip 可从其到达） |
 | | `--no-merged` | `[commit]`（默认 HEAD） | 只列出尚未合并入该提交的分支 |
 | | `--sort` | `<key>` | 按 `refname`、`version:refname`（`v:refname`）、`committerdate`/`creatordate`/`authordate`（tip 提交的 committer 日期，`authordate` 为 author 日期）、`objectsize`（tip 对象字节大小）或 `objectname`（tip 提交的对象 id）排序；前导 `-` 反转（dash 形式用 `--sort=-committerdate`）。优先于 `branch.sort` 配置默认 |
-| | `--format` | `<format>` | 以 for-each-ref 格式串渲染每个分支（如 `%(refname:short)`、`%(objectname)`、`%(HEAD)`、`%(upstream)`、`%(contents:lines=N)`、`%(if)`…`%(end)`）。取代默认 `* name` 列表（及 `-v`/`--column`），复用 for-each-ref atom 引擎，支持 `%(contents:lines=N)` 的 Git `strtoul_ui` `u32` 解析（`0..=4294967295`，接受 `+1` 与前导空白如 `lines= 1`，`0` 与 `>= 2^31` 输出空串）、同一格式内多个不同 `N` 独立截取、空行与无末尾 LF 逐字节保留、嵌套 `%(if)`/`%(align)`，以及输出前非法 `lines=<raw>`（`lines=`、`-1`、`abc`、`4294967296`、尾随空白 `lines=1 `）预检——在有分支与零分支空列表下均以退出码 128、零 stdout 拒绝 |
+| | `--format` | `<format>` | 以 for-each-ref 格式串渲染每个分支（如 `%(refname:short)`、`%(objectname)`、`%(HEAD)`、`%(upstream)`、`%(contents:lines=N)`、`%(if)`…`%(end)`）。取代默认 `* name` 列表（及 `-v`/`--column`），复用 for-each-ref atom 引擎，支持 `%(contents:lines=N)` 的 Git `strtoul_ui` `u32` 解析（`0..=4294967295`，接受 `+1` 与前导空白如 `lines= 1`，`0` 与 `>= 2^31` 输出空串）、同一格式内多个不同 `N` 独立截取、空行与无末尾 LF 逐字节保留、嵌套 `%(if)`/`%(align)`，以及输出前非法 `lines=<raw>`（`lines=`、`-1`、`abc`、`4294967296`、尾随空白 `lines=1 `）预检（有分支与零分支空列表均以退出码 128、零 stdout 拒绝）和条件块语法预检（在有分支、零分支空列表与未选分支下均以退出码 129、`LBR-CLI-002`、零 stdout 拒绝重复 `%(then)` / `%(else)`） |
 | | `--column[=<mode>]` | `always` / `auto` / `never` | 将分支列表按列布局而非每行一个（bare `--column` 即 `always`；`auto` 仅在 stdout 为终端时）。列模式显示纯文本无颜色的名称。列布局按 Git 语义：槽宽为最宽渲染条目 + 1 个填充空格（按终端显示宽度计算，CJK/组合字符对齐），列数受 `COLUMNS`（默认 80）与条目数约束；单条目宽于 `COLUMNS` 时退化为每行一个完整名称，不截断。列模式实际启用时与 `-v`/`--verbose` 同时使用会以 exit 128 拒绝，并输出 `options '--column' and '--verbose' cannot be used together`；`--no-column`、`--column=never` 与非 TTY 的 `--column=auto` 不触发。 |
 | | `--no-column` | | 不按列布局列出分支（等价于 `--column=never`），撤销先前的 `--column`（最后出现者生效）。分支默认每行一个，故单独使用时为 no-op。 |
 | `-v` | `--verbose` | | 每个分支附带其 tip 的缩写对象 ID、非零时的 `[ahead N]`/`[behind M]` 计数与提交 subject。重复（`-vv`）时额外显示上游 tracking 段 `[<upstream>: ahead N, behind M]`（计数与 `status` 相同；remote-tracking ref 未 fetch 或计数无法计算时省略计数，后者会发出 warning；无配置上游的分支不显示）。与真正启用的 `--column` 同时使用会以 exit 128 拒绝；`--no-column`、`--column=never` 与非 TTY 的 `--column=auto` 仍有效。 |

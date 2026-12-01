@@ -236,6 +236,74 @@ pub fn trailer_block(message: &str) -> Option<Vec<String>> {
     analyze_block(message, &[]).map(|(raw, _)| raw)
 }
 
+/// Error returned when a `--trailer <arg>` CLI argument violates Git's
+/// `trailer.c` (`find_separator` / `parse_trailer`) syntax rules.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TrailerArgError {
+    /// The `--trailer` argument was empty (or contained only whitespace).
+    #[error("empty --trailer argument")]
+    Empty,
+    /// A separator (`=` or `:`) appeared at the very start of the argument
+    /// with no preceding key token.
+    #[error("invalid trailer '{0}': missing key before separator")]
+    MissingKey(String),
+}
+
+/// Parse and normalize a single `--trailer <token>[(=|:)<value>]` CLI argument
+/// following Git's `trailer.c` (`find_separator` + `parse_trailer`) rules:
+///
+/// - Empty arguments fail with [`TrailerArgError::Empty`].
+/// - A leading `=` or `:` fails with [`TrailerArgError::MissingKey`].
+/// - Starting at byte 0, ASCII alphanumerics and `-` form the token, optionally
+///   followed by ASCII spaces/tabs and then a `=` or `:` separator. The value
+///   is everything after that first separator, trimmed.
+/// - If the argument starts with whitespace or contains any non-token/non-space
+///   character before a separator (such as `_` or a word after whitespace), the
+///   entire trimmed string is treated as the token with an empty value.
+/// - Output is `<token>: <value>` when the value is non-empty, or `<token>:`
+///   when the value is empty.
+pub fn parse_trailer_arg(arg: &str) -> Result<String, TrailerArgError> {
+    if arg.is_empty() {
+        return Err(TrailerArgError::Empty);
+    }
+    if arg.starts_with('=') || arg.starts_with(':') {
+        return Err(TrailerArgError::MissingKey(arg.to_string()));
+    }
+
+    let bytes = arg.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    let token_end = i;
+    let mut sep_idx = None;
+    if token_end > 0 {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && matches!(bytes[i], b'=' | b':') {
+            sep_idx = Some(i);
+        }
+    }
+
+    let (token, value) = match sep_idx {
+        Some(sep) => (&arg[..token_end], arg[sep + 1..].trim()),
+        None => {
+            let trimmed = arg.trim();
+            if trimmed.is_empty() {
+                return Err(TrailerArgError::Empty);
+            }
+            (trimmed, "")
+        }
+    };
+
+    if value.is_empty() {
+        Ok(format!("{token}:"))
+    } else {
+        Ok(format!("{token}: {value}"))
+    }
+}
+
 /// Whether the message already ends in a qualifying trailer block — used by
 /// the commit writer to decide between appending INTO the block (single
 /// newline) and opening a new paragraph (blank line), so `commit -s
@@ -368,5 +436,35 @@ mod tests {
         ));
         assert!(!ends_with_trailer_block("s\n\nplain paragraph\n"));
         assert!(!ends_with_trailer_block("single paragraph"));
+    }
+
+    #[test]
+    fn parse_trailer_arg_matches_git() {
+        let cases: [(&str, Result<&str, TrailerArgError>); 13] = [
+            ("my-trailer=here", Ok("my-trailer: here")),
+            ("alt: there", Ok("alt: there")),
+            ("k=", Ok("k:")),
+            ("foo", Ok("foo:")),
+            ("Signed-off-by:  A <a@b>", Ok("Signed-off-by: A <a@b>")),
+            ("k = v", Ok("k: v")),
+            ("k:v", Ok("k: v")),
+            ("k=v=w", Ok("k: v=w")),
+            ("Key_with_under=x", Ok("Key_with_under=x:")),
+            ("a b=c", Ok("a b=c:")),
+            ("  k=v", Ok("k=v:")),
+            ("", Err(TrailerArgError::Empty)),
+            (
+                "=value",
+                Err(TrailerArgError::MissingKey("=value".to_string())),
+            ),
+        ];
+        for (input, expected) in cases {
+            let actual = parse_trailer_arg(input);
+            assert_eq!(
+                actual.as_deref(),
+                expected.as_ref().map(|s| *s),
+                "parse_trailer_arg({input:?})"
+            );
+        }
     }
 }

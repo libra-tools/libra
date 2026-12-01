@@ -616,8 +616,7 @@ async fn run_push(options: StashPushOptions) -> Result<StashOutput, StashError> 
     if options.keep_index {
         restore_worktree_to_index(&index, &head_commit_hash, workdir, &git_dir)
             .map_err(StashError::ResetFailed)?;
-        index
-            .save(&index_path)
+        crate::utils::index_tx::publish(&index, &index_path)
             .map_err(|e| StashError::IndexSave(e.to_string()))?;
     }
     remove_included_untracked_paths(workdir, &included_untracked_paths)
@@ -1040,8 +1039,7 @@ fn reset_pathspec_to_head(
             }
         }
     }
-    index
-        .save(index_path)
+    crate::utils::index_tx::publish(&index, index_path)
         .map_err(|e| StashError::IndexSave(e.to_string()))?;
     Ok(())
 }
@@ -2001,8 +1999,7 @@ async fn apply_stash_commit_inner(
     }
 
     if let Some(restored_index) = restored_index {
-        restored_index
-            .save(&index_path)
+        crate::utils::index_tx::publish(&restored_index, &index_path)
             .map_err(|error| StashError::IndexSave(error.to_string()))?;
     } else if let Some(stash_index_tree) = stash_index_tree.as_ref() {
         // ADR-WT-09: default apply/pop keep already-tracked index entries at
@@ -2010,8 +2007,7 @@ async fn apply_stash_commit_inner(
         // relative to the base commit (Git: new staged files come back as `A `).
         let mut index = current_index;
         stage_new_index_paths(&base_tree, stash_index_tree, &mut index, &git_dir, workdir)?;
-        index
-            .save(&index_path)
+        crate::utils::index_tx::publish(&index, &index_path)
             .map_err(|error| StashError::IndexSave(error.to_string()))?;
     }
 

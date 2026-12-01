@@ -32,9 +32,7 @@ on detached HEAD implicit `@{upstream}`/`@{u}` fail with
 resolved relative to the current directory — paths escaping the working tree
 fail, and other commands besides `cat-file` and `rev-parse` do not enable
 relative tree paths yet). It consumes the entire spec, so malformed suffixes
-cannot silently degrade to a different object. Reflog date selectors and
-`@{push}` remain unsupported and fail
-explicitly. With `--verify` or `--short`, a full-length object ID is accepted without checking that the object exists (as in Git); use `<id>^{object}` to require that the object is present. The Git options `--all`, `--exclude`, and `--exclude-hidden` are not supported yet: they are rejected as unresolvable revisions (exit 129). They are tracked in #947.
+cannot silently degrade to a different object. Reflog date selectors remain unsupported and fail explicitly; `@{push}` recognizes the selector and reads the push remote / `push.default` configuration, currently failing closed with `@{push} is not yet supported for <K>` for `remote.<r>.push`, `remote.<r>.mirror`, and `push.default={simple,nothing,matching,current,upstream}` (unset `push.default` defaults to `simple`) as transitional guards until `BR-25`/`BR-27`/`BR-26` lift each branch. With `--verify` or `--short`, a full-length object ID is accepted without checking that the object exists (as in Git); use `<id>^{object}` to require that the object is present. The Git options `--all`, `--exclude`, and `--exclude-hidden` are not supported yet: they are rejected as unresolvable revisions (exit 129). They are tracked in #947.
 
 rev-parse git-path queries resolve objects, hooks and index paths to the files Libra actually uses.
 

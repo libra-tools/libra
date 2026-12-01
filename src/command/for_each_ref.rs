@@ -1350,7 +1350,7 @@ fn render_output(
     }
 
     if let Some(format) = &args.format {
-        validate_contents_lines_atoms(format)?;
+        validate_ref_format(format)?;
     }
 
     let quote = resolve_quote_style(args);
@@ -1540,7 +1540,7 @@ pub(crate) async fn render_ref_format_lines(
     format: &str,
     color_enabled: bool,
 ) -> CliResult<Vec<String>> {
-    validate_contents_lines_atoms(format)?;
+    validate_ref_format(format)?;
     let mut entries: Vec<RefEntry> = refs
         .iter()
         .map(|(refname, objectname)| {
@@ -1864,6 +1864,17 @@ fn render_fragment_inner(
                 }
                 None => (branches, ""),
             };
+            // Reject duplicate `%(then)` or `%(else)` at this block's depth
+            // before evaluating branches so unselected branches never hide
+            // syntax errors (issues/553 F553-03 / F553-09).
+            if find_if_marker(then_branch, "then").is_some()
+                || find_if_marker(else_branch, "then").is_some()
+            {
+                return Err(if_duplicate_marker_error("then"));
+            }
+            if find_if_marker(else_branch, "else").is_some() {
+                return Err(if_duplicate_marker_error("else"));
+            }
             // The condition renders raw (it is tested, not emitted); the chosen
             // branch renders at the active quote level like any other output.
             let cond_value = render_fragment_inner(
@@ -2158,6 +2169,11 @@ fn if_stray_marker_error(marker: &str) -> CliError {
         "format: %({marker}) atom used without a %(if) atom"
     ))
     .with_stable_code(StableErrorCode::CliInvalidArguments)
+}
+
+fn if_duplicate_marker_error(marker: &str) -> CliError {
+    CliError::command_usage(format!("format: %({marker}) atom used more than once"))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
 }
 
 fn if_invalid_spec_error(spec: &str) -> CliError {
@@ -2830,6 +2846,51 @@ mod contents_lines_tests {
                 "%(refname:lstrip=-9223372036854775808) %(refname:rstrip=-9223372036854775808) %(symref:lstrip=-9223372036854775808) %(symref:rstrip=-9223372036854775808)"
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_ref_format_rejects_duplicate_then_and_else_in_any_branch() {
+        let err_then = super::validate_ref_format("%(if) %(then) %(then) %(end)").unwrap_err();
+        assert_eq!(err_then.exit_code(), 129);
+        assert_eq!(
+            err_then.message(),
+            "format: %(then) atom used more than once"
+        );
+
+        let err_then_after_else =
+            super::validate_ref_format("%(if)%(refname)%(then)a%(else)%(then)b%(end)").unwrap_err();
+        assert_eq!(err_then_after_else.exit_code(), 129);
+        assert_eq!(
+            err_then_after_else.message(),
+            "format: %(then) atom used more than once"
+        );
+
+        let err_unselected_else = super::validate_ref_format(
+            "%(if)%(refname)%(then)ok%(else)%(if) %(then) %(then) %(end)%(end)",
+        )
+        .unwrap_err();
+        assert_eq!(err_unselected_else.exit_code(), 129);
+        assert_eq!(
+            err_unselected_else.message(),
+            "format: %(then) atom used more than once"
+        );
+
+        let err_unselected_then =
+            super::validate_ref_format("%(if) %(then)%(if) %(then) %(then) %(end)%(else)ok%(end)")
+                .unwrap_err();
+        assert_eq!(err_unselected_then.exit_code(), 129);
+        assert_eq!(
+            err_unselected_then.message(),
+            "format: %(then) atom used more than once"
+        );
+
+        let err_else = super::validate_ref_format("%(if)%(refname)%(then)a%(else)b%(else)c%(end)")
+            .unwrap_err();
+        assert_eq!(err_else.exit_code(), 129);
+        assert_eq!(
+            err_else.message(),
+            "format: %(else) atom used more than once"
         );
     }
 }

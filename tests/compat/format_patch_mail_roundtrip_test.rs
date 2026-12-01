@@ -803,3 +803,47 @@ fn fixed_envelope_mbox_applies_with_git_am() {
     let subjects = stdout_trim(&fixture.git_success(&target, &["log", "-2", "--format=%s"]));
     assert_eq!(subjects, "fixed envelope two\nfixed envelope one");
 }
+
+/// FPG-07 (AC4): a multi-line first-paragraph commit formatted by
+/// `libra format-patch` applies cleanly with `git am` and restores the joined
+/// subject plus body.
+#[test]
+fn multiline_subject_roundtrips_with_git_am() {
+    if Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|out| !out.status.success())
+        .unwrap_or(true)
+    {
+        eprintln!("skipped (install git to run the format-patch mbox round-trip gate)");
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let source = fixture.init_libra("multiline-subject-source");
+    fixture.libra_commit(&source, "base\n", "base");
+    fixture.libra_commit(
+        &source,
+        "base\nmultiline\n",
+        "first line\nsecond line\n\nbody para",
+    );
+
+    let patch = fixture.libra_success(&source, &["format-patch", "-1", "--stdout"]);
+    let patch_path = fixture.root.join("multiline.patch");
+    fs::write(&patch_path, &patch.stdout).expect("write multiline patch");
+
+    let target = fixture.init_git("git-multiline-subject-target");
+    fixture.git_commit(&target, "base\n", "base");
+    fixture.git_success(
+        &target,
+        &["am", patch_path.to_str().expect("UTF-8 patch path")],
+    );
+
+    let log_out = fixture.git_success(&target, &["log", "-1", "--format=%B"]);
+    let raw_body = String::from_utf8(log_out.stdout).expect("UTF-8 git log %B");
+    let stripped = raw_body.strip_suffix('\n').unwrap_or(&raw_body);
+    assert_eq!(
+        stripped, "first line second line\n\nbody para\n",
+        "git am must restore joined subject and body"
+    );
+}

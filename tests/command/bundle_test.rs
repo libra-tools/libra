@@ -440,3 +440,907 @@ fn test_bundle_create_advertises_head_matrix() {
         "C5 unbundle",
     );
 }
+
+// ── CLN-10: atomic bundle pack installation & shared PackInstallLock (38 gates) ──
+
+mod cln10_support {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+        process::{Child, Command, Output, Stdio},
+        time::{Duration, Instant},
+    };
+
+    use sha2::{Digest, Sha256};
+    use tempfile::{TempDir, tempdir};
+
+    pub struct Cln10Fixture {
+        pub _root: TempDir,
+        pub home: PathBuf,
+        pub a_bundle: PathBuf,
+        pub b_bundle: PathBuf,
+        pub bad_header_bundle: PathBuf,
+        pub b_oid: String,
+        pub b_checksum: String,
+    }
+
+    impl Cln10Fixture {
+        pub fn new() -> Self {
+            let root = tempdir().expect("create CLN-10 tempdir");
+            let home = root.path().join("home");
+            fs::create_dir_all(&home).expect("create isolated home");
+            let cf = root.path().join("clone-from");
+            fs::create_dir_all(&cf).expect("create clone-from dir");
+
+            let git = |args: &[&str]| -> Output {
+                let out = Command::new("git")
+                    .args(args)
+                    .current_dir(&cf)
+                    .env_clear()
+                    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                    .env("HOME", &home)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_AUTHOR_NAME", "T")
+                    .env("GIT_AUTHOR_EMAIL", "t@e")
+                    .env("GIT_COMMITTER_NAME", "T")
+                    .env("GIT_COMMITTER_EMAIL", "t@e")
+                    .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+                    .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+                    .output()
+                    .expect("spawn git");
+                assert!(
+                    out.status.success(),
+                    "git {:?} failed: {}{}",
+                    args,
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                out
+            };
+
+            git(&["init", "-q", "-b", "main"]);
+            git(&["checkout", "-qb", "topic"]);
+            fs::write(cf.join("A.t"), b"A\n").expect("write A.t");
+            git(&["add", "A.t"]);
+            git(&["commit", "-qm", "A"]);
+            let a_oid = String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout)
+                .trim()
+                .to_string();
+            git(&["bundle", "create", "-q", "A.bundle", "topic"]);
+
+            fs::write(cf.join("B.t"), b"B\n").expect("write B.t");
+            git(&["add", "B.t"]);
+            git(&["commit", "-qm", "B"]);
+            let b_oid = String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout)
+                .trim()
+                .to_string();
+            git(&["bundle", "create", "-q", "B.bundle", "topic"]);
+
+            let a_bundle = cf.join("A.bundle");
+            let b_bundle = cf.join("B.bundle");
+            let bad_header_bundle = cf.join("bad-header.bundle");
+
+            let a_bytes = fs::read(&a_bundle).expect("read A.bundle");
+            let split_pos = a_bytes
+                .windows(2)
+                .position(|w| w == b"\n\n")
+                .expect("A.bundle header terminator")
+                + 2;
+            let header_str = std::str::from_utf8(&a_bytes[..split_pos]).expect("utf8 header");
+            let mut bad_bytes = header_str.replace(&a_oid, &b_oid).into_bytes();
+            bad_bytes.extend_from_slice(&a_bytes[split_pos..]);
+            fs::write(&bad_header_bundle, bad_bytes).expect("write bad-header.bundle");
+
+            let b_bytes = fs::read(&b_bundle).expect("read B.bundle");
+            assert!(b_bytes.len() >= 20, "B.bundle too short for SHA-1 trailer");
+            let b_checksum = hex::encode(&b_bytes[b_bytes.len() - 20..]);
+
+            Self {
+                _root: root,
+                home,
+                a_bundle,
+                b_bundle,
+                bad_header_bundle,
+                b_oid,
+                b_checksum,
+            }
+        }
+
+        pub fn new_clean_repo(&self, name: &str) -> PathBuf {
+            let dir = self._root.path().join(name);
+            fs::create_dir_all(&dir).expect("create target repo dir");
+            let out = self.run_libra(&["init"], &dir, &[]);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "libra init failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            dir
+        }
+
+        pub fn new_prepopulated_repo(&self, name: &str) -> PathBuf {
+            let dir = self.new_clean_repo(name);
+            let out = self.run_libra(
+                &["bundle", "unbundle", self.a_bundle.to_str().unwrap()],
+                &dir,
+                &[],
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "prepopulate A.bundle failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            dir
+        }
+
+        pub fn libra_command(&self, args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Command {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+            cmd.args(args)
+                .current_dir(cwd)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &self.home)
+                .env("XDG_CONFIG_HOME", self.home.join(".config"))
+                .env("LIBRA_CONFIG_GLOBAL_DB", self.home.join("global-config.db"))
+                .env("LIBRA_CONFIG_SYSTEM_DB", self.home.join("system-config.db"));
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            cmd
+        }
+
+        pub fn run_libra(&self, args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Output {
+            self.libra_command(args, cwd, envs)
+                .output()
+                .expect("execute libra")
+        }
+
+        pub fn spawn_libra(&self, args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Child {
+            self.libra_command(args, cwd, envs)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn libra")
+        }
+
+        pub fn pack_dir(repo: &Path) -> PathBuf {
+            repo.join(".libra").join("objects").join("pack")
+        }
+
+        pub fn b_lock_path(&self, repo: &Path) -> PathBuf {
+            Self::pack_dir(repo).join(format!("pack-{}.install.lock", self.b_checksum))
+        }
+    }
+
+    pub fn payload_snapshot(repo: &Path) -> BTreeMap<String, String> {
+        let pack_dir = Cln10Fixture::pack_dir(repo);
+        let mut map = BTreeMap::new();
+        let Ok(entries) = fs::read_dir(&pack_dir) else {
+            return map;
+        };
+        for entry in entries {
+            let entry = entry.expect("read_dir entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".install.lock") {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_file() {
+                let bytes = fs::read(&path).expect("read pack dir file");
+                let digest = hex::encode(Sha256::digest(&bytes));
+                map.insert(name, digest);
+            } else {
+                map.insert(name, "<dir>".to_string());
+            }
+        }
+        map
+    }
+
+    pub fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if path.exists() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        path.exists()
+    }
+
+    #[cfg(unix)]
+    pub fn try_exclusive_lock_free(path: &Path) -> bool {
+        use std::os::fd::AsRawFd;
+
+        let file = fs::File::open(path)
+            .unwrap_or_else(|e| panic!("open lock file {}: {e}", path.display()));
+        // SAFETY: `file` owns the fd for the duration of the flock call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            drop(file);
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(c) if c == libc::EWOULDBLOCK || c == libc::EAGAIN) {
+            return false;
+        }
+        panic!("unexpected flock error on {}: {err}", path.display());
+    }
+}
+
+use cln10_support::{Cln10Fixture, payload_snapshot, wait_for_file};
+
+#[test]
+fn cln10_unbundle_output_unchanged() {
+    let fx = Cln10Fixture::new();
+    let w0 = fx.new_clean_repo("w0");
+    let out = fx.run_libra(
+        &["bundle", "unbundle", fx.b_bundle.to_str().unwrap()],
+        &w0,
+        &[],
+    );
+    assert_cli_success(&out, "cln10_unbundle_output_unchanged");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{} refs/heads/topic\n", fx.b_oid)
+    );
+}
+
+#[test]
+fn cln10_bad_header_clean_exit() {
+    let fx = Cln10Fixture::new();
+    let w0 = fx.new_clean_repo("w0");
+    let out = fx.run_libra(
+        &["bundle", "unbundle", fx.bad_header_bundle.to_str().unwrap()],
+        &w0,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn cln10_bad_header_clean_no_pack() {
+    let fx = Cln10Fixture::new();
+    let w0 = fx.new_clean_repo("w0");
+    let out = fx.run_libra(
+        &["bundle", "unbundle", fx.bad_header_bundle.to_str().unwrap()],
+        &w0,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert!(
+        payload_snapshot(&w0).is_empty(),
+        "clean repo must have no pack/idx after bad-header failure: {:?}",
+        payload_snapshot(&w0)
+    );
+}
+
+#[test]
+fn cln10_bad_header_existing_exit() {
+    let fx = Cln10Fixture::new();
+    let w = fx.new_prepopulated_repo("w");
+    let out = fx.run_libra(
+        &["bundle", "unbundle", fx.bad_header_bundle.to_str().unwrap()],
+        &w,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn cln10_bad_header_existing_snapshot() {
+    let fx = Cln10Fixture::new();
+    let w = fx.new_prepopulated_repo("w");
+    let p0 = payload_snapshot(&w);
+    let out = fx.run_libra(
+        &["bundle", "unbundle", fx.bad_header_bundle.to_str().unwrap()],
+        &w,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(payload_snapshot(&w), p0);
+}
+
+fn run_cln10_failpoint(
+    stage: &str,
+) -> (
+    Cln10Fixture,
+    std::path::PathBuf,
+    std::collections::BTreeMap<String, String>,
+    std::process::Output,
+) {
+    let fx = Cln10Fixture::new();
+    let w = fx.new_prepopulated_repo("w");
+    let p0 = payload_snapshot(&w);
+    let out = fx.run_libra(
+        &["bundle", "unbundle", fx.b_bundle.to_str().unwrap()],
+        &w,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BUNDLE_INSTALL_FAILPOINT", stage),
+        ],
+    );
+    (fx, w, p0, out)
+}
+
+#[test]
+fn cln10_fp_write_pack_exit() {
+    let (_fx, _w, _p0, out) = run_cln10_failpoint("write-pack");
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn cln10_fp_write_pack_message() {
+    let (_fx, _w, _p0, out) = run_cln10_failpoint("write-pack");
+    assert_eq!(out.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("LIBRA_TEST_BUNDLE_INSTALL_FAILPOINT=write-pack failpoint"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn cln10_fp_write_pack_snapshot() {
+    let (_fx, w, p0, out) = run_cln10_failpoint("write-pack");
+    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(payload_snapshot(&w), p0);
+}
+
+#[test]
+fn cln10_fp_build_index_exit() {
+    let (_fx, _w, _p0, out) = run_cln10_failpoint("build-index");
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn cln10_fp_build_index_message() {
+    let (_fx, _w, _p0, out) = run_cln10_failpoint("build-index");
+    assert_eq!(out.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("LIBRA_TEST_BUNDLE_INSTALL_FAILPOINT=build-index failpoint"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn cln10_fp_build_index_snapshot() {
+    let (_fx, w, p0, out) = run_cln10_failpoint("build-index");
+    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(payload_snapshot(&w), p0);
+}
+
+#[test]
+fn cln10_fp_rename_pack_exit() {
+    let (_fx, _w, _p0, out) = run_cln10_failpoint("rename-pack");
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn cln10_fp_rename_pack_message() {
+    let (_fx, _w, _p0, out) = run_cln10_failpoint("rename-pack");
+    assert_eq!(out.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("LIBRA_TEST_BUNDLE_INSTALL_FAILPOINT=rename-pack failpoint"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn cln10_fp_rename_pack_snapshot() {
+    let (_fx, w, p0, out) = run_cln10_failpoint("rename-pack");
+    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(payload_snapshot(&w), p0);
+}
+
+#[test]
+fn cln10_fp_rename_index_exit() {
+    let (_fx, _w, _p0, out) = run_cln10_failpoint("rename-index");
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn cln10_fp_rename_index_message() {
+    let (_fx, _w, _p0, out) = run_cln10_failpoint("rename-index");
+    assert_eq!(out.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("LIBRA_TEST_BUNDLE_INSTALL_FAILPOINT=rename-index failpoint"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn cln10_fp_rename_index_snapshot() {
+    let (_fx, w, p0, out) = run_cln10_failpoint("rename-index");
+    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(payload_snapshot(&w), p0);
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_fp_rename_index_lock_released() {
+    let (fx, w, _p0, out) = run_cln10_failpoint("rename-index");
+    assert_eq!(out.status.code(), Some(128));
+    assert!(
+        cln10_support::try_exclusive_lock_free(&fx.b_lock_path(&w)),
+        "install lock must be released after rename-index failure"
+    );
+}
+
+#[cfg(unix)]
+struct ConcurrentOutcome {
+    fx: Cln10Fixture,
+    w0: std::path::PathBuf,
+    lock_held_while_paused: bool,
+    wait_marker_appeared: bool,
+    p1_exit: Option<i32>,
+    p2_exit: Option<i32>,
+}
+
+#[cfg(unix)]
+fn run_cln10_concurrent_scenario() -> ConcurrentOutcome {
+    let fx = Cln10Fixture::new();
+    let w0 = fx.new_clean_repo("w0");
+    let pause_gate = fx._root.path().join("pause_g");
+    let reached = fx._root.path().join("pause_g.reached");
+    let wait_marker = fx._root.path().join("wait_m");
+
+    let p1 = fx.spawn_libra(
+        &["bundle", "unbundle", fx.b_bundle.to_str().unwrap()],
+        &w0,
+        &[
+            ("LIBRA_TEST", "1"),
+            (
+                "LIBRA_TEST_BUNDLE_INSTALL_PAUSE_FILE",
+                pause_gate.to_str().unwrap(),
+            ),
+            ("LIBRA_TEST_BUNDLE_INSTALL_FAILPOINT", "rename-index"),
+        ],
+    );
+    assert!(
+        wait_for_file(&reached, std::time::Duration::from_secs(30)),
+        "P1 did not reach publication pause point"
+    );
+
+    let lock_held_while_paused = !cln10_support::try_exclusive_lock_free(&fx.b_lock_path(&w0));
+
+    let p2 = fx.spawn_libra(
+        &["bundle", "unbundle", fx.b_bundle.to_str().unwrap()],
+        &w0,
+        &[
+            ("LIBRA_TEST", "1"),
+            (
+                "LIBRA_TEST_BUNDLE_INSTALL_LOCK_WAIT_MARKER",
+                wait_marker.to_str().unwrap(),
+            ),
+        ],
+    );
+    let wait_marker_appeared = wait_for_file(&wait_marker, std::time::Duration::from_secs(30));
+
+    fs::write(&pause_gate, b"go").expect("release P1 pause gate");
+
+    let p1_out = p1.wait_with_output().expect("wait P1");
+    let p2_out = p2.wait_with_output().expect("wait P2");
+
+    ConcurrentOutcome {
+        fx,
+        w0,
+        lock_held_while_paused,
+        wait_marker_appeared,
+        p1_exit: p1_out.status.code(),
+        p2_exit: p2_out.status.code(),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_lock_held_during_publication() {
+    let outcome = run_cln10_concurrent_scenario();
+    assert!(
+        outcome.lock_held_while_paused,
+        "pack install lock must be held while pack is published and idx is pending"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_second_writer_waits() {
+    let outcome = run_cln10_concurrent_scenario();
+    assert!(
+        outcome.wait_marker_appeared,
+        "second writer must block on pack install lock and create wait marker"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_concurrent_failing_writer_exit() {
+    let outcome = run_cln10_concurrent_scenario();
+    assert_eq!(outcome.p1_exit, Some(128));
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_concurrent_second_writer_exit() {
+    let outcome = run_cln10_concurrent_scenario();
+    assert_eq!(outcome.p2_exit, Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_concurrent_final_pair() {
+    let outcome = run_cln10_concurrent_scenario();
+    assert_eq!(outcome.p1_exit, Some(128));
+    assert_eq!(outcome.p2_exit, Some(0));
+    let snap = payload_snapshot(&outcome.w0);
+    let keys: Vec<String> = snap.keys().cloned().collect();
+    assert_eq!(
+        keys,
+        vec![
+            format!("pack-{}.idx", outcome.fx.b_checksum),
+            format!("pack-{}.pack", outcome.fx.b_checksum),
+        ]
+    );
+}
+
+#[cfg(unix)]
+struct InterruptedOutcome {
+    fx: Cln10Fixture,
+    w: std::path::PathBuf,
+    p0: std::collections::BTreeMap<String, String>,
+    retry_out: std::process::Output,
+}
+
+#[cfg(unix)]
+fn run_cln10_interrupted_scenario() -> InterruptedOutcome {
+    let fx = Cln10Fixture::new();
+    let w = fx.new_prepopulated_repo("w");
+    let pack_dir = Cln10Fixture::pack_dir(&w);
+    let foreign_sentinel =
+        pack_dir.join(".bundle-0000000000000000000000000000000000000000.idx.tmp");
+    fs::write(&foreign_sentinel, b"sentinel").expect("write foreign staging sentinel");
+    let p0 = payload_snapshot(&w);
+
+    let pause_gate = fx._root.path().join("pause_h");
+    let reached = fx._root.path().join("pause_h.reached");
+    let mut p1 = fx.spawn_libra(
+        &["bundle", "unbundle", fx.b_bundle.to_str().unwrap()],
+        &w,
+        &[
+            ("LIBRA_TEST", "1"),
+            (
+                "LIBRA_TEST_BUNDLE_INSTALL_PAUSE_FILE",
+                pause_gate.to_str().unwrap(),
+            ),
+        ],
+    );
+    assert!(
+        wait_for_file(&reached, std::time::Duration::from_secs(30)),
+        "P1 did not reach interrupted pause point"
+    );
+    p1.kill().expect("SIGKILL P1");
+    let _ = p1.wait();
+
+    let retry_out = fx.run_libra(
+        &["bundle", "unbundle", fx.b_bundle.to_str().unwrap()],
+        &w,
+        &[],
+    );
+    InterruptedOutcome {
+        fx,
+        w,
+        p0,
+        retry_out,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_interrupted_retry_exit() {
+    let out = run_cln10_interrupted_scenario();
+    assert_eq!(
+        out.retry_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.retry_out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_interrupted_payload() {
+    let out = run_cln10_interrupted_scenario();
+    assert_eq!(out.retry_out.status.code(), Some(0));
+    let snap = payload_snapshot(&out.w);
+    let mut expected_keys: Vec<String> = out.p0.keys().cloned().collect();
+    expected_keys.push(format!("pack-{}.idx", out.fx.b_checksum));
+    expected_keys.push(format!("pack-{}.pack", out.fx.b_checksum));
+    expected_keys.sort();
+    let actual_keys: Vec<String> = snap.keys().cloned().collect();
+    assert_eq!(actual_keys, expected_keys);
+    for (k, v) in &out.p0 {
+        assert_eq!(snap.get(k), Some(v));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_interrupted_object_readable() {
+    let out = run_cln10_interrupted_scenario();
+    assert_eq!(out.retry_out.status.code(), Some(0));
+    let cat = out
+        .fx
+        .run_libra(&["cat-file", "-t", &out.fx.b_oid], &out.w, &[]);
+    assert_cli_success(&cat, "cat-file -t B after interrupted recovery");
+    assert_eq!(String::from_utf8_lossy(&cat.stdout).trim(), "commit");
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_interrupted_no_own_staging() {
+    let out = run_cln10_interrupted_scenario();
+    assert_eq!(out.retry_out.status.code(), Some(0));
+    let own_prefix = format!(".bundle-{}.", out.fx.b_checksum);
+    let pack_dir = Cln10Fixture::pack_dir(&out.w);
+    for entry in fs::read_dir(&pack_dir).expect("read pack dir") {
+        let name = entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !name.starts_with(&own_prefix),
+            "own staging file remained after recovery: {name}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_interrupted_foreign_staging_kept() {
+    let out = run_cln10_interrupted_scenario();
+    assert_eq!(out.retry_out.status.code(), Some(0));
+    let sentinel = Cln10Fixture::pack_dir(&out.w)
+        .join(".bundle-0000000000000000000000000000000000000000.idx.tmp");
+    assert_eq!(
+        fs::read(&sentinel).expect("foreign sentinel must remain"),
+        b"sentinel"
+    );
+}
+
+fn run_cln10_foreign_pack() -> (
+    Cln10Fixture,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::process::Output,
+) {
+    let fx = Cln10Fixture::new();
+    let w0 = fx.new_clean_repo("w0");
+    let pack_dir = Cln10Fixture::pack_dir(&w0);
+    fs::create_dir_all(&pack_dir).expect("create pack dir");
+    let foreign_pack = pack_dir.join(format!("pack-{}.pack", fx.b_checksum));
+    fs::write(&foreign_pack, b"foreign").expect("write foreign pack");
+    let out = fx.run_libra(
+        &["bundle", "unbundle", fx.b_bundle.to_str().unwrap()],
+        &w0,
+        &[],
+    );
+    (fx, w0, foreign_pack, out)
+}
+
+#[test]
+fn cln10_foreign_pack_refused_exit() {
+    let (_fx, _w0, _foreign_pack, out) = run_cln10_foreign_pack();
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn cln10_foreign_pack_untouched() {
+    let (_fx, _w0, foreign_pack, out) = run_cln10_foreign_pack();
+    assert_eq!(out.status.code(), Some(128));
+    assert_eq!(
+        fs::read(&foreign_pack).expect("foreign pack kept"),
+        b"foreign"
+    );
+}
+
+#[test]
+fn cln10_foreign_pack_no_index() {
+    let (fx, w0, _foreign_pack, out) = run_cln10_foreign_pack();
+    assert_eq!(out.status.code(), Some(128));
+    let idx = Cln10Fixture::pack_dir(&w0).join(format!("pack-{}.idx", fx.b_checksum));
+    assert!(!idx.exists(), "no idx should be created for foreign pack");
+}
+
+#[cfg(unix)]
+struct RealRenameFailureOutcome {
+    fx: Cln10Fixture,
+    w: std::path::PathBuf,
+    p0: std::collections::BTreeMap<String, String>,
+    idx_dir: std::path::PathBuf,
+    p1_out: std::process::Output,
+}
+
+#[cfg(unix)]
+fn run_cln10_real_rename_failure() -> RealRenameFailureOutcome {
+    let fx = Cln10Fixture::new();
+    let w = fx.new_prepopulated_repo("w");
+    let p0 = payload_snapshot(&w);
+    let pause_gate = fx._root.path().join("pause_r");
+    let reached = fx._root.path().join("pause_r.reached");
+
+    let p1 = fx.spawn_libra(
+        &["bundle", "unbundle", fx.b_bundle.to_str().unwrap()],
+        &w,
+        &[
+            ("LIBRA_TEST", "1"),
+            (
+                "LIBRA_TEST_BUNDLE_INSTALL_PAUSE_FILE",
+                pause_gate.to_str().unwrap(),
+            ),
+        ],
+    );
+    assert!(
+        wait_for_file(&reached, std::time::Duration::from_secs(30)),
+        "P1 did not reach real-rename-failure pause point"
+    );
+
+    let idx_dir = Cln10Fixture::pack_dir(&w).join(format!("pack-{}.idx", fx.b_checksum));
+    fs::create_dir(&idx_dir).expect("create blocking idx directory");
+    fs::write(idx_dir.join("keep"), b"sentinel").expect("write sentinel inside idx dir");
+
+    fs::write(&pause_gate, b"go").expect("release P1 pause gate");
+    let p1_out = p1.wait_with_output().expect("wait P1");
+
+    RealRenameFailureOutcome {
+        fx,
+        w,
+        p0,
+        idx_dir,
+        p1_out,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_real_rename_failure_exit() {
+    let out = run_cln10_real_rename_failure();
+    assert_eq!(out.p1_out.status.code(), Some(128));
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_real_rename_failure_message() {
+    let out = run_cln10_real_rename_failure();
+    assert_eq!(out.p1_out.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&out.p1_out.stderr);
+    assert!(
+        stderr.contains(&out.idx_dir.to_string_lossy().into_owned()),
+        "stderr must include failing idx path {}: {stderr}",
+        out.idx_dir.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_real_rename_failure_foreign_dir() {
+    let out = run_cln10_real_rename_failure();
+    assert_eq!(out.p1_out.status.code(), Some(128));
+    assert!(out.idx_dir.is_dir());
+    assert_eq!(
+        fs::read(out.idx_dir.join("keep")).expect("read sentinel"),
+        b"sentinel"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_real_rename_failure_no_pack() {
+    let out = run_cln10_real_rename_failure();
+    assert_eq!(out.p1_out.status.code(), Some(128));
+    let b_pack = Cln10Fixture::pack_dir(&out.w).join(format!("pack-{}.pack", out.fx.b_checksum));
+    assert!(
+        !b_pack.exists(),
+        "published B pack must be cleaned up on idx rename failure"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_real_rename_failure_no_temp() {
+    let out = run_cln10_real_rename_failure();
+    assert_eq!(out.p1_out.status.code(), Some(128));
+    for entry in fs::read_dir(Cln10Fixture::pack_dir(&out.w)).expect("read pack dir") {
+        let name = entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !name.starts_with(".bundle-"),
+            "no .bundle-* temp file may remain: {name}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_real_rename_failure_existing_payload() {
+    let out = run_cln10_real_rename_failure();
+    assert_eq!(out.p1_out.status.code(), Some(128));
+    let snap = payload_snapshot(&out.w);
+    for (k, v) in &out.p0 {
+        assert_eq!(snap.get(k), Some(v), "existing file {k} changed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_real_rename_failure_lock_released() {
+    let out = run_cln10_real_rename_failure();
+    assert_eq!(out.p1_out.status.code(), Some(128));
+    assert!(
+        cln10_support::try_exclusive_lock_free(&out.fx.b_lock_path(&out.w)),
+        "install lock must be released after real idx rename failure"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cln10_preexisting_staging_symlinks_are_not_followed_or_truncated() {
+    use std::os::unix::fs::symlink;
+
+    let fx = Cln10Fixture::new();
+    let w0 = fx.new_clean_repo("w0");
+    let pack_dir = Cln10Fixture::pack_dir(&w0);
+    fs::create_dir_all(&pack_dir).expect("create pack dir");
+
+    let victim = fx._root.path().join("victim-do-not-truncate.txt");
+    let sentinel = b"precious-victim-payload-must-stay-intact\n";
+    fs::write(&victim, sentinel).expect("write victim file");
+
+    // Pre-plant symlinks at legacy predictable staging paths.
+    let pack_link = pack_dir.join(format!(".bundle-{}.pack.tmp", fx.b_checksum));
+    let idx_link = pack_dir.join(format!(".bundle-{}.idx.tmp", fx.b_checksum));
+    symlink(&victim, &pack_link).expect("create staging pack symlink");
+    symlink(&victim, &idx_link).expect("create staging idx symlink");
+
+    let out = fx.run_libra(
+        &["bundle", "unbundle", fx.b_bundle.to_str().unwrap()],
+        &w0,
+        &[],
+    );
+    assert_cli_success(&out, "bundle unbundle with pre-existing staging symlinks");
+
+    assert_eq!(
+        fs::read(&victim).expect("victim file must remain intact"),
+        sentinel,
+        "staging symlinks must never be followed or truncate their target"
+    );
+    let final_pack = pack_dir.join(format!("pack-{}.pack", fx.b_checksum));
+    let final_idx = pack_dir.join(format!("pack-{}.idx", fx.b_checksum));
+    assert!(
+        fs::symlink_metadata(&final_pack)
+            .expect("stat final pack")
+            .file_type()
+            .is_file()
+    );
+    assert!(
+        fs::symlink_metadata(&final_idx)
+            .expect("stat final idx")
+            .file_type()
+            .is_file()
+    );
+    let cat = fx.run_libra(&["cat-file", "-t", &fx.b_oid], &w0, &[]);
+    assert_cli_success(&cat, "cat-file -t B after symlink-safe unbundle");
+    assert_eq!(String::from_utf8_lossy(&cat.stdout).trim(), "commit");
+}

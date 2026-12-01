@@ -1583,29 +1583,29 @@
 ### Task BR-40: 交付 `@{push}` 过渡 fail-closed 守卫（#684 部分 4/9 前置）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（Wave M 2026-12-01：`resolve_push_atom_typed` 与 `resolve_push_remote_for_branch` 已在 `crates/libra-core/src/utils/util.rs` 交付，AC1–AC8 在 `command::rev_parse_test::push_transition_fail_closed_guards` 的 SQLite 与 `--features storage-redb` 双后端均 PASS）
 **Description:** 自 `BR-25` 拆出（G-09）：先在 `src/utils/util.rs` 交付并接入最小的 `@{push}` 修订解析入口，使 CLI 能识别该语法并读取相关配置；随后对 7 个尚未实现的配置分支返回可区分的过渡拒绝，避免把“尚不支持 `@{push}`”误当作各项配置的拒绝证据。`BR-25` 在同一入口上扩展 upstream 与 remote 选择。
 **Out of scope:** upstream 与 remote 选择（`BR-25`）；`simple`/`nothing`/`matching`/`current`/自定义 refspec/`mirror` 的完整实现（`BR-27`/`BR-26`）。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| 原 `BR-25` 同时承载 7 项过渡守卫、upstream 与 remote 选择，造成 G-03 计数和发布边界争议 | `src/utils/util.rs:2649`；原 `BR-25`/`EX-BR-01` |
+| 最小 `@{push}` 入口与 8 项过渡 fail-closed 守卫已交付（按 Git `remote.c:1977-2004` 依次检查 `remote.<r>.push`、`remote.<r>.mirror`、`push.default`） | `crates/libra-core/src/utils/util.rs`（`is_push_selector`、`resolve_push_remote_for_branch`、`resolve_push_atom_typed`）；`tests/command/rev_parse_test.rs`（`push_transition_fail_closed_guards`） |
 **Acceptance criteria:**
-- [ ] 仅配置 `remote.origin.push=refs/heads/main:refs/heads/published`（`push.default` 未配置）时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for remote.origin.push`（按 Git `remote.c:1977-1990` 先查 push refspec）（执行条件：以非零状态退出）。
-- [ ] 仅配置 `remote.origin.mirror=true` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for remote.origin.mirror`（Git `remote.c:1992-1993`）（执行条件：以非零状态退出）。
-- [ ] 未配置 `push.default`（默认 `simple`）时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=simple`（执行条件：以非零状态退出）。
-- [ ] `push.default=simple` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=simple`（执行条件：以非零状态退出）。
-- [ ] `push.default=nothing` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=nothing`（执行条件：以非零状态退出）。
-- [ ] `push.default=matching` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=matching`（执行条件：以非零状态退出）。
-- [ ] `push.default=current` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=current`（执行条件：以非零状态退出）。
-- [ ] `push.default=upstream` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=upstream`（`BR-25` 解除）（执行条件：以非零状态退出）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 仅配置 `remote.origin.push=refs/heads/main:refs/heads/published`（`push.default` 未配置）时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for remote.origin.push`（按 Git `remote.c:1977-1990` 先查 push refspec）（执行条件：以非零状态退出）。
+- [x] 仅配置 `remote.origin.mirror=true` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for remote.origin.mirror`（Git `remote.c:1992-1993`）（执行条件：以非零状态退出）。
+- [x] 未配置 `push.default`（默认 `simple`）时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=simple`（执行条件：以非零状态退出）。
+- [x] `push.default=simple` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=simple`（执行条件：以非零状态退出）。
+- [x] `push.default=nothing` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=nothing`（执行条件：以非零状态退出）。
+- [x] `push.default=matching` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=matching`（执行条件：以非零状态退出）。
+- [x] `push.default=current` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=current`（执行条件：以非零状态退出）。
+- [x] `push.default=upstream` 时，`libra rev-parse @{push}` 的 stderr 含 `@{push} is not yet supported for push.default=upstream`（`BR-25` 解除）（执行条件：以非零状态退出）。
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（`docs/commands/rev-parse.md`、`docs/commands/zh-CN/rev-parse.md`、`docs/development/commands/rev-parse.md` 已更新；`COMPATIBILITY.md` 与网站页交协调者汇总）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具 FP：F0 + FR（远端 `origin` 含 `main`、`topic`、`feature`、`published`；另一远端 `other` 含 `main`，均 `libra fetch` 生成追踪 ref，远端各分支提交互不相同且与本地 `main` 不同）；本地 `main` 追 `origin/main`（`branch.main.remote=origin`、`branch.main.merge=refs/heads/main`），`remote.origin.fetch`/`remote.other.fetch` 为默认 `+refs/heads/*:refs/remotes/<r>/*`。
 - AC1–AC8 → `command::rev_parse_test::push_transition_fail_closed_guards`：每条在只含该 AC 所述配置的新夹具上运行；判据 stderr 含 AC 所列整句（整句模板 `@{push} is not yet supported for <K>`，`<K>` 为被选 push remote 的 `remote.<r>.push` / `remote.<r>.mirror`，或 `push.default=<值>`，未配置时取 `push.default=simple`）（各句以配置键或取值区分，单一笼统错误无法同时满足不同 AC 的整句）。后续解除守卫的卡（`BR-25` 解除 AC8、`BR-27` 解除 AC3/AC4、`BR-26` 解除 AC1/AC2/AC5–AC7）同卡删除本用例中对应分支并以共享回归组运行本用例。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::rev_parse_test::push_transition_fail_closed_guards)'`（卡特有用例，new；覆盖 AC1–AC8）
+- [x] `command::rev_parse_test::push_transition_fail_closed_guards`（SQLite PASS + `--features storage-redb` PASS；覆盖 AC1–AC8）
 **Full-suite trigger:** T-1: 修改共享修订解析 `src/utils/util.rs`
 **Dependencies:** BR-24, DEP-BR-08, DEP-BR-09, DEP-BR-14
 **Deliverables:** N/A

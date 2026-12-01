@@ -539,10 +539,15 @@ pub struct DiffArgs {
     )]
     pub relative: Option<Option<String>>,
 
-    /// Disable the indent heuristic for hunk boundaries. Accepted for Git parity
-    /// and is a no-op: Libra's diff does not apply Git's indent heuristic.
-    /// (Git's `--indent-heuristic` is not exposed.)
-    #[clap(long = "no-indent-heuristic")]
+    /// Enable the indent heuristic to shift ambiguous hunk boundaries onto
+    /// cleaner indentation breaks (matching Git's `--indent-heuristic`).
+    /// Disabled by default in Libra; overrides an earlier `--no-indent-heuristic`.
+    #[clap(long = "indent-heuristic", overrides_with = "no_indent_heuristic")]
+    pub indent_heuristic: bool,
+
+    /// Disable the indent heuristic for hunk boundaries (Libra's default).
+    /// Overrides an earlier `--indent-heuristic`.
+    #[clap(long = "no-indent-heuristic", overrides_with = "indent_heuristic")]
     pub no_indent_heuristic: bool,
 
     /// Run textconv filters to make content human-diffable: a file whose
@@ -2338,21 +2343,40 @@ pub(crate) enum DiffAlgorithm {
     Patience,
     Histogram,
     Anchored(Vec<String>),
+    /// Wraps any base diff algorithm with Git's `--indent-heuristic` hunk
+    /// compaction pass (`xdiff/xdiffi.c:xdl_change_compact`).
+    WithIndentHeuristic(Box<DiffAlgorithm>),
 }
 
 impl DiffAlgorithm {
-    fn backend(&self) -> Algorithm {
+    fn inner(&self) -> &Self {
         match self {
+            Self::WithIndentHeuristic(inner) => inner.inner(),
+            other => other,
+        }
+    }
+
+    fn indent_heuristic(&self) -> bool {
+        matches!(self, Self::WithIndentHeuristic(_))
+    }
+
+    fn backend(&self) -> Algorithm {
+        match self.inner() {
             Self::Myers | Self::MyersMinimal => Algorithm::Myers,
             Self::Patience | Self::Anchored(_) => Algorithm::Patience,
             Self::Histogram => Algorithm::Histogram,
+            Self::WithIndentHeuristic(inner) => inner.backend(),
         }
     }
 
     /// git_internal already renders Myers with the same dependency backend.
-    /// Other algorithms must replace that initial body in the post-pass.
+    /// Other algorithms (and `--indent-heuristic`) must replace that initial
+    /// body in the post-pass.
     fn needs_backend_rediff(&self) -> bool {
-        matches!(self, Self::Patience | Self::Histogram | Self::Anchored(_))
+        matches!(
+            self,
+            Self::Patience | Self::Histogram | Self::Anchored(_) | Self::WithIndentHeuristic(_)
+        )
     }
 }
 
@@ -2403,8 +2427,13 @@ fn resolve_diff_algorithm(args: &DiffArgs) -> Result<DiffAlgorithm, DiffError> {
             selected
         }
     };
-    Ok(if args.minimal && selected == DiffAlgorithm::Myers {
+    let selected = if args.minimal && selected == DiffAlgorithm::Myers {
         DiffAlgorithm::MyersMinimal
+    } else {
+        selected
+    };
+    Ok(if args.indent_heuristic {
+        DiffAlgorithm::WithIndentHeuristic(Box::new(selected))
     } else {
         selected
     })
@@ -4891,7 +4920,22 @@ pub(crate) fn compute_unified_hunks_with_inter_hunk_context(
     inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
 ) -> String {
-    match diff_algorithm {
+    let indent_heuristic = diff_algorithm.indent_heuristic();
+    let finalize = |mut changes: Vec<(ChangeTag, &str, bool)>| -> String {
+        if indent_heuristic {
+            changes = apply_indent_heuristic_changes(changes);
+        }
+        append_function_context(
+            assemble_unified_hunks(
+                &changes,
+                context,
+                inter_hunk_context,
+                old_text.len() + new_text.len(),
+            ),
+            old_text,
+        )
+    };
+    match diff_algorithm.inner() {
         DiffAlgorithm::Anchored(anchors) => {
             let old_records = raw_anchor_records(old_text);
             let new_records = raw_anchor_records(new_text);
@@ -4899,15 +4943,7 @@ pub(crate) fn compute_unified_hunks_with_inter_hunk_context(
                 anchored_indexed_changes(&old_records, &new_records, &new_records, anchors);
             let changes =
                 materialize_indexed_changes_with_eol(&indexed, &old_records, &new_records);
-            append_function_context(
-                assemble_unified_hunks(
-                    &changes,
-                    context,
-                    inter_hunk_context,
-                    old_text.len() + new_text.len(),
-                ),
-                old_text,
-            )
+            finalize(changes)
         }
         _ => {
             let diff = TextDiff::configure()
@@ -4924,17 +4960,374 @@ pub(crate) fn compute_unified_hunks_with_inter_hunk_context(
                     )
                 })
                 .collect();
-            append_function_context(
-                assemble_unified_hunks(
-                    &changes,
-                    context,
-                    inter_hunk_context,
-                    old_text.len() + new_text.len(),
-                ),
-                old_text,
-            )
+            finalize(changes)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Git `--indent-heuristic` hunk boundary compaction (`xdiff/xdiffi.c`)
+// ---------------------------------------------------------------------------
+
+const INDENT_MAX_BLANKS: i32 = 20;
+const INDENT_MAX_INDENT: i32 = 200;
+const INDENT_MAX_SHIFT: usize = 100;
+const INDENT_START_OF_FILE_PENALTY: i32 = 1;
+const INDENT_END_OF_FILE_PENALTY: i32 = 21;
+const INDENT_TOTAL_BLANK_WEIGHT: i32 = -30;
+const INDENT_POST_BLANK_WEIGHT: i32 = 6;
+const INDENT_RELATIVE_INDENT_PENALTY: i32 = -4;
+const INDENT_RELATIVE_INDENT_WITH_BLANK_PENALTY: i32 = 10;
+const INDENT_RELATIVE_OUTDENT_PENALTY: i32 = 24;
+const INDENT_RELATIVE_OUTDENT_WITH_BLANK_PENALTY: i32 = 17;
+const INDENT_RELATIVE_DEDENT_PENALTY: i32 = 23;
+const INDENT_RELATIVE_DEDENT_WITH_BLANK_PENALTY: i32 = 17;
+const INDENT_WEIGHT: i32 = 60;
+
+#[derive(Clone, Copy)]
+struct CompactGroup {
+    start: usize,
+    end: usize,
+}
+
+struct SplitMeasurement {
+    end_of_file: bool,
+    indent: i32,
+    pre_blank: i32,
+    pre_indent: i32,
+    post_blank: i32,
+    post_indent: i32,
+}
+
+#[derive(Clone, Copy)]
+struct SplitScore {
+    effective_indent: i32,
+    penalty: i32,
+}
+
+fn indent_heuristic_get_indent(line: &str) -> i32 {
+    let mut ret = 0i32;
+    for byte in line.bytes() {
+        if byte == b' ' {
+            ret += 1;
+        } else if byte == b'\t' {
+            ret += 8 - (ret % 8);
+        } else if byte == b'\r' || byte == b'\n' {
+            continue;
+        } else {
+            return ret;
+        }
+        if ret >= INDENT_MAX_INDENT {
+            return INDENT_MAX_INDENT;
+        }
+    }
+    -1
+}
+
+fn indent_heuristic_measure_split(lines: &[&str], split: usize) -> SplitMeasurement {
+    let n = lines.len();
+    let mut m = SplitMeasurement {
+        end_of_file: false,
+        indent: -1,
+        pre_blank: 0,
+        pre_indent: -1,
+        post_blank: 0,
+        post_indent: -1,
+    };
+    if split >= n {
+        m.end_of_file = true;
+    } else {
+        m.indent = indent_heuristic_get_indent(lines[split]);
+    }
+
+    let mut i = split;
+    while i > 0 {
+        i -= 1;
+        let indent = indent_heuristic_get_indent(lines[i]);
+        if indent != -1 {
+            m.pre_indent = indent;
+            break;
+        }
+        m.pre_blank += 1;
+        if m.pre_blank == INDENT_MAX_BLANKS {
+            m.pre_indent = -1;
+            break;
+        }
+    }
+
+    if split < n {
+        let mut j = split + 1;
+        while j < n {
+            let indent = indent_heuristic_get_indent(lines[j]);
+            if indent != -1 {
+                m.post_indent = indent;
+                break;
+            }
+            m.post_blank += 1;
+            if m.post_blank == INDENT_MAX_BLANKS {
+                m.post_indent = -1;
+                break;
+            }
+            j += 1;
+        }
+    }
+    m
+}
+
+fn indent_heuristic_score_add_split(m: &SplitMeasurement, s: &mut SplitScore) {
+    if m.pre_indent == -1 && m.pre_blank == 0 {
+        s.penalty += INDENT_START_OF_FILE_PENALTY;
+    }
+    if m.end_of_file {
+        s.penalty += INDENT_END_OF_FILE_PENALTY;
+    }
+    let post_blank = if m.indent == -1 && !m.end_of_file {
+        1 + m.post_blank
+    } else {
+        0
+    };
+    let total_blank = m.pre_blank + post_blank;
+    s.penalty += INDENT_TOTAL_BLANK_WEIGHT * total_blank;
+    s.penalty += INDENT_POST_BLANK_WEIGHT * post_blank;
+
+    let indent = if m.indent != -1 {
+        m.indent
+    } else {
+        m.post_indent
+    };
+    let any_blanks = total_blank != 0;
+    s.effective_indent += indent;
+
+    if indent != -1 && m.pre_indent != -1 {
+        if indent > m.pre_indent {
+            s.penalty += if any_blanks {
+                INDENT_RELATIVE_INDENT_WITH_BLANK_PENALTY
+            } else {
+                INDENT_RELATIVE_INDENT_PENALTY
+            };
+        } else if indent < m.pre_indent {
+            if m.post_indent != -1 && m.post_indent > indent {
+                s.penalty += if any_blanks {
+                    INDENT_RELATIVE_OUTDENT_WITH_BLANK_PENALTY
+                } else {
+                    INDENT_RELATIVE_OUTDENT_PENALTY
+                };
+            } else {
+                s.penalty += if any_blanks {
+                    INDENT_RELATIVE_DEDENT_WITH_BLANK_PENALTY
+                } else {
+                    INDENT_RELATIVE_DEDENT_PENALTY
+                };
+            }
+        }
+    }
+}
+
+fn indent_heuristic_score_cmp(s1: &SplitScore, s2: &SplitScore) -> i32 {
+    INDENT_WEIGHT * (s1.effective_indent - s2.effective_indent) + (s1.penalty - s2.penalty)
+}
+
+fn compact_group_init(rchg: &[bool]) -> CompactGroup {
+    let mut end = 0;
+    while end < rchg.len() && rchg[end] {
+        end += 1;
+    }
+    CompactGroup { start: 0, end }
+}
+
+fn compact_group_next(rchg: &[bool], g: &mut CompactGroup) -> bool {
+    if g.end == rchg.len() {
+        return false;
+    }
+    g.start = g.end + 1;
+    g.end = g.start;
+    while g.end < rchg.len() && rchg[g.end] {
+        g.end += 1;
+    }
+    true
+}
+
+fn compact_group_previous(rchg: &[bool], g: &mut CompactGroup) -> bool {
+    if g.start == 0 {
+        return false;
+    }
+    g.end = g.start - 1;
+    g.start = g.end;
+    while g.start > 0 && rchg[g.start - 1] {
+        g.start -= 1;
+    }
+    true
+}
+
+fn compact_group_slide_down<T: PartialEq>(
+    keys: &[T],
+    rchg: &mut [bool],
+    g: &mut CompactGroup,
+) -> bool {
+    if g.end < rchg.len() && keys[g.start] == keys[g.end] {
+        rchg[g.start] = false;
+        rchg[g.end] = true;
+        g.start += 1;
+        g.end += 1;
+        while g.end < rchg.len() && rchg[g.end] {
+            g.end += 1;
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn compact_group_slide_up<T: PartialEq>(
+    keys: &[T],
+    rchg: &mut [bool],
+    g: &mut CompactGroup,
+) -> bool {
+    if g.start > 0 && keys[g.start - 1] == keys[g.end - 1] {
+        g.start -= 1;
+        g.end -= 1;
+        rchg[g.start] = true;
+        rchg[g.end] = false;
+        while g.start > 0 && rchg[g.start - 1] {
+            g.start -= 1;
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn compact_change_groups<T: PartialEq>(
+    keys: &[T],
+    score_lines: &[&str],
+    rchg: &mut [bool],
+    rchg_other: &[bool],
+) {
+    let mut g = compact_group_init(rchg);
+    let mut go = compact_group_init(rchg_other);
+
+    loop {
+        if g.end != g.start {
+            let mut earliest_end;
+            let mut end_matching_other;
+            let mut groupsize;
+            loop {
+                groupsize = g.end - g.start;
+                end_matching_other = None;
+
+                while compact_group_slide_up(keys, rchg, &mut g) {
+                    compact_group_previous(rchg_other, &mut go);
+                }
+                earliest_end = g.end;
+                if go.end > go.start {
+                    end_matching_other = Some(g.end);
+                }
+
+                while compact_group_slide_down(keys, rchg, &mut g) {
+                    compact_group_next(rchg_other, &mut go);
+                    if go.end > go.start {
+                        end_matching_other = Some(g.end);
+                    }
+                }
+
+                if g.end - g.start == groupsize {
+                    break;
+                }
+            }
+
+            if g.end == earliest_end {
+                // Group cannot slide.
+            } else if end_matching_other.is_some() {
+                while go.end == go.start && compact_group_slide_up(keys, rchg, &mut g) {
+                    compact_group_previous(rchg_other, &mut go);
+                }
+            } else {
+                let mut best_shift = None;
+                let mut best_score = SplitScore {
+                    effective_indent: 0,
+                    penalty: 0,
+                };
+                let min_end = earliest_end.max(g.end.saturating_sub(INDENT_MAX_SHIFT));
+                for shift in min_end..=g.end {
+                    let m_start = indent_heuristic_measure_split(score_lines, shift - groupsize);
+                    let m_end = indent_heuristic_measure_split(score_lines, shift);
+                    let mut score = SplitScore {
+                        effective_indent: 0,
+                        penalty: 0,
+                    };
+                    indent_heuristic_score_add_split(&m_start, &mut score);
+                    indent_heuristic_score_add_split(&m_end, &mut score);
+                    if best_shift.is_none() || indent_heuristic_score_cmp(&score, &best_score) <= 0
+                    {
+                        best_score = score;
+                        best_shift = Some(shift);
+                    }
+                }
+                if let Some(target_end) = best_shift {
+                    while g.end > target_end && compact_group_slide_up(keys, rchg, &mut g) {
+                        compact_group_previous(rchg_other, &mut go);
+                    }
+                }
+            }
+        }
+
+        if !compact_group_next(rchg, &mut g) {
+            break;
+        }
+        compact_group_next(rchg_other, &mut go);
+    }
+}
+
+fn apply_indent_heuristic_changes<'a>(
+    changes: Vec<(ChangeTag, &'a str, bool)>,
+) -> Vec<(ChangeTag, &'a str, bool)> {
+    let mut old_lines: Vec<(&'a str, bool)> = Vec::new();
+    let mut new_lines: Vec<(&'a str, bool)> = Vec::new();
+    let mut rchg1: Vec<bool> = Vec::new();
+    let mut rchg2: Vec<bool> = Vec::new();
+
+    for (tag, text, eol) in changes {
+        match tag {
+            ChangeTag::Equal => {
+                old_lines.push((text, eol));
+                rchg1.push(false);
+                new_lines.push((text, eol));
+                rchg2.push(false);
+            }
+            ChangeTag::Delete => {
+                old_lines.push((text, eol));
+                rchg1.push(true);
+            }
+            ChangeTag::Insert => {
+                new_lines.push((text, eol));
+                rchg2.push(true);
+            }
+        }
+    }
+
+    let old_strs: Vec<&str> = old_lines.iter().map(|(s, _)| *s).collect();
+    let new_strs: Vec<&str> = new_lines.iter().map(|(s, _)| *s).collect();
+    compact_change_groups(&old_lines, &old_strs, &mut rchg1, &rchg2);
+    compact_change_groups(&new_lines, &new_strs, &mut rchg2, &rchg1);
+
+    let mut out = Vec::with_capacity(old_lines.len() + new_lines.len());
+    let (mut i1, mut i2) = (0usize, 0usize);
+    while i1 < old_lines.len() || i2 < new_lines.len() {
+        while i1 < old_lines.len() && rchg1[i1] {
+            out.push((ChangeTag::Delete, old_lines[i1].0, old_lines[i1].1));
+            i1 += 1;
+        }
+        while i2 < new_lines.len() && rchg2[i2] {
+            out.push((ChangeTag::Insert, new_lines[i2].0, new_lines[i2].1));
+            i2 += 1;
+        }
+        if i1 < old_lines.len() && i2 < new_lines.len() {
+            out.push((ChangeTag::Equal, new_lines[i2].0, new_lines[i2].1));
+            i1 += 1;
+            i2 += 1;
+        }
+    }
+    out
 }
 
 /// Truncate a function-context hunk header suffix to at most 80 bytes (on a
@@ -5056,7 +5449,7 @@ fn compute_unified_hunks_normalized(
     // `diff_slices` compares `&[&str]` elements; borrow the normalized strings.
     let old_norm_ref: Vec<&str> = old_norm.iter().map(String::as_str).collect();
     let new_norm_ref: Vec<&str> = new_norm.iter().map(String::as_str).collect();
-    let changes: Vec<(ChangeTag, &str)> = match diff_algorithm {
+    let changes: Vec<(ChangeTag, &str)> = match diff_algorithm.inner() {
         DiffAlgorithm::Anchored(anchors) => {
             let anchor_lines = raw_anchor_records(new_text);
             let indexed =
@@ -5244,7 +5637,7 @@ fn compute_unified_hunks_function_context_inner(
     let cmp_new = to_cmp(new_recs);
     let old_ref: Vec<&str> = cmp_old.iter().map(String::as_str).collect();
     let new_ref: Vec<&str> = cmp_new.iter().map(String::as_str).collect();
-    let indexed_changes = match diff_algorithm {
+    let indexed_changes = match diff_algorithm.inner() {
         DiffAlgorithm::Anchored(anchors) => {
             let anchor_lines = raw_anchor_records(new_text);
             anchored_indexed_changes(&old_ref, &new_ref, &anchor_lines, anchors)
@@ -5613,7 +6006,7 @@ fn compute_unified_hunks_ignore_blank_inner(
     let cmp_new = to_cmp(new_recs);
     let old_ref: Vec<&str> = cmp_old.iter().map(String::as_str).collect();
     let new_ref: Vec<&str> = cmp_new.iter().map(String::as_str).collect();
-    let indexed_changes = match diff_algorithm {
+    let indexed_changes = match diff_algorithm.inner() {
         DiffAlgorithm::Anchored(anchors) => {
             let anchor_lines = raw_anchor_records(new_text);
             anchored_indexed_changes(&old_ref, &new_ref, &anchor_lines, anchors)
@@ -6125,6 +6518,7 @@ async fn diff_text(
         color_moved_ws: Vec::new(),
         no_relative: false,
         relative: None,
+        indent_heuristic: false,
         no_indent_heuristic: false,
         textconv: false,
         no_textconv: false,

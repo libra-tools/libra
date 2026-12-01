@@ -101,10 +101,11 @@ body, and series metadata.
 | `--keep-subject` | `-k` | Keep the commit subject byte-identical: no `[PATCH]` prefix and no `n/m` counter is added (Git's contract). Conflicts with explicit `-n`, non-empty `--rfc`, and `--subject-prefix` (including an empty prefix); a configured `format.subjectPrefix` does not conflict. Without it, a leading bracket group in the subject is stripped before the prefix is added | false |
 | `--suffix <SFX>` | | Filename suffix for generated patches (e.g. `.txt`); ignored under `--numbered-files` | `.patch` |
 | `--zero-commit` | | Use an all-zero hash in each patch's `From <hash>` envelope line | false |
-| `--signature <SIGNATURE>` | | Text placed after the `-- ` line of each patch and the cover letter; overrides `format.signature` | `libra <version>` |
-| `--no-signature` | | Omit the `-- `/signature footer entirely; overrides `format.signature` | false |
-| `--signature-file <FILE>` | | Read the signature footer text verbatim from a file (mutually exclusive with `--signature`; overrides `format.signature`) | |
-| `format.signature` (config) | | Default signature text placed after `-- ` when no CLI signature option is given. An empty value (`""`) suppresses the signature footer. CLI `--signature`, `--signature-file`, and `--no-signature` override the config | `libra <version>` |
+| `--signature <SIGNATURE>` | | Text placed after the `-- ` line of each patch and the cover letter; overrides `format.signature` and `format.signatureFile`. An empty value (`""`) suppresses the signature block | `libra <version>` |
+| `--no-signature` | | Omit the `-- `/signature footer entirely; overrides `format.signature` and `format.signatureFile` | false |
+| `--signature-file <FILE>` | | Read the signature footer text verbatim from a regular file (mutually exclusive with `--signature`; overrides `format.signature` and `format.signatureFile`) | |
+| `format.signature` (config) | | Default signature text placed after `-- ` when no CLI signature option is given. An empty value (`""`) suppresses the signature footer. Takes precedence over `format.signatureFile`; CLI `--signature`, `--signature-file`, and `--no-signature` override the config | `libra <version>` |
+| `format.signatureFile` (config) | | Path to a regular file whose verbatim contents supply the default signature when no CLI signature option and no `format.signature` are configured (no `~` path expansion) | |
 | `--encode-email-headers` / `--no-encode-email-headers` | | RFC 2047 Q-encode `From`/`Subject` header values that contain non-ASCII characters | off |
 | `--numbered-files` | | Name output files by a bare sequence number (suffix not applied) | false |
 
@@ -112,9 +113,9 @@ body, and series metadata.
 
 When the corresponding CLI option is absent, `format.subjectPrefix`,
 `format.signOff`, `format.outputDirectory`, `format.suffix`, `format.signature`,
-and `format.notes` are read through the strict local → global → system config cascade. CLI values
+`format.signatureFile`, and `format.notes` are read through the strict local → global → system config cascade. CLI values
 win, including `--no-signoff`, `--no-signature`, `--signature`, `--signature-file`, and `--no-notes`; `--stdout` and `--output` do
-not consult `format.outputDirectory`. Setting `format.signature=""` disables the signature footer. For `format.notes`, multi-value entries
+not consult `format.outputDirectory`. Setting `format.signature=""` or `--signature=""` disables the signature footer; `format.signature` takes precedence over `format.signatureFile`. For `format.notes`, multi-value entries
 are evaluated in cascade order: Git boolean truthy values enable the default
 notes ref, falsy or empty values clear previously accumulated refs, and any
 other value appends that notes ref in appearance order. Invalid Git booleans
@@ -197,10 +198,10 @@ unified diff
 ```
 
 The `-- ` footer defaults to `libra <version>` (matching line 1 of `libra --version`
-/ `libra -V`); `format.signature` configures a custom default (empty disables it),
-`--signature <text>` replaces it with custom text, `--signature-file <file>` reads
-the footer text verbatim from a file (preserving leading and trailing newlines),
-and `--no-signature` omits the footer entirely. Matching Git's
+/ `libra -V`); `format.signature` and `format.signatureFile` configure a custom default (`format.signature` takes precedence over `format.signatureFile`; empty disables it),
+`--signature <text>` replaces it with custom text (`--signature=""` suppresses the block), `--signature-file <file>` reads
+the footer text verbatim from a regular file (preserving leading and trailing newlines),
+and `--no-signature` omits the footer entirely. Multi-line commit message first paragraphs (all non-blank lines before the first blank line) are joined with single spaces for the `Subject:` header and cover-letter commit lists (shortlog, `modern`, and `%s`), while the patch body begins after the first blank line and patch filename slugs (`%f`) use only the first line. Matching Git's
 `print_signature`, each signature block ends with a newline (unless the text
 already ends with one) followed by one trailing blank line, and `--stdout` /
 `--output` inserts a single blank separator line only between consecutive patch

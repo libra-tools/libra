@@ -3098,6 +3098,33 @@ fn branch_rename_fail_before_commit() -> bool {
     false
 }
 
+/// Test race hook (`I1040-09`): when `LIBRA_TEST=1` and
+/// `LIBRA_TEST_BRANCH_RENAME_RACE=create-dest-before-txn`, commit the
+/// destination branch via an independent connection/transaction after
+/// preflight checks and before the rename write transaction begins, verifying
+/// that in-transaction re-validation observes the concurrent destination and
+/// aborts without mutating the source branch, HEAD, metadata, or reflog.
+#[cfg(debug_assertions)]
+fn branch_rename_race_create_dest_before_txn(fallback_oid: &str) -> Option<String> {
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_BRANCH_RENAME_RACE")
+            .is_ok_and(|value| value == "create-dest-before-txn")
+    {
+        let oid = std::env::var("LIBRA_TEST_BRANCH_RENAME_RACE_OID")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| fallback_oid.to_string());
+        Some(oid)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn branch_rename_race_create_dest_before_txn(_fallback_oid: &str) -> Option<String> {
+    None
+}
+
 /// Rename a branch (`git branch -m` / `-M`).
 ///
 /// Functional scope:
@@ -3430,6 +3457,22 @@ async fn rename_branch_impl(
                 ));
             }
 
+            if let Some(race_oid) = branch_rename_race_create_dest_before_txn(&commit_hash) {
+                use crate::storage::git_store::{RefKey, RefTarget};
+
+                let race_key = RefKey::LocalBranch {
+                    name: new_name.clone(),
+                };
+                let race_target = RefTarget::Direct(race_oid);
+                let _ = git_store
+                    .update_ref_cas(&race_key, None, Some(&race_target), &[])
+                    .await
+                    .map_err(|e| BranchError::RefUpdateFailed {
+                        branch: new_name.clone(),
+                        detail: format!("race hook failed: {e}"),
+                    })?;
+            }
+
             let rename_req = RenameBranchRequest {
                 old_name: old_name.clone(),
                 new_name: new_name.clone(),
@@ -3508,6 +3551,25 @@ async fn rename_branch_impl(
             };
 
             let db = get_db_conn_instance().await;
+            if let Some(race_oid) = branch_rename_race_create_dest_before_txn(&commit_hash) {
+                let db_path = crate::utils::path::database();
+                let race_conn =
+                    crate::internal::db::establish_connection(&db_path.to_string_lossy())
+                        .await
+                        .map_err(|e| BranchError::RefUpdateFailed {
+                            branch: new_name.clone(),
+                            detail: format!("race hook connection failed: {e}"),
+                        })?;
+                let race_res =
+                    Branch::update_branch_with_conn(&race_conn, &new_name, &race_oid, None)
+                        .await
+                        .map_err(|e| BranchError::RefUpdateFailed {
+                            branch: new_name.clone(),
+                            detail: format!("race hook commit failed: {e}"),
+                        });
+                let _ = race_conn.close().await;
+                race_res?;
+            }
             let txn = crate::internal::db::begin_write_transaction(&db)
                 .await
                 .map_err(|e| BranchError::RefUpdateFailed {

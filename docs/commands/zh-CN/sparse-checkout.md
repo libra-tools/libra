@@ -15,7 +15,10 @@
 - 机器输出（`--json` 与 `--machine`）：stderr 输出结构化 JSON 错误信封，其中
   `error_code` 为 `"LBR-UNSUPPORTED-001"`，`exit_code` 等于当前模式的最终进程退出码（`128` 或 `8`）
 - 零写入：在接触工作树、index、对象库、SQLite 主库/WAL/SHM 或仓库/全局配置前即拒绝
-- 不生成误导性的相似命令提示（不把 `sparse-view` 作为拼写相近命令提示）
+- 不生成误导性的相似命令提示（不输出 clap 的 `a similar subcommand exists` 拼写相近提示）
+- 最多输出两条有限替代提示（`Hint:`）：
+  1. 仅展示过滤视图：`libra sparse-view set 'src/**' 'docs/**'`（保存视图配置、仅过滤展示、不物化工作树，并指向 `docs/commands/sparse-checkout.md`）
+  2. 仅索引 `skip-worktree` 位：`libra update-index --skip-worktree <tracked-path>` 与 `libra add --sparse <tracked-path>`（仅限已在 index 中的已跟踪路径，未跟踪路径会报错）
 
 未列入表的未知命令（如 `libra name-rev`）保持 `LBR-CLI-001`（默认退出 `129`，精细退出
 `2`）；已移除命令（`code`、`usage`、`publish`）保持既有移除提示。把 `sparse-checkout`

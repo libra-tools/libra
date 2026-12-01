@@ -13571,3 +13571,425 @@ fn format_signature_config_and_prefix() {
         );
     }
 }
+
+/// FPG-55 (AC1–AC6): `format.signatureFile` priority and empty `--signature=""`
+/// suppression, verified against isomorphic Git golden outputs.
+#[test]
+fn format_signature_file_config() {
+    let repo = repo_with_commits(1);
+    let root = repo.path();
+
+    let git_repo = tempdir().expect("create git repo");
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(git_repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .expect("spawn git")
+    };
+    assert!(run_git(&["init", "-q"]).status.success(), "git init");
+    fs::write(git_repo.path().join("file1.txt"), "content 1\n").expect("write git file");
+    assert!(run_git(&["add", "file1.txt"]).status.success(), "git add");
+    assert!(
+        run_git(&["commit", "-q", "-m", "commit 1"])
+            .status
+            .success(),
+        "git commit"
+    );
+
+    // t4014 "prepare mail-signature input": leading and trailing blank lines.
+    let mail_sig = root.join("mail-signature");
+    let other_sig = root.join("other-signature");
+    fs::write(&mail_sig, "\nmail sig line 1\nmail sig line 2\n\n").expect("write mail-signature");
+    fs::write(&other_sig, "\ncli override sig\n\n").expect("write other-signature");
+
+    let mail_sig_str = mail_sig.to_str().expect("utf8 path");
+    let other_sig_str = other_sig.to_str().expect("utf8 path");
+
+    let tail_from_last_sig = |text: &str| -> String {
+        let idx = text
+            .rfind("\n-- \n")
+            .expect("signature separator `-- ` must exist");
+        text[idx + 1..].to_string()
+    };
+
+    assert_cli_success(
+        &run_libra_command(&["config", "format.signatureFile", mail_sig_str], root),
+        "set format.signatureFile",
+    );
+    assert!(
+        run_git(&["config", "format.signatureFile", mail_sig_str])
+            .status
+            .success(),
+        "git set format.signatureFile"
+    );
+
+    // AC1: `format.signatureFile=<mail-signature>` uses file contents verbatim.
+    {
+        let l_out = run_libra_command(&["format-patch", "--stdout", "-1"], root);
+        assert_cli_success(&l_out, "AC1 libra");
+        let g_out = run_git(&["format-patch", "--stdout", "-1"]);
+        assert!(g_out.status.success(), "AC1 git");
+
+        let l_text = String::from_utf8(l_out.stdout).expect("utf8");
+        let g_text = String::from_utf8(g_out.stdout).expect("utf8");
+        assert_eq!(
+            tail_from_last_sig(&l_text),
+            tail_from_last_sig(&g_text),
+            "AC1 format.signatureFile tail must match Git"
+        );
+    }
+
+    // AC2: `--no-signature` suppresses `format.signatureFile`.
+    {
+        let l_out = run_libra_command(&["format-patch", "--stdout", "-1", "--no-signature"], root);
+        assert_cli_success(&l_out, "AC2 libra");
+        let l_text = String::from_utf8(l_out.stdout).expect("utf8");
+        assert!(
+            !l_text.lines().any(|line| line == "-- "),
+            "AC2 --no-signature must suppress format.signatureFile: {l_text:?}"
+        );
+    }
+
+    // AC3: `--signature-file=<other>` overrides `format.signatureFile`.
+    {
+        let l_out = run_libra_command(
+            &[
+                "format-patch",
+                "--stdout",
+                "-1",
+                "--signature-file",
+                other_sig_str,
+            ],
+            root,
+        );
+        assert_cli_success(&l_out, "AC3 libra");
+        let g_out = run_git(&[
+            "format-patch",
+            "--stdout",
+            "-1",
+            "--signature-file",
+            other_sig_str,
+        ]);
+        assert!(g_out.status.success(), "AC3 git");
+
+        let l_text = String::from_utf8(l_out.stdout).expect("utf8");
+        let g_text = String::from_utf8(g_out.stdout).expect("utf8");
+        assert_eq!(
+            tail_from_last_sig(&l_text),
+            tail_from_last_sig(&g_text),
+            "AC3 --signature-file override must match Git"
+        );
+    }
+
+    // AC4: `--signature="my sig"` overrides `format.signatureFile`.
+    {
+        let l_out = run_libra_command(
+            &["format-patch", "--stdout", "-1", "--signature=my sig"],
+            root,
+        );
+        assert_cli_success(&l_out, "AC4 libra");
+        let l_text = String::from_utf8(l_out.stdout).expect("utf8");
+        assert_eq!(
+            tail_from_last_sig(&l_text),
+            "-- \nmy sig\n\n",
+            "AC4 --signature override mismatch"
+        );
+    }
+
+    // AC5: `format.signature=Cfg` takes precedence over `format.signatureFile`.
+    {
+        assert_cli_success(
+            &run_libra_command(&["config", "format.signature", "Cfg"], root),
+            "AC5 set format.signature=Cfg",
+        );
+        let l_out = run_libra_command(&["format-patch", "--stdout", "-1"], root);
+        assert_cli_success(&l_out, "AC5 libra");
+        let l_text = String::from_utf8(l_out.stdout).expect("utf8");
+        assert_eq!(
+            tail_from_last_sig(&l_text),
+            "-- \nCfg\n\n",
+            "AC5 format.signature must beat format.signatureFile"
+        );
+    }
+
+    // AC6: `--signature=""` suppresses the signature block completely.
+    {
+        let l_out = run_libra_command(&["format-patch", "--stdout", "-1", "--signature="], root);
+        assert_cli_success(&l_out, "AC6 libra");
+        let l_text = String::from_utf8(l_out.stdout).expect("utf8");
+        assert!(
+            !l_text.lines().any(|line| line == "-- "),
+            "AC6 --signature=\"\" must suppress signature block: {l_text:?}"
+        );
+    }
+
+    // Security hardening: non-regular path (directory) for signatureFile is rejected.
+    {
+        let dir_path = root.join("sig-dir");
+        fs::create_dir_all(&dir_path).expect("create sig-dir");
+        let l_out = run_libra_command(
+            &[
+                "format-patch",
+                "--stdout",
+                "-1",
+                "--signature-file",
+                dir_path.to_str().expect("utf8 dir"),
+            ],
+            root,
+        );
+        assert!(
+            !l_out.status.success(),
+            "non-regular signature file must be rejected"
+        );
+    }
+}
+
+/// FPG-07 (AC1–AC3, AC5–AC8): multi-line first paragraph joins with spaces into
+/// `Subject:` and cover-letter commit lists, body begins after the first blank
+/// line, patch slug `%f` uses only the first line, and `libra am` roundtrips.
+#[test]
+fn multiline_subject_join() {
+    let msg = "first line\nsecond line\n\nbody para";
+
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Patch Author"], root),
+        "libra config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "author@example.com"], root),
+        "libra config user.email",
+    );
+    fs::write(root.join("ml.txt"), "hello multiline\n").expect("write ml.txt");
+    assert_cli_success(&run_libra_command(&["add", "ml.txt"], root), "libra add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", msg, "--no-verify"], root),
+        "libra commit",
+    );
+
+    let git_repo = tempdir().expect("create git repo");
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(git_repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Patch Author")
+            .env("GIT_AUTHOR_EMAIL", "author@example.com")
+            .env("GIT_COMMITTER_NAME", "Patch Author")
+            .env("GIT_COMMITTER_EMAIL", "author@example.com")
+            .output()
+            .expect("spawn git")
+    };
+    assert!(run_git(&["init", "-q"]).status.success(), "git init");
+    fs::write(git_repo.path().join("init.txt"), "init\n").expect("write init.txt");
+    assert!(run_git(&["add", "init.txt"]).status.success(), "git add 1");
+    assert!(
+        run_git(&["commit", "-q", "-m", "initial"]).status.success(),
+        "git commit 1"
+    );
+    fs::write(git_repo.path().join("ml.txt"), "hello multiline\n").expect("write git ml.txt");
+    assert!(run_git(&["add", "ml.txt"]).status.success(), "git add 2");
+    assert!(
+        run_git(&["commit", "-q", "-m", msg]).status.success(),
+        "git commit 2"
+    );
+
+    // AC1 & AC2: `Subject:` joins first paragraph, body starts after blank line.
+    let patch_out = run_libra_command(&["format-patch", "-1", "--stdout", "--no-signature"], root);
+    assert_cli_success(&patch_out, "AC1/AC2 format-patch");
+    let patch_text = String::from_utf8(patch_out.stdout.clone()).expect("utf8 patch");
+
+    let subject_line = patch_text
+        .lines()
+        .find(|line| line.starts_with("Subject:"))
+        .expect("Subject header must exist");
+    assert_eq!(
+        subject_line, "Subject: [PATCH] first line second line",
+        "AC1 Subject mismatch"
+    );
+
+    let lines: Vec<&str> = patch_text.lines().collect();
+    let header_end = lines
+        .iter()
+        .position(|line| line.is_empty())
+        .expect("blank line after headers");
+    let sep_pos = lines
+        .iter()
+        .position(|line| *line == "---")
+        .expect("--- separator");
+    let body_section = lines[header_end + 1..sep_pos].join("\n");
+    assert_eq!(
+        body_section.trim(),
+        "body para",
+        "AC2 body section mismatch"
+    );
+
+    // AC3: `libra am` restores the joined subject and body.
+    {
+        let recv = create_committed_repo_via_cli();
+        let patch_file = recv.path().join("ml.patch");
+        fs::write(&patch_file, &patch_out.stdout).expect("write ml.patch");
+        let am = run_libra_command(
+            &["am", patch_file.to_str().expect("utf8 patch path")],
+            recv.path(),
+        );
+        assert_cli_success(&am, "AC3 libra am");
+        let log_out = run_libra_command(&["log", "-1", "--format=%B"], recv.path());
+        assert_cli_success(&log_out, "AC3 libra log -1 --format=%B");
+        let log_stdout = String::from_utf8(log_out.stdout).expect("utf8 log");
+        assert_eq!(
+            log_stdout, "first line second line\n\nbody para\n",
+            "AC3 libra am commit message mismatch"
+        );
+    }
+
+    // AC5: `-o d -1` filename slug uses only the first line (`%f`).
+    {
+        let out_dir = tempdir().expect("create output dir");
+        let out = run_libra_command(
+            &[
+                "format-patch",
+                "-o",
+                out_dir.path().to_str().expect("utf8 dir"),
+                "-1",
+            ],
+            root,
+        );
+        assert_cli_success(&out, "AC5 format-patch -o");
+        let mut names: Vec<String> = fs::read_dir(out_dir.path())
+            .expect("read out_dir")
+            .map(|e| {
+                e.expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["0001-first-line.patch".to_string()],
+            "AC5 patch slug must use only the first line"
+        );
+    }
+
+    let extract_cover_commit_list = |mbox: &str| -> String {
+        let cover = mbox
+            .split("\nFrom ")
+            .next()
+            .expect("cover letter must be first mail");
+        let blurb = "*** BLURB HERE ***\n\n";
+        let start = cover
+            .find(blurb)
+            .map(|idx| idx + blurb.len())
+            .expect("cover letter must contain blurb placeholder");
+        let rest = &cover[start..];
+        let diffstat_pos = rest
+            .find(" ml.txt |")
+            .expect("cover letter must contain diffstat");
+        rest[..diffstat_pos].trim_end().to_string()
+    };
+
+    // AC6: default shortlog cover-letter commit list matches Git golden.
+    {
+        let l_out = run_libra_command(
+            &[
+                "format-patch",
+                "--cover-letter",
+                "-1",
+                "--stdout",
+                "--no-thread",
+                "--no-signature",
+            ],
+            root,
+        );
+        assert_cli_success(&l_out, "AC6 libra");
+        let g_out = run_git(&[
+            "format-patch",
+            "--cover-letter",
+            "-1",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ]);
+        assert!(g_out.status.success(), "AC6 git");
+        let l_list = extract_cover_commit_list(&String::from_utf8(l_out.stdout).expect("utf8"));
+        let g_list = extract_cover_commit_list(&String::from_utf8(g_out.stdout).expect("utf8"));
+        assert!(
+            l_list.contains("first line second line"),
+            "AC6 must contain joined subject: {l_list:?}"
+        );
+        assert_eq!(l_list, g_list, "AC6 cover-letter shortlog must match Git");
+    }
+
+    // AC7: `--commit-list-format=modern` cover-letter commit list matches Git golden.
+    {
+        let l_out = run_libra_command(
+            &[
+                "format-patch",
+                "--cover-letter",
+                "--commit-list-format=modern",
+                "-1",
+                "--stdout",
+                "--no-thread",
+                "--no-signature",
+            ],
+            root,
+        );
+        assert_cli_success(&l_out, "AC7 libra");
+        let g_out = run_git(&[
+            "format-patch",
+            "--cover-letter",
+            "--commit-list-format=modern",
+            "-1",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ]);
+        assert!(g_out.status.success(), "AC7 git");
+        let l_list = extract_cover_commit_list(&String::from_utf8(l_out.stdout).expect("utf8"));
+        let g_list = extract_cover_commit_list(&String::from_utf8(g_out.stdout).expect("utf8"));
+        assert_eq!(l_list, "[1/1] first line second line", "AC7 modern format");
+        assert_eq!(l_list, g_list, "AC7 cover-letter modern must match Git");
+    }
+
+    // AC8: `--commit-list-format=%s` cover-letter commit list matches Git golden.
+    {
+        let l_out = run_libra_command(
+            &[
+                "format-patch",
+                "--cover-letter",
+                "--commit-list-format=%s",
+                "-1",
+                "--stdout",
+                "--no-thread",
+                "--no-signature",
+            ],
+            root,
+        );
+        assert_cli_success(&l_out, "AC8 libra");
+        let g_out = run_git(&[
+            "format-patch",
+            "--cover-letter",
+            "--commit-list-format=%s",
+            "-1",
+            "--stdout",
+            "--no-thread",
+            "--no-signature",
+        ]);
+        assert!(g_out.status.success(), "AC8 git");
+        let l_list = extract_cover_commit_list(&String::from_utf8(l_out.stdout).expect("utf8"));
+        let g_list = extract_cover_commit_list(&String::from_utf8(g_out.stdout).expect("utf8"));
+        assert_eq!(l_list, "first line second line", "AC8 %s format");
+        assert_eq!(l_list, g_list, "AC8 cover-letter %s must match Git");
+    }
+}

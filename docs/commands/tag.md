@@ -5,7 +5,7 @@ Create, list, or delete tags.
 ## Synopsis
 
 ```
-libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [-f] [-s]
+libra tag [<name> [<commit>]] [-a] [-m <message> | -F <file>] [-e] [--trailer <token>[(=|:)<value>]]... [-f] [-s]
 libra tag [-l]... [-i] [-n[<num>]] [--points-at [<object>]] [--contains <commit>] [--merged <commit>] [--sort <key>]... [--no-sort] [--format=<format>] [--omit-empty] [--column[=<mode>]] [<pattern>...]
 libra tag -v [--format=<format>] [--omit-empty] [<name>...]
 libra tag -d [<name>...]
@@ -33,6 +33,7 @@ List forms (`-l`, `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`
 | `-m` | `--message` | `<msg>` | Create an annotated tag with the given message |
 | `-F` | `--file` | `<file>` | Create an annotated tag, reading the message from a file (`-` for stdin). Conflicts with `-m`. |
 | `-e` | `--edit` | | Open an editor to compose or edit the annotated-tag message. With `-m`/`-F` the editor is pre-filled with that message; without them it composes a new one. `-a` alone is the same editor path. Comment lines are stripped; an empty result aborts. |
+| | `--trailer` | `<token>[(=|:)<value>]` | Append a trailer line to the annotated-tag message (may be repeated; implies an annotated tag). Parsed with Git's `trailer.c` token grammar (ASCII alphanumerics and `-` followed by optional spaces/tabs and `=` or `:` split into `<token>: <value>`, or `<token>:` when the value is empty; leading whitespace or non-token characters before a separator treat the trimmed argument as a token with an empty value). All `--trailer` arguments are validated before any write or editor launch (`empty --trailer argument` and `invalid trailer '<arg>': missing key before separator`). Placed via `append_trailers` (joining an existing trailer block or starting a new paragraph); without `-m`/`-F` or with `-e`, the normalized trailers seed the editor template. `trailer.<token>.*` configuration is not supported. |
 | `-f` | `--force` | | Overwrite an existing tag |
 | `-n` | `--n-lines` | `[<num>]` | Print up to `<num>` annotation lines per tag when listing (`-n[<num>]` / `--n-lines[=<num>]`; value must be attached, bare `-n` defaults to `1`, `-n0` prints names only). Migration note: `-n 2` now treats `2` as a list pattern — write `-n2` instead. |
 | `-i` | `--ignore-case` | | Match list patterns and sort tag names case-insensitively (ASCII case folding only; takes effect in list mode and is ignored in create mode) |
@@ -70,6 +71,9 @@ libra tag -m "Release v1.1" v1.1
 # Create an annotated tag, reading the message from a file (or stdin with -)
 libra tag -F release-notes.txt v1.1
 libra log -1 --format=%B | libra tag -F - v1.1
+
+# Create an annotated tag with trailers
+libra tag -m "Release v1.1" --trailer Signed-off-by="Dev <dev@example.com>" v1.1
 
 # Force-overwrite an existing tag
 libra tag -f v1.0
@@ -261,8 +265,10 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | Duplicate existing tag name on delete (`error: could not delete references: multiple updates for ref 'refs/tags/<name>' not allowed`) | `LBR-CLI-002` | -- (exit 1; entire batch is rejected with zero deletions, `details.duplicates` lists the duplicates) |
 | Unresolvable `--points-at` object (`error: malformed object name '<x>'`) | `LBR-CLI-003` | -- (exit 129, matches Git) |
 | Unresolvable `--contains`/`--no-contains`/`--merged`/`--no-merged` object (`fatal: not a valid object name: '<x>'`) | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." |
-| Missing tag name for --message/--file/--edit/--annotate/--force | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag" (for `--edit`: "tag name is required when using --edit"; for `--annotate`: "tag name is required when using --annotate") |
-| `-m`/`-F`/`-e`/`-a` combined with a non-create mode (list/delete/verify/filters) | `LBR-CLI-002` | "-m/--message, -F/--file, -e/--edit, and -a/--annotate are only valid when creating a tag" |
+| Missing tag name for --message/--file/--edit/--annotate/--trailer/--force | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag" (for `--edit`: "tag name is required when using --edit"; for `--annotate`: "tag name is required when using --annotate"; for `--trailer`: "tag name is required when using --trailer") |
+| `-m`/`-F`/`-e`/`-a`/`--trailer` combined with a non-create mode (list/delete/verify/filters) | `LBR-CLI-002` | "-m/--message, -F/--file, -e/--edit, -a/--annotate, and --trailer are only valid when creating a tag" |
+| Empty `--trailer` argument (`fatal: empty --trailer argument`) | `LBR-CLI-002` | -- (exit 129; Git prints `error:` + `fatal:` and exits 128. Validated before any write or editor launch) |
+| Missing key before `=` or `:` in `--trailer` (`fatal: invalid trailer '<arg>': missing key before separator`) | `LBR-CLI-002` | -- (exit 129; Git prints `error:` + `fatal:` and exits 128. Validated before any write or editor launch) |
 | `-n`/`--contains`/`--no-contains`/`--points-at`/`--merged`/`--no-merged` combined with `-d` or `-v`: "the '<opt>' option is only allowed in list mode" | `LBR-CLI-002` | -- (exit 129; Git exits 128. Checked in Git's option order before opening the repository, so `-d --points-at nosuch <tag>` reports the list-only mode error instead of `malformed object name`) |
 | Invalid tag name on create (`fatal: '<name>' is not a valid tag name.`) | `LBR-CLI-002` | -- (exit 129; Git exits 128. Checked before resolving `<commit>`, reading `-F`, launching an editor, or writing any ref/object) |
 | Invalid `--sort` key in any mode (create, delete, verify, or list) | `LBR-CLI-002` | "supported sort keys: refname, -refname, creatordate, -creatordate, objecttype, -objecttype, version:refname, -version:refname, v:refname, -v:refname, version:tag, -version:tag, v:tag, -v:tag" (validated before any write) |

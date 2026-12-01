@@ -37,6 +37,7 @@ EXAMPLES:
     libra ls-files --exclude-standard   Exclude files matching standard ignore sources
     libra ls-files -o -x '*.log'        Show untracked files except ones matching a pattern
     libra ls-files -o -X .gitignore-extra  Read extra exclude patterns from a file
+    libra ls-files -o --exclude-per-directory=.gitignore  Read per-directory exclude files
     libra ls-files -i -o --exclude-standard  List only the ignored untracked files
     libra ls-files tracked-dir          Limit output to a pathspec
     libra ls-files --error-unmatch src  Fail if a pathspec matches nothing
@@ -99,6 +100,16 @@ pub struct LsFilesArgs {
     /// comments and blank lines ignored) and apply them like `-x`. Repeatable.
     #[clap(long = "exclude-from", short = 'X', value_name = "FILE")]
     pub exclude_from: Vec<String>,
+
+    /// Read additional exclude patterns from `<file>` in each directory
+    /// traversed for `--others` (e.g. `.gitignore`). Later occurrences override
+    /// earlier ones.
+    #[clap(
+        long = "exclude-per-directory",
+        value_name = "FILE",
+        overrides_with = "exclude_per_directory"
+    )]
+    pub exclude_per_directory: Option<String>,
 
     /// Exit with an error when any pathspec matches no files
     #[clap(long)]
@@ -283,24 +294,37 @@ fn run_ls_files(
         util::build_exclude_matcher(&workdir, &exclude_patterns).map_err(|e| {
             CliError::command_usage(e).with_stable_code(StableErrorCode::CliInvalidArguments)
         })?;
-    // Whether a path is excluded, with Git source precedence: the explicit
-    // `-x`/`-X` matcher (higher precedence) decides first — an explicit negation
-    // (`Some(false)`) re-includes the path even if a standard ignore source
-    // would exclude it; only when no custom pattern matches (`None`) do the standard
-    // `--exclude-standard` rules apply.
-    let is_excluded = |abs: &Path, is_dir: bool| {
-        let custom = custom_excludes
+    let per_dir_excludes = match _args.exclude_per_directory.as_deref() {
+        Some(rule_filename) => Some(
+            util::build_per_directory_matcher(&workdir, rule_filename).map_err(|e| {
+                CliError::command_usage(e).with_stable_code(StableErrorCode::CliInvalidArguments)
+            })?,
+        ),
+        None => None,
+    };
+    // Whether a path is excluded, with Git source precedence:
+    //   1. explicit `-x`/`-X` matcher (highest precedence),
+    //   2. `--exclude-per-directory` stacked deepest-to-shallowest,
+    //   3. `--exclude-standard` rules (lowest precedence).
+    let is_excluded = |abs: &Path, is_dir: bool| -> io::Result<bool> {
+        if let Some(verdict) = custom_excludes
             .as_ref()
-            .and_then(|m| util::exclude_matcher_verdict(m, &workdir, abs, is_dir));
-        match custom {
-            Some(verdict) => verdict,
-            None => _args.exclude_standard && util::check_gitignore_as_dir(&workdir, abs, is_dir),
+            .and_then(|m| util::exclude_matcher_verdict(m, &workdir, abs, is_dir))
+        {
+            return Ok(verdict);
         }
+        if let Some(matcher) = per_dir_excludes.as_ref()
+            && let Some(verdict) = util::per_directory_verdict(matcher, &workdir, abs, is_dir)
+                .map_err(io::Error::other)?
+        {
+            return Ok(verdict);
+        }
+        Ok(_args.exclude_standard && util::check_gitignore_as_dir(&workdir, abs, is_dir))
     };
 
     // `-i`/`--ignored` flips the listing to the ignored set. Like Git, it must be
-    // paired with `-o`/`-c` and needs an exclude source (`--exclude-standard` or
-    // an explicit `-x`/`-X` pattern).
+    // paired with `-o`/`-c` and needs an exclude source (`--exclude-standard`,
+    // `--exclude-per-directory`, or an explicit `-x`/`-X` pattern).
     if _args.ignored {
         if !_args.others && !_args.cached {
             return Err(CliError::fatal(
@@ -309,7 +333,10 @@ fn run_ls_files(
             .with_exit_code(128)
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
-        if !_args.exclude_standard && exclude_patterns.is_empty() {
+        if !_args.exclude_standard
+            && exclude_patterns.is_empty()
+            && _args.exclude_per_directory.is_none()
+        {
             return Err(CliError::fatal(
                 "ls-files --ignored needs some exclude pattern".to_string(),
             )
@@ -359,9 +386,15 @@ fn run_ls_files(
             for entry in index.tracked_entries(*stage) {
                 let worktree_path = workdir.join(&entry.name);
                 // `-i`: among cached entries, list only those matching an exclude
-                // pattern — standard sources under `--exclude-standard` or an
-                // explicit `-x`/`-X` pattern (a tracked file that would be ignored).
-                if _args.ignored && !is_excluded(&worktree_path, entry.mode == 0o160000) {
+                // pattern — standard sources under `--exclude-standard`,
+                // `--exclude-per-directory`, or an explicit `-x`/`-X` pattern
+                // (a tracked file that would be ignored).
+                if _args.ignored
+                    && !is_excluded(&worktree_path, entry.mode == 0o160000).map_err(|source| {
+                        CliError::fatal(format!("failed to evaluate exclude rules: {source}"))
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?
+                {
                     continue;
                 }
                 let skip_worktree = entry.flags.skip_worktree;
@@ -472,7 +505,8 @@ fn run_ls_files(
             // unfiltered) go through `list_workdir_files_for_ls_files_others` so
             // nested Git/Libra repositories emit `<dir>/` boundary records without
             // recursing inside and directory symlinks are never followed.
-            let needs_per_file = _args.ignored || custom_excludes.is_some();
+            let needs_per_file =
+                _args.ignored || custom_excludes.is_some() || per_dir_excludes.is_some();
             let respect_ignore = !needs_per_file && _args.exclude_standard;
             let all_files = util::list_workdir_files_for_ls_files_others(&workdir, respect_ignore)
                 .map_err(|source| {
@@ -489,9 +523,12 @@ fn run_ls_files(
                 }
                 let abs = workdir.join(lookup_key);
                 // An untracked file or nested repo boundary is "excluded" per Git
-                // source precedence: explicit `-x`/`-X` first, then standard
-                // sources under `--exclude-standard`.
-                let excluded = is_excluded(&abs, is_dir_entry);
+                // source precedence: explicit `-x`/`-X`, then `--exclude-per-directory`,
+                // then standard sources under `--exclude-standard`.
+                let excluded = is_excluded(&abs, is_dir_entry).map_err(|source| {
+                    CliError::fatal(format!("failed to evaluate exclude rules: {source}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
                 if _args.ignored {
                     // `-i -o`: list ONLY the excluded (ignored) untracked entries.
                     if !excluded {
@@ -937,7 +974,7 @@ fn dir_has_visible_untracked<F>(
     is_excluded: &F,
 ) -> io::Result<bool>
 where
-    F: Fn(&Path, bool) -> bool,
+    F: Fn(&Path, bool) -> io::Result<bool>,
 {
     for entry in dir.entries()? {
         if entry.name == ".libra" || entry.name == ".git" {
@@ -952,12 +989,12 @@ where
         let entry_path = dir_path.join(&entry.name);
         match entry.kind {
             util::PinnedEntryKind::Symlink | util::PinnedEntryKind::File => {
-                if !tracked.contains(&rel) && !is_excluded(&entry_path, false) {
+                if !tracked.contains(&rel) && !is_excluded(&entry_path, false)? {
                     return Ok(true);
                 }
             }
             util::PinnedEntryKind::Dir => {
-                if is_excluded(&entry_path, true) {
+                if is_excluded(&entry_path, true)? {
                     continue;
                 }
                 let Some(child) = dir.open_child_dir(&entry)? else {
@@ -991,7 +1028,7 @@ fn scan_dir_ignored_state<F>(
     is_excluded: &F,
 ) -> io::Result<(bool, bool)>
 where
-    F: Fn(&Path, bool) -> bool,
+    F: Fn(&Path, bool) -> io::Result<bool>,
 {
     let mut has_ignored = false;
     let mut has_unignored = false;
@@ -1011,14 +1048,14 @@ where
                 if tracked.contains(&rel) {
                     continue;
                 }
-                if is_excluded(&entry_path, false) {
+                if is_excluded(&entry_path, false)? {
                     has_ignored = true;
                 } else {
                     has_unignored = true;
                 }
             }
             util::PinnedEntryKind::Dir => {
-                if is_excluded(&entry_path, true) {
+                if is_excluded(&entry_path, true)? {
                     has_ignored = true;
                     continue;
                 }
@@ -1057,7 +1094,7 @@ fn collect_others_directory_entries<F>(
     no_empty_directory: bool,
 ) -> io::Result<Vec<String>>
 where
-    F: Fn(&Path, bool) -> bool,
+    F: Fn(&Path, bool) -> io::Result<bool>,
 {
     let mut out = Vec::new();
     let root_dir = util::PinnedWorkdir::open_root(workdir)?;
@@ -1077,7 +1114,7 @@ where
         out: &mut Vec<String>,
     ) -> io::Result<()>
     where
-        F: Fn(&Path, bool) -> bool,
+        F: Fn(&Path, bool) -> io::Result<bool>,
     {
         for entry in dir.entries()? {
             if entry.name == ".libra" || entry.name == ".git" {
@@ -1095,7 +1132,7 @@ where
                     if tracked.contains(&rel) {
                         continue;
                     }
-                    let excluded = is_excluded(&entry_path, false);
+                    let excluded = is_excluded(&entry_path, false)?;
                     if ignored_mode {
                         if !excluded {
                             continue;
@@ -1114,7 +1151,7 @@ where
                         if tracked.contains(&rel) {
                             continue;
                         }
-                        let excluded = is_excluded(&entry_path, true);
+                        let excluded = is_excluded(&entry_path, true)?;
                         if ignored_mode {
                             if !excluded {
                                 continue;
@@ -1152,7 +1189,7 @@ where
                         continue;
                     }
 
-                    let dir_excluded = is_excluded(&entry_path, true);
+                    let dir_excluded = is_excluded(&entry_path, true)?;
                     let can_collapse = dir_matcher.matches_dir(&rel);
 
                     if !ignored_mode {

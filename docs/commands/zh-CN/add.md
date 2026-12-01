@@ -81,7 +81,7 @@ libra add -u src/
 libra add --refresh
 ```
 
-与 Git 一致，`add --refresh` 在管道与终端下（包括 `--dry-run` 与无变化的 no-op）均保持静默，除非显式指定 `--verbose`（`-v`），且成功时 stderr 为空；普通（非 `--refresh`）`add` 仍保留终端与 `--dry-run` 摘要。普通暂存同样会重新记录 stat：`add <pathspec>`、`add -u`、`add -A` 与 `commit -a` 会刷新每个命中的、内容未变的已跟踪文件的 stat，因此仅时间戳变化的文件在暂存后不会再被 `diff-files`/`diff-index` 报告为已修改。
+与 Git 一致，`add --refresh` 在管道与终端下（包括 `--dry-run` 与无变化的 no-op）均保持静默，除非显式指定 `--verbose`（`-v`），且成功时 stderr 为空；普通（非 `--refresh`）`add` 仍保留终端与 `--dry-run` 摘要。普通暂存同样会重新记录 stat：`add <pathspec>`、`add -u`、`add -A` 与 `commit -a` 会刷新每个命中的、内容未变的已跟踪文件的 stat，因此仅时间戳变化的文件在暂存后不会再被 `diff-files`/`diff-index` 报告为已修改。若刷新已跟踪条目时发生非 `NotFound` 的 stat/读取 I/O 错误，`add` 会在写入磁盘前 fail-closed 并以非零状态退出，报告出错的仓库相对路径并明确提示“索引未更新”（CLI 英文文案含 `index is not updated`），同时保持 `.libra/index` 字节不变。
 
 ### `-N, --intent-to-add`
 
@@ -442,7 +442,7 @@ Git 或双布局树还包括 `.git/info/exclude`——和 `core.excludesFile`）
 | 无效路径编码 | `LBR-CLI-003` | 129 | "path contains invalid UTF-8 characters" |
 | 索引文件损坏 | `LBR-REPO-002` | 128 | "the index file may be corrupted; try 'libra status' to verify" |
 | 无法保存索引 | `LBR-IO-002` | 128 | "check disk space and file permissions" |
-| Refresh 失败 | `LBR-IO-001` | 128 | -- |
+| Refresh 失败（stat/读取 I/O 错误） | `LBR-IO-001` | 128 | 报告出错的相对路径并提示“索引未更新”（`index is not updated`），保持 `.libra/index` 字节不变 |
 | 条目创建失败 | `LBR-IO-002` | 128 | -- |
 | 对象或持久索引 marker 写入失败 | `LBR-IO-002` | 128 | 检查存储权限后重试；错误会正常返回、不会 panic，且暂存区保持不变：错误信息说明对象负载已安全写入、未暂存任何路径，直接重试会复用已存储的负载、无需任何锁文件清理。若失败形态为锁超时，错误信息会指出持有者（其 pid 与用途，如 `marker_publication`、`queued_update`、`replay`、`deletion_fence`）或说明无法判定持有者；等待该进程结束后重试即可。锁等待采用 Git 式二次退避，最长等待 10 秒。不要删除 `.libra/object-index-repair-locks` 下的锁文件：它们只用于仲裁并发写入，本身不会阻塞任何操作，且会在持有进程退出时自动释放。只读命令在锁忙时会静默跳过待回放的云索引 repair marker（无告警），由下一条命令重试 |
 | 路径已暂存但云索引修复仍待处理，且使用 `--exit-code-on-warning` | `LBR-WARN-001` | 9 | 修复警告中的数据库/marker 问题；下一条仓库命令会自动重试 |

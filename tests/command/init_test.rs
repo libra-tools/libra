@@ -3373,3 +3373,255 @@ fn test_shared_repo_write_txn_chmod_failure_is_io_error() {
         );
     }
 }
+
+#[cfg(unix)]
+fn collect_loose_object_fanouts_and_files(
+    objects_dir: &std::path::Path,
+) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let mut fanout_dirs = Vec::new();
+    let mut loose_files = Vec::new();
+    for entry in fs::read_dir(objects_dir).expect("read objects dir") {
+        let entry = entry.expect("objects dir entry");
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.len() != 2 || !name_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        fanout_dirs.push(path.clone());
+        for obj in fs::read_dir(&path).expect("read fanout dir") {
+            let obj = obj.expect("fanout entry").path();
+            if obj.is_file() {
+                loose_files.push(obj);
+            }
+        }
+    }
+    (fanout_dirs, loose_files)
+}
+
+/// IN-20 (M-SLATER L1b): group shared repository commit creates loose-object
+/// fanout directories with lower 12 mode bits `02775`.
+#[cfg(unix)]
+#[test]
+fn test_shared_repo_fanout_dir_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo_l1b");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false", "--shared=group"], &repo),
+        "init group repo",
+    );
+    super::configure_identity_via_cli(&repo);
+    fs::write(repo.join("fanout.txt"), "fanout dir mode check\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "fanout.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo),
+        "commit",
+    );
+
+    let (fanouts, loose_files) =
+        collect_loose_object_fanouts_and_files(&repo.join(".libra/objects"));
+    assert!(
+        !fanouts.is_empty(),
+        "expected at least one loose object fanout directory after commit"
+    );
+    assert!(
+        !loose_files.is_empty(),
+        "expected at least one loose object file after commit"
+    );
+    for dir in &fanouts {
+        let mode = fs::metadata(dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode,
+            0o2775,
+            "fanout directory {} must have mode 2775, got {:04o}",
+            dir.display(),
+            mode
+        );
+    }
+}
+
+/// IN-20 (M-SLATER L4): `0640` shared repository commit creates loose objects
+/// with mode `0440` (and fanout directories with mode `2750`).
+#[cfg(unix)]
+#[test]
+fn test_shared_repo_0640_object_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo_l4");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false", "--shared=0640"], &repo),
+        "init 0640 repo",
+    );
+    super::configure_identity_via_cli(&repo);
+    fs::write(repo.join("secret.txt"), "0640 object mode check\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "secret.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo),
+        "commit",
+    );
+
+    let (fanouts, loose_files) =
+        collect_loose_object_fanouts_and_files(&repo.join(".libra/objects"));
+    assert!(
+        !fanouts.is_empty(),
+        "expected at least one loose object fanout directory after commit"
+    );
+    assert!(
+        !loose_files.is_empty(),
+        "expected at least one loose object file after commit"
+    );
+    for dir in &fanouts {
+        let mode = fs::metadata(dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode,
+            0o2750,
+            "0640 fanout directory {} must have mode 2750, got {:04o}",
+            dir.display(),
+            mode
+        );
+    }
+    for obj in &loose_files {
+        let mode = fs::metadata(obj).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode,
+            0o440,
+            "0640 loose object {} must have mode 0440, got {:04o}",
+            obj.display(),
+            mode
+        );
+    }
+}
+
+/// IN-20 (M-SLATER L5): unshared repository commit creates loose objects with
+/// the exact same default mode produced by `atomic_write` before shared-repo
+/// overrides (short-circuiting shared-permission chmod and leaving fanout dirs
+/// without setgid).
+#[cfg(unix)]
+#[test]
+fn test_shared_repo_unshared_object_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let ref_file = temp.path().join("default_atomic_write_ref");
+    libra::utils::atomic_write::write_atomic(&ref_file, b"ref", false).unwrap();
+    let expected_default_mode = fs::metadata(&ref_file).unwrap().permissions().mode() & 0o7777;
+
+    let repo = temp.path().join("repo_l5");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], &repo),
+        "init unshared repo",
+    );
+    super::configure_identity_via_cli(&repo);
+    fs::write(repo.join("plain.txt"), "unshared object mode check\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "plain.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo),
+        "commit",
+    );
+
+    let (fanouts, loose_files) =
+        collect_loose_object_fanouts_and_files(&repo.join(".libra/objects"));
+    assert!(
+        !fanouts.is_empty(),
+        "expected at least one loose object fanout directory after commit"
+    );
+    assert!(
+        !loose_files.is_empty(),
+        "expected at least one loose object file after commit"
+    );
+    for dir in &fanouts {
+        let mode = fs::metadata(dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode & 0o2000,
+            0,
+            "unshared fanout directory {} must not set setgid, got {:04o}",
+            dir.display(),
+            mode
+        );
+    }
+    for obj in &loose_files {
+        let mode = fs::metadata(obj).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode,
+            expected_default_mode,
+            "unshared loose object {} must match default write_atomic mode {:04o}, got {:04o}",
+            obj.display(),
+            expected_default_mode,
+            mode
+        );
+    }
+}
+
+/// IN-20 (M-SLATER L6): group shared repository `repack` creates `.pack` (and
+/// `.idx`) artifacts with mode `0444`.
+#[cfg(unix)]
+#[test]
+fn test_shared_repo_repack_pack_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo_l6");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false", "--shared=group"], &repo),
+        "init group repo",
+    );
+    super::configure_identity_via_cli(&repo);
+    fs::write(repo.join("packed.txt"), "repack shared mode check\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "packed.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo),
+        "commit",
+    );
+    assert_cli_success(&run_libra_command(&["repack", "-a"], &repo), "repack -a");
+
+    let pack_dir = repo.join(".libra/objects/pack");
+    let pack_dir_mode = fs::metadata(&pack_dir).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(
+        pack_dir_mode, 0o2775,
+        "pack directory must have mode 2775, got {:04o}",
+        pack_dir_mode
+    );
+
+    let pack_files: Vec<_> = fs::read_dir(&pack_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("pack"))
+        .collect();
+    assert!(
+        !pack_files.is_empty(),
+        "expected at least one .pack file after repack -a"
+    );
+    for pack in &pack_files {
+        let mode = fs::metadata(pack).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode,
+            0o444,
+            "published pack {} must have mode 0444, got {:04o}",
+            pack.display(),
+            mode
+        );
+        let idx = pack.with_extension("idx");
+        assert!(
+            idx.is_file(),
+            "companion .idx missing for {}",
+            pack.display()
+        );
+        let idx_mode = fs::metadata(&idx).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            idx_mode,
+            0o444,
+            "published pack index {} must have mode 0444, got {:04o}",
+            idx.display(),
+            idx_mode
+        );
+    }
+}

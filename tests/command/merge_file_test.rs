@@ -1417,3 +1417,724 @@ fn issue_554_index_objects() {
     assert_eq!(head_before, head_after, "AC7: HEAD unchanged");
     assert_eq!(worktree_before, worktree_after, "AC8: worktree unchanged");
 }
+
+// ===========================================================================
+// Issue #554 M554-06: SHA-256 clean object merge (`--object-id -p`)
+// ===========================================================================
+
+#[test]
+fn issue_554_sha256_objects() {
+    let repo = tempfile::tempdir().expect("tempdir sha256 repo");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--object-format=sha256"], root),
+        "init sha256 repo",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Merge File Tester"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "mf@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("orig.txt"), b"line1\nline2\nline3\n").expect("write orig.txt");
+    fs::write(root.join("ours.txt"), b"line1-ours\nline2\nline3\n").expect("write ours.txt");
+    fs::write(root.join("theirs.txt"), b"line1\nline2\nline3-theirs\n").expect("write theirs.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "orig.txt", "ours.txt", "theirs.txt"], root),
+        "add sha256 files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial sha256", "--no-verify"], root),
+        "commit sha256",
+    );
+    // Modify worktree copies without re-staging to prove `:path` reads index blobs.
+    fs::write(root.join("orig.txt"), b"WORKTREE-DIRTY-BASE\n").expect("dirty orig.txt");
+    fs::write(root.join("ours.txt"), b"WORKTREE-DIRTY-OURS\n").expect("dirty ours.txt");
+
+    let base_oid = hash_object_stdin(root, "line1\nline2\nline3\n");
+    let ours_oid = hash_object_stdin(root, "line1-ours\nline2\nline3\n");
+    let theirs_oid = hash_object_stdin(root, "line1\nline2\nline3-theirs\n");
+    assert_eq!(base_oid.len(), 64, "expected 64-hex SHA-256 blob oid");
+    assert_eq!(ours_oid.len(), 64, "expected 64-hex SHA-256 blob oid");
+    assert_eq!(theirs_oid.len(), 64, "expected 64-hex SHA-256 blob oid");
+
+    // Capture all four read-only snapshots BEFORE running merge-file --object-id.
+    let objects_before = snapshot_dir_files(&root.join(".libra/objects"));
+    let index_before = fs::read(root.join(".libra/index")).expect("read index before");
+    let refs_before = run_libra_command(&["show-ref"], root).stdout;
+    let head_before = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+    let worktree_before = snapshot_worktree_files(root);
+
+    // AC1 & AC3: SHA-256 OID clean merge to stdout matches Git fixture and exits 0.
+    let oid_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &ours_oid,
+            &base_oid,
+            &theirs_oid,
+        ],
+        root,
+    );
+    assert_eq!(
+        oid_out.status.code(),
+        Some(0),
+        "AC3: SHA-256 OID clean merge must exit 0, stderr={}",
+        String::from_utf8_lossy(&oid_out.stderr)
+    );
+    assert_eq!(
+        oid_out.stdout, b"line1-ours\nline2\nline3-theirs\n",
+        "AC1: SHA-256 OID stdout must match Git clean fixture"
+    );
+
+    // AC2 & AC3: SHA-256 `:path` index clean merge matches Git fixture and exits 0.
+    let idx_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            ":ours.txt",
+            ":orig.txt",
+            ":theirs.txt",
+        ],
+        root,
+    );
+    assert_eq!(
+        idx_out.status.code(),
+        Some(0),
+        "AC3: SHA-256 index clean merge must exit 0, stderr={}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    assert_eq!(
+        idx_out.stdout, b"line1-ours\nline2\nline3-theirs\n",
+        "AC2: SHA-256 index stdout must match Git clean fixture"
+    );
+
+    // AC5-AC8: all four snapshots remain completely unchanged after `-p` object operations.
+    let objects_after = snapshot_dir_files(&root.join(".libra/objects"));
+    let index_after = fs::read(root.join(".libra/index")).expect("read index after");
+    let refs_after = run_libra_command(&["show-ref"], root).stdout;
+    let head_after = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+    let worktree_after = snapshot_worktree_files(root);
+
+    assert_eq!(objects_before, objects_after, "AC5: object store unchanged");
+    assert_eq!(index_before, index_after, "AC6: index unchanged");
+    assert_eq!(refs_before, refs_after, "AC7: refs unchanged");
+    assert_eq!(head_before, head_after, "AC7: HEAD unchanged");
+    assert_eq!(worktree_before, worktree_after, "AC8: worktree unchanged");
+
+    // AC4: SHA-1 read-only object merge does not regress.
+    let sha1_repo = tempfile::tempdir().expect("tempdir sha1 repo");
+    let sha1_root = sha1_repo.path();
+    assert_cli_success(&run_libra_command(&["init"], sha1_root), "init sha1 repo");
+    let s1_base = hash_object_stdin(sha1_root, "a\nb\nc\n");
+    let s1_ours = hash_object_stdin(sha1_root, "a1\nb\nc\n");
+    let s1_theirs = hash_object_stdin(sha1_root, "a\nb\nc2\n");
+    assert_eq!(s1_base.len(), 40);
+    let sha1_out = run_libra_command(
+        &[
+            "merge-file",
+            "--object-id",
+            "-p",
+            &s1_ours,
+            &s1_base,
+            &s1_theirs,
+        ],
+        sha1_root,
+    );
+    assert_eq!(sha1_out.status.code(), Some(0));
+    assert_eq!(sha1_out.stdout, b"a1\nb\nc2\n");
+}
+
+// ===========================================================================
+// Issue #554 M554-05: ZEALOUS & ALNUM conflict hunk refinement
+// ===========================================================================
+
+#[test]
+fn issue_554_conflict_refinement() {
+    use super::run_libra_command_with_env;
+
+    let env_dir = tempfile::tempdir().expect("isolated config env");
+    let home = env_dir.path().join("home");
+    let xdg = env_dir.path().join("xdg");
+    let global_dir = env_dir.path().join("global");
+    let system_dir = env_dir.path().join("system");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    fs::create_dir_all(&global_dir).unwrap();
+    fs::create_dir_all(&system_dir).unwrap();
+    let global_db = global_dir.join("config.db");
+    let system_db = system_dir.join("config.db");
+    let home_s = home.to_string_lossy().into_owned();
+    let xdg_s = xdg.to_string_lossy().into_owned();
+    let global_s = global_db.to_string_lossy().into_owned();
+    let system_s = system_db.to_string_lossy().into_owned();
+    let iso_env: [(&str, &str); 4] = [
+        ("HOME", &home_s),
+        ("XDG_CONFIG_HOME", &xdg_s),
+        ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+        ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+    ];
+
+    let repo = tempfile::tempdir().expect("repo");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], root, &iso_env),
+        "init repo",
+    );
+
+    // Exact t6403-merge-file.sh (1630431f32) fixtures: new5..new9.
+    let new5 = "\
+Dominus regit me,
+et nihil mihi deerit.
+In loco pascuae ibi me collocavit,
+super aquam refectionis educavit me;
+animam meam convertit,
+deduxit me super semitas jusitiae,
+propter nomen suum.
+Nam et si ambulavero in medio umbrae mortis,
+non timebo mala, quoniam TU mecum es:
+virga tua et baculus tuus ipsa me consolata sunt.
+";
+    let new6 = new5
+        .replace("deerit.\n", "deerit;\n")
+        .replace("me;\n", "me.\n");
+    let new7 = new5
+        .replace("deerit.\n", "deerit,\n")
+        .replace("me;\n", "me,\n");
+    let new8 = new6
+        .replace("deerit;", "deerit;\n\n\n\n")
+        .replace("locavit,", "locavit;");
+    let new9 = new7
+        .replace("deerit,", "deerit,\n\n\n\n")
+        .replace("locavit,", "locavit --");
+
+    fs::write(root.join("new5.txt"), new5).unwrap();
+    fs::write(root.join("new6.txt"), &new6).unwrap();
+    fs::write(root.join("new7.txt"), &new7).unwrap();
+    fs::write(root.join("new8.txt"), &new8).unwrap();
+    fs::write(root.join("new9.txt"), &new9).unwrap();
+
+    // AC1: MERGE_ZEALOUS simplifies non-conflicts (new6 new5 new7) -> 1 conflict block matching Git.
+    let expected_zealous = "\
+Dominus regit me,
+<<<<<<< new6.txt
+et nihil mihi deerit;
+In loco pascuae ibi me collocavit,
+super aquam refectionis educavit me.
+=======
+et nihil mihi deerit,
+In loco pascuae ibi me collocavit,
+super aquam refectionis educavit me,
+>>>>>>> new7.txt
+animam meam convertit,
+deduxit me super semitas jusitiae,
+propter nomen suum.
+Nam et si ambulavero in medio umbrae mortis,
+non timebo mala, quoniam TU mecum es:
+virga tua et baculus tuus ipsa me consolata sunt.
+";
+    let zealous = run_libra_command_with_env(
+        &["merge-file", "-p", "new6.txt", "new5.txt", "new7.txt"],
+        root,
+        &iso_env,
+    );
+    assert_eq!(zealous.status.code(), Some(1), "AC1: ZEALOUS exits 1");
+    assert_eq!(
+        stdout_str(&zealous),
+        expected_zealous,
+        "AC1: ZEALOUS output must match Git byte-for-byte"
+    );
+    assert_eq!(
+        stdout_str(&zealous).matches("=======\n").count(),
+        1,
+        "AC1: ZEALOUS must produce exactly 1 conflict separator"
+    );
+
+    // AC2: ZEALOUS_ALNUM (new8 new5 new9) -> 1 conflict block matching Git.
+    let expected_alnum = "\
+Dominus regit me,
+<<<<<<< new8.txt
+et nihil mihi deerit;
+
+
+
+
+In loco pascuae ibi me collocavit;
+super aquam refectionis educavit me.
+=======
+et nihil mihi deerit,
+
+
+
+
+In loco pascuae ibi me collocavit --
+super aquam refectionis educavit me,
+>>>>>>> new9.txt
+animam meam convertit,
+deduxit me super semitas jusitiae,
+propter nomen suum.
+Nam et si ambulavero in medio umbrae mortis,
+non timebo mala, quoniam TU mecum es:
+virga tua et baculus tuus ipsa me consolata sunt.
+";
+    let alnum = run_libra_command_with_env(
+        &["merge-file", "-p", "new8.txt", "new5.txt", "new9.txt"],
+        root,
+        &iso_env,
+    );
+    assert_eq!(alnum.status.code(), Some(1), "AC2: ZEALOUS_ALNUM exits 1");
+    assert_eq!(
+        stdout_str(&alnum),
+        expected_alnum,
+        "AC2: ZEALOUS_ALNUM output must match Git byte-for-byte"
+    );
+    assert_eq!(
+        stdout_str(&alnum).matches("=======\n").count(),
+        1,
+        "AC2: ZEALOUS_ALNUM must produce exactly 1 conflict separator"
+    );
+
+    // AC3: TC-3148 local `merge.conflictStyle=diff3` matches upstream diff3 expect byte-for-byte.
+    let expected_diff3 = "\
+Dominus regit me,
+<<<<<<< new8.txt
+et nihil mihi deerit;
+
+
+
+
+In loco pascuae ibi me collocavit;
+super aquam refectionis educavit me.
+||||||| new5.txt
+et nihil mihi deerit.
+In loco pascuae ibi me collocavit,
+super aquam refectionis educavit me;
+=======
+et nihil mihi deerit,
+
+
+
+
+In loco pascuae ibi me collocavit --
+super aquam refectionis educavit me,
+>>>>>>> new9.txt
+animam meam convertit,
+deduxit me super semitas jusitiae,
+propter nomen suum.
+Nam et si ambulavero in medio umbrae mortis,
+non timebo mala, quoniam TU mecum es:
+virga tua et baculus tuus ipsa me consolata sunt.
+";
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--local", "merge.conflictStyle", "diff3"],
+            root,
+            &iso_env,
+        ),
+        "set local diff3",
+    );
+    let tc3148 = run_libra_command_with_env(
+        &["merge-file", "-p", "new8.txt", "new5.txt", "new9.txt"],
+        root,
+        &iso_env,
+    );
+    assert_eq!(tc3148.status.code(), Some(1));
+    assert_eq!(
+        stdout_str(&tc3148),
+        expected_diff3,
+        "AC3: TC-3148 repo config diff3 must match upstream fixture"
+    );
+
+    // AC5: TC-3150 config diff3 + `--marker-size=10` matches upstream fixture byte-for-byte.
+    let expected_ms10 = "\
+Dominus regit me,
+<<<<<<<<<< new8.txt
+et nihil mihi deerit;
+
+
+
+
+In loco pascuae ibi me collocavit;
+super aquam refectionis educavit me.
+|||||||||| new5.txt
+et nihil mihi deerit.
+In loco pascuae ibi me collocavit,
+super aquam refectionis educavit me;
+==========
+et nihil mihi deerit,
+
+
+
+
+In loco pascuae ibi me collocavit --
+super aquam refectionis educavit me,
+>>>>>>>>>> new9.txt
+animam meam convertit,
+deduxit me super semitas jusitiae,
+propter nomen suum.
+Nam et si ambulavero in medio umbrae mortis,
+non timebo mala, quoniam TU mecum es:
+virga tua et baculus tuus ipsa me consolata sunt.
+";
+    let tc3150 = run_libra_command_with_env(
+        &[
+            "merge-file",
+            "-p",
+            "--marker-size=10",
+            "new8.txt",
+            "new5.txt",
+            "new9.txt",
+        ],
+        root,
+        &iso_env,
+    );
+    assert_eq!(tc3150.status.code(), Some(1));
+    assert_eq!(
+        stdout_str(&tc3150),
+        expected_ms10,
+        "AC5: TC-3150 config diff3 + marker-size=10 must match upstream fixture"
+    );
+
+    // AC4: TC-3149 outside-repo global `merge.conflictStyle=diff3` matches upstream nongit fixture.
+    let outside = tempfile::tempdir().expect("outside dir");
+    fs::write(
+        outside.path().join("nongit-base"),
+        "line1\noriginal\nline3\n",
+    )
+    .unwrap();
+    fs::write(outside.path().join("nongit-ours"), "line1\nours\nline3\n").unwrap();
+    fs::write(
+        outside.path().join("nongit-theirs"),
+        "line1\ntheirs\nline3\n",
+    )
+    .unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--global", "merge.conflictStyle", "diff3"],
+            outside.path(),
+            &iso_env,
+        ),
+        "set global diff3",
+    );
+    let expected_nongit = "\
+line1
+<<<<<<< ours
+ours
+||||||| base
+original
+=======
+theirs
+>>>>>>> theirs
+line3
+";
+    let tc3149 = run_libra_command_with_env(
+        &[
+            "merge-file",
+            "-p",
+            "-L",
+            "ours",
+            "-L",
+            "base",
+            "-L",
+            "theirs",
+            "nongit-ours",
+            "nongit-base",
+            "nongit-theirs",
+        ],
+        outside.path(),
+        &iso_env,
+    );
+    assert_eq!(tc3149.status.code(), Some(1));
+    assert_eq!(
+        stdout_str(&tc3149),
+        expected_nongit,
+        "AC4: TC-3149 outside-repo global diff3 must match upstream fixture"
+    );
+
+    // AC7 & AC8: `--ours` and `--theirs` do not regress on the refined fixtures.
+    let ours_out = run_libra_command_with_env(
+        &[
+            "merge-file",
+            "-p",
+            "--ours",
+            "new6.txt",
+            "new5.txt",
+            "new7.txt",
+        ],
+        root,
+        &iso_env,
+    );
+    assert_eq!(ours_out.status.code(), Some(0));
+    assert_eq!(stdout_str(&ours_out), new6, "AC7: --ours must keep ours");
+
+    let theirs_out = run_libra_command_with_env(
+        &[
+            "merge-file",
+            "-p",
+            "--theirs",
+            "new6.txt",
+            "new5.txt",
+            "new7.txt",
+        ],
+        root,
+        &iso_env,
+    );
+    assert_eq!(theirs_out.status.code(), Some(0));
+    assert_eq!(
+        stdout_str(&theirs_out),
+        new7,
+        "AC8: --theirs must keep theirs"
+    );
+
+    // AC6: Long alphanumeric context (> 3 lines with alnum) still splits into two conflicts.
+    let split_dir = tempfile::tempdir().expect("split dir");
+    write_inputs(
+        split_dir.path(),
+        "top\nOURS-A\nc1\nc2\nc3\nc4\nOURS-B\nbottom\n",
+        "top\nbase-a\nbase-b\nbottom\n",
+        "top\nTHEIRS-A\nc1\nc2\nc3\nc4\nTHEIRS-B\nbottom\n",
+    );
+    let split = merge_file(split_dir.path(), &["-p"]);
+    assert_eq!(split.status.code(), Some(1));
+    assert_eq!(
+        stdout_str(&split).matches("=======\n").count(),
+        2,
+        "AC6: 4 alphanumeric lines must still separate two conflicts"
+    );
+}
+
+// ===========================================================================
+// Issue #554 M554-04: three-way `--diff-algorithm` (`myers` / `histogram`)
+// ===========================================================================
+
+#[test]
+fn issue_554_merge_algorithms() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+
+    // Exact t6403-merge-file.sh (1630431f32) C fixture: base.c, ours.c, theirs.c.
+    let base_c = "\
+int f(int x, int y)
+{
+\tif (x == 0)
+\t{
+\t\treturn y;
+\t}
+\treturn x;
+}
+
+int g(size_t u)
+{
+\twhile (u < 30)
+\t{
+\t\tu++;
+\t}
+\treturn u;
+}
+";
+    let ours_c = "\
+int g(size_t u)
+{
+\twhile (u < 30)
+\t{
+\t\tu++;
+\t}
+\treturn u;
+}
+
+int h(int x, int y, int z)
+{
+\tif (z == 0)
+\t{
+\t\treturn x;
+\t}
+\treturn y;
+}
+";
+    let theirs_c = "\
+int f(int x, int y)
+{
+\tif (x == 0)
+\t{
+\t\treturn y;
+\t}
+\treturn x;
+}
+
+int g(size_t u)
+{
+\twhile (u > 34)
+\t{
+\t\tu--;
+\t}
+\treturn u;
+}
+";
+    fs::write(root.join("base.c"), base_c).unwrap();
+    fs::write(root.join("ours.c"), ours_c).unwrap();
+    fs::write(root.join("theirs.c"), theirs_c).unwrap();
+
+    let expect_myers = "\
+int g(size_t u)
+{
+\twhile (u < 30)
+\t{
+\t\tu++;
+\t}
+\treturn u;
+}
+
+int h(int x, int y, int z)
+{
+<<<<<<< ours.c
+\tif (z == 0)
+||||||| base.c
+\twhile (u < 30)
+=======
+\twhile (u > 34)
+>>>>>>> theirs.c
+\t{
+<<<<<<< ours.c
+\t\treturn x;
+||||||| base.c
+\t\tu++;
+=======
+\t\tu--;
+>>>>>>> theirs.c
+\t}
+\treturn y;
+}
+";
+    let expect_histogram = "\
+int g(size_t u)
+{
+\twhile (u > 34)
+\t{
+\t\tu--;
+\t}
+\treturn u;
+}
+
+int h(int x, int y, int z)
+{
+\tif (z == 0)
+\t{
+\t\treturn x;
+\t}
+\treturn y;
+}
+";
+
+    // AC4: histogram expected output differs from myers expected output.
+    assert_ne!(expect_myers, expect_histogram);
+
+    // AC1 & AC2: `--diff-algorithm myers` on `-p --diff3` C fixture matches expect.c and exits 1.
+    let myers = run_libra_command(
+        &[
+            "merge-file",
+            "-p",
+            "--diff3",
+            "--diff-algorithm",
+            "myers",
+            "ours.c",
+            "base.c",
+            "theirs.c",
+        ],
+        root,
+    );
+    assert_eq!(myers.status.code(), Some(1), "AC2: myers must exit 1");
+    assert_eq!(
+        stdout_str(&myers),
+        expect_myers,
+        "AC1: myers output must match upstream expect.c byte-for-byte"
+    );
+
+    // AC3 & AC5: `--diff-algorithm histogram` on `-p --diff3` C fixture matches expect.c and exits 0.
+    let histogram = run_libra_command(
+        &[
+            "merge-file",
+            "-p",
+            "--diff3",
+            "--diff-algorithm",
+            "histogram",
+            "ours.c",
+            "base.c",
+            "theirs.c",
+        ],
+        root,
+    );
+    assert_eq!(
+        histogram.status.code(),
+        Some(0),
+        "AC5: histogram must merge cleanly and exit 0, stderr={}",
+        String::from_utf8_lossy(&histogram.stderr)
+    );
+    assert_eq!(
+        stdout_str(&histogram),
+        expect_histogram,
+        "AC3: histogram output must match upstream expect.c byte-for-byte"
+    );
+
+    // AC6: invalid algorithm rejected BEFORE writing `<current>`, honoring machine error contract.
+    let invalid = run_libra_command(
+        &[
+            "--machine",
+            "merge-file",
+            "--diff-algorithm=bogus",
+            "ours.c",
+            "base.c",
+            "theirs.c",
+        ],
+        root,
+    );
+    assert_eq!(
+        invalid.status.code(),
+        Some(129),
+        "AC6: invalid diff-algorithm must exit 129"
+    );
+    assert!(invalid.stdout.is_empty());
+    let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(invalid_stderr.trim())
+        .unwrap_or_else(|err| panic!("AC6: invalid machine error JSON ({err}): {invalid_stderr}"));
+    assert_eq!(parsed["error_code"], "LBR-CLI-002");
+    assert_eq!(parsed["exit_code"], 129);
+    assert_eq!(
+        fs::read_to_string(root.join("ours.c")).unwrap(),
+        ours_c,
+        "AC6: ours.c must remain untouched when algorithm validation fails"
+    );
+
+    // Deferred algorithms (`minimal`, `patience`) explicitly rejected with LBR-UNSUPPORTED-001.
+    for deferred in ["minimal", "patience"] {
+        let out = run_libra_command(
+            &[
+                "merge-file",
+                "-p",
+                "--diff-algorithm",
+                deferred,
+                "ours.c",
+                "base.c",
+                "theirs.c",
+            ],
+            root,
+        );
+        assert_eq!(out.status.code(), Some(128));
+        assert!(out.stdout.is_empty());
+        let (_, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-UNSUPPORTED-001");
+    }
+
+    // AC7 & AC8: omitting `--diff-algorithm` keeps default merge behavior unchanged.
+    write_inputs(root, "a\nOURS\nc\n", "a\nb\nc\n", "a\nTHEIRS\nc\n");
+    let default_out = merge_file(root, &["-p"]);
+    assert_eq!(default_out.status.code(), Some(1));
+    assert_eq!(
+        stdout_str(&default_out),
+        "a\n<<<<<<< ours.txt\nOURS\n=======\nTHEIRS\n>>>>>>> theirs.txt\nc\n"
+    );
+}

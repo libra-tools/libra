@@ -18,7 +18,6 @@ use clap::Parser;
 use diffy::ConflictStyle;
 use git_internal::{
     errors::GitError,
-    hash::HashKind,
     internal::{index::Index, object::types::ObjectType},
 };
 use libra_core::internal::scoped_config::{ConfigScope, ScopedConfig};
@@ -26,8 +25,8 @@ use serde::Serialize;
 
 use crate::{
     command::merge::{
-        self, BuiltinMergeDriver, BuiltinMergeOutcome, ConflictMarkerLabels, MergeFavor,
-        builtin_merge_driver_for_path, merge_bytes_with_driver_impl,
+        self, BuiltinMergeDriver, BuiltinMergeOutcome, ConflictMarkerLabels, MergeDiffAlgorithm,
+        MergeFavor, builtin_merge_driver_for_path, merge_bytes_with_driver_and_algorithm,
     },
     utils::{
         client_storage::ClientStorage,
@@ -43,7 +42,9 @@ EXAMPLES:
     libra merge-file -p ours.txt base.txt theirs.txt   Print the merged result
     libra merge-file ours.txt base.txt theirs.txt      Merge in place into ours.txt
     libra merge-file --diff3 -p a b c                  Include the base in conflict markers
-    libra merge-file --object-id -p <o> <b> <t>        Merge three SHA-1 blob OIDs to stdout
+    libra merge-file --diff-algorithm=histogram -p a b c
+                                                       Use histogram diff for three-way merge
+    libra merge-file --object-id -p <o> <b> <t>        Merge three blob OIDs to stdout
     libra --json merge-file -p a b c                   Structured { conflict, written }";
 
 /// Three-way merge `<current>` and `<other>` relative to `<base>`.
@@ -88,6 +89,10 @@ pub struct MergeFileArgs {
     /// Marker line width in characters (Git's `--marker-size`, default 7).
     #[clap(long = "marker-size", value_name = "N", default_value_t = 7)]
     pub marker_size: usize,
+
+    /// Diff algorithm for three-way merging (`myers` or `histogram`).
+    #[clap(long = "diff-algorithm", value_name = "ALGORITHM")]
+    pub diff_algorithm: Option<String>,
 
     /// The "current"/ours file (overwritten with the result unless `-p`).
     #[clap(value_name = "CURRENT")]
@@ -363,9 +368,30 @@ fn resolve_index_blob_oid(index: &Index, rel_path: &str) -> CliResult<String> {
     )
 }
 
+fn resolve_merge_diff_algorithm(value: Option<&str>) -> CliResult<Option<MergeDiffAlgorithm>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "default" | "myers" => Ok(Some(MergeDiffAlgorithm::Myers)),
+        "histogram" => Ok(Some(MergeDiffAlgorithm::Histogram)),
+        "minimal" | "patience" => Err(CliError::fatal(format!(
+            "merge-file --diff-algorithm '{raw}' is not supported yet; supported algorithms are 'myers' and 'histogram'"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::Unsupported)),
+        _ => Err(CliError::command_usage(format!(
+            "option diff-algorithm accepts \"myers\" and \"histogram\" (got '{raw}')"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(129)),
+    }
+}
+
 async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliResult<()> {
-    // M554-16 / M554-12 / M554-03: structured output modes (`--json` / `--machine`) are
-    // not yet supported with `--object-id` (scheduled for M554-14/15).
+    // M554-16 / M554-12 / M554-03 / M554-06: structured output modes (`--json` / `--machine`)
+    // are not yet supported with `--object-id` (scheduled for M554-14/15).
     if output.is_json() {
         return Err(CliError::fatal(
             "merge-file --object-id is not supported with --json or --machine yet",
@@ -373,6 +399,9 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
         .with_exit_code(128)
         .with_stable_code(StableErrorCode::Unsupported));
     }
+
+    // M554-04: validate `--diff-algorithm` before reading/merging any objects.
+    let diff_algorithm = resolve_merge_diff_algorithm(args.diff_algorithm.as_deref())?;
 
     // M554-16: validate all three object specs against the strict pre-parse
     // whitelist before touching repository objects or the filesystem.
@@ -388,14 +417,9 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
         .with_stable_code(StableErrorCode::Unsupported));
     }
 
+    // M554-06: honor the repository's active hash kind (SHA-1 or SHA-256)
+    // selected by `CommandPreflight::repo_hash_kind_without_schema_guard`.
     let hash_kind = git_internal::hash::get_hash_kind();
-    if hash_kind != HashKind::Sha1 {
-        return Err(CliError::fatal(
-            "merge-file --object-id with SHA-256 repositories is not implemented yet",
-        )
-        .with_exit_code(128)
-        .with_stable_code(StableErrorCode::Unsupported));
-    }
 
     if !args.stdout {
         return Err(CliError::fatal(
@@ -497,7 +521,7 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
     } else {
         BuiltinMergeDriver::Text
     };
-    let (merged, conflict) = match merge_bytes_with_driver_impl(
+    let (merged, conflict) = match merge_bytes_with_driver_and_algorithm(
         effective_driver,
         &base,
         &current,
@@ -511,6 +535,7 @@ async fn execute_object_id(args: MergeFileArgs, output: &OutputConfig) -> CliRes
             base: labels[1],
             theirs: labels[2],
         },
+        diff_algorithm,
     )
     .map_err(|detail| {
         CliError::fatal(format!("failed to merge '{current_oid}': {detail}"))
@@ -549,6 +574,8 @@ pub async fn execute_safe(args: MergeFileArgs, output: &OutputConfig) -> CliResu
     // M554-01: read and validate `merge.conflictStyle` across active config
     // scopes before applying CLI overrides, matching Git.
     let style = resolve_merge_file_conflict_style(in_repo, args.diff3).await?;
+    // M554-04: validate `--diff-algorithm` before reading or writing any file.
+    let diff_algorithm = resolve_merge_diff_algorithm(args.diff_algorithm.as_deref())?;
 
     let current = read_input(&args.current)?;
     let base = read_input(&args.base)?;
@@ -613,7 +640,7 @@ pub async fn execute_safe(args: MergeFileArgs, output: &OutputConfig) -> CliResu
     } else {
         driver
     };
-    let (merged, conflict) = match merge_bytes_with_driver_impl(
+    let (merged, conflict) = match merge_bytes_with_driver_and_algorithm(
         effective_driver,
         &base,
         &current,
@@ -630,6 +657,7 @@ pub async fn execute_safe(args: MergeFileArgs, output: &OutputConfig) -> CliResu
             base: labels[1],
             theirs: labels[2],
         },
+        diff_algorithm,
     )
     .map_err(|detail| {
         CliError::fatal(format!("failed to merge '{}': {detail}", args.current))

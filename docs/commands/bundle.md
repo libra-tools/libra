@@ -25,10 +25,16 @@ libra bundle unbundle <file>
   complete pack checksum.
 - `list-heads` prints the advertised `<oid> <ref>` lines without importing.
 - `unbundle` validates prerequisites and checksum, builds the correct pack index
-  for the repository hash kind (SHA-1 → idx v1; SHA-256 and blake3 → idx v2), and
-  installs the pack/index pair in the object store. Cross-kind bundles fail closed
-  (checksum / OID width) with no residual pack or index writes. It prints the
-  advertised heads but deliberately does **not** update refs, matching
+  for the repository hash kind (SHA-1 → idx v1; SHA-256 and blake3 → idx v2),
+  verifies every advertised head against the staged index and local object store
+  before publishing, and installs the pack/index pair while holding the shared
+  `pack-<checksum>.install.lock` used by `fetch`. Cross-kind bundles fail closed
+  (checksum / OID width) with no residual pack or index writes, and unbundle
+  leaves no pack behind when a bundle head is missing or when writing, indexing,
+  or renaming fails. Interrupted installations whose published pack matches the
+  validated bundle payload recover by rebuilding and publishing the index on
+  retry; mismatched existing packs fail closed without modification. It prints
+  the advertised heads but deliberately does **not** update refs, matching
   `git bundle unbundle`. Repeated imports verify the installed pair before
   reporting success.
 - blake3 repositories are fully supported on this path: `create`/`verify`/

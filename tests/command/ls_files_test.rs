@@ -2811,3 +2811,196 @@ fn lf03_directory_all_ignored_collapses_without_descending() {
         "-i -o --directory --exclude-standard must not descend into collapsed dir/: {ignored_collapsed:?}"
     );
 }
+
+/// LF-04 (issues/542.md): `--exclude-per-directory=<file>` contract covering:
+/// 1. Multi-level ancestor chain stacking & parent-directory dominance;
+/// 2. Precedence `-x`/`-X` > `--exclude-per-directory` > `--exclude-standard`;
+/// 3. CRLF line endings;
+/// 4. Negation (`!`) within a file and from child over parent;
+/// 5. Missing (`NotFound`), directory (`IsADirectory`), and unclosed `[`
+///    rule files skipped cleanly without error (matching Git 2.56.0 probes).
+#[test]
+fn lf04_exclude_contract() {
+    let run_lines = |root: &Path, args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, root);
+        assert_cli_success(&out, &format!("{args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(ToString::to_string)
+            .collect()
+    };
+
+    // 1. Stacked ancestor chain + CRLF + intra-file & cross-dir negation.
+    {
+        let repo = tempdir().unwrap();
+        let root = repo.path();
+        init_repo_via_cli(root);
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join(".ign"), b"*.log\r\n!keep.log\r\n*.bak\r\n").unwrap();
+        fs::write(root.join("a/.ign"), b"*.tmp\r\n!*.bak\r\n").unwrap();
+        fs::write(root.join("a/b/x.log"), "log\n").unwrap();
+        fs::write(root.join("a/b/keep.log"), "keep\n").unwrap();
+        fs::write(root.join("a/b/x.tmp"), "tmp\n").unwrap();
+        fs::write(root.join("a/b/x.bak"), "bak\n").unwrap();
+        fs::write(root.join("a/b/x.txt"), "txt\n").unwrap();
+
+        let listed = run_lines(root, &["ls-files", "-o", "--exclude-per-directory=.ign"]);
+        assert_eq!(
+            listed,
+            vec![".ign", "a/.ign", "a/b/keep.log", "a/b/x.bak", "a/b/x.txt",],
+            "stacked per-directory rules with CRLF and negation must match Git golden"
+        );
+
+        // 2a. `-x` overrides per-directory (both re-including and excluding).
+        let with_x_unignore = run_lines(
+            root,
+            &[
+                "ls-files",
+                "-o",
+                "-x",
+                "!*.log",
+                "--exclude-per-directory=.ign",
+            ],
+        );
+        assert_eq!(
+            with_x_unignore,
+            vec![
+                ".ign",
+                "a/.ign",
+                "a/b/keep.log",
+                "a/b/x.bak",
+                "a/b/x.log",
+                "a/b/x.txt",
+            ]
+        );
+
+        let with_x_ignore = run_lines(
+            root,
+            &[
+                "ls-files",
+                "-o",
+                "-x",
+                "*.txt",
+                "--exclude-per-directory=.ign",
+            ],
+        );
+        assert_eq!(
+            with_x_ignore,
+            vec![".ign", "a/.ign", "a/b/keep.log", "a/b/x.bak"]
+        );
+
+        // 2b. `-X <file>` also overrides per-directory.
+        let extra = root.join("extra.exc");
+        fs::write(&extra, "!*.tmp\n").unwrap();
+        let with_cap_x = run_lines(
+            root,
+            &[
+                "ls-files",
+                "-o",
+                "-X",
+                "extra.exc",
+                "--exclude-per-directory=.ign",
+            ],
+        );
+        assert_eq!(
+            with_cap_x,
+            vec![
+                ".ign",
+                "a/.ign",
+                "a/b/keep.log",
+                "a/b/x.bak",
+                "a/b/x.tmp",
+                "a/b/x.txt",
+                "extra.exc",
+            ]
+        );
+    }
+
+    // 2c. Full 3-tier precedence: `-x` > `--exclude-per-directory` > `--exclude-standard`.
+    {
+        let repo = tempdir().unwrap();
+        let root = repo.path();
+        init_repo_via_cli(root);
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join(".libra/info/exclude"), "*.txt\n*.log\n").unwrap();
+        fs::write(root.join("a/.ign"), "!*.txt\n").unwrap();
+        fs::write(root.join("a/b/x.txt"), "txt\n").unwrap();
+        fs::write(root.join("a/b/y.log"), "log\n").unwrap();
+        fs::write(root.join("a/b/z.md"), "md\n").unwrap();
+
+        let per_dir_over_std = run_lines(
+            root,
+            &[
+                "ls-files",
+                "-o",
+                "--exclude-standard",
+                "--exclude-per-directory=.ign",
+            ],
+        );
+        assert_eq!(
+            per_dir_over_std,
+            vec!["a/.ign", "a/b/x.txt", "a/b/z.md"],
+            "per-directory negation must override --exclude-standard"
+        );
+
+        let x_over_per_dir_and_std = run_lines(
+            root,
+            &[
+                "ls-files",
+                "-o",
+                "-x",
+                "*.txt",
+                "--exclude-standard",
+                "--exclude-per-directory=.ign",
+            ],
+        );
+        assert_eq!(
+            x_over_per_dir_and_std,
+            vec!["a/.ign", "a/b/z.md"],
+            "-x must override both --exclude-per-directory and --exclude-standard"
+        );
+    }
+
+    // 3. Parent-directory dominance: excluded directory cannot be un-ignored from inside.
+    {
+        let repo = tempdir().unwrap();
+        let root = repo.path();
+        init_repo_via_cli(root);
+        fs::create_dir_all(root.join("blocked/sub")).unwrap();
+        fs::write(root.join(".ign"), "blocked/\n").unwrap();
+        fs::write(root.join("blocked/.ign"), "!keep.txt\n").unwrap();
+        fs::write(root.join("blocked/sub/keep.txt"), "hidden\n").unwrap();
+        fs::write(root.join("visible.txt"), "ok\n").unwrap();
+
+        let listed = run_lines(root, &["ls-files", "-o", "--exclude-per-directory=.ign"]);
+        assert_eq!(
+            listed,
+            vec![".ign", "visible.txt"],
+            "parent directory excluded in ancestor .ign must dominate deeper negation"
+        );
+    }
+
+    // 4. Git non-error skips: missing file, directory named as rule file, and unclosed `[`.
+    {
+        let repo = tempdir().unwrap();
+        let root = repo.path();
+        init_repo_via_cli(root);
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join("nested/file.txt"), "ok\n").unwrap();
+
+        // Missing rule file -> exit 0, file listed.
+        let missing = run_lines(root, &["ls-files", "-o", "--exclude-per-directory=.ignore"]);
+        assert_eq!(missing, vec!["nested/file.txt"]);
+
+        // Rule path is a directory -> exit 0, file listed.
+        fs::create_dir_all(root.join("nested/.ignore")).unwrap();
+        let is_dir = run_lines(root, &["ls-files", "-o", "--exclude-per-directory=.ignore"]);
+        assert_eq!(is_dir, vec!["nested/file.txt"]);
+
+        // Rule file with unclosed `[` plus a valid rule -> exit 0, invalid line skipped, valid rule honored.
+        fs::write(root.join(".ignore"), "[unclosed\n*.log\n").unwrap();
+        fs::write(root.join("nested/drop.log"), "drop\n").unwrap();
+        let unclosed = run_lines(root, &["ls-files", "-o", "--exclude-per-directory=.ignore"]);
+        assert_eq!(unclosed, vec![".ignore", "nested/file.txt"]);
+    }
+}

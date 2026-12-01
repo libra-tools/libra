@@ -60,7 +60,8 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 | `-t` | `--track` | | 为通过 `-b` / `-B` 创建的分支配置 upstream。远程跟踪 start-point 默认通过 DWIM 建立跟踪；显式 `--track` 也可跟踪本地分支 start-point。仅指向标签或 commit 的 start-point 不是有效的跟踪分支。remote HEAD/tracking 查询在创建分支前完成；`-b`/`-B` 后续失败时，若刚创建的分支不是当前 HEAD 则会被删除。 |
 | | `--ignore-other-worktrees` | | 为 CLI 兼容而接受，但**不会**绕过 Libra 的 other-worktree 安全保护（有意与 Git 不同）：Libra 绝不允许同一共享分支在两个 worktree 同时 checkout。单 worktree 仓库中为静默 no-op；存在真实冲突时 checkout 仍被拒绝。 |
 | | `--no-progress` | | 不显示进度条。接受式 no-op：Libra 的 checkout 从不渲染进度条。 |
-| | `--no-overlay` | | 不以 overlay 模式检出路径（source 中缺失的路径仍会被移除）。接受式 no-op：Libra 的 checkout 从不处于 overlay 模式，已是 Git 默认。（Git 的 `--overlay` 未实现。） |
+| | `--overlay` | | 以 overlay 模式检出路径（默认行为，对齐 Git）：仅创建或更新源树中存在的路径，保留源树中缺失的已跟踪路径。与 `--no-overlay` 互为最后出现者生效。与 `-p`/`--patch` 同用（`options '-p' and '--overlay' cannot be used together`）或用于切换分支时以 `LBR-CLI-002` 拒绝。 |
+| | `--no-overlay` | | 关闭 overlay 模式：从工作树与索引中移除源树中缺失的已跟踪路径。与 `--overlay` 互为最后出现者生效。用于切换分支时以 `LBR-CLI-002` 拒绝。 |
 | `-p` | `--patch` | | 交互式按 hunk 检出（`checkout -p`）。不给 `<tree-ish>` 时仅从索引恢复所选 hunk 到工作树；给出 `<tree-ish>`（含 `HEAD` 或任意提交）时同步更新索引与工作树。与 `-b`、`-B`、`--orphan` 互斥（`LBR-CLI-002`）。 |
 | | `--auto-advance` | | patch 模式下每次决策后自动前进到下一 hunk/文件（默认行为）。与 `--no-auto-advance` 互覆盖（后出现者生效）；未带 `-p` 时按 Git 语义接受。 |
 | | `--no-auto-advance` | | patch 模式下在 `y`/`n` 后停留在当前 hunk 并启用 `>`/`<` 文件导航。与 `--auto-advance` 互覆盖（后出现者生效）；未带 `-p` 时以 `LBR-CLI-002` 拒绝。 |

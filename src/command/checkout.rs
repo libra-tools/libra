@@ -99,11 +99,17 @@ pub struct CheckoutArgs {
     #[clap(long = "no-progress")]
     no_progress: bool,
 
-    /// Do not check out paths in overlay mode (the default): paths missing from
-    /// the source are still removed. Accepted for Git parity and is a no-op:
-    /// Libra's checkout is never in overlay mode, so this already matches the
-    /// default. (Git's opposite `--overlay` is not implemented.)
-    #[clap(long = "no-overlay")]
+    /// Check out paths in overlay mode (the default): only create or update
+    /// paths present in the source; tracked paths absent from the source are
+    /// left alone rather than removed. Toggle pair with `--no-overlay`; the
+    /// last one wins.
+    #[clap(long = "overlay", overrides_with = "no_overlay")]
+    overlay: bool,
+
+    /// Do not check out paths in overlay mode: tracked paths missing from the
+    /// source are removed from the working tree and index. Toggle pair with
+    /// `--overlay`; the last one wins.
+    #[clap(long = "no-overlay", overrides_with = "overlay")]
     no_overlay: bool,
 
     /// Interactively select hunks to check out from the index or a tree-ish
@@ -367,6 +373,12 @@ async fn run_checkout(
     mut args: CheckoutArgs,
     output: &OutputConfig,
 ) -> Result<CheckoutOutput, CheckoutError> {
+    if args.patch && args.overlay {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::command_usage("options '-p' and '--overlay' cannot be used together")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        ));
+    }
     if args.no_auto_advance && !args.patch {
         return Err(CheckoutError::DelegatedCli(
             CliError::fatal("the option '--no-auto-advance' requires '--patch'")
@@ -402,6 +414,13 @@ async fn run_checkout(
 
     if args.patch || !args.pathspec.is_empty() {
         return restore_checkout_paths(args).await;
+    }
+
+    if args.overlay || args.no_overlay {
+        return Err(CheckoutError::DelegatedCli(
+            CliError::command_usage("'--[no]-overlay' cannot be used with switching branches")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        ));
     }
 
     if args.branch.as_deref() == Some("-")
@@ -868,9 +887,10 @@ async fn restore_checkout_paths(args: CheckoutArgs) -> Result<CheckoutOutput, Ch
     let previous_branch = current_branch_result().await?;
     let previous_commit = current_commit_string().await?;
     let source = args.branch;
+    let overlay = !args.no_overlay;
     let restore_args = RestoreArgs {
-        overlay: false,
-        no_overlay: false,
+        overlay,
+        no_overlay: args.no_overlay,
         ours: false,
         theirs: false,
         ignore_unmerged: false,

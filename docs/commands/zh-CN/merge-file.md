@@ -5,7 +5,7 @@
 ## 用法
 
 ```
-libra merge-file [--object-id] [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--theirs|--union] [-L <label>]... [--marker-size=<n>] <current> <base> <other>
+libra merge-file [--object-id] [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--theirs|--union] [-L <label>]... [--marker-size=<n>] [--diff-algorithm=<algorithm>] <current> <base> <other>
 ```
 
 ## 说明
@@ -20,7 +20,9 @@ libra merge-file [--object-id] [-p|--stdout] [--diff3] [-q|--quiet] [--ours|--th
 >>>>>>> <other>
 ```
 
-带 `--diff3` 或配置 `merge.conflictStyle=diff3`（仓内按 worktree → local → global → system 层叠，仓外按 global → system 层叠）时，base 段落出现在 `|||||||` 与 `=======` 之间。显式 `--diff3` 覆盖有效的 `merge` 配置；非法 `merge.conflictStyle` 即使指定 `--diff3` 也会先以 `128` 报错；`zdiff3` 会明确报尚不支持，不会静默回退为 `merge`。注：配置驱动 `diff3` 与同版本显式 `--diff3` 一致，Git 冲突块化简另由后续切片承接。
+带 `--diff3` 或配置 `merge.conflictStyle=diff3`（仓内按 worktree → local → global → system 层叠，仓外按 global → system 层叠）时，base 段落出现在 `|||||||` 与 `=======` 之间。显式 `--diff3` 覆盖有效的 `merge` 配置；非法 `merge.conflictStyle` 即使指定 `--diff3` 也会先以 `128` 报错；`zdiff3` 会明确报尚不支持，不会静默回退为 `merge`。在默认 `merge` 样式下，冲突细化遵循 Git 的 `XDL_MERGE_ZEALOUS_ALNUM` 规则：对冲突块内的共同行进行细化，并将间距不超过 3 行或全为非 ASCII 字母数字行的相邻冲突合并为单个冲突块。
+
+带 `--diff-algorithm=<algorithm>` 时，三路合并使用所选 diff 后端（`myers`/`default` 或 `histogram`，后者在结构化 C/代码变更上可避免虚假冲突）。未知算法在读写文件前以 `129`（`LBR-CLI-002`）拒绝；`minimal` 与 `patience` 明确以 `128`（`LBR-UNSUPPORTED-001`）拒绝。
 
 使用 `--union`（或 `union` merge driver）时，冲突块依次拼接 `<current>` 与 `<other>`；若 `<current>` 末尾无换行符，会在两侧之间插入分隔换行（前文为 CRLF 时用 `\r\n`，否则用 `\n`），且当 `<other>` 原本无末尾换行时不会多加尾随换行。
 
@@ -39,9 +41,10 @@ attributes/config 来源，因此 `merge-file` 恒用 `text`。包含 NUL 字节
 
 | 选项 | 说明 | 示例 |
 |------|------|------|
-| `--object-id` | 将 `<current>`、`<base>` 与 `<other>` 按对象标识而非工作区文件路径处理。当前阶段支持普通 SHA-1 worktree 中三个完整 40 位 SHA-1 blob OID 及规范仓根相对 `:path` index 路径（读取所选仓库自身 index 的 stage 0）的 `-p` 只读干净合并（缺失或非 blob OID、以及 index 中缺失路径在合并前以退出码 `128` 失败，对象库/index/refs/工作树均不变）。解析前白名单明确拒绝绝对路径、`..` 越界、stage `:0:`–`:3:`、revision/tree 表达式与搜索表达式，且不会回退为文件路径读取。SHA-256 仓库、linked worktree、冲突输出、非 `-p` 写入以及 `--json`/`--machine` 与 `--object-id` 组合在当前阶段明确报暂未实现。 | `libra merge-file --object-id -p :ours.txt :orig.txt :theirs.txt` |
+| `--object-id` | 将 `<current>`、`<base>` 与 `<other>` 按对象标识而非工作区文件路径处理。当前阶段支持普通 SHA-1 或 SHA-256 worktree 中完整 blob OID（40 位 SHA-1 或 64 位 SHA-256，与所选仓库 hash 格式匹配）及规范仓根相对 `:path` index 路径（读取所选仓库自身 index 的 stage 0）的 `-p` 只读干净合并（缺失或非 blob OID、以及 index 中缺失路径在合并前以退出码 `128` 失败，对象库/index/refs/工作树均不变）。解析前白名单明确拒绝绝对路径、`..` 越界、stage `:0:`–`:3:`、revision/tree 表达式与搜索表达式，且不会回退为文件路径读取。linked worktree、冲突输出、非 `-p` 写入以及 `--json`/`--machine` 与 `--object-id` 组合在当前阶段明确报暂未实现。 | `libra merge-file --object-id -p :ours.txt :orig.txt :theirs.txt` |
 | `-p`, `--stdout` | 把合并结果打印到 stdout；不修改 `<current>`。 | `libra merge-file -p a b c` |
 | `--diff3` | 在冲突标记中包含 `<base>` 段落。 | `libra merge-file --diff3 -p a b c` |
+| `--diff-algorithm <ALGORITHM>` | 选择三路合并所用的 diff 算法：`myers`（或 `default`）或 `histogram`。未知取值在写入前以退出码 `129`（`LBR-CLI-002`）失败；`minimal` 与 `patience` 以 `128`（`LBR-UNSUPPORTED-001`）拒绝。 | `libra merge-file --diff-algorithm=histogram -p ours.c base.c theirs.c` |
 | `-q`, `--quiet` | 不在 stderr 上提示冲突。 | `libra merge-file -q a b c` |
 | `--json` / `--machine` | 结构化输出：`{ conflict, written, merged? }`（`merged` 仅 `-p` 时有）；当前阶段与 `--object-id` 组合时拒绝。 | `libra --json merge-file -p a b c` |
 
@@ -51,7 +54,8 @@ attributes/config 来源，因此 `merge-file` 恒用 `text`。包含 NUL 字节
 |--------|------|
 | `0` | 干净合并（无冲突）。 |
 | `1` | 合并产生冲突（仍输出标记）。无论冲突数量，固定为 `1`。 |
-| `128` | 错误：输入缺失/不可读，或为二进制文件（检测到 NUL 字节）。 |
+| `128` | 错误：输入缺失/不可读、二进制文件（检测到 NUL 字节）、暂未支持的选项/取值或非法 `merge.conflictStyle`。 |
+| `129` | 用法错误：未知 `--diff-algorithm` 或非法 CLI 参数。 |
 
 ## 示例
 
@@ -64,6 +68,9 @@ libra merge-file ours.txt base.txt theirs.txt
 
 # diff3 风格标记，同时展示共同祖先
 libra merge-file --diff3 -p ours.txt base.txt theirs.txt
+
+# 使用 histogram diff 算法避免结构化代码的虚假冲突
+libra merge-file --diff-algorithm=histogram -p ours.c base.c theirs.c
 ```
 
 ## 与 Git 对比
@@ -73,5 +80,6 @@ libra merge-file --diff3 -p ours.txt base.txt theirs.txt
 | 三路合并到 stdout | `libra merge-file -p a b c` | `git merge-file -p a b c` |
 | 就地合并 | `libra merge-file a b c` | `git merge-file a b c` |
 | diff3 标记 | `libra merge-file --diff3 …` | `git merge-file --diff3 …` |
+| histogram 算法 | `libra merge-file --diff-algorithm=histogram …` | `git merge-file --diff-algorithm=histogram …` |
 
-差异与延后项：默认冲突标记标签为输入文件名（与 Git 一致），支持 `-L <label>`、`--ours` / `--theirs` / `--union` 与 `--marker-size`；冲突退出码固定为 `1`（Git 报告冲突数量）；`--object-id` 当前开放普通 SHA-1 worktree 下完整 SHA-1 blob OID 与规范仓根 `:path` index 条目的 `-p` 只读干净合并（SHA-256、linked worktree、冲突、非 `-p` 持久化及结构化输出均暂未实现）；`--diff-algorithm` 与 `zdiff3` 暂未支持。
+差异与延后项：默认冲突标记标签为输入文件名（与 Git 一致），支持 `-L <label>`、`--ours` / `--theirs` / `--union`、`--marker-size` 与 `--diff-algorithm=<myers|histogram>`（`minimal`/`patience` 延后）；默认 `merge` 样式启用 `XDL_MERGE_ZEALOUS_ALNUM` 冲突块化简；冲突退出码固定为 `1`（Git 报告冲突数量）；`--object-id` 当前开放普通 SHA-1/SHA-256 worktree 下完整 blob OID 与规范仓根 `:path` index 条目的 `-p` 只读干净合并（linked worktree、冲突、非 `-p` 持久化及结构化输出暂未实现）；`zdiff3` 暂未支持。

@@ -9,7 +9,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -35,6 +35,7 @@ use crate::{
 
 const DEFAULT_SUBJECT_PREFIX: &str = "PATCH";
 const DEFAULT_SUFFIX: &str = ".patch";
+const MAX_SIGNATURE_FILE_BYTES: u64 = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // EXAMPLES constant for `--help` (required by compat_help_examples_banner)
@@ -880,17 +881,15 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
         )));
     }
 
-    // `--signature-file` reads the footer text verbatim from a file (matching
-    // Git's `print_signature`, which preserves leading/trailing newlines) and
-    // stores it in the same slot `--signature` uses. Skip the read entirely
-    // under `--no-signature`, which suppresses the footer regardless.
+    // `--signature-file` / `format.signatureFile` reads the footer text
+    // verbatim from a regular file (matching Git's `print_signature`, which
+    // preserves leading/trailing newlines) and stores it in the same slot
+    // `--signature` uses. Skip the read entirely under `--no-signature`, which
+    // suppresses the footer regardless.
     if !args.no_signature
         && let Some(path) = args.signature_file.clone()
     {
-        let content = std::fs::read_to_string(&path).map_err(|e| {
-            CliError::failure(format!("failed to read signature file '{path}': {e}"))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
+        let content = read_signature_file(&path)?;
         args.signature = Some(content);
     }
 
@@ -1449,8 +1448,8 @@ async fn format_patch_body(
 
     // ---- Subject: ----
     let (raw_msg, _sig) = parse_commit_msg(&commit.message);
-    let subject = raw_msg.lines().next().unwrap_or("").to_string();
-    let subject = sanitize_header_value(&clean_subject(&subject, args.keep_subject));
+    let (raw_subject, _first_line, body) = split_commit_message(raw_msg);
+    let subject = sanitize_header_value(&clean_subject(&raw_subject, args.keep_subject));
     let subject = encode_email_header(&subject, args.encode_email_headers);
 
     let version = args
@@ -1531,13 +1530,6 @@ async fn format_patch_body(
     if in_body_from {
         message_section.push_str(&format!("From: {author_name} <{author_email}>\n\n"));
     }
-    let body = raw_msg
-        .lines()
-        .skip(1) // skip the subject line
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
     if !body.is_empty() {
         message_section.push_str(&body);
         message_section.push('\n');
@@ -1743,11 +1735,69 @@ async fn render_notes_block(
     }
 }
 
+/// Read a signature file (`--signature-file` or `format.signatureFile`) with
+/// nonblocking open + descriptor regular-file validation and a bounded read cap
+/// so FIFOs/devices/oversized files cannot block or exhaust memory.
+fn read_signature_file(path: &str) -> Result<String, CliError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::metadata(path).map_err(|e| {
+            CliError::failure(format!("failed to read signature file '{path}': {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        if !meta.is_file() {
+            return Err(CliError::failure(format!(
+                "failed to read signature file '{path}': not a regular file"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    }
+    let file = options.open(path).map_err(|e| {
+        CliError::failure(format!("failed to read signature file '{path}': {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let opened_meta = file.metadata().map_err(|e| {
+        CliError::failure(format!("failed to read signature file '{path}': {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    if !opened_meta.is_file() {
+        return Err(CliError::failure(format!(
+            "failed to read signature file '{path}': not a regular file"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_SIGNATURE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            CliError::failure(format!("failed to read signature file '{path}': {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    if buf.len() as u64 > MAX_SIGNATURE_FILE_BYTES {
+        return Err(CliError::failure(format!(
+            "failed to read signature file '{path}': file exceeds {MAX_SIGNATURE_FILE_BYTES} bytes"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        CliError::failure(format!("failed to read signature file '{path}': {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })
+}
+
 /// Append the patch signature footer (`-- \n<sig>\n\n`), mirroring Git's
 /// `print_signature`: `--no-signature` or an empty signature omits it entirely;
-/// `--signature <s>` / `--signature-file <f>` / `format.signature` sets the
-/// text; otherwise `libra <version>` is used. If the signature text already
-/// ends with `\n`, no extra newline is added before the trailing blank line.
+/// `--signature <s>` / `--signature-file <f>` / `format.signature` /
+/// `format.signatureFile` sets the text; otherwise `libra <version>` is used.
+/// If the signature text already ends with `\n`, no extra newline is added
+/// before the trailing blank line.
 fn push_signature(out: &mut String, args: &FormatPatchArgs) {
     if args.no_signature {
         return;
@@ -2583,10 +2633,58 @@ fn format_diffstat_plain(stats: &[log::FileStat]) -> String {
 // Subject cleaning
 // ---------------------------------------------------------------------------
 
-/// Extract the first line of the commit message (subject).
+/// Split a raw commit message into `(joined_subject, first_line, body)`
+/// following Git's first-paragraph rule (`pretty.c`):
+/// - Leading blank (whitespace-only) lines are skipped.
+/// - Consecutive non-blank lines form the first paragraph and are joined with
+///   a single space (stripping leading spaces/tabs on continuation lines, as
+///   Git's `format_subject` does).
+/// - `first_line` is the first non-blank line alone (used by `%f` / patch
+///   filename slugs).
+/// - `body` begins after the blank line(s) following the first paragraph.
+fn split_commit_message(raw_msg: &str) -> (String, String, String) {
+    let mut lines = raw_msg.lines().peekable();
+    while lines.peek().is_some_and(|line| line.trim().is_empty()) {
+        lines.next();
+    }
+    let mut subject = String::new();
+    let mut first_line = String::new();
+    let mut first = true;
+    while let Some(line) = lines.peek().copied() {
+        if line.trim().is_empty() {
+            break;
+        }
+        lines.next();
+        if first {
+            first_line.push_str(line);
+            subject.push_str(line);
+            first = false;
+        } else {
+            subject.push(' ');
+            subject.push_str(line.trim_start_matches([' ', '\t']));
+        }
+    }
+    let body = lines
+        .skip_while(|line| line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string();
+    (subject, first_line, body)
+}
+
+/// Extract the joined first-paragraph subject of a commit message (matching
+/// Git's `%s` / `Subject:` / cover-letter commit list).
 fn commit_subject_line(commit: &Commit) -> String {
     let (msg, _) = parse_commit_msg(&commit.message);
-    msg.lines().next().unwrap_or("").to_string()
+    split_commit_message(msg).0
+}
+
+/// Extract only the first non-blank line of a commit message (matching Git's
+/// `%f` filename slug rule, which does not join continuation lines).
+fn commit_first_subject_line(commit: &Commit) -> String {
+    let (msg, _) = parse_commit_msg(&commit.message);
+    split_commit_message(msg).1
 }
 
 /// Clean a commit subject for use in the `Subject:` header.
@@ -2768,8 +2866,9 @@ fn render_pretty_format_commit(
 fn patch_slug(commit: &Commit, _args: &FormatPatchArgs) -> String {
     // Git's `format_sanitized_subject`: preserve case, keep ASCII alphanumerics
     // plus `.`/`_`, collapse dot runs, turn every other run into one `-`, and
-    // trim trailing dots/dashes.
-    let subject = commit_subject_line(commit);
+    // trim trailing dots/dashes. Uses only the first line (`%f`), not the
+    // joined multi-line first paragraph.
+    let subject = commit_first_subject_line(commit);
     let mut out = String::new();
     let mut pending_dash = false;
     let mut last_dot = false;
@@ -3467,6 +3566,16 @@ async fn resolve_format_config(args: &mut FormatPatchArgs) -> Result<(), FormatP
             args.signature = Some(value);
         }
     }
+    // `format.signatureFile` has lower priority than CLI `--signature` /
+    // `--no-signature` / `--signature-file` and config `format.signature`
+    // (Git `builtin/log.c:2410-2433`).
+    if !args.no_signature
+        && args.signature.is_none()
+        && args.signature_file.is_none()
+        && let Some(path) = read_format_config("format.signatureFile").await?
+    {
+        args.signature_file = Some(path);
+    }
     // `format.attach` supplies the boundary: a non-empty value (including the
     // literal `true`) is the boundary, an empty value disables multipart, and
     // the strict cascade makes local override global. CLI flags win.
@@ -3970,6 +4079,37 @@ mod tests {
             }
             .to_string(),
             "bad config value 'sometimes' for 'format.signOff' (expected a Git boolean)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_signature_file_rejects_fifo_without_blocking() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, time::Duration};
+
+        use super::{StableErrorCode, read_signature_file};
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let fifo = dir.path().join("sig.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("CString fifo path");
+        // SAFETY: `c_fifo` is a valid NUL-terminated path and `mkfifo` only creates the test FIFO.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo must succeed");
+
+        let fifo_str = fifo.to_string_lossy().into_owned();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_signature_file(&fifo_str));
+        });
+
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("read_signature_file must reject a FIFO immediately without blocking");
+        let err = result.expect_err("FIFO signature file must be rejected");
+        assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "expected 'not a regular file' error, got: {err}"
         );
     }
 }

@@ -99,6 +99,7 @@ pub mod push;
 pub mod read_tree;
 pub mod rebase;
 pub mod rebase_todo;
+pub mod receive_pack;
 pub mod reflog;
 pub mod remote;
 pub mod remove;

@@ -3717,3 +3717,151 @@ fn f553_lstrip_rstrip_i64_min_no_panic() {
         "refs/heads/dir/a|refs/heads/dir/a||\n"
     );
 }
+
+#[test]
+fn issue_553_if_validation_matrix() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["branch", "other"], p), "branch other");
+
+    let empty_repo = tempdir().unwrap();
+    init_repo_via_cli(empty_repo.path());
+
+    let assert_dup_then_rejected = |label: &str, args: &[&str], cwd: &Path| {
+        let out = run_libra_command(args, cwd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "{label}: expected exit 129, stderr={stderr}"
+        );
+        // AC4: No partial stdout on format error.
+        assert!(
+            out.stdout.is_empty(),
+            "{label}: expected 0-byte stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            stderr.contains("format: %(then) atom used more than once"),
+            "{label}: expected duplicate %(then) diagnostic, stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "{label}: expected LBR-CLI-002, stderr={stderr}"
+        );
+    };
+
+    // AC1: Duplicate `%(then)` rejected when refs exist.
+    assert_dup_then_rejected(
+        "AC1 with refs (false cond)",
+        &["for-each-ref", "--format=%(if) %(then) %(then) %(end)"],
+        p,
+    );
+    assert_dup_then_rejected(
+        "AC1 with refs (true cond)",
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(if)%(refname)%(then)a%(then)b%(end)",
+        ],
+        p,
+    );
+    assert_dup_then_rejected(
+        "AC1 with refs (then after else)",
+        &[
+            "for-each-ref",
+            "--format=%(if)%(refname)%(then)a%(else)%(then)b%(end)",
+        ],
+        p,
+    );
+
+    // AC2: Duplicate `%(then)` rejected when zero refs exist (unborn repo AND non-matching pattern).
+    assert_dup_then_rejected(
+        "AC2 zero refs (unborn)",
+        &["for-each-ref", "--format=%(if) %(then) %(then) %(end)"],
+        empty_repo.path(),
+    );
+    assert_dup_then_rejected(
+        "AC2 zero refs (non-matching pattern)",
+        &[
+            "for-each-ref",
+            "--format=%(if) %(then) %(then) %(end)",
+            "refs/heads/__no_such_ref__",
+        ],
+        p,
+    );
+
+    // AC3: Duplicate `%(then)` inside an unselected branch (both unselected else and unselected then) is rejected before any output.
+    assert_dup_then_rejected(
+        "AC3 unselected else-branch",
+        &[
+            "for-each-ref",
+            "--format=%(refname)%(if)%(refname)%(then)ok%(else)%(if) %(then) %(then) %(end)%(end)",
+        ],
+        p,
+    );
+    assert_dup_then_rejected(
+        "AC3 unselected then-branch",
+        &[
+            "for-each-ref",
+            "--format=%(refname)%(if) %(then)%(if) %(then) %(then) %(end)%(else)ok%(end)",
+        ],
+        p,
+    );
+
+    // AC5: `--json` preserves existing short-circuit contract (ignores `--format`).
+    let json_out = run_libra_command(
+        &[
+            "--json",
+            "for-each-ref",
+            "--format=%(if) %(then) %(then) %(end)",
+        ],
+        p,
+    );
+    assert_cli_success(&json_out, "AC5 --json ignores invalid conditional format");
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse --json output");
+    assert_eq!(json_val["ok"], true);
+    assert!(
+        json_val["data"].as_array().is_some_and(|a| a.len() >= 2),
+        "expected refs array in --json output: {json_val}"
+    );
+
+    // AC6: `--machine` preserves existing short-circuit contract (ignores `--format`).
+    let machine_out = run_libra_command(
+        &[
+            "--machine",
+            "for-each-ref",
+            "--format=%(if) %(then) %(then) %(end)",
+        ],
+        p,
+    );
+    assert_cli_success(
+        &machine_out,
+        "AC6 --machine ignores invalid conditional format",
+    );
+    let machine_stdout = String::from_utf8_lossy(&machine_out.stdout);
+    assert_eq!(
+        machine_stdout.lines().count(),
+        1,
+        "AC6 --machine must emit single-line JSON: {machine_stdout}"
+    );
+    let machine_val: serde_json::Value =
+        serde_json::from_str(machine_stdout.trim()).expect("parse --machine output");
+    assert_eq!(machine_val["ok"], true);
+
+    // AC7: `--quiet` preserves existing short-circuit contract (ignores `--format`).
+    let quiet_out = run_libra_command(
+        &[
+            "--quiet",
+            "for-each-ref",
+            "--format=%(if) %(then) %(then) %(end)",
+        ],
+        p,
+    );
+    assert_cli_success(&quiet_out, "AC7 --quiet ignores invalid conditional format");
+    assert!(
+        quiet_out.stdout.is_empty(),
+        "AC7 --quiet must emit empty stdout, got: {:?}",
+        String::from_utf8_lossy(&quiet_out.stdout)
+    );
+}

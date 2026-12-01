@@ -890,8 +890,7 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
     }
 
     if staged {
-        index
-            .save(&index_path)
+        crate::utils::index_tx::publish(&index, &index_path)
             .map_err(|_| CliError::from(RestoreError::ReadIndex))?;
     }
 
@@ -1506,9 +1505,7 @@ fn restore_index_tracked(
         }
     }
 
-    index
-        .save(&idx_file)
-        .map_err(|_| RestoreError::WriteWorktree)?;
+    crate::utils::index_tx::publish(&index, &idx_file).map_err(|_| RestoreError::WriteWorktree)?;
 
     Ok((restored, deleted))
 }
@@ -2835,8 +2832,7 @@ pub fn restore_index(filter: &[PathBuf], target_blobs: &[(PathBuf, ObjectHash)])
             index.remove(path_str, 0);
         }
     }
-    index
-        .save(&idx_file)
+    crate::utils::index_tx::publish(&index, &idx_file)
         .map_err(|e| io::Error::other(e.to_string()))?;
     Ok(())
 }

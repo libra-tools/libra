@@ -4545,13 +4545,6 @@ impl Drop for PackPinGuard {
     }
 }
 
-/// Serialize installers of the same content-addressed pack across processes.
-/// The lock file is persistent, but the OS lock is released on process death.
-#[derive(Debug)]
-struct PackInstallLock {
-    _file: fs::File,
-}
-
 /// An early caller error may discard the result before FETCH_HEAD is written.
 /// In that case the pin remains as a safe recovery marker; only explicit
 /// `release_pack_pin` removes a sentinel after the roots are durable.
@@ -4573,93 +4566,33 @@ enum PackKeepHold {
     },
 }
 
-impl PackInstallLock {
-    async fn acquire(path: &Path, timeout: Duration) -> Result<Self, FetchError> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match try_lock_pack_install(path) {
-                Ok(Some(file)) => return Ok(Self { _file: file }),
-                Ok(None) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+use crate::utils::pack_install_lock::PackInstallLock;
+#[cfg(all(test, unix))]
+use crate::utils::pack_install_lock::try_lock_pack_install;
+
+async fn acquire_fetch_pack_install_lock(
+    path: &Path,
+    timeout: Duration,
+) -> Result<PackInstallLock, FetchError> {
+    PackInstallLock::acquire(path, timeout)
+        .await
+        .map_err(|source| {
+            if source.kind() == io::ErrorKind::TimedOut {
+                FetchError::LocalState {
+                    message: format!(
+                        "timed out waiting for another fetch to install pack '{}'; retry after it finishes",
+                        path.display()
+                    ),
                 }
-                Ok(None) => {
-                    return Err(FetchError::LocalState {
-                        message: format!(
-                            "timed out waiting for another fetch to install pack '{}'; retry after it finishes",
-                            path.display()
-                        ),
-                    });
-                }
-                Err(source) => {
-                    return Err(FetchError::LocalState {
-                        message: format!(
-                            "failed to lock pack installation '{}': {source}",
-                            path.display()
-                        ),
-                    });
+            } else {
+                FetchError::LocalState {
+                    message: format!(
+                        "failed to lock pack installation '{}': {source}",
+                        path.display()
+                    ),
                 }
             }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn try_lock_pack_install(path: &Path) -> io::Result<Option<fs::File>> {
-    use std::os::fd::AsRawFd;
-
-    // Rust requires write access when creating a file. A later user in a
-    // shared repository may only have read access to the persistent lock file,
-    // which is sufficient for flock, so open existing files read-only.
-    let file = match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => fs::File::open(path)?,
-        Err(source) => return Err(source),
-    };
-    // SAFETY: flock operates on the owned descriptor, which outlives the lock.
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result == 0 {
-        return Ok(Some(file));
-    }
-    let source = io::Error::last_os_error();
-    match source.raw_os_error() {
-        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Ok(None),
-        _ => Err(source),
-    }
-}
-
-#[cfg(windows)]
-fn try_lock_pack_install(path: &Path) -> io::Result<Option<fs::File>> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    let open = match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode(0)
-        .open(path)
-    {
-        Ok(file) => Ok(file),
-        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-            fs::OpenOptions::new().read(true).share_mode(0).open(path)
-        }
-        Err(source) => Err(source),
-    };
-    match open {
-        Ok(file) => Ok(Some(file)),
-        Err(source) if matches!(source.raw_os_error(), Some(32 | 33)) => Ok(None),
-        Err(source) => Err(source),
-    }
-}
-
-#[cfg(all(not(unix), not(windows)))]
-fn try_lock_pack_install(_path: &Path) -> io::Result<Option<fs::File>> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "cross-process pack installation locking is unsupported on this platform",
-    ))
+        })
 }
 
 fn files_are_identical(left: &Path, right: &Path) -> io::Result<bool> {
@@ -5009,13 +4942,14 @@ async fn write_pack_and_index_from_file(
         PackKeepHold::Shared { lease, sentinel }
     } else {
         PackKeepHold::Fresh {
-            lock: PackInstallLock::acquire(&keep_lock_path, Duration::from_secs(300)).await?,
+            lock: acquire_fetch_pack_install_lock(&keep_lock_path, Duration::from_secs(300))
+                .await?,
             keep_path: keep_file.clone(),
         }
     };
     let install_lock_path = pack_dir.join(format!("pack-{checksum}.install.lock"));
     let install_lock =
-        PackInstallLock::acquire(&install_lock_path, Duration::from_secs(30)).await?;
+        acquire_fetch_pack_install_lock(&install_lock_path, Duration::from_secs(30)).await?;
     let index_file = pack_file.with_extension("idx");
     if index_file.exists() && !pack_file.exists() {
         return Err(FetchError::LocalState {

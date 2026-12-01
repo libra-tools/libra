@@ -45,6 +45,8 @@ Batch 模式逐行读取 stdin，并在读取下一行之前先输出当前行�
 | `-z` | | 在 batch 模式（`--batch`、`--batch-check`、`--batch-command`）中按 NUL 分隔读取 stdin 输入；除非同时给出 `-Z`，否则输出仍以换行分隔。需配合 batch 模式（否则报 `'-z' requires a batch mode`，退出 129）。 |
 | `-Z` | | 在 batch 模式（`--batch`、`--batch-check`、`--batch-command`）中对输入与输出都使用 NUL 分隔（包括 `--batch` / `contents` 原始对象内容之后）。同时给出时覆盖 `-z`。需配合 batch 模式（否则报 `'-Z' requires a batch mode`，退出 129）。 |
 | `--batch-all-objects` | | 配合 `--batch`/`--batch-check`，对存储中每个对象（loose + packed）按 id 排序处理，替代从 stdin 读取。需配合 batch 模式（否则报 `'--batch-all-objects' requires a batch mode`，退出 129）；与 `--batch-command` 同用当前显式不支持（`LBR-UNSUPPORTED-001`，退出 128）。 |
+| `--follow-symlinks` | | 在 batch 模式（`--batch`、`--batch-check`、`--batch-command`）中只读对象树跟随 `<tree-ish>:<path>` 内的符号链接（最多 40 次，不访问工作区文件系统）；index 形式（`:<path>`）不跟随。四种特殊输出不受格式串影响：`dangling <len>`、`loop <len>`、`notdir <len>`（附输入名）与 `symlink <len>`（附越界路径），以换行或 `-Z` 下的 NUL 分隔。覆盖先前的 `--no-follow-symlinks`。需配合 batch 模式（否则报 `'--follow-symlinks' requires a batch mode`，退出 129）。 |
+| `--no-follow-symlinks` | | 在 batch 模式中不跟随符号链接（覆盖先前的 `--follow-symlinks`）；单独用于非 batch 模式时作为无操作接受。 |
 | `--ai <ID>` | | 按 ID 美化打印 AI 对象。接受 `TYPE:ID` 以消除歧义。 |
 | `--ai-type <ID>` | | 打印给定 ID 的 AI 对象类型。 |
 | `--ai-list <TYPE>` | | 列出给定类型的所有 AI 对象（例如 `intent`、`patchset`、`event`）。 |

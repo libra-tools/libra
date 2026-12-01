@@ -21,6 +21,7 @@ pub mod atomic_write;
 pub mod convert;
 pub mod git_color;
 pub mod index_tx;
+pub(crate) mod pack_install_lock;
 pub mod test;
 pub(crate) mod versioncmp;
 

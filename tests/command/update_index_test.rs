@@ -168,20 +168,6 @@ fn untracked_path_without_add_is_a_usage_error() {
 }
 
 #[test]
-fn invalid_cacheinfo_mode_is_an_error() {
-    let repo = init_repo();
-    // 100600 is not a recognized mode.
-    let spec = format!("100600,{},f.txt", "0".repeat(40));
-    let upd = run_libra_command(&["update-index", "--cacheinfo", &spec], repo.path());
-    assert_eq!(upd.status.code(), Some(128));
-    assert!(
-        String::from_utf8_lossy(&upd.stderr).contains("mode"),
-        "error mentions the mode: {}",
-        String::from_utf8_lossy(&upd.stderr)
-    );
-}
-
-#[test]
 fn cacheinfo_rejects_path_traversal() {
     let repo = init_repo();
     let spec = format!("100644,{},../escape.txt", "0".repeat(40));
@@ -2221,32 +2207,6 @@ ux_refusal_gates!(
     "git update-index: --cacheinfo cannot add dir/",
     "invalid path 'dir/' (empty, absolute, drive-letter or '..' components are not allowed)"
 );
-ux_refusal_gates!(
-    H,
-    [
-        ux01_mode_outside_whitelist__msg,
-        ux01_mode_outside_whitelist__code,
-        ux01_mode_outside_whitelist__exit,
-        ux01_mode_outside_whitelist__stdout,
-        ux01_mode_outside_whitelist__index,
-        ux01_mode_outside_whitelist__hint,
-        ux01_mode_outside_whitelist__json,
-        ux01_mode_outside_whitelist__machine_lines,
-        ux01_mode_outside_whitelist__machine_json
-    ],
-    code = "LBR-CLI-002",
-    cat = "cli",
-    |fx| vec![
-        "update-index".into(),
-        "--add".into(),
-        "--cacheinfo".into(),
-        "100600".into(),
-        fx.oid.clone(),
-        "m6".into()
-    ],
-    "git update-index: --cacheinfo cannot add m6",
-    "unsupported mode 100600 (expected 100644, 100755, 120000 or 160000)"
-);
 
 // 10 success gates
 #[test]
@@ -2489,6 +2449,333 @@ fn ux01_no_add_still_accepted() {
     );
     let ls = run_libra_command(&["ls-files", "-s", "--", "fresh"], fx.repo.path());
     assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tfresh", fx.oid));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #540 UX-06: `--cacheinfo` mode normalization (ADR-UX-03)
+// (2 H-type refusals = 18 gates + 11 success gates = 29 gates)
+// ---------------------------------------------------------------------------
+
+ux_refusal_gates!(
+    H,
+    [
+        ux06_dir_mode__msg,
+        ux06_dir_mode__code,
+        ux06_dir_mode__exit,
+        ux06_dir_mode__stdout,
+        ux06_dir_mode__index,
+        ux06_dir_mode__hint,
+        ux06_dir_mode__json,
+        ux06_dir_mode__machine_lines,
+        ux06_dir_mode__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        "040000".into(),
+        fx.oid.clone(),
+        "d4".into()
+    ],
+    "git update-index: --cacheinfo cannot add d4",
+    "unsupported mode 40000 (directory entries cannot be registered)"
+);
+ux_refusal_gates!(
+    H,
+    [
+        ux06_dir_mode_comma__msg,
+        ux06_dir_mode_comma__code,
+        ux06_dir_mode_comma__exit,
+        ux06_dir_mode_comma__stdout,
+        ux06_dir_mode_comma__index,
+        ux06_dir_mode_comma__hint,
+        ux06_dir_mode_comma__json,
+        ux06_dir_mode_comma__machine_lines,
+        ux06_dir_mode_comma__machine_json
+    ],
+    code = "LBR-CLI-002",
+    cat = "cli",
+    |fx| vec![
+        "update-index".into(),
+        "--add".into(),
+        "--cacheinfo".into(),
+        format!("40755,{},d5", fx.oid)
+    ],
+    "git update-index: --cacheinfo cannot add d5",
+    "unsupported mode 40755 (directory entries cannot be registered)"
+);
+
+#[test]
+fn ux06_mode_0644() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &["update-index", "--cacheinfo", "0644", &fx.oid, "file"],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "file"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tfile", fx.oid));
+}
+
+#[test]
+fn ux06_mode_644() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "644",
+            &fx.oid,
+            "m644",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "m644"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tm644", fx.oid));
+}
+
+#[test]
+fn ux06_mode_0() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &["update-index", "--add", "--cacheinfo", "0", &fx.oid, "m0"],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "m0"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tm0", fx.oid));
+}
+
+#[test]
+fn ux06_mode_777() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "777",
+            &fx.oid,
+            "m777",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "m777"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100755 {} 0\tm777", fx.oid));
+}
+
+#[test]
+fn ux06_mode_100600() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100600",
+            &fx.oid,
+            "m600",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "m600"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tm600", fx.oid));
+}
+
+#[test]
+fn ux06_mode_10644() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "10644",
+            &fx.oid,
+            "mfifo",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "mfifo"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tmfifo", fx.oid));
+}
+
+#[test]
+fn ux06_mode_170000() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "170000",
+            &fx.oid,
+            "m17",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "m17"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tm17", fx.oid));
+}
+
+#[test]
+fn ux06_mode_120755() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "120755",
+            &fx.oid,
+            "mlink",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "mlink"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("120000 {} 0\tmlink", fx.oid));
+}
+
+#[test]
+fn ux06_mode_160644() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160644",
+            &fx.oid,
+            "mgit",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "mgit"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("160000 {} 0\tmgit", fx.oid));
+}
+
+#[test]
+fn ux06_comma_mode_644() {
+    let fx = ux_fixture_base();
+    let spec = format!("644,{},n644", fx.oid);
+    let out = run_libra_command(
+        &["update-index", "--add", "--cacheinfo", &spec],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "n644"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tn644", fx.oid));
+}
+
+#[test]
+fn ux06_comma_mode_100600() {
+    let fx = ux_fixture_base();
+    let spec = format!("100600,{},n600", fx.oid);
+    let out = run_libra_command(
+        &["update-index", "--add", "--cacheinfo", &spec],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "n600"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tn600", fx.oid));
+}
+
+/// I1041-08: `src/command/update_index.rs` routes production index publishing
+/// through `index_tx::publish` (updating the per-index epoch file).
+#[test]
+fn update_index_routes_index_publish() {
+    let fx = ux_fixture_base();
+    let index_path = fx.repo.path().join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+    let before = read_epoch();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &fx.oid,
+            "routed.txt",
+        ],
+        fx.repo.path(),
+    );
+    super::assert_cli_success(&out, "update-index --add --cacheinfo");
+    let after = read_epoch();
+    assert!(
+        after > before,
+        "update-index must publish through index_tx::publish (epoch before={before}, after={after})"
+    );
 }
 
 // ---------------------------------------------------------------------------

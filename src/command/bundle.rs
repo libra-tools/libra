@@ -16,15 +16,17 @@
 //! (incremental) bundle creation and rev-range arguments remain deferred.
 
 use std::{
+    cmp::Ordering,
     collections::HashSet,
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use clap::{Parser, Subcommand};
 use git_internal::{
-    hash::ObjectHash,
+    hash::{HashKind, ObjectHash},
     internal::{
         metadata::{EntryMeta, MetaAttached},
         object::{
@@ -52,7 +54,7 @@ use crate::{
 };
 
 const BUNDLE_SIGNATURE_V2: &str = "# v2 git bundle";
-const MAX_BUNDLE_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_BUNDLE_BYTES: u64 = 1 << 30;
 
 pub const BUNDLE_EXAMPLES: &str = "\
 EXAMPLES:
@@ -127,7 +129,7 @@ pub async fn execute_safe(args: BundleArgs, _output: &OutputConfig) -> CliResult
         } => create(&file, &revs, all, branches, tags).await,
         BundleSubcommand::Verify { file } => verify(&file),
         BundleSubcommand::ListHeads { file } => list_heads(&file),
-        BundleSubcommand::Unbundle { file } => unbundle(&file),
+        BundleSubcommand::Unbundle { file } => unbundle(&file).await,
     }
 }
 
@@ -625,100 +627,660 @@ fn list_heads(file: &Path) -> CliResult<()> {
     Ok(())
 }
 
-fn unbundle(file: &Path) -> CliResult<()> {
-    let bytes = read_bundle_bounded(file, 128)?;
-    let header = parse_header(&bytes, 128)?;
-    verify_prerequisites(&header, 128)?;
-    let pack = &bytes[header.pack_offset..];
-    let checksum = validate_bundle_pack(pack, 128)?;
+/// Result metadata returned by [`install_bundle_pack`] for callers such as
+/// `bundle unbundle` and `--bundle-uri` (`CLN-10` / `CLN-05`).
+#[derive(Debug, Clone)]
+pub(crate) struct BundleInstallResult {
+    #[allow(dead_code)]
+    pub checksum: ObjectHash,
+    #[allow(dead_code)]
+    pub existed_before: bool,
+}
+
+#[cfg(debug_assertions)]
+fn bundle_install_test_enabled() -> bool {
+    std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
+}
+
+#[cfg(debug_assertions)]
+fn check_bundle_install_failpoint(stage: &str, exit_code: i32) -> CliResult<()> {
+    if bundle_install_test_enabled()
+        && std::env::var("LIBRA_TEST_BUNDLE_INSTALL_FAILPOINT")
+            .ok()
+            .as_deref()
+            == Some(stage)
+    {
+        return Err(CliError::fatal(format!(
+            "bundle install aborted by LIBRA_TEST_BUNDLE_INSTALL_FAILPOINT={stage} failpoint"
+        ))
+        .with_exit_code(exit_code)
+        .with_stable_code(StableErrorCode::IoWriteFailed));
+    }
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+fn check_bundle_install_failpoint(_stage: &str, _exit_code: i32) -> CliResult<()> {
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+async fn maybe_pause_after_pack_rename() {
+    if !bundle_install_test_enabled() {
+        return;
+    }
+    let Some(pause_path) = std::env::var_os("LIBRA_TEST_BUNDLE_INSTALL_PAUSE_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    else {
+        return;
+    };
+    let reached_path = PathBuf::from(format!("{}.reached", pause_path.display()));
+    let _ = fs::write(&reached_path, b"reached");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !pause_path.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(not(debug_assertions))]
+async fn maybe_pause_after_pack_rename() {}
+
+#[cfg(debug_assertions)]
+fn maybe_write_lock_wait_marker() {
+    if !bundle_install_test_enabled() {
+        return;
+    }
+    if let Some(marker_path) = std::env::var_os("LIBRA_TEST_BUNDLE_INSTALL_LOCK_WAIT_MARKER")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        let _ = fs::write(&marker_path, b"waiting");
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn maybe_write_lock_wait_marker() {}
+
+const IDX_V2_MAGIC: [u8; 4] = [0xff, b't', b'O', b'c'];
+const IDX_FANOUT_BYTES: u64 = 256 * 4;
+
+/// Bounded O(1)-RAM on-disk pack index lookup directly on a pinned `File`
+/// handle (supports both Git pack index v2 for SHA-1/SHA-256/BLAKE3 and v1 for
+/// SHA-1).
+///
+/// Uses only a fixed `[u8; 32]` stack buffer and O(log N) seeks — never loads
+/// the index file into memory.
+fn staged_index_contains_oid(
+    idx_file: &mut fs::File,
+    oid: &ObjectHash,
+    hash_kind: HashKind,
+) -> Result<bool, String> {
+    if oid.kind() != hash_kind {
+        return Err(format!(
+            "object id kind {} does not match repository hash kind {}",
+            oid.kind().as_str(),
+            hash_kind.as_str()
+        ));
+    }
+    let hash_len = hash_kind.size();
+    if hash_len > 32 {
+        return Err(format!("unsupported hash length {hash_len}"));
+    }
+
+    let file_len = idx_file
+        .metadata()
+        .map_err(|error| format!("failed to stat staged bundle index: {error}"))?
+        .len();
+    if file_len < IDX_FANOUT_BYTES + (hash_len as u64) * 2 {
+        return Err("staged bundle index is too short".to_string());
+    }
+
+    let mut header = [0u8; 8];
+    idx_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| format!("failed to seek staged bundle index header: {error}"))?;
+    idx_file
+        .read_exact(&mut header)
+        .map_err(|error| format!("failed to read staged bundle index header: {error}"))?;
+
+    let (is_v2, fanout_offset, entries_offset, entry_stride, oid_in_entry_offset) =
+        if header[0..4] == IDX_V2_MAGIC {
+            let version = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+            if version != 2 {
+                return Err(format!("unsupported staged bundle index version {version}"));
+            }
+            (true, 8u64, 8u64 + IDX_FANOUT_BYTES, hash_len as u64, 0u64)
+        } else {
+            if hash_kind != HashKind::Sha1 {
+                return Err("pack index v1 only supports sha1 repositories".to_string());
+            }
+            (false, 0u64, IDX_FANOUT_BYTES, 4u64 + hash_len as u64, 4u64)
+        };
+
+    let mut total_buf = [0u8; 4];
+    idx_file
+        .seek(SeekFrom::Start(fanout_offset + 255 * 4))
+        .map_err(|error| format!("failed to seek staged bundle index fanout tail: {error}"))?;
+    idx_file
+        .read_exact(&mut total_buf)
+        .map_err(|error| format!("failed to read staged bundle index object count: {error}"))?;
+    let total_objects = u32::from_be_bytes(total_buf);
+
+    let min_expected_len = if is_v2 {
+        // v2 minimum: 8-byte header + 1024-byte fanout + N*(hash + crc32 + off32) + pack_hash + min_idx_hash(20)
+        entries_offset
+            .checked_add(
+                (total_objects as u64)
+                    .checked_mul(hash_len as u64 + 8)
+                    .ok_or_else(|| "staged bundle index size overflow".to_string())?,
+            )
+            .and_then(|v| v.checked_add(hash_len as u64 + 20))
+            .ok_or_else(|| "staged bundle index size overflow".to_string())?
+    } else {
+        // v1 exact: 1024-byte fanout + N*(4 + 20) + 2*20
+        entries_offset
+            .checked_add(
+                (total_objects as u64)
+                    .checked_mul(entry_stride)
+                    .ok_or_else(|| "staged bundle index size overflow".to_string())?,
+            )
+            .and_then(|v| v.checked_add((hash_len as u64) * 2))
+            .ok_or_else(|| "staged bundle index size overflow".to_string())?
+    };
+    if (is_v2 && file_len < min_expected_len) || (!is_v2 && file_len != min_expected_len) {
+        return Err(format!(
+            "staged bundle index length {file_len} does not match fanout object count {total_objects}"
+        ));
+    }
+    if total_objects == 0 {
+        return Ok(false);
+    }
+
+    let target = oid.as_ref();
+    let first_byte = target[0] as u64;
+    let (mut left, mut right) = if first_byte == 0 {
+        let mut hi_buf = [0u8; 4];
+        idx_file
+            .seek(SeekFrom::Start(fanout_offset))
+            .map_err(|error| format!("failed to seek staged bundle index fanout[0]: {error}"))?;
+        idx_file
+            .read_exact(&mut hi_buf)
+            .map_err(|error| format!("failed to read staged bundle index fanout[0]: {error}"))?;
+        (0u32, u32::from_be_bytes(hi_buf))
+    } else {
+        let mut range_buf = [0u8; 8];
+        idx_file
+            .seek(SeekFrom::Start(fanout_offset + (first_byte - 1) * 4))
+            .map_err(|error| format!("failed to seek staged bundle index fanout range: {error}"))?;
+        idx_file
+            .read_exact(&mut range_buf)
+            .map_err(|error| format!("failed to read staged bundle index fanout range: {error}"))?;
+        (
+            u32::from_be_bytes([range_buf[0], range_buf[1], range_buf[2], range_buf[3]]),
+            u32::from_be_bytes([range_buf[4], range_buf[5], range_buf[6], range_buf[7]]),
+        )
+    };
+
+    if left > right || right > total_objects {
+        return Err("staged bundle index fanout table is not monotonic".to_string());
+    }
+
+    let mut candidate = [0u8; 32];
+    while left < right {
+        let mid = left + (right - left) / 2;
+        let pos = entries_offset
+            .checked_add(
+                (mid as u64)
+                    .checked_mul(entry_stride)
+                    .ok_or_else(|| "staged bundle index entry offset overflow".to_string())?,
+            )
+            .and_then(|base| base.checked_add(oid_in_entry_offset))
+            .ok_or_else(|| "staged bundle index entry offset overflow".to_string())?;
+        idx_file
+            .seek(SeekFrom::Start(pos))
+            .map_err(|error| format!("failed to seek staged bundle index entry: {error}"))?;
+        idx_file
+            .read_exact(&mut candidate[..hash_len])
+            .map_err(|error| format!("failed to read staged bundle index entry: {error}"))?;
+        match candidate[..hash_len].cmp(target) {
+            Ordering::Equal => return Ok(true),
+            Ordering::Less => left = mid + 1,
+            Ordering::Greater => right = mid,
+        }
+    }
+
+    Ok(false)
+}
+
+fn verify_bundle_heads(
+    header: &BundleHeader,
+    mut staged_index: Option<&mut fs::File>,
+    exit_code: i32,
+) -> CliResult<()> {
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let storage = util::objects_storage()?;
+    for (oid_str, name) in &header.heads {
+        let oid = crate::internal::object_format::parse_hex_for_kind(hash_kind, oid_str).map_err(
+            |error| {
+                CliError::fatal(format!(
+                    "bundle head '{name}' has invalid object id: {error}"
+                ))
+                .with_exit_code(exit_code)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            },
+        )?;
+        if let Some(idx_file) = staged_index.as_deref_mut() {
+            let found = staged_index_contains_oid(idx_file, &oid, hash_kind).map_err(|error| {
+                CliError::fatal(format!("failed to parse staged bundle index: {error}"))
+                    .with_exit_code(exit_code)
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            if found {
+                continue;
+            }
+        }
+        storage.get_object_type(&oid).map_err(|error| {
+            CliError::fatal(format!(
+                "unbundled head '{name}' points to unavailable object {oid}: {error}"
+            ))
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+    }
+    Ok(())
+}
+
+fn sync_staged_handle(file: &fs::File, path: &Path, label: &str, exit_code: i32) -> CliResult<()> {
+    file.sync_all().map_err(|error| {
+        CliError::fatal(format!(
+            "failed to sync staged bundle {label} '{}': {error}",
+            path.display()
+        ))
+        .with_exit_code(exit_code)
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })
+}
+
+fn sync_pack_dir(pack_dir: &Path, exit_code: i32) -> CliResult<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(pack_dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "failed to sync bundle pack directory '{}': {error}",
+                    pack_dir.display()
+                ))
+                .with_exit_code(exit_code)
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pack_dir, exit_code);
+    }
+    Ok(())
+}
+
+fn create_staged_bundle_temp(
+    pack_dir: &Path,
+    checksum: &ObjectHash,
+    suffix: &str,
+    label: &str,
+    exit_code: i32,
+) -> CliResult<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(&format!(".bundle-{checksum}."))
+        .suffix(suffix)
+        .tempfile_in(pack_dir)
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to create staged bundle {label} in '{}': {error}",
+                pack_dir.display()
+            ))
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })
+}
+
+fn cleanup_stale_bundle_staging(pack_dir: &Path, checksum: &ObjectHash) {
+    let prefix = format!(".bundle-{checksum}.");
+    let Ok(entries) = fs::read_dir(pack_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(&prefix) && name_str.ends_with(".tmp") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<Option<fs::File>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(file) => {
+                if file.metadata()?.file_type().is_file() {
+                    Ok(Some(file))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !fs::symlink_metadata(path)?.file_type().is_file() {
+            return Ok(None);
+        }
+        let file = fs::File::open(path)?;
+        if file.metadata()?.file_type().is_file() {
+            Ok(Some(file))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn apply_shared_perm_to_staged_bundle_pack(
+    pack_dir: &Path,
+    final_pack: &Path,
+    staged_pack: &fs::File,
+    staged_index: &fs::File,
+    exit_code: i32,
+) -> CliResult<()> {
+    if let Some(shared) = crate::utils::shared_perm::get_shared_mode_for_path(pack_dir)
+        .map_err(|error| read_err(error, exit_code))?
+    {
+        crate::utils::shared_perm::adjust_shared_perm_for_staged_pack(
+            pack_dir,
+            final_pack,
+            staged_pack,
+            staged_index,
+            &shared,
+        )
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to apply shared permissions to bundle pack '{}': {error}",
+                final_pack.display()
+            ))
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    }
+    Ok(())
+}
+
+/// Atomically install a validated bundle's pack and index into the repository's
+/// `objects/pack/` directory while holding the shared cross-process
+/// `pack-<checksum>.install.lock` (`CLN-10`).
+///
+/// Order under the lock:
+/// 1. Clean stale staging files belonging to this checksum (`.bundle-<checksum>.*.tmp`).
+/// 2. Inspect existing `pack-<checksum>.{pack,idx}` state:
+///    - Both present & matching: verify heads and leave existing files untouched.
+///    - Pack present without idx & matching bytes: interrupted-install recovery
+///      (rebuild idx into exclusive temp handle, verify heads on handle, apply
+///      shared perms on handles, publish idx).
+///    - Pack present without idx & non-matching bytes (or orphan idx): refuse with
+///      `RepoCorrupt` without modifying existing files.
+///    - Neither present: write exclusive temp pack -> build temp idx via pinned
+///      handles -> verify all heads via O(1)-RAM index lookup on handle -> apply
+///      shared perms on handles -> sync handles -> persist pack -> persist idx;
+///      on any failure remove all newly created temp/published files.
+pub(crate) async fn install_bundle_pack(
+    header: &BundleHeader,
+    pack: &[u8],
+    exit_code: i32,
+) -> CliResult<BundleInstallResult> {
+    verify_prerequisites(header, exit_code)?;
+    let checksum = validate_bundle_pack(pack, exit_code)?;
 
     let pack_dir = path::try_objects()
         .map_err(|error| {
             CliError::fatal(format!(
                 "failed to locate object store for unbundle: {error}"
             ))
-            .with_exit_code(128)
+            .with_exit_code(exit_code)
             .with_stable_code(StableErrorCode::IoReadFailed)
         })?
         .join("pack");
-    fs::create_dir_all(&pack_dir).map_err(write_err)?;
+    fs::create_dir_all(&pack_dir).map_err(|error| {
+        CliError::fatal(format!(
+            "failed to create pack directory '{}': {error}",
+            pack_dir.display()
+        ))
+        .with_exit_code(exit_code)
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    let lock_path = pack_dir.join(format!("pack-{checksum}.install.lock"));
+    let _install_lock = crate::utils::pack_install_lock::PackInstallLock::acquire_with_on_wait(
+        &lock_path,
+        Duration::from_secs(30),
+        maybe_write_lock_wait_marker,
+    )
+    .await
+    .map_err(|error| {
+        CliError::fatal(format!(
+            "failed to acquire bundle pack installation lock '{}': {error}",
+            lock_path.display()
+        ))
+        .with_exit_code(exit_code)
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    // Reclaim any staging remnants from an earlier interrupted install of this
+    // same checksum; never touch staging files for other checksums.
+    cleanup_stale_bundle_staging(&pack_dir, &checksum);
+
     let final_pack = pack_dir.join(format!("pack-{checksum}.pack"));
     let final_index = pack_dir.join(format!("pack-{checksum}.idx"));
-    if final_pack.exists() || final_index.exists() {
-        if !(final_pack.is_file() && final_index.is_file()) {
+    let pack_meta = fs::symlink_metadata(&final_pack).ok();
+    let index_meta = fs::symlink_metadata(&final_index).ok();
+    let pack_exists = pack_meta.is_some();
+    let index_exists = index_meta.is_some();
+
+    if pack_exists && index_exists {
+        let (Some(mut final_pack_file), Some(mut final_index_file)) = (
+            open_regular_file_nofollow(&final_pack).map_err(|error| read_err(error, exit_code))?,
+            open_regular_file_nofollow(&final_index).map_err(|error| read_err(error, exit_code))?,
+        ) else {
             return Err(CliError::fatal(format!(
                 "unbundle destination for pack {checksum} is incomplete; run 'libra fsck' before retrying"
             ))
-            .with_exit_code(128)
+            .with_exit_code(exit_code)
             .with_stable_code(StableErrorCode::RepoCorrupt));
-        }
-        if !file_matches_bytes(&final_pack, pack).map_err(|error| read_err(error, 128))? {
+        };
+        if !file_handle_matches_bytes(&mut final_pack_file, pack)
+            .map_err(|error| read_err(error, exit_code))?
+        {
             return Err(CliError::fatal(format!(
                 "installed pack {checksum} does not match the validated bundle payload"
             ))
-            .with_exit_code(128)
+            .with_exit_code(exit_code)
             .with_stable_code(StableErrorCode::RepoCorrupt));
         }
-        let temp_index = pack_dir.join(format!(".bundle-{}.idx", uuid::Uuid::new_v4()));
-        let index_result = build_bundle_index(&final_pack, &temp_index);
-        if let Err(error) = index_result {
-            let _ = fs::remove_file(&temp_index);
-            return Err(error);
-        }
-        let index_matches =
-            files_equal(&temp_index, &final_index).map_err(|error| read_err(error, 128));
-        let _ = fs::remove_file(&temp_index);
-        if !index_matches? {
+        let mut staged_index =
+            create_staged_bundle_temp(&pack_dir, &checksum, ".idx.tmp", "index", exit_code)?;
+        build_bundle_index_to_file(&final_pack_file, staged_index.as_file_mut(), &pack_dir)?;
+        let index_matches = file_handles_equal(staged_index.as_file_mut(), &mut final_index_file)
+            .map_err(|error| read_err(error, exit_code))?;
+        drop(staged_index);
+        if !index_matches {
             return Err(CliError::fatal(format!(
                 "installed index for pack {checksum} is corrupt; run 'libra fsck' before retrying"
             ))
-            .with_exit_code(128)
+            .with_exit_code(exit_code)
             .with_stable_code(StableErrorCode::RepoCorrupt));
         }
-    } else {
-        let nonce = uuid::Uuid::new_v4();
-        let temp_pack = pack_dir.join(format!(".bundle-{nonce}.pack"));
-        let temp_index = pack_dir.join(format!(".bundle-{nonce}.idx"));
-        let install_result = (|| -> CliResult<()> {
-            let mut output = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_pack)
-                .map_err(write_err)?;
-            output.write_all(pack).map_err(write_err)?;
-            output.sync_all().map_err(write_err)?;
-            build_bundle_index(&temp_pack, &temp_index)?;
-            fs::rename(&temp_pack, &final_pack).map_err(write_err)?;
-            if let Err(error) = fs::rename(&temp_index, &final_index) {
-                let _ = fs::remove_file(&final_pack);
-                return Err(write_err(error));
-            }
-            Ok(())
-        })();
-        if let Err(error) = install_result {
-            let _ = fs::remove_file(&temp_pack);
-            let _ = fs::remove_file(&temp_index);
-            return Err(error);
-        }
+        verify_bundle_heads(header, None, exit_code)?;
+        return Ok(BundleInstallResult {
+            checksum,
+            existed_before: true,
+        });
     }
 
-    let storage = util::objects_storage()?;
-    for (oid, name) in &header.heads {
-        let oid = crate::internal::object_format::parse_repo_oid(oid).map_err(|error| {
-            CliError::fatal(format!(
-                "bundle head '{name}' has invalid object id: {error}"
+    if pack_exists && !index_exists {
+        let Some(mut final_pack_file) =
+            open_regular_file_nofollow(&final_pack).map_err(|error| read_err(error, exit_code))?
+        else {
+            return Err(CliError::fatal(format!(
+                "unbundle destination for pack {checksum} is incomplete; run 'libra fsck' before retrying"
             ))
-            .with_exit_code(128)
-            .with_stable_code(StableErrorCode::RepoCorrupt)
-        })?;
-        storage.get_object_type(&oid).map_err(|error| {
-            CliError::fatal(format!(
-                "unbundled head '{name}' points to unavailable object {oid}: {error}"
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        };
+        if !file_handle_matches_bytes(&mut final_pack_file, pack)
+            .map_err(|error| read_err(error, exit_code))?
+        {
+            return Err(CliError::fatal(format!(
+                "unbundle destination for pack {checksum} is incomplete; run 'libra fsck' before retrying"
             ))
-            .with_exit_code(128)
-            .with_stable_code(StableErrorCode::RepoCorrupt)
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
+        // Interrupted install recovery: identical pack bytes exist without an
+        // index, so rebuild into an exclusive temp handle, verify heads on the
+        // handle, sync, and publish the index under the install lock.
+        let mut staged_index =
+            create_staged_bundle_temp(&pack_dir, &checksum, ".idx.tmp", "index", exit_code)?;
+        build_bundle_index_to_file(&final_pack_file, staged_index.as_file_mut(), &pack_dir)?;
+        verify_bundle_heads(header, Some(staged_index.as_file_mut()), exit_code)?;
+        apply_shared_perm_to_staged_bundle_pack(
+            &pack_dir,
+            &final_pack,
+            &final_pack_file,
+            staged_index.as_file(),
+            exit_code,
+        )?;
+        #[cfg(unix)]
+        sync_staged_handle(&final_pack_file, &final_pack, "pack", exit_code)?;
+        sync_staged_handle(
+            staged_index.as_file(),
+            staged_index.path(),
+            "index",
+            exit_code,
+        )?;
+        staged_index.persist(&final_index).map_err(|error| {
+            CliError::fatal(format!(
+                "failed to publish bundle index '{}': {}",
+                final_index.display(),
+                error.error
+            ))
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
         })?;
+        sync_pack_dir(&pack_dir, exit_code)?;
+        return Ok(BundleInstallResult {
+            checksum,
+            existed_before: false,
+        });
     }
+
+    if !pack_exists && index_exists {
+        return Err(CliError::fatal(format!(
+            "unbundle destination for pack {checksum} is incomplete; run 'libra fsck' before retrying"
+        ))
+        .with_exit_code(exit_code)
+        .with_stable_code(StableErrorCode::RepoCorrupt));
+    }
+
+    // Fresh install: stage both files via O_CREAT|O_EXCL NamedTempFile handles,
+    // verify every advertised head via O(1)-RAM index lookup BEFORE publishing
+    // either file, apply shared permissions on handles, sync handles, persist
+    // pack -> idx, then fsync pack_dir.
+    let mut published_pack = false;
+    let install_result: CliResult<()> = async {
+        check_bundle_install_failpoint("write-pack", exit_code)?;
+        let mut staged_pack =
+            create_staged_bundle_temp(&pack_dir, &checksum, ".pack.tmp", "pack", exit_code)?;
+        staged_pack
+            .as_file_mut()
+            .write_all(pack)
+            .map_err(write_err)?;
+        staged_pack.as_file().sync_all().map_err(write_err)?;
+
+        check_bundle_install_failpoint("build-index", exit_code)?;
+        let mut staged_index =
+            create_staged_bundle_temp(&pack_dir, &checksum, ".idx.tmp", "index", exit_code)?;
+        build_bundle_index_to_file(staged_pack.as_file(), staged_index.as_file_mut(), &pack_dir)?;
+        verify_bundle_heads(header, Some(staged_index.as_file_mut()), exit_code)?;
+        apply_shared_perm_to_staged_bundle_pack(
+            &pack_dir,
+            &final_pack,
+            staged_pack.as_file(),
+            staged_index.as_file(),
+            exit_code,
+        )?;
+        sync_staged_handle(staged_pack.as_file(), staged_pack.path(), "pack", exit_code)?;
+        sync_staged_handle(
+            staged_index.as_file(),
+            staged_index.path(),
+            "index",
+            exit_code,
+        )?;
+
+        check_bundle_install_failpoint("rename-pack", exit_code)?;
+        staged_pack.persist(&final_pack).map_err(|error| {
+            CliError::fatal(format!(
+                "failed to publish bundle pack '{}': {}",
+                final_pack.display(),
+                error.error
+            ))
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        published_pack = true;
+
+        maybe_pause_after_pack_rename().await;
+
+        check_bundle_install_failpoint("rename-index", exit_code)?;
+        staged_index.persist(&final_index).map_err(|error| {
+            CliError::fatal(format!(
+                "failed to publish bundle index '{}': {}",
+                final_index.display(),
+                error.error
+            ))
+            .with_exit_code(exit_code)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = install_result {
+        if published_pack {
+            let _ = fs::remove_file(&final_pack);
+        }
+        return Err(error);
+    }
+
+    sync_pack_dir(&pack_dir, exit_code)?;
+
+    Ok(BundleInstallResult {
+        checksum,
+        existed_before: false,
+    })
+}
+
+async fn unbundle(file: &Path) -> CliResult<()> {
+    let bytes = read_bundle_bounded(file, 128)?;
+    let header = parse_header(&bytes, 128)?;
+    let pack = &bytes[header.pack_offset..];
+    install_bundle_pack(&header, pack, 128).await?;
 
     for (oid, name) in &header.heads {
         println!("{oid} {name}");
@@ -726,31 +1288,41 @@ fn unbundle(file: &Path) -> CliResult<()> {
     Ok(())
 }
 
-fn build_bundle_index(pack: &Path, index: &Path) -> CliResult<()> {
-    let pack_name = pack.to_string_lossy().into_owned();
-    let index_name = index.to_string_lossy().into_owned();
+fn build_bundle_index_to_file(
+    pack_file: &fs::File,
+    index_file: &mut fs::File,
+    pack_dir: &Path,
+) -> CliResult<()> {
     let kind = git_internal::hash::get_hash_kind();
-    let result = if crate::internal::object_format::pack_index_is_v2(kind) {
-        index_pack::build_index_v2(&pack_name, &index_name)
-    } else {
-        index_pack::build_index_v1(&pack_name, &index_name)
-    };
-    result.map_err(|error| {
+    index_pack::build_index_to_file(pack_file, index_file, pack_dir, kind).map_err(|error| {
         CliError::fatal(format!("failed to index bundle pack: {error}"))
             .with_exit_code(128)
             .with_stable_code(StableErrorCode::RepoCorrupt)
     })
 }
 
-fn file_matches_bytes(path: &Path, expected: &[u8]) -> std::io::Result<bool> {
-    if fs::metadata(path)?.len() != expected.len() as u64 {
+fn read_full_chunk(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+fn file_handle_matches_bytes(input: &mut fs::File, expected: &[u8]) -> std::io::Result<bool> {
+    if input.metadata()?.len() != expected.len() as u64 {
         return Ok(false);
     }
-    let mut input = fs::File::open(path)?;
+    input.seek(SeekFrom::Start(0))?;
     let mut offset = 0usize;
     let mut buffer = [0u8; 64 * 1024];
     while offset < expected.len() {
-        let count = input.read(&mut buffer)?;
+        let count = read_full_chunk(input, &mut buffer)?;
         let Some(end) = offset.checked_add(count) else {
             return Ok(false);
         };
@@ -765,17 +1337,17 @@ fn file_matches_bytes(path: &Path, expected: &[u8]) -> std::io::Result<bool> {
     Ok(true)
 }
 
-fn files_equal(left: &Path, right: &Path) -> std::io::Result<bool> {
-    if fs::metadata(left)?.len() != fs::metadata(right)?.len() {
+fn file_handles_equal(left: &mut fs::File, right: &mut fs::File) -> std::io::Result<bool> {
+    if left.metadata()?.len() != right.metadata()?.len() {
         return Ok(false);
     }
-    let mut left = fs::File::open(left)?;
-    let mut right = fs::File::open(right)?;
+    left.seek(SeekFrom::Start(0))?;
+    right.seek(SeekFrom::Start(0))?;
     let mut left_buffer = [0u8; 64 * 1024];
     let mut right_buffer = [0u8; 64 * 1024];
     loop {
-        let left_count = left.read(&mut left_buffer)?;
-        let right_count = right.read(&mut right_buffer)?;
+        let left_count = read_full_chunk(left, &mut left_buffer)?;
+        let right_count = read_full_chunk(right, &mut right_buffer)?;
         if left_count != right_count || left_buffer[..left_count] != right_buffer[..right_count] {
             return Ok(false);
         }
@@ -1056,5 +1628,173 @@ mod tests {
     #[test]
     fn rejects_v3() {
         assert!(parse_header(b"# v3 git bundle\n\nPACK", 1).is_err());
+    }
+
+    fn build_synthetic_v2_idx(kind: HashKind, mut oids: Vec<ObjectHash>) -> fs::File {
+        oids.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&IDX_V2_MAGIC);
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        let mut fanout = [0u32; 256];
+        for oid in &oids {
+            let first = oid.as_ref()[0] as usize;
+            for slot in &mut fanout[first..] {
+                *slot += 1;
+            }
+        }
+        for count in fanout {
+            buf.extend_from_slice(&count.to_be_bytes());
+        }
+        for oid in &oids {
+            buf.extend_from_slice(oid.as_ref());
+        }
+        // CRC32 table
+        for _ in &oids {
+            buf.extend_from_slice(&0u32.to_be_bytes());
+        }
+        // 32-bit offsets table
+        for idx in 0..oids.len() {
+            buf.extend_from_slice(&(12u32 + idx as u32).to_be_bytes());
+        }
+        // Pack checksum + index checksum trailer
+        let pack_hash = ObjectHash::new_for_kind(kind, b"synthetic-pack");
+        buf.extend_from_slice(pack_hash.as_ref());
+        let idx_hash = ObjectHash::new_for_kind(kind, &buf);
+        buf.extend_from_slice(idx_hash.as_ref());
+
+        let mut file = tempfile::tempfile().expect("create unnamed synthetic v2 idx");
+        file.write_all(&buf).expect("write synthetic v2 idx");
+        file
+    }
+
+    fn build_synthetic_v1_idx(mut oids: Vec<ObjectHash>) -> fs::File {
+        oids.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
+        let mut buf = Vec::new();
+        let mut fanout = [0u32; 256];
+        for oid in &oids {
+            let first = oid.as_ref()[0] as usize;
+            for slot in &mut fanout[first..] {
+                *slot += 1;
+            }
+        }
+        for count in fanout {
+            buf.extend_from_slice(&count.to_be_bytes());
+        }
+        for (idx, oid) in oids.iter().enumerate() {
+            buf.extend_from_slice(&(12u32 + idx as u32).to_be_bytes());
+            buf.extend_from_slice(oid.as_ref());
+        }
+        let pack_hash = ObjectHash::new_for_kind(HashKind::Sha1, b"synthetic-v1-pack");
+        buf.extend_from_slice(pack_hash.as_ref());
+        let idx_hash = ObjectHash::new_for_kind(HashKind::Sha1, &buf);
+        buf.extend_from_slice(idx_hash.as_ref());
+
+        let mut file = tempfile::tempfile().expect("create unnamed synthetic v1 idx");
+        file.write_all(&buf).expect("write synthetic v1 idx");
+        file
+    }
+
+    fn oid_from_byte_pattern(kind: HashKind, first: u8, last: u8) -> ObjectHash {
+        let len = kind.size();
+        let mut raw = vec![0x55u8; len];
+        raw[0] = first;
+        raw[len - 1] = last;
+        ObjectHash::from_bytes_for_kind(kind, &raw).expect("valid synthetic oid")
+    }
+
+    #[test]
+    fn staged_index_v2_binary_search_finds_present_and_rejects_missing_for_sha1_and_sha256() {
+        for kind in [HashKind::Sha1, HashKind::Sha256] {
+            let present = vec![
+                oid_from_byte_pattern(kind, 0x00, 0x01), // first bucket (byte 0x00)
+                oid_from_byte_pattern(kind, 0x00, 0x10), // second entry in 0x00 bucket
+                oid_from_byte_pattern(kind, 0x42, 0x05), // middle bucket
+                oid_from_byte_pattern(kind, 0x42, 0x09),
+                oid_from_byte_pattern(kind, 0x42, 0xfe),
+                oid_from_byte_pattern(kind, 0xff, 0x00), // last bucket (byte 0xff)
+                oid_from_byte_pattern(kind, 0xff, 0xff), // very last entry
+            ];
+            let missing = vec![
+                oid_from_byte_pattern(kind, 0x00, 0x00), // before first entry
+                oid_from_byte_pattern(kind, 0x00, 0x05), // between entries in 0x00
+                oid_from_byte_pattern(kind, 0x01, 0x00), // empty bucket
+                oid_from_byte_pattern(kind, 0x42, 0x07), // between entries in 0x42
+                oid_from_byte_pattern(kind, 0xfe, 0xff), // empty bucket before 0xff
+                oid_from_byte_pattern(kind, 0xff, 0x77), // between entries in 0xff
+            ];
+
+            let mut idx_file = build_synthetic_v2_idx(kind, present.clone());
+            for oid in &present {
+                assert!(
+                    staged_index_contains_oid(&mut idx_file, oid, kind)
+                        .expect("lookup present oid"),
+                    "expected {oid} to be found in {kind:?} v2 idx"
+                );
+            }
+            for oid in &missing {
+                assert!(
+                    !staged_index_contains_oid(&mut idx_file, oid, kind)
+                        .expect("lookup missing oid"),
+                    "expected {oid} to be absent from {kind:?} v2 idx"
+                );
+            }
+
+            let mut empty_idx = build_synthetic_v2_idx(kind, Vec::new());
+            assert!(
+                !staged_index_contains_oid(&mut empty_idx, &present[0], kind)
+                    .expect("lookup in empty v2 idx")
+            );
+        }
+    }
+
+    #[test]
+    fn staged_index_v1_binary_search_finds_present_and_rejects_missing() {
+        let kind = HashKind::Sha1;
+        let present = vec![
+            oid_from_byte_pattern(kind, 0x00, 0x02),
+            oid_from_byte_pattern(kind, 0x7f, 0x10),
+            oid_from_byte_pattern(kind, 0x7f, 0x20),
+            oid_from_byte_pattern(kind, 0xff, 0xfe),
+        ];
+        let missing = vec![
+            oid_from_byte_pattern(kind, 0x00, 0x01),
+            oid_from_byte_pattern(kind, 0x7f, 0x15),
+            oid_from_byte_pattern(kind, 0x80, 0x00),
+            oid_from_byte_pattern(kind, 0xff, 0xff),
+        ];
+        let mut idx_file = build_synthetic_v1_idx(present.clone());
+        for oid in &present {
+            assert!(
+                staged_index_contains_oid(&mut idx_file, oid, kind).expect("lookup present v1 oid")
+            );
+        }
+        for oid in &missing {
+            assert!(
+                !staged_index_contains_oid(&mut idx_file, oid, kind)
+                    .expect("lookup missing v1 oid")
+            );
+        }
+    }
+
+    #[test]
+    fn staged_index_lookup_rejects_non_monotonic_fanout_and_truncated_file() {
+        let kind = HashKind::Sha1;
+        let probe = oid_from_byte_pattern(kind, 0x02, 0x01);
+        let mut idx_file = build_synthetic_v2_idx(kind, vec![probe]);
+        // Corrupt fanout[1] > fanout[2] to violate monotonicity.
+        idx_file.seek(SeekFrom::Start(8 + 4)).expect("seek fanout");
+        idx_file
+            .write_all(&1u32.to_be_bytes())
+            .expect("write corrupt fanout[1]");
+        idx_file
+            .write_all(&0u32.to_be_bytes())
+            .expect("write corrupt fanout[2]");
+        assert!(staged_index_contains_oid(&mut idx_file, &probe, kind).is_err());
+
+        let mut short_file = tempfile::tempfile().expect("create short file");
+        short_file
+            .write_all(&IDX_V2_MAGIC)
+            .expect("write short header");
+        assert!(staged_index_contains_oid(&mut short_file, &probe, kind).is_err());
     }
 }

@@ -3,9 +3,14 @@ use std::io::Write;
 use serde::Serialize;
 
 use super::rev_list_spec::RevListSide;
-use crate::utils::{
-    error::{CliError, CliResult, StableErrorCode},
-    output::OutputConfig,
+use crate::{
+    command::replace,
+    utils::{
+        client_storage::ClientStorage,
+        error::{CliError, CliResult, StableErrorCode},
+        output::OutputConfig,
+        path,
+    },
 };
 
 /// `--help` examples shown in `libra rev-list --help` output.
@@ -56,6 +61,9 @@ EXAMPLES:
     libra rev-list --parents HEAD   Include parent commit IDs on each line
     libra rev-list --children HEAD  Include child commit IDs on each line
     libra rev-list --timestamp HEAD Prefix each line with the committer timestamp
+    libra rev-list --header HEAD    Print raw commit header and indented message blocks (NUL-terminated)
+    libra rev-list -z --objects HEAD
+                                    NUL-terminate commits and object records (path= framing)
     libra rev-list main             Walk ancestry from refs/heads/main
     libra rev-list HEAD~5           Walk ancestry from a relative ref
     libra rev-list --json HEAD      Structured JSON output (input + commits[] + total)
@@ -132,6 +140,14 @@ pub(super) struct RevListOutput {
     /// space on `--objects` rows (JSON `objects[].path` is unaffected).
     #[serde(skip)]
     pub(super) no_object_names: bool,
+    /// `--header`: human output only — emit each commit's raw header and
+    /// 4-space-indented message followed by a NUL terminator (JSON unchanged).
+    #[serde(skip)]
+    pub(super) header: bool,
+    /// `-z`: human output only — NUL-terminate records with `\0path=<path>` and
+    /// `\0boundary=yes` framing (`--count` and JSON unchanged).
+    #[serde(skip)]
+    pub(super) nul_terminated: bool,
     pub(super) first_parent: bool,
     pub(super) author: Option<String>,
     pub(super) committer: Option<String>,
@@ -170,52 +186,243 @@ impl RevListOutput {
         )
     }
 
-    pub(super) fn human_lines(&self) -> Vec<String> {
-        let listed: Vec<String> = if let Some(entries) = &self.entries {
-            entries.iter().map(|entry| self.format_one(entry)).collect()
-        } else {
-            self.commits.clone()
-        };
-        // `--boundary` frontier commits are formatted through the same path so
-        // `--parents`/`--timestamp` metadata is preserved (the boundary flag adds the
-        // leading `-`).
-        let mut boundary: Vec<String> = self
-            .boundary
-            .iter()
-            .map(|entry| self.format_one(entry))
-            .collect();
-        let mut lines = if self.reverse {
-            // Git reverses the COMPLETE stream (listed ++ boundary). `listed` is
-            // already reversed upstream, so the reversed full stream is
-            // reverse(boundary) followed by the (already reversed) listed commits —
-            // i.e. boundary rows lead.
-            boundary.reverse();
-            boundary.extend(listed);
-            boundary
-        } else if self.objects_edge {
-            // `--objects-edge` places the edge markers before the commit rows.
-            let mut lines = boundary;
-            lines.extend(listed);
-            lines
-        } else {
-            let mut lines = listed;
-            lines.extend(boundary);
-            lines
-        };
-        // `--objects` lines follow the commit/boundary stream and are unaffected
-        // by `--reverse` (Git emits the object list after the commits). When
-        // object names are enabled, the root tree has an empty path and renders
-        // as `<oid> ` (trailing space); under `--no-object-names` only `<oid>`
-        // is emitted with no trailing space.
-        let show_object_names = !self.no_object_names;
-        lines.extend(
-            self.objects
-                .iter()
-                .map(|object| format_rev_list_object(object, show_object_names)),
-        );
-        lines.extend(self.missing.iter().map(|oid| format!("?{oid}")));
-        lines
+    /// Format one boundary or listed entry for `-z` output (never prefixes `-`,
+    /// because `-z` marks boundary commits with a trailing `\0boundary=yes\0`
+    /// field instead).
+    fn format_one_nul(&self, entry: &RevListEntry) -> String {
+        let mut fields = Vec::new();
+        fields.push(entry.commit.clone());
+        if self.parents {
+            fields.extend(entry.parents.iter().cloned());
+        }
+        if self.children {
+            fields.extend(entry.children.iter().cloned());
+        }
+        fields.join(" ")
     }
+
+    fn write_plain_listed<W: Write>(&self, writer: &mut W) -> CliResult<bool> {
+        if let Some(entries) = &self.entries {
+            for entry in entries {
+                if !write_line_bytes(writer, self.format_one(entry).as_bytes(), b"\n")? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for commit in &self.commits {
+                if !write_line_bytes(writer, commit.as_bytes(), b"\n")? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn write_plain_boundary<W: Write>(&self, writer: &mut W, reversed: bool) -> CliResult<bool> {
+        if reversed {
+            for entry in self.boundary.iter().rev() {
+                if !write_line_bytes(writer, self.format_one(entry).as_bytes(), b"\n")? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for entry in &self.boundary {
+                if !write_line_bytes(writer, self.format_one(entry).as_bytes(), b"\n")? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn write_header_listed<W: Write>(
+        &self,
+        writer: &mut W,
+        storage: &ClientStorage,
+    ) -> CliResult<bool> {
+        if let Some(entries) = &self.entries {
+            for entry in entries {
+                let raw = load_raw_commit_bytes(storage, &entry.commit)?;
+                let line = self.format_one(entry);
+                if !write_commit_header_block(writer, &line, &raw)? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for commit in &self.commits {
+                let raw = load_raw_commit_bytes(storage, commit)?;
+                if !write_commit_header_block(writer, commit, &raw)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn write_header_boundary<W: Write>(
+        &self,
+        writer: &mut W,
+        storage: &ClientStorage,
+        reversed: bool,
+    ) -> CliResult<bool> {
+        if reversed {
+            for entry in self.boundary.iter().rev() {
+                let raw = load_raw_commit_bytes(storage, &entry.commit)?;
+                let line = self.format_one(entry);
+                if !write_commit_header_block(writer, &line, &raw)? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for entry in &self.boundary {
+                let raw = load_raw_commit_bytes(storage, &entry.commit)?;
+                let line = self.format_one(entry);
+                if !write_commit_header_block(writer, &line, &raw)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn write_nul_listed<W: Write>(&self, writer: &mut W) -> CliResult<bool> {
+        if let Some(entries) = &self.entries {
+            for entry in entries {
+                if !write_line_bytes(writer, self.format_one_nul(entry).as_bytes(), b"\0")? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for commit in &self.commits {
+                if !write_line_bytes(writer, commit.as_bytes(), b"\0")? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn write_nul_boundary<W: Write>(&self, writer: &mut W, reversed: bool) -> CliResult<bool> {
+        if reversed {
+            for entry in self.boundary.iter().rev() {
+                let line = self.format_one_nul(entry);
+                if !write_line_bytes(writer, line.as_bytes(), b"\0boundary=yes\0")? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for entry in &self.boundary {
+                let line = self.format_one_nul(entry);
+                if !write_line_bytes(writer, line.as_bytes(), b"\0boundary=yes\0")? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Write raw bytes plus a terminator, ignoring `BrokenPipe` (returns `Ok(false)`
+/// on `BrokenPipe`, `Ok(true)` otherwise).
+fn write_line_bytes<W: Write>(writer: &mut W, payload: &[u8], suffix: &[u8]) -> CliResult<bool> {
+    for chunk in [payload, suffix] {
+        if chunk.is_empty() {
+            continue;
+        }
+        match writer.write_all(chunk) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return Ok(false),
+            Err(error) => {
+                return Err(
+                    CliError::fatal(format!("failed to write rev-list output: {error}"))
+                        .with_stable_code(StableErrorCode::IoWriteFailed),
+                );
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn load_raw_commit_bytes(storage: &ClientStorage, oid: &str) -> CliResult<Vec<u8>> {
+    let hash = crate::internal::object_format::parse_repo_oid(oid).map_err(|error| {
+        CliError::fatal(format!("bad object id '{oid}': {error}"))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+    })?;
+    let resolved = replace::resolve(hash);
+    storage.get(&resolved).map_err(|error| {
+        CliError::fatal(format!("failed to load commit {oid}: {error}"))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+    })
+}
+
+/// Indent a commit message according to Git's `CMIT_FMT_RAW` (`--header`) rule
+/// (RL-03 / ADR-RL-04): skip leading blank/whitespace-only lines, strip
+/// trailing blank/whitespace-only lines, prefix every remaining line with four
+/// spaces (turning interior blank/whitespace-only lines into `"    \n"`), and
+/// terminate each line with `\n`.
+pub(super) fn indent_commit_message_bytes(message: &[u8]) -> Vec<u8> {
+    let mut lines: Vec<&[u8]> = Vec::new();
+    let mut start = 0usize;
+    for (idx, &byte) in message.iter().enumerate() {
+        if byte == b'\n' {
+            lines.push(&message[start..idx]);
+            start = idx + 1;
+        }
+    }
+    if start < message.len() {
+        lines.push(&message[start..]);
+    }
+
+    let is_blank = |line: &[u8]| line.iter().all(|byte| byte.is_ascii_whitespace());
+    let Some(first) = lines.iter().position(|line| !is_blank(line)) else {
+        return Vec::new();
+    };
+    let last = lines
+        .iter()
+        .rposition(|line| !is_blank(line))
+        .unwrap_or(first);
+
+    let mut out = Vec::with_capacity(message.len().saturating_add((last - first + 1) * 5));
+    for line in &lines[first..=last] {
+        out.extend_from_slice(b"    ");
+        if !is_blank(line) {
+            out.extend_from_slice(line);
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+/// String wrapper for `indent_commit_message_bytes` (RL-03 unit gate).
+#[cfg(test)]
+pub(super) fn indent_commit_message(message: &str) -> String {
+    String::from_utf8_lossy(&indent_commit_message_bytes(message.as_bytes())).into_owned()
+}
+
+/// Stream one `--header` commit block: `<header_line>\n<raw_header>\n[\n<indented_msg>]\0`.
+fn write_commit_header_block<W: Write>(
+    writer: &mut W,
+    header_line: &str,
+    raw_commit: &[u8],
+) -> CliResult<bool> {
+    let (raw_header, raw_message) = match raw_commit.windows(2).position(|w| w == b"\n\n") {
+        Some(pos) => (&raw_commit[..pos], &raw_commit[pos + 2..]),
+        None => (
+            raw_commit.strip_suffix(b"\n").unwrap_or(raw_commit),
+            &[][..],
+        ),
+    };
+    if !write_line_bytes(writer, header_line.as_bytes(), b"\n")? {
+        return Ok(false);
+    }
+    if !write_line_bytes(writer, raw_header, b"\n")? {
+        return Ok(false);
+    }
+    let indented = indent_commit_message_bytes(raw_message);
+    if !indented.is_empty() && !write_line_bytes(writer, b"\n", &indented)? {
+        return Ok(false);
+    }
+    write_line_bytes(writer, b"", b"\0")
 }
 
 /// Render one `--objects` row for human output (ADR-RL-04 / RL-02).
@@ -227,6 +434,111 @@ pub(super) fn format_rev_list_object(object: &RevListObject, show_object_names: 
     }
 }
 
+/// Frame one `--objects` row for `-z` human output (ADR-RL-04 / RL-04).
+/// Root trees (empty path) and `--no-object-names` emit `<oid>\0`; named
+/// objects emit `<oid>\0path=<path>\0`.
+pub(super) fn format_rev_list_object_nul(
+    object: &RevListObject,
+    show_object_names: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(object.oid.len() + object.path.len() + 8);
+    out.extend_from_slice(object.oid.as_bytes());
+    out.push(0);
+    if show_object_names && !object.path.is_empty() {
+        out.extend_from_slice(b"path=");
+        out.extend_from_slice(object.path.as_bytes());
+        out.push(0);
+    }
+    out
+}
+
+fn write_rev_list_plain_output<W: Write>(writer: &mut W, result: &RevListOutput) -> CliResult<()> {
+    if result.reverse {
+        if !result.write_plain_boundary(writer, true)? || !result.write_plain_listed(writer)? {
+            return Ok(());
+        }
+    } else if result.objects_edge {
+        if !result.write_plain_boundary(writer, false)? || !result.write_plain_listed(writer)? {
+            return Ok(());
+        }
+    } else if !result.write_plain_listed(writer)? || !result.write_plain_boundary(writer, false)? {
+        return Ok(());
+    }
+    let show_object_names = !result.no_object_names;
+    for object in &result.objects {
+        let line = format_rev_list_object(object, show_object_names);
+        if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+            return Ok(());
+        }
+    }
+    for oid in &result.missing {
+        let line = format!("?{oid}");
+        if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn write_rev_list_header_output<W: Write>(writer: &mut W, result: &RevListOutput) -> CliResult<()> {
+    let storage = ClientStorage::try_init(path::objects())?;
+    if result.reverse {
+        if !result.write_header_boundary(writer, &storage, true)?
+            || !result.write_header_listed(writer, &storage)?
+        {
+            return Ok(());
+        }
+    } else if result.objects_edge {
+        if !result.write_header_boundary(writer, &storage, false)?
+            || !result.write_header_listed(writer, &storage)?
+        {
+            return Ok(());
+        }
+    } else if !result.write_header_listed(writer, &storage)?
+        || !result.write_header_boundary(writer, &storage, false)?
+    {
+        return Ok(());
+    }
+    let show_object_names = !result.no_object_names;
+    for object in &result.objects {
+        let line = format_rev_list_object(object, show_object_names);
+        if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+            return Ok(());
+        }
+    }
+    for oid in &result.missing {
+        let line = format!("?{oid}");
+        if !write_line_bytes(writer, line.as_bytes(), b"\n")? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn write_rev_list_nul_output<W: Write>(writer: &mut W, result: &RevListOutput) -> CliResult<()> {
+    if result.reverse {
+        if !result.write_nul_boundary(writer, true)? || !result.write_nul_listed(writer)? {
+            return Ok(());
+        }
+    } else if !result.write_nul_listed(writer)? || !result.write_nul_boundary(writer, false)? {
+        return Ok(());
+    }
+    let show_object_names = !result.no_object_names;
+    for object in &result.objects {
+        let framed = format_rev_list_object_nul(object, show_object_names);
+        if !write_line_bytes(writer, &framed, b"")? {
+            return Ok(());
+        }
+    }
+    for oid in &result.missing {
+        let line = format!("?{oid}");
+        if !write_line_bytes(writer, line.as_bytes(), b"\0")? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn emit_human_rev_list(output: &OutputConfig, result: &RevListOutput) -> CliResult<()> {
     if output.quiet {
         Ok(())
@@ -234,10 +546,18 @@ pub(super) fn emit_human_rev_list(output: &OutputConfig, result: &RevListOutput)
         let stdout = std::io::stdout();
         let mut writer = stdout.lock();
         write_rev_list_count_fields(&mut writer, &result.count_fields)
+    } else if result.header {
+        let stdout = std::io::stdout();
+        let mut writer = stdout.lock();
+        write_rev_list_header_output(&mut writer, result)
+    } else if result.nul_terminated {
+        let stdout = std::io::stdout();
+        let mut writer = stdout.lock();
+        write_rev_list_nul_output(&mut writer, result)
     } else {
         let stdout = std::io::stdout();
         let mut writer = stdout.lock();
-        write_rev_list_output(&mut writer, &result.human_lines())
+        write_rev_list_plain_output(&mut writer, result)
     }
 }
 
@@ -265,6 +585,7 @@ pub(super) fn write_rev_list_count_fields<W: Write>(
     }
 }
 
+#[cfg(test)]
 pub(super) fn write_rev_list_output<W: Write>(writer: &mut W, commits: &[String]) -> CliResult<()> {
     for commit in commits {
         match writeln!(writer, "{commit}") {

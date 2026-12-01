@@ -6,7 +6,7 @@
 
 ## 对比 Git 与兼容性
 
-- 兼容级别：`partial`。`-t` / `-s` / `-p` / `-e` / `--batch-check` / `--batch`（带内容输出）/ `--batch-command`（info/contents）/ `--batch-all-objects`（配合 --batch/--batch-check，遍历 loose+packed，按 id 排序）/ batch 格式串（`=<format>`）/ `--buffer`（缓冲 batch 输出，使 `--batch-command` 的 `flush` 命令生效；需配合 batch 模式）已支持。对象参数共用严格 resolver，支持 `@`、数字 reflog、parent/ancestor、typed/recursive peel、完整 tag ref 和 `REV:path`；`-e --json`/`--machine` 输出 `{ exists: bool }` 信封（保留退出码：存在 0 / 缺失 1 / 非法名 129）已支持（`--follow-symlinks` 未公开）。
+- 兼容级别：`partial`。`-t` / `-s` / `-p` / `-e` / `--batch-check` / `--batch`（带内容输出）/ `--batch-command`（info/contents）/ `--batch-all-objects`（配合 --batch/--batch-check，遍历 loose+packed，按 id 排序）/ batch 格式串（`=<format>`）/ `--buffer` / `--no-buffer` / `-z` / `-Z` / `--follow-symlinks` / `--no-follow-symlinks` 已支持。对象参数共用严格 resolver，支持 `@`、数字 reflog、parent/ancestor、typed/recursive peel、完整 tag ref 和 `REV:path`；`-e --json`/`--machine` 输出 `{ exists: bool }` 信封（保留退出码：存在 0 / 缺失 1 / 非法名 129）已支持。
 - MG-21 仅在对象读取路径调用 `resolve_object_spec_with_auto_merge_typed`，因此非 squash 冲突 merge state 存在时 `AUTO_MERGE` 可被单对象和 batch 表面读取为 tree；sidecar 清理后恢复明确拒绝。其余六个历史伪引用与所有非 opt-in consumer 均保持默认拒绝。
 
 - 当前矩阵承诺常用 Git 行为已支持；新增语义必须同步矩阵、用户文档和测试。
@@ -67,7 +67,7 @@ flowchart TD
 | ✅ 已实现（部分） | Batch mode `--batch` | 从 stdin 逐行读对象名，输出 `<sha> <type> <size>` + raw 对象内容 + 换行（二进制安全，单次缓冲写出），无法解析时输出 `<input> missing`；与 `--batch-check` 共享 `build_batch_object` 及同一 `=<format>` 原子展开。带 stdin 集成测试。 |
 | ✅ 已实现（部分） | Batch mode `--batch-command` + `--buffer` | 从 stdin 逐行读命令：`info <object>`（header，同 --batch-check）/ `contents <object>`（header + 内容，同 --batch），复用 `build_batch_object`（含同一 `=<format>`）。无 `--buffer` 时 `flush` 报错且每命令即时写出并 flush；加 `--buffer` 时命令排队、`flush` 有效（依序执行排队命令并 flush 输出）、EOF 执行剩余（输出字节与非缓冲一致）。输入逐行流式读取，非 UTF-8 参数输出 `<input> missing`。`--buffer` 需 batch 模式否则报错。未知命令报错。带 stdin 集成测试（含 `--buffer`/`flush` 与无 batch 模式两例）。 |
 | ✅ 已实现（部分） | Batch mode `--batch-all-objects` | 配合 `--batch`/`--batch-check`，用 `collect_all_object_ids`（loose objects/AB/CDEF + 解析 objects/pack/*.idx 的 `parse_index`，去重并按 id 排序）替代 stdin 对象列表；缺 `--batch`/`--batch-check` 时报 `LBR-CLI-002`。带集成测试。 |
-| 兼容差异项 | Batch mode（其余） | 原始对照：未实现；相关参数/替代：`--follow-symlinks`；当前说明：延后（`--buffer` 已实现）。 后续实现时需要补对应回归测试并同步兼容矩阵。 |
+| ✅ 已实现 | Batch mode `--follow-symlinks` / `--no-follow-symlinks` | CF-09 已实现：只读对象树跟随 `<tree-ish>:<path>` 内的符号链接（上限 40 跳），输出 `dangling`/`loop`/`notdir`/`symlink` 四种特殊形式（`-Z` 下以 NUL 分隔），index 形式 `:<path>` 不跟随，无 batch 模式时 `--follow-symlinks` 按 U 型拒绝。 |
 | 兼容差异项 | 不支持 argument combination | 当前状态：LBR-CLI-002；Git/相关参数：129。 后续实现时需要补对应回归测试并同步兼容矩阵。 |
 
 ## 维护要求
@@ -88,3 +88,4 @@ flowchart TD
   - CF-03（ADR-CF-04）：`crates/libra-core/src/utils/util.rs` 新增 `ObjectSpecOptions { auto_merge, relative_tree_path }`、`resolve_object_spec_with_options_typed` 与共享 `repo_relative_spec_path`；`cat-file`（`resolve_object_safe`）与 `rev-parse`（三处调用点）显式启用 `relative_tree_path: true`，解析前导 `./`/`../` 相对当前目录（越界拒绝，非前导 `.`/`..` 继续拒绝，其它未启用消费者行为不变）。回归：`command::cat_file_test::cf03_*`（22 门）、`command::rev_parse_test::cf03_rev_parse_relative_tree_path` 与 `utils::util::test::cf03_*`（4 门）。
   - CF-04（ADR-CF-05）：`run_batch` 换行模式仅剥离紧邻 `\n` 的 `\r`，不再修剪空白、不再跳过空行（空行输出 ` missing\n`，首尾空白保留在对象名中）。回归：`command::cat_file_test::cf04_*`（5 门）。
   - CF-05（ADR-CF-06）：新增 `parse_batch_command_line` 取代原 `trim_batch_line`/`split_batch_command`，按 Git `batch_objects_command` 命令表（`contents`/`info`/`flush`）逐行校验：六类输入错误（`empty command in input`、`whitespace before command: '<line>'`、`unknown command: '<line>'`、`info requires arguments`/`contents requires arguments`、`flush takes no arguments`、`flush is only for --buffer mode`）均以 D 型（`fatal:`、`LBR-CLI-002`、退出码 128）终止，之前有效行的响应按缓冲规则刷出；`contents`/`info` 参数为单个空格之后的原样字节（不修剪）；`mailmap`/`remote-object-info` 按未知命令拒绝（DEFER-CF-03）。回归：`command::cat_file_test::cf05_*`（52 门）与 `gate_set`。
+  - CF-09（ADR-CF-08）：新增 `--follow-symlinks` / `--no-follow-symlinks`（`overrides_with` 后者生效，单独 `--no-follow-symlinks` 不触发 batch 前置条件；无 batch 模式给 `--follow-symlinks` 按 U 型拒绝 `'--follow-symlinks' requires a batch mode`）。在 `cat_file.rs` 内实现只读对象树跟随算法 `resolve_tree_entry_follow_symlinks` 与 `split_next_path_component`（复用 `util::split_tree_path_spec`、`util::repo_relative_spec_path`、`util::resolve_tree_ish_with_auto_merge_typed`），上限 40 跳，不跟随 `:<path>` index 形式、不访问工作区文件系统，支持 `dangling`/`loop`/`notdir`/`symlink` 四种特殊输出及 `-Z` NUL 分隔。回归：`command::cat_file_test::cf09_*`（37 门）与 `command::cat_file::tests::cf09_*`（5 门）。
