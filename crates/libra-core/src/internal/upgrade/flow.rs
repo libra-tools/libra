@@ -11,7 +11,7 @@
 //!    ([`super::manifest::verify_envelope_bytes`]);
 //! 2. anti-rollback / time-policy evaluation against durable state
 //!    ([`super::state::evaluate_manifest`]);
-//! 3. platform support (Windows is published-but-unsupported in R0),
+//! 3. platform support (all published release-matrix targets, including Windows),
 //!    `paused`, `revoked_versions`, and the "is it actually newer" gate;
 //! 4. artifact selection for the running platform.
 //!
@@ -35,8 +35,8 @@ use super::{
 /// Why the flow decided not to install this round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
-    /// The running platform is published but auto-upgrade is unsupported (R0
-    /// Windows) — the installed binary is left untouched (§A.1).
+    /// The running platform is published but this build cannot auto-upgrade
+    /// it; the installed binary is left untouched.
     UnsupportedPlatform(Platform),
     /// The running platform is not part of the release matrix at all.
     PlatformNotInMatrix,
@@ -465,18 +465,14 @@ mod tests {
     }
 
     #[test]
-    fn windows_is_skipped_unsupported_even_when_newer() {
+    fn windows_installs_from_the_signed_channel() {
         let m = manifest("2.0.0", false, &[]);
-        let UpgradeDecision::Skip { reason, new_state } =
-            decide(&m, Some(Platform::WindowsAmd64), "1.0.0")
+        let UpgradeDecision::Install(plan) = decide(&m, Some(Platform::WindowsAmd64), "1.0.0")
         else {
-            panic!("Windows must not produce an install plan");
+            panic!("Windows must produce an install plan");
         };
-        assert_eq!(
-            reason,
-            SkipReason::UnsupportedPlatform(Platform::WindowsAmd64)
-        );
-        assert_eq!(new_state.generation_floor, 1);
+        assert_eq!(plan.artifact.platform, Platform::WindowsAmd64);
+        assert_eq!(plan.marker.platform, "windows-amd64");
     }
 
     #[test]

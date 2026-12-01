@@ -13,12 +13,15 @@
 //! The advisory lock is an `flock` on a `0600` lock file inside the
 //! directory. The auto-upgrade path uses [`InstallDir::try_lock`]
 //! (busy ⇒ Skip); crash recovery takes the same lock and holds it until its
-//! final fsync. Windows does not enter this path in R0 (§A.5), and
-//! non-Unix builds fail closed with [`InstallDirError::UnsupportedPlatform`].
+//! final fsync. Windows uses the same capability model through
+//! handle-relative filesystem operations and LockFileEx. Other platforms fail
+//! closed with the UnsupportedPlatform install-directory error.
 
 #[cfg(unix)]
 use std::os::unix::io::OwnedFd;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Lock file name inside the install directory.
 pub const LOCK_FILE_NAME: &str = ".libra-upgrade.lock";
@@ -49,18 +52,30 @@ pub enum InstallDirError {
     Io { name: String, detail: String },
 }
 
+impl InstallDirError {
+    /// On Windows the running image can be renamed but not deleted. A sharing
+    /// violation for the backup therefore means cleanup must be deferred to
+    /// the next process, not that the install failed.
+    #[cfg(windows)]
+    pub(crate) fn is_sharing_violation(&self) -> bool {
+        matches!(self, Self::Io { detail, .. } if detail.contains("(os error 32)"))
+    }
+}
+
 /// A validated install directory holding the directory fd (§A.5).
 #[derive(Debug)]
 pub struct InstallDir {
     #[cfg(unix)]
     dir: OwnedFd,
+    #[cfg(windows)]
+    dir: std::fs::File,
     path: PathBuf,
 }
 
 /// Held advisory upgrade lock; released on drop.
 #[derive(Debug)]
 pub struct UpgradeLock {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     _file: std::fs::File,
 }
 
@@ -71,6 +86,12 @@ pub enum EntryKind {
     Directory,
     Symlink,
     Other,
+}
+
+#[cfg(windows)]
+fn validate_entry_name(name: &str) -> Result<(), InstallDirError> {
+    crate::utils::windows_fs::validate_component(std::ffi::OsStr::new(name))
+        .map_err(|_| InstallDirError::BadEntryName(name.to_string()))
 }
 
 #[cfg(unix)]
@@ -349,7 +370,12 @@ mod unix_impl {
             Ok(())
         }
 
-        /// Remove `name` (fd-relative); `Ok(false)` when it did not exist.
+        /// Rename while replacing an existing destination entry.
+        pub fn rename_entry_replacing(&self, from: &str, to: &str) -> Result<(), InstallDirError> {
+            self.rename_entry(from, to)
+        }
+
+        /// Remove an entry; false when it did not exist.
         pub fn remove_file(&self, name: &str) -> Result<bool, InstallDirError> {
             validate_entry_name(name)?;
             let c_name = cstr(name)?;
@@ -491,10 +517,14 @@ mod unix_impl {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "lock_windows.rs"]
+mod windows_impl;
+
+#[cfg(not(any(unix, windows)))]
 impl InstallDir {
-    /// §A.5: Windows (and any non-Unix target) does not enter the upgrade
-    /// file path in R0.
+    /// Non-Unix, non-Windows targets do not provide the upgrade filesystem
+    /// capability in this release.
     pub fn open_validated(_path: &Path) -> Result<Self, InstallDirError> {
         Err(InstallDirError::UnsupportedPlatform)
     }
@@ -524,6 +554,10 @@ impl InstallDir {
     }
 
     pub fn rename_entry(&self, _from: &str, _to: &str) -> Result<(), InstallDirError> {
+        Err(InstallDirError::UnsupportedPlatform)
+    }
+
+    pub fn rename_entry_replacing(&self, _from: &str, _to: &str) -> Result<(), InstallDirError> {
         Err(InstallDirError::UnsupportedPlatform)
     }
 

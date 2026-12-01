@@ -105,7 +105,7 @@ version with `libra --version` or `libra upgrade --check`.
 | Linux x86_64 | Supported |
 | Linux aarch64 | Supported |
 | macOS aarch64 | Supported |
-| Windows x86_64 | Published, but returns `UnsupportedPlatform` (binary untouched) |
+| Windows x86_64 | Supported (signed artifact, handle-relative atomic replacement, rollback on probe failure) |
 | macOS x86_64 | Not in the release matrix; no auto-upgrade |
 
 ## What is *not* auto-upgraded
