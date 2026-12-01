@@ -39,12 +39,13 @@ use crate::{
             NoteRecord, NoteWriteOutcome, ObjectHashKind, ObjectIndexRecord,
             ObjectObliterationRecord, ObliterationRequest, ObliterationState, REFLOG_HEAD_REF_NAME,
             RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry, ReflogWrite,
-            RevisionOrdinalAppendOutcome, RevisionOrdinalMeta, is_valid_bridge_operation_id,
-            obliteration_fenced_read_error, obliteration_fenced_write_error,
-            validate_bridge_publication_binding, validate_hex_oid, validate_non_empty_identifier,
-            validate_note_cas_op, validate_notes_ref, validate_object_index_record,
-            validate_obliteration_request, validate_oid_for_hash_kind, validate_ref_key,
-            validate_ref_target, validate_reflog_writes_for_key, validate_revision_ordinal_append,
+            RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
+            RevisionOrdinalMeta, is_valid_bridge_operation_id, obliteration_fenced_read_error,
+            obliteration_fenced_write_error, validate_bridge_publication_binding, validate_hex_oid,
+            validate_non_empty_identifier, validate_note_cas_op, validate_notes_ref,
+            validate_object_index_record, validate_obliteration_request,
+            validate_oid_for_hash_kind, validate_ref_key, validate_ref_target,
+            validate_reflog_writes_for_key, validate_revision_ordinal_append,
             validate_revision_ordinal_entries, validate_worktree_filter,
         },
         sqlite::map_sqlite_db_err,
@@ -848,6 +849,246 @@ impl GitStore for SqliteGitStore {
                 "commit git ref batch delete transaction",
                 err,
             )
+        })
+    }
+
+    async fn rename_local_branch_atomic(
+        &self,
+        req: &RenameBranchRequest,
+    ) -> StorageResult<RenameBranchOutcome> {
+        self.ensure_writable()?;
+        let old_key = RefKey::LocalBranch {
+            name: req.old_name.clone(),
+        };
+        let new_key = RefKey::LocalBranch {
+            name: req.new_name.clone(),
+        };
+        validate_ref_key(&old_key)?;
+        validate_ref_key(&new_key)?;
+        validate_worktree_filter(req.current_worktree_id.as_deref())?;
+
+        let txn = begin_write_transaction(&self.conn).await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "begin git branch rename transaction",
+                err,
+            )
+        })?;
+
+        let Some(old_row) = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(ConfigKind::Branch))
+            .filter(reference::Column::Remote.is_null())
+            .filter(reference::Column::Name.eq(&req.old_name))
+            .one(&txn)
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "read source branch row", err)
+            })?
+        else {
+            let _ = txn.rollback().await;
+            return Ok(RenameBranchOutcome::SourceNotFound);
+        };
+        let old_commit =
+            old_row
+                .commit
+                .clone()
+                .ok_or_else(|| StorageBackendError::BackendInternal {
+                    detail: format!("source branch '{}' has no commit target", req.old_name),
+                })?;
+
+        let existing_new = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(ConfigKind::Branch))
+            .filter(reference::Column::Remote.is_null())
+            .filter(reference::Column::Name.eq(&req.new_name))
+            .one(&txn)
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "read destination branch row", err)
+            })?;
+        let destination_existed = existing_new.is_some();
+        if destination_existed {
+            if crate::internal::branch::is_locked_branch(&req.new_name) {
+                let _ = txn.rollback().await;
+                return Ok(RenameBranchOutcome::DestinationLocked);
+            }
+            if !req.force {
+                let _ = txn.rollback().await;
+                return Ok(RenameBranchOutcome::DestinationExists);
+            }
+        } else if !req.force && crate::internal::branch::is_locked_branch(&req.new_name) {
+            let _ = txn.rollback().await;
+            return Ok(RenameBranchOutcome::DestinationLocked);
+        }
+
+        if let Some(conflicting) = crate::internal::branch::Branch::find_df_conflict_with_conn(
+            &txn,
+            &req.new_name,
+            None,
+            Some(&req.old_name),
+        )
+        .await
+        .map_err(|err| StorageBackendError::BackendInternal {
+            detail: err.to_string(),
+        })? {
+            let _ = txn.rollback().await;
+            return Ok(RenameBranchOutcome::NamespaceConflict { conflicting });
+        }
+
+        let head_rows = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(ConfigKind::Head))
+            .filter(reference::Column::Remote.is_null())
+            .all(&txn)
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "read local HEAD rows", err)
+            })?;
+        let mut current_head_row = None;
+        for row in head_rows {
+            let is_current_wt = row.worktree_id.as_deref() == req.current_worktree_id.as_deref();
+            if let Some(ref branch) = row.name {
+                if branch == &req.old_name {
+                    if is_current_wt {
+                        current_head_row = Some(row);
+                    } else {
+                        let wt = row.worktree_id.unwrap_or_else(|| "main".to_string());
+                        let _ = txn.rollback().await;
+                        return Ok(RenameBranchOutcome::CheckedOutElsewhere {
+                            branch: req.old_name.clone(),
+                            worktree_id: wt,
+                        });
+                    }
+                } else if destination_existed && branch == &req.new_name {
+                    let _ = txn.rollback().await;
+                    if is_current_wt {
+                        return Ok(RenameBranchOutcome::DestinationCheckedOutInCurrentWorktree);
+                    }
+                    return Ok(RenameBranchOutcome::CheckedOutElsewhere {
+                        branch: req.new_name.clone(),
+                        worktree_id: row.worktree_id.unwrap_or_else(|| "main".to_string()),
+                    });
+                }
+            }
+        }
+
+        if let Some(dst_row) = existing_new {
+            let mut active: reference::ActiveModel = dst_row.into();
+            active.commit = Set(Some(old_commit.clone()));
+            active.update(&txn).await.map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "update destination branch row",
+                    err,
+                )
+            })?;
+        } else {
+            let active = reference::ActiveModel {
+                name: Set(Some(req.new_name.clone())),
+                kind: Set(ConfigKind::Branch),
+                commit: Set(Some(old_commit.clone())),
+                remote: Set(None),
+                worktree_id: Set(None),
+                ..Default::default()
+            };
+            active.insert(&txn).await.map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "insert destination branch row",
+                    err,
+                )
+            })?;
+        }
+        let old_active: reference::ActiveModel = old_row.into();
+        old_active.delete(&txn).await.map_err(|err| {
+            map_sqlite_db_err(DatabaseRole::Repository, "delete source branch row", err)
+        })?;
+        if let Some(head_row) = current_head_row {
+            let mut active: reference::ActiveModel = head_row.into();
+            active.name = Set(Some(req.new_name.clone()));
+            active.update(&txn).await.map_err(|err| {
+                map_sqlite_db_err(
+                    DatabaseRole::Repository,
+                    "update HEAD for renamed branch",
+                    err,
+                )
+            })?;
+        }
+
+        let old_ref_name = format!("refs/heads/{}", req.old_name);
+        let new_ref_name = format!("refs/heads/{}", req.new_name);
+        let stale_dst = reflog::Entity::find()
+            .filter(reflog::Column::RefName.eq(&new_ref_name))
+            .filter(reflog::Column::WorktreeId.is_null())
+            .all(&txn)
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "read stale dst reflogs", err)
+            })?;
+        for row in stale_dst {
+            let active: reflog::ActiveModel = row.into();
+            active.delete(&txn).await.map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "delete stale dst reflog", err)
+            })?;
+        }
+        let old_logs = reflog::Entity::find()
+            .filter(reflog::Column::RefName.eq(&old_ref_name))
+            .filter(reflog::Column::WorktreeId.is_null())
+            .order_by_asc(reflog::Column::Id)
+            .all(&txn)
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "read source reflogs", err)
+            })?;
+        let mut max_old_ts: i64 = 0;
+        for row in old_logs {
+            if row.timestamp > max_old_ts {
+                max_old_ts = row.timestamp;
+            }
+            let copied = reflog::ActiveModel {
+                ref_name: Set(new_ref_name.clone()),
+                old_oid: Set(row.old_oid.clone()),
+                new_oid: Set(row.new_oid.clone()),
+                committer_name: Set(row.committer_name.clone()),
+                committer_email: Set(row.committer_email.clone()),
+                timestamp: Set(row.timestamp),
+                action: Set(row.action.clone()),
+                message: Set(row.message.clone()),
+                worktree_id: Set(row.worktree_id.clone()),
+                ..Default::default()
+            };
+            copied.insert(&txn).await.map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "insert migrated reflog", err)
+            })?;
+            let old_log_active: reflog::ActiveModel = row.into();
+            old_log_active.delete(&txn).await.map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "delete old reflog", err)
+            })?;
+        }
+        let append_model = reflog::ActiveModel {
+            ref_name: Set(new_ref_name),
+            old_oid: Set(old_commit.clone()),
+            new_oid: Set(old_commit.clone()),
+            committer_name: Set(req.append_reflog.committer_name.clone()),
+            committer_email: Set(req.append_reflog.committer_email.clone()),
+            timestamp: Set(req.append_reflog.timestamp.max(max_old_ts)),
+            action: Set(req.append_reflog.action.clone()),
+            message: Set(req.append_reflog.message.clone()),
+            worktree_id: Set(None),
+            ..Default::default()
+        };
+        append_model.insert(&txn).await.map_err(|err| {
+            map_sqlite_db_err(DatabaseRole::Repository, "insert rename reflog entry", err)
+        })?;
+
+        txn.commit().await.map_err(|err| {
+            map_sqlite_db_err(
+                DatabaseRole::Repository,
+                "commit git branch rename transaction",
+                err,
+            )
+        })?;
+        Ok(RenameBranchOutcome::Applied {
+            commit_oid: old_commit,
+            destination_existed,
         })
     }
 

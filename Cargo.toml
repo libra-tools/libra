@@ -713,3 +713,8 @@ path = "tests/change_genealogy_rebase.rs"
 [[test]]
 name = "change_genealogy_squash_split"
 path = "tests/change_genealogy_squash_split.rs"
+
+# plan-20261019 MC-37: bounded MCP diff peak heap allocation tests with counting global allocator.
+[[test]]
+name = "diff_bounded_alloc_test"
+path = "tests/diff_bounded_alloc_test.rs"

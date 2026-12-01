@@ -3318,3 +3318,200 @@ fn issue_553_cursor_matrix() {
         .collect();
     assert_eq!(machine_refs, vec!["refs/heads/main", "refs/tags/v1"]);
 }
+
+fn f553_setup_contents_lines_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create f553 contents:lines repo");
+    let p = dir.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Lines Tester"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "lines@example.com"], p),
+        "config user.email",
+    );
+
+    // Multi-line commit on `multi`
+    fs::write(p.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-m",
+                "line1\nline2\n\nline4\nline5",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit multiline",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "multi"], p), "branch multi");
+
+    // Annotated tag with multi-line tag message
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "tag1\ntag2\ntag3", "ann"], p),
+        "annotated tag ann",
+    );
+
+    // Empty-message commit on `empty-msg`
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "empty-msg"], p),
+        "checkout empty-msg",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "--allow-empty-message",
+                "-m",
+                "",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit empty message",
+    );
+
+    dir
+}
+
+#[test]
+fn issue_553_contents_lines_matrix() {
+    let repo = f553_setup_contents_lines_repo();
+    let p = repo.path();
+
+    let run_fmt = |fmt: &str, pattern: &str| -> String {
+        let out = run_libra_command(&["for-each-ref", &format!("--format={fmt}"), pattern], p);
+        assert_cli_success(&out, &format!("for-each-ref --format={fmt} {pattern}"));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // AC1: N=0 emits empty string.
+    assert_eq!(run_fmt("[%(contents:lines=0)]", "refs/heads/multi"), "[]\n");
+
+    // AC2: N=1 emits first line only.
+    assert_eq!(
+        run_fmt("[%(contents:lines=1)]", "refs/heads/multi"),
+        "[line1]\n"
+    );
+
+    // AC3: N=+1 accepted (exit 0) and matches N=1.
+    assert_eq!(
+        run_fmt("[%(contents:lines=+1)]", "refs/heads/multi"),
+        "[line1]\n"
+    );
+
+    // AC4: N= 1 (leading whitespace) accepted (exit 0) and matches N=1.
+    assert_eq!(
+        run_fmt("[%(contents:lines= 1)]", "refs/heads/multi"),
+        "[line1]\n"
+    );
+
+    // AC5: N=99999 emits all lines with 4-space continuation indentation.
+    assert_eq!(
+        run_fmt("[%(contents:lines=99999)]", "refs/heads/multi"),
+        "[line1\n    line2\n    \n    line4\n    line5]\n"
+    );
+
+    // AC6: N=4294967295 (u32::MAX) accepted (exit 0) and matches Git's empty output.
+    assert_eq!(
+        run_fmt("[%(contents:lines=4294967295)]", "refs/heads/multi"),
+        "[]\n"
+    );
+
+    // AC7: Empty commit message emits empty string.
+    assert_eq!(
+        run_fmt("[%(contents:lines=1)]", "refs/heads/empty-msg"),
+        "[]\n"
+    );
+    assert_eq!(
+        run_fmt("[%(contents:lines=99999)]", "refs/heads/empty-msg"),
+        "[]\n"
+    );
+
+    // AC8: Annotated tag message matches Git for N=0, 1, 2, 99999, 4294967295.
+    assert_eq!(run_fmt("[%(contents:lines=0)]", "refs/tags/ann"), "[]\n");
+    assert_eq!(
+        run_fmt("[%(contents:lines=1)]", "refs/tags/ann"),
+        "[tag1]\n"
+    );
+    assert_eq!(
+        run_fmt("[%(contents:lines=2)]", "refs/tags/ann"),
+        "[tag1\n    tag2]\n"
+    );
+    assert_eq!(
+        run_fmt("[%(contents:lines=99999)]", "refs/tags/ann"),
+        "[tag1\n    tag2\n    tag3]\n"
+    );
+    assert_eq!(
+        run_fmt("[%(contents:lines=4294967295)]", "refs/tags/ann"),
+        "[]\n"
+    );
+}
+
+#[test]
+fn issue_553_contents_lines_invalid() {
+    let repo = f553_setup_contents_lines_repo();
+    let p = repo.path();
+
+    let invalid_cases = ["", "-1", "abc", "4294967296"];
+
+    // AC1–AC4: With matching refs, invalid N fails before output with exit 128 and Git-aligned message.
+    for raw in invalid_cases {
+        let out = run_libra_command(
+            &[
+                "for-each-ref",
+                &format!("--format=%(refname) %(contents:lines={raw})"),
+                "refs/heads/multi",
+            ],
+            p,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "with refs, lines={raw:?} must exit 128, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "with refs, lines={raw:?} must emit empty stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("positive value expected contents:lines={raw}")),
+            "with refs, unexpected stderr for lines={raw:?}: {stderr}"
+        );
+    }
+
+    // AC5–AC8: With zero matching refs, invalid N still fails before output with exit 128.
+    for raw in invalid_cases {
+        let out = run_libra_command(
+            &[
+                "for-each-ref",
+                &format!("--format=%(contents:lines={raw})"),
+                "refs/heads/does-not-exist",
+            ],
+            p,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "zero refs, lines={raw:?} must exit 128, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "zero refs, lines={raw:?} must emit empty stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("positive value expected contents:lines={raw}")),
+            "zero refs, unexpected stderr for lines={raw:?}: {stderr}"
+        );
+    }
+}

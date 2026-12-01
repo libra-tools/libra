@@ -2125,21 +2125,42 @@ fn rewrite_reset_pathspec_separator_args(args: Vec<std::ffi::OsString>) -> Vec<s
         return args;
     }
 
-    let separator_index = args
-        .iter()
-        .enumerate()
-        .skip(reset_index + 1)
-        .find_map(|(index, arg)| (arg == "--").then_some(index));
-    let Some(separator_index) = separator_index else {
-        return args;
-    };
+    // Scan tokens after `reset` to locate the first `--end-of-options` (before
+    // any `--`) and the first `--` pathspec separator (skipping option values
+    // before `--end-of-options`).
+    let mut end_of_options_index: Option<usize> = None;
+    let mut separator_index: Option<usize> = None;
+    let mut idx = reset_index + 1;
+    while idx < args.len() {
+        let token = &args[idx];
+        if token == "--" {
+            separator_index = Some(idx);
+            break;
+        }
+        if end_of_options_index.is_none()
+            && let Some(text) = token.to_str()
+        {
+            if text == "--end-of-options" {
+                end_of_options_index = Some(idx);
+                idx += 1;
+                continue;
+            }
+            if reset_flag_takes_separate_value(text) {
+                idx += 2;
+                continue;
+            }
+        }
+        idx += 1;
+    }
 
-    let has_target_before_separator =
-        reset_has_positional_target_before_separator(&args, reset_index + 1, separator_index);
-    let mut out = Vec::with_capacity(args.len() + usize::from(!has_target_before_separator));
+    if end_of_options_index.is_none() && separator_index.is_none() {
+        return args;
+    }
+
+    let mut out = Vec::with_capacity(args.len() + 3);
     if from_double_dash {
-        for (idx, arg) in args.iter().enumerate().take(reset_index + 1) {
-            if idx + 1 == reset_index && arg == "--" {
+        for (i, arg) in args.iter().enumerate().take(reset_index + 1) {
+            if i + 1 == reset_index && arg == "--" {
                 continue;
             }
             out.push(arg.clone());
@@ -2148,20 +2169,59 @@ fn rewrite_reset_pathspec_separator_args(args: Vec<std::ffi::OsString>) -> Vec<s
         out.extend(args.iter().take(reset_index + 1).cloned());
     }
 
-    for arg in args.iter().take(separator_index).skip(reset_index + 1) {
-        out.push(arg.clone());
+    match (end_of_options_index, separator_index) {
+        (None, Some(sep)) => {
+            let has_target_before_separator =
+                reset_has_positional_target_before_separator(&args, reset_index + 1, sep);
+            for arg in args.iter().take(sep).skip(reset_index + 1) {
+                out.push(arg.clone());
+            }
+            out.push(std::ffi::OsString::from(format!(
+                "--{}",
+                command::reset::RESET_PATHSPEC_SEPARATOR_FLAG
+            )));
+            if !has_target_before_separator && args.get(sep + 1).is_some() {
+                out.push(std::ffi::OsString::from(
+                    command::reset::DEFAULT_RESET_TARGET,
+                ));
+            }
+            out.push(std::ffi::OsString::from("--"));
+            out.extend(args.iter().skip(sep + 1).cloned());
+        }
+        (Some(eoo), None) => {
+            for arg in args.iter().take(eoo).skip(reset_index + 1) {
+                out.push(arg.clone());
+            }
+            if eoo + 1 < args.len() {
+                out.push(std::ffi::OsString::from("--"));
+                out.extend(args.iter().skip(eoo + 1).cloned());
+            }
+        }
+        (Some(eoo), Some(sep)) => {
+            // Everything between `eoo` and `sep` is a literal operand (even if
+            // it starts with `-`), so it counts as a target before `--`.
+            let has_target_before_separator =
+                reset_has_positional_target_before_separator(&args, reset_index + 1, eoo)
+                    || (eoo + 1 < sep);
+            for arg in args.iter().take(eoo).skip(reset_index + 1) {
+                out.push(arg.clone());
+            }
+            out.push(std::ffi::OsString::from(format!(
+                "--{}",
+                command::reset::RESET_PATHSPEC_SEPARATOR_FLAG
+            )));
+            out.push(std::ffi::OsString::from("--"));
+            if !has_target_before_separator && args.get(sep + 1).is_some() {
+                out.push(std::ffi::OsString::from(
+                    command::reset::DEFAULT_RESET_TARGET,
+                ));
+            }
+            out.extend(args[eoo + 1..sep].iter().cloned());
+            out.extend(args.iter().skip(sep + 1).cloned());
+        }
+        (None, None) => return args,
     }
-    out.push(std::ffi::OsString::from(format!(
-        "--{}",
-        command::reset::RESET_PATHSPEC_SEPARATOR_FLAG
-    )));
-    if !has_target_before_separator && args.get(separator_index + 1).is_some() {
-        out.push(std::ffi::OsString::from(
-            command::reset::DEFAULT_RESET_TARGET,
-        ));
-    }
-    out.push(std::ffi::OsString::from("--"));
-    out.extend(args.iter().skip(separator_index + 1).cloned());
+
     out
 }
 
@@ -3817,9 +3877,29 @@ async fn operation_metadata_for_command(
             } else if let Some(name) = &args.delete_safe {
                 format!("delete branch {name}")
             } else if !args.rename.is_empty() {
-                format!("rename branch {}", args.rename.join(" -> "))
+                let parts: Vec<&str> = args
+                    .rename
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|s| *s != command::branch::RENAME_FLAG_SENTINEL)
+                    .collect();
+                if parts.is_empty() {
+                    "rename branch".to_string()
+                } else {
+                    format!("rename branch {}", parts.join(" -> "))
+                }
             } else if !args.rename_force.is_empty() {
-                format!("rename branch {}", args.rename_force.join(" -> "))
+                let parts: Vec<&str> = args
+                    .rename_force
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|s| *s != command::branch::RENAME_FLAG_SENTINEL)
+                    .collect();
+                if parts.is_empty() {
+                    "rename branch".to_string()
+                } else {
+                    format!("rename branch {}", parts.join(" -> "))
+                }
             } else if !args.copy.is_empty() {
                 format!("copy branch {}", args.copy.join(" -> "))
             } else if !args.copy_force.is_empty() {

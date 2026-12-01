@@ -119,7 +119,7 @@ libra restore --theirs file.txt
 libra restore --ignore-unmerged --source HEAD .
 ```
 
-> **尚未支持：** Git 的行级 3-way 冲突标记与 `zdiff3` 风格（Libra 从索引 stage 重建整文件 `ours`/`theirs` 标记——不同于现已行级的 `libra merge`/`cherry-pick`）仍被推迟。参见 [COMPATIBILITY.md](../../../COMPATIBILITY.md)。
+> **尚未支持：** Git 的行级 3-way 冲突标记与 `zdiff3` 风格（Libra 从索引 stage 重建整文件 `ours`/`theirs` 标记——不同于现已行级的 `libra merge`/`cherry-pick`）仍被推迟。在 `--merge` / `--conflict=merge|diff3` 下，conflict markers do not add a blank line when the side already ends in a newline，空正文同样不额外输出空行（缺失一侧仍显示 `(deleted)` 且不加空行）。参见 [COMPATIBILITY.md](../../../COMPATIBILITY.md)。
 
 ### 交互式 patch 模式（`restore -p` / `--patch`）
 

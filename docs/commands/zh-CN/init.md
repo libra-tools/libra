@@ -302,6 +302,7 @@ jj（`jj git init`）包装 Git 后端，不创建自己的对象存储；它将
 | 仓库存储根为用户级 Libra home | `LBR-CLI-002` | 129 | 选择独立项目目录，例如 `libra init <project>` |
 | 在普通已初始化仓库上使用 `--from-git-repository` | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
 | 使用不同 `--object-format` 重新初始化已有仓库 | `LBR-REPO-003` | 128 | "create a new repository with `libra init --object-format <format>` instead" |
+| 目录型存储路径已存在但不是目录（非 bare 检查 `.libra`；bare 检查 `objects`/`info`/`hooks`；在 reinit 检测与任何写入之前以失败终止；bare 的 `libra.db` 按设计为普通文件） | `LBR-REPO-002` | 128 | "remove or relocate the file, or choose a different target directory" |
 | 已有 Git 转换正在进行中时重试 `--from-git-repository` | `LBR-CONFLICT-002` | 128 | "let the running conversion finish, or terminate it and retry" |
 | 中断转换重试被拒（标记损坏/未知版本、存储根为符号链接、owner 无法验证或源不一致） | `LBR-REPO-003` | 128 | 手工恢复命令（`mv <storage> <storage>.incomplete-<ts>`） |
 | 转换回滚清理失败（附加 warning） | （主错误码） | 128 | 输出清理失败 warning 与手工恢复命令，保留 `CONVERSION_IN_PROGRESS` |

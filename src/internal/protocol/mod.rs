@@ -16,6 +16,7 @@ use crate::{
     internal::{branch::Branch, object_format},
 };
 
+pub mod agent_capture; // plan-20260916 CAP-01: Mega remote Agent Capture wire types, URL, uid, transport trait
 pub mod allow_policy; // issues/1048 I1048-01: ext:: transport allow policy & strict cascade
 pub mod bundle_client;
 pub mod ext_template; // issues/1048 I1048-03: git-remote-ext template parser

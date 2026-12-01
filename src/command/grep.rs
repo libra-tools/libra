@@ -333,13 +333,32 @@ pub struct GrepArgs {
 
     /// For each pathspec, descend at most DEPTH levels of directories below it
     /// (0 = only files directly in the pathspec, with no pathspec = top-level
-    /// files). A negative value means no limit.
+    /// files). A negative value means no limit. Paired with `--recursive` and
+    /// `--no-recursive`; the last one given wins. Ignored for files matched by
+    /// a positive pathspec containing active wildcards.
     #[clap(
         long = "max-depth",
         value_name = "DEPTH",
-        allow_negative_numbers = true
+        allow_negative_numbers = true,
+        overrides_with_all = ["max_depth", "recursive", "no_recursive"]
     )]
     max_depth: Option<i64>,
+
+    /// Same as `--max-depth -1`; recurse into subdirectories without depth limit.
+    /// Paired with `--no-recursive` and `--max-depth`; the last one given wins.
+    #[clap(
+        long = "recursive",
+        overrides_with_all = ["max_depth", "recursive", "no_recursive"]
+    )]
+    recursive: bool,
+
+    /// Same as `--max-depth 0`; do not descend into subdirectories below the pathspec.
+    /// Paired with `--recursive` and `--max-depth`; the last one given wins.
+    #[clap(
+        long = "no-recursive",
+        overrides_with_all = ["max_depth", "recursive", "no_recursive"]
+    )]
+    no_recursive: bool,
 
     /// Print only the matched (non-empty) parts of a matching line, one match
     /// per output line (context lines are suppressed).
@@ -353,6 +372,19 @@ pub struct GrepArgs {
     /// to the current directory and is unaffected.
     #[clap(long = "full-name")]
     full_name: bool,
+
+    /// Open matching files in a pager (accepted for Git parity: diagnoses
+    /// non-worktree modes and is otherwise explicitly unsupported because
+    /// Libra never launches an external pager command).
+    #[clap(
+        short = 'O',
+        long = "open-files-in-pager",
+        value_name = "PAGER",
+        num_args = 0..=1,
+        default_missing_value = "",
+        require_equals = true
+    )]
+    open_files_in_pager: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1497,6 +1529,16 @@ async fn run_grep(
     }
 
     let resolved = resolve_grep_inputs(args, resolution).await?;
+    if args.open_files_in_pager.is_some() {
+        if args.cached || args.tree.is_some() || !resolved.revs.is_empty() {
+            return Err(grep_usage_error(
+                "--open-files-in-pager only works on the worktree",
+            ));
+        }
+        return Err(CliError::failure("--open-files-in-pager is not supported")
+            .with_stable_code(StableErrorCode::Unsupported)
+            .with_hint("use 'libra grep -l <pattern>' and open the listed files yourself"));
+    }
     let dialect = resolve_grep_pattern_type(args).await?;
     let patterns = resolved.patterns;
     let expression = resolved.expression;
@@ -2060,16 +2102,79 @@ async fn get_search_files(
     Ok((files, loaded_index, index_loads))
 }
 
+fn effective_max_depth(args: &GrepArgs) -> Option<i64> {
+    if args.recursive {
+        Some(-1)
+    } else if args.no_recursive {
+        Some(0)
+    } else {
+        args.max_depth
+    }
+}
+
+struct MaxDepthPolicy {
+    wildcard_matchers: Vec<PathspecSet>,
+    literal_roots: Vec<PathspecDepthRoot>,
+}
+
+impl MaxDepthPolicy {
+    fn from_repo_pathspecs(pathspec: &[String], cur_dir: &Path, workdir: &Path) -> CliResult<Self> {
+        let mut wildcard_matchers = Vec::new();
+        let mut literal_roots = Vec::new();
+        for raw in pathspec {
+            let single = PathspecSet::from_workdir(std::slice::from_ref(raw), cur_dir, workdir)
+                .map_err(pathspec_error_to_cli)?;
+            if !single.has_positive() {
+                continue;
+            }
+            if single.positive_prefixes().is_empty() {
+                wildcard_matchers.push(single);
+            } else {
+                literal_roots.extend(single.positive_depth_roots());
+            }
+        }
+        if wildcard_matchers.is_empty() && literal_roots.is_empty() {
+            literal_roots =
+                scoped_repo_pathspecs(pathspec, cur_dir, workdir)?.positive_depth_roots();
+        }
+        Ok(Self {
+            wildcard_matchers,
+            literal_roots,
+        })
+    }
+
+    fn allows(&self, path: &Path, max_depth: usize) -> bool {
+        if self
+            .wildcard_matchers
+            .iter()
+            .any(|matcher| matcher.matches_path(path))
+        {
+            return true;
+        }
+        if !self.literal_roots.is_empty() {
+            return within_max_depth(path, &self.literal_roots, max_depth);
+        }
+        if self.wildcard_matchers.is_empty() {
+            return within_max_depth(path, &[], max_depth);
+        }
+        false
+    }
+}
+
 /// Drop files deeper than `--max-depth` levels below their matching pathspec
 /// (or below the search root when no pathspec is given). A negative depth, or
 /// no `--max-depth`, leaves the list unchanged. Depth is measured the same way
 /// as Git: a file directly inside a pathspec directory is depth 0.
+///
+/// Positive pathspecs containing active wildcards ignore `--max-depth` for the
+/// files they match; literal pathspecs (`:(literal)`, `--literal-pathspecs`, or
+/// plain prefixes) and exclude pathspecs remain subject to `--max-depth`.
 fn apply_max_depth(
     files: Vec<SearchFile>,
     args: &GrepArgs,
     pathspec: &[String],
 ) -> CliResult<Vec<SearchFile>> {
-    let Some(max_depth) = args.max_depth else {
+    let Some(max_depth) = effective_max_depth(args) else {
         return Ok(files);
     };
     if max_depth < 0 {
@@ -2080,28 +2185,104 @@ fn apply_max_depth(
     // paths so the component math lines up: working-tree/index/tree paths are
     // workdir-relative (`to_workdir_path`), while `--no-index` display paths are
     // relative to the current directory.
-    let specs: Vec<PathspecDepthRoot> = if args.no_index {
+    if args.no_index {
         let cwd = util::cur_dir();
-        pathspec
-            .iter()
-            .map(|spec| {
-                let path = PathBuf::from(spec);
-                let absolute = if path.is_absolute() {
-                    path.clone()
-                } else {
-                    cwd.join(&path)
-                };
-                PathspecDepthRoot::case_sensitive(
-                    pathdiff::diff_paths(&absolute, &cwd).unwrap_or(path),
-                )
+        let repo_root = util::try_working_dir().ok();
+        let base_dir = match &repo_root {
+            Some(workdir) if util::is_sub_path(&cwd, workdir) => workdir.clone(),
+            _ => cwd.clone(),
+        };
+        let mut wildcard_matchers: Vec<PathspecSet> = Vec::new();
+        let mut literal_roots: Vec<PathspecDepthRoot> = Vec::new();
+        for raw in pathspec {
+            match PathspecSet::from_workdir(std::slice::from_ref(raw), &cwd, &base_dir) {
+                Ok(single) => {
+                    if !single.has_positive() {
+                        continue;
+                    }
+                    if single.positive_prefixes().is_empty() {
+                        wildcard_matchers.push(single);
+                    } else {
+                        for root in single.positive_depth_roots() {
+                            let abs = base_dir.join(root.path());
+                            let rel = pathdiff::diff_paths(&abs, &cwd)
+                                .unwrap_or_else(|| root.path().to_path_buf());
+                            literal_roots.push(if root.icase() {
+                                root
+                            } else {
+                                PathspecDepthRoot::case_sensitive(rel)
+                            });
+                        }
+                    }
+                }
+                Err(PathspecError::OutsideRepository { .. }) => {
+                    let path = PathBuf::from(raw);
+                    let absolute = if path.is_absolute() {
+                        path.clone()
+                    } else {
+                        cwd.join(&path)
+                    };
+                    literal_roots.push(PathspecDepthRoot::case_sensitive(
+                        pathdiff::diff_paths(&absolute, &cwd).unwrap_or(path),
+                    ));
+                }
+                Err(err) => return Err(pathspec_error_to_cli(err)),
+            }
+        }
+        return Ok(files
+            .into_iter()
+            .filter(|file| {
+                let rel_to_base = file
+                    .read_override
+                    .as_ref()
+                    .and_then(|abs| pathdiff::diff_paths(abs, &base_dir))
+                    .unwrap_or_else(|| file.path.clone());
+                if wildcard_matchers
+                    .iter()
+                    .any(|matcher| matcher.matches_path(&rel_to_base))
+                {
+                    return true;
+                }
+                if !literal_roots.is_empty() {
+                    return within_max_depth(&file.path, &literal_roots, max_depth);
+                }
+                if wildcard_matchers.is_empty() {
+                    return within_max_depth(&file.path, &[], max_depth);
+                }
+                false
             })
-            .collect()
+            .collect());
+    }
+
+    let cur_dir = util::cur_dir();
+    let workdir = util::working_dir();
+    let repo_policy = MaxDepthPolicy::from_repo_pathspecs(pathspec, &cur_dir, &workdir)?;
+    let needs_tree_policy = files.iter().any(|file| {
+        file.revision.is_some() && !file.apply_cwd_display && !file.path.as_os_str().is_empty()
+    });
+    let tree_policy = if needs_tree_policy {
+        Some(MaxDepthPolicy::from_repo_pathspecs(
+            pathspec,
+            Path::new(""),
+            Path::new(""),
+        )?)
     } else {
-        compile_repo_pathspecs(pathspec)?.positive_depth_roots()
+        None
     };
+
     Ok(files
         .into_iter()
-        .filter(|file| within_max_depth(&file.path, &specs, max_depth))
+        .filter(|file| {
+            if file.revision.is_some() && !file.apply_cwd_display {
+                if file.path.as_os_str().is_empty() {
+                    return true;
+                }
+                if let Some(ref policy) = tree_policy {
+                    return policy.allows(&file.path, max_depth);
+                }
+            }
+            repo_policy.allows(&file.path, max_depth)
+        })
         .collect())
 }
 

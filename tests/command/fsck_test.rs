@@ -2141,3 +2141,151 @@ fn fsck_issue1046_midx_truncated_fails() {
         "recomputed trailer on truncated MIDX must not fail with checksum mismatch: {stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1046 I1046-05: fsck MIDX verification progress on stderr
+// ---------------------------------------------------------------------------
+
+fn setup_issue1046_corrupt_offset_midx_repo() -> tempfile::TempDir {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let mut bytes = fs::read(&midx_path).expect("read midx");
+    let (ooff_start, _ooff_end) = find_midx_chunk_bounds(&bytes, b"OOFF");
+    bytes[ooff_start + 4..ooff_start + 8].copy_from_slice(&0x7fff_fff0_u32.to_be_bytes());
+    recompute_midx_sha1_trailer(&mut bytes);
+    fs::write(&midx_path, &bytes).expect("write mutated midx");
+    repo
+}
+
+#[test]
+fn fsck_issue1046_midx_progress_oid_line() {
+    let (repo, _midx_path) = setup_issue1046_midx_repo();
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --progress must exit 0 on valid MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Verifying OID order in multi-pack-index"),
+        "stderr must contain 'Verifying OID order in multi-pack-index', got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_progress_offset_line() {
+    let (repo, _midx_path) = setup_issue1046_midx_repo();
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --progress must exit 0 on valid MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Verifying object offsets"),
+        "stderr must contain 'Verifying object offsets', got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_no_progress_hides_oid_line() {
+    let (repo, _midx_path) = setup_issue1046_midx_repo();
+    let out = run_libra_command(&["fsck", "--no-progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --no-progress must exit 0 on valid MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying OID order in multi-pack-index"),
+        "stderr must NOT contain 'Verifying OID order in multi-pack-index' with --no-progress, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_no_progress_hides_offset_line() {
+    let (repo, _midx_path) = setup_issue1046_midx_repo();
+    let out = run_libra_command(&["fsck", "--no-progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --no-progress must exit 0 on valid MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying object offsets"),
+        "stderr must NOT contain 'Verifying object offsets' with --no-progress, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_no_midx_omits_oid_line() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    fs::remove_file(&midx_path).expect("remove midx");
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --progress must exit 0 without MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying OID order in multi-pack-index"),
+        "stderr must NOT contain 'Verifying OID order in multi-pack-index' when no MIDX exists, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_no_midx_omits_offset_line() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    fs::remove_file(&midx_path).expect("remove midx");
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --progress must exit 0 without MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying object offsets"),
+        "stderr must NOT contain 'Verifying object offsets' when no MIDX exists, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_corrupt_midx_omits_oid_line() {
+    let repo = setup_issue1046_corrupt_offset_midx_repo();
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert!(
+        !out.status.success(),
+        "fsck --progress must fail on offset-corrupt MIDX"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying OID order in multi-pack-index"),
+        "stderr must NOT emit OID-order success line on corrupt MIDX, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_corrupt_midx_omits_offset_line() {
+    let repo = setup_issue1046_corrupt_offset_midx_repo();
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert!(
+        !out.status.success(),
+        "fsck --progress must fail on offset-corrupt MIDX"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying object offsets"),
+        "stderr must NOT emit object-offsets success line on corrupt MIDX, got:\n{stderr}"
+    );
+}

@@ -1372,7 +1372,7 @@ async fn check_all_objects(
 
     // Stage 11: Verify packfile integrity (Git's `--full`, on by default).
     if args.full_enabled() {
-        check_packs(storage, &mut result, args.verbose)?;
+        check_packs(storage, &mut result, args.verbose, progress_preference)?;
     }
 
     // Print notices
@@ -1386,7 +1386,12 @@ async fn check_all_objects(
 /// the trailing hash against a recomputation of the preceding content — it does
 /// NOT decode pack objects, so a body-corrupt pack is reported rather than
 /// crashing the decoder. Panic-safe by construction.
-fn check_packs(storage: &ClientStorage, result: &mut FsckResult, verbose: bool) -> CliResult<()> {
+fn check_packs(
+    storage: &ClientStorage,
+    result: &mut FsckResult,
+    verbose: bool,
+    progress_preference: crate::utils::output::ProgressPreference,
+) -> CliResult<()> {
     let pack_dir = storage.base_path().join("pack");
     if !pack_dir.exists() {
         return Ok(());
@@ -1466,7 +1471,7 @@ fn check_packs(storage: &ClientStorage, result: &mut FsckResult, verbose: bool) 
         }
     }
 
-    check_midx(&pack_dir, result, verbose)?;
+    check_midx(&pack_dir, result, verbose, progress_preference)?;
 
     Ok(())
 }
@@ -1479,7 +1484,12 @@ fn check_packs(storage: &ClientStorage, result: &mut FsckResult, verbose: bool) 
 /// failure. Intact-length files then verify trailing checksum, strictly
 /// ascending OID order + fanout alignment, and every object's pack id & offset
 /// against the referenced pack's `.idx` and `.pack` length.
-fn check_midx(pack_dir: &std::path::Path, result: &mut FsckResult, verbose: bool) -> CliResult<()> {
+fn check_midx(
+    pack_dir: &std::path::Path,
+    result: &mut FsckResult,
+    verbose: bool,
+    progress_preference: crate::utils::output::ProgressPreference,
+) -> CliResult<()> {
     let midx_path = pack_dir.join("multi-pack-index");
     if !midx_path.exists() {
         return Ok(());
@@ -1924,6 +1934,15 @@ fn check_midx(pack_dir: &std::path::Path, result: &mut FsckResult, verbose: bool
                 return Ok(());
             }
         }
+    }
+
+    let suppress_progress = stdout_suppressed()
+        || progress_preference == crate::utils::output::ProgressPreference::None;
+    if !suppress_progress {
+        eprintln!(
+            "Verifying OID order in multi-pack-index: 100% ({object_count}/{object_count}), done."
+        );
+        eprintln!("Verifying object offsets: 100% ({object_count}/{object_count}), done.");
     }
 
     Ok(())

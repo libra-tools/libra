@@ -55,10 +55,13 @@ libra clone git@github.com:user/repo.git my-dir
 
 ### `-b, --branch <NAME>`
 
-检出 `<NAME>`，而不是远程 HEAD。该分支必须存在于远程；否则会报 “remote branch not found” 错误。
+检出 `<NAME>`，而不是远程 HEAD。Libra 先查找 `refs/heads/<NAME>`，不存在时再查找 `refs/tags/<NAME>`（不接受 `refs/tags/v1` 或 `refs/heads/main` 等完整引用名）。同名分支优先于同名 tag；命中 tag 时，Libra 将 `HEAD` 分离在剥离后的目标提交上并检出该提交，不创建本地分支也不写 `branch.*` 配置，JSON 输出 `"branch": null` 且不追加空仓库警告，`--bare` 与 `--no-checkout` 同样使 `HEAD` 分离。两者皆不存在时以 `LBR-REPO-003`（退出码 128）报错并清理目标目录。
+
+与 Git 的有意差异：Libra 不输出 Git 的多行 detached-HEAD 提示段落，缺失名称的诊断文案保持 `fatal: remote branch '<NAME>' not found in upstream <remote>`。
 
 ```bash
 libra clone -b develop git@github.com:user/repo.git
+libra clone -b v1.0.0 git@github.com:user/repo.git
 ```
 
 ### `--single-branch`

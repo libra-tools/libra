@@ -839,9 +839,31 @@ fn path_has_conflict_stages(index: &Index, name: &str) -> bool {
     (1..=3).any(|stage| index.tracked(name, stage))
 }
 
-fn clear_conflict_stages(index: &mut Index, name: &str) {
+fn clear_conflict_stages(
+    index: &mut Index,
+    name: &str,
+) -> Option<(
+    Option<crate::utils::index_tx::ResolveUndoStage>,
+    Option<crate::utils::index_tx::ResolveUndoStage>,
+    Option<crate::utils::index_tx::ResolveUndoStage>,
+)> {
+    let capture = |idx: &Index, stage: u8| {
+        idx.get(name, stage)
+            .map(|entry| crate::utils::index_tx::ResolveUndoStage {
+                mode: entry.mode,
+                hash: entry.hash.to_string(),
+            })
+    };
+    let s1 = capture(index, 1);
+    let s2 = capture(index, 2);
+    let s3 = capture(index, 3);
     for stage in 1..=3 {
         index.remove(name, stage);
+    }
+    if s1.is_some() || s2.is_some() || s3.is_some() {
+        Some((s1, s2, s3))
+    } else {
+        None
     }
 }
 
@@ -1392,13 +1414,20 @@ async fn run_add_patch(
 }
 
 fn save_index(index: &Index, index_path: &Path) -> Result<(), AddError> {
-    index
-        .save(index_path)
-        .map_err(|source| AddError::IndexSave {
+    save_index_with_resolve_undo(index, index_path, &[])
+}
+
+fn save_index_with_resolve_undo(
+    index: &Index,
+    index_path: &Path,
+    resolve_undo: &[crate::utils::index_tx::PendingResolveUndo],
+) -> Result<(), AddError> {
+    crate::utils::index_tx::publish_with_resolve_undo(index, index_path, resolve_undo).map_err(
+        |source| AddError::IndexSave {
             path: index_path.to_path_buf(),
             source,
-        })?;
-    let _ = crate::utils::shared_perm::adjust_shared_perm_for_index(index_path);
+        },
+    )?;
     Ok(())
 }
 
@@ -2281,12 +2310,28 @@ async fn run_add_with_invocation(
         files
     };
 
+    let head_oid_for_resolve_undo = crate::internal::head::Head::current_commit()
+        .await
+        .unwrap_or_else(|| {
+            git_internal::hash::ObjectHash::zero_for_kind(git_internal::hash::get_hash_kind())
+        })
+        .to_string();
+    let mut resolve_undo_records: Vec<crate::utils::index_tx::PendingResolveUndo> = Vec::new();
+
     // Stage each file (`--renormalize` force-rewrites instead of diffing).
     for file in &files {
         let staged = if args.renormalize {
             renormalize_entry(file, &mut index, &workdir, file_mode)
         } else {
-            stage_a_file(file, &mut index, &workdir, file_mode).await
+            stage_a_file(
+                file,
+                &mut index,
+                &workdir,
+                file_mode,
+                &head_oid_for_resolve_undo,
+                &mut resolve_undo_records,
+            )
+            .await
         };
         match staged {
             Ok(action) => {
@@ -2368,7 +2413,7 @@ async fn run_add_with_invocation(
             stored_objects,
             source,
         })?;
-    save_index(&index, &index_path)?;
+    save_index_with_resolve_undo(&index, &index_path, &resolve_undo_records)?;
 
     check_ignored_only_error(add_output)
 }
@@ -2999,6 +3044,8 @@ async fn stage_a_file(
     index: &mut Index,
     workdir: &Path,
     file_mode: bool,
+    head_oid: &str,
+    resolve_undo_records: &mut Vec<crate::utils::index_tx::PendingResolveUndo>,
 ) -> Result<StagedAction, AddError> {
     let file_abs = workdir.join(file);
     if !util::is_sub_path(&file_abs, workdir) {
@@ -3049,7 +3096,19 @@ async fn stage_a_file(
             crate::utils::index_ext::update_preserving_file_mode_except_intent(
                 index, entry, file_mode,
             );
-            clear_conflict_stages(index, file_str);
+            if let Some((stage1, stage2, stage3)) = clear_conflict_stages(index, file_str)
+                && let Some(stage0) = index.get(file_str, 0)
+            {
+                resolve_undo_records.push(crate::utils::index_tx::PendingResolveUndo {
+                    path: file_str.to_string(),
+                    head: head_oid.to_string(),
+                    stage0_mode: stage0.mode,
+                    stage0_hash: stage0.hash.to_string(),
+                    stage1,
+                    stage2,
+                    stage3,
+                });
+            }
             Ok(StagedAction::Added)
         }
         FileStatus::Modified => {
@@ -3083,7 +3142,19 @@ async fn stage_a_file(
                     index, entry, file_mode,
                 );
             }
-            clear_conflict_stages(index, file_str);
+            if let Some((stage1, stage2, stage3)) = clear_conflict_stages(index, file_str)
+                && let Some(stage0) = index.get(file_str, 0)
+            {
+                resolve_undo_records.push(crate::utils::index_tx::PendingResolveUndo {
+                    path: file_str.to_string(),
+                    head: head_oid.to_string(),
+                    stage0_mode: stage0.mode,
+                    stage0_hash: stage0.hash.to_string(),
+                    stage1,
+                    stage2,
+                    stage3,
+                });
+            }
             Ok(if needs_entry || unmerged {
                 StagedAction::Modified
             } else {

@@ -41,13 +41,13 @@ use crate::{
             NoteRecord, NoteWriteOutcome, ObjectHashKind, ObjectIndexRecord,
             ObjectObliterationRecord, ObliterationRequest, ObliterationState, REFLOG_HEAD_REF_NAME,
             RefCasOutcome, RefKey, RefRecord, RefTarget, ReflogEntry, ReflogWrite,
-            RevisionOrdinalAppendOutcome, RevisionOrdinalMeta, is_valid_bridge_operation_id,
-            obliteration_fenced_read_error, obliteration_fenced_write_error,
-            should_promote_object_index_type, validate_bridge_publication_binding,
-            validate_hex_oid, validate_non_empty_identifier, validate_note_cas_op,
-            validate_notes_ref, validate_object_index_record, validate_obliteration_request,
-            validate_oid_for_hash_kind, validate_ref_key, validate_ref_target,
-            validate_reflog_writes_for_key, validate_revision_ordinal_append,
+            RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome,
+            RevisionOrdinalMeta, is_valid_bridge_operation_id, obliteration_fenced_read_error,
+            obliteration_fenced_write_error, should_promote_object_index_type,
+            validate_bridge_publication_binding, validate_hex_oid, validate_non_empty_identifier,
+            validate_note_cas_op, validate_notes_ref, validate_object_index_record,
+            validate_obliteration_request, validate_oid_for_hash_kind, validate_ref_key,
+            validate_ref_target, validate_reflog_writes_for_key, validate_revision_ordinal_append,
             validate_revision_ordinal_entries, validate_worktree_filter,
         },
         manifest::fsync_dir,
@@ -1330,6 +1330,34 @@ impl RedbGitStore {
             }
         }
 
+        // Enforce D/F namespace exclusivity for local branches inside the same
+        // WriteTransaction so concurrent `branch a` + `branch a/b` cannot both
+        // succeed.
+        if let (RefKey::LocalBranch { name: branch_name }, Some(_)) = (key, new_target) {
+            let mut existing_names = Vec::new();
+            let range = ref_table
+                .range((REF_TAG_LOCAL_BRANCH, "", "")..(REF_TAG_REMOTE_BRANCH, "", ""))
+                .map_err(|err| {
+                    map_redb_storage_err(err, "scan local branches for D/F conflict check")
+                })?;
+            for entry in range {
+                let (k, _) = entry.map_err(|err| {
+                    map_redb_storage_err(err, "read local branch key during D/F conflict check")
+                })?;
+                existing_names.push(k.value().2.to_string());
+            }
+            if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                branch_name,
+                existing_names.iter().map(String::as_str),
+                Some(branch_name.as_str()),
+            ) {
+                return Err(StorageBackendError::RefNamespaceConflict {
+                    target: branch_name.clone(),
+                    conflicting,
+                });
+            }
+        }
+
         // Apply reference mutation.
         match new_target {
             Some(target) => {
@@ -2053,6 +2081,308 @@ impl GitStore for RedbGitStore {
                 }
             }
             Ok((true, ()))
+        })
+        .await
+    }
+
+    async fn rename_local_branch_atomic(
+        &self,
+        req: &RenameBranchRequest,
+    ) -> StorageResult<RenameBranchOutcome> {
+        let old_key = RefKey::LocalBranch {
+            name: req.old_name.clone(),
+        };
+        let new_key = RefKey::LocalBranch {
+            name: req.new_name.clone(),
+        };
+        validate_ref_key(&old_key)?;
+        validate_ref_key(&new_key)?;
+        validate_worktree_filter(req.current_worktree_id.as_deref())?;
+
+        let req_owned = req.clone();
+        self.run_write_conditional(move |wtx| {
+            let mut ref_table = wtx
+                .open_table(REFERENCE_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reference table for branch rename"))?;
+
+            let old_encoded_key = encode_ref_key(&old_key);
+            let old_target = match ref_table
+                .get(old_encoded_key)
+                .map_err(|err| map_redb_storage_err(err, "read source branch ref"))?
+            {
+                Some(guard) => decode_ref_target(guard.value())?,
+                None => return Ok((false, RenameBranchOutcome::SourceNotFound)),
+            };
+            let old_commit = match &old_target {
+                RefTarget::Direct(oid) | RefTarget::Symbolic(oid) => oid.clone(),
+            };
+
+            let new_encoded_key = encode_ref_key(&new_key);
+            let destination_existed = ref_table
+                .get(new_encoded_key)
+                .map_err(|err| map_redb_storage_err(err, "read destination branch ref"))?
+                .is_some();
+            if destination_existed {
+                if crate::internal::branch::is_locked_branch(&req_owned.new_name) {
+                    return Ok((false, RenameBranchOutcome::DestinationLocked));
+                }
+                if !req_owned.force {
+                    return Ok((false, RenameBranchOutcome::DestinationExists));
+                }
+            } else if !req_owned.force
+                && crate::internal::branch::is_locked_branch(&req_owned.new_name)
+            {
+                return Ok((false, RenameBranchOutcome::DestinationLocked));
+            }
+
+            // Enforce D/F namespace exclusivity excluding `old_name` inside the
+            // same WriteTransaction.
+            {
+                let mut existing_names = Vec::new();
+                let range = ref_table
+                    .range((REF_TAG_LOCAL_BRANCH, "", "")..(REF_TAG_REMOTE_BRANCH, "", ""))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "scan local branches for rename D/F check")
+                    })?;
+                for entry in range {
+                    let (k, _) = entry.map_err(|err| {
+                        map_redb_storage_err(err, "read local branch key during rename D/F check")
+                    })?;
+                    existing_names.push(k.value().2.to_string());
+                }
+                if let Some(conflicting) = crate::internal::branch::find_df_conflict_branch(
+                    &req_owned.new_name,
+                    existing_names.iter().map(String::as_str),
+                    Some(req_owned.old_name.as_str()),
+                ) {
+                    return Ok((
+                        false,
+                        RenameBranchOutcome::NamespaceConflict { conflicting },
+                    ));
+                }
+            }
+
+            // Enforce worktree HEAD exclusivity and detect whether the current
+            // worktree HEAD needs to be re-pointed from `old_name` to `new_name`.
+            let mut update_current_head = false;
+            {
+                let range = ref_table
+                    .range((REF_TAG_LOCAL_HEAD_MAIN, "", "")..(REF_TAG_REMOTE_HEAD, "", ""))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "scan local HEAD rows for branch rename")
+                    })?;
+                for entry in range {
+                    let (k, v) = entry.map_err(|err| {
+                        map_redb_storage_err(err, "read local HEAD row during branch rename")
+                    })?;
+                    let head_key = decode_ref_key(k.value())?;
+                    let head_target = decode_ref_target(v.value())?;
+                    let is_current_wt =
+                        head_key.worktree_id() == req_owned.current_worktree_id.as_deref();
+                    if let RefTarget::Symbolic(ref branch) = head_target {
+                        if branch == &req_owned.old_name {
+                            if is_current_wt {
+                                update_current_head = true;
+                            } else {
+                                return Ok((
+                                    false,
+                                    RenameBranchOutcome::CheckedOutElsewhere {
+                                        branch: req_owned.old_name.clone(),
+                                        worktree_id: head_key
+                                            .worktree_id()
+                                            .unwrap_or("main")
+                                            .to_string(),
+                                    },
+                                ));
+                            }
+                        } else if destination_existed && branch == &req_owned.new_name {
+                            if is_current_wt {
+                                return Ok((
+                                    false,
+                                    RenameBranchOutcome::DestinationCheckedOutInCurrentWorktree,
+                                ));
+                            }
+                            return Ok((
+                                false,
+                                RenameBranchOutcome::CheckedOutElsewhere {
+                                    branch: req_owned.new_name.clone(),
+                                    worktree_id: head_key
+                                        .worktree_id()
+                                        .unwrap_or("main")
+                                        .to_string(),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Atomically write new branch ref, delete old branch ref, and
+            // re-point current worktree HEAD if attached to old_name.
+            let encoded_new_target = encode_versioned(
+                GIT_REF_CODEC_VERSION,
+                &RefTargetStored {
+                    target: old_target.clone(),
+                },
+            )?;
+            ref_table
+                .insert(new_encoded_key, encoded_new_target.as_slice())
+                .map_err(|err| map_redb_storage_err(err, "write renamed branch ref"))?;
+            let _ = ref_table
+                .remove(old_encoded_key)
+                .map_err(|err| map_redb_storage_err(err, "delete old branch ref"))?;
+            if update_current_head {
+                let current_head_key = RefKey::LocalHead {
+                    worktree_id: req_owned.current_worktree_id.clone(),
+                };
+                let encoded_head_key = encode_ref_key(&current_head_key);
+                let encoded_head_val = encode_versioned(
+                    GIT_REF_CODEC_VERSION,
+                    &RefTargetStored {
+                        target: RefTarget::Symbolic(req_owned.new_name.clone()),
+                    },
+                )?;
+                ref_table
+                    .insert(encoded_head_key, encoded_head_val.as_slice())
+                    .map_err(|err| map_redb_storage_err(err, "update HEAD for renamed branch"))?;
+            }
+            drop(ref_table);
+
+            // Atomically migrate branch reflog entries inside the SAME WriteTransaction.
+            let old_ref_name = format!("refs/heads/{}", req_owned.old_name);
+            let new_ref_name = format!("refs/heads/{}", req_owned.new_name);
+            let marker = encode_versioned(GIT_REFLOG_INDEX_CODEC_VERSION, &ReflogIndexMarker)?;
+            let mut idx_table = wtx
+                .open_table(REFLOG_BY_REF_INDEX)
+                .map_err(|err| map_redb_table_err(err, "open reflog_by_ref index for rename"))?;
+            let mut reflog_table = wtx
+                .open_table(REFLOG_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open reflog table for rename"))?;
+
+            // Clear any pre-existing destination reflog rows.
+            let stale_new_ids: Vec<u64> = {
+                let mut ids = Vec::new();
+                let range = idx_table
+                    .range(
+                        (new_ref_name.as_str(), "", 0u64)..=(new_ref_name.as_str(), "", u64::MAX),
+                    )
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "scan destination reflog rows for rename")
+                    })?;
+                for entry in range {
+                    let (k, _) = entry.map_err(|err| {
+                        map_redb_storage_err(err, "read destination reflog index key")
+                    })?;
+                    ids.push(k.value().2);
+                }
+                ids
+            };
+            for id in stale_new_ids {
+                let _ = idx_table
+                    .remove((new_ref_name.as_str(), "", id))
+                    .map_err(|err| map_redb_storage_err(err, "delete stale dst reflog index"))?;
+                let _ = reflog_table
+                    .remove(id)
+                    .map_err(|err| map_redb_storage_err(err, "delete stale dst reflog row"))?;
+            }
+
+            // Read all source reflog entries in ascending id order.
+            let old_entries: Vec<(u64, ReflogEntry)> = {
+                let mut rows = Vec::new();
+                let range = idx_table
+                    .range(
+                        (old_ref_name.as_str(), "", 0u64)..=(old_ref_name.as_str(), "", u64::MAX),
+                    )
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "scan source reflog rows for rename")
+                    })?;
+                for entry in range {
+                    let (k, _) = entry
+                        .map_err(|err| map_redb_storage_err(err, "read source reflog index key"))?;
+                    let id = k.value().2;
+                    let row = reflog_table
+                        .get(id)
+                        .map_err(|err| map_redb_storage_err(err, "read source reflog row"))?
+                        .ok_or_else(|| StorageBackendError::BackendInternal {
+                            detail: "reflog_by_ref index references missing reflog row".to_string(),
+                        })?;
+                    rows.push((id, decode_reflog_row(id, row.value())?));
+                }
+                rows
+            };
+
+            let mut max_old_ts: i64 = 0;
+            let mut migrated_writes: Vec<ReflogWrite> = Vec::with_capacity(old_entries.len() + 1);
+            for (old_id, entry) in old_entries {
+                if entry.timestamp > max_old_ts {
+                    max_old_ts = entry.timestamp;
+                }
+                migrated_writes.push(ReflogWrite {
+                    ref_name: new_ref_name.clone(),
+                    old_oid: entry.old_oid,
+                    new_oid: entry.new_oid,
+                    timestamp: entry.timestamp,
+                    committer_name: entry.committer_name,
+                    committer_email: entry.committer_email,
+                    action: entry.action,
+                    message: entry.message,
+                    worktree_id: entry.worktree_id,
+                });
+                let _ = idx_table
+                    .remove((old_ref_name.as_str(), "", old_id))
+                    .map_err(|err| map_redb_storage_err(err, "delete old reflog index"))?;
+                let _ = reflog_table
+                    .remove(old_id)
+                    .map_err(|err| map_redb_storage_err(err, "delete old reflog row"))?;
+            }
+
+            let mut append_write = req_owned.append_reflog.clone();
+            append_write.ref_name = new_ref_name.clone();
+            append_write.old_oid = old_commit.clone();
+            append_write.new_oid = old_commit.clone();
+            if append_write.timestamp < max_old_ts {
+                append_write.timestamp = max_old_ts;
+            }
+            migrated_writes.push(append_write);
+
+            // Drop tables briefly only if next_reflog_id needs wtx? Let's check:
+            // next_reflog_id opens GIT_SEQ_TABLE on wtx (a different table), so
+            // it's safe to keep idx_table and reflog_table open simultaneously.
+            for entry in migrated_writes {
+                let id = next_reflog_id(wtx)?;
+                let wt_scope = entry.worktree_id.clone().unwrap_or_default();
+                let encoded = encode_versioned(
+                    GIT_REFLOG_CODEC_VERSION,
+                    &ReflogStoredRow {
+                        ref_name: entry.ref_name.clone(),
+                        old_oid: entry.old_oid,
+                        new_oid: entry.new_oid,
+                        timestamp: entry.timestamp,
+                        committer_name: entry.committer_name,
+                        committer_email: entry.committer_email,
+                        action: entry.action,
+                        message: entry.message,
+                        worktree_id: entry.worktree_id,
+                    },
+                )?;
+                reflog_table
+                    .insert(id, encoded.as_slice())
+                    .map_err(|err| map_redb_storage_err(err, "insert migrated reflog row"))?;
+                idx_table
+                    .insert(
+                        (entry.ref_name.as_str(), wt_scope.as_str(), id),
+                        marker.as_slice(),
+                    )
+                    .map_err(|err| map_redb_storage_err(err, "insert migrated reflog index"))?;
+            }
+
+            Ok((
+                true,
+                RenameBranchOutcome::Applied {
+                    commit_oid: old_commit,
+                    destination_existed,
+                },
+            ))
         })
         .await
     }

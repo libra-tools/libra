@@ -240,7 +240,8 @@ async fn apply_one_update_with_store(
                     },
                     &storage_name,
                 )
-                .await;
+                .await
+                .map_err(|e| format!("failed to build reflog for '{remote_ref}': {e}"))?;
                 let expected_target =
                     crate::storage::git_store::RefTarget::Direct(found.to_string());
                 let outcome = store
@@ -284,7 +285,8 @@ async fn apply_one_update_with_store(
                     },
                     &storage_name,
                 )
-                .await;
+                .await
+                .map_err(|e| format!("failed to build reflog for '{remote_ref}': {e}"))?;
                 let expected_target = current
                     .as_ref()
                     .map(|oid| crate::storage::git_store::RefTarget::Direct(oid.clone()));

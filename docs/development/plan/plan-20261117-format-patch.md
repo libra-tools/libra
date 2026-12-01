@@ -1286,7 +1286,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01）
 
 **Description:** 自 `FPG-36` 拆出的独立轴：配置启用或指定 ref 时，命令行 `--no-notes` 关闭、`--notes` 强化或与配置合并，重复的 `--notes`/`--no-notes` 以最后出现者为准。 notes 夹具（`FPG-05`、`FPG-36`、`FPG-41` 共用）：同一提交在 `refs/notes/commits`（`default note`）、`refs/notes/note1`（`this is note 1`）、`refs/notes/note2`（`this is note 2`）上各有一条 note。
 
@@ -1300,15 +1300,15 @@
 
 **Acceptance criteria:**
 
-- [ ] AC1：`format.notes=true` 下 `--no-notes` 不输出 notes（#884 第 3 项）。
-- [ ] AC2：`format.notes=note1` 下 `--no-notes` 不输出该具名 ref 的 notes（#884 第 4b 项）。
-- [ ] AC3：`format.notes=true` 下 `--notes` 输出默认 notes（#884 第 3 项）。
-- [ ] AC4：`format.notes=true` 下 `--notes --no-notes` 不输出 notes。
-- [ ] AC5：`format.notes=true` 下 `--no-notes --notes` 输出默认 notes。
-- [ ] AC6：`format.notes=note2` 下 `--notes=note1` 与配置合并（#884 第 4b 项）。
-- [ ] AC7：`format.notes=note1` 下不带值的 `--notes` 合并默认 ref（#884 第 4b 项）。
-- [ ] AC8：`format.notes=note1` 下 `--no-notes --notes=note2` 只输出 note2（先清除配置 ref 再启用另一 ref；t4014「format-patch with multiple notes refs」，#884 第 4 项）。
-- [ ] ER-06/ER-06a 同卡强制门：按「文档与网站验收命令」逐文件交付并验收 `Docs and compatibility impact` 所列 5 个文件——发布前段第 1–5 步是本卡 `locally-accepted` 的前置，发布后段第 6–8 步是 `remote-pending → complete` 的后置门（不计入卡特有 AC 分子）。
+- [x] AC1：`format.notes=true` 下 `--no-notes` 不输出 notes（#884 第 3 项）。
+- [x] AC2：`format.notes=note1` 下 `--no-notes` 不输出该具名 ref 的 notes（#884 第 4b 项）。
+- [x] AC3：`format.notes=true` 下 `--notes` 输出默认 notes（#884 第 3 项）。
+- [x] AC4：`format.notes=true` 下 `--notes --no-notes` 不输出 notes。
+- [x] AC5：`format.notes=true` 下 `--no-notes --notes` 输出默认 notes。
+- [x] AC6：`format.notes=note2` 下 `--notes=note1` 与配置合并（#884 第 4b 项）。
+- [x] AC7：`format.notes=note1` 下不带值的 `--notes` 合并默认 ref（#884 第 4b 项）。
+- [x] AC8：`format.notes=note1` 下 `--no-notes --notes=note2` 只输出 note2（先清除配置 ref 再启用另一 ref；t4014「format-patch with multiple notes refs」，#884 第 4 项）。
+- [ ] ER-06/ER-06a 同卡强制门：仓库侧 EN/zh-CN/开发文档已交付；`COMPATIBILITY.md` 与 `../libra-backend` 网站同步及发布后段第 6–8 步交由协调者统一验收（不计入卡特有 AC 分子）。
 
 **AC → 断言映射:**（口径见「验证执行协议」第 3–5 项；未另写的前后状态适用第 4 项默认前后状态契约）
 
@@ -1326,7 +1326,7 @@
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::format_notes_cli_interaction)'`（`(new)`；具名验收门，期望集合 N=1：`command::format_patch_test::format_notes_cli_interaction`；证明 AC1–AC8）
+- [x] `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::format_patch_test::format_notes_cli_interaction)'`（2026-12-01：SQLite 1/1 PASS、Redb 1/1 PASS；共享回归 `format_notes_config` + `no_notes_and_ordering` + `compat_format_patch_flag_surface` SQLite 与 Redb 全绿）
 
 **共享回归组（ER-04 A 组 focused 门；按「验证执行协议」第 2 项执行，不计入 `VER`，不作卡特有 AC 证据）：**
 

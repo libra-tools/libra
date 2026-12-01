@@ -15,12 +15,15 @@
 //! given a hash that does not identify a real blob.
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
-use git_internal::internal::index::{Index, IndexEntry};
+use git_internal::internal::{
+    index::{Index, IndexEntry, Time},
+    object::blob::Blob,
+};
 
 use crate::utils::pathspec::PathspecSet;
 
@@ -165,6 +168,234 @@ pub fn refresh_unchanged_tracked(
         smudged,
         index_changed,
     }
+}
+
+fn is_non_regular_probe_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::ELOOP | libc::EISDIR | libc::ENOTDIR | libc::ENXIO)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn raw_lstat_times(lstat: &crate::utils::beneath::RawLstat) -> (SystemTime, SystemTime) {
+    let ctime = SystemTime::UNIX_EPOCH
+        + Duration::new(
+            lstat.ctime_sec.max(0) as u64,
+            lstat.ctime_nsec.max(0) as u32,
+        );
+    let mtime = SystemTime::UNIX_EPOCH
+        + Duration::new(
+            lstat.mtime_sec.max(0) as u64,
+            lstat.mtime_nsec.max(0) as u32,
+        );
+    (ctime, mtime)
+}
+
+fn raw_lstat_matches(lstat: &crate::utils::beneath::RawLstat, index: &Index, name: &str) -> bool {
+    let Some(entry) = index.get(name, 0) else {
+        return false;
+    };
+    if lstat.len as u32 != entry.size {
+        return false;
+    }
+    let (disk_ctime, disk_mtime) = raw_lstat_times(lstat);
+    entry.ctime == Time::from_system_time(disk_ctime)
+        && entry.mtime == Time::from_system_time(disk_mtime)
+}
+
+/// Descriptor-relative variant of [`refresh_unchanged_tracked`] that opens
+/// `workdir` once via [`crate::utils::beneath::open_root`] and stats/hashes
+/// each candidate directly from its opened descriptor (no pathname reopens or
+/// TOCTOU window between preflight probe and content read).
+///
+/// Missing entries and entry-type changes (e.g. regular file replaced by
+/// symlink/directory/special file) are skipped silently like
+/// [`refresh_unchanged_tracked`]; unexpected I/O or permission errors while
+/// opening, stating, or reading a tracked entry fail closed with `Err`.
+pub fn refresh_unchanged_tracked_beneath(
+    index: &mut Index,
+    workdir: &Path,
+    file_mode: bool,
+    index_file_mtime: Option<SystemTime>,
+) -> Result<UnchangedRefresh, String> {
+    let root = crate::utils::beneath::open_root(workdir)
+        .map_err(|err| format!("failed to open working directory: {err}"))?;
+    let candidates: Vec<(String, u32, git_internal::hash::ObjectHash, bool)> = index
+        .tracked_entries(0)
+        .into_iter()
+        .filter(|entry| !entry.flags.intent_to_add)
+        .filter(|entry| {
+            ![1u8, 2, 3]
+                .iter()
+                .any(|stage| index.get(&entry.name, *stage).is_some())
+        })
+        .map(|entry| {
+            (
+                entry.name.clone(),
+                entry.mode,
+                entry.hash,
+                entry.flags.skip_worktree,
+            )
+        })
+        .collect();
+
+    let mut cleared_assume_valid = false;
+    let mut refreshed = Vec::new();
+    let mut smudged = Vec::new();
+
+    for (name, mode, hash, skip_worktree) in candidates {
+        if index
+            .get(&name, 0)
+            .is_some_and(|entry| entry.flags.assume_valid)
+        {
+            cleared_assume_valid = true;
+            crate::utils::index_ext::clear_assume_valid(index, &name, 0);
+        }
+        if skip_worktree {
+            continue;
+        }
+        let rel = Path::new(&name);
+        let entry_type = mode & 0o170000;
+
+        if entry_type == 0o160000 {
+            if let Err(err) = crate::utils::beneath::lstat_beneath(&root, rel)
+                && err.kind() != io::ErrorKind::NotFound
+                && err.kind() != io::ErrorKind::NotADirectory
+                && !is_non_regular_probe_error(&err)
+            {
+                return Err(format!("failed to stat {name}: {err}"));
+            }
+            continue;
+        }
+
+        if entry_type == 0o120000 {
+            let lstat = match crate::utils::beneath::lstat_beneath(&root, rel) {
+                Ok(lstat) => lstat,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.kind() == io::ErrorKind::InvalidInput
+                        || err.kind() == io::ErrorKind::NotADirectory
+                        || is_non_regular_probe_error(&err) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(format!("failed to stat symlink {name}: {err}")),
+            };
+            if !lstat.is_symlink {
+                continue;
+            }
+            let target_bytes = match crate::utils::beneath::read_symlink_beneath(&root, rel) {
+                Ok(bytes) => bytes,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.kind() == io::ErrorKind::InvalidInput
+                        || err.kind() == io::ErrorKind::NotADirectory
+                        || is_non_regular_probe_error(&err) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(format!("failed to read symlink {name}: {err}")),
+            };
+            let actual = Blob::from_content_bytes(target_bytes).id;
+            let (disk_ctime, disk_mtime) = raw_lstat_times(&lstat);
+            if !raw_lstat_matches(&lstat, index, &name) {
+                if actual == hash {
+                    let mut entry = IndexEntry::new_from_blob(name.clone(), hash, lstat.len as u32);
+                    entry.mode = mode;
+                    entry.ctime = Time::from_system_time(disk_ctime);
+                    entry.mtime = Time::from_system_time(disk_mtime);
+                    crate::utils::index_ext::update_preserving_flags(index, entry);
+                    refreshed.push(PathBuf::from(&name));
+                }
+            } else {
+                let trusted = index_file_mtime.is_some_and(|snapshot| disk_mtime < snapshot);
+                if !trusted && actual != hash {
+                    let mut entry = IndexEntry::new_from_blob(name.clone(), hash, lstat.len as u32);
+                    entry.mode = mode;
+                    crate::utils::index_ext::update_preserving_flags(index, entry);
+                    smudged.push(PathBuf::from(&name));
+                }
+            }
+            continue;
+        }
+
+        let mut file = match crate::utils::beneath::open_file_beneath_nonblocking(&root, rel) {
+            Ok(file) => file,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.kind() == io::ErrorKind::InvalidInput
+                    || err.kind() == io::ErrorKind::NotADirectory
+                    || is_non_regular_probe_error(&err) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(format!("failed to open {name}: {err}")),
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|err| format!("failed to stat {name}: {err}"))?;
+        if !metadata.is_file() {
+            continue;
+        }
+        if file_mode {
+            let disk_exec = is_executable(&metadata);
+            if disk_exec != (mode & 0o111 != 0) {
+                continue;
+            }
+        }
+
+        if !stat_matches(&metadata, index, &name) {
+            let actual = crate::command::calc_regular_file_blob_hash_from_file(
+                &mut file, workdir, &root, rel,
+            )
+            .map_err(|err| format!("failed to read {name}: {err}"))?;
+            if actual == Some(hash) {
+                let mut entry = IndexEntry::new(&metadata, hash, name.clone());
+                entry.mode = mode;
+                crate::utils::index_ext::update_preserving_flags(index, entry);
+                refreshed.push(PathBuf::from(&name));
+            }
+        } else {
+            let trusted = match (metadata.modified(), index_file_mtime) {
+                (Ok(mtime), Some(snapshot)) => mtime < snapshot,
+                _ => false,
+            };
+            if !trusted {
+                let actual = crate::command::calc_regular_file_blob_hash_from_file(
+                    &mut file, workdir, &root, rel,
+                )
+                .map_err(|err| format!("failed to read {name}: {err}"))?;
+                if actual != Some(hash) {
+                    let mut entry = IndexEntry::new(&metadata, hash, name.clone());
+                    entry.mode = mode;
+                    let zero = || Time::from_system_time(SystemTime::UNIX_EPOCH);
+                    entry.ctime = zero();
+                    entry.mtime = zero();
+                    entry.dev = 0;
+                    entry.ino = 0;
+                    entry.uid = 0;
+                    entry.gid = 0;
+                    crate::utils::index_ext::update_preserving_flags(index, entry);
+                    smudged.push(PathBuf::from(&name));
+                }
+            }
+        }
+    }
+
+    let index_changed = cleared_assume_valid || !refreshed.is_empty() || !smudged.is_empty();
+    Ok(UnchangedRefresh {
+        refreshed,
+        smudged,
+        index_changed,
+    })
 }
 
 /// Outcome of [`refresh_unchanged_tracked`].
@@ -670,5 +901,166 @@ mod tests {
             .expect("restore mode");
         assert!(hash_result.is_err(), "the LFS read failure is an Err");
         assert_eq!(outcome.smudged, vec![std::path::PathBuf::from("big.bin")]);
+    }
+
+    #[test]
+    fn beneath_refresh_updates_regular_file_and_smudges_racy_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("clean.txt"), "hello\n").expect("write clean");
+        std::fs::write(dir.path().join("racy.txt"), "edited\n").expect("write racy");
+        let racy_meta = std::fs::symlink_metadata(dir.path().join("racy.txt")).expect("racy stat");
+
+        let mut index = Index::new();
+        // `clean.txt` has zeroed stat (as rebuilt from a tree) and matching content.
+        index.add(IndexEntry::new_from_blob(
+            "clean.txt".to_string(),
+            Blob::from_content("hello\n").id,
+            6,
+        ));
+        // `racy.txt` matches worktree stat but has different staged content and
+        // is not strictly older than `snapshot`.
+        index.add(IndexEntry::new(
+            &racy_meta,
+            Blob::from_content("staged\n").id,
+            "racy.txt".to_string(),
+        ));
+        let snapshot = racy_meta.modified().expect("mtime") - Duration::from_secs(2);
+
+        let outcome =
+            super::refresh_unchanged_tracked_beneath(&mut index, dir.path(), true, Some(snapshot))
+                .expect("beneath refresh succeeds");
+        assert_eq!(
+            outcome.refreshed,
+            vec![std::path::PathBuf::from("clean.txt")]
+        );
+        assert_eq!(outcome.smudged, vec![std::path::PathBuf::from("racy.txt")]);
+        assert!(outcome.index_changed);
+
+        let clean_entry = index.get("clean.txt", 0).expect("clean entry");
+        let zero = Time::from_system_time(std::time::UNIX_EPOCH);
+        assert!(clean_entry.mtime != zero, "clean stat refreshed");
+        let racy_entry = index.get("racy.txt", 0).expect("racy entry");
+        assert!(
+            racy_entry.mtime == zero && racy_entry.ctime == zero,
+            "racy stat zeroed"
+        );
+    }
+
+    #[test]
+    fn beneath_refresh_skips_missing_type_changes_and_handles_symlink_and_gitlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("dir_replaced")).expect("mkdir");
+        std::fs::create_dir(dir.path().join("submod")).expect("mkdir submod");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("target.txt", dir.path().join("sym_ok"))
+                .expect("create tracked symlink");
+            std::os::unix::fs::symlink("elsewhere", dir.path().join("file_now_sym"))
+                .expect("create replacement symlink");
+        }
+
+        let mut index = Index::new();
+        index.add(IndexEntry::new_from_blob(
+            "missing.txt".to_string(),
+            Blob::from_content("gone\n").id,
+            5,
+        ));
+        index.add(IndexEntry::new_from_blob(
+            "dir_replaced".to_string(),
+            Blob::from_content("was-file\n").id,
+            9,
+        ));
+        let mut gitlink =
+            IndexEntry::new_from_blob("submod".to_string(), Blob::from_content("commit").id, 0);
+        gitlink.mode = 0o160000;
+        index.add(gitlink);
+        #[cfg(unix)]
+        {
+            index.add(IndexEntry::new_from_blob(
+                "file_now_sym".to_string(),
+                Blob::from_content("was-file\n").id,
+                9,
+            ));
+            let mut sym = IndexEntry::new_from_blob(
+                "sym_ok".to_string(),
+                Blob::from_content_bytes(b"target.txt".to_vec()).id,
+                10,
+            );
+            sym.mode = 0o120000;
+            index.add(sym);
+        }
+
+        let outcome = super::refresh_unchanged_tracked_beneath(&mut index, dir.path(), true, None)
+            .expect("missing, typechange, gitlink, and symlink must not fail");
+        let zero = Time::from_system_time(std::time::UNIX_EPOCH);
+        assert_eq!(index.get("missing.txt", 0).expect("missing").mtime, zero);
+        assert_eq!(index.get("dir_replaced", 0).expect("dir").mtime, zero);
+        assert_eq!(index.get("submod", 0).expect("gitlink").mtime, zero);
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                index.get("file_now_sym", 0).expect("file_now_sym").mtime,
+                zero
+            );
+            assert_eq!(outcome.refreshed, vec![std::path::PathBuf::from("sym_ok")]);
+            assert_ne!(index.get("sym_ok", 0).expect("sym_ok").mtime, zero);
+        }
+        #[cfg(not(unix))]
+        let _ = outcome;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn beneath_refresh_fails_closed_on_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: `geteuid` only reads the process credential and has no pointer argument.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("secret.txt");
+        std::fs::write(&path, "topsecret\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+        let mut index = Index::new();
+        index.add(IndexEntry::new_from_blob(
+            "secret.txt".to_string(),
+            Blob::from_content("topsecret\n").id,
+            10,
+        ));
+        let err = super::refresh_unchanged_tracked_beneath(&mut index, dir.path(), true, None)
+            .expect_err("unreadable regular file must fail closed");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("restore mode");
+        assert!(err.contains("failed to open secret.txt"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_descriptor_hash_ignores_concurrent_leaf_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rel = std::path::Path::new("target.txt");
+        let full = dir.path().join(rel);
+        std::fs::write(&full, "original-bytes\n").expect("write original");
+
+        let root = crate::utils::beneath::open_root(dir.path()).expect("open root");
+        let mut handle = crate::utils::beneath::open_file_beneath_nonblocking(&root, rel)
+            .expect("open pinned leaf");
+
+        // Replace the pathname with an escaping symlink / different file AFTER
+        // opening the descriptor; hashing the pinned descriptor must still see
+        // the original inode's bytes and never follow the replacement.
+        std::fs::remove_file(&full).expect("unlink original");
+        std::fs::write(&full, "attacker-replacement\n").expect("write replacement");
+
+        let actual = crate::command::calc_regular_file_blob_hash_from_file(
+            &mut handle,
+            dir.path(),
+            &root,
+            rel,
+        )
+        .expect("hash pinned descriptor");
+        assert_eq!(actual, Some(Blob::from_content("original-bytes\n").id));
     }
 }

@@ -376,7 +376,7 @@ async fn worktree_layout_capability_upgrade_is_metadata_only_and_idempotent() {
             .unwrap(),
         SchemaCompatibility::UpgradeRequired {
             current_version: Some(2026101902),
-            latest_version: 2026111702,
+            latest_version: 2026120101,
         }
     ));
 }
@@ -432,7 +432,7 @@ async fn worktree_layout_capability_is_present_in_a_fresh_repository() {
         db::schema::current_schema_version_for_role(&conn, DatabaseRole::Repository)
             .await
             .unwrap(),
-        Some(2026111702)
+        Some(2026120101)
     );
     conn.close().await.unwrap();
     let reopened =
@@ -454,8 +454,8 @@ async fn agent_session_commit_schema_is_repository_only_and_forward_only() {
     assert!(commit.down.is_none(), "CX-11 stays forward-only");
     assert_eq!(
         repository.last().map(|migration| migration.version),
-        Some(2026111702),
-        "PI-01 is the repository tip after the session-commit barrier"
+        Some(2026120101),
+        "SY-01 symbolic_reference is the repository tip after PM-01"
     );
     for role in [
         DatabaseRole::GlobalConfig,
@@ -489,7 +489,7 @@ async fn agent_session_commit_schema_is_repository_only_and_forward_only() {
         db::schema::current_schema_version_for_role(&conn, DatabaseRole::Repository)
             .await
             .unwrap(),
-        Some(2026111702)
+        Some(2026120101)
     );
     let error = all_builtin_runner()
         .unwrap()
@@ -6382,11 +6382,16 @@ async fn pre_hermes_repository() -> CheckRebuildRepo {
         .rollback_to(&conn, PRE_HERMES_TIP)
         .await
         .expect("take the repository below the hermes CHECK");
-    // PM-01's symbolic_ref migration is newer than the hermes CHECK, so a
-    // rollback below it removes that version first.
+    // SY-01 (`symbolic_reference`) and PM-01 (`symbolic_ref`) are newer than the
+    // hermes CHECK, so rolling back below hermes removes them first.
     assert_eq!(
         rolled_back,
-        vec![2026111702, PI_CHECK_VERSION, HERMES_CHECK_VERSION]
+        vec![
+            2026120101,
+            2026111702,
+            PI_CHECK_VERSION,
+            HERMES_CHECK_VERSION
+        ]
     );
     for kind in KINDS_BEFORE_HERMES {
         check_rebuild_exec(
@@ -8403,4 +8408,426 @@ async fn symbolic_ref_triggers_enforce_exclusivity() {
         .await
         .expect_err("AC6 rename must fail");
     assert!(is_trigger_error(&error), "AC6 error: {error}");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #556 SY-01: Repository-only `symbolic_reference` table, scoped unique
+// index, role isolation, fresh/upgrade convergence, idempotency, guarded down,
+// and fault-injection rollback.
+// ---------------------------------------------------------------------------
+
+const SY01_VERSION: i64 = 2026120101;
+const PRE_SY01_VERSION: i64 = 2026111702;
+
+async fn sy01_table_columns(conn: &DatabaseConnection) -> Vec<(String, String, i64)> {
+    let rows = conn
+        .query_all_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "PRAGMA table_info('symbolic_reference')",
+        ))
+        .await
+        .expect("pragma table_info");
+    rows.into_iter()
+        .map(|row| {
+            let name: String = row.try_get("", "name").expect("col name");
+            let col_type: String = row.try_get("", "type").expect("col type");
+            let notnull: i64 = row.try_get("", "notnull").expect("col notnull");
+            (name, col_type, notnull)
+        })
+        .collect()
+}
+
+async fn sy01_index_sql(conn: &DatabaseConnection, index_name: &str) -> Option<String> {
+    let row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            [index_name.into()],
+        ))
+        .await
+        .expect("query sqlite_master index");
+    row.and_then(|r| r.try_get_by_index::<Option<String>>(0).ok().flatten())
+}
+
+#[tokio::test]
+async fn sy01_schema_and_unique_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repo.db");
+    let conn = db::create_database_for_role(path.to_str().unwrap(), DatabaseRole::Repository)
+        .await
+        .expect("create repository db");
+
+    assert!(table_exists(&conn, "symbolic_reference").await);
+    let cols = sy01_table_columns(&conn).await;
+    assert_eq!(
+        cols,
+        vec![
+            ("id".to_string(), "INTEGER".to_string(), 0),
+            ("name".to_string(), "TEXT".to_string(), 1),
+            ("target".to_string(), "TEXT".to_string(), 1),
+            ("worktree_id".to_string(), "TEXT".to_string(), 0),
+        ]
+    );
+
+    let idx_sql = sy01_index_sql(&conn, "idx_symbolic_reference_name_scope")
+        .await
+        .expect("unique index must exist");
+    assert!(
+        idx_sql.contains("UNIQUE") && idx_sql.contains("COALESCE"),
+        "unexpected index SQL: {idx_sql}"
+    );
+
+    // Shared scope (`worktree_id IS NULL`) rejects duplicate `name`.
+    conn.execute_unprepared(
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/dangling-symref', 'nowhere', NULL)",
+    )
+    .await
+    .expect("insert shared symref");
+    let dup_shared = conn
+        .execute_unprepared(
+            "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/dangling-symref', 'refs/heads/main', NULL)",
+        )
+        .await;
+    assert!(
+        dup_shared.is_err(),
+        "duplicate shared (NULL worktree_id) name must violate unique index"
+    );
+
+    // Empty-string worktree_id collides with NULL via COALESCE(worktree_id, '').
+    let dup_empty_wt = conn
+        .execute_unprepared(
+            "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/dangling-symref', 'nowhere', '')",
+        )
+        .await;
+    assert!(
+        dup_empty_wt.is_err(),
+        "empty-string worktree_id must collide with NULL scope"
+    );
+
+    // Distinct worktree scopes can hold the same root symref name independently.
+    conn.execute_unprepared(
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('DANGLING_HEAD', 'refs/heads/missing', 'wt-a')",
+    )
+    .await
+    .expect("insert wt-a DANGLING_HEAD");
+    conn.execute_unprepared(
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('DANGLING_HEAD', 'refs/heads/other', 'wt-b')",
+    )
+    .await
+    .expect("insert wt-b DANGLING_HEAD");
+    let dup_wt = conn
+        .execute_unprepared(
+            "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('DANGLING_HEAD', 'refs/heads/dup', 'wt-a')",
+        )
+        .await;
+    assert!(
+        dup_wt.is_err(),
+        "duplicate name in same worktree_id must violate unique index"
+    );
+
+    // An old runner capped at PRE_SY01_VERSION observes a future schema version.
+    let mut old_runner = MigrationRunner::new();
+    old_runner
+        .extend(
+            builtin_migrations()
+                .into_iter()
+                .filter(|m| m.version <= PRE_SY01_VERSION),
+        )
+        .unwrap();
+    let current = old_runner.current_version_readonly(&conn).await.unwrap();
+    assert_eq!(current, Some(SY01_VERSION));
+    assert_eq!(old_runner.max_registered_version(), Some(PRE_SY01_VERSION));
+    assert!(current > old_runner.max_registered_version());
+}
+
+#[tokio::test]
+async fn sy01_repository_role_is_isolated() {
+    // Only Repository registers SY01_VERSION.
+    assert!(
+        db::schema::migrations_for_role(DatabaseRole::Repository)
+            .iter()
+            .any(|m| m.version == SY01_VERSION && m.name == "symbolic_reference")
+    );
+    for role in [
+        DatabaseRole::GlobalConfig,
+        DatabaseRole::SystemConfig,
+        DatabaseRole::Derived,
+    ] {
+        assert!(
+            db::schema::migrations_for_role(role)
+                .iter()
+                .all(|m| m.version != SY01_VERSION),
+            "role {role:?} must not register SY-01 migration"
+        );
+    }
+
+    // GlobalConfig and SystemConfig keep configuration ledger & config_kv unchanged.
+    for role in [DatabaseRole::GlobalConfig, DatabaseRole::SystemConfig] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.db");
+        let conn = db::create_database_for_role(path.to_str().unwrap(), role)
+            .await
+            .expect("create config db");
+        conn.execute_unprepared("INSERT INTO config_kv (key, value) VALUES ('user.name', 'Alice')")
+            .await
+            .expect("seed config_kv row");
+        assert!(!table_exists(&conn, "symbolic_reference").await);
+        assert!(!table_exists(&conn, "schema_versions").await);
+        let applied = db::schema::upgrade_connection_for_role(&conn, role)
+            .await
+            .expect("re-upgrade config role");
+        assert!(applied.applied_versions.is_empty());
+        assert!(!table_exists(&conn, "symbolic_reference").await);
+        let value: String = conn
+            .query_one_raw(Statement::from_string(
+                conn.get_database_backend(),
+                "SELECT value FROM config_kv WHERE key = 'user.name'",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(value, "Alice");
+    }
+
+    // Derived database refuses migrations and remains byte-identical.
+    let dir = tempfile::tempdir().unwrap();
+    let derived_path = dir.path().join("derived.db");
+    std::fs::write(&derived_path, b"derived-sentinel-bytes").unwrap();
+    let before = std::fs::read(&derived_path).unwrap();
+    let derived_conn = Database::connect("sqlite::memory:").await.unwrap();
+    assert!(
+        db::schema::upgrade_connection_for_role(&derived_conn, DatabaseRole::Derived)
+            .await
+            .is_err(),
+        "Derived role must refuse migration execution"
+    );
+    assert_eq!(
+        std::fs::read(&derived_path).unwrap(),
+        before,
+        "Derived file bytes must remain untouched"
+    );
+}
+
+#[tokio::test]
+async fn sy01_fresh_and_upgrade_converge() {
+    // 1. Fresh repository via create_database_for_role.
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let fresh_path = fresh_dir.path().join("fresh.db");
+    let fresh_conn =
+        db::create_database_for_role(fresh_path.to_str().unwrap(), DatabaseRole::Repository)
+            .await
+            .expect("fresh repository db");
+
+    // 2. Upgraded repository: bootstrap + run up to PRE_SY01_VERSION, then upgrade to tip.
+    let (_up_dir, up_url, _up_path) = fresh_db_url();
+    let up_conn = connect(&up_url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner
+        .run_pending_up_to(&up_conn, PRE_SY01_VERSION)
+        .await
+        .expect("migrate up to pre-SY-01");
+    assert!(
+        !table_exists(&up_conn, "symbolic_reference").await,
+        "pre-SY-01 DB must not have symbolic_reference yet"
+    );
+    let newly_applied = runner
+        .run_pending(&up_conn)
+        .await
+        .expect("upgrade pre-SY-01 to SY-01");
+    assert_eq!(newly_applied, vec![SY01_VERSION]);
+
+    // Both converge to identical table columns, index SQL, and receipt version.
+    assert_eq!(
+        sy01_table_columns(&fresh_conn).await,
+        sy01_table_columns(&up_conn).await
+    );
+    assert_eq!(
+        sy01_index_sql(&fresh_conn, "idx_symbolic_reference_name_scope").await,
+        sy01_index_sql(&up_conn, "idx_symbolic_reference_name_scope").await
+    );
+    assert_eq!(
+        runner.current_version(&fresh_conn).await.unwrap(),
+        Some(SY01_VERSION)
+    );
+    assert_eq!(
+        runner.current_version(&up_conn).await.unwrap(),
+        Some(SY01_VERSION)
+    );
+}
+
+#[tokio::test]
+async fn sy01_up_is_idempotent() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner
+        .run_pending_up_to(&conn, PRE_SY01_VERSION)
+        .await
+        .unwrap();
+    assert_eq!(runner.run_pending(&conn).await.unwrap(), vec![SY01_VERSION]);
+
+    conn.execute_unprepared(
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/topic', 'refs/heads/main', NULL)",
+    )
+    .await
+    .expect("seed symref row");
+
+    let cols_before = sy01_table_columns(&conn).await;
+    let idx_before = sy01_index_sql(&conn, "idx_symbolic_reference_name_scope").await;
+
+    // Second run_pending is a complete no-op.
+    assert!(runner.run_pending(&conn).await.unwrap().is_empty());
+    // Re-executing the raw forward SQL directly is also idempotent (IF NOT EXISTS).
+    let sy01_sql = builtin_migrations()
+        .into_iter()
+        .find(|m| m.version == SY01_VERSION)
+        .expect("SY-01 migration")
+        .up;
+    conn.execute_unprepared(sy01_sql)
+        .await
+        .expect("re-running forward SQL must be idempotent");
+
+    assert_eq!(sy01_table_columns(&conn).await, cols_before);
+    assert_eq!(
+        sy01_index_sql(&conn, "idx_symbolic_reference_name_scope").await,
+        idx_before
+    );
+    let count: i64 = conn
+        .query_one_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "SELECT COUNT(*) FROM symbolic_reference WHERE name = 'refs/heads/topic' AND target = 'refs/heads/main'",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(count, 1, "existing row must survive idempotent re-run");
+}
+
+#[tokio::test]
+async fn sy01_down_empty_and_nonempty_guard() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner.run_pending(&conn).await.unwrap();
+    assert!(table_exists(&conn, "symbolic_reference").await);
+
+    // 1. Empty table `down` cleanly drops table, index, and receipt.
+    let rolled = runner
+        .rollback_to(&conn, PRE_SY01_VERSION)
+        .await
+        .expect("empty symbolic_reference rollback must succeed");
+    assert_eq!(rolled, vec![SY01_VERSION]);
+    assert!(!table_exists(&conn, "symbolic_reference").await);
+    assert!(
+        sy01_index_sql(&conn, "idx_symbolic_reference_name_scope")
+            .await
+            .is_none()
+    );
+    assert!(!table_exists(&conn, "_symbolic_reference_down_guard").await);
+    assert_eq!(
+        runner.current_version(&conn).await.unwrap(),
+        Some(PRE_SY01_VERSION)
+    );
+
+    // 2. Re-apply `up`, insert a user row, and prove `down` fails closed preserving row & receipt.
+    assert_eq!(runner.run_pending(&conn).await.unwrap(), vec![SY01_VERSION]);
+    conn.execute_unprepared(
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/keep-me', 'nowhere', NULL)",
+    )
+    .await
+    .expect("seed user symref row");
+
+    let err = runner
+        .rollback_to(&conn, PRE_SY01_VERSION)
+        .await
+        .expect_err("non-empty symbolic_reference rollback must fail closed");
+    assert!(
+        err.to_string().contains("non-empty rows exist"),
+        "expected guarded down message, got: {err}"
+    );
+    assert!(table_exists(&conn, "symbolic_reference").await);
+    assert!(!table_exists(&conn, "_symbolic_reference_down_guard").await);
+    assert_eq!(
+        runner.current_version(&conn).await.unwrap(),
+        Some(SY01_VERSION),
+        "receipt must remain at SY-01 after refused rollback"
+    );
+    let target: String = conn
+        .query_one_raw(Statement::from_string(
+            conn.get_database_backend(),
+            "SELECT target FROM symbolic_reference WHERE name = 'refs/heads/keep-me'",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(target, "nowhere", "user row must be preserved intact");
+}
+
+#[tokio::test]
+async fn sy01_fault_injection_rolls_back() {
+    let (_dir, url, _path) = fresh_db_url();
+    let conn = connect(&url).await;
+    let runner = all_builtin_runner().unwrap();
+    runner
+        .run_pending_up_to(&conn, PRE_SY01_VERSION)
+        .await
+        .unwrap();
+
+    // Inject a schema collision: a pre-existing VIEW named `symbolic_reference`
+    // causes CREATE UNIQUE INDEX ON `symbolic_reference` to fail inside the
+    // migration transaction.
+    conn.execute_unprepared("CREATE VIEW symbolic_reference AS SELECT 1 AS id, 'x' AS name, 'y' AS target, NULL AS worktree_id")
+        .await
+        .expect("inject colliding view");
+
+    let err = runner
+        .run_pending(&conn)
+        .await
+        .expect_err("colliding view must cause SY-01 migration failure");
+    assert!(
+        matches!(err, MigrationError::Database(_))
+            || err.to_string().contains("symbolic_reference"),
+        "unexpected migration error variant: {err:?}"
+    );
+
+    // Transaction rolled back cleanly: no SY-01 receipt, no partial index, version stays PRE_SY01_VERSION.
+    assert_eq!(
+        runner.current_version(&conn).await.unwrap(),
+        Some(PRE_SY01_VERSION)
+    );
+    assert!(
+        sy01_index_sql(&conn, "idx_symbolic_reference_name_scope")
+            .await
+            .is_none()
+    );
+    let receipt_count: i64 = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "SELECT COUNT(*) FROM schema_versions WHERE version = ?",
+            [SY01_VERSION.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(receipt_count, 0, "failed migration must not leave receipt");
+
+    // Removing the fault allows subsequent upgrade to succeed cleanly.
+    conn.execute_unprepared("DROP VIEW symbolic_reference")
+        .await
+        .unwrap();
+    assert_eq!(runner.run_pending(&conn).await.unwrap(), vec![SY01_VERSION]);
+    assert!(table_exists(&conn, "symbolic_reference").await);
+    assert!(
+        sy01_index_sql(&conn, "idx_symbolic_reference_name_scope")
+            .await
+            .is_some()
+    );
 }

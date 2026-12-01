@@ -144,6 +144,10 @@ pub enum StorageBackendError {
         raw_os_error: Option<i32>,
     },
 
+    /// A branch/reference namespace directory-file conflict (`a` vs `a/b`).
+    #[error("cannot create reference '{target}': '{conflicting}' exists")]
+    RefNamespaceConflict { target: String, conflicting: String },
+
     /// Generic backend or invariant error with actionable context.
     #[error("storage backend error: {detail}")]
     BackendInternal { detail: String },
@@ -157,6 +161,7 @@ impl StorageBackendError {
             Self::UnsupportedBackend { .. }
             | Self::PreReleaseGateLocked { .. }
             | Self::BackendMismatch { .. } => StableErrorCode::CliInvalidTarget,
+            Self::RefNamespaceConflict { .. } => StableErrorCode::ConflictOperationBlocked,
             Self::SchemaTooNew { role, .. } => match role {
                 DatabaseRole::Capture => StableErrorCode::CaptureSchemaTooNew,
                 DatabaseRole::GlobalConfig | DatabaseRole::SystemConfig => {

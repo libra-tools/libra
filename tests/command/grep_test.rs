@@ -2268,6 +2268,137 @@ macro_rules! grep_refusal_gates {
             );
         }
     };
+    (
+        X $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
+        $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident, $hint_fn:ident;
+        msg = $msg:expr,
+        hint = $hint:expr,
+        argv = $argv:expr,
+        env = $env:expr,
+        setup = $setup:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(first, format!("error: {}", $msg), "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(second, "Error-Code: LBR-UNSUPPORTED-001", "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            assert_eq!(out.status.code(), Some(2));
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            assert!(out.stdout.is_empty(), "expected empty stdout");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--json"], $argv, $env);
+            let actual: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("valid JSON stderr");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-UNSUPPORTED-001",
+                "category": "internal",
+                "exit_code": 2,
+                "severity": "error",
+                "message": $msg,
+                "hints": [$hint]
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
+            let line = String::from_utf8_lossy(&out.stderr);
+            let actual: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("valid JSON stderr line");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": "LBR-UNSUPPORTED-001",
+                "category": "internal",
+                "exit_code": 2,
+                "severity": "error",
+                "message": $msg,
+                "hints": [$hint]
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $hint_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected_line = format!("Hint: {}", $hint);
+            assert_eq!(
+                stderr.lines().filter(|l| *l == expected_line).count(),
+                1,
+                "expected exact hint line in stderr:\n{stderr}"
+            );
+        }
+    };
 }
 
 fn gp_noop_setup(_repo: &Path) {}
@@ -5749,3 +5880,284 @@ fn gp07_zero_limit_exit() {
         String::from_utf8_lossy(&out.stderr),
     );
 }
+
+// =========================================================================
+// GP-08: --max-depth aliases (--recursive/--no-recursive) and wildcard pathspecs
+// =========================================================================
+
+fn gp08_add_bracket_dir_files(repo: &Path) {
+    fs::create_dir_all(repo.join("d[1]/x")).expect("create d[1]/x");
+    fs::write(repo.join("d[1]/v"), "vvv\n").expect("write d[1]/v");
+    fs::write(repo.join("d[1]/x/v"), "vvv\n").expect("write d[1]/x/v");
+    let add = run_libra_command(&["add", ":(literal)d[1]/v", ":(literal)d[1]/x/v"], repo);
+    assert_cli_success(&add, "libra add d[1] files");
+}
+
+#[test]
+fn gp08_recursive() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--recursive", "-n", "-e", "vvv"], &repo);
+    assert_cli_success(&out, "gp08_recursive");
+    assert_eq!(out.stdout, b"t/a/v:1:vvv\nt/v:1:vvv\nv:1:vvv\n");
+}
+
+#[test]
+fn gp08_no_recursive() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--no-recursive", "-n", "-e", "vvv"], &repo);
+    assert_cli_success(&out, "gp08_no_recursive");
+    assert_eq!(out.stdout, b"v:1:vvv\n");
+}
+
+#[test]
+fn gp08_recursive_after_depth() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--max-depth", "0", "--recursive", "-n", "-e", "vvv"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp08_recursive_after_depth");
+    assert_eq!(out.stdout, b"t/a/v:1:vvv\nt/v:1:vvv\nv:1:vvv\n");
+}
+
+#[test]
+fn gp08_depth_after_recursive() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--recursive", "--max-depth", "0", "-n", "-e", "vvv"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp08_depth_after_recursive");
+    assert_eq!(out.stdout, b"v:1:vvv\n");
+}
+
+#[test]
+fn gp08_wildcard_ignores_depth() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--max-depth", "0", "-n", "-e", "vvv", "--", "*"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp08_wildcard_ignores_depth");
+    assert_eq!(out.stdout, b"t/a/v:1:vvv\nt/v:1:vvv\nv:1:vvv\n");
+}
+
+#[test]
+fn gp08_dir_wildcard_ignores_depth() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "--max-depth", "0", "-n", "-e", "vvv", "--", "t/*"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp08_dir_wildcard_ignores_depth");
+    assert_eq!(out.stdout, b"t/a/v:1:vvv\nt/v:1:vvv\n");
+}
+
+#[test]
+fn gp08_depth_dot_and_dir() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--max-depth",
+            "0",
+            "-n",
+            "-e",
+            "vvv",
+            "--",
+            ".",
+            "t",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp08_depth_dot_and_dir");
+    assert_eq!(out.stdout, b"t/v:1:vvv\nv:1:vvv\n");
+}
+
+#[test]
+fn gp08_no_recursive_rev() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--no-recursive",
+            "-n",
+            "-e",
+            "vvv",
+            "HEAD",
+            "--",
+            "t",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp08_no_recursive_rev");
+    assert_eq!(out.stdout, b"HEAD:t/v:1:vvv\n");
+}
+
+#[test]
+fn gp08_mixed_literal_and_wildcard() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--max-depth",
+            "0",
+            "-n",
+            "-e",
+            "vvv",
+            "--",
+            "t",
+            "v*",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp08_mixed_literal_and_wildcard");
+    assert_eq!(out.stdout, b"t/v:1:vvv\nv:1:vvv\n");
+}
+
+#[test]
+fn gp08_exclude_wildcard_keeps_depth() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--max-depth",
+            "0",
+            "-n",
+            "-e",
+            "vvv",
+            "--",
+            ":(exclude)t/a/*",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp08_exclude_wildcard_keeps_depth");
+    assert_eq!(out.stdout, b"v:1:vvv\n");
+}
+
+#[test]
+fn gp08_literal_metachar_keeps_depth() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp08_add_bracket_dir_files(&repo);
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--max-depth",
+            "0",
+            "-n",
+            "-e",
+            "vvv",
+            "--",
+            ":(literal)d[1]",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp08_literal_metachar_keeps_depth");
+    assert_eq!(out.stdout, b"d[1]/v:1:vvv\n");
+}
+
+#[test]
+fn gp08_global_literal_keeps_depth() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp08_add_bracket_dir_files(&repo);
+    let out = run_libra_command(
+        &[
+            "--literal-pathspecs",
+            "grep",
+            "--max-depth",
+            "0",
+            "-n",
+            "-e",
+            "vvv",
+            "--",
+            "d[1]",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp08_global_literal_keeps_depth");
+    assert_eq!(out.stdout, b"d[1]/v:1:vvv\n");
+}
+
+// =========================================================================
+// GP-09: -O / --open-files-in-pager classification (ADR-GP-10)
+// =========================================================================
+
+const GP09_H3: &str = "use 'libra grep -l <pattern>' and open the listed files yourself";
+
+grep_refusal_gates!(
+    U gp09_cached__msg, gp09_cached__code, gp09_cached__exit,
+      gp09_cached__stdout, gp09_cached__json, gp09_cached__machine_lines,
+      gp09_cached__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "--open-files-in-pager only works on the worktree",
+    argv = &["grep", "--cached", "-O", "mmap"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp09_rev__msg, gp09_rev__code, gp09_rev__exit,
+      gp09_rev__stdout, gp09_rev__json, gp09_rev__machine_lines,
+      gp09_rev__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "--open-files-in-pager only works on the worktree",
+    argv = &["grep", "-O", "mmap", "HEAD"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    U gp09_tree__msg, gp09_tree__code, gp09_tree__exit,
+      gp09_tree__stdout, gp09_tree__json, gp09_tree__machine_lines,
+      gp09_tree__machine_json;
+    code = "LBR-CLI-002", category = "cli",
+    msg = "--open-files-in-pager only works on the worktree",
+    argv = &["grep", "--tree", "HEAD", "-O", "mmap"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    X gp09_worktree__msg, gp09_worktree__code, gp09_worktree__exit,
+      gp09_worktree__stdout, gp09_worktree__json, gp09_worktree__machine_lines,
+      gp09_worktree__machine_json, gp09_worktree__hint;
+    msg = "--open-files-in-pager is not supported",
+    hint = GP09_H3,
+    argv = &["grep", "-O", "mmap"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    X gp09_no_index__msg, gp09_no_index__code, gp09_no_index__exit,
+      gp09_no_index__stdout, gp09_no_index__json, gp09_no_index__machine_lines,
+      gp09_no_index__machine_json, gp09_no_index__hint;
+    msg = "--open-files-in-pager is not supported",
+    hint = GP09_H3,
+    argv = &["grep", "--no-index", "-O", "mmap", "--", "file"],
+    env = &[],
+    setup = gp_noop_setup
+);
+
+grep_refusal_gates!(
+    X gp09_attached_cmd__msg, gp09_attached_cmd__code, gp09_attached_cmd__exit,
+      gp09_attached_cmd__stdout, gp09_attached_cmd__json, gp09_attached_cmd__machine_lines,
+      gp09_attached_cmd__machine_json, gp09_attached_cmd__hint;
+    msg = "--open-files-in-pager is not supported",
+    hint = GP09_H3,
+    argv = &["grep", "-O./less", "mmap"],
+    env = &[],
+    setup = gp_noop_setup
+);

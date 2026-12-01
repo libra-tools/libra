@@ -3983,7 +3983,7 @@ async fn execute_safe_with_diff_formats(
         let (ref_msg_plain, ref_msg) = ref_msg;
 
         let graph = graph_state.as_mut().map(|gs| gs.render(&commit));
-        let graph_prefix = graph.as_ref().map(|g| g.prefix.as_str()).unwrap_or("");
+        let graph_padding = graph_state.as_ref().map(GraphState::padding_line);
 
         // `--parents`/`--children` append abbreviated ids after the commit hash;
         // children are limited to the commits in this log's rendered output (the
@@ -4036,7 +4036,7 @@ async fn execute_safe_with_diff_formats(
         };
 
         let ctx = FormatContext {
-            graph_prefix,
+            graph_prefix: "",
             decoration: &ref_msg_plain,
             decoration_wrapped: &ref_msg,
             commit_color: decorate_colors.commit.as_deref(),
@@ -4062,17 +4062,10 @@ async fn execute_safe_with_diff_formats(
                 message.push_str(&notes_block_for_ref(notes_ref, text));
             }
         }
-        if let Some(graph) = &graph {
-            if !message.is_empty() && !message.ends_with('\n') {
-                message.push('\n');
-            }
-            for line in &graph.trailing {
-                if !message.is_empty() && !message.ends_with('\n') {
-                    message.push('\n');
-                }
-                message.push_str(line);
-                message.push('\n');
-            }
+        if let (Some(graph), Some(padding)) = (&graph, &graph_padding)
+            && !matches!(format_type, FormatType::Silent)
+        {
+            message = apply_graph_to_message(&message, graph, padding);
         }
 
         if diff_formats.raw || diff_formats.numstat {
@@ -5862,6 +5855,15 @@ impl GraphState {
         (line.text, shown_commit)
     }
 
+    /// Returns the continuation/padding prefix for subsequent lines of the
+    /// commit just rendered (e.g. multi-line `--format=%s%n%b` bodies).
+    fn padding_line(&self) -> String {
+        let mut line = GraphLine::default();
+        self.output_padding_line(&mut line);
+        self.pad_horizontally(&mut line);
+        line.text
+    }
+
     fn output_padding_line(&self, line: &mut GraphLine) {
         for _ in 0..self.num_new_columns {
             line.addch('|');
@@ -6105,6 +6107,32 @@ impl GraphState {
             self.set_state(GraphPhase::Padding);
         }
     }
+}
+
+/// Interleave a commit's graph prefix, trailing connector rows, and padding
+/// lines across all lines of a formatted commit message.
+fn apply_graph_to_message(message: &str, graph: &GraphRender, padding: &str) -> String {
+    let trimmed = message.strip_suffix('\n').unwrap_or(message);
+    let mut lines = trimmed.split('\n');
+    let first = lines.next().unwrap_or("");
+
+    let mut out = String::with_capacity(message.len() + graph.prefix.len() + 32);
+    out.push_str(&graph.prefix);
+    out.push_str(first);
+    out.push('\n');
+
+    let mut trailing_iter = graph.trailing.iter();
+    for line in lines {
+        let line_prefix = trailing_iter.next().map(String::as_str).unwrap_or(padding);
+        out.push_str(line_prefix);
+        out.push_str(line);
+        out.push('\n');
+    }
+    for extra in trailing_iter {
+        out.push_str(extra);
+        out.push('\n');
+    }
+    out
 }
 
 async fn create_reference_commit_map() -> HashMap<ObjectHash, Vec<Reference>> {
@@ -7792,7 +7820,8 @@ mod tests {
                         };
                         let reflog_write =
                             Reflog::build_reflog_write_with_store(&*cfg_store, &ctx, &branch_ref)
-                                .await;
+                                .await
+                                .expect("build writer reflog");
                         let outcome = rw_store
                             .update_ref_cas(
                                 &writer_key,
@@ -7842,7 +7871,8 @@ mod tests {
                                 &main_ctx,
                                 "refs/heads/main",
                             )
-                            .await;
+                            .await
+                            .expect("build main reflog");
                             match rw_store
                                 .update_ref_cas(
                                     &main_key,
@@ -7857,7 +7887,19 @@ mod tests {
                                 RefCasOutcome::CasConflict { .. } => continue,
                             }
                         }
+                        drop(rw_store);
+                        drop(cfg_store);
                     }
+                    // Drain background `object_index` writer tasks before the worker
+                    // process exits so `std::process::exit` cannot terminate a worker
+                    // thread mid-write on `git.redb` and leave `recovery_required` set.
+                    assert!(
+                        crate::utils::client_storage::ClientStorage::wait_for_background_tasks_until(
+                            std::time::Instant::now() + std::time::Duration::from_secs(30),
+                        )
+                        .await,
+                        "writer background object_index tasks must drain before exit"
+                    );
                 }
                 other => panic!("unexpected LIBRA_REDB_TEST_WORKER role: {other}"),
             }
@@ -7912,7 +7954,9 @@ mod tests {
             },
         };
         let init_reflog =
-            Reflog::build_reflog_write_with_store(&*cfg_store, &init_ctx, "refs/heads/main").await;
+            Reflog::build_reflog_write_with_store(&*cfg_store, &init_ctx, "refs/heads/main")
+                .await
+                .expect("build init reflog");
         rw_store
             .update_ref_cas(
                 &RefKey::LocalBranch {
@@ -7926,6 +7970,13 @@ mod tests {
             .expect("init main branch");
         drop(rw_store);
         drop(cfg_store);
+        assert!(
+            crate::utils::client_storage::ClientStorage::wait_for_background_tasks_until(
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            )
+            .await,
+            "parent background object_index tasks must drain before spawning workers"
+        );
 
         assert!(
             !storage_dir.join("libra.db").exists(),

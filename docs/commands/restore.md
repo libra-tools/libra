@@ -151,7 +151,7 @@ A plain `libra restore` over an unmerged path refuses to act and reports `path '
 libra restore --ignore-unmerged --source HEAD .
 ```
 
-> **Not yet supported:** Git's line-level 3-way conflict markers and the `zdiff3` style (Libra rebuilds whole-file `ours`/`theirs` markers from the index stages — unlike `libra merge`/`cherry-pick`, which now write line-level markers) are deferred. See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+> **Not yet supported:** Git's line-level 3-way conflict markers and the `zdiff3` style (Libra rebuilds whole-file `ours`/`theirs` markers from the index stages — unlike `libra merge`/`cherry-pick`, which now write line-level markers) are deferred. Under `--merge` / `--conflict=merge|diff3`, conflict markers do not add a blank line when the side already ends in a newline, and empty bodies likewise do not emit an extra blank line (a missing side still renders `(deleted)` without extra blank lines). See [COMPATIBILITY.md](../../COMPATIBILITY.md).
 
 ### Interactive patch mode (`restore -p` / `--patch`)
 

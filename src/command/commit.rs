@@ -5153,7 +5153,8 @@ async fn update_head_and_reflog(
                 &reflog_context,
                 crate::internal::reflog::HEAD,
             )
-            .await;
+            .await
+            .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
             match head {
                 Head::Branch(branch_name) => {
                     let branch_reflog =
@@ -5162,7 +5163,8 @@ async fn update_head_and_reflog(
                             &reflog_context,
                             &format!("refs/heads/{branch_name}"),
                         )
-                        .await;
+                        .await
+                        .map_err(|error| CommitError::HeadUpdate(error.to_string()))?;
                     let key = crate::storage::git_store::RefKey::LocalBranch {
                         name: branch_name.clone(),
                     };

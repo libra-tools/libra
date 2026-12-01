@@ -1092,7 +1092,7 @@ mod tests {
                 .unwrap(),
             SchemaCompatibility::UpgradeRequired {
                 current_version: Some(WORKTREE_LAYOUT_CAPABILITY_VERSION),
-                latest_version: 2026111702,
+                latest_version: 2026120101,
             }
         ));
     }
@@ -1126,5 +1126,38 @@ mod tests {
                 .unwrap();
             assert!(forbidden.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn sy01_symbolic_reference_rejects_simulated_old_binary() {
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        upgrade_connection_for_role(&conn, DatabaseRole::Repository)
+            .await
+            .unwrap();
+        let mut old_runner = MigrationRunner::new();
+        old_runner
+            .extend(
+                crate::internal::db::migration::builtin_migrations()
+                    .into_iter()
+                    .filter(|migration| migration.version <= 2026111702),
+            )
+            .unwrap();
+        let current = old_runner.current_version_readonly(&conn).await.unwrap();
+        let old_latest = old_runner.max_registered_version();
+        assert_eq!(current, Some(2026120101));
+        assert_eq!(old_latest, Some(2026111702));
+        let compatibility = classify_schema_versions(current, old_latest);
+        assert!(matches!(
+            compatibility,
+            SchemaCompatibility::UnsupportedFuture {
+                current_version: 2026120101,
+                latest_version: Some(2026111702),
+            }
+        ));
+        let error = reject_future(DatabaseRole::Repository, &compatibility).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "repository database schema version 2026120101 is newer than this Libra binary supports (latest supported: 2026111702); install a newer Libra binary"
+        );
     }
 }

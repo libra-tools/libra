@@ -649,4 +649,123 @@ mod tests {
 
         assert_eq!(decision, ProtocolPolicyDecision::Deny);
     }
+
+    #[tokio::test]
+    async fn general_policy_used_when_specific_missing() {
+        // 1. Direct evaluation: when `protocol.ext.allow` is absent,
+        // `protocol.allow` supplies the decision for always / never / user.
+        let mut queried_keys = Vec::new();
+        let allow_decision = evaluate_protocol_policy("ext", ProtocolPolicyEnv::default(), |key| {
+            queried_keys.push(key.to_string());
+            let response = match key {
+                "protocol.ext.allow" => Ok(None),
+                "protocol.allow" => Ok(Some("always".to_string())),
+                other => panic!("unexpected config key lookup: {other}"),
+            };
+            async move { response }
+        })
+        .await
+        .expect("protocol.allow=always must allow ext when protocol.ext.allow is absent");
+        assert_eq!(allow_decision, ProtocolPolicyDecision::Allow);
+        assert_eq!(
+            queried_keys,
+            vec![
+                "protocol.ext.allow".to_string(),
+                "protocol.allow".to_string()
+            ]
+        );
+
+        let deny_decision = evaluate_protocol_policy("ext", ProtocolPolicyEnv::default(), |key| {
+            let response = match key {
+                "protocol.ext.allow" => Ok(None),
+                "protocol.allow" => Ok(Some("never".to_string())),
+                other => panic!("unexpected config key lookup: {other}"),
+            };
+            async move { response }
+        })
+        .await
+        .expect("protocol.allow=never must deny ext when protocol.ext.allow is absent");
+        assert_eq!(deny_decision, ProtocolPolicyDecision::Deny);
+
+        let user_allow = evaluate_protocol_policy("ext", ProtocolPolicyEnv::default(), |key| {
+            let response = match key {
+                "protocol.ext.allow" => Ok(None),
+                "protocol.allow" => Ok(Some("user".to_string())),
+                other => panic!("unexpected config key lookup: {other}"),
+            };
+            async move { response }
+        })
+        .await
+        .expect("protocol.allow=user with unset GIT_PROTOCOL_FROM_USER must allow");
+        assert_eq!(user_allow, ProtocolPolicyDecision::Allow);
+
+        let user_deny = evaluate_protocol_policy(
+            "ext",
+            ProtocolPolicyEnv {
+                allow_protocol: None,
+                protocol_from_user: Some("0"),
+            },
+            |key| {
+                let response = match key {
+                    "protocol.ext.allow" => Ok(None),
+                    "protocol.allow" => Ok(Some("user".to_string())),
+                    other => panic!("unexpected config key lookup: {other}"),
+                };
+                async move { response }
+            },
+        )
+        .await
+        .expect("protocol.allow=user with GIT_PROTOCOL_FROM_USER=0 must deny");
+        assert_eq!(user_deny, ProtocolPolicyDecision::Deny);
+
+        // 2. Real scoped config cascade: `protocol.allow=always` takes effect
+        // when `protocol.ext.allow` is absent across all scopes, and a specific
+        // `protocol.ext.allow=never` in global scope still overrides a general
+        // `protocol.allow=always` in local scope.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let local_db = tmp.path().join("local-general.db");
+        let global_db = tmp.path().join("global-empty.db");
+        let system_db = tmp.path().join("system-empty.db");
+
+        seed_scoped_config(
+            &local_db,
+            DatabaseRole::Repository,
+            &[("protocol.allow", "always")],
+        )
+        .await;
+        seed_scoped_config(&global_db, DatabaseRole::GlobalConfig, &[]).await;
+        seed_scoped_config(&system_db, DatabaseRole::SystemConfig, &[]).await;
+
+        let cascaded_general = evaluate_ext_policy_with_sources(
+            ProtocolPolicyEnv::default(),
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::ExplicitDb(&local_db),
+                global: Some(&global_db),
+                system: Some(&system_db),
+            },
+        )
+        .await
+        .expect("cascaded protocol.allow=always must allow ext");
+        assert_eq!(cascaded_general, ProtocolPolicyDecision::Allow);
+
+        let global_specific_deny = tmp.path().join("global-specific-deny.db");
+        seed_scoped_config(
+            &global_specific_deny,
+            DatabaseRole::GlobalConfig,
+            &[("protocol.ext.allow", "never")],
+        )
+        .await;
+
+        let specific_still_wins = evaluate_ext_policy_with_sources(
+            ProtocolPolicyEnv::default(),
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::ExplicitDb(&local_db),
+                global: Some(&global_specific_deny),
+                system: Some(&system_db),
+            },
+        )
+        .await
+        .expect("specific protocol.ext.allow must still precede general protocol.allow");
+        assert_eq!(specific_still_wins, ProtocolPolicyDecision::Deny);
+    }
 }

@@ -6116,7 +6116,13 @@ async fn prune_stale_remote_refs(
                 };
                 let reflog_write =
                     Reflog::build_reflog_write_with_store(&*cfg_store, &context, &entry.remote_ref)
-                        .await;
+                        .await
+                        .map_err(|source| FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to build prune reflog for '{}': {source}",
+                                entry.remote_ref
+                            ),
+                        })?;
                 match git_store
                     .update_ref_cas(&key, existing.as_ref(), None, &[reflog_write])
                     .await
@@ -6297,7 +6303,13 @@ async fn prune_stale_mirror_refs(
                 };
                 let reflog_write =
                     Reflog::build_reflog_write_with_store(&*cfg_store, &context, &entry.remote_ref)
-                        .await;
+                        .await
+                        .map_err(|source| FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to build prune reflog for '{}': {source}",
+                                entry.remote_ref
+                            ),
+                        })?;
                 match git_store
                     .update_ref_cas(&key, existing.as_ref(), None, &[reflog_write])
                     .await
@@ -6500,7 +6512,13 @@ async fn update_references(
                 };
                 let reflog_write =
                     Reflog::build_reflog_write_with_store(&*cfg_store, &context, &plan.destination)
-                        .await;
+                        .await
+                        .map_err(|source| FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to build fetch reflog for '{}': {source}",
+                                plan.destination
+                            ),
+                        })?;
                 let new_target = RefTarget::Direct(plan.reference._hash.clone());
                 staged_targets.insert(key.clone(), Some(new_target.clone()));
                 prepared.push(PreparedRedbRefUpdate {

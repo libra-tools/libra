@@ -854,6 +854,38 @@ fn parse_clone_config(entries: &[String]) -> Result<Vec<(String, String)>, Clone
         .collect()
 }
 
+/// Start point selected by `-b`/`--branch` (or default remote HEAD) during
+/// clone setup (ADR-CLN-02).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CloneStartPoint {
+    Default,
+    Branch(String),
+    Tag(String),
+}
+
+/// Resolve `-b`/`--branch <name>` against advertised remote refs: check
+/// `refs/heads/<name>` first, then `refs/tags/<name>`. Full ref names such as
+/// `refs/tags/two` or `refs/heads/side` are not accepted (matching Git).
+fn resolve_clone_branch_arg(discovery: &DiscoveryResult, name: &str) -> Option<CloneStartPoint> {
+    let branch_ref = format!("refs/heads/{name}");
+    if discovery
+        .refs
+        .iter()
+        .any(|reference| reference._ref == branch_ref)
+    {
+        return Some(CloneStartPoint::Branch(name.to_string()));
+    }
+    let tag_ref = format!("refs/tags/{name}");
+    if discovery
+        .refs
+        .iter()
+        .any(|reference| reference._ref == tag_ref)
+    {
+        return Some(CloneStartPoint::Tag(name.to_string()));
+    }
+    None
+}
+
 fn clone_fetch_branch(
     args: &CloneArgs,
     discovery: &DiscoveryResult,
@@ -873,6 +905,18 @@ fn clone_fetch_branch(
         return Some(format!("{revision}:refs/remotes/{remote}/_revision"));
     }
     if let Some(branch) = args.branch.clone() {
+        if !args.mirror
+            && matches!(
+                resolve_clone_branch_arg(discovery, &branch),
+                Some(CloneStartPoint::Tag(_))
+            )
+        {
+            return if single_branch {
+                Some(format!("+refs/tags/{branch}:refs/tags/{branch}"))
+            } else {
+                None
+            };
+        }
         return Some(branch);
     }
     if !single_branch {
@@ -2174,18 +2218,23 @@ async fn execute_clone_inner(
         true
     };
 
-    // --- Pre-check: specified branch exists on remote ---
-    if let Some(branch) = &args.branch
-        && !fetch::remote_has_branch(&discovery.refs, branch)
-    {
-        let cleanup_warning = cleanup_failed_clone(&local_path, created_by_clone);
-        return Err((
-            CloneError::RemoteBranchNotFound {
-                branch: branch.clone(),
-                remote: args.origin.clone().unwrap_or_else(|| "origin".to_string()),
-            },
-            cleanup_warning,
-        ));
+    // --- Pre-check: specified branch or tag exists on remote (ADR-CLN-02) ---
+    if let Some(branch) = &args.branch {
+        let found = if args.mirror {
+            fetch::remote_has_branch(&discovery.refs, branch)
+        } else {
+            resolve_clone_branch_arg(&discovery, branch).is_some()
+        };
+        if !found {
+            let cleanup_warning = cleanup_failed_clone(&local_path, created_by_clone);
+            return Err((
+                CloneError::RemoteBranchNotFound {
+                    branch: branch.clone(),
+                    remote: args.origin.clone().unwrap_or_else(|| "origin".to_string()),
+                },
+                cleanup_warning,
+            ));
+        }
     }
 
     // --- Step 4–7: clone into destination ---
@@ -2599,9 +2648,34 @@ async fn clone_into_destination(
                 message: format!("could not record tracking ref '{name}': {error}"),
             })?;
         }
+        if !args.mirror
+            && let Some(branch) = args.branch.as_deref()
+            && let Some(CloneStartPoint::Tag(tag_name)) =
+                resolve_clone_branch_arg(discovery, branch)
+            && let Some(tag_ref) = discovery
+                .refs
+                .iter()
+                .find(|reference| reference._ref == format!("refs/tags/{tag_name}"))
+        {
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!("could not open repository git store: {error}"),
+                })?;
+            let key = crate::storage::git_store::RefKey::Tag {
+                name: format!("refs/tags/{tag_name}"),
+            };
+            let target = crate::storage::git_store::RefTarget::Direct(tag_ref._hash.clone());
+            git_store
+                .update_ref_cas(&key, None, Some(&target), &[])
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!("could not record tag ref '{tag_name}': {error}"),
+                })?;
+        }
         fetch::FetchRepositoryResult::borrowed(remote_name.clone(), remote_url.to_string())
     } else {
-        fetch::fetch_repository_with_result(
+        let mut primary = fetch::fetch_repository_with_result(
             remote_config.clone(),
             fetch_branch.clone(),
             single_branch,
@@ -2621,10 +2695,59 @@ async fn clone_into_destination(
             None,
             &[],
             false,
-            object_filter,
+            object_filter.clone(),
         )
         .await
-        .map_err(|source| CloneError::FetchFailed { source })?
+        .map_err(|source| CloneError::FetchFailed { source })?;
+
+        // When cloning `-b <tag>` without `--single-branch` (e.g. combined with
+        // `--no-tags` or when the primary branch fetch did not pull the tag),
+        // explicitly fetch the selected tag ref so checkout never fails with
+        // RemoteBranchNotFound while keeping non-single-branch branch fetching
+        // and `--no-tags` intact for all other tags.
+        if !args.mirror
+            && !single_branch
+            && let Some(branch) = args.branch.as_deref()
+            && let Some(CloneStartPoint::Tag(tag_name)) =
+                resolve_clone_branch_arg(discovery, branch)
+        {
+            let already_fetched = crate::internal::tag::find_tag_ref(&tag_name)
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!("failed to inspect fetched tag '{tag_name}': {error}"),
+                })?
+                .is_some();
+            if !already_fetched {
+                let tag_fetch = fetch::fetch_repository_with_result(
+                    remote_config.clone(),
+                    Some(format!("+refs/tags/{tag_name}:refs/tags/{tag_name}")),
+                    true,
+                    fetch_depth,
+                    false,
+                    Some(fetch::TagFetchMode::NoTags),
+                    false,
+                    false,
+                    false,
+                    false,
+                    &child_output,
+                    false,
+                    None,
+                    &[],
+                    false,
+                    object_filter,
+                )
+                .await
+                .map_err(|source| CloneError::FetchFailed { source })?;
+                primary.objects_fetched = primary
+                    .objects_fetched
+                    .saturating_add(tag_fetch.objects_fetched);
+                primary.bytes_received = primary
+                    .bytes_received
+                    .saturating_add(tag_fetch.bytes_received);
+                tag_fetch.release_pack_pin();
+            }
+        }
+        primary
     };
     // Clone owns this fresh repository exclusively; the fetch's ref updates
     // landed inside — release the pack's `.keep` pin now.
@@ -2757,12 +2880,20 @@ async fn clone_into_destination(
         .refs
         .iter()
         .any(|reference| reference._ref == "HEAD");
+    let start_point = if let Some(branch) = &args.branch {
+        resolve_clone_branch_arg(discovery, branch)
+            .unwrap_or_else(|| CloneStartPoint::Branch(branch.clone()))
+    } else if let Some(branch) = fetch_branch {
+        CloneStartPoint::Branch(branch)
+    } else {
+        CloneStartPoint::Default
+    };
     let setup_result = if args.mirror {
         setup_mirror_repository(&remote_config, discovery).await?
     } else {
         setup_repository(
             remote_config.clone(),
-            fetch_branch,
+            start_point,
             // A sparse clone narrows the index BEFORE materialising anything,
             // so only the cone entries are ever written (and only their blobs
             // are fetched).
@@ -2905,7 +3036,7 @@ async fn clone_into_destination(
     }
 
     // Build CloneOutput.
-    if setup_result.branch_name.is_none() {
+    if setup_result.branch_name.is_none() && !setup_result.detached_head {
         warnings.push("You appear to have cloned an empty repository.".to_string());
     }
 
@@ -2934,9 +3065,11 @@ async fn clone_into_destination(
 // ---------------------------------------------------------------------------
 
 /// Result of `setup_repository`, carrying the branch that was checked out
-/// (if any) so that `CloneOutput` can report it.
+/// (if any) and whether HEAD was intentionally left detached (for example,
+/// when `-b` targeted a tag).
 pub(crate) struct SetupResult {
     pub branch_name: Option<String>,
+    pub detached_head: bool,
 }
 
 /// Configure HEAD after a `--mirror` fetch that already wrote refs verbatim.
@@ -2989,9 +3122,13 @@ async fn setup_mirror_repository(
             Head::Detached(oid)
         }
         _ => {
-            return Ok(SetupResult { branch_name: None });
+            return Ok(SetupResult {
+                branch_name: None,
+                detached_head: false,
+            });
         }
     };
+    let detached_head = matches!(head, Head::Detached(_));
     let branch_name = match &head {
         Head::Branch(name) => Some(name.clone()),
         Head::Detached(_) => None,
@@ -3001,7 +3138,10 @@ async fn setup_mirror_repository(
         .map_err(|error| CloneError::SetupFailed {
             message: format!("failed to set mirror HEAD: {error}"),
         })?;
-    Ok(SetupResult { branch_name })
+    Ok(SetupResult {
+        branch_name,
+        detached_head,
+    })
 }
 
 /// Legacy promote-from-tracking helper retained for unit coverage of the
@@ -3067,14 +3207,70 @@ async fn normalize_mirror_refs(remote_name: &str) -> Result<(), CloneError> {
     Ok(())
 }
 
+/// Peel a tag target object ID (lightweight or annotated, including nested
+/// annotated tags) to its underlying commit ID for detached-HEAD checkout.
+fn peel_tag_to_commit_oid(target_oid_str: &str, tag_name: &str) -> Result<ObjectHash, CloneError> {
+    let mut current =
+        crate::internal::object_format::parse_repo_oid(target_oid_str).map_err(|_| {
+            CloneError::SetupFailed {
+                message: format!("invalid object id '{target_oid_str}' for tag '{tag_name}'"),
+            }
+        })?;
+    let storage = crate::utils::client_storage::ClientStorage::try_init(path::objects()).map_err(
+        |error| CloneError::SetupFailed {
+            message: format!(
+                "failed to open object store while resolving tag '{tag_name}': {error}"
+            ),
+        },
+    )?;
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        if !visited.insert(current) {
+            return Err(CloneError::SetupFailed {
+                message: format!("tag '{tag_name}' contains a cyclic tag object reference"),
+            });
+        }
+        let obj_type =
+            storage
+                .get_object_type(&current)
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!(
+                        "failed to inspect object '{current}' for tag '{tag_name}': {error}"
+                    ),
+                })?;
+        match obj_type {
+            git_internal::internal::object::types::ObjectType::Commit => return Ok(current),
+            git_internal::internal::object::types::ObjectType::Tag => {
+                let tag_obj: git_internal::internal::object::tag::Tag =
+                    crate::command::load_object(&current).map_err(|error| {
+                        CloneError::SetupFailed {
+                            message: format!(
+                                "failed to load tag object '{current}' for tag '{tag_name}': {error}"
+                            ),
+                        }
+                    })?;
+                current = tag_obj.object_hash;
+            }
+            other => {
+                return Err(CloneError::SetupFailed {
+                    message: format!(
+                        "tag '{tag_name}' points to {other:?} '{current}', expected a commit"
+                    ),
+                });
+            }
+        }
+    }
+}
+
 /// Sets up the local repository after a clone by configuring the remote,
-/// setting up the initial branch and HEAD, and creating the first reflog entry.
+/// setting up the initial branch (or detached HEAD for a tag start point),
+/// and creating the first reflog entry.
 /// Skips checking out the worktree when `checkout_worktree` is `false` (bare clone).
 /// This function is `pub(crate)` to allow reuse by the `convert` module for
 /// importing existing Git repositories during `libra init --from-git-repository`.
 pub(crate) async fn setup_repository(
     remote_config: RemoteConfig,
-    specified_branch: Option<String>,
+    start_point: CloneStartPoint,
     checkout_worktree: bool,
     single_branch: bool,
     advertised_head: bool,
@@ -3097,20 +3293,150 @@ pub(crate) async fn setup_repository(
                 .map_err(|error| CloneError::SetupFailed {
                     message: format!("failed to open repository config store: {error}"),
                 })?;
+            if let CloneStartPoint::Tag(tag_name) = start_point {
+                let tag_ref = crate::internal::tag::find_tag_ref_with_store(&*git_store, &tag_name)
+                    .await
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: format!("failed to look up tag '{tag_name}': {error}"),
+                    })?
+                    .ok_or_else(|| CloneError::RemoteBranchNotFound {
+                        branch: tag_name.clone(),
+                        remote: remote_config.name.clone(),
+                    })?;
+                let target_oid_str = tag_ref.target.ok_or_else(|| CloneError::SetupFailed {
+                    message: format!("tag '{tag_name}' has no target object id"),
+                })?;
+                let commit_oid = peel_tag_to_commit_oid(&target_oid_str, &tag_name)?;
+                let context = ReflogContext {
+                    old_oid: ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string(),
+                    new_oid: commit_oid.to_string(),
+                    action: ReflogAction::Clone {
+                        from: remote_config.url.clone(),
+                    },
+                };
+                let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                    &*config_store,
+                    &context,
+                    crate::internal::reflog::HEAD,
+                )
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: error.to_string(),
+                })?;
+                let head_key = crate::storage::git_store::RefKey::LocalHead {
+                    worktree_id: crate::utils::util::current_worktree_id(),
+                };
+                let existing_head = git_store.get_ref(&head_key).await.map_err(|error| {
+                    CloneError::SetupFailed {
+                        message: error.to_string(),
+                    }
+                })?;
+                match git_store
+                    .update_ref_cas(
+                        &head_key,
+                        existing_head.as_ref(),
+                        Some(&crate::storage::git_store::RefTarget::Direct(
+                            commit_oid.to_string(),
+                        )),
+                        &[head_reflog],
+                    )
+                    .await
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: error.to_string(),
+                    })? {
+                    crate::storage::git_store::RefCasOutcome::Applied { .. } => {}
+                    crate::storage::git_store::RefCasOutcome::CasConflict { .. } => {
+                        return Err(CloneError::SetupFailed {
+                            message: format!(
+                                "concurrent modification detected while updating HEAD for tag '{tag_name}'"
+                            ),
+                        });
+                    }
+                }
+                ConfigKv::set_with_store(
+                    &*config_store,
+                    &format!("remote.{}.url", remote_config.name),
+                    &remote_config.url,
+                    false,
+                )
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!(
+                        "failed to persist remote.{}.url: {error}",
+                        remote_config.name
+                    ),
+                })?;
+                let spec = if single_branch && !detached_source {
+                    Some(format!("+refs/tags/{tag_name}:refs/tags/{tag_name}"))
+                } else if !single_branch && !detached_source {
+                    Some(format!(
+                        "+refs/heads/*:refs/remotes/{}/*",
+                        remote_config.name
+                    ))
+                } else {
+                    None
+                };
+                if let Some(spec) = spec {
+                    ConfigKv::add_with_store(
+                        &*config_store,
+                        &format!("remote.{}.fetch", remote_config.name),
+                        &spec,
+                        false,
+                    )
+                    .await
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: format!(
+                            "failed to persist remote.{}.fetch: {error}",
+                            remote_config.name
+                        ),
+                    })?;
+                }
+                drop(git_store);
+                drop(config_store);
+
+                if checkout_worktree {
+                    command::restore::execute_checked_typed(RestoreArgs {
+                        overlay: false,
+                        no_overlay: false,
+                        ours: false,
+                        theirs: false,
+                        ignore_unmerged: false,
+                        merge: false,
+                        conflict: None,
+                        worktree: true,
+                        staged: true,
+                        source: Some(commit_oid.to_string()),
+                        pathspec: vec![util::working_dir_string()],
+                        pathspec_from_file: None,
+                        pathspec_file_nul: false,
+                        no_progress: false,
+                    })
+                    .await
+                    .map_err(|source| CloneError::CheckoutFailed { source })?;
+                }
+                return Ok(SetupResult {
+                    branch_name: None,
+                    detached_head: true,
+                });
+            }
+
             let remote_head =
                 Head::remote_current_result_with_store(&*git_store, &remote_config.name)
                     .await
                     .ok()
                     .flatten();
-            let branch_to_checkout = match specified_branch {
-                Some(branch_name) => Some(branch_name),
-                None if advertised_head => match remote_head {
+            let branch_to_checkout = match start_point {
+                CloneStartPoint::Branch(branch_name) => Some(branch_name),
+                CloneStartPoint::Default if advertised_head => match remote_head {
                     Some(Head::Branch(name)) => Some(name),
                     _ => {
                         default_tracked_branch_with_store(&*git_store, &remote_config.name).await?
                     }
                 },
-                None => default_tracked_branch_with_store(&*git_store, &remote_config.name).await?,
+                CloneStartPoint::Default => {
+                    default_tracked_branch_with_store(&*git_store, &remote_config.name).await?
+                }
+                CloneStartPoint::Tag(_) => None,
             };
             if let Some(branch_name) = branch_to_checkout {
                 let remote_tracking_ref =
@@ -3140,13 +3466,19 @@ pub(crate) async fn setup_repository(
                     &context,
                     &format!("refs/heads/{branch_name}"),
                 )
-                .await;
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: error.to_string(),
+                })?;
                 let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
                     &*config_store,
                     &context,
                     crate::internal::reflog::HEAD,
                 )
-                .await;
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: error.to_string(),
+                })?;
                 let branch_key = crate::storage::git_store::RefKey::LocalBranch {
                     name: branch_name.clone(),
                 };
@@ -3259,6 +3591,7 @@ pub(crate) async fn setup_repository(
                 }
                 Ok(SetupResult {
                     branch_name: Some(branch_name),
+                    detached_head: false,
                 })
             } else {
                 let _ = ConfigKv::set_with_store(
@@ -3268,20 +3601,119 @@ pub(crate) async fn setup_repository(
                     false,
                 )
                 .await;
-                Ok(SetupResult { branch_name: None })
+                Ok(SetupResult {
+                    branch_name: None,
+                    detached_head: false,
+                })
             }
         }
         crate::storage::StorageBackendKind::Sqlite => {
+            if let CloneStartPoint::Tag(tag_name) = start_point {
+                let tag_ref = crate::internal::tag::find_tag_ref(&tag_name)
+                    .await
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: format!("failed to look up tag '{tag_name}': {error}"),
+                    })?
+                    .ok_or_else(|| CloneError::RemoteBranchNotFound {
+                        branch: tag_name.clone(),
+                        remote: remote_config.name.clone(),
+                    })?;
+                let target_oid_str = tag_ref.target.ok_or_else(|| CloneError::SetupFailed {
+                    message: format!("tag '{tag_name}' has no target object id"),
+                })?;
+                let commit_oid = peel_tag_to_commit_oid(&target_oid_str, &tag_name)?;
+                let context = ReflogContext {
+                    old_oid: ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string(),
+                    new_oid: commit_oid.to_string(),
+                    action: ReflogAction::Clone {
+                        from: remote_config.url.clone(),
+                    },
+                };
+                with_reflog(
+                    context,
+                    move |txn: &DatabaseTransaction| {
+                        Box::pin(async move {
+                            Head::update_result_with_conn(txn, Head::Detached(commit_oid), None)
+                                .await
+                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+
+                            ConfigKv::set_with_conn(
+                                txn,
+                                &format!("remote.{}.url", remote_config.name),
+                                &remote_config.url,
+                                false,
+                            )
+                            .await
+                            .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            let spec = if single_branch && !detached_source {
+                                Some(format!("+refs/tags/{tag_name}:refs/tags/{tag_name}"))
+                            } else if !single_branch && !detached_source {
+                                Some(format!(
+                                    "+refs/heads/*:refs/remotes/{}/*",
+                                    remote_config.name
+                                ))
+                            } else {
+                                None
+                            };
+                            if let Some(spec) = spec {
+                                ConfigKv::add_with_conn(
+                                    txn,
+                                    &format!("remote.{}.fetch", remote_config.name),
+                                    &spec,
+                                    false,
+                                )
+                                .await
+                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            }
+                            Ok(())
+                        })
+                    },
+                    false,
+                )
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: error.to_string(),
+                })?;
+
+                if checkout_worktree {
+                    command::restore::execute_checked_typed(RestoreArgs {
+                        overlay: false,
+                        no_overlay: false,
+                        ours: false,
+                        theirs: false,
+                        ignore_unmerged: false,
+                        merge: false,
+                        conflict: None,
+                        worktree: true,
+                        staged: true,
+                        source: Some(commit_oid.to_string()),
+                        pathspec: vec![util::working_dir_string()],
+                        pathspec_from_file: None,
+                        pathspec_file_nul: false,
+                        no_progress: false,
+                    })
+                    .await
+                    .map_err(|source| CloneError::CheckoutFailed { source })?;
+                }
+                return Ok(SetupResult {
+                    branch_name: None,
+                    detached_head: true,
+                });
+            }
+
             let db = get_db_conn_instance().await;
             let remote_head = Head::remote_current_with_conn(&db, &remote_config.name).await;
 
-            let branch_to_checkout = match specified_branch {
-                Some(branch_name) => Some(branch_name),
-                None if advertised_head => match remote_head {
+            let branch_to_checkout = match start_point {
+                CloneStartPoint::Branch(branch_name) => Some(branch_name),
+                CloneStartPoint::Default if advertised_head => match remote_head {
                     Some(Head::Branch(name)) => Some(name),
                     _ => default_tracked_branch(&db, &remote_config.name).await?,
                 },
-                None => default_tracked_branch(&db, &remote_config.name).await?,
+                CloneStartPoint::Default => {
+                    default_tracked_branch(&db, &remote_config.name).await?
+                }
+                CloneStartPoint::Tag(_) => None,
             };
 
             if let Some(branch_name) = branch_to_checkout {
@@ -3411,6 +3843,7 @@ pub(crate) async fn setup_repository(
 
                 Ok(SetupResult {
                     branch_name: Some(branch_name_for_result),
+                    detached_head: false,
                 })
             } else {
                 let _ = ConfigKv::set(
@@ -3420,7 +3853,10 @@ pub(crate) async fn setup_repository(
                 )
                 .await;
 
-                Ok(SetupResult { branch_name: None })
+                Ok(SetupResult {
+                    branch_name: None,
+                    detached_head: false,
+                })
             }
         }
     }

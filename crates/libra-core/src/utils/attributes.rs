@@ -872,6 +872,16 @@ pub fn is_lfs_tracked(path: &Path) -> bool {
     )
 }
 
+/// Resolve `filter=lfs` for `relative` beneath an already-pinned `root`
+/// directory descriptor (no pathname re-discovery of `.gitattributes`).
+pub fn is_lfs_tracked_beneath(
+    root_path: &Path,
+    root: &fs::File,
+    relative: &Path,
+) -> io::Result<bool> {
+    is_lfs_tracked_beneath_session(root_path, root, relative, None)
+}
+
 /// Resolve `filter=lfs` beneath a pinned root, optionally reusing missing
 /// source results for one parent invocation. Positive rules remain guarded by
 /// source metadata so an in-place edit is observed even within an invocation.

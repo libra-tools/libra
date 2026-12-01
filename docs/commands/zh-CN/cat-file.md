@@ -40,8 +40,11 @@ Batch 模式逐行读取 stdin，并在读取下一行之前先输出当前行�
 | `--batch-check[=<fmt>]` | | 从 stdin 逐行读对象名，输出 `<sha> <type> <size>`（无法解析时输出 `<input> missing`）。可选格式原子 `%(objectname)`/`%(objecttype)`/`%(objectsize)`。 |
 | `--batch[=<fmt>]` | | 同 `--batch-check`，并附加 raw 对象内容与换行。 |
 | `--batch-command[=<fmt>]` | | 从 stdin 逐行读命令：`info <object>`（仅 header）或 `contents <object>`（header + 内容）。`flush` 命令仅在 `--buffer` 下有效。 |
-| `--buffer` | | 对 batch 输出做块缓冲，而不是每个对象 flush 一次。配合 `--batch-command` 时命令先排队，仅在显式 `flush`（或输入结束）时执行；这使 `flush` 生效。需配合 batch 模式。 |
-| `--batch-all-objects` | | 配合 `--batch`/`--batch-check`，对存储中每个对象（loose + packed）按 id 排序处理，替代从 stdin 读取。 |
+| `--buffer` | | 对 batch 输出做块缓冲，而不是每个对象 flush 一次（覆盖先前的 `--no-buffer`）。配合 `--batch-command` 时命令先排队，仅在显式 `flush`（或输入结束）时执行；这使 `flush` 生效。需配合 batch 模式（否则报 `'--buffer' requires a batch mode`，退出 129）。 |
+| `--no-buffer` | | 每个对象后立即 flush batch 输出而非块缓冲（覆盖先前的 `--buffer`；在 `--batch-command` 中禁用 `flush`）。需配合 batch 模式（否则报 `'--buffer' requires a batch mode`，退出 129）。 |
+| `-z` | | 在 batch 模式（`--batch`、`--batch-check`、`--batch-command`）中按 NUL 分隔读取 stdin 输入；除非同时给出 `-Z`，否则输出仍以换行分隔。需配合 batch 模式（否则报 `'-z' requires a batch mode`，退出 129）。 |
+| `-Z` | | 在 batch 模式（`--batch`、`--batch-check`、`--batch-command`）中对输入与输出都使用 NUL 分隔（包括 `--batch` / `contents` 原始对象内容之后）。同时给出时覆盖 `-z`。需配合 batch 模式（否则报 `'-Z' requires a batch mode`，退出 129）。 |
+| `--batch-all-objects` | | 配合 `--batch`/`--batch-check`，对存储中每个对象（loose + packed）按 id 排序处理，替代从 stdin 读取。需配合 batch 模式（否则报 `'--batch-all-objects' requires a batch mode`，退出 129）；与 `--batch-command` 同用当前显式不支持（`LBR-UNSUPPORTED-001`，退出 128）。 |
 | `--ai <ID>` | | 按 ID 美化打印 AI 对象。接受 `TYPE:ID` 以消除歧义。 |
 | `--ai-type <ID>` | | 打印给定 ID 的 AI 对象类型。 |
 | `--ai-list <TYPE>` | | 列出给定类型的所有 AI 对象（例如 `intent`、`patchset`、`event`）。 |

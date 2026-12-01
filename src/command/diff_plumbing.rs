@@ -584,6 +584,7 @@ async fn execute_tree_delegated(
                             new_ref: commit.id.to_string(),
                             files: Vec::new(),
                             files_changed: 0,
+                            files_omitted: 0,
                             total_insertions: 0,
                             total_deletions: 0,
                             external_diff_applied: false,

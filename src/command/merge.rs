@@ -5854,7 +5854,8 @@ async fn apply_fast_forward_merge(
                 &context,
                 "HEAD",
             )
-            .await;
+            .await
+            .map_err(|e| PullMergeError::HeadUpdate(e.to_string()))?;
             let (key, reflogs) = match &current_head_state {
                 Head::Branch(branch_name) => {
                     let branch_log =
@@ -5863,7 +5864,8 @@ async fn apply_fast_forward_merge(
                             &context,
                             &format!("refs/heads/{branch_name}"),
                         )
-                        .await;
+                        .await
+                        .map_err(|e| PullMergeError::HeadUpdate(e.to_string()))?;
                     (
                         RefKey::LocalBranch {
                             name: branch_name.clone(),
@@ -6464,7 +6466,8 @@ async fn update_head_with_reflog(
                 &context,
                 "HEAD",
             )
-            .await;
+            .await
+            .map_err(|error| PullMergeError::HeadUpdate(error.to_string()))?;
             let (key, reflogs) = if head_name == "HEAD" {
                 (RefKey::LocalHead { worktree_id: wt_id }, vec![head_log])
             } else {
@@ -6473,7 +6476,8 @@ async fn update_head_with_reflog(
                     &context,
                     &format!("refs/heads/{head_name}"),
                 )
-                .await;
+                .await
+                .map_err(|error| PullMergeError::HeadUpdate(error.to_string()))?;
                 (
                     RefKey::LocalBranch {
                         name: head_name.to_string(),

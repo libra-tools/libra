@@ -413,6 +413,27 @@ pub(crate) fn normalize_grep_argv(
                     break;
                 }
 
+                if ch == 'O' {
+                    // ADR-GP-10: `-O[<cmd>]` only accepts an attached value and
+                    // never consumes the following argv token. Rewrite to long
+                    // form so clap parses it with `require_equals = true`.
+                    if !prefix_flags.is_empty() {
+                        out_argv.push(OsString::from(format!("-{prefix_flags}")));
+                    }
+                    let rest_start = byte_idx + ch.len_utf8();
+                    if rest_start < cluster.len() {
+                        let attached_val = &cluster[rest_start..];
+                        out_argv.push(OsString::from(format!(
+                            "--open-files-in-pager={attached_val}"
+                        )));
+                    } else {
+                        out_argv.push(OsString::from("--open-files-in-pager"));
+                    }
+                    idx += 1;
+                    handled = true;
+                    break;
+                }
+
                 if grep_shorts.get(&ch) == Some(&true) {
                     // Other value-taking short option (e.g. `-A`, `-B`, `-C`, `-m`).
                     out_argv.push(raw_argv[idx].clone());

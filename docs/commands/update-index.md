@@ -51,9 +51,15 @@ missing one is dropped.
   build an index from hashes computed with `hash-object`. `<mode>` is an octal
   file mode: `100644` (file), `100755` (executable), `120000` (symlink),
   `160000` (gitlink). The path is an index key — empty, absolute, drive-letter,
-  and `..` traversal paths are rejected. A later `write-tree` or `commit`
-  validates object existence/type and fails with `LBR-REPO-002` if a blob/tree
-  entry still points at a missing or wrong-type object.
+  and `..` traversal paths are rejected. All-zero (null) object ids in any stage
+  (0–3) are refused before the index is saved (`fatal: Unable to write new index
+  file: cache entry has null sha1: <path>, …`, `LBR-CLI-003`, exit 128), leaving
+  the index file unchanged; because Libra always saves the index once per call,
+  even a no-op invocation rejects an index that already holds a null entry until
+  every null path is removed in one `--force-remove -- <path>...` call. A later
+  `write-tree` or `commit` validates object existence/type and fails with
+  `LBR-REPO-002` if a non-null blob/tree entry still points at a missing or
+  wrong-type object.
 - `--add <path>...` (re)stages files from the working tree, allowing paths not
   yet tracked. Re-staging a path that was staged with intent-to-add clears that
   bit, so it becomes an ordinary staged addition.
@@ -111,7 +117,7 @@ agent cleanup fail closed while repair remains pending. With
 | `--chmod=(+\|-)-x` | Flip the executable bit on the positional (and `--stdin`) paths that follow it until overridden. The working-tree file is untouched. | `libra update-index --chmod=+x a.sh` |
 | `--info-only` | Record object ids without storing the blobs through the staging path. | `libra update-index --add --info-only new.txt` |
 | `--verbose` | Report each action on stdout: `add '<path>'`, `remove '<path>'`, `chmod +x '<path>'` / `chmod -x '<path>'`. | `libra update-index --add --verbose a.txt` |
-| `--index-info` | Read index records from stdin (NUL with `-z`), must be the last argument. Accepts `<mode> SP <oid> TAB <path>`, `<mode> SP <type> SP <oid> TAB <path>`, or `<mode> SP <oid> SP <stage> TAB <path>`; `mode 0` removes every stage. A malformed line exits 128 with the index unchanged. | `printf '100644 <oid> 3\tfoo\n' \| libra update-index --index-info` |
+| `--index-info` | Read index records from stdin (NUL with `-z`), must be the last argument. Accepts `<mode> SP <oid> TAB <path>`, `<mode> SP <type> SP <oid> TAB <path>`, or `<mode> SP <oid> SP <stage> TAB <path>`; `mode 0` removes every stage. A malformed line or an all-zero (null) object id exits 128 with the index unchanged. | `printf '100644 <oid> 3\tfoo\n' \| libra update-index --index-info` |
 | `--stdin` | Read one path per record from stdin (NUL with `-z`), must be the last argument, processed like positional paths under the current flags. | `printf 'a.txt\n' \| libra update-index --add --stdin` |
 | `-z` / `--null` | With `--index-info`/`--stdin`, records are NUL-terminated. | `libra update-index -z --add --stdin` |
 | `--json` / `--machine` | Structured output: `{ updated: <n>, removed: <n> }`. | `libra --json update-index --add a.txt` |
@@ -123,7 +129,7 @@ agent cleanup fail closed while repair remains pending. With
 | `0` | The index was updated and saved. |
 | `1` | `--refresh` found entries needing update/merge; the index (with refreshed stat fields) was saved. |
 | `9` / `LBR-WARN-001` | The local index was saved, but cloud index repair remains pending and `--exit-code-on-warning` was used. |
-| `128` | Not inside a repository, `--cacheinfo cannot add <token>` (invalid mode/oid/path), untracked path without `--add`, malformed `--index-info` line, a missing working-tree file, or `--skip-worktree`/`--no-skip-worktree` on a path that is not in the index. |
+| `128` | Not inside a repository, `--cacheinfo cannot add <token>` (invalid mode/oid/path), null object id in stages 0–3 (`Unable to write new index file: cache entry has null sha1: …`, `LBR-CLI-003`), untracked path without `--add`, malformed `--index-info` line, a missing working-tree file, or `--skip-worktree`/`--no-skip-worktree` on a path that is not in the index. |
 | `128` / `LBR-IO-002` | Working-tree blob or durable cloud index-marker persistence failed; fix storage permissions and retry. |
 | `129` | CLI usage error: `--cacheinfo` with too few tokens, `--cacheinfo=<value>`, a legacy `--cacheinfo` `<object>`/`<path>` operand starting with `-`, or `--stdin`/`--index-info` not given as the last argument. |
 
@@ -163,6 +169,10 @@ libra update-index --add --info-only staged-later.txt   # index entry only
 
 # Stage a working-tree symlink as a 120000 link-target blob
 libra update-index --add link-to-target
+
+# Recover an index that already contains null-OID entries (remove all of them in one call)
+libra update-index --force-remove -- ghost ghost2
+libra update-index --index-file=scratch.idx --force-remove -- file
 ```
 
 ## Comparison with Git

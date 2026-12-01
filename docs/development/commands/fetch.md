@@ -460,4 +460,6 @@ ext:: denial does not spawn a child
 
 ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
 
-`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `fetch` 经 `FetchError::InvalidRemoteSpec` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略放行时构造 `SshClient::from_ext_spec(spec)`，由 `ext_template::parse_ext_template` 按参数向量直启进程（不经 shell），继承当前工作目录与 `GIT_NAMESPACE` 并设置 `GIT_EXT_SERVICE`/`GIT_EXT_SERVICE_NOPREFIX`。完整 Libra 服务端 TC-2198 仍依赖 I1048-05、I1048-06 与 I1048-08。
+ext:: runs the command as an argument vector and does not use a shell
+
+`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `fetch` 经 `FetchError::InvalidRemoteSpec` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略放行时构造 `SshClient::from_ext_spec(spec)`（I1048-09）：`ext_template::parse_ext_template` 按未转义空格分词并展开 `% `、`%%`、`%s`、`%S`（不支持的 `%G`/`%V` 与非法/截断转义在启动前拒绝），`SshClient::spawn_service` 直接以参数向量直启子进程（不经过 shell，元字符如 `;` 保持字面量），继承当前工作目录与 `GIT_NAMESPACE`，并导出 `GIT_EXT_SERVICE`（`git-upload-pack`/`git-receive-pack`）与 `GIT_EXT_SERVICE_NOPREFIX`（`upload-pack`/`receive-pack`）；子进程非 0 退出映射为退出码 `128`。完整 Libra 服务端 TC-2198 仍依赖 I1048-05、I1048-06 与 I1048-08。

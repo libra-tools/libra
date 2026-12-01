@@ -617,7 +617,8 @@ impl DiffArgs {
     ///
     /// A `DiffArgs` with `--no-ext-diff` and `--no-textconv` forced on, so
     /// repository configuration can never turn the diff into process execution.
-    pub(crate) fn for_service(staged: bool, old: Option<String>, pathspec: Vec<String>) -> Self {
+    #[doc(hidden)]
+    pub fn for_service(staged: bool, old: Option<String>, pathspec: Vec<String>) -> Self {
         Self {
             staged,
             old,
@@ -639,6 +640,10 @@ impl DiffFileStat {
     }
 }
 
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DiffOutput {
     pub old_ref: String,
@@ -647,6 +652,11 @@ pub struct DiffOutput {
     pub total_insertions: usize,
     pub total_deletions: usize,
     pub files_changed: usize,
+    /// Number of changed files omitted after hitting the global entry-count or
+    /// entry-metadata byte budget in bounded MCP diff (`run_diff_for_service_bounded`).
+    /// Omitted from serialized JSON when zero.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub files_omitted: usize,
     /// Set when an external diff driver (`diff.external`) produced the patch
     /// bodies; the caller then skips the internal word-diff/relative transforms.
     #[serde(skip)]
@@ -659,7 +669,8 @@ pub struct DiffOutput {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum DiffError {
+#[doc(hidden)]
+pub enum DiffError {
     #[error("not a libra repository")]
     NotInRepo,
 
@@ -977,6 +988,7 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
         total_insertions: 0,
         total_deletions: 0,
         files_changed: 0,
+        files_omitted: 0,
         external_diff_applied: false,
         binary_patch: false,
     };
@@ -1214,15 +1226,19 @@ pub(crate) async fn run_diff_for_service(mut args: DiffArgs) -> Result<DiffOutpu
     Ok(result)
 }
 
-pub(crate) use self::compare::BoundedDiffSnapshot;
+#[doc(hidden)]
+pub use self::compare::BoundedDiffSnapshot;
 
-/// Bounded service diff entry point reserved for MCP read tools (MC-31).
+/// Bounded service diff entry point reserved for MCP read tools (MC-31 / MC-37).
 ///
 /// Enforces per-file pre-read byte bounds (1 MiB combined across old + new),
-/// per-file line bounds (10 000 combined lines), and always disables rename
-/// detection regardless of `diff.renames`. Accepts an optional pre-captured
-/// snapshot for staged-snapshot diffs (MC-27).
-pub(crate) async fn run_diff_for_service_bounded(
+/// per-file line bounds (10 000 combined lines), global retained patch byte
+/// budget (256 KiB), global file-entry count cap (1000), global retained
+/// entry-metadata byte budget (1 MiB), and always disables rename detection
+/// regardless of `diff.renames`. Accepts an optional pre-captured snapshot for
+/// staged-snapshot diffs (MC-27).
+#[doc(hidden)]
+pub async fn run_diff_for_service_bounded(
     mut args: DiffArgs,
     snapshot: Option<BoundedDiffSnapshot>,
 ) -> Result<DiffOutput, DiffError> {
@@ -1240,6 +1256,9 @@ pub(crate) async fn run_diff_for_service_bounded(
     let bounded = compare::BoundedDiffOptions {
         max_file_bytes: compare::MCP_DIFF_MAX_FILE_BYTES,
         max_file_lines: compare::MCP_DIFF_MAX_FILE_LINES,
+        max_patch_bytes: compare::MCP_DIFF_MAX_PATCH_BYTES,
+        max_files: compare::MCP_DIFF_MAX_FILES,
+        max_entry_bytes: compare::MCP_DIFF_MAX_ENTRY_BYTES,
         captured_snapshot: snapshot,
     };
     let mut result = compare::run_diff_bounded(&args, &config, &diff_algorithm, bounded).await?;
@@ -4478,9 +4497,9 @@ fn strip_unified_diff_body(raw_diff: &str) -> String {
 /// its (git-faithful) hunk layout for any context width.
 #[derive(Debug, Clone, Copy)]
 enum UnifiedEditLine<'a> {
-    Context(Option<usize>, Option<usize>, &'a str),
-    Delete(usize, &'a str),
-    Insert(usize, &'a str),
+    Context(Option<usize>, Option<usize>, &'a str, bool),
+    Delete(usize, &'a str, bool),
+    Insert(usize, &'a str, bool),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4800,6 +4819,28 @@ fn materialize_indexed_changes<'a>(
         .collect()
 }
 
+fn materialize_indexed_changes_with_eol<'a>(
+    changes: &[IndexedLineChange],
+    old_records: &[&'a str],
+    new_records: &[&'a str],
+) -> Vec<(ChangeTag, &'a str, bool)> {
+    changes
+        .iter()
+        .map(|change| {
+            let raw = match *change {
+                IndexedLineChange::Delete { old_index } => old_records[old_index],
+                IndexedLineChange::Insert { new_index } => new_records[new_index],
+                IndexedLineChange::Equal { new_index } => new_records[new_index],
+            };
+            (
+                change.tag(),
+                raw.trim_end_matches(['\r', '\n']),
+                raw.ends_with('\n'),
+            )
+        })
+        .collect()
+}
+
 /// Compute the unified-diff hunk body (the `@@ … @@` blocks, no file header)
 /// for `old_text` vs `new_text` at `context` lines of surrounding context.
 /// Selected line diff with a rolling-context assembler — a context-parameterized
@@ -4816,42 +4857,53 @@ pub(crate) fn compute_unified_hunks(
         DiffAlgorithm::Anchored(anchors) => {
             let old_records = raw_anchor_records(old_text);
             let new_records = raw_anchor_records(new_text);
-            let old_lines: Vec<&str> = old_records
-                .iter()
-                .map(|line| line.trim_end_matches(['\r', '\n']))
-                .collect();
-            let new_lines: Vec<&str> = new_records
-                .iter()
-                .map(|line| line.trim_end_matches(['\r', '\n']))
-                .collect();
             let indexed =
                 anchored_indexed_changes(&old_records, &new_records, &new_records, anchors);
-            let changes = materialize_indexed_changes(&indexed, &old_lines, &new_lines);
+            let changes =
+                materialize_indexed_changes_with_eol(&indexed, &old_records, &new_records);
             append_function_context(
                 assemble_unified_hunks(&changes, context, old_text.len() + new_text.len()),
-                new_text,
+                old_text,
             )
         }
         _ => {
             let diff = TextDiff::configure()
                 .algorithm(diff_algorithm.backend())
                 .diff_lines(old_text, new_text);
-            let changes: Vec<(ChangeTag, &str)> = diff
+            let changes: Vec<(ChangeTag, &str, bool)> = diff
                 .iter_all_changes()
-                .map(|c| (c.tag(), c.value().trim_end_matches(['\r', '\n'])))
+                .map(|c| {
+                    let raw = c.value();
+                    (
+                        c.tag(),
+                        raw.trim_end_matches(['\r', '\n']),
+                        raw.ends_with('\n'),
+                    )
+                })
                 .collect();
             append_function_context(
                 assemble_unified_hunks(&changes, context, old_text.len() + new_text.len()),
-                new_text,
+                old_text,
             )
         }
     }
 }
 
+/// Truncate a function-context hunk header suffix to at most 80 bytes (on a
+/// UTF-8 char boundary) and trim trailing whitespace, matching Git's
+/// `xdiff/xemit.c` `funcbuf[80]` behavior.
+fn truncate_funcname_like_git(line: &str) -> &str {
+    let mut end = line.len().min(80);
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].trim_end()
+}
+
 /// Append Git's function-context suffix to each hunk header using the shared
 /// `utils::funcname` rule (ADR-LG-08 item 2 / M-GCTX X5).
-fn append_function_context(hunks: String, new_text: &str) -> String {
-    let lines: Vec<&str> = new_text.lines().collect();
+fn append_function_context(hunks: String, old_text: &str) -> String {
+    let lines: Vec<&str> = old_text.lines().collect();
     let mut out = String::new();
     for line in hunks.split_inclusive('\n') {
         let (content, newline) = match line.strip_suffix('\n') {
@@ -4861,16 +4913,24 @@ fn append_function_context(hunks: String, new_text: &str) -> String {
         if let Some(rest) = content.strip_prefix("@@ ")
             && let Some((spans, suffix)) = rest.split_once(" @@")
             && suffix.trim().is_empty()
-            && let Some(start) = spans
+            && let Some(old_span) = spans
                 .split_whitespace()
-                .find_map(|span| span.strip_prefix('+'))
-                .and_then(|span| span.split(',').next())
-                .and_then(|span| span.parse::<usize>().ok())
-            && let Some(index) = start.checked_sub(2)
-            && let Some(name) = crate::utils::funcname::function_name_for_path("", &lines, index)
+                .find_map(|span| span.strip_prefix('-'))
+            && let Some(old_start) = parse_hunk_range(old_span)
+            && let Some(old_count) = parse_hunk_range_count(old_span)
+            && let Some(index) = if old_count == 0 {
+                old_start.checked_sub(1)
+            } else {
+                old_start.checked_sub(2)
+            }
+            && let Some(raw_name) =
+                crate::utils::funcname::function_name_for_path("", &lines, index)
         {
-            out.push_str(&format!("@@ {spans} @@ {name}{newline}"));
-            continue;
+            let name = truncate_funcname_like_git(&raw_name);
+            if !name.is_empty() {
+                out.push_str(&format!("@@ {spans} @@ {name}{newline}"));
+                continue;
+            }
         }
         out.push_str(content);
         out.push_str(newline);
@@ -4977,7 +5037,11 @@ fn compute_unified_hunks_normalized(
             changes
         }
     };
-    assemble_unified_hunks(&changes, context, old_text.len() + new_text.len())
+    let changes_with_eol: Vec<(ChangeTag, &str, bool)> = changes
+        .into_iter()
+        .map(|(tag, text)| (tag, text, true))
+        .collect();
+    assemble_unified_hunks(&changes_with_eol, context, old_text.len() + new_text.len())
 }
 
 /// A contiguous change group of a diff: `chg1` old lines starting at 0-based old
@@ -5318,7 +5382,7 @@ fn count_body_changes(body: &str) -> (usize, usize) {
 /// (the diff is computed on a normalized view but the ORIGINAL line text is
 /// emitted). `size_hint` is the combined input length for output preallocation.
 fn assemble_unified_hunks(
-    changes: &[(ChangeTag, &str)],
+    changes: &[(ChangeTag, &str, bool)],
     context: usize,
     size_hint: usize,
 ) -> String {
@@ -5334,10 +5398,15 @@ fn assemble_unified_hunks(
     let mut old_line_no = 1usize;
     let mut new_line_no = 1usize;
 
-    for &(tag, line) in changes {
+    for &(tag, line, has_newline) in changes {
         match tag {
             ChangeTag::Equal => {
-                let entry = UnifiedEditLine::Context(Some(old_line_no), Some(new_line_no), line);
+                let entry = UnifiedEditLine::Context(
+                    Some(old_line_no),
+                    Some(new_line_no),
+                    line,
+                    has_newline,
+                );
                 if in_hunk {
                     eq_run.push(entry);
                     // Flush once trailing equal lines exceed 2*context (saturating
@@ -5377,7 +5446,7 @@ fn assemble_unified_hunks(
                 new_line_no += 1;
             }
             ChangeTag::Delete => {
-                let entry = UnifiedEditLine::Delete(old_line_no, line);
+                let entry = UnifiedEditLine::Delete(old_line_no, line, has_newline);
                 old_line_no += 1;
                 if !in_hunk {
                     cur_hunk.extend(prefix_ctx.iter().copied());
@@ -5390,7 +5459,7 @@ fn assemble_unified_hunks(
                 cur_hunk.push(entry);
             }
             ChangeTag::Insert => {
-                let entry = UnifiedEditLine::Insert(new_line_no, line);
+                let entry = UnifiedEditLine::Insert(new_line_no, line, has_newline);
                 new_line_no += 1;
                 if !in_hunk {
                     cur_hunk.extend(prefix_ctx.iter().copied());
@@ -5442,7 +5511,7 @@ fn flush_unified_hunk<'a>(
     let mut new_count: usize = 0;
     for e in cur_hunk.iter() {
         match *e {
-            UnifiedEditLine::Context(o, n, _) => {
+            UnifiedEditLine::Context(o, n, _, _) => {
                 if let Some(o) = o {
                     old_first.get_or_insert(o);
                     old_count += 1;
@@ -5452,11 +5521,11 @@ fn flush_unified_hunk<'a>(
                     new_count += 1;
                 }
             }
-            UnifiedEditLine::Delete(o, _) => {
+            UnifiedEditLine::Delete(o, _, _) => {
                 old_first.get_or_insert(o);
                 old_count += 1;
             }
-            UnifiedEditLine::Insert(n, _) => {
+            UnifiedEditLine::Insert(n, _, _) => {
                 new_first.get_or_insert(n);
                 new_count += 1;
             }
@@ -5485,8 +5554,11 @@ fn flush_unified_hunk<'a>(
 
     for &e in cur_hunk.iter() {
         match e {
-            UnifiedEditLine::Context(o, n, txt) => {
+            UnifiedEditLine::Context(o, n, txt, has_newline) => {
                 let _ = writeln!(out, " {txt}");
+                if !has_newline {
+                    let _ = writeln!(out, "\\ No newline at end of file");
+                }
                 if let Some(o) = o {
                     *last_old_seen = (*last_old_seen).max(o);
                 }
@@ -5494,12 +5566,18 @@ fn flush_unified_hunk<'a>(
                     *last_new_seen = (*last_new_seen).max(n);
                 }
             }
-            UnifiedEditLine::Delete(o, txt) => {
+            UnifiedEditLine::Delete(o, txt, has_newline) => {
                 let _ = writeln!(out, "-{txt}");
+                if !has_newline {
+                    let _ = writeln!(out, "\\ No newline at end of file");
+                }
                 *last_old_seen = (*last_old_seen).max(o);
             }
-            UnifiedEditLine::Insert(n, txt) => {
+            UnifiedEditLine::Insert(n, txt, has_newline) => {
                 let _ = writeln!(out, "+{txt}");
+                if !has_newline {
+                    let _ = writeln!(out, "\\ No newline at end of file");
+                }
                 *last_new_seen = (*last_new_seen).max(n);
             }
         }
@@ -6410,6 +6488,7 @@ mod test {
             total_insertions: 1,
             total_deletions: 1,
             files_changed: 1,
+            files_omitted: 0,
             external_diff_applied: false,
             binary_patch: false,
         };
@@ -7347,6 +7426,184 @@ mod tests {
                 .any(|f| f.path == "new.txt" && f.status == "added"),
             "expected A entry for new.txt: {:?}",
             output.files
+        );
+    }
+
+    async fn setup_staged_bounded_fixture(
+        paths: &[String],
+        content: &str,
+    ) -> (tempfile::TempDir, crate::utils::test::ChangeDirGuard) {
+        let temp = tempdir().expect("tempdir");
+        crate::utils::test::setup_with_new_libra_in(temp.path()).await;
+        let guard = crate::utils::test::ChangeDirGuard::new(temp.path());
+
+        let blob = Blob::from_content(content);
+        blob.try_save().expect("save blob");
+        let size = u32::try_from(content.len()).expect("content size fits u32");
+
+        let mut index = Index::new();
+        for name in paths {
+            index.add(IndexEntry::new_from_blob(name.clone(), blob.id, size));
+        }
+        index.save(path::index()).expect("save index");
+        (temp, guard)
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env, hash_kind)]
+    async fn bounded_patch_budget_caps_bytes() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let paths: Vec<String> = (0..2000).map(|i| format!("file_{i:04}.txt")).collect();
+        let body = "x".repeat(1024) + "\n";
+        let (_temp, _guard) = setup_staged_bounded_fixture(&paths, &body).await;
+
+        let output =
+            run_diff_for_service_bounded(DiffArgs::for_service(true, None, Vec::new()), None)
+                .await
+                .expect("bounded staged diff");
+
+        let total_patch_bytes: usize = output.files.iter().map(|f| f.raw_patch().len()).sum();
+        assert!(
+            total_patch_bytes > 0 && total_patch_bytes <= 262_144,
+            "retained patch bytes must be in (0, 262144], got {total_patch_bytes}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env, hash_kind)]
+    async fn bounded_patch_budget_marks_rest() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let paths: Vec<String> = (0..2000).map(|i| format!("file_{i:04}.txt")).collect();
+        let body = "x".repeat(1024) + "\n";
+        let (_temp, _guard) = setup_staged_bounded_fixture(&paths, &body).await;
+
+        let output =
+            run_diff_for_service_bounded(DiffArgs::for_service(true, None, Vec::new()), None)
+                .await
+                .expect("bounded staged diff");
+
+        let omitted: Vec<&DiffFileStat> = output
+            .files
+            .iter()
+            .filter(|f| f.patch_omitted || f.raw_patch().is_empty())
+            .collect();
+        assert!(
+            !omitted.is_empty(),
+            "expected files beyond 256 KiB patch budget to be omitted"
+        );
+        for file in omitted {
+            assert!(
+                file.patch_omitted,
+                "omitted file {} must set patch_omitted=true",
+                file.path
+            );
+            assert_eq!(
+                file.omitted_reason,
+                Some("budget"),
+                "omitted file {} must set omitted_reason=budget",
+                file.path
+            );
+            assert!(file.raw_patch().is_empty());
+            assert!(file.hunks.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env, hash_kind)]
+    async fn bounded_file_budget_caps_entries() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let paths: Vec<String> = (0..5000).map(|i| format!("f{i:04}.txt")).collect();
+        let (_temp, _guard) = setup_staged_bounded_fixture(&paths, "v\n").await;
+
+        let output =
+            run_diff_for_service_bounded(DiffArgs::for_service(true, None, Vec::new()), None)
+                .await
+                .expect("bounded staged diff");
+
+        assert_eq!(
+            output.files.len(),
+            1000,
+            "5000 changed files must cap retained entries at 1000"
+        );
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env, hash_kind)]
+    async fn bounded_file_budget_counts_omitted() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let paths: Vec<String> = (0..5000).map(|i| format!("f{i:04}.txt")).collect();
+        let (_temp, _guard) = setup_staged_bounded_fixture(&paths, "v\n").await;
+
+        let output =
+            run_diff_for_service_bounded(DiffArgs::for_service(true, None, Vec::new()), None)
+                .await
+                .expect("bounded staged diff");
+
+        assert_eq!(
+            output.files_omitted, 4000,
+            "5000 changed files with 1000 retained must report files_omitted=4000"
+        );
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env, hash_kind)]
+    async fn bounded_diff_output_size_with_long_paths() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let seg = "d".repeat(199);
+        let prefix: String = (0..19).map(|_| format!("{seg}/")).collect();
+        let paths: Vec<String> = (0..1500)
+            .map(|i| {
+                let mut p = format!("{prefix}f{i:04}_");
+                while p.len() < 4000 {
+                    p.push('p');
+                }
+                p
+            })
+            .collect();
+        assert_eq!(paths[0].len(), 4000);
+        let (_temp, _guard) = setup_staged_bounded_fixture(&paths, "line\n").await;
+
+        let output =
+            run_diff_for_service_bounded(DiffArgs::for_service(true, None, Vec::new()), None)
+                .await
+                .expect("bounded staged diff");
+
+        let serialized = serde_json::to_vec(&output).expect("serialize DiffOutput");
+        assert!(
+            serialized.len() <= 1_572_864,
+            "serialized DiffOutput with 1500 long paths must be <= 1.5 MiB, got {} bytes",
+            serialized.len()
+        );
+        assert!(
+            output.files_omitted > 0,
+            "1500 x 4000B paths must trigger entry budget omission"
+        );
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env, hash_kind)]
+    async fn bounded_diff_output_size_with_escaped_paths() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let ctrl = "\x01\x02\x03\x04\x05\x06\x07\x08".repeat(40);
+        let paths: Vec<String> = (0..3000)
+            .map(|i| format!("esc/{ctrl}_{i:04}.txt"))
+            .collect();
+        let (_temp, _guard) = setup_staged_bounded_fixture(&paths, "line\n").await;
+
+        let output =
+            run_diff_for_service_bounded(DiffArgs::for_service(true, None, Vec::new()), None)
+                .await
+                .expect("bounded staged diff");
+
+        let serialized = serde_json::to_vec(&output).expect("serialize DiffOutput");
+        assert!(
+            serialized.len() <= 1_572_864,
+            "serialized DiffOutput with 3000 escaped paths must be <= 1.5 MiB, got {} bytes",
+            serialized.len()
+        );
+        assert!(
+            output.files_omitted > 0,
+            "3000 escaped paths must trigger entry budget omission"
         );
     }
 }

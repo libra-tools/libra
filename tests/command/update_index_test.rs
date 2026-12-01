@@ -1302,12 +1302,23 @@ struct UxBaseFixture {
     oid: String,
     oid0: String,
     extra_oid: String,
+    zero: String,
     hex_len: usize,
 }
 
 fn ux_fixture_base() -> UxBaseFixture {
     let repo = tempdir().expect("tempdir");
     super::init_repo_via_cli(repo.path());
+    ux_populate_base(repo)
+}
+
+fn ux_fixture_base_256() -> UxBaseFixture {
+    let repo = tempdir().expect("tempdir");
+    super::init_repo_via_cli_with_format(repo.path(), "sha256");
+    ux_populate_base(repo)
+}
+
+fn ux_populate_base(repo: tempfile::TempDir) -> UxBaseFixture {
     fs::write(repo.path().join("keep"), "keep\n").unwrap();
     fs::write(repo.path().join("file"), "content\n").unwrap();
     fs::write(repo.path().join("extra"), "extra\n").unwrap();
@@ -1326,6 +1337,7 @@ fn ux_fixture_base() -> UxBaseFixture {
     let oid = stdout_trimmed(&hash_file);
     let hex_len = oid.len();
     let oid0 = format!("{oid}0");
+    let zero = "0".repeat(hex_len);
 
     let hash_extra = run_libra_command(&["hash-object", "extra"], repo.path());
     assert!(
@@ -1340,7 +1352,112 @@ fn ux_fixture_base() -> UxBaseFixture {
         oid,
         oid0,
         extra_oid,
+        zero,
         hex_len,
+    }
+}
+
+fn ux_inject_null_entry(index_path: &std::path::Path, name: &str) {
+    use std::str::FromStr;
+
+    use git_internal::{
+        hash::{HashKind, ObjectHash},
+        internal::index::{Index, IndexEntry},
+    };
+
+    let mut index = Index::load(index_path).expect("load index for null injection");
+    let zero = ObjectHash::from_str(&"0".repeat(40)).expect("sha1 zero hash");
+    let _ = index.remove(name, 0);
+    let mut entry = IndexEntry::new_from_blob(name.to_string(), zero, 0);
+    entry.mode = 0o100644;
+    entry.flags.stage = 0;
+    index.add(entry);
+    index
+        .save_with_hash_kind(HashKind::Sha1, index_path)
+        .expect("save index with null entry");
+}
+
+fn ux_fixture_null_pre() -> UxBaseFixture {
+    let fx = ux_fixture_base();
+    ux_inject_null_entry(&fx.repo.path().join(".libra/index"), "ghost");
+    fs::write(fx.repo.path().join("two"), "two\n").unwrap();
+    fx
+}
+
+fn ux_fixture_null_pre2() -> UxBaseFixture {
+    let fx = ux_fixture_null_pre();
+    ux_inject_null_entry(&fx.repo.path().join(".libra/index"), "ghost2");
+    fx
+}
+
+fn ux_fixture_index_file_existing() -> UxBaseFixture {
+    let fx = ux_fixture_base();
+    let init_alt = run_libra_command(
+        &["update-index", "--index-file=scratch.idx", "--add", "file"],
+        fx.repo.path(),
+    );
+    assert!(
+        init_alt.status.success(),
+        "seed scratch.idx failed: {}",
+        String::from_utf8_lossy(&init_alt.stderr)
+    );
+    fx
+}
+
+fn ux_fixture_null_alt() -> UxBaseFixture {
+    let fx = ux_fixture_index_file_existing();
+    ux_inject_null_entry(&fx.repo.path().join("scratch.idx"), "file");
+    fx
+}
+
+fn ux_fixture_null_alt_sp() -> UxBaseFixture {
+    let fx = ux_fixture_base();
+    let seed_short = run_libra_command(
+        &["update-index", "--index-file=scratch", "--add", "file"],
+        fx.repo.path(),
+    );
+    assert!(
+        seed_short.status.success(),
+        "seed scratch failed: {}",
+        String::from_utf8_lossy(&seed_short.stderr)
+    );
+    let seed_spaced = run_libra_command(
+        &[
+            "update-index",
+            "--index-file=scratch copy.idx",
+            "--add",
+            "file",
+        ],
+        fx.repo.path(),
+    );
+    assert!(
+        seed_spaced.status.success(),
+        "seed scratch copy.idx failed: {}",
+        String::from_utf8_lossy(&seed_spaced.stderr)
+    );
+    ux_inject_null_entry(&fx.repo.path().join("scratch copy.idx"), "file");
+    fx
+}
+
+fn ux_fixture_null_dash() -> UxBaseFixture {
+    let fx = ux_fixture_base();
+    ux_inject_null_entry(&fx.repo.path().join(".libra/index"), "--skip-worktree");
+    fs::write(fx.repo.path().join("two"), "two\n").unwrap();
+    fx
+}
+
+fn ux_run_argv_opt_stdin(
+    repo: &std::path::Path,
+    prefix: &[&str],
+    argv: &[String],
+    stdin: Option<&str>,
+) -> std::process::Output {
+    let mut full: Vec<&str> = Vec::with_capacity(prefix.len() + argv.len());
+    full.extend_from_slice(prefix);
+    full.extend(argv.iter().map(String::as_str));
+    match stdin {
+        Some(input) => run_libra_command_with_stdin(&full, repo, input),
+        None => run_libra_command(&full, repo),
     }
 }
 
@@ -1634,6 +1751,147 @@ macro_rules! ux_refusal_gates {
             let actual: serde_json::Value = serde_json::from_str(line)
                 .unwrap_or_else(|e| panic!("invalid machine JSON: {e}\n{stderr}"));
             assert_eq!(actual, ux_expected_json_h($code, $cat, &msg, &[hint]));
+        }
+    };
+    // H_FX-type: H-type with custom fixture & optional stdin (9 gates)
+    (H_FX, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_hint:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], fixture = $fixture:expr, code = $code:expr, cat = $cat:expr, |$fx:ident| ($argv:expr, $stdin:expr), $msg:expr, $hint:expr) => {
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_msg() {
+            let $fx = $fixture;
+            let argv: Vec<String> = $argv;
+            let stdin: Option<String> = $stdin;
+            let msg: String = ($msg).into();
+            let out = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
+            ux_assert_refusal_msg(&out.stderr, &format!("fatal: {msg}"));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_code() {
+            let $fx = $fixture;
+            let argv: Vec<String> = $argv;
+            let stdin: Option<String> = $stdin;
+            let out = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
+            ux_assert_refusal_code(&out.stderr, $code);
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_exit() {
+            let $fx = $fixture;
+            let argv: Vec<String> = $argv;
+            let stdin: Option<String> = $stdin;
+            let out = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_stdout() {
+            let $fx = $fixture;
+            let argv: Vec<String> = $argv;
+            let stdin: Option<String> = $stdin;
+            let out = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
+            assert!(
+                out.stdout.is_empty(),
+                "expected empty stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_index() {
+            let $fx = $fixture;
+            let argv: Vec<String> = $argv;
+            let stdin: Option<String> = $stdin;
+            let idx = $fx.repo.path().join(".libra/index");
+            let before = ux_file_snapshot(&idx);
+            let _ = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
+            let after = ux_file_snapshot(&idx);
+            assert_eq!(before, after, "default index must remain unchanged");
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_hint() {
+            let $fx = $fixture;
+            let argv: Vec<String> = $argv;
+            let stdin: Option<String> = $stdin;
+            let hint: String = ($hint).into();
+            let out = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
+            ux_assert_refusal_hints(&out.stderr, &[hint]);
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_json() {
+            let $fx = $fixture;
+            let argv: Vec<String> = $argv;
+            let stdin: Option<String> = $stdin;
+            let msg: String = ($msg).into();
+            let hint: String = ($hint).into();
+            let out = ux_run_argv_opt_stdin($fx.repo.path(), &["--json"], &argv, stdin.as_deref());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let actual: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|e| panic!("invalid JSON stderr: {e}\n{stderr}"));
+            assert_eq!(actual, ux_expected_json_h($code, $cat, &msg, &[hint]));
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mlines() {
+            let $fx = $fixture;
+            let argv: Vec<String> = $argv;
+            let stdin: Option<String> = $stdin;
+            let out =
+                ux_run_argv_opt_stdin($fx.repo.path(), &["--machine"], &argv, stdin.as_deref());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+            assert_eq!(lines.len(), 1, "machine stderr must be 1 line: {stderr}");
+        }
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_mjson() {
+            let $fx = $fixture;
+            let argv: Vec<String> = $argv;
+            let stdin: Option<String> = $stdin;
+            let msg: String = ($msg).into();
+            let hint: String = ($hint).into();
+            let out =
+                ux_run_argv_opt_stdin($fx.repo.path(), &["--machine"], &argv, stdin.as_deref());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            let actual: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid machine JSON: {e}\n{stderr}"));
+            assert_eq!(actual, ux_expected_json_h($code, $cat, &msg, &[hint]));
+        }
+    };
+    // HA_FX-type: H_FX + __alt_index (10 gates)
+    (HA_FX, [$f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident, $f_index:ident, $f_alt:ident, $f_hint:ident, $f_json:ident, $f_mlines:ident, $f_mjson:ident], fixture = $fixture:expr, alt = $alt:expr, code = $code:expr, cat = $cat:expr, |$fx:ident| ($argv:expr, $stdin:expr), $msg:expr, $hint:expr) => {
+        ux_refusal_gates!(
+            H_FX,
+            [
+                $f_msg, $f_code, $f_exit, $f_stdout, $f_index, $f_hint, $f_json, $f_mlines,
+                $f_mjson
+            ],
+            fixture = $fixture,
+            code = $code,
+            cat = $cat,
+            |$fx| ($argv, $stdin),
+            $msg,
+            $hint
+        );
+        #[allow(non_snake_case)]
+        #[test]
+        fn $f_alt() {
+            let $fx = $fixture;
+            let argv: Vec<String> = $argv;
+            let stdin: Option<String> = $stdin;
+            let alt_path = $fx.repo.path().join($alt);
+            let before = ux_file_snapshot(&alt_path);
+            let _ = ux_run_argv_opt_stdin($fx.repo.path(), &[], &argv, stdin.as_deref());
+            let after = ux_file_snapshot(&alt_path);
+            assert_eq!(before, after, "alt index '{}' must remain unchanged", $alt);
         }
     };
 }
@@ -2231,4 +2489,593 @@ fn ux01_no_add_still_accepted() {
     );
     let ls = run_libra_command(&["ls-files", "-s", "--", "fresh"], fx.repo.path());
     assert_eq!(stdout_trimmed(&ls), format!("100644 {} 0\tfresh", fx.oid));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #540 UX-02: Null object-id refusal before saving the index (ADR-UX-04)
+// (9 H-type = 81 gates + 4 HA-type = 40 gates + 9 success gates = 130 gates)
+// ---------------------------------------------------------------------------
+
+const UX02_HINT_DEFAULT: &str =
+    "remove them in one call: libra update-index --force-remove -- <path>...";
+const UX02_HINT_SCRATCH: &str = "remove them in one call: libra update-index --index-file=scratch.idx --force-remove -- <path>...";
+const UX02_HINT_SPACED: &str = "remove them in one call: libra update-index '--index-file=scratch copy.idx' --force-remove -- <path>...";
+
+// 9 H-type refusals (81 gates)
+ux_refusal_gates!(
+    H_FX,
+    [
+        ux02_comma_null__msg,
+        ux02_comma_null__code,
+        ux02_comma_null__exit,
+        ux02_comma_null__stdout,
+        ux02_comma_null__index,
+        ux02_comma_null__hint,
+        ux02_comma_null__json,
+        ux02_comma_null__machine_lines,
+        ux02_comma_null__machine_json
+    ],
+    fixture = ux_fixture_base(),
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |fx| (
+        vec![
+            "update-index".into(),
+            "--cacheinfo".into(),
+            format!("100644,{},file", fx.zero),
+        ],
+        None
+    ),
+    "Unable to write new index file: cache entry has null sha1: file",
+    UX02_HINT_DEFAULT
+);
+
+ux_refusal_gates!(
+    H_FX,
+    [
+        ux02_legacy_null__msg,
+        ux02_legacy_null__code,
+        ux02_legacy_null__exit,
+        ux02_legacy_null__stdout,
+        ux02_legacy_null__index,
+        ux02_legacy_null__hint,
+        ux02_legacy_null__json,
+        ux02_legacy_null__machine_lines,
+        ux02_legacy_null__machine_json
+    ],
+    fixture = ux_fixture_base(),
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |fx| (
+        vec![
+            "update-index".into(),
+            "--cacheinfo".into(),
+            "100644".into(),
+            fx.zero.clone(),
+            "file".into(),
+        ],
+        None
+    ),
+    "Unable to write new index file: cache entry has null sha1: file",
+    UX02_HINT_DEFAULT
+);
+
+ux_refusal_gates!(
+    H_FX,
+    [
+        ux02_index_info_null__msg,
+        ux02_index_info_null__code,
+        ux02_index_info_null__exit,
+        ux02_index_info_null__stdout,
+        ux02_index_info_null__index,
+        ux02_index_info_null__hint,
+        ux02_index_info_null__json,
+        ux02_index_info_null__machine_lines,
+        ux02_index_info_null__machine_json
+    ],
+    fixture = ux_fixture_base(),
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |fx| (
+        vec!["update-index".into(), "--index-info".into()],
+        Some(format!("100644 {}\tnewp\n", fx.zero))
+    ),
+    "Unable to write new index file: cache entry has null sha1: newp",
+    UX02_HINT_DEFAULT
+);
+
+ux_refusal_gates!(
+    H_FX,
+    [
+        ux02_stage2_null__msg,
+        ux02_stage2_null__code,
+        ux02_stage2_null__exit,
+        ux02_stage2_null__stdout,
+        ux02_stage2_null__index,
+        ux02_stage2_null__hint,
+        ux02_stage2_null__json,
+        ux02_stage2_null__machine_lines,
+        ux02_stage2_null__machine_json
+    ],
+    fixture = ux_fixture_base(),
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |fx| (
+        vec!["update-index".into(), "--index-info".into()],
+        Some(format!("100644 {} 2\tconf\n", fx.zero))
+    ),
+    "Unable to write new index file: cache entry has null sha1: conf",
+    UX02_HINT_DEFAULT
+);
+
+ux_refusal_gates!(
+    H_FX,
+    [
+        ux02_two_nulls__msg,
+        ux02_two_nulls__code,
+        ux02_two_nulls__exit,
+        ux02_two_nulls__stdout,
+        ux02_two_nulls__index,
+        ux02_two_nulls__hint,
+        ux02_two_nulls__json,
+        ux02_two_nulls__machine_lines,
+        ux02_two_nulls__machine_json
+    ],
+    fixture = ux_fixture_base(),
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |fx| (
+        vec!["update-index".into(), "--index-info".into()],
+        Some(format!("100644 {}\tn1\n100644 {}\tn2\n", fx.zero, fx.zero))
+    ),
+    "Unable to write new index file: cache entry has null sha1: n1, n2",
+    UX02_HINT_DEFAULT
+);
+
+ux_refusal_gates!(
+    H_FX,
+    [
+        ux02_gitlink_null__msg,
+        ux02_gitlink_null__code,
+        ux02_gitlink_null__exit,
+        ux02_gitlink_null__stdout,
+        ux02_gitlink_null__index,
+        ux02_gitlink_null__hint,
+        ux02_gitlink_null__json,
+        ux02_gitlink_null__machine_lines,
+        ux02_gitlink_null__machine_json
+    ],
+    fixture = ux_fixture_base(),
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |fx| (
+        vec![
+            "update-index".into(),
+            "--add".into(),
+            "--cacheinfo".into(),
+            format!("160000,{},sub", fx.zero),
+        ],
+        None
+    ),
+    "Unable to write new index file: cache entry has null sha1: sub",
+    UX02_HINT_DEFAULT
+);
+
+ux_refusal_gates!(
+    H_FX,
+    [
+        ux02_preexisting_null__msg,
+        ux02_preexisting_null__code,
+        ux02_preexisting_null__exit,
+        ux02_preexisting_null__stdout,
+        ux02_preexisting_null__index,
+        ux02_preexisting_null__hint,
+        ux02_preexisting_null__json,
+        ux02_preexisting_null__machine_lines,
+        ux02_preexisting_null__machine_json
+    ],
+    fixture = ux_fixture_null_pre(),
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |_fx| (
+        vec!["update-index".into(), "--add".into(), "two".into()],
+        None
+    ),
+    "Unable to write new index file: cache entry has null sha1: ghost",
+    UX02_HINT_DEFAULT
+);
+
+ux_refusal_gates!(
+    H_FX,
+    [
+        ux02_sha256_null__msg,
+        ux02_sha256_null__code,
+        ux02_sha256_null__exit,
+        ux02_sha256_null__stdout,
+        ux02_sha256_null__index,
+        ux02_sha256_null__hint,
+        ux02_sha256_null__json,
+        ux02_sha256_null__machine_lines,
+        ux02_sha256_null__machine_json
+    ],
+    fixture = ux_fixture_base_256(),
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |fx| (
+        vec![
+            "update-index".into(),
+            "--cacheinfo".into(),
+            format!("100644,{},file", fx.zero),
+        ],
+        None
+    ),
+    "Unable to write new index file: cache entry has null sha1: file",
+    UX02_HINT_DEFAULT
+);
+
+ux_refusal_gates!(
+    H_FX,
+    [
+        ux02_dash_null__msg,
+        ux02_dash_null__code,
+        ux02_dash_null__exit,
+        ux02_dash_null__stdout,
+        ux02_dash_null__index,
+        ux02_dash_null__hint,
+        ux02_dash_null__json,
+        ux02_dash_null__machine_lines,
+        ux02_dash_null__machine_json
+    ],
+    fixture = ux_fixture_null_dash(),
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |_fx| (
+        vec!["update-index".into(), "--add".into(), "two".into()],
+        None
+    ),
+    "Unable to write new index file: cache entry has null sha1: --skip-worktree",
+    UX02_HINT_DEFAULT
+);
+
+// 4 HA-type refusals (40 gates)
+ux_refusal_gates!(
+    HA_FX,
+    [
+        ux02_index_file_absent_null__msg,
+        ux02_index_file_absent_null__code,
+        ux02_index_file_absent_null__exit,
+        ux02_index_file_absent_null__stdout,
+        ux02_index_file_absent_null__index,
+        ux02_index_file_absent_null__alt_index,
+        ux02_index_file_absent_null__hint,
+        ux02_index_file_absent_null__json,
+        ux02_index_file_absent_null__machine_lines,
+        ux02_index_file_absent_null__machine_json
+    ],
+    fixture = ux_fixture_base(),
+    alt = "scratch.idx",
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |fx| (
+        vec![
+            "update-index".into(),
+            "--index-file=scratch.idx".into(),
+            "--cacheinfo".into(),
+            format!("100644,{},f", fx.zero),
+        ],
+        None
+    ),
+    "Unable to write new index file: cache entry has null sha1: f",
+    UX02_HINT_SCRATCH
+);
+
+ux_refusal_gates!(
+    HA_FX,
+    [
+        ux02_index_file_existing_null__msg,
+        ux02_index_file_existing_null__code,
+        ux02_index_file_existing_null__exit,
+        ux02_index_file_existing_null__stdout,
+        ux02_index_file_existing_null__index,
+        ux02_index_file_existing_null__alt_index,
+        ux02_index_file_existing_null__hint,
+        ux02_index_file_existing_null__json,
+        ux02_index_file_existing_null__machine_lines,
+        ux02_index_file_existing_null__machine_json
+    ],
+    fixture = ux_fixture_index_file_existing(),
+    alt = "scratch.idx",
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |fx| (
+        vec![
+            "update-index".into(),
+            "--index-file=scratch.idx".into(),
+            "--cacheinfo".into(),
+            format!("100644,{},f", fx.zero),
+        ],
+        None
+    ),
+    "Unable to write new index file: cache entry has null sha1: f",
+    UX02_HINT_SCRATCH
+);
+
+ux_refusal_gates!(
+    HA_FX,
+    [
+        ux02_index_file_preexisting_null__msg,
+        ux02_index_file_preexisting_null__code,
+        ux02_index_file_preexisting_null__exit,
+        ux02_index_file_preexisting_null__stdout,
+        ux02_index_file_preexisting_null__index,
+        ux02_index_file_preexisting_null__alt_index,
+        ux02_index_file_preexisting_null__hint,
+        ux02_index_file_preexisting_null__json,
+        ux02_index_file_preexisting_null__machine_lines,
+        ux02_index_file_preexisting_null__machine_json
+    ],
+    fixture = ux_fixture_null_alt(),
+    alt = "scratch.idx",
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |_fx| (
+        vec![
+            "update-index".into(),
+            "--index-file=scratch.idx".into(),
+            "--add".into(),
+            "extra".into(),
+        ],
+        None
+    ),
+    "Unable to write new index file: cache entry has null sha1: file",
+    UX02_HINT_SCRATCH
+);
+
+ux_refusal_gates!(
+    HA_FX,
+    [
+        ux02_spaced_index_file_null__msg,
+        ux02_spaced_index_file_null__code,
+        ux02_spaced_index_file_null__exit,
+        ux02_spaced_index_file_null__stdout,
+        ux02_spaced_index_file_null__index,
+        ux02_spaced_index_file_null__alt_index,
+        ux02_spaced_index_file_null__hint,
+        ux02_spaced_index_file_null__json,
+        ux02_spaced_index_file_null__machine_lines,
+        ux02_spaced_index_file_null__machine_json
+    ],
+    fixture = ux_fixture_null_alt_sp(),
+    alt = "scratch copy.idx",
+    code = "LBR-CLI-003",
+    cat = "cli",
+    |_fx| (
+        vec![
+            "update-index".into(),
+            "--index-file=scratch copy.idx".into(),
+            "--add".into(),
+            "extra".into(),
+        ],
+        None
+    ),
+    "Unable to write new index file: cache entry has null sha1: file",
+    UX02_HINT_SPACED
+);
+
+// 9 UX-02 success gates
+#[test]
+fn ux02_verbose_before_failure() {
+    let fx = ux_fixture_base();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--verbose",
+            "--cacheinfo",
+            "100644",
+            &fx.zero,
+            "file",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "precondition: must exit 128, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "add 'file'\n");
+}
+
+#[test]
+fn ux02_force_remove_recovers() {
+    let fx = ux_fixture_null_pre();
+    let out = run_libra_command(
+        &["update-index", "--force-remove", "--", "ghost"],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "ghost"], fx.repo.path());
+    assert!(stdout_trimmed(&ls).is_empty(), "ghost must be removed");
+}
+
+#[test]
+fn ux02_force_remove_recovers_two() {
+    let fx = ux_fixture_null_pre2();
+    let out = run_libra_command(
+        &["update-index", "--force-remove", "--", "ghost", "ghost2"],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "ghost", "ghost2"], fx.repo.path());
+    assert!(
+        stdout_trimmed(&ls).is_empty(),
+        "both ghost and ghost2 must be removed"
+    );
+}
+
+#[test]
+fn ux02_alt_recovery_target() {
+    let fx = ux_fixture_null_alt();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--index-file=scratch.idx",
+            "--force-remove",
+            "--",
+            "file",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let alt = git_internal::internal::index::Index::load(fx.repo.path().join("scratch.idx"))
+        .expect("load scratch.idx");
+    assert!(
+        alt.tracked_entries(0).iter().all(|e| e.name != "file"),
+        "scratch.idx must no longer contain file"
+    );
+}
+
+#[test]
+fn ux02_alt_recovery_default_untouched() {
+    let fx = ux_fixture_null_alt();
+    let default_idx = fx.repo.path().join(".libra/index");
+    let before = ux_file_snapshot(&default_idx);
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--index-file=scratch.idx",
+            "--force-remove",
+            "--",
+            "file",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = ux_file_snapshot(&default_idx);
+    assert_eq!(before, after, "default .libra/index must remain untouched");
+}
+
+#[test]
+fn ux02_spaced_recovery_target() {
+    let fx = ux_fixture_null_alt_sp();
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--index-file=scratch copy.idx",
+            "--force-remove",
+            "--",
+            "file",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let spaced =
+        git_internal::internal::index::Index::load(fx.repo.path().join("scratch copy.idx"))
+            .expect("load scratch copy.idx");
+    assert!(
+        spaced.tracked_entries(0).iter().all(|e| e.name != "file"),
+        "scratch copy.idx must no longer contain file"
+    );
+}
+
+#[test]
+fn ux02_spaced_recovery_other_untouched() {
+    let fx = ux_fixture_null_alt_sp();
+    let other_idx = fx.repo.path().join("scratch");
+    let before = ux_file_snapshot(&other_idx);
+    let out = run_libra_command(
+        &[
+            "update-index",
+            "--index-file=scratch copy.idx",
+            "--force-remove",
+            "--",
+            "file",
+        ],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = ux_file_snapshot(&other_idx);
+    assert_eq!(before, after, "sibling 'scratch' index must be untouched");
+}
+
+#[test]
+fn ux02_dash_recovery() {
+    let fx = ux_fixture_null_dash();
+    let idx_path = fx.repo.path().join(".libra/index");
+    let before_names: Vec<String> = git_internal::internal::index::Index::load(&idx_path)
+        .expect("load index before")
+        .tracked_entries(0)
+        .into_iter()
+        .map(|e| e.name.clone())
+        .filter(|name| name != "--skip-worktree")
+        .collect();
+    let out = run_libra_command(
+        &["update-index", "--force-remove", "--", "--skip-worktree"],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after_names: Vec<String> = git_internal::internal::index::Index::load(&idx_path)
+        .expect("load index after")
+        .tracked_entries(0)
+        .into_iter()
+        .map(|e| e.name.clone())
+        .collect();
+    assert_eq!(
+        after_names, before_names,
+        "--skip-worktree must be removed and remaining entries unchanged"
+    );
+}
+
+#[test]
+fn ux02_phantom_oid_accepted() {
+    let fx = ux_fixture_base();
+    let phantom = "1111111111111111111111111111111111111111";
+    let spec = format!("100644,{phantom},ph");
+    let out = run_libra_command(
+        &["update-index", "--add", "--cacheinfo", &spec],
+        fx.repo.path(),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "--", "ph"], fx.repo.path());
+    assert_eq!(stdout_trimmed(&ls), format!("100644 {phantom} 0\tph"));
 }

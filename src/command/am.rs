@@ -877,7 +877,13 @@ async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<Appli
                 &context,
                 crate::internal::reflog::HEAD,
             )
-            .await;
+            .await
+            .map_err(|error| {
+                am_state_error(format!(
+                    "failed to build reflog for '{}': {error}",
+                    mail.source
+                ))
+            })?;
             let expected =
                 parent.map(|oid| crate::storage::git_store::RefTarget::Direct(oid.to_string()));
             let new_target = crate::storage::git_store::RefTarget::Direct(transaction_id.clone());
@@ -907,7 +913,13 @@ async fn commit_current(state: &mut AmState, mail: MailPatch) -> CliResult<Appli
                             &context,
                             &format!("refs/heads/{branch}"),
                         )
-                        .await;
+                        .await
+                        .map_err(|error| {
+                            am_state_error(format!(
+                                "failed to build reflog for '{}': {error}",
+                                mail.source
+                            ))
+                        })?;
                     let key = crate::storage::git_store::RefKey::LocalBranch {
                         name: branch.clone(),
                     };

@@ -942,7 +942,8 @@ async fn test_force_tag() {
         no_contains: None,
         merged: None,
         no_merged: None,
-        sort: None,
+        sort: Vec::new(),
+        no_sort: false,
         column: None,
         sign: false,
         no_sign: false,
@@ -1075,7 +1076,8 @@ async fn test_delete_tag() {
         no_contains: None,
         merged: None,
         no_merged: None,
-        sort: None,
+        sort: Vec::new(),
+        no_sort: false,
         column: None,
         sign: false,
         no_sign: false,
@@ -1154,7 +1156,8 @@ async fn test_annotation_lines_tag() {
         no_contains: None,
         merged: None,
         no_merged: None,
-        sort: None,
+        sort: Vec::new(),
+        no_sort: false,
         column: None,
         sign: false,
         no_sign: false,
@@ -1220,7 +1223,8 @@ async fn test_annotation_lines_tag() {
         no_contains: None,
         merged: None,
         no_merged: None,
-        sort: None,
+        sort: Vec::new(),
+        no_sort: false,
         column: None,
         sign: false,
         no_sign: false,
@@ -6143,5 +6147,363 @@ fn tg07_json_none() {
             "action": "verify",
             "tags": []
         })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TG-08 (issues/533.md): tag name validation on creation
+// ---------------------------------------------------------------------------
+
+tag_refusal_gates!(
+    U tg08_empty__msg, tg08_empty__code, tg08_empty__exit, tg08_empty__stdout,
+      tg08_empty__state, tg08_empty__state_sentinel, tg08_empty__json,
+      tg08_empty__machine_lines, tg08_empty__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", ""],
+    extra_tags = &[],
+    msg = "'' is not a valid tag name."
+);
+tag_refusal_gates!(
+    U tg08_leading_dot__msg, tg08_leading_dot__code, tg08_leading_dot__exit, tg08_leading_dot__stdout,
+      tg08_leading_dot__state, tg08_leading_dot__state_sentinel, tg08_leading_dot__json,
+      tg08_leading_dot__machine_lines, tg08_leading_dot__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", ".othertag"],
+    extra_tags = &[".othertag"],
+    msg = "'.othertag' is not a valid tag name."
+);
+tag_refusal_gates!(
+    U tg08_space__msg, tg08_space__code, tg08_space__exit, tg08_space__stdout,
+      tg08_space__state, tg08_space__state_sentinel, tg08_space__json,
+      tg08_space__machine_lines, tg08_space__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "other tag"],
+    extra_tags = &["other tag"],
+    msg = "'other tag' is not a valid tag name."
+);
+tag_refusal_gates!(
+    U tg08_caret__msg, tg08_caret__code, tg08_caret__exit, tg08_caret__stdout,
+      tg08_caret__state, tg08_caret__state_sentinel, tg08_caret__json,
+      tg08_caret__machine_lines, tg08_caret__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "othertag^"],
+    extra_tags = &["othertag^"],
+    msg = "'othertag^' is not a valid tag name."
+);
+tag_refusal_gates!(
+    U tg08_tilde__msg, tg08_tilde__code, tg08_tilde__exit, tg08_tilde__stdout,
+      tg08_tilde__state, tg08_tilde__state_sentinel, tg08_tilde__json,
+      tg08_tilde__machine_lines, tg08_tilde__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "other~tag"],
+    extra_tags = &["other~tag"],
+    msg = "'other~tag' is not a valid tag name."
+);
+tag_refusal_gates!(
+    U tg08_head__msg, tg08_head__code, tg08_head__exit, tg08_head__stdout,
+      tg08_head__state, tg08_head__state_sentinel, tg08_head__json,
+      tg08_head__machine_lines, tg08_head__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "HEAD"],
+    extra_tags = &["HEAD"],
+    msg = "'HEAD' is not a valid tag name."
+);
+tag_refusal_gates!(
+    U tg08_head_annotated__msg, tg08_head_annotated__code, tg08_head_annotated__exit, tg08_head_annotated__stdout,
+      tg08_head_annotated__state, tg08_head_annotated__state_sentinel, tg08_head_annotated__json,
+      tg08_head_annotated__machine_lines, tg08_head_annotated__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-a", "-m", "useless", "HEAD"],
+    extra_tags = &["HEAD"],
+    msg = "'HEAD' is not a valid tag name."
+);
+tag_refusal_gates!(
+    U tg08_head_editor__msg, tg08_head_editor__code, tg08_head_editor__exit, tg08_head_editor__stdout,
+      tg08_head_editor__state, tg08_head_editor__state_sentinel, tg08_head_editor__json,
+      tg08_head_editor__machine_lines, tg08_head_editor__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-a", "HEAD"],
+    extra_tags = &["HEAD"],
+    msg = "'HEAD' is not a valid tag name."
+);
+tag_refusal_gates!(
+    U tg08_dash__msg, tg08_dash__code, tg08_dash__exit, tg08_dash__stdout,
+      tg08_dash__state, tg08_dash__state_sentinel, tg08_dash__json,
+      tg08_dash__machine_lines, tg08_dash__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "--", "-dash"],
+    extra_tags = &["-dash"],
+    msg = "'-dash' is not a valid tag name."
+);
+tag_refusal_gates!(
+    U tg08_force_head__msg, tg08_force_head__code, tg08_force_head__exit, tg08_force_head__stdout,
+      tg08_force_head__state, tg08_force_head__state_sentinel, tg08_force_head__json,
+      tg08_force_head__machine_lines, tg08_force_head__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-f", "HEAD"],
+    extra_tags = &["HEAD"],
+    msg = "'HEAD' is not a valid tag name."
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn tg08_head_editor__editor_not_run() {
+    let repo = tag533_f1();
+    let marker = repo.path().join("editor-ran");
+    let script_path = repo.path().join("fake-editor.sh");
+    fs::write(
+        &script_path,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .expect("write fake editor script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake editor script");
+    }
+    let script_str = script_path.to_string_lossy().to_string();
+    let out = tag533_run(
+        repo.path(),
+        &["tag", "-a", "HEAD"],
+        &[("GIT_EDITOR", script_str.as_str())],
+    );
+    assert!(!out.status.success(), "tag -a HEAD must fail");
+    assert!(
+        !marker.exists(),
+        "editor must not be invoked for invalid tag name HEAD"
+    );
+}
+
+#[test]
+fn tg08_at_sign() {
+    let repo = tag533_f1();
+    let create = run_libra_command(&["tag", "@"], repo.path());
+    assert_cli_success(&create, "tag @");
+    let refs = run_libra_command(&["show-ref", "--tags"], repo.path());
+    assert_cli_success(&refs, "show-ref --tags");
+    assert!(
+        String::from_utf8_lossy(&refs.stdout).contains("refs/tags/@"),
+        "refs/tags/@ missing from show-ref --tags:\n{}",
+        String::from_utf8_lossy(&refs.stdout)
+    );
+}
+
+#[test]
+fn tg08_slash_name() {
+    let repo = tag533_f1();
+    let create = run_libra_command(&["tag", "a.b/c"], repo.path());
+    assert_cli_success(&create, "tag a.b/c");
+    let tag_oid = run_libra_command(&["rev-parse", "a.b/c"], repo.path());
+    assert_cli_success(&tag_oid, "rev-parse a.b/c");
+    let head_oid = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&head_oid, "rev-parse HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&tag_oid.stdout).trim(),
+        String::from_utf8_lossy(&head_oid.stdout).trim()
+    );
+}
+
+#[test]
+fn tg08_force_valid() {
+    let repo = tag533_f1();
+    let create = run_libra_command(&["tag", "-f", "v1.0", "HEAD"], repo.path());
+    assert_cli_success(&create, "tag -f v1.0 HEAD");
+    let tag_oid = run_libra_command(&["rev-parse", "v1.0"], repo.path());
+    assert_cli_success(&tag_oid, "rev-parse v1.0");
+    let head_oid = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&head_oid, "rev-parse HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&tag_oid.stdout).trim(),
+        String::from_utf8_lossy(&head_oid.stdout).trim()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TG-09 (issues/533.md): sort key list, `--no-sort`, and `objecttype`
+// ---------------------------------------------------------------------------
+
+fn tag533_fsort() -> tempfile::TempDir {
+    let repo = tag533_f1();
+    for name in ["foo1.3", "foo1.6", "foo1.10"] {
+        assert_cli_success(
+            &run_libra_command(&["tag", name], repo.path()),
+            "create lightweight fsort tag",
+        );
+    }
+    assert_cli_success(
+        &run_libra_command(&["tag", "-m", "fa", "fooa1.2"], repo.path()),
+        "create annotated fooa1.2",
+    );
+    repo
+}
+
+fn tag533_fsort_with_config(sort_value: &str) -> tempfile::TempDir {
+    let repo = tag533_fsort();
+    assert_cli_success(
+        &run_libra_command(&["config", "--", "tag.sort", sort_value], repo.path()),
+        "set tag.sort config",
+    );
+    repo
+}
+
+fn tag533_fsort_bad_config() -> tempfile::TempDir {
+    tag533_fsort_with_config("bogus")
+}
+
+tag_refusal_gates!(
+    R tg09_bad_config_with_cli__code, tg09_bad_config_with_cli__exit,
+      tg09_bad_config_with_cli__stdout, tg09_bad_config_with_cli__state;
+    fixture = tag533_fsort_bad_config,
+    argv = &["tag", "-l", "--sort=refname", "v*"],
+    envs = &[],
+    extra_tags = &[],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+#[test]
+#[allow(non_snake_case)]
+fn tg09_bad_config_with_cli__msg() {
+    let repo = tag533_fsort_bad_config();
+    let out = tag533_run(repo.path(), &["tag", "-l", "--sort=refname", "v*"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        "error: bad config value 'bogus' for 'tag.sort'",
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn tg09_no_sort_then_objecttype() {
+    let repo = tag533_fsort();
+    let out = run_libra_command(
+        &[
+            "tag",
+            "-l",
+            "--sort=-refname",
+            "--no-sort",
+            "--sort=objecttype",
+            "foo*",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "tg09_no_sort_then_objecttype");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "foo1.10\nfoo1.3\nfoo1.6\nfooa1.2\n"
+    );
+}
+
+#[test]
+fn tg09_no_sort_clears_config() {
+    let repo = tag533_fsort_with_config("-refname");
+    let out = run_libra_command(
+        &["tag", "-l", "--no-sort", "--sort=objecttype", "foo*"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "tg09_no_sort_clears_config");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "foo1.10\nfoo1.3\nfoo1.6\nfooa1.2\n"
+    );
+}
+
+#[test]
+fn tg09_no_sort_alone() {
+    let repo = tag533_fsort();
+    let out = run_libra_command(&["tag", "-l", "--no-sort", "foo*"], repo.path());
+    assert_cli_success(&out, "tg09_no_sort_alone");
+    let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines.sort();
+    assert_eq!(lines, vec!["foo1.10", "foo1.3", "foo1.6", "fooa1.2"]);
+}
+
+#[test]
+fn tg09_last_key_primary() {
+    let repo = tag533_fsort();
+    let out = run_libra_command(
+        &["tag", "-l", "--sort=-refname", "--sort=objecttype", "v*"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "tg09_last_key_primary");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "v4.0\nv1.0\nv3.0\nv2.0\n"
+    );
+}
+
+#[test]
+fn tg09_last_key_primary_rev() {
+    let repo = tag533_fsort();
+    let out = run_libra_command(
+        &["tag", "-l", "--sort=objecttype", "--sort=-refname", "v*"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "tg09_last_key_primary_rev");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "v4.0\nv3.0\nv2.0\nv1.0\n"
+    );
+}
+
+#[test]
+fn tg09_reverse_keeps_tiebreak() {
+    let repo = tag533_fsort();
+    let out = run_libra_command(&["tag", "-l", "--sort=-objecttype", "v*"], repo.path());
+    assert_cli_success(&out, "tg09_reverse_keeps_tiebreak");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "v2.0\nv3.0\nv1.0\nv4.0\n"
+    );
+}
+
+#[test]
+fn tg09_no_sort_then_reverse_objecttype() {
+    let repo = tag533_fsort();
+    let out = run_libra_command(
+        &[
+            "tag",
+            "-l",
+            "--sort=refname",
+            "--no-sort",
+            "--sort=-objecttype",
+            "foo*",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "tg09_no_sort_then_reverse_objecttype");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "fooa1.2\nfoo1.10\nfoo1.3\nfoo1.6\n"
+    );
+}
+
+#[test]
+fn tg09_config_then_cli() {
+    let repo = tag533_fsort_with_config("-refname");
+    let out = run_libra_command(&["tag", "-l", "--sort=objecttype", "v*"], repo.path());
+    assert_cli_success(&out, "tg09_config_then_cli");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "v4.0\nv1.0\nv3.0\nv2.0\n"
+    );
+}
+
+#[test]
+fn tg09_bad_config_cleared() {
+    let repo = tag533_fsort_bad_config();
+    let out = run_libra_command(
+        &["tag", "-l", "--no-sort", "--sort=refname", "v*"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "tg09_bad_config_cleared");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "v1.0\nv2.0\nv3.0\nv4.0\n"
     );
 }

@@ -3612,7 +3612,13 @@ async fn update_remote_tracking(
                 &context,
                 &remote_tracking_branch,
             )
-            .await;
+            .await
+            .map_err(|source| {
+                CliError::fatal(format!(
+                    "failed to build reflog for remote tracking branch '{remote_tracking_branch_for_error}': {source}"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
             let new_target = RefTarget::Direct(commit_hash);
             match git_store
                 .update_ref_cas(&key, existing.as_ref(), Some(&new_target), &[reflog_write])

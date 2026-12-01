@@ -491,6 +491,7 @@ Every `InitError` variant maps to an explicit `StableErrorCode`.
 | Storage root is the Libra home (`~/.libra`) | `LBR-CLI-002` | 129 | "choose a project subdirectory, e.g. `libra init <project>`" |
 | `--from-git-repository` on an ordinary already-initialized repo | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
 | Re-initializing with a different `--object-format` | `LBR-REPO-003` | 128 | "create a new repository with `libra init --object-format <format>` instead" |
+| Required storage path exists but is not a directory (`.libra` for non-bare; `objects`, `info`, or `hooks` for bare; checked before reinit banner and writes; bare `libra.db` is a file by design) | `LBR-REPO-002` | 128 | "remove or relocate the file, or choose a different target directory" |
 | `--from-git-repository` while another Git conversion is in progress | `LBR-CONFLICT-002` | 128 | "let the running conversion finish, or terminate it and retry" |
 | `--from-git-repository` retry refused (corrupt/unknown marker, symlink storage root, unverifiable owner, or source mismatch) | `LBR-REPO-003` | 128 | manual recovery command (`mv <storage> <storage>.incomplete-<ts>`) |
 | Conversion rollback cleanup failed (warning appended) | (primary code) | 128 | warning with failed paths + manual recovery command; `CONVERSION_IN_PROGRESS` preserved |

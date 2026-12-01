@@ -144,10 +144,28 @@ pub struct CatFileArgs {
     /// Buffer batch output instead of flushing it after every object, matching
     /// `git cat-file --buffer`. With `--batch-command`, commands are queued and
     /// run only on an explicit `flush` command (or at end of input); it is what
-    /// makes that `flush` command valid. Requires a batch mode (`--batch` /
-    /// `--batch-check` / `--batch-command`).
-    #[clap(long = "buffer")]
+    /// makes that `flush` command valid. Overrides an earlier `--no-buffer`.
+    /// Requires a batch mode (`--batch` / `--batch-check` / `--batch-command`).
+    #[clap(long = "buffer", overrides_with = "no_buffer")]
     pub buffer: bool,
+
+    /// Flush batch output after every object instead of block-buffering,
+    /// overriding an earlier `--buffer`. Requires a batch mode (`--batch` /
+    /// `--batch-check` / `--batch-command`).
+    #[clap(long = "no-buffer", overrides_with = "buffer")]
+    pub no_buffer: bool,
+
+    /// Read NUL-terminated input records in batch modes (`--batch`,
+    /// `--batch-check`, `--batch-command`); output remains newline-terminated
+    /// unless `-Z` is also given. Requires a batch mode.
+    #[clap(short = 'z')]
+    pub nul_input: bool,
+
+    /// Read and write NUL-terminated records in batch modes (`--batch`,
+    /// `--batch-check`, `--batch-command`), including after raw object content
+    /// in `--batch` / `contents`. Overrides `-z`. Requires a batch mode.
+    #[clap(short = 'Z')]
+    pub nul_io: bool,
 
     /// With `--batch` or `--batch-check`, operate on every object in the
     /// repository (loose and packed) instead of reading names from stdin.
@@ -177,6 +195,25 @@ pub struct CatFileArgs {
     /// rejected by batch modes; ignored for single-argument `--ai*` modes.
     #[clap(value_name = "[<TYPE>] <OBJECT>")]
     pub objects: Vec<String>,
+}
+
+impl CatFileArgs {
+    /// Whether batch output buffering is enabled (last of `--buffer` / `--no-buffer` wins).
+    pub(crate) fn is_buffered(&self) -> bool {
+        self.buffer
+    }
+
+    /// Effective `(input_delimiter, output_delimiter)` for batch modes (`CF-07`).
+    /// `-Z` takes precedence over `-z`.
+    pub(crate) fn batch_delimiters(&self) -> (u8, u8) {
+        if self.nul_io {
+            (b'\0', b'\0')
+        } else if self.nul_input {
+            (b'\0', b'\n')
+        } else {
+            (b'\n', b'\n')
+        }
+    }
 }
 
 /// Known AI object type names stored under the `libra/intent` orphan branch.
@@ -516,33 +553,58 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
     let is_batch_mode =
         args.batch.is_some() || args.batch_check.is_some() || args.batch_command.is_some();
 
-    // `--buffer` only makes sense with a batch mode (it governs batch output
-    // flushing), matching Git which rejects `--buffer` on its own.
-    if args.buffer && !is_batch_mode {
-        return Err(CliError::command_usage(
-            "--buffer requires --batch, --batch-check, or --batch-command",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    // `--buffer` / `--no-buffer` only make sense with a batch mode (they govern
+    // batch output flushing), matching Git which rejects both with `'--buffer'`.
+    if (args.buffer || args.no_buffer) && !is_batch_mode {
+        return Err(CliError::fatal("'--buffer' requires a batch mode")
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
+    if args.nul_input && !is_batch_mode {
+        return Err(CliError::fatal("'-z' requires a batch mode")
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+
+    if args.nul_io && !is_batch_mode {
+        return Err(CliError::fatal("'-Z' requires a batch mode")
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+
+    let buffered = args.is_buffered();
+    let (in_delim, out_delim) = args.batch_delimiters();
+
     if args.batch_all_objects {
+        if !is_batch_mode {
+            return Err(
+                CliError::fatal("'--batch-all-objects' requires a batch mode")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+        if args.batch_command.is_some() {
+            return Err(CliError::failure(
+                "option '--batch-all-objects' with '--batch-command' is not supported by libra cat-file",
+            )
+            .with_stable_code(StableErrorCode::Unsupported)
+            .with_exit_code(128)
+            .with_hint("see the cat-file row of COMPATIBILITY.md for the supported option set"));
+        }
         // `--batch-all-objects` is a modifier for `--batch` / `--batch-check`;
         // it replaces the stdin object list with every object in the store.
         let (include_content, fmt) = match (&args.batch, &args.batch_check) {
             (Some(fmt), _) => (true, fmt.as_str()),
             (_, Some(fmt)) => (false, fmt.as_str()),
             _ => {
-                return Err(CliError::command_usage(
-                    "--batch-all-objects requires --batch or --batch-check",
-                )
-                .with_stable_code(StableErrorCode::CliInvalidArguments));
+                return Err(
+                    CliError::fatal("'--batch-all-objects' requires a batch mode")
+                        .with_stable_code(StableErrorCode::CliInvalidArguments),
+                );
             }
         };
         if !args.objects.is_empty() {
             return Err(CliError::fatal("batch modes take no arguments")
                 .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
-        return run_batch_all_objects(include_content, fmt, args.buffer).await;
+        return run_batch_all_objects(include_content, fmt, buffered, out_delim).await;
     }
 
     if is_batch_mode && !args.objects.is_empty() {
@@ -551,15 +613,15 @@ pub async fn execute_safe(args: CatFileArgs, output: &OutputConfig) -> CliResult
     }
 
     if let Some(fmt) = &args.batch_check {
-        return run_batch(false, fmt, args.buffer).await;
+        return run_batch(false, fmt, buffered, in_delim, out_delim).await;
     }
 
     if let Some(fmt) = &args.batch {
-        return run_batch(true, fmt, args.buffer).await;
+        return run_batch(true, fmt, buffered, in_delim, out_delim).await;
     }
 
     if let Some(fmt) = &args.batch_command {
-        return run_batch_command(fmt, args.buffer).await;
+        return run_batch_command(fmt, buffered, in_delim, out_delim).await;
     }
 
     // ── AI modes (single optional positional ignored; >=2 conflicts with `<type> <object>`) ──
@@ -828,17 +890,23 @@ impl<W: Write> BatchOutput<W> {
     }
 }
 
-/// Read the next batch input line into `line` as raw bytes, without its `\n`.
-/// Returns `Ok(false)` at end of input. Nothing is decoded here, so a line that
-/// is not valid UTF-8 cannot abort the batch.
-fn read_batch_line(input: &mut impl BufRead, line: &mut Vec<u8>, mode: &str) -> CliResult<bool> {
-    line.clear();
-    let read = input.read_until(b'\n', line).map_err(|e| {
+/// Read the next batch input record delimited by `delim` (`b'\n'` or `b'\0'`)
+/// into `record` as raw bytes, stripping the trailing delimiter when present.
+/// Returns `Ok(false)` at end of input. Nothing is decoded here, so a record
+/// that is not valid UTF-8 cannot abort the batch.
+fn read_batch_record(
+    input: &mut impl BufRead,
+    record: &mut Vec<u8>,
+    delim: u8,
+    mode: &str,
+) -> CliResult<bool> {
+    record.clear();
+    let read = input.read_until(delim, record).map_err(|e| {
         CliError::fatal(format!("failed to read cat-file {mode} input: {e}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
-    if line.last() == Some(&b'\n') {
-        line.pop();
+    if record.last() == Some(&delim) {
+        record.pop();
     }
     Ok(read > 0)
 }
@@ -874,7 +942,13 @@ fn split_batch_command(line: &[u8]) -> (&[u8], &[u8]) {
 /// raw object contents and a trailing newline when `include_content` is set —
 /// or `<input> missing` when the name does not resolve. Each response is
 /// written before the next line is read, and flushed unless `buffer` is set.
-async fn run_batch(include_content: bool, format: &str, buffer: bool) -> CliResult<()> {
+async fn run_batch(
+    include_content: bool,
+    format: &str,
+    buffer: bool,
+    in_delim: u8,
+    out_delim: u8,
+) -> CliResult<()> {
     let mode = if include_content {
         "--batch"
     } else {
@@ -885,12 +959,17 @@ async fn run_batch(include_content: bool, format: &str, buffer: bool) -> CliResu
     let mut out = BatchOutput::new(std::io::stdout().lock(), buffer, mode);
     let mut line = Vec::new();
 
-    while read_batch_line(&mut input, &mut line, mode)? {
-        let spec = trim_batch_line(&line);
-        if spec.is_empty() {
-            continue;
-        }
-        let buf = build_batch_object(spec, include_content, format, &storage).await?;
+    while read_batch_record(&mut input, &mut line, in_delim, mode)? {
+        let spec = if in_delim == b'\0' {
+            line.as_slice()
+        } else {
+            let trimmed = trim_batch_line(&line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            trimmed
+        };
+        let buf = build_batch_object(spec, include_content, format, out_delim, &storage).await?;
         if !out.emit(&buf)? {
             return Ok(());
         }
@@ -900,16 +979,17 @@ async fn run_batch(include_content: bool, format: &str, buffer: bool) -> CliResu
 }
 
 /// The `<input> missing` response, echoing the input bytes unchanged.
-fn batch_missing_line(spec: &[u8]) -> Vec<u8> {
+fn batch_missing_line(spec: &[u8], out_delim: u8) -> Vec<u8> {
     let mut buf = Vec::with_capacity(spec.len() + " missing\n".len());
     buf.extend_from_slice(spec);
-    buf.extend_from_slice(b" missing\n");
+    buf.extend_from_slice(b" missing");
+    buf.push(out_delim);
     buf
 }
 
 /// Build the batch output bytes for one object spec: the `<sha> <type> <size>`
 /// header (or `format`-expanded line), optionally followed by the raw contents
-/// and a trailing newline (`include_content`), or `<spec> missing` when the
+/// and a trailing delimiter (`include_content`), or `<spec> missing` when the
 /// object does not exist. Resolver and storage failures are returned instead of
 /// being misreported as a missing object. Shared by `--batch`/`--batch-check`
 /// and the `--batch-command` `contents`/`info` commands.
@@ -917,30 +997,32 @@ async fn build_batch_object(
     spec: &[u8],
     include_content: bool,
     format: &str,
+    out_delim: u8,
     storage: &ClientStorage,
 ) -> CliResult<Vec<u8>> {
     // Refs, object ids and tree entry names are all UTF-8, so input that is not
     // valid UTF-8 cannot name an object; like Git, report it as missing.
     let Ok(spec) = std::str::from_utf8(spec) else {
-        return Ok(batch_missing_line(spec));
+        return Ok(batch_missing_line(spec, out_delim));
     };
     let mut buf: Vec<u8> = Vec::new();
     match resolve_object_safe(spec, storage).await {
         Ok(hash) => match (storage.get_object_type(&hash), storage.get(&hash)) {
             (Ok(obj_type), Ok(data)) => {
                 let header = if format.is_empty() {
-                    format!("{hash} {obj_type} {}\n", data.len())
+                    format!("{hash} {obj_type} {}", data.len())
                 } else {
                     format_batch_line(format, &hash, &obj_type.to_string(), data.len())
                 };
                 buf.extend_from_slice(header.as_bytes());
+                buf.push(out_delim);
                 if include_content {
                     buf.extend_from_slice(&data);
-                    buf.push(b'\n');
+                    buf.push(out_delim);
                 }
             }
             (Err(GitError::ObjectNotFound(_)), _) | (_, Err(GitError::ObjectNotFound(_))) => {
-                buf = batch_missing_line(spec.as_bytes());
+                buf = batch_missing_line(spec.as_bytes(), out_delim);
             }
             (Err(error), _) => {
                 return Err(CliError::fatal(format!(
@@ -961,7 +1043,7 @@ async fn build_batch_object(
                 StableErrorCode::CliInvalidTarget | StableErrorCode::CliInvalidArguments
             ) =>
         {
-            buf = batch_missing_line(spec.as_bytes());
+            buf = batch_missing_line(spec.as_bytes(), out_delim);
         }
         Err(error) => return Err(error),
     }
@@ -972,14 +1054,26 @@ async fn build_batch_object(
 /// object in the store (loose and packed) instead of reading names from stdin.
 /// Objects are emitted in ascending object-id order, each flushed as it is
 /// produced unless `buffer` is set.
-async fn run_batch_all_objects(include_content: bool, format: &str, buffer: bool) -> CliResult<()> {
+async fn run_batch_all_objects(
+    include_content: bool,
+    format: &str,
+    buffer: bool,
+    out_delim: u8,
+) -> CliResult<()> {
     let storage = ClientStorage::try_init(path::objects())?;
     let ids = collect_all_object_ids(&storage)?;
 
     let mut out = BatchOutput::new(std::io::stdout().lock(), buffer, "--batch-all-objects");
     for id in ids {
         let spec = id.to_string();
-        let buf = build_batch_object(spec.as_bytes(), include_content, format, &storage).await?;
+        let buf = build_batch_object(
+            spec.as_bytes(),
+            include_content,
+            format,
+            out_delim,
+            &storage,
+        )
+        .await?;
         if !out.emit(&buf)? {
             return Ok(());
         }
@@ -1067,7 +1161,12 @@ fn collect_all_object_ids(storage: &ClientStorage) -> CliResult<Vec<ObjectHash>>
 /// `--buffer`, commands are queued — as Git does — and run only on an explicit
 /// `flush` command (or at end of input), so memory grows with the queued
 /// command lines rather than with the object contents they will print.
-async fn run_batch_command(format: &str, buffer: bool) -> CliResult<()> {
+async fn run_batch_command(
+    format: &str,
+    buffer: bool,
+    in_delim: u8,
+    out_delim: u8,
+) -> CliResult<()> {
     const MODE: &str = "--batch-command";
 
     let storage = ClientStorage::try_init(path::objects())?;
@@ -1076,25 +1175,34 @@ async fn run_batch_command(format: &str, buffer: bool) -> CliResult<()> {
     let mut queued: Vec<(bool, Vec<u8>)> = Vec::new();
     let mut line = Vec::new();
 
-    while read_batch_line(&mut input, &mut line, MODE)? {
-        let trimmed = trim_batch_line(&line);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (command, arg) = split_batch_command(trimmed);
+    while read_batch_record(&mut input, &mut line, in_delim, MODE)? {
+        let (command, arg) = if in_delim == b'\0' {
+            match line.iter().position(|&b| b == b' ') {
+                Some(at) => (&line[..at], &line[at + 1..]),
+                None => (line.as_slice(), b"".as_slice()),
+            }
+        } else {
+            let trimmed = trim_batch_line(&line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            split_batch_command(trimmed)
+        };
         let include_content = match command {
             b"contents" => true,
             b"info" => false,
             b"flush" => {
                 if !buffer {
-                    return Err(CliError::command_usage("flush is only for --buffer mode")
+                    return Err(CliError::fatal("flush is only for --buffer mode")
+                        .with_exit_code(128)
                         .with_stable_code(StableErrorCode::CliInvalidArguments));
                 }
                 if !arg.is_empty() {
                     return Err(CliError::command_usage("flush takes no argument")
                         .with_stable_code(StableErrorCode::CliInvalidArguments));
                 }
-                if !run_queued_batch_commands(&mut queued, format, &storage, &mut out).await?
+                if !run_queued_batch_commands(&mut queued, format, out_delim, &storage, &mut out)
+                    .await?
                     || !out.flush()?
                 {
                     return Ok(());
@@ -1121,13 +1229,13 @@ async fn run_batch_command(format: &str, buffer: bool) -> CliResult<()> {
             queued.push((include_content, arg.to_vec()));
             continue;
         }
-        let buf = build_batch_object(arg, include_content, format, &storage).await?;
+        let buf = build_batch_object(arg, include_content, format, out_delim, &storage).await?;
         if !out.emit(&buf)? {
             return Ok(());
         }
     }
     // Run whatever was queued after the last explicit `flush`.
-    if run_queued_batch_commands(&mut queued, format, &storage, &mut out).await? {
+    if run_queued_batch_commands(&mut queued, format, out_delim, &storage, &mut out).await? {
         out.flush()?;
     }
     Ok(())
@@ -1138,11 +1246,12 @@ async fn run_batch_command(format: &str, buffer: bool) -> CliResult<()> {
 async fn run_queued_batch_commands<W: Write>(
     queued: &mut Vec<(bool, Vec<u8>)>,
     format: &str,
+    out_delim: u8,
     storage: &ClientStorage,
     out: &mut BatchOutput<W>,
 ) -> CliResult<bool> {
     for (include_content, arg) in queued.drain(..) {
-        let buf = build_batch_object(&arg, include_content, format, storage).await?;
+        let buf = build_batch_object(&arg, include_content, format, out_delim, storage).await?;
         if !out.emit(&buf)? {
             return Ok(false);
         }
@@ -1150,16 +1259,16 @@ async fn run_queued_batch_commands<W: Write>(
     Ok(true)
 }
 
-/// Expand a `--batch-check`/`--batch` format string into a single output line.
+/// Expand a `--batch-check`/`--batch` format string into a single output header
+/// (without trailing delimiter; the caller appends `\n` or `\0`).
 ///
 /// Supported atoms: `%(objectname)`, `%(objecttype)`, `%(objectsize)`.
-/// Unknown atoms are left as-is. A trailing newline is appended.
+/// Unknown atoms are left as-is.
 fn format_batch_line(format: &str, hash: &ObjectHash, obj_type: &str, size: usize) -> String {
     let mut result = format.to_string();
     result = result.replace("%(objectname)", &hash.to_string());
     result = result.replace("%(objecttype)", obj_type);
     result = result.replace("%(objectsize)", &size.to_string());
-    result.push('\n');
     result
 }
 
@@ -2137,7 +2246,7 @@ mod tests {
         let mut input = std::io::Cursor::new(b"HEAD\r\n\xff\xfe-name\n\nlast".to_vec());
         let mut line = Vec::new();
         let mut lines = Vec::new();
-        while read_batch_line(&mut input, &mut line, "--batch").unwrap() {
+        while read_batch_record(&mut input, &mut line, b'\n', "--batch").unwrap() {
             lines.push(line.clone());
         }
         assert_eq!(
@@ -2181,7 +2290,7 @@ mod tests {
 
     #[test]
     fn test_batch_missing_line_echoes_input_bytes() {
-        assert_eq!(batch_missing_line(b"\xffref"), b"\xffref missing\n");
+        assert_eq!(batch_missing_line(b"\xffref", b'\n'), b"\xffref missing\n");
     }
 
     #[test]
@@ -2265,5 +2374,43 @@ mod tests {
         assert!(lines.iter().any(|line| line == "tool_event_count: 2"));
         assert!(lines.iter().any(|line| line == "compaction_count: 1"));
         assert!(lines.iter().any(|line| line == "message_count: 3"));
+    }
+
+    #[test]
+    fn cf06_args_buffer_then_no_buffer() {
+        let args =
+            CatFileArgs::try_parse_from(["cat-file", "--batch-check", "--buffer", "--no-buffer"])
+                .unwrap();
+        assert!(!args.is_buffered());
+    }
+
+    #[test]
+    fn cf06_args_no_buffer_then_buffer() {
+        let args =
+            CatFileArgs::try_parse_from(["cat-file", "--batch-check", "--no-buffer", "--buffer"])
+                .unwrap();
+        assert!(args.is_buffered());
+    }
+
+    #[test]
+    fn cf07_nul_reader_keeps_newline() {
+        let mut input = std::io::Cursor::new(b"a\nb\0".to_vec());
+        let mut record = Vec::new();
+        assert!(read_batch_record(&mut input, &mut record, b'\0', "--batch-check").unwrap());
+        assert_eq!(record, b"a\nb");
+    }
+
+    #[test]
+    fn cf07_nul_reader_unterminated_last() {
+        let mut input = std::io::Cursor::new(b"c".to_vec());
+        let mut record = Vec::new();
+        assert!(read_batch_record(&mut input, &mut record, b'\0', "--batch-check").unwrap());
+        assert_eq!(record, b"c");
+    }
+
+    #[test]
+    fn cf07_args_capital_z_wins() {
+        let args = CatFileArgs::try_parse_from(["cat-file", "--batch-check", "-z", "-Z"]).unwrap();
+        assert_eq!(args.batch_delimiters(), (b'\0', b'\0'));
     }
 }

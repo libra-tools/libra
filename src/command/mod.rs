@@ -982,6 +982,50 @@ fn stream_file_blob_hash(path: impl AsRef<Path>) -> io::Result<ObjectHash> {
         .map_err(io::Error::other)
 }
 
+/// Hash an already-opened regular file descriptor as a Git blob (or LFS
+/// pointer blob when `relative` is LFS-tracked beneath `root`).
+///
+/// Never reopens the file by pathname. Returns `Ok(None)` when a raw file's
+/// size changes concurrently during the read so callers never treat a partial
+/// digest as a real blob OID.
+pub(crate) fn calc_regular_file_blob_hash_from_file(
+    file: &mut File,
+    workdir: &Path,
+    root: &File,
+    relative: &Path,
+) -> io::Result<Option<ObjectHash>> {
+    if utils::lfs::is_lfs_tracked_beneath(workdir, root, relative)? {
+        let (pointer, _) = utils::lfs::generate_pointer_from_file(file)?;
+        return Ok(Some(Blob::from_content(&pointer).id));
+    }
+
+    let len = file.metadata()?.len();
+    let mut reader = io::BufReader::new(&mut *file).take(len);
+    let mut hasher = HashAlgorithm::new_for_kind(git_internal::hash::get_hash_kind());
+    hasher.update(b"blob ");
+    hasher.update(len.to_string().as_bytes());
+    hasher.update(b"\0");
+
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        hasher.update(&buffer[..read]);
+    }
+    drop(reader);
+    if total != len || file.metadata()?.len() != len {
+        return Ok(None);
+    }
+
+    ObjectHash::from_bytes_for_kind(git_internal::hash::get_hash_kind(), &hasher.finalize())
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
 // `get_target_commit` is re-exported from `libra_core::internal::object_io` above.
 
 #[cfg(test)]

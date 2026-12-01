@@ -435,6 +435,9 @@ fn upgrade_background_worker_is_silent_and_exits_zero_for_a_dev_build() {
 fn installed_version_string(exe: &str) -> String {
     let out = Command::new(exe).arg("--version").output().unwrap();
     String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
         .trim()
         .rsplit(' ')
         .next()

@@ -173,3 +173,11 @@ flowchart TD
 - 2026-12-01（I1040-04 / #1040）：细化 `validate_walk_reflogs_args` 的 128 类互斥合同（`--graph`、`--reverse` 与 `A..B`/`A...B`/`^X` 负端修订范围均以退出码 128、`LBR-CLI-002` 与 Git 对齐 stderr 拒绝）。
 log -g rejects graph, reverse, and history ranges
 回归：`log_test::log_issue1040_reflog_{graph,reverse,range}_{exit,stderr}` 与 `range_{symmetric,negative}_exit`（8 门）。
+
+- 2026-12-01（I1040-05 / #1040）：锁定 `validate_walk_reflogs_args` 的 129 类输出模式拒绝合同：`log -g --oneline`、`--json log -g`、`--machine log -g` 均在行走前以退出码 129、`LBR-CLI-002`、空 stdout 与对应 stderr 拒绝；`--json log -g --graph` 保持 128 互斥优先。
+log -g rejects json and machine output
+回归：`log_test::log_issue1040_reflog_{oneline_exit,json_exit,json_stderr,json_stdout,machine_exit,machine_stderr,machine_stdout,json_graph_exit}`（8 门）。
+
+- 2026-12-01（I1040-02 / #1040）：在既有 `GraphState`（保留 `render(&mut self, &Commit) -> GraphRender` 签名，不新增第二套渲染器）基础上新增 `GraphState::padding_line` 与 `apply_graph_to_message`，为多行格式（如 `--format=%s%n%b`）续行与正文行交错补齐 `trailing` / padding 列前缀，并以 `init --initial-branch=A` 的 `t6016` 全图历史逐行锁定 `t6016:53-72` 版面。
+log --graph draws Git-style connector rows for merges and forks
+回归：`log_test::log_issue1040_graph_{t6016_all,linear,merge_commit_row,merge_post_row,octopus_row,body_padding,render_prefix,parent_after_child}`（8 门）。

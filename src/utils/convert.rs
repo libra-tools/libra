@@ -179,14 +179,21 @@ pub async fn convert_from_git_repository(
         });
     }
 
-    clone::setup_repository(remote, None, !is_bare, false, true, false)
-        .await
-        .map(|_| ()) // discard SetupResult; convert only needs success/failure
-        .map_err(|error| InitError::ConversionFailed {
-            repo: git_dir.clone(),
-            stage: "setup",
-            message: error.to_string(),
-        })?;
+    clone::setup_repository(
+        remote,
+        clone::CloneStartPoint::Default,
+        !is_bare,
+        false,
+        true,
+        false,
+    )
+    .await
+    .map(|_| ()) // discard SetupResult; convert only needs success/failure
+    .map_err(|error| InitError::ConversionFailed {
+        repo: git_dir.clone(),
+        stage: "setup",
+        message: error.to_string(),
+    })?;
 
     let mut warnings = Vec::new();
     if !is_bare {

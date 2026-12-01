@@ -449,6 +449,47 @@ pub struct BridgePublicationRecord {
     pub phase: BridgePublicationPhase,
 }
 
+/// Request to atomically rename a local branch (`old_name -> new_name`),
+/// migrate its reflog, and re-point the current worktree's symbolic `HEAD`
+/// inside a single storage write transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameBranchRequest {
+    /// Existing local branch short name (without `refs/heads/`).
+    pub old_name: String,
+    /// Destination local branch short name (without `refs/heads/`).
+    pub new_name: String,
+    /// Whether overwriting an existing non-locked destination branch is permitted.
+    pub force: bool,
+    /// Current worktree identifier (`None` for the main worktree, `Some(id)` for linked).
+    pub current_worktree_id: Option<String>,
+    /// Rename reflog entry appended to `refs/heads/<new_name>` after migrating
+    /// `refs/heads/<old_name>` entries. Its `old_oid` and `new_oid` are bound
+    /// to the live commit OID observed inside the write transaction.
+    pub append_reflog: ReflogWrite,
+}
+
+/// Atomic outcome of [`GitStore::rename_local_branch_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameBranchOutcome {
+    /// Rename committed atomically inside a single database write transaction.
+    Applied {
+        commit_oid: String,
+        destination_existed: bool,
+    },
+    /// Source branch no longer existed inside the write transaction.
+    SourceNotFound,
+    /// Destination branch already existed and `force` was `false`.
+    DestinationExists,
+    /// Destination branch is locked and cannot be overwritten.
+    DestinationLocked,
+    /// Directory/file namespace conflict (`topic` vs `topic/sub`).
+    NamespaceConflict { conflicting: String },
+    /// Source or overwritten destination is checked out in another worktree.
+    CheckedOutElsewhere { branch: String, worktree_id: String },
+    /// Overwritten destination is currently checked out in the calling worktree.
+    DestinationCheckedOutInCurrentWorktree,
+}
+
 /// Result of an atomic compare-and-swap reference update (`RB-04` AC1–AC3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefCasOutcome {
@@ -940,6 +981,15 @@ pub trait GitStore: Send + Sync + fmt::Debug {
         keys: &[RefKey],
         fail_after_first_for_test: bool,
     ) -> StorageResult<()>;
+
+    /// Atomically rename a local branch (`refs/heads/<old>` -> `refs/heads/<new>`),
+    /// verify D/F namespace exclusivity and worktree HEAD invariants, update the
+    /// current worktree's symbolic `HEAD` when attached to `<old>`, and migrate
+    /// the branch reflog inside a single database write transaction.
+    async fn rename_local_branch_atomic(
+        &self,
+        req: &RenameBranchRequest,
+    ) -> StorageResult<RenameBranchOutcome>;
 
     /// List reflog entries for `(ref_name, worktree_id)` ordered newest-first
     /// (`id DESC`, matching `HEAD@{0}` at index 0).

@@ -5968,3 +5968,621 @@ fn branch_previous_branch_upstream() {
         "AC6 branch.base.merge still present in config --list"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BR-08 (plan-20261117-branch.md / #687): `branch -m` missing arg -> exit 128
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rename_missing_arg_exit_128() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic"], root),
+        "switch -c topic",
+    );
+
+    let out = run_libra_command(&["branch", "-m"], root);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(128), "AC1 stderr: {stderr}");
+    assert!(
+        stderr.contains("branch name required"),
+        "AC2 stderr missing 'branch name required': {stderr}"
+    );
+}
+
+#[test]
+fn rename_one_and_two_arg_behaviour() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Create `topic` (current) and `other` at a different commit.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "other"], root),
+        "switch -c other",
+    );
+    fs::write(root.join("other.txt"), "other\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "other.txt"], root), "add other");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "other commit"], root),
+        "commit other",
+    );
+    let other_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "other"], root).stdout)
+            .trim()
+            .to_string();
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic"], root),
+        "switch -c topic",
+    );
+    fs::write(root.join("topic.txt"), "topic\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "topic.txt"], root), "add topic");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "topic commit"], root),
+        "commit topic",
+    );
+
+    // AC3 & AC4: 1-arg rename of current branch `topic` -> `renamed`.
+    let rename_one = run_libra_command(&["branch", "-m", "renamed"], root);
+    assert_cli_success(&rename_one, "AC3 branch -m renamed");
+    let show_current = run_libra_command(&["branch", "--show-current"], root);
+    assert_cli_success(&show_current, "AC3 --show-current");
+    assert_eq!(
+        String::from_utf8_lossy(&show_current.stdout).trim(),
+        "renamed",
+        "AC3 current branch should be renamed"
+    );
+    let verify_old_topic = run_libra_command(&["rev-parse", "--verify", "refs/heads/topic"], root);
+    assert!(
+        !verify_old_topic.status.success(),
+        "AC4 refs/heads/topic must no longer exist"
+    );
+
+    // AC5 & AC6: 2-arg rename `other` -> `moved`.
+    let rename_two = run_libra_command(&["branch", "-m", "other", "moved"], root);
+    assert_cli_success(&rename_two, "AC5 branch -m other moved");
+    let moved_rev = run_libra_command(&["rev-parse", "moved"], root);
+    assert_cli_success(&moved_rev, "AC5 rev-parse moved");
+    assert_eq!(
+        String::from_utf8_lossy(&moved_rev.stdout).trim(),
+        other_oid,
+        "AC5 moved must point to original other commit"
+    );
+    let verify_old_other = run_libra_command(&["rev-parse", "--verify", "refs/heads/other"], root);
+    assert!(
+        !verify_old_other.status.success(),
+        "AC6 refs/heads/other must no longer exist"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BR-09 (plan-20261117-branch.md / #688): `branch -m` migrates reflog + config
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "storage-sqlite")]
+type Br09ReferenceRow = (Option<String>, String, Option<String>, Option<String>);
+#[cfg(feature = "storage-sqlite")]
+type Br09ReflogRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    Option<String>,
+);
+
+#[cfg(feature = "storage-sqlite")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Br09Snap {
+    reference: Vec<Br09ReferenceRow>,
+    reflog: Vec<Br09ReflogRow>,
+    config_kv: Vec<(String, String, i64)>,
+    config: Vec<(String, Option<String>, String, String)>,
+    metadata_kv: Vec<(String, String, String, String, String)>,
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn br09_read_snap(repo_root: &std::path::Path) -> Br09Snap {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let url = format!(
+        "sqlite://{}?mode=ro",
+        repo_root.join(".libra").join("libra.db").display()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect sqlite");
+
+        let ref_rows = db
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT `name`, `kind`, `commit`, `remote` FROM `reference` ORDER BY `id` ASC"
+                    .to_string(),
+            ))
+            .await
+            .expect("query reference");
+        let reference = ref_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<Option<String>>("", "name").unwrap(),
+                    r.try_get::<String>("", "kind").unwrap(),
+                    r.try_get::<Option<String>>("", "commit").unwrap(),
+                    r.try_get::<Option<String>>("", "remote").unwrap(),
+                )
+            })
+            .collect();
+
+        let reflog_rows = db
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT ref_name, old_oid, new_oid, committer_name, committer_email, timestamp, action, message, worktree_id FROM reflog ORDER BY id ASC".to_string(),
+            ))
+            .await
+            .expect("query reflog");
+        let reflog = reflog_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<String>("", "ref_name").unwrap(),
+                    r.try_get::<String>("", "old_oid").unwrap(),
+                    r.try_get::<String>("", "new_oid").unwrap(),
+                    r.try_get::<String>("", "committer_name").unwrap(),
+                    r.try_get::<String>("", "committer_email").unwrap(),
+                    r.try_get::<i64>("", "timestamp").unwrap(),
+                    r.try_get::<String>("", "action").unwrap(),
+                    r.try_get::<String>("", "message").unwrap(),
+                    r.try_get::<Option<String>>("", "worktree_id").unwrap(),
+                )
+            })
+            .collect();
+
+        let cfg_kv_rows = db
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT key, value, encrypted FROM config_kv ORDER BY id ASC".to_string(),
+            ))
+            .await
+            .expect("query config_kv");
+        let config_kv = cfg_kv_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<String>("", "key").unwrap(),
+                    r.try_get::<String>("", "value").unwrap(),
+                    r.try_get::<i64>("", "encrypted").unwrap(),
+                )
+            })
+            .collect();
+
+        let cfg_rows = db
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT configuration, name, key, value FROM config ORDER BY id ASC".to_string(),
+            ))
+            .await
+            .unwrap_or_default();
+        let config = cfg_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<String>("", "configuration").unwrap(),
+                    r.try_get::<Option<String>>("", "name").unwrap(),
+                    r.try_get::<String>("", "key").unwrap(),
+                    r.try_get::<String>("", "value").unwrap(),
+                )
+            })
+            .collect();
+
+        let meta_rows = db
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT scope, target, key, value, value_type FROM metadata_kv ORDER BY id ASC"
+                    .to_string(),
+            ))
+            .await
+            .unwrap_or_default();
+        let metadata_kv = meta_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<String>("", "scope").unwrap(),
+                    r.try_get::<String>("", "target").unwrap(),
+                    r.try_get::<String>("", "key").unwrap(),
+                    r.try_get::<String>("", "value").unwrap(),
+                    r.try_get::<String>("", "value_type").unwrap(),
+                )
+            })
+            .collect();
+
+        db.close().await.ok();
+        Br09Snap {
+            reference,
+            reflog,
+            config_kv,
+            config,
+            metadata_kv,
+        }
+    })
+}
+
+fn setup_br09_fixture(env: &[(&str, &str)]) -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], root, env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Test User"], root, env),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "test@example.com"], root, env),
+        "user.email",
+    );
+    fs::write(root.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], root, env),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "base"], root, env),
+        "commit base",
+    );
+
+    // Create `topic` via `libra branch` (records initial branch reflog) then
+    // switch and make 2 commits on top of `main` (reflog >= 3 entries).
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "topic"], root, env),
+        "branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "topic"], root, env),
+        "switch topic",
+    );
+    fs::write(root.join("t1.txt"), "t1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "t1.txt"], root, env),
+        "add t1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "topic commit 1"], root, env),
+        "commit t1",
+    );
+    fs::write(root.join("t2.txt"), "t2\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "t2.txt"], root, env),
+        "add t2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "topic commit 2"], root, env),
+        "commit t2",
+    );
+
+    // Pre-populate branch.topic.* config (standard, custom, multi-value with duplicates) + metadata.
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "branch.topic.remote", "origin"], root, env),
+        "config remote",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.merge", "refs/heads/topic"],
+            root,
+            env,
+        ),
+        "config merge",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "branch.topic.description", "keep"], root, env),
+        "config description",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "branch.topic.custom-key", "x"], root, env),
+        "config custom-key",
+    );
+    for val in ["a", "b", "a"] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "--add", "branch.topic.multi", val], root, env),
+            "config --add multi",
+        );
+    }
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+            env,
+        ),
+        "metadata set",
+    );
+
+    repo
+}
+
+#[test]
+fn rename_moves_reflog() {
+    let env: &[(&str, &str)] = &[];
+    let repo = setup_br09_fixture(env);
+    let root = repo.path();
+
+    #[cfg(not(feature = "storage-redb"))]
+    let snap_before = br09_read_snap(root);
+
+    let pre_reflog_json =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/topic"], root);
+    assert_cli_success(&pre_reflog_json, "pre reflog show topic");
+    let pre_json: serde_json::Value =
+        serde_json::from_slice(&pre_reflog_json.stdout).expect("parse pre reflog json");
+    let pre_entries = pre_json["data"]["entries"]
+        .as_array()
+        .expect("entries array");
+    assert!(
+        pre_entries.len() >= 3,
+        "precondition: topic reflog must have at least 3 entries, got {}",
+        pre_entries.len()
+    );
+
+    let rename_out = run_libra_command(&["branch", "-m", "topic", "renamed"], root);
+    assert_cli_success(&rename_out, "branch -m topic renamed");
+
+    // AC1: `libra reflog exists refs/heads/renamed` exits 0.
+    let exists_new = run_libra_command(&["reflog", "exists", "refs/heads/renamed"], root);
+    assert_cli_success(&exists_new, "AC1 reflog exists refs/heads/renamed");
+
+    // AC4: `libra reflog exists refs/heads/topic` exits non-zero.
+    let exists_old = run_libra_command(&["reflog", "exists", "refs/heads/topic"], root);
+    assert!(
+        !exists_old.status.success(),
+        "AC4 reflog exists refs/heads/topic must fail after rename"
+    );
+
+    // AC7: `libra branch --show-current` outputs `renamed`.
+    let current = run_libra_command(&["branch", "--show-current"], root);
+    assert_cli_success(&current, "AC7 branch --show-current");
+    assert_eq!(String::from_utf8_lossy(&current.stdout).trim(), "renamed");
+
+    // Verify migrated config & reflog via CLI (works on both SQLite and Redb).
+    let post_reflog_json =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/renamed"], root);
+    assert_cli_success(&post_reflog_json, "post reflog show renamed");
+    let post_json: serde_json::Value =
+        serde_json::from_slice(&post_reflog_json.stdout).expect("parse post reflog json");
+    let post_entries = post_json["data"]["entries"]
+        .as_array()
+        .expect("post entries array");
+    assert_eq!(post_entries.len(), pre_entries.len() + 1);
+    assert_eq!(
+        post_entries[0]["message"].as_str(),
+        Some("Branch: renamed refs/heads/topic to refs/heads/renamed"),
+        "AC3 newest reflog entry message"
+    );
+
+    let multi_new = run_libra_command(&["config", "get", "--all", "branch.renamed.multi"], root);
+    assert_cli_success(&multi_new, "config get --all branch.renamed.multi");
+    assert_eq!(
+        String::from_utf8_lossy(&multi_new.stdout),
+        "a\nb\na\n",
+        "AC5 multi-value order and duplicates preserved"
+    );
+    let custom_new = run_libra_command(&["config", "get", "branch.renamed.custom-key"], root);
+    assert_cli_success(&custom_new, "config get branch.renamed.custom-key");
+    assert_eq!(String::from_utf8_lossy(&custom_new.stdout).trim(), "x");
+    let old_cfg = run_libra_command(&["config", "get", "branch.topic.remote"], root);
+    assert!(
+        !old_cfg.status.success(),
+        "AC5 old branch.topic.remote must be removed"
+    );
+
+    // Full SQLite 5-table assertions for AC2, AC3, AC5, AC6.
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap_after = br09_read_snap(root);
+
+        let topic_before: Vec<_> = snap_before
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/topic")
+            .map(|r| (&r.1, &r.2, &r.3, &r.4, r.5, &r.6, &r.7, &r.8))
+            .collect();
+        let renamed_after_all: Vec<_> = snap_after
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/renamed")
+            .collect();
+        assert_eq!(renamed_after_all.len(), topic_before.len() + 1);
+
+        // AC2: 8-field comparison of all migrated rows excluding the appended last row.
+        let renamed_migrated: Vec<_> = renamed_after_all[..renamed_after_all.len() - 1]
+            .iter()
+            .map(|r| (&r.1, &r.2, &r.3, &r.4, r.5, &r.6, &r.7, &r.8))
+            .collect();
+        assert_eq!(
+            renamed_migrated, topic_before,
+            "AC2 migrated reflog entries must match pre-rename 8 fields"
+        );
+
+        // AC3: last reflog row message.
+        let last_row = renamed_after_all.last().expect("last reflog row");
+        assert_eq!(
+            last_row.7, "Branch: renamed refs/heads/topic to refs/heads/renamed",
+            "AC3 final reflog message"
+        );
+
+        // AC5: exact id-ordered non-encrypted config_kv sequence.
+        let expected_cfg: Vec<(String, String, i64)> = snap_before
+            .config_kv
+            .iter()
+            .filter(|(k, _, enc)| *enc == 0 && k.starts_with("branch.topic."))
+            .map(|(k, v, enc)| {
+                let suffix = k.strip_prefix("branch.topic.").unwrap();
+                (format!("branch.renamed.{suffix}"), v.clone(), *enc)
+            })
+            .collect();
+        let actual_cfg: Vec<(String, String, i64)> = snap_after
+            .config_kv
+            .iter()
+            .filter(|(k, _, enc)| {
+                *enc == 0 && (k.starts_with("branch.topic.") || k.starts_with("branch.renamed."))
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            actual_cfg, expected_cfg,
+            "AC5 id-ordered non-encrypted branch config_kv migration"
+        );
+
+        // AC6: reference table kind='Branch' set equality.
+        let expected_refs: HashSet<_> = snap_before
+            .reference
+            .iter()
+            .filter(|(_, kind, _, _)| kind == "Branch")
+            .map(|(name, _, commit, remote)| {
+                let mapped = if name.as_deref() == Some("topic") && remote.is_none() {
+                    Some("renamed".to_string())
+                } else {
+                    name.clone()
+                };
+                (mapped, remote.clone(), commit.clone())
+            })
+            .collect();
+        let actual_refs: HashSet<_> = snap_after
+            .reference
+            .iter()
+            .filter(|(_, kind, _, _)| kind == "Branch")
+            .map(|(name, _, commit, remote)| (name.clone(), remote.clone(), commit.clone()))
+            .collect();
+        assert_eq!(
+            actual_refs, expected_refs,
+            "AC6 reference table Branch set equality"
+        );
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn rename_partial_failure_rollback() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let repo = setup_br09_fixture(&env);
+    let root = repo.path();
+
+    // Install SQLite trigger FI on `BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/renamed'`.
+    let url = format!(
+        "sqlite://{}?mode=rw",
+        root.join(".libra").join("libra.db").display()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect sqlite");
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "CREATE TRIGGER br_fi BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/renamed' BEGIN SELECT RAISE(ABORT, 'br-fi'); END;".to_string(),
+        ))
+        .await
+        .expect("install br_fi trigger");
+        db.close().await.ok();
+    });
+
+    let snap_before = br09_read_snap(root);
+    let out = run_libra_command_with_env(&["branch", "-m", "topic", "renamed"], root, &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "AC8 rename must fail when reflog insert fails"
+    );
+    assert!(
+        stderr.contains("br-fi"),
+        "AC8 stderr must contain injected failure marker 'br-fi': {stderr}"
+    );
+    let snap_after = br09_read_snap(root);
+    assert_eq!(
+        snap_after, snap_before,
+        "AC8 SNAP before and after failed rename must be identical"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BR-10 (plan-20261117-branch.md / #689): D/F ref conflict on branch create
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ref_namespace_df_conflict_create() {
+    // Repo A: branch `o/p` exists -> `libra branch o` fails with exit 128 naming `'refs/heads/o/p' exists`.
+    let repo_a = create_committed_repo_via_cli();
+    let root_a = repo_a.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "o/p"], root_a),
+        "create branch o/p",
+    );
+    let out_a = run_libra_command(&["branch", "o"], root_a);
+    let stderr_a = String::from_utf8_lossy(&out_a.stderr);
+    assert_eq!(out_a.status.code(), Some(128), "AC1 stderr: {stderr_a}");
+    assert!(
+        stderr_a.contains("'refs/heads/o/p' exists"),
+        "AC2 stderr missing conflicting ref name: {stderr_a}"
+    );
+
+    // Repo B: branch `o` exists -> `libra branch o/p` fails with exit 128 naming `'refs/heads/o' exists`.
+    let repo_b = create_committed_repo_via_cli();
+    let root_b = repo_b.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "o"], root_b),
+        "create branch o",
+    );
+    let out_b = run_libra_command(&["branch", "o/p"], root_b);
+    let stderr_b = String::from_utf8_lossy(&out_b.stderr);
+    assert_eq!(out_b.status.code(), Some(128), "AC3 stderr: {stderr_b}");
+    assert!(
+        stderr_b.contains("'refs/heads/o' exists"),
+        "AC4 stderr missing conflicting ref name: {stderr_b}"
+    );
+}
+
+#[test]
+fn rename_df_conflict_rejected_and_source_excluded() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "topic"], root),
+        "create branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "create branch other",
+    );
+
+    // Renaming `other` onto `topic/sub` must fail with D/F conflict naming `refs/heads/topic`.
+    let blocked = run_libra_command(&["branch", "-m", "other", "topic/sub"], root);
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(blocked.status.code(), Some(128), "stderr: {stderr}");
+    assert!(
+        stderr.contains("'refs/heads/topic' exists"),
+        "expected conflicting ref name in stderr: {stderr}"
+    );
+
+    // Renaming `topic` itself onto `topic/sub` excludes source `topic` and succeeds.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "topic", "topic/sub"], root),
+        "rename topic -> topic/sub",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/topic"], root)
+            .status
+            .success(),
+        "old branch refs/heads/topic must be removed after rename"
+    );
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "refs/heads/topic/sub"], root),
+        "renamed branch refs/heads/topic/sub must exist",
+    );
+}

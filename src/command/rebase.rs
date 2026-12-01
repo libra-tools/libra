@@ -2094,7 +2094,8 @@ async fn start_rebase_detach_head_with_reflog(
                 .map_err(|e| RebaseError::Finalize(format!("failed to start rebase: {e}")))?;
             let head_log =
                 reflog::Reflog::build_reflog_write_with_store(&*cfg_store, &start_context, "HEAD")
-                    .await;
+                    .await
+                    .map_err(|e| RebaseError::Finalize(format!("failed to start rebase: {e}")))?;
             let new_target = RefTarget::Direct(newbase_id.to_string());
             match git_store
                 .update_ref_cas(&key, existing.as_ref(), Some(&new_target), &[head_log])
@@ -3809,13 +3810,15 @@ async fn run_rebase_start(
                     &fast_forward_context,
                     "HEAD",
                 )
-                .await;
+                .await
+                .map_err(|e| RebaseError::Finalize(format!("failed to fast-forward: {e}")))?;
                 let branch_log = reflog::Reflog::build_reflog_write_with_store(
                     &*cfg_store,
                     &fast_forward_context,
                     &format!("refs/heads/{branch_name_cloned}"),
                 )
-                .await;
+                .await
+                .map_err(|e| RebaseError::Finalize(format!("failed to fast-forward: {e}")))?;
                 let new_target = RefTarget::Direct(upstream_id_str);
                 match git_store
                     .update_ref_cas(
@@ -4489,7 +4492,8 @@ async fn finalize_rebase(
                     &context,
                     &format!("refs/heads/{branch}"),
                 )
-                .await;
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
                 let key = RefKey::LocalBranch {
                     name: branch.clone(),
                 };
@@ -4513,7 +4517,8 @@ async fn finalize_rebase(
                     &finish_context,
                     &format!("refs/heads/{branch_name_cloned}"),
                 )
-                .await;
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
                 let expected = RefTarget::Direct(live_branch.commit.to_string());
                 let next = RefTarget::Direct(final_commit_id.to_string());
                 match git_store
@@ -4541,7 +4546,8 @@ async fn finalize_rebase(
                 &finish_context,
                 "HEAD",
             )
-            .await;
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
             let sym = RefTarget::Symbolic(branch_name_cloned.clone());
             match git_store
                 .update_ref_cas(&head_key, cur_head.as_ref(), Some(&sym), &[head_log])
@@ -4954,7 +4960,11 @@ async fn run_rebase_abort() -> Result<RebaseOutput, RebaseError> {
                     &context,
                     &format!("refs/heads/{branch_name_cloned}"),
                 )
-                .await;
+                .await
+                .map_err(|error| RebaseError::BranchRestore {
+                    branch: state.head_name.clone(),
+                    detail: error.to_string(),
+                })?;
                 let branch_key = RefKey::LocalBranch {
                     name: branch_name_cloned.clone(),
                 };
@@ -4989,7 +4999,11 @@ async fn run_rebase_abort() -> Result<RebaseOutput, RebaseError> {
                     })?;
             let head_log =
                 reflog::Reflog::build_reflog_write_with_store(&*cfg_store, &abort_context, "HEAD")
-                    .await;
+                    .await
+                    .map_err(|error| RebaseError::BranchRestore {
+                        branch: state.head_name.clone(),
+                        detail: error.to_string(),
+                    })?;
             let sym = RefTarget::Symbolic(branch_name_cloned);
             match git_store
                 .update_ref_cas(&head_key, cur_head.as_ref(), Some(&sym), &[head_log])

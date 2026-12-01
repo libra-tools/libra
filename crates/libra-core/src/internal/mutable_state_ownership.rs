@@ -513,6 +513,11 @@ pub const MUTABLE_STATE_OWNERSHIP: &[MutableStateSurface] = &[
         owner: StateOwner::Repository,
         rationale: "repository-level symbolic refs (HEAD remains per-worktree in reference)",
     },
+    MutableStateSurface {
+        table: "symbolic_reference",
+        owner: StateOwner::Composite,
+        rationale: "SY-01 (issues/556): shared refs/* symbolic refs (worktree_id IS NULL) and per-worktree root symbolic refs (worktree_id scoped)",
+    },
 ];
 
 /// Tables a SINGLE migration creates and drops within its own transaction —
@@ -531,6 +536,7 @@ pub const MIGRATION_ONLY_TABLES: &[&str] = &[
     "_agent_tombstone_down_guard",
     "_ai_task_run_base_commit_ref_down_guard",
     "_ai_task_run_base_commit_ref_up_guard",
+    "_symbolic_reference_down_guard",
     "agent_capture_scope_down_guard",
     "agent_bridge_capture_down_guard",
     "agent_bridge_link_relations_down_guard",

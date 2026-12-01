@@ -28,7 +28,9 @@ log -g lists reflog entries newest first
 
 log -g rejects graph, reverse, and history ranges
 
-`-g` / `--walk-reflogs` 不再沿提交父指针遍历，而是按从新到旧的顺序（先按 `timestamp` 降序、同秒按 `id` 降序）读取所选引用（默认 `HEAD`，裸分支名如 `B` 解析为 `refs/heads/B`）的 reflog 记录，并支持 `-n` / `-<N>` 截断。在自定义 `--format` / `--pretty` 模板中，`%gs` 展开为 `<action>: <message>`；在默认格式中，`commit <hash>` 行之后紧跟 `Reflog: <selector>@{<n>} (<committer name> <<committer email>>)` 与 `Reflog message: <action>: <message>` 两行。与 `--graph` 或 `--reverse` 同用时以退出码 128 拒绝（`options '--graph' and '--walk-reflogs' cannot be used together` / `options '--reverse' and '--walk-reflogs' cannot be used together`）；与带负端的修订范围（`A..B`、`A...B`、`^X`）同用时以退出码 128 拒绝（`cannot combine --walk-reflogs with history-limiting options`）；与 `--json`、`--machine` 或 `--oneline` 组合同样会在输出任何 reflog 结果前 fail-closed 退出。
+log -g rejects json and machine output
+
+`-g` / `--walk-reflogs` 不再沿提交父指针遍历，而是按从新到旧的顺序（先按 `timestamp` 降序、同秒按 `id` 降序）读取所选引用（默认 `HEAD`，裸分支名如 `B` 解析为 `refs/heads/B`）的 reflog 记录，并支持 `-n` / `-<N>` 截断。在自定义 `--format` / `--pretty` 模板中，`%gs` 展开为 `<action>: <message>`；在默认格式中，`commit <hash>` 行之后紧跟 `Reflog: <selector>@{<n>} (<committer name> <<committer email>>)` 与 `Reflog message: <action>: <message>` 两行。与 `--graph` 或 `--reverse` 同用时以退出码 128 拒绝（`options '--graph' and '--walk-reflogs' cannot be used together` / `options '--reverse' and '--walk-reflogs' cannot be used together`）；与带负端的修订范围（`A..B`、`A...B`、`^X`）同用时以退出码 128 拒绝（`cannot combine --walk-reflogs with history-limiting options`）；与 `--json`、`--machine` 或 `--oneline` 同用时以退出码 129 拒绝（`--walk-reflogs is not supported with --json` / `--machine` / `--oneline`）且 stdout 为空（同时提供 `--json` 与 `--graph` 时按 128 互斥优先）。
 
 ```bash
 libra log -g -2
@@ -499,9 +501,11 @@ libra log --decorate --decorate-refs-exclude='heads/*'
 
 ### `--graph`
 
+log --graph draws Git-style connector rows for merges and forks
+
 按 Git 的列分配规则绘制基于文本的提交历史图形：分叉以 `|/` 汇合，双亲合并输出
-`|\`，octopus 合并输出 `*-.` 及其展开行。`--graph` 隐含 Git 的拓扑（图）顺序：
-提交只在其全部子提交之后输出；时间并列时按图顺序栈（最近就绪者优先）。`--date-order`
+`|\`，octopus 合并输出 `*-.` 及其展开行，多行格式（例如 `--format=%s%n%b`）的续行与正文行均补齐当前列前缀（`| `）。`--graph` 隐含 Git 的拓扑（图）顺序：
+提交只在其全部子提交之后输出（即使父提交时间戳晚于子提交）；时间并列时按图顺序栈（最近就绪者优先）。`--date-order`
 与 `--author-date-order` 可接受，但当前复用同一图顺序。
 
 `--all` 从 `refs/` 下的全部引用（本地与远程跟踪分支、tag、`refs/notes/*`）以及

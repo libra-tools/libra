@@ -19,7 +19,7 @@ libra update-index --chmod=+x <path>...
 
 `update-index` 按顺序应用：所有 `--cacheinfo` 条目，然后是位置路径，最后保存 index。`--add` 与 `--remove` 是两项**许可**而非互斥选项：单给 `--remove` 时一律把各路径从 index 删除，单给 `--add` 时从工作树（重新）暂存，两者**同时给出**时则逐路径按其**在工作树中是否存在**分流——仍存在的被暂存，已消失的被移除。
 
-- `--cacheinfo <mode>,<object>,<path>` 或旧式三参数形式 `--cacheinfo <mode> <object> <path>` 直接插入/更新一个条目。按 Git 选择规则：若紧随 `--cacheinfo` 的令牌可解析为新式（可选 ASCII 空白、可选 `+`、不超过 `u32::MAX` 的八进制数字、`,`、恰为仓库 hash 十六进制长度的十六进制数字、`,`、路径），则消费 1 个令牌；否则要求 3 个令牌（`<mode>`、`<object>`、`<path>`）。参数不足、`--cacheinfo=<值>` 或旧式 `<object>`/`<path>` 操作数以 `-` 开头会在选择/加载任何 index 之前以退出码 129（`LBR-CLI-002`）拒绝；令牌或条目校验失败以 `fatal: git update-index: --cacheinfo cannot add <令牌>`（退出码 128、`LBR-CLI-002`）拒绝。与 Git 的有意差异：两式均拒绝含 `-` 的 mode（如 `-0`）；旧式 `<object>` 要求精确长度、不忽略尾随字符；旧式 `<object>`/`<path>` 以 `-` 开头时需改用逗号形式；登记 index 中不存在的路径不强制要求 `--add`。该对象**无需已存在**（与 Git 一致），因此可用 `hash-object` 计算的哈希构造 index。`<mode>` 为八进制文件模式：`100644`（文件）、`100755`（可执行）、`120000`（符号链接）、`160000`（gitlink）。path 是 index 键 —— 空路径、绝对路径、盘符前缀与 `..` 穿越会被拒绝。后续 `write-tree` 或 `commit` 会校验对象存在性/类型；若 blob/tree 条目仍指向缺失或类型不匹配的对象，会以 `LBR-REPO-002` 失败。
+- `--cacheinfo <mode>,<object>,<path>` 或旧式三参数形式 `--cacheinfo <mode> <object> <path>` 直接插入/更新一个条目。按 Git 选择规则：若紧随 `--cacheinfo` 的令牌可解析为新式（可选 ASCII 空白、可选 `+`、不超过 `u32::MAX` 的八进制数字、`,`、恰为仓库 hash 十六进制长度的十六进制数字、`,`、路径），则消费 1 个令牌；否则要求 3 个令牌（`<mode>`、`<object>`、`<path>`）。参数不足、`--cacheinfo=<值>` 或旧式 `<object>`/`<path>` 操作数以 `-` 开头会在选择/加载任何 index 之前以退出码 129（`LBR-CLI-002`）拒绝；令牌或条目校验失败以 `fatal: git update-index: --cacheinfo cannot add <令牌>`（退出码 128、`LBR-CLI-002`）拒绝。与 Git 的有意差异：两式均拒绝含 `-` 的 mode（如 `-0`）；旧式 `<object>` 要求精确长度、不忽略尾随字符；旧式 `<object>`/`<path>` 以 `-` 开头时需改用逗号形式；登记 index 中不存在的路径不强制要求 `--add`。该对象**无需已存在**（与 Git 一致），因此可用 `hash-object` 计算的哈希构造 index。`<mode>` 为八进制文件模式：`100644`（文件）、`100755`（可执行）、`120000`（符号链接）、`160000`（gitlink）。path 是 index 键 —— 空路径、绝对路径、盘符前缀与 `..` 穿越会被拒绝。保存 index 前若 0–3 任意阶段存在全零对象 id，命令会以 `fatal: Unable to write new index file: cache entry has null sha1: <路径>, …`（`LBR-CLI-003`、退出码 128）拒绝，index 字节保持不变（有意差异：由于 Libra 每次调用都会保存 index，即使无操作调用也会拒绝已有全零条目的 index，需在一次 `--force-remove -- <path>...` 调用中移除全部全零条目）。后续 `write-tree` 或 `commit` 会校验非全零对象的存在性/类型；若 blob/tree 条目仍指向缺失或类型不匹配的对象，会以 `LBR-REPO-002` 失败。
 - `--add <path>...` 从工作树（重新）暂存文件，允许尚未跟踪的路径；重新暂存 intent-to-add 条目会清除该位，使其成为普通已暂存新增。不带 `--add` 时，位置路径必须已被跟踪。若路径是符号链接，则暂存 mode `120000`，blob 内容为链接目标字节，并且不会跟随该链接。
 - `--remove <path>...` 从 index 删除指定路径。与 `--add` 同时给出时按磁盘存在性逐路径分流：存在的被暂存、消失的被移除——上游的 setup 步骤正是这样一次调用同时给出两者。`--remove` **单独**给出时一律删除该路径，无论它是否仍然存在。
 - `--skip-worktree <path>...` 为已跟踪路径设置 skip-worktree 位（index v3 扩展标志）：此后 `status`/`diff` 忽略该路径的工作树副本，且任何命令都不会重新暂存它——该路径可以保持缺失或本地分叉而不产生噪音。标记只写入 index，不读取工作树，条目内容不变。索引中不存在的路径报 `Unable to mark file`（退出码 128）。设置该位后 index 以 v3 格式写出；`--no-skip-worktree` 清除该位，当不再有任何条目携带扩展标志时 index 回到 v2。没有标记路径的仓库，index 字节保持 v2 不变。
@@ -51,7 +51,7 @@ payload。
 | `--chmod=(+\|-)-x` | 对随后（直至被覆盖）的位置路径与 `--stdin` 路径翻转可执行位；不触碰工作树文件。 | `libra update-index --chmod=+x a.sh` |
 | `--info-only` | 记录对象 id，但暂存路径不写入 blob。 | `libra update-index --add --info-only new.txt` |
 | `--verbose` | 在 stdout 逐条报告动作：`add '<path>'`、`remove '<path>'`、`chmod +x '<path>'` / `chmod -x '<path>'`。 | `libra update-index --add --verbose a.txt` |
-| `--index-info` | 从 stdin 读取 index 记录（`-z` 为 NUL 分隔），必须是最后一个参数。接受 `<mode> SP <oid> TAB <path>`、`<mode> SP <type> SP <oid> TAB <path>` 或 `<mode> SP <oid> SP <stage> TAB <path>`；`mode 0` 删除全部 stage。非法行退出 128 且 index 不变。 | `printf '100644 <oid> 3\tfoo\n' \| libra update-index --index-info` |
+| `--index-info` | 从 stdin 读取 index 记录（`-z` 为 NUL 分隔），必须是最后一个参数。接受 `<mode> SP <oid> TAB <path>`、`<mode> SP <type> SP <oid> TAB <path>` 或 `<mode> SP <oid> SP <stage> TAB <path>`；`mode 0` 删除全部 stage。非法行或全零对象 id 退出 128 且 index 不变。 | `printf '100644 <oid> 3\tfoo\n' \| libra update-index --index-info` |
 | `--stdin` | 从 stdin 逐行读取路径（`-z` 为 NUL 分隔），必须是最后一个参数，按当前位置路径的相同规则处理。 | `printf 'a.txt\n' \| libra update-index --add --stdin` |
 | `-z` / `--null` | 配合 `--index-info`/`--stdin` 使用 NUL 分隔记录。 | `libra update-index -z --add --stdin` |
 | `--json` / `--machine` | 结构化输出：`{ updated: <n>, removed: <n> }`。 | `libra --json update-index --add a.txt` |
@@ -63,7 +63,7 @@ payload。
 | `0` | index 已更新并保存。 |
 | `1` | `--refresh` 发现需更新/需合并的条目；index（含刷新后的 stat 字段）已保存。 |
 | `9` / `LBR-WARN-001` | 本地 index 已保存，但云索引修复仍待处理，且使用了 `--exit-code-on-warning`。 |
-| `128` | 不在仓库内、`--cacheinfo cannot add <令牌>`（非法 mode/oid/path）、未跟踪路径且无 `--add`、工作树文件缺失，或 `--skip-worktree`/`--no-skip-worktree` 作用于索引中不存在的路径。 |
+| `128` | 不在仓库内、`--cacheinfo cannot add <令牌>`（非法 mode/oid/path）、0–3 阶段存在全零对象 id（`Unable to write new index file: cache entry has null sha1: …`，`LBR-CLI-003`）、未跟踪路径且无 `--add`、工作树文件缺失，或 `--skip-worktree`/`--no-skip-worktree` 作用于索引中不存在的路径。 |
 | `128` / `LBR-IO-002` | 工作树 blob 或耐久云索引 marker 持久化失败；修复存储权限后重试。失败文案为规范口径：对象负载已安全写入、未暂存任何路径，直接重试复用已存储负载、无需锁文件清理（锁超时另附持有者说明，锁文件永不删除）。 |
 | `129` | CLI 用法错误：`--cacheinfo` 参数不足、`--cacheinfo=<值>`、旧式 `--cacheinfo` 的 `<object>`/`<path>` 操作数以 `-` 开头，或 `--stdin`/`--index-info` 未作为最后一个参数。 |
 
@@ -101,6 +101,10 @@ printf 'foo\0bar\0' | libra update-index -z --add --stdin
 # 不触碰工作树地翻转可执行位
 libra update-index --chmod=+x script.sh
 libra update-index --add --info-only staged-later.txt   # 仅 index 条目
+
+# 恢复已含全零对象 id 条目的 index（在一次调用中移除全部全零路径）
+libra update-index --force-remove -- ghost ghost2
+libra update-index --index-file=scratch.idx --force-remove -- file
 ```
 
 ## 与 Git 对比

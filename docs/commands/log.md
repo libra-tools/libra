@@ -38,7 +38,9 @@ log -g lists reflog entries newest first
 
 log -g rejects graph, reverse, and history ranges
 
-Instead of walking commit parent links, `-g` / `--walk-reflogs` walks the reflog entries of the selected ref (default `HEAD`; a bare branch name such as `B` resolves to `refs/heads/B`) from newest to oldest (`timestamp DESC`, breaking ties by `id DESC`), truncated by `-n` / `-<N>`. In custom `--format` / `--pretty` templates, `%gs` expands to the reflog subject `<action>: <message>`. In the default format, two headers are inserted immediately after the `commit <hash>` line: `Reflog: <selector>@{<n>} (<committer name> <<committer email>>)` and `Reflog message: <action>: <message>`. Combining `-g` with `--graph` or `--reverse` exits 128 (`options '--graph' and '--walk-reflogs' cannot be used together` / `options '--reverse' and '--walk-reflogs' cannot be used together`); combining `-g` with a negative revision range (`A..B`, `A...B`, `^X`) exits 128 (`cannot combine --walk-reflogs with history-limiting options`); combining `-g` with `--json`, `--machine`, or `--oneline` fails closed before emitting any reflog output.
+log -g rejects json and machine output
+
+Instead of walking commit parent links, `-g` / `--walk-reflogs` walks the reflog entries of the selected ref (default `HEAD`; a bare branch name such as `B` resolves to `refs/heads/B`) from newest to oldest (`timestamp DESC`, breaking ties by `id DESC`), truncated by `-n` / `-<N>`. In custom `--format` / `--pretty` templates, `%gs` expands to the reflog subject `<action>: <message>`. In the default format, two headers are inserted immediately after the `commit <hash>` line: `Reflog: <selector>@{<n>} (<committer name> <<committer email>>)` and `Reflog message: <action>: <message>`. Combining `-g` with `--graph` or `--reverse` exits 128 (`options '--graph' and '--walk-reflogs' cannot be used together` / `options '--reverse' and '--walk-reflogs' cannot be used together`); combining `-g` with a negative revision range (`A..B`, `A...B`, `^X`) exits 128 (`cannot combine --walk-reflogs with history-limiting options`); combining `-g` with `--json`, `--machine`, or `--oneline` exits 129 (`--walk-reflogs is not supported with --json` / `--machine` / `--oneline`) with empty stdout before emitting any reflog output (when `--json` and `--graph` are combined with `-g`, the 128 mutual exclusion takes precedence).
 
 ```bash
 libra log -g -2
@@ -723,13 +725,17 @@ becomes `--decorate-refs='tags/v1' --decorate-refs='tags/v2'`.
 
 ### `--graph`
 
+log --graph draws Git-style connector rows for merges and forks
+
 Draw a text-based graphical representation of the commit history using Git's
 column-allocation rules: branch forks collapse with `|/`, two-way merges print
-`|\`, and octopus merges print `*-.` plus their expansion rows. `--graph`
-implies Git's topological (graph) order, so a commit is printed only after all
-of its children; equal-date commits follow the graph-order stack (the most
-recently ready commit first). `--date-order` and `--author-date-order` are
-accepted but currently use the same graph order.
+`|\`, octopus merges print `*-.` plus their expansion rows, and multi-line
+formats (such as `--format=%s%n%b`) prefix continuation and body lines with the
+active column padding (`| `). `--graph` implies Git's topological (graph) order,
+so a commit is printed only after all of its children (even when a parent
+commit carries a later timestamp than its child); equal-date commits follow the
+graph-order stack (the most recently ready commit first). `--date-order` and
+`--author-date-order` are accepted but currently use the same graph order.
 
 `--all` seeds the walk from every ref under `refs/` (local and remote-tracking
 branches, tags, and `refs/notes/*` references) plus `HEAD`, in refname order.

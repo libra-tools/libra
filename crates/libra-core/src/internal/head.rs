@@ -1857,7 +1857,8 @@ mod tests {
             &reflog_ctx,
             "HEAD",
         )
-        .await;
+        .await
+        .expect("build reflog write on redb");
         let head_key = crate::storage::RefKey::LocalHead { worktree_id: None };
         let head_cur = git_rw.get_ref(&head_key).await.expect("get head");
         git_rw

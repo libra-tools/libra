@@ -245,6 +245,16 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
             Op::Cacheinfo(spec) => {
                 let entry = parse_cacheinfo_entry(&spec)?;
                 crate::utils::index_ext::update_preserving_flags(&mut index, entry);
+                if spec.verbose {
+                    verbose_line(
+                        output,
+                        &PathContext {
+                            verbose: true,
+                            ..Default::default()
+                        },
+                        &format!("add '{}'", spec.path_str),
+                    );
+                }
                 updated += 1;
             }
             Op::Path { path, ctx } => {
@@ -290,6 +300,10 @@ pub async fn execute_safe(args: UpdateIndexArgs, output: &OutputConfig) -> CliRe
             }
         }
     }
+
+    // ADR-UX-04: refuse to save any index containing an all-zero object id in
+    // stages 0..=3 so Libra never writes a null-OID index that Git rejects.
+    reject_null_object_ids(&index, args.index_file.as_deref())?;
 
     index.save(&index_path).map_err(|error| {
         CliError::fatal(format!("failed to save index: {error}"))
@@ -342,6 +356,7 @@ struct CacheinfoOp {
     mode_str: String,
     oid_str: String,
     path_str: String,
+    verbose: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -459,8 +474,9 @@ fn ordered_operations_from(tokens: &[String]) -> CliResult<Vec<Op>> {
             "--cacheinfo" => {
                 let remaining = &tokens[index + 1..];
                 if let Some(first) = remaining.first()
-                    && let Some(op) = try_parse_comma_cacheinfo(first, expected_hex_len)
+                    && let Some(mut op) = try_parse_comma_cacheinfo(first, expected_hex_len)
                 {
+                    op.verbose = ctx.verbose;
                     ops.push(Op::Cacheinfo(op));
                     index += 1;
                 } else if remaining.len() < 3 {
@@ -485,6 +501,7 @@ fn ordered_operations_from(tokens: &[String]) -> CliResult<Vec<Op>> {
                         mode_str: mode_str.clone(),
                         oid_str: oid_str.clone(),
                         path_str: path_str.clone(),
+                        verbose: ctx.verbose,
                     }));
                     index += 3;
                 }
@@ -718,7 +735,71 @@ fn try_parse_comma_cacheinfo(token: &str, expected_hex_len: usize) -> Option<Cac
         mode_str: mode_part.to_string(),
         oid_str: oid_part.to_string(),
         path_str: path_part.to_string(),
+        verbose: false,
     })
+}
+
+fn is_null_object_hash(hash: &git_internal::hash::ObjectHash) -> bool {
+    let hex = hash.to_string();
+    !hex.is_empty() && hex.bytes().all(|b| b == b'0')
+}
+
+/// Quote one shell token per POSIX rules (ADR-UX-04): tokens consisting solely
+/// of `[A-Za-z0-9_@%+=:,./-]` stay unquoted; all others are single-quoted with
+/// embedded `'` escaped as `'\''`.
+fn posix_shell_quote_token(token: &str) -> String {
+    let is_safe = !token.is_empty()
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
+                )
+        });
+    if is_safe {
+        token.to_string()
+    } else {
+        format!("'{}'", token.replace('\'', "'\\''"))
+    }
+}
+
+fn null_oid_recovery_hint(index_file: Option<&str>) -> String {
+    match index_file {
+        Some(path) => {
+            let flag = posix_shell_quote_token(&format!("--index-file={path}"));
+            format!(
+                "remove them in one call: libra update-index {flag} --force-remove -- <path>..."
+            )
+        }
+        None => {
+            "remove them in one call: libra update-index --force-remove -- <path>...".to_string()
+        }
+    }
+}
+
+/// ADR-UX-04: scan stages 0..=3 in index order and refuse saving when any entry
+/// carries an all-zero object id.
+fn reject_null_object_ids(index: &Index, index_file: Option<&str>) -> CliResult<()> {
+    let mut null_paths = std::collections::BTreeSet::new();
+    for stage in 0u8..=3u8 {
+        for entry in index.tracked_entries(stage) {
+            if is_null_object_hash(&entry.hash) {
+                null_paths.insert(entry.name.clone());
+            }
+        }
+    }
+    if null_paths.is_empty() {
+        return Ok(());
+    }
+    let paths_list: Vec<String> = null_paths.into_iter().collect();
+    let msg = format!(
+        "Unable to write new index file: cache entry has null sha1: {}",
+        paths_list.join(", ")
+    );
+    Err(CliError::fatal(msg)
+        .with_stable_code(StableErrorCode::CliInvalidTarget)
+        .with_exit_code(128)
+        .with_hint(null_oid_recovery_hint(index_file)))
 }
 
 fn cacheinfo_cannot_add(token: &str, hint: String) -> CliError {
@@ -1426,6 +1507,7 @@ mod tests {
                     mode_str: "100644".into(),
                     oid_str: oid,
                     path_str: "p".into(),
+                    verbose: false,
                 }),
                 super::Op::Path {
                     path: "q".into(),
@@ -1453,6 +1535,7 @@ mod tests {
                     mode_str: "100644".into(),
                     oid_str: oid,
                     path_str: "p".into(),
+                    verbose: false,
                 }),
                 super::Op::Path {
                     path: "q".into(),

@@ -1716,8 +1716,9 @@ async fn apply_ref_update_with_store(
                 message: reflog_reason.to_string(),
             },
         };
-        let reflog_write =
-            Reflog::build_reflog_write_with_store(config_store, &context, full_ref).await;
+        let reflog_write = Reflog::build_reflog_write_with_store(config_store, &context, full_ref)
+            .await
+            .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
         let new_target = crate::storage::git_store::RefTarget::Direct(new.to_string());
         let outcome = git_store
             .update_ref_cas(
@@ -1756,8 +1757,9 @@ async fn apply_ref_update_with_store(
                 message: reflog_reason.to_string(),
             },
         };
-        let reflog_write =
-            Reflog::build_reflog_write_with_store(config_store, &context, full_ref).await;
+        let reflog_write = Reflog::build_reflog_write_with_store(config_store, &context, full_ref)
+            .await
+            .map_err(|error| UpdateRefTxError::Storage(error.to_string()))?;
         let outcome = git_store
             .update_ref_cas(&key, expected_target.as_ref(), None, &[reflog_write])
             .await

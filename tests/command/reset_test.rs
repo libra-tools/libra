@@ -4077,6 +4077,27 @@ macro_rules! reset_refusal_gates {
         );
     };
     (
+        E
+        $f_msg:ident, $f_code:ident, $f_exit:ident, $f_stdout:ident,
+        $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
+        $f_merge:ident, $f_revert:ident, $f_seq:ident, $f_tree:ident;
+        fixture = $fixture:expr, argv = $argv:expr, msg = $msg:expr
+    ) => {
+        reset_refusal_gates!(
+            @common_prefix
+            $f_msg, $f_code, $f_exit, $f_stdout,
+            $f_head, $f_refs, $f_reflog, $f_index,
+            $f_merge, $f_revert, $f_seq, $f_tree,
+            fixture = $fixture,
+            argv = $argv,
+            envs = &[],
+            prefix = "fatal",
+            msg = $msg,
+            code = "LBR-CLI-003",
+            exit = 129
+        );
+    };
+    (
         I
         $f_code:ident, $f_exit:ident, $f_stdout:ident,
         $f_head:ident, $f_refs:ident, $f_reflog:ident, $f_index:ident,
@@ -7859,5 +7880,353 @@ fn reset_stat_hard_diff_files_empty() {
         diff.stdout.is_empty(),
         "expected empty diff-files --name-only after reset --hard, got: {}",
         String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// RS-07 (issues/536.md): `--end-of-options`
+// ---------------------------------------------------------------------------
+
+fn rs07_ls_files_blob_id(root: &Path, file: &str) -> String {
+    let out = run_libra_command(&["ls-files", "-s", "--", file], root);
+    assert_cli_success(&out, "ls-files -s");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("empty ls-files -s for {file}"));
+    line.split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("unexpected ls-files -s line: {line}"))
+        .to_string()
+}
+
+#[test]
+fn rs07_dash_named_branch_target() {
+    let fx = rs_f_lin();
+    let one = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^"], &fx.root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/--foo", "HEAD^"], &fx.root),
+        "update-ref refs/heads/--foo HEAD^",
+    );
+    let out = run_libra_command(&["reset", "--hard", "--end-of-options", "--foo"], &fx.root);
+    assert_cli_success(&out, "reset --hard --end-of-options --foo");
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &fx.root).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(head, one);
+}
+
+#[test]
+fn rs07_pathspec_after_end_of_options() {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("file1"), "modified\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file1"], &fx.root), "add file1");
+    let out = run_libra_command(
+        &["reset", "--end-of-options", "HEAD", "--", "file1"],
+        &fx.root,
+    );
+    assert_cli_success(&out, "reset --end-of-options HEAD -- file1");
+    let expected_blob =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:file1"], &fx.root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(rs07_ls_files_blob_id(&fx.root, "file1"), expected_blob);
+}
+
+#[test]
+fn rs07_dash_target_with_pathspec() {
+    let fx = rs_f_lin();
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/--foo", "HEAD^"], &fx.root),
+        "update-ref refs/heads/--foo HEAD^",
+    );
+    let out = run_libra_command(
+        &["reset", "--end-of-options", "--foo", "--", "file1"],
+        &fx.root,
+    );
+    assert_cli_success(&out, "reset --end-of-options --foo -- file1");
+    let expected_blob =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^:file1"], &fx.root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(rs07_ls_files_blob_id(&fx.root, "file1"), expected_blob);
+}
+
+#[test]
+fn rs07_trailing_end_of_options() {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("file1"), "dirty\n").unwrap();
+    let out = run_libra_command(&["reset", "--hard", "--end-of-options"], &fx.root);
+    assert_cli_success(&out, "reset --hard --end-of-options");
+    let expected = run_libra_command(&["cat-file", "-p", "HEAD:file1"], &fx.root);
+    assert_cli_success(&expected, "cat-file -p HEAD:file1");
+    let actual = fs::read(fx.root.join("file1")).unwrap();
+    assert_eq!(actual, expected.stdout);
+}
+
+#[test]
+fn rs07_literal_path_after_separator() {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("--end-of-options"), "initial\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "--", "--end-of-options"], &fx.root),
+        "add -- --end-of-options",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add literal --end-of-options"], &fx.root),
+        "commit literal --end-of-options",
+    );
+    fs::write(fx.root.join("--end-of-options"), "staged change\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "--", "--end-of-options"], &fx.root),
+        "re-add -- --end-of-options",
+    );
+    let out = run_libra_command(&["reset", "--", "--end-of-options"], &fx.root);
+    assert_cli_success(&out, "reset -- --end-of-options");
+    let expected_blob = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "HEAD:--end-of-options"], &fx.root).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(
+        rs07_ls_files_blob_id(&fx.root, "--end-of-options"),
+        expected_blob
+    );
+}
+
+reset_refusal_gates!(
+    E rs07_hard_as_revision__msg, rs07_hard_as_revision__code, rs07_hard_as_revision__exit,
+      rs07_hard_as_revision__stdout, rs07_hard_as_revision__head, rs07_hard_as_revision__refs,
+      rs07_hard_as_revision__reflog, rs07_hard_as_revision__index,
+      rs07_hard_as_revision__merge_state, rs07_hard_as_revision__revert_state,
+      rs07_hard_as_revision__sequence, rs07_hard_as_revision__tree;
+    fixture = rs_f_lin,
+    argv = &["reset", "--end-of-options", "--hard"],
+    msg = "invalid reference: --hard"
+);
+reset_refusal_gates!(
+    E rs07_json_as_revision__msg, rs07_json_as_revision__code, rs07_json_as_revision__exit,
+      rs07_json_as_revision__stdout, rs07_json_as_revision__head, rs07_json_as_revision__refs,
+      rs07_json_as_revision__reflog, rs07_json_as_revision__index,
+      rs07_json_as_revision__merge_state, rs07_json_as_revision__revert_state,
+      rs07_json_as_revision__sequence, rs07_json_as_revision__tree;
+    fixture = rs_f_lin,
+    argv = &["reset", "--end-of-options", "--json"],
+    msg = "invalid reference: --json"
+);
+reset_refusal_gates!(
+    E rs07_machine_as_revision__msg, rs07_machine_as_revision__code, rs07_machine_as_revision__exit,
+      rs07_machine_as_revision__stdout, rs07_machine_as_revision__head, rs07_machine_as_revision__refs,
+      rs07_machine_as_revision__reflog, rs07_machine_as_revision__index,
+      rs07_machine_as_revision__merge_state, rs07_machine_as_revision__revert_state,
+      rs07_machine_as_revision__sequence, rs07_machine_as_revision__tree;
+    fixture = rs_f_lin,
+    argv = &["reset", "--end-of-options", "--machine"],
+    msg = "invalid reference: --machine"
+);
+
+// ---------------------------------------------------------------------------
+// I660-21 (issues/660.md): merge/mixed stat refresh, real diff visibility,
+// WorktreeRead error mapping, and failure rollback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reset_stat_merge_mv_diff_files_empty() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // Simulate `mv -f`: replace file2 with an identical copy at a new inode.
+    let contents = fs::read(root.join("file2")).unwrap();
+    fs::write(root.join("file2.tmp"), &contents).unwrap();
+    fs::rename(root.join("file2.tmp"), root.join("file2")).unwrap();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--merge", "HEAD"], root),
+        "reset --merge HEAD",
+    );
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(&diff, "diff-files --name-only after reset --merge HEAD");
+    assert!(
+        diff.stdout.is_empty(),
+        "AC1 expected empty diff-files --name-only after reset --merge HEAD, got: {}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
+#[test]
+fn reset_stat_mixed_head_diff_files_empty() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // Drop file2 from index so `reset --mixed HEAD` must re-add it and refresh its stat.
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "file2"], root),
+        "rm --cached file2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--mixed", "HEAD"], root),
+        "reset --mixed HEAD",
+    );
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(&diff, "diff-files --name-only after reset --mixed HEAD");
+    assert!(
+        diff.stdout.is_empty(),
+        "AC2 expected empty diff-files --name-only after reset --mixed HEAD, got: {}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
+#[test]
+fn reset_stat_mixed_preserves_dirty_and_racy_clean() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // Real content change of identical length (same-second racy-clean scenario) on file2,
+    // plus an ordinary length-changing edit on file1.
+    let orig_file2 = fs::read_to_string(root.join("file2")).unwrap();
+    let same_len_edit: String = orig_file2
+        .chars()
+        .map(|c| if c == 'f' { 'F' } else { c })
+        .collect();
+    assert_eq!(same_len_edit.len(), orig_file2.len());
+    assert_ne!(same_len_edit, orig_file2);
+    fs::write(root.join("file2"), &same_len_edit).unwrap();
+    fs::write(root.join("file1"), "real worktree modification\n").unwrap();
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--mixed", "HEAD"], root),
+        "reset --mixed HEAD with dirty worktree",
+    );
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(&diff, "diff-files --name-only after dirty reset --mixed");
+    let reported: Vec<&str> = std::str::from_utf8(&diff.stdout).unwrap().lines().collect();
+    assert!(
+        reported.contains(&"file1") && reported.contains(&"file2"),
+        "AC3 expected file1 and file2 to stay visible in diff-files, got: {reported:?}"
+    );
+}
+
+#[test]
+fn reset_stat_error_worktree_read_maps_error() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    let out = run_libra_command_with_env(
+        &["reset", "--mixed", "HEAD"],
+        root,
+        &[("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Error-Code: LBR-IO-001"),
+        "AC4 expected LBR-IO-001 (ResetError::WorktreeRead), got stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("injected stat refresh failure (stat)"),
+        "AC4 expected injected stat refresh failure message, got stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn reset_stat_error_worktree_read_nonzero_exit() {
+    let (repo, _one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    let out = run_libra_command_with_env(
+        &["reset", "--mixed", "HEAD"],
+        root,
+        &[("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat")],
+    );
+    assert!(
+        !out.status.success() && out.status.code() == Some(128),
+        "AC5 expected non-zero exit 128 on stat refresh error, got status={:?}, stderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn reset_stat_error_mixed_cli_restores_index() {
+    let (repo, one, _two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    // Stage a change so pre-reset index differs from target commit `one`.
+    fs::write(root.join("file1"), "staged before failed mixed reset\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file1"], root), "add file1");
+    let index_before = fs::read(root.join(".libra/index")).unwrap();
+
+    let out = run_libra_command_with_env(
+        &["reset", "--mixed", &one],
+        root,
+        &[("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat")],
+    );
+    assert!(
+        !out.status.success(),
+        "AC6 reset --mixed must fail when stat refresh fails"
+    );
+    let index_after = fs::read(root.join(".libra/index")).unwrap();
+    assert_eq!(
+        index_after, index_before,
+        "AC6 pre-mutation index bytes must be preserved/restored on --mixed stat failure"
+    );
+}
+
+#[test]
+fn reset_stat_error_hard_cli_restores_dirty_worktree() {
+    let (repo, one, two) = setup_rs01_linear_repo();
+    let root = repo.path();
+
+    let dirty_bytes = b"dirty worktree content that must survive failed reset --hard\n";
+    fs::write(root.join("file1"), dirty_bytes).unwrap();
+    let index_before = fs::read(root.join(".libra/index")).unwrap();
+
+    let out = run_libra_command_with_env(
+        &["reset", "--hard", &one],
+        root,
+        &[("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat")],
+    );
+    assert!(
+        !out.status.success(),
+        "AC7 reset --hard must fail when stat refresh fails"
+    );
+    let actual_worktree = fs::read(root.join("file1")).unwrap();
+    assert_eq!(
+        actual_worktree.as_slice(),
+        dirty_bytes,
+        "AC7 dirty worktree bytes must be restored on --hard stat failure"
+    );
+    let index_after = fs::read(root.join(".libra/index")).unwrap();
+    assert_eq!(
+        index_after, index_before,
+        "AC7 pre-mutation index bytes must be restored on --hard stat failure"
+    );
+    let head_after =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_after, two, "AC7 HEAD must remain at pre-reset commit");
+}
+
+#[test]
+fn reset_invalid_core_filemode_fails() {
+    let (repo, one, two) = setup_rs01_linear_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "core.fileMode", "not-a-bool"], root),
+        "set invalid core.fileMode",
+    );
+    let out = run_libra_command(&["reset", "--mixed", &one], root);
+    assert!(
+        !out.status.success(),
+        "reset --mixed must fail on invalid core.fileMode instead of defaulting to true"
+    );
+    let head_after =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        head_after, two,
+        "HEAD must remain unchanged when config read fails"
     );
 }

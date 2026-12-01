@@ -127,11 +127,13 @@ libra clone git@github.com:user/repo.git my-dir
 
 ### `-b, --branch <NAME>`
 
-Check out `<NAME>` instead of the remote's HEAD. The branch must exist on the remote;
-otherwise a "remote branch not found" error is raised.
+Check out `<NAME>` instead of the remote's HEAD. Libra checks `refs/heads/<NAME>` first and then falls back to `refs/tags/<NAME>` (full ref names such as `refs/tags/v1` or `refs/heads/main` are not accepted). When `<NAME>` resolves to a branch, that branch is created and checked out (a branch takes precedence over a same-named tag). When `<NAME>` resolves to a tag, Libra checks out the tagged commit on a detached HEAD (peeling annotated tags to their commit), creates no local branch or `branch.*` configuration, reports `"branch": null` in JSON without an empty-repository warning, and similarly detaches `HEAD` under `--bare` or `--no-checkout`. Otherwise `LBR-REPO-003` (exit 128) is raised and the destination directory is removed.
+
+Intentional differences from Git: Libra omits Git's multi-line detached-HEAD advice paragraph and uses `fatal: remote branch '<NAME>' not found in upstream <remote>` for missing names.
 
 ```bash
 libra clone -b develop git@github.com:user/repo.git
+libra clone -b v1.0.0 git@github.com:user/repo.git
 ```
 
 ### `--single-branch`

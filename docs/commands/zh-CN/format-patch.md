@@ -69,8 +69,8 @@ Merge commits 默认跳过。当 revision range 解析为零个提交时，命�
 | `--reroll-count <N>` | `-v` | 标记为版本 `N`（把 `[PATCH]` 改为 `[PATCH vN]`） | 无 |
 | `--signoff` | `-s` | 向每个 commit message 追加 `Signed-off-by` trailer，提交者身份解析顺序与裸 `--from` 相同（`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL` → `user.name`/`user.email` → 非 `user.useConfigOnly` 下的 `EMAIL`；忽略 `GIT_AUTHOR_*`；不做系统身份自动探测） | false |
 | `--no-signoff` | | 禁用 signoff，并覆盖 `format.signOff` | false |
-| `--notes[=<REF>]` | | 将每个 commit 的 notes 追加到 `---` 行之后、diffstat 之前（可重复；重复 ref 按首次出现顺序去重输出）。裸 `--notes` 使用默认 ref（`refs/notes/commits`）；`--notes=<ref>` 读取 `<ref>`。渲染为 `Notes:`（默认 ref）或 `Notes (<ref>):`，每行缩进四个空格；没有 note 的 commit 保持不变；与 `--no-notes` 按命令行顺序求值 | off |
-| `--no-notes` | | 不输出 commit notes；清空此前累积的全部 `--notes` ref（`--notes`/`--no-notes` 按最后出现者生效） | off |
+| `--notes[=<REF>]` | | 将每个 commit 的 notes 追加到 `---` 行之后、diffstat 之前（可重复；重复 ref 按首次出现顺序去重输出）。裸 `--notes` 使用默认 ref（`refs/notes/commits`）；`--notes=<ref>` 读取 `<ref>`。渲染为 `Notes:`（默认 ref）或 `Notes (<ref>):`，每行缩进四个空格；没有 note 的 commit 保持不变；与 `format.notes` 级联配置及 `--no-notes` 按顺序合并求值 | off |
+| `--no-notes` | | 不输出 commit notes；按出现顺序清空此前累积的 `format.notes` 与 `--notes` ref，后续再次出现的 `--notes[=<REF>]` 从空列表重新生效（`--notes`/`--no-notes` 以最后出现者为准） | off |
 | `--attach[=<BOUNDARY>]` | | 生成 multipart/mixed，提交日志在正文、补丁作为独立 `attachment` 部分；可选 boundary 变为 `------------<BOUNDARY>`（空格形式会被当作修订参数，boundary 须用 `=`） | 关闭 |
 | `--no-attach` | | 不生成 multipart；覆盖 `format.attach` 与 `--attach`/`--inline` | 关闭 |
 | `--inline[=<BOUNDARY>]` | | 同 `--attach`，但补丁部分使用 `Content-Disposition: inline`；可选 boundary 规则相同 | 关闭 |

@@ -216,3 +216,214 @@ fn barrier_config_blocks_02216_without_write() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+mod sy01_oracle_support {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        io::Read,
+        path::{Path, PathBuf},
+        process::{Command, Output},
+    };
+
+    use sha2::{Digest, Sha256};
+
+    pub fn load_pinned_old_binary() -> PathBuf {
+        assert_eq!(
+            std::env::var("LIBRA_ENABLE_OLD_READER_ORACLE").as_deref(),
+            Ok("1"),
+            "LIBRA_ENABLE_OLD_READER_ORACLE=1 is required; refusing silent skip"
+        );
+        let expected_sha = std::env::var("LIBRA_TEST_OLD_BINARY_SHA256")
+            .expect("LIBRA_TEST_OLD_BINARY_SHA256 must be set and attested");
+        assert_eq!(
+            expected_sha.len(),
+            64,
+            "LIBRA_TEST_OLD_BINARY_SHA256 must be a 64-hex SHA-256 digest"
+        );
+        assert!(
+            expected_sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "LIBRA_TEST_OLD_BINARY_SHA256 must be hex"
+        );
+        let old = fs::canonicalize(
+            std::env::var_os("LIBRA_TEST_OLD_BINARY")
+                .expect("LIBRA_TEST_OLD_BINARY must point to the attested pre-SY-01 binary"),
+        )
+        .expect("canonicalize old binary path");
+        let mut file = fs::File::open(&old).expect("open old binary");
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buffer).expect("read old binary");
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+        }
+        assert_eq!(
+            hex::encode(hasher.finalize()),
+            expected_sha.to_ascii_lowercase(),
+            "old binary SHA-256 provenance mismatch"
+        );
+        old
+    }
+
+    pub fn run_isolated(binary: &Path, cwd: &Path, home: &Path, args: &[&str]) -> Output {
+        Command::new("/usr/bin/timeout")
+            .args(["--signal=INT", "--kill-after=5s", "30s"])
+            .arg(binary)
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_CONFIG_HOME", home.join("xdg"))
+            .env("LIBRA_CONFIG_GLOBAL_DB", home.join("global.db"))
+            .env("LIBRA_CONFIG_SYSTEM_DB", home.join("system.db"))
+            .env("LIBRA_STORAGE_BACKEND", "sqlite")
+            .env("LIBRA_TEST", "1")
+            .output()
+            .expect("spawn isolated libra command")
+    }
+
+    pub fn snapshot_dir_bytes(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let entries = fs::read_dir(cur).expect("read_dir");
+            for entry in entries {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).expect("symlink_metadata");
+                let rel = path.strip_prefix(base).expect("strip_prefix").to_path_buf();
+                if meta.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    out.insert(rel, fs::read(&path).expect("read file bytes"));
+                }
+            }
+        }
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    pub fn run_sy01_old_binary_oracle(seed_nonempty_row: bool) {
+        let old = load_pinned_old_binary();
+        let current = Path::new(env!("CARGO_BIN_EXE_libra"));
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let init = run_isolated(current, &repo, &home, &["init", "--vault", "false"]);
+        assert!(
+            init.status.success(),
+            "current binary init failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+
+        let db_path = repo.join(".libra").join("libra.db");
+        assert!(
+            db_path.exists(),
+            "expected SQLite repository database at {}",
+            db_path.display()
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            use sea_orm::{ConnectionTrait, Database, Statement};
+            let url = format!("sqlite://{}", db_path.display());
+            let conn = Database::connect(&url).await.expect("connect repo db");
+            let max_ver: i64 = conn
+                .query_one_raw(Statement::from_string(
+                    conn.get_database_backend(),
+                    "SELECT MAX(version) FROM schema_versions",
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get_by_index(0)
+                .unwrap();
+            assert!(
+                max_ver >= 2026120101,
+                "expected SY-01 migration (>=2026120101), got {max_ver}"
+            );
+            if seed_nonempty_row {
+                conn.execute_unprepared(
+                    "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES ('refs/heads/dangling-symref', 'nowhere', NULL)",
+                )
+                .await
+                .expect("seed non-empty symbolic_reference row");
+            }
+            conn.close().await.unwrap();
+        });
+
+        let libra_dir = repo.join(".libra");
+        let before = snapshot_dir_bytes(&libra_dir);
+
+        for args in [
+            &["status"][..],
+            &["branch"][..],
+            &["config", "set", "--local", "test.oracle", "must-not-write"][..],
+        ] {
+            let rejected = run_isolated(&old, &repo, &home, args);
+            assert!(
+                !rejected.status.success(),
+                "old binary unexpectedly succeeded for {args:?}"
+            );
+            assert_ne!(
+                rejected.status.code(),
+                Some(124),
+                "old binary timed out instead of refusing {args:?}"
+            );
+            let stderr = String::from_utf8_lossy(&rejected.stderr);
+            assert!(
+                stderr.contains("newer") || stderr.contains("LBR-REPO-002"),
+                "expected UnsupportedFuture refusal for {args:?}, got: {stderr}"
+            );
+            assert_eq!(
+                snapshot_dir_bytes(&libra_dir),
+                before,
+                "old binary modified .libra bytes during {args:?}"
+            );
+        }
+
+        // Current binary continues reading and writing normally.
+        let status_ok = run_isolated(current, &repo, &home, &["status"]);
+        assert!(
+            status_ok.status.success(),
+            "current binary status failed: {}",
+            String::from_utf8_lossy(&status_ok.stderr)
+        );
+        let write_ok = run_isolated(
+            current,
+            &repo,
+            &home,
+            &["config", "set", "--local", "test.sy01", "readable"],
+        );
+        assert!(
+            write_ok.status.success(),
+            "current binary write failed: {}",
+            String::from_utf8_lossy(&write_ok.stderr)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires explicit opt-in and hash-pinned pre-SY-01 Linux binary (LIBRA_ENABLE_OLD_READER_ORACLE=1)"]
+fn symbolic_reference_old_binary_refuses_empty_migration_without_writes() {
+    sy01_oracle_support::run_sy01_old_binary_oracle(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires explicit opt-in and hash-pinned pre-SY-01 Linux binary (LIBRA_ENABLE_OLD_READER_ORACLE=1)"]
+fn symbolic_reference_old_binary_refuses_nonempty_migration_without_writes() {
+    sy01_oracle_support::run_sy01_old_binary_oracle(true);
+}

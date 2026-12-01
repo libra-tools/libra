@@ -48,7 +48,7 @@ libra fsck --verbose
 
 ### `--progress` / `--no-progress`
 
-fsck --progress and --no-progress are booleans. Passing multiple boolean flags resolves last-one-wins, and any subcommand-level boolean overrides a root-level `--progress=<MODE>` flag (while root-level `libra --progress=none fsck` suppresses progress when no subcommand boolean is given). Separated values such as `libra fsck --progress=text` exit 129 (`LBR-CLI-002`), and `libra fsck --progress <object-id>` preserves `<object-id>` as a positional argument. Object directory and pack progress lines stay on stdout in Libra (Git writes progress to stderr).
+fsck --progress and --no-progress are booleans. Passing multiple boolean flags resolves last-one-wins, and any subcommand-level boolean overrides a root-level `--progress=<MODE>` flag (while root-level `libra --progress=none fsck` suppresses progress when no subcommand boolean is given). Separated values such as `libra fsck --progress=text` exit 129 (`LBR-CLI-002`), and `libra fsck --progress <object-id>` preserves `<object-id>` as a positional argument. Object directory and pack progress lines stay on stdout in Libra (Git writes progress to stderr). When a valid `objects/pack/multi-pack-index` is present, fsck --progress prints MIDX verification progress on stderr (`Verifying OID order in multi-pack-index` and `Verifying object offsets`), while `--no-progress` suppresses both lines and missing or corrupt MIDX files omit them.
 
 ```bash
 libra fsck --progress                # Show object directory / pack progress lines

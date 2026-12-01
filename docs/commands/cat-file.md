@@ -86,8 +86,11 @@ merges do not create it. The historical pseudo-refs (`ORIG_HEAD`,
 | `--batch-check[=<fmt>]` | | Read object names from stdin (one per line); print `<sha> <type> <size>` (or `<input> missing`). Optional format atoms `%(objectname)`/`%(objecttype)`/`%(objectsize)`. |
 | `--batch[=<fmt>]` | | Like `--batch-check` plus the raw object contents and a trailing newline. |
 | `--batch-command[=<fmt>]` | | Read commands from stdin: `info <object>` (header only) or `contents <object>` (header + contents). The `flush` command is accepted only under `--buffer`. |
-| `--buffer` | | Block-buffer batch output instead of flushing it after every object. With `--batch-command`, commands are queued and run only on an explicit `flush` (or at end of input); this is what makes `flush` valid. Requires a batch mode. |
-| `--batch-all-objects` | | With `--batch`/`--batch-check`, operate on every object in the store (loose + packed) in id order instead of reading stdin. |
+| `--buffer` | | Block-buffer batch output instead of flushing it after every object (overrides an earlier `--no-buffer`). With `--batch-command`, commands are queued and run only on an explicit `flush` (or at end of input); this is what makes `flush` valid. Requires a batch mode (`'--buffer' requires a batch mode`, exit 129). |
+| `--no-buffer` | | Flush batch output after every object instead of block-buffering (overrides an earlier `--buffer`; disables `flush` in `--batch-command`). Requires a batch mode (`'--buffer' requires a batch mode`, exit 129). |
+| `-z` | | Read NUL-terminated input records in batch modes (`--batch`, `--batch-check`, `--batch-command`); output remains newline-terminated unless `-Z` is also given. Requires a batch mode (`'-z' requires a batch mode`, exit 129). |
+| `-Z` | | Read and write NUL-terminated records in batch modes (`--batch`, `--batch-check`, `--batch-command`), including after raw object content in `--batch` / `contents`. Takes precedence over `-z`. Requires a batch mode (`'-Z' requires a batch mode`, exit 129). |
+| `--batch-all-objects` | | With `--batch`/`--batch-check`, operate on every object in the store (loose + packed) in id order instead of reading stdin. Requires a batch mode (`'--batch-all-objects' requires a batch mode`, exit 129); combining with `--batch-command` is not supported (`LBR-UNSUPPORTED-001`, exit 128). |
 | `--ai <ID>` | | Pretty-print an AI object by ID. Accepts `TYPE:ID` to disambiguate. |
 | `--ai-type <ID>` | | Print the AI object type for the given ID. |
 | `--ai-list <TYPE>` | | List all AI objects of the given type (e.g., `intent`, `patchset`, `event`). |

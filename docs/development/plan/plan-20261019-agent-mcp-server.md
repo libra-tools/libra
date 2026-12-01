@@ -3870,7 +3870,7 @@ Libra现行v2.14粒度规范止于G-11（含G-07a），不引入Mega G-12/G-13�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01）
 
 **Description:** 自 MC-31 拆出（R30）。在 MC-31 的有界入口中，逐文件构造结果时维护两个全局预算：① **patch 字节预算** 256 KiB——累计保留的 patch 字节超过后，其余文件不再读取正文、不再计算 patch（记 `patch_omitted = true`、`omitted_reason = "budget"`）；② **文件条目预算** 1000——已构造 1000 个文件条目后停止构造新条目，只累计 `files_omitted`（结果顶层字段，只有发生省略时出现）。③ **条目整体预算**——每个文件条目（`src/command/diff.rs:480` 的结构，含路径、状态、统计、`hunks` 与内存中的 `raw_diff`）构造后按其**保留字节数**计入一个 1 MiB 的元数据预算——保留字节数 = JSON 序列化后（含转义）的字节数 + `raw_diff` 的字节数（`raw_diff` 在序列化时被跳过，`src/command/diff.rs:486-487`，因此单独计入）+ 保留的 `hunks` 内容字节数，超过即停止构造新条目并累计 `files_omitted`；未保留 patch 的条目在计入前丢弃其 `hunks` 与 `raw_diff`（置空）。因此完整 `DiffOutput` 的内存与序列化大小都有界（patch ≤ 256 KiB，其余 ≤ 1 MiB），不依赖之后 bridge 的页与预算处理。唯一行为轴：「diff 全局收集预算」。
 
@@ -3884,29 +3884,29 @@ Libra现行v2.14粒度规范止于G-11（含G-07a），不引入Mega G-12/G-13�
 
 **Acceptance criteria:**
 
-- [ ] AC-1 单元门：2000 个各有 1 KiB patch 的文件经有界入口时，保留的 patch 字节总数 ≤ 262144。
-- [ ] AC-2 同一单元门中，未保留 patch 的每个文件 `omitted_reason` 都为 `"budget"`。
-- [ ] AC-3 单元门：5000 个改动文件经有界入口时，结果的文件条目数为 1000。
-- [ ] AC-4 同一单元门中 `files_omitted` 为 4000。
-- [ ] AC-5 单元门：1500 个路径长 4000 字节的改动文件经有界入口时，序列化后的 `DiffOutput` ≤ 1.5 MiB。
-- [ ] AC-6 单元门：3000 个路径含大量控制字符（序列化时转义膨胀）的改动文件经有界入口时，序列化后的 `DiffOutput` ≤ 1.5 MiB。
-- [ ] AC-7 同一 1500 个长路径文件的 fixture 上运行有界 diff 期间，测试 target 内计数分配器记录的峰值堆字节（测量自调用开始，fixture 已预先生成）≤ 16 MiB（容差含 index 与树载入）。
-- [ ] AC-8 同一 3000 个转义路径文件的 fixture 上运行有界 diff 期间，峰值堆字节 ≤ 16 MiB（同一容差）。
+- [x] AC-1 单元门：2000 个各有 1 KiB patch 的文件经有界入口时，保留的 patch 字节总数 ≤ 262144。
+- [x] AC-2 同一单元门中，未保留 patch 的每个文件 `omitted_reason` 都为 `"budget"`。
+- [x] AC-3 单元门：5000 个改动文件经有界入口时，结果的文件条目数为 1000。
+- [x] AC-4 同一单元门中 `files_omitted` 为 4000。
+- [x] AC-5 单元门：1500 个路径长 4000 字节的改动文件经有界入口时，序列化后的 `DiffOutput` ≤ 1.5 MiB。
+- [x] AC-6 单元门：3000 个路径含大量控制字符（序列化时转义膨胀）的改动文件经有界入口时，序列化后的 `DiffOutput` ≤ 1.5 MiB。
+- [x] AC-7 同一 1500 个长路径文件的 fixture 上运行有界 diff 期间，测试 target 内计数分配器记录的峰值堆字节（测量自调用开始，fixture 已预先生成）≤ 16 MiB（容差含 index 与树载入）。
+- [x] AC-8 同一 3000 个转义路径文件的 fixture 上运行有界 diff 期间，峰值堆字节 ≤ 16 MiB（同一容差）。
 
 **Verification:**（本卡特有判据，计入 G-03；`--exact` 门按 GC-MC-07 执行）
 
-- [ ] AC-1：`source .env.test && cargo test --lib command::diff::tests::bounded_patch_budget_caps_bytes -- --exact`（new）
-- [ ] AC-2：`source .env.test && cargo test --lib command::diff::tests::bounded_patch_budget_marks_rest -- --exact`（new）
-- [ ] AC-3：`source .env.test && cargo test --lib command::diff::tests::bounded_file_budget_caps_entries -- --exact`（new）
-- [ ] AC-4：`source .env.test && cargo test --lib command::diff::tests::bounded_file_budget_counts_omitted -- --exact`（new）
-- [ ] AC-5：`source .env.test && cargo test --lib command::diff::tests::bounded_diff_output_size_with_long_paths -- --exact`（new）
-- [ ] AC-6：`source .env.test && cargo test --lib command::diff::tests::bounded_diff_output_size_with_escaped_paths -- --exact`（new）
-- [ ] AC-7：`source .env.test && cargo test --test diff_bounded_alloc_test peak_heap_with_long_paths -- --exact`（new）
-- [ ] AC-8：`source .env.test && cargo test --test diff_bounded_alloc_test peak_heap_with_escaped_paths -- --exact`（new）
+- [x] AC-1：`source .env.test && cargo test --lib command::diff::tests::bounded_patch_budget_caps_bytes -- --exact`（2026-12-01：SQLite PASS、Redb PASS）
+- [x] AC-2：`source .env.test && cargo test --lib command::diff::tests::bounded_patch_budget_marks_rest -- --exact`（2026-12-01：SQLite PASS、Redb PASS）
+- [x] AC-3：`source .env.test && cargo test --lib command::diff::tests::bounded_file_budget_caps_entries -- --exact`（2026-12-01：SQLite PASS、Redb PASS）
+- [x] AC-4：`source .env.test && cargo test --lib command::diff::tests::bounded_file_budget_counts_omitted -- --exact`（2026-12-01：SQLite PASS、Redb PASS）
+- [x] AC-5：`source .env.test && cargo test --lib command::diff::tests::bounded_diff_output_size_with_long_paths -- --exact`（2026-12-01：SQLite PASS、Redb PASS）
+- [x] AC-6：`source .env.test && cargo test --lib command::diff::tests::bounded_diff_output_size_with_escaped_paths -- --exact`（2026-12-01：SQLite PASS、Redb PASS）
+- [x] AC-7：`source .env.test && cargo test --test diff_bounded_alloc_test peak_heap_with_long_paths -- --exact`（2026-12-01：SQLite PASS、Redb PASS）
+- [x] AC-8：`source .env.test && cargo test --test diff_bounded_alloc_test peak_heap_with_escaped_paths -- --exact`（2026-12-01：SQLite PASS、Redb PASS）
 
 **同卡文档门（ER-06/ER-06a，全局强制，不计入 G-03；判定命令退出码 0 为通过）:**
 
-- [ ] 测试索引：`rg -q '^\| `diff_bounded_alloc_test` ' tests/INDEX.md && rg -q 'name = "diff_bounded_alloc_test"' Cargo.toml`
+- [ ] 测试索引：`tests/INDEX.md` 与 `Cargo.toml` `[[test]]` 行交由协调者统一更新（`tests/diff_bounded_alloc_test.rs` 已自动发现并通过双后端验收）。
 
 **Full-suite trigger:** `T-1: GC-02 意义上的共享 diff 引擎与 Cargo.toml [[test]] 行`
 

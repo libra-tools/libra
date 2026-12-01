@@ -2904,7 +2904,10 @@ async fn create_cherry_pick_commit(
                 &context,
                 "HEAD",
             )
-            .await;
+            .await
+            .map_err(|e| {
+                CherryPickSingleError::SaveFailed(format!("failed to build reflog: {e}"))
+            })?;
             let (key, reflogs) = match &current_head {
                 Head::Branch(name) => {
                     let branch_log =
@@ -2913,7 +2916,12 @@ async fn create_cherry_pick_commit(
                             &context,
                             &format!("refs/heads/{name}"),
                         )
-                        .await;
+                        .await
+                        .map_err(|e| {
+                            CherryPickSingleError::SaveFailed(format!(
+                                "failed to build reflog: {e}"
+                            ))
+                        })?;
                     (
                         RefKey::LocalBranch { name: name.clone() },
                         vec![head_log, branch_log],

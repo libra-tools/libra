@@ -44,7 +44,7 @@ libra fsck --verbose
 
 ### `--progress` / `--no-progress`
 
-fsck --progress and --no-progress are booleans。多个子命令级布尔标志按最后一个生效，并覆盖根级 `--progress=<MODE>`；未指定子命令级布尔时，根级 `libra --progress=none fsck` 同样抑制进度行。同层分离值 `libra fsck --progress=text` 以退出码 129（`LBR-CLI-002`）拒绝；`libra fsck --progress <object-id>` 将 `<object-id>` 保留为位置参数。Libra 的对象目录与 pack 进度行仍输出在 stdout（Git 输出在 stderr）。
+fsck --progress and --no-progress are booleans。多个子命令级布尔标志按最后一个生效，并覆盖根级 `--progress=<MODE>`；未指定子命令级布尔时，根级 `libra --progress=none fsck` 同样抑制进度行。同层分离值 `libra fsck --progress=text` 以退出码 129（`LBR-CLI-002`）拒绝；`libra fsck --progress <object-id>` 将 `<object-id>` 保留为位置参数。Libra 的对象目录与 pack 进度行仍输出在 stdout（Git 输出在 stderr）。当存在有效的 `objects/pack/multi-pack-index` 时，fsck --progress prints MIDX verification progress on stderr（输出 `Verifying OID order in multi-pack-index` 与 `Verifying object offsets`），`--no-progress` 抑制两条进度行，无 MIDX 或 MIDX 损坏时不输出成功进度行。
 
 ```bash
 libra fsck --progress                # 显示对象目录与 pack 进度行

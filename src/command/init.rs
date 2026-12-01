@@ -3554,4 +3554,47 @@ mod tests {
         assert!(bare.exists(), "existing bare target must not be removed");
         assert_eq!(std::fs::read_to_string(&keep).expect("read keep"), "keep\n");
     }
+
+    #[test]
+    fn ensure_storage_paths_allows_bare_libra_db_and_rejects_dir_collisions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Bare repository with regular file `libra.db` must NOT return StoragePathNotDirectory.
+        let bare_ok = tmp.path().join("bare-ok");
+        std::fs::create_dir_all(&bare_ok).expect("mkdir bare-ok");
+        std::fs::write(bare_ok.join(super::DATABASE), b"sqlite-placeholder")
+            .expect("write libra.db");
+        assert!(
+            super::ensure_storage_paths_are_directories(&bare_ok, true).is_ok(),
+            "bare libra.db is a file by design and must not fail StoragePathNotDirectory"
+        );
+
+        // Bare repository with regular file at objects/info/hooks must fail with StoragePathNotDirectory.
+        for dir_name in ["objects", "info", "hooks"] {
+            let bare_bad = tmp.path().join(format!("bare-bad-{dir_name}"));
+            std::fs::create_dir_all(&bare_bad).expect("mkdir bare-bad");
+            std::fs::write(bare_bad.join(dir_name), b"x").expect("write colliding file");
+            let err = super::ensure_storage_paths_are_directories(&bare_bad, true)
+                .expect_err("colliding bare storage file must fail");
+            assert!(
+                matches!(err, super::InitError::StoragePathNotDirectory { .. }),
+                "expected StoragePathNotDirectory for bare {dir_name}, got {err:?}"
+            );
+            assert_eq!(
+                err.stable_code(),
+                crate::utils::error::StableErrorCode::RepoCorrupt
+            );
+        }
+
+        // Non-bare repository with regular file `.libra` must fail with StoragePathNotDirectory.
+        let non_bare_bad = tmp.path().join("non-bare-bad");
+        std::fs::create_dir_all(&non_bare_bad).expect("mkdir non-bare-bad");
+        std::fs::write(non_bare_bad.join(super::ROOT_DIR), b"x").expect("write .libra file");
+        let err = super::ensure_storage_paths_are_directories(&non_bare_bad, false)
+            .expect_err("colliding .libra file must fail");
+        assert!(
+            matches!(err, super::InitError::StoragePathNotDirectory { .. }),
+            "expected StoragePathNotDirectory for .libra file, got {err:?}"
+        );
+    }
 }

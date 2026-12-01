@@ -98,6 +98,39 @@ pub fn is_locked_revision(rev: &str) -> bool {
     is_ai_managed_revision(rev)
 }
 
+/// Detect whether creating or renaming a branch named `candidate` would collide
+/// with any existing branch in Git's hierarchical ref namespace (D/F conflict:
+/// e.g. `o` vs `o/p`, or `o/p` vs `o`).
+///
+/// Any existing branch matching `exclude` (such as the source branch in
+/// `branch -m m m/m`) is ignored, as is an exact match on `candidate` itself
+/// (which is governed by `AlreadyExists` / `-f`).
+///
+/// Returns the lexicographically smallest conflicting branch name, or `None`
+/// if no D/F conflict exists.
+pub fn find_df_conflict_branch<'a, I>(
+    candidate: &str,
+    existing_branches: I,
+    exclude: Option<&str>,
+) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let candidate_prefix = format!("{candidate}/");
+    let mut conflicts: Vec<&str> = existing_branches
+        .into_iter()
+        .filter(|name| Some(*name) != exclude && *name != candidate)
+        .filter(|name| {
+            name.starts_with(&candidate_prefix)
+                || candidate
+                    .strip_prefix(*name)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .collect();
+    conflicts.sort_unstable();
+    conflicts.into_iter().next().map(str::to_string)
+}
+
 /// In-memory branch view materialised from a [`reference::Model`] row.
 ///
 /// `commit` is parsed into a typed [`ObjectHash`]; rows that are missing a
@@ -364,6 +397,84 @@ impl Branch {
             }
         }
         Ok(resolved)
+    }
+
+    /// Check whether `candidate` has a D/F ref-namespace conflict with any
+    /// existing branch in the same `(remote)` namespace on an open SQLite
+    /// connection/transaction.
+    pub async fn find_df_conflict_with_conn<C>(
+        db: &C,
+        candidate: &str,
+        remote: Option<&str>,
+        exclude: Option<&str>,
+    ) -> Result<Option<String>, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        let rows = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+            .filter(match remote {
+                Some(remote) => reference::Column::Remote.eq(remote),
+                None => reference::Column::Remote.is_null(),
+            })
+            .all(db)
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        let names: Vec<&str> = rows.iter().filter_map(|row| row.name.as_deref()).collect();
+        Ok(find_df_conflict_branch(candidate, names, exclude))
+    }
+
+    /// Check whether `candidate` has a D/F ref-namespace conflict with any
+    /// existing branch in the same `(remote)` namespace on a [`crate::storage::GitStore`].
+    pub async fn find_df_conflict_with_store(
+        store: &dyn crate::storage::GitStore,
+        candidate: &str,
+        remote: Option<&str>,
+        exclude: Option<&str>,
+    ) -> Result<Option<String>, BranchStoreError> {
+        let records = store
+            .list_refs(None)
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        let names: Vec<String> = records
+            .into_iter()
+            .filter_map(|rec| match rec.key {
+                crate::storage::RefKey::LocalBranch { name } if remote.is_none() => Some(name),
+                crate::storage::RefKey::RemoteBranch { remote: r, name }
+                    if remote == Some(r.as_str()) =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            })
+            .collect();
+        Ok(find_df_conflict_branch(
+            candidate,
+            names.iter().map(String::as_str),
+            exclude,
+        ))
+    }
+
+    /// Pool/store-acquiring D/F ref-namespace conflict check for `candidate`.
+    pub async fn find_df_conflict_result(
+        candidate: &str,
+        remote: Option<&str>,
+        exclude: Option<&str>,
+    ) -> Result<Option<String>, BranchStoreError> {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Self::find_df_conflict_with_conn(&db, candidate, remote, exclude).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                Self::find_df_conflict_with_store(store.as_ref(), candidate, remote, exclude).await
+            }
+        }
     }
 
     /// Best-effort branch listing that skips corrupt rows instead of failing
@@ -1949,5 +2060,46 @@ mod tests {
         assert!(!is_ai_managed_revision("feature/x~1"));
         assert!(!is_ai_managed_revision("traces-feature"));
         assert!(!is_ai_managed_revision(""));
+    }
+
+    #[test]
+    fn find_df_conflict_branch_detects_parent_and_child_collisions() {
+        // Existing child `o/p` blocks creating parent `o`.
+        assert_eq!(
+            find_df_conflict_branch("o", ["main", "o/p"], None),
+            Some("o/p".to_string())
+        );
+        // Existing parent `o` blocks creating child `o/p`.
+        assert_eq!(
+            find_df_conflict_branch("o/p", ["main", "o"], None),
+            Some("o".to_string())
+        );
+        // Deep descendant blocks ancestor and vice versa.
+        assert_eq!(
+            find_df_conflict_branch("o/p/q", ["main", "o"], None),
+            Some("o".to_string())
+        );
+        assert_eq!(
+            find_df_conflict_branch("o", ["main", "o/p/q"], None),
+            Some("o/p/q".to_string())
+        );
+        // Prefix without `/` boundary is NOT a conflict (`o` vs `other`).
+        assert_eq!(
+            find_df_conflict_branch("o", ["main", "other", "o-p"], None),
+            None
+        );
+        assert_eq!(find_df_conflict_branch("other", ["main", "o"], None), None);
+        // Exact same name is not a D/F conflict (handled by AlreadyExists).
+        assert_eq!(find_df_conflict_branch("o", ["main", "o"], None), None);
+        // Excluded source branch (e.g. `branch -m m m/m`) is ignored.
+        assert_eq!(
+            find_df_conflict_branch("m/m", ["main", "m"], Some("m")),
+            None
+        );
+        // Multiple conflicting children return deterministic lexicographical first.
+        assert_eq!(
+            find_df_conflict_branch("o", ["o/z", "o/a", "main"], None),
+            Some("o/a".to_string())
+        );
     }
 }

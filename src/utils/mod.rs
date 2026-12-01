@@ -20,6 +20,7 @@ pub(crate) use libra_core::utils::{windows_fs, windows_process};
 pub mod atomic_write;
 pub mod convert;
 pub mod git_color;
+pub mod index_tx;
 pub mod test;
 
 #[cfg(test)]

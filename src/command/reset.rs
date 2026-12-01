@@ -795,6 +795,9 @@ enum ResetError {
     #[error("reset recovery state is corrupt: {0}")]
     RecoveryCorrupt(String),
 
+    #[error("{0}")]
+    Config(CliError),
+
     #[error("{primary}; rollback failed: {rollback}")]
     Rollback {
         primary: Box<ResetError>,
@@ -842,6 +845,7 @@ impl ResetError {
             Self::UnsupportedAtomicNoReplace(_) => StableErrorCode::Unsupported,
             Self::ExternalRefConflict(_) => StableErrorCode::ConflictOperationBlocked,
             Self::RecoveryCorrupt(_) => StableErrorCode::RepoCorrupt,
+            Self::Config(err) => err.stable_code(),
             Self::Rollback { primary, .. } => primary.stable_code(),
         }
     }
@@ -910,7 +914,8 @@ impl ResetError {
             | Self::ConcurrentWorktreeChange { .. }
             | Self::UnsupportedAtomicNoReplace(_)
             | Self::ExternalRefConflict(_)
-            | Self::RecoveryCorrupt(_) => None,
+            | Self::RecoveryCorrupt(_)
+            | Self::Config(_) => None,
             Self::Rollback { primary, .. } => primary.hint(),
         }
     }
@@ -943,6 +948,7 @@ impl From<ResetError> for CliError {
     fn from(error: ResetError) -> Self {
         match error {
             ResetError::NotInRepo => CliError::repo_not_found(),
+            ResetError::Config(cli) => cli,
             other => {
                 let message = other.to_string();
                 let stable_code = other.stable_code();
@@ -2436,9 +2442,15 @@ where
         Index::load(path::index()).map_err(|error| ResetError::IndexLoad(error.to_string()))?;
     let head_index = index_for_commit(&old_oid)?;
     let target_index = index_for_commit(&target_commit_id)?;
-    let plan =
+    let mut plan =
         build_guarded_reset_plan(ResetMode::Merge, &current_index, &head_index, target_index)?;
     let index_snapshot = capture_index_snapshot()?;
+    let index_file_mtime = fs::metadata(path::index())
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    let file_mode = crate::internal::config::core_file_mode()
+        .await
+        .map_err(ResetError::Config)?;
     let mut worktree_snapshot =
         HardWorktreeSnapshot::capture_guarded_updates(&plan.worktree_updates)?;
 
@@ -2447,6 +2459,12 @@ where
         let stats = apply_guarded_worktree_updates_with_snapshot(
             &plan.worktree_updates,
             Some(&mut worktree_snapshot),
+        )?;
+        refresh_reset_index_stat(
+            &mut plan.target_index,
+            &util::working_dir(),
+            file_mode,
+            index_file_mtime,
         )?;
         maybe_inject_after_guarded_worktree_failure(stats.files_restored)?;
         post_worktree_check()?;
@@ -2511,7 +2529,7 @@ where
         .and_then(|meta| meta.modified().ok());
     let file_mode = crate::internal::config::core_file_mode()
         .await
-        .unwrap_or(true);
+        .map_err(ResetError::Config)?;
     let mut worktree_snapshot =
         HardWorktreeSnapshot::capture_guarded_updates(&plan.worktree_updates)?;
 
@@ -2521,14 +2539,12 @@ where
             &plan.worktree_updates,
             Some(&mut worktree_snapshot),
         )?;
-        crate::command::refresh::refresh_unchanged_tracked(
+        refresh_reset_index_stat(
             &mut plan.target_index,
-            None,
-            &[],
             &util::working_dir(),
             file_mode,
             index_file_mtime,
-        );
+        )?;
         post_worktree_check()?;
         index_written = true;
         plan.target_index
@@ -3502,7 +3518,10 @@ async fn apply_reset_side_effects(
     match mode {
         ResetMode::Soft => {}
         ResetMode::Mixed => {
-            reset_index_to_commit_typed(target_commit_id)?;
+            let file_mode = crate::internal::config::core_file_mode()
+                .await
+                .map_err(ResetError::Config)?;
+            reset_index_to_commit_and_refresh_typed(target_commit_id, file_mode)?;
         }
         ResetMode::Hard => {
             reset_index_to_commit_typed(target_commit_id)?;
@@ -3595,7 +3614,8 @@ async fn update_reset_reference(
                 &context,
                 crate::internal::reflog::HEAD,
             )
-            .await;
+            .await
+            .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
             match &current_head_state {
                 Head::Branch(branch_name) => {
                     let branch_reflog =
@@ -3604,7 +3624,8 @@ async fn update_reset_reference(
                             &context,
                             &format!("refs/heads/{branch_name}"),
                         )
-                        .await;
+                        .await
+                        .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
                     let key = crate::storage::git_store::RefKey::LocalBranch {
                         name: branch_name.clone(),
                     };
@@ -4186,7 +4207,8 @@ async fn commit_reset_hard_txn(
                             &context,
                             crate::internal::reflog::HEAD,
                         )
-                        .await;
+                        .await
+                        .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
                     reflogs.push(head_reflog);
                     if let Head::Branch(branch_name) = current_head_state {
                         let branch_reflog =
@@ -4195,7 +4217,8 @@ async fn commit_reset_hard_txn(
                                 &context,
                                 &format!("refs/heads/{branch_name}"),
                             )
-                            .await;
+                            .await
+                            .map_err(|error| ResetError::HeadUpdate(error.to_string()))?;
                         reflogs.push(branch_reflog);
                     }
                     drop(config_store);
@@ -4754,17 +4777,19 @@ async fn perform_hard_reset_durable(
     let index_file_mtime = fs::metadata(&index_path)
         .ok()
         .and_then(|meta| meta.modified().ok());
-    let file_mode = crate::internal::config::core_file_mode()
-        .await
-        .unwrap_or(true);
-    crate::command::refresh::refresh_unchanged_tracked(
-        &mut new_index,
-        None,
-        &[],
-        &workdir,
-        file_mode,
-        index_file_mtime,
-    );
+    let file_mode = match crate::internal::config::core_file_mode().await {
+        Ok(file_mode) => file_mode,
+        Err(err) => {
+            let rollback = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
+            return Err(merge_reset_failure(ResetError::Config(err), rollback));
+        }
+    };
+    if let Err(err) =
+        refresh_reset_index_stat(&mut new_index, &workdir, file_mode, index_file_mtime)
+    {
+        let rollback = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
+        return Err(merge_reset_failure(err, rollback));
+    }
     if let Err(err) = save_index_atomic_fsync(&new_index, &index_path) {
         let _ = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
         return Err(err);
@@ -5457,6 +5482,90 @@ pub(crate) fn rebuild_index_from_tree(
     prefix: &str,
 ) -> Result<(), String> {
     rebuild_index_from_tree_typed(tree, index, prefix).map_err(|e| e.to_string())
+}
+
+fn maybe_inject_stat_refresh_failure() -> Result<(), ResetError> {
+    if std::env::var_os("LIBRA_TEST").is_some()
+        && let Some(mode) = std::env::var_os("LIBRA_TEST_RESET_FAIL_STAT_REFRESH")
+    {
+        let mode = mode.to_string_lossy();
+        if !mode.is_empty() && mode != "0" {
+            return Err(ResetError::WorktreeRead(format!(
+                "injected stat refresh failure ({mode})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refresh stat metadata of unchanged tracked entries in `index` after a
+/// reset, failing closed with [`ResetError::WorktreeRead`] on non-`NotFound`
+/// worktree stat/read errors (or the `LIBRA_TEST_RESET_FAIL_STAT_REFRESH`
+/// test hook) while preserving existing `assume_valid` (`CE_VALID`) bits.
+fn refresh_reset_index_stat(
+    index: &mut Index,
+    workdir: &Path,
+    file_mode: bool,
+    index_file_mtime: Option<std::time::SystemTime>,
+) -> Result<(), ResetError> {
+    maybe_inject_stat_refresh_failure()?;
+
+    let assume_valid_paths: HashSet<String> = index
+        .tracked_entries(0)
+        .into_iter()
+        .filter(|entry| entry.flags.assume_valid)
+        .map(|entry| entry.name.clone())
+        .collect();
+
+    crate::command::refresh::refresh_unchanged_tracked_beneath(
+        index,
+        workdir,
+        file_mode,
+        index_file_mtime,
+    )
+    .map_err(ResetError::WorktreeRead)?;
+
+    for name in assume_valid_paths {
+        if let Some(mut restored) = index.remove(&name, 0) {
+            restored.flags.assume_valid = true;
+            index.update(restored);
+        }
+    }
+
+    Ok(())
+}
+
+fn reset_index_to_commit_and_refresh_typed(
+    commit_id: &ObjectHash,
+    file_mode: bool,
+) -> Result<(), ResetError> {
+    let commit: Commit = load_object(commit_id)
+        .map_err(|e| object_load_error("commit", commit_id.to_string(), e.to_string()))?;
+
+    let tree: Tree = load_object(&commit.tree_id)
+        .map_err(|e| object_load_error("tree", commit.tree_id.to_string(), e.to_string()))?;
+
+    let index_file = path::index();
+    let previous = Index::load(&index_file).unwrap_or_else(|_| Index::new());
+    let index_file_mtime = fs::metadata(&index_file)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    let mut index = Index::new();
+
+    rebuild_index_from_tree_typed(&tree, &mut index, "")?;
+    crate::utils::index_ext::preserve_skip_worktree_from(&previous, &mut index);
+    refresh_reset_index_stat(
+        &mut index,
+        &util::working_dir(),
+        file_mode,
+        index_file_mtime,
+    )?;
+
+    index
+        .save(&index_file)
+        .map_err(|e| ResetError::IndexSave(e.to_string()))?;
+
+    Ok(())
 }
 
 fn reset_index_to_commit_typed(commit_id: &ObjectHash) -> Result<(), ResetError> {

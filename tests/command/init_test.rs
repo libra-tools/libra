@@ -1502,10 +1502,15 @@ async fn test_init_reinit_unknown_stored_format() {
 }
 
 /// IN-03 (M-EXIST E1/E2/E6): a pre-existing FILE where storage is required
-/// fails with 128 LBR-REPO-002 before the reinit banner.
+/// IN-03 (M-EXIST E1..E6): pre-existing non-directory storage path fails with
+/// 128 LBR-REPO-002 before the reinit banner, target file fails with 129,
+/// non-directory parent component fails with zero writes, symlinked `.libra` is
+/// refused, and bare `libra.db` file does not trigger StoragePathNotDirectory.
 #[test]
 fn test_init_storage_path_not_directory_matrix() {
     let root = tempdir().unwrap();
+
+    // E1: `.libra` is a regular file -> exit 128, no Reinitializing banner, LBR-REPO-002.
     let repo = root.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     fs::write(repo.join(".libra"), "x").unwrap();
@@ -1521,14 +1526,91 @@ fn test_init_storage_path_not_directory_matrix() {
     assert_eq!(report.error_code, "LBR-REPO-002");
     assert_eq!(fs::read(repo.join(".libra")).unwrap(), b"x");
 
-    // E2: bare `objects` is a file.
-    let bare = root.path().join("bare");
-    fs::create_dir_all(&bare).unwrap();
-    fs::write(bare.join("objects"), "x").unwrap();
-    let out = run_libra_command(&["init", "--bare"], &bare);
-    assert_eq!(out.status.code(), Some(128));
+    // E2a: bare `objects`, `info`, `hooks` as regular files -> exit 128 LBR-REPO-002, no banner.
+    for storage_dir in ["objects", "info", "hooks"] {
+        let bare = root.path().join(format!("bare-{storage_dir}"));
+        fs::create_dir_all(&bare).unwrap();
+        fs::write(bare.join(storage_dir), "x").unwrap();
+        let out = run_libra_command(&["init", "--bare", "--vault", "false"], &bare);
+        assert_eq!(out.status.code(), Some(128), "bare {storage_dir}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("Reinitializing"),
+            "no reinit banner for bare {storage_dir}: {stderr}"
+        );
+        let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-REPO-002");
+        assert_eq!(fs::read(bare.join(storage_dir)).unwrap(), b"x");
+    }
 
-    // E6: JSON envelope.
+    // E2b: bare repository with pre-existing regular file `libra.db` does NOT return
+    // StoragePathNotDirectory (`exists but is not a directory`).
+    let bare_reinit = root.path().join("bare-reinit");
+    fs::create_dir_all(&bare_reinit).unwrap();
+    let first_bare = run_libra_command(&["init", "--bare", "--vault", "false"], &bare_reinit);
+    assert_cli_success(&first_bare, "initial bare repo");
+    let second_bare = run_libra_command(&["init", "--bare", "--vault", "false"], &bare_reinit);
+    assert_cli_success(&second_bare, "reinit bare repo with db file");
+
+    let bare_with_db_file = root.path().join("bare-with-db-file");
+    fs::create_dir_all(&bare_with_db_file).unwrap();
+    fs::write(bare_with_db_file.join("libra.db"), b"not-a-dir").unwrap();
+    let out = run_libra_command(&["init", "--bare", "--vault", "false"], &bare_with_db_file);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("exists but is not a directory"),
+        "bare libra.db must never trigger StoragePathNotDirectory: {stderr}"
+    );
+
+    // E3: target directory itself is a regular file -> exit 129.
+    let target_file = root.path().join("newdir");
+    fs::write(&target_file, "regular-file").unwrap();
+    let out = run_libra_command(&["init", "--vault", "false", "newdir"], root.path());
+    assert_eq!(out.status.code(), Some(129));
+    assert_eq!(fs::read(&target_file).unwrap(), b"regular-file");
+
+    // E4: parent path component is a regular file -> fails with zero writes.
+    let parent_dir = root.path().join("nested-parent");
+    fs::create_dir_all(&parent_dir).unwrap();
+    fs::write(parent_dir.join("a"), "file-a").unwrap();
+    let out = run_libra_command(
+        &["init", "--vault", "false", "nested-parent/a/b"],
+        root.path(),
+    );
+    assert!(
+        !out.status.success(),
+        "init under regular file parent must fail"
+    );
+    let entries: Vec<String> = fs::read_dir(&parent_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["a".to_string()],
+        "zero writes under nested-parent"
+    );
+    assert_eq!(fs::read(parent_dir.join("a")).unwrap(), b"file-a");
+
+    // E5: `.libra` symlink pointing outside repo is refused (LBR-REPO-002, exit 128).
+    #[cfg(unix)]
+    {
+        let outside = root.path().join("outside-store");
+        fs::create_dir_all(&outside).unwrap();
+        let sym_repo = root.path().join("sym-repo");
+        fs::create_dir_all(&sym_repo).unwrap();
+        std::os::unix::fs::symlink(&outside, sym_repo.join(".libra")).unwrap();
+        let out = run_libra_command(&["init", "--vault", "false"], &sym_repo);
+        assert_eq!(out.status.code(), Some(128));
+        let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+        assert_eq!(report.error_code, "LBR-REPO-002");
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "outside symlink target must remain untouched"
+        );
+    }
+
+    // E6: JSON envelope error_code is LBR-REPO-002.
     let out = run_libra_command(&["--json", "init"], &repo);
     assert_eq!(out.status.code(), Some(128));
     let (_human, report) = super::parse_cli_error_stderr(&out.stderr);

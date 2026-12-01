@@ -2464,7 +2464,8 @@ async fn update_head_with_reflog_auto(
                 &context,
                 crate::internal::reflog::HEAD,
             )
-            .await;
+            .await
+            .map_err(|error| SwitchError::HeadUpdate(error.to_string()))?;
             let key = crate::storage::git_store::RefKey::LocalHead {
                 worktree_id: crate::utils::util::current_worktree_id(),
             };

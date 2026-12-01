@@ -261,7 +261,7 @@ impl OutputConfig {
 
         let mut args = argv.iter().peekable();
         while let Some(arg) = args.next() {
-            if arg == "--" {
+            if arg == "--" || arg == "--end-of-options" {
                 break;
             }
             if let Some(value) = arg.strip_prefix("-J=") {
@@ -909,5 +909,31 @@ mod tests {
         // the transition did not panic; the actual coloring depends on
         // whether stdout is a TTY.
         OutputConfig::default().apply_color_override();
+    }
+
+    #[test]
+    fn rs07_argv_scan_stops_at_end_of_options() {
+        let argv: Vec<String> = ["libra", "reset", "--end-of-options", "--json"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let config = OutputConfig::resolve_from_argv(&argv);
+        assert!(
+            !config.is_json(),
+            "flags after --end-of-options must not enable JSON mode"
+        );
+    }
+
+    #[test]
+    fn rs07_argv_scan_honors_flags_before_end_of_options() {
+        let argv: Vec<String> = ["libra", "--json", "reset", "--end-of-options", "x"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let config = OutputConfig::resolve_from_argv(&argv);
+        assert!(
+            config.is_json(),
+            "flags before --end-of-options must still enable JSON mode"
+        );
     }
 }

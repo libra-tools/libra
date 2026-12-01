@@ -6733,3 +6733,302 @@ fn clone_reference_dissociate_is_self_contained() {
         "AC5: fsck after deleting the source",
     );
 }
+
+// =========================================================================
+// Issue #530 (CLN-02): `-b <tag>` start-point resolution and detached HEAD
+// =========================================================================
+
+fn cln02_git(cwd: &Path, home: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@e")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@e")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: stdout={} stderr={}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+struct Cln02FxT {
+    _root: tempfile::TempDir,
+    work: std::path::PathBuf,
+    home: std::path::PathBuf,
+    src: std::path::PathBuf,
+    oid_two: String,
+    oid_side: String,
+}
+
+fn cln02_fx_t() -> Cln02FxT {
+    let root = tempdir().expect("tempdir");
+    let work = root.path().to_path_buf();
+    let home = work.join("git-home");
+    fs::create_dir_all(&home).expect("create isolated git home");
+    cln02_git(&work, &home, &["init", "-q", "-b", "main", "src"]);
+    let src = work.join("src");
+    fs::write(src.join("file"), "one\n").expect("write one");
+    cln02_git(&src, &home, &["add", "file"]);
+    cln02_git(&src, &home, &["commit", "-qm", "one"]);
+    fs::write(src.join("file"), "two\n").expect("write two");
+    cln02_git(&src, &home, &["commit", "-qam", "two"]);
+    cln02_git(&src, &home, &["tag", "two"]);
+    cln02_git(&src, &home, &["tag", "-a", "atag", "-m", "annotated"]);
+    let oid_two = cln02_git(&src, &home, &["rev-parse", "two^{commit}"]);
+    fs::write(src.join("file"), "three\n").expect("write three");
+    cln02_git(&src, &home, &["commit", "-qam", "three"]);
+    cln02_git(&src, &home, &["checkout", "-qb", "side"]);
+    fs::write(src.join("file"), "four\n").expect("write four");
+    cln02_git(&src, &home, &["commit", "-qam", "four"]);
+    let oid_side = cln02_git(&src, &home, &["rev-parse", "refs/heads/side"]);
+    cln02_git(&src, &home, &["checkout", "-q", "main"]);
+    cln02_git(&src, &home, &["tag", "five"]);
+
+    Cln02FxT {
+        _root: root,
+        work,
+        home,
+        src,
+        oid_two,
+        oid_side,
+    }
+}
+
+#[test]
+fn cln02_path_head() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "-b", "two", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "clone -b two src d");
+    let head = super::run_libra_command(&["rev-parse", "HEAD"], &fx.work.join("d"));
+    super::assert_cli_success(&head, "rev-parse HEAD");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), fx.oid_two);
+}
+
+#[test]
+fn cln02_file_url_head() {
+    let fx = cln02_fx_t();
+    let url = format!("file://{}", fx.src.display());
+    let out = super::run_libra_command(&["clone", "-b", "two", &url, "d"], &fx.work);
+    super::assert_cli_success(&out, "clone -b two file://.../src d");
+    let head = super::run_libra_command(&["rev-parse", "HEAD"], &fx.work.join("d"));
+    super::assert_cli_success(&head, "rev-parse HEAD");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), fx.oid_two);
+}
+
+#[test]
+fn cln02_detached() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "-b", "two", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "clone -b two src d");
+    let sym = super::run_libra_command(&["symbolic-ref", "HEAD"], &fx.work.join("d"));
+    assert!(
+        !sym.status.success(),
+        "expected detached HEAD, but symbolic-ref HEAD succeeded: {}",
+        String::from_utf8_lossy(&sym.stdout)
+    );
+}
+
+#[test]
+fn cln02_no_local_branch() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "-b", "two", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "clone -b two src d");
+    let refs = super::run_libra_command(&["for-each-ref", "refs/heads"], &fx.work.join("d"));
+    super::assert_cli_success(&refs, "for-each-ref refs/heads");
+    assert!(
+        String::from_utf8_lossy(&refs.stdout).trim().is_empty(),
+        "expected no refs/heads/*, got: {}",
+        String::from_utf8_lossy(&refs.stdout)
+    );
+}
+
+#[test]
+fn cln02_no_branch_config() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "-b", "two", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "clone -b two src d");
+    let cfg = super::run_libra_command(&["config", "list"], &fx.work.join("d"));
+    super::assert_cli_success(&cfg, "config list");
+    let stdout = String::from_utf8_lossy(&cfg.stdout);
+    assert!(
+        !stdout.lines().any(|line| line.starts_with("branch.")),
+        "expected no branch.* config entries, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn cln02_worktree() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "-b", "two", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "clone -b two src d");
+    let content = fs::read_to_string(fx.work.join("d/file")).expect("read d/file");
+    assert_eq!(content, "two\n");
+}
+
+#[test]
+fn cln02_annotated_peeled() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "-b", "atag", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "clone -b atag src d");
+    let head = super::run_libra_command(&["rev-parse", "HEAD"], &fx.work.join("d"));
+    super::assert_cli_success(&head, "rev-parse HEAD");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), fx.oid_two);
+}
+
+#[test]
+fn cln02_branch_wins() {
+    let fx = cln02_fx_t();
+    cln02_git(&fx.src, &fx.home, &["tag", "side", "main"]);
+    let out = super::run_libra_command(&["clone", "-b", "side", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "clone -b side src d");
+    let head = super::run_libra_command(&["rev-parse", "HEAD"], &fx.work.join("d"));
+    super::assert_cli_success(&head, "rev-parse HEAD");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), fx.oid_side);
+}
+
+#[test]
+fn cln02_bare_head() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "--bare", "-b", "two", "src", "d.git"], &fx.work);
+    super::assert_cli_success(&out, "clone --bare -b two src d.git");
+    let head = super::run_libra_command(&["rev-parse", "HEAD"], &fx.work.join("d.git"));
+    super::assert_cli_success(&head, "rev-parse HEAD in d.git");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), fx.oid_two);
+}
+
+#[test]
+fn cln02_bare_tracking_set() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "--bare", "-b", "two", "src", "d.git"], &fx.work);
+    super::assert_cli_success(&out, "clone --bare -b two src d.git");
+    let refs = super::run_libra_command(
+        &["for-each-ref", "--format=%(refname)", "refs/remotes/origin"],
+        &fx.work.join("d.git"),
+    );
+    super::assert_cli_success(&refs, "for-each-ref refs/remotes/origin");
+    let actual: std::collections::BTreeSet<String> = String::from_utf8_lossy(&refs.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "refs/remotes/origin/HEAD")
+        .map(str::to_string)
+        .collect();
+    let expected: std::collections::BTreeSet<String> = [
+        "refs/remotes/origin/main".to_string(),
+        "refs/remotes/origin/side".to_string(),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn cln02_no_checkout_head() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(
+        &["clone", "--no-checkout", "-b", "two", "src", "d"],
+        &fx.work,
+    );
+    super::assert_cli_success(&out, "clone --no-checkout -b two src d");
+    let head = super::run_libra_command(&["rev-parse", "HEAD"], &fx.work.join("d"));
+    super::assert_cli_success(&head, "rev-parse HEAD");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), fx.oid_two);
+}
+
+#[test]
+fn cln02_json_branch_null() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["--json", "clone", "-b", "two", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "--json clone -b two src d");
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid clone --json stdout");
+    assert!(
+        value["data"]["branch"].is_null(),
+        "expected data.branch to be null, got: {}",
+        value["data"]["branch"]
+    );
+}
+
+#[test]
+fn cln02_no_empty_warning() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["--json", "clone", "-b", "two", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "--json clone -b two src d");
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid clone --json stdout");
+    let warnings = value["data"]["warnings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.as_str() == Some("You appear to have cloned an empty repository.")),
+        "unexpected empty-repository warning in: {warnings:?}"
+    );
+}
+
+#[test]
+fn cln02_missing_message() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "-b", "nosuch", "src", "d"], &fx.work);
+    assert_eq!(out.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first_fatal = stderr
+        .lines()
+        .find(|line| line.starts_with("fatal: "))
+        .unwrap_or("");
+    assert_eq!(
+        first_fatal, "fatal: remote branch 'nosuch' not found in upstream origin",
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn cln02_missing_no_dir() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "-b", "nosuch", "src", "d"], &fx.work);
+    assert_eq!(out.status.code(), Some(128));
+    assert!(
+        !fx.work.join("d").exists(),
+        "destination directory should be cleaned up when -b ref is missing"
+    );
+}
+
+#[test]
+fn cln02_no_tags_non_single_branch_fetches_selected_tag() {
+    let fx = cln02_fx_t();
+    let out = super::run_libra_command(&["clone", "--no-tags", "-b", "two", "src", "d"], &fx.work);
+    super::assert_cli_success(&out, "clone --no-tags -b two");
+    let dst = fx.work.join("d");
+    let head_oid =
+        String::from_utf8_lossy(&super::run_libra_command(&["rev-parse", "HEAD"], &dst).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_oid, fx.oid_two, "HEAD must match tag two commit");
+    let tag_out = super::run_libra_command(&["tag", "-l"], &dst);
+    let tags = String::from_utf8_lossy(&tag_out.stdout);
+    let tag_lines: Vec<&str> = tags
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(
+        tag_lines.contains(&"two"),
+        "selected tag two must be fetched: {tag_lines:?}"
+    );
+    assert!(
+        !tag_lines.contains(&"five"),
+        "unrelated tag five must not be fetched under --no-tags: {tag_lines:?}"
+    );
+}

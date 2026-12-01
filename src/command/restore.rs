@@ -2364,6 +2364,13 @@ fn stage_payload(index: &Index, path: &str, stage: u8) -> Result<Option<String>,
 /// both-modified text conflicts), with the generic `ours`/`theirs`
 /// rather than merge's `HEAD` / commit-abbrev — the index stages do not carry the
 /// original commit names. (If the labels are ever unified, update both sites.)
+fn push_marker_payload(out: &mut String, text: &str, eol: &str) {
+    out.push_str(text);
+    if !text.is_empty() && !text.ends_with('\n') {
+        out.push_str(eol);
+    }
+}
+
 fn build_conflict_markers(
     ours: Option<&str>,
     theirs: Option<&str>,
@@ -2373,17 +2380,20 @@ fn build_conflict_markers(
     let mut out = String::new();
     match ours {
         Some(text) => {
-            out.push_str(&format!("<<<<<<< ours{eol}{text}{eol}"));
+            out.push_str(&format!("<<<<<<< ours{eol}"));
+            push_marker_payload(&mut out, text, eol);
         }
         None => out.push_str(&format!("<<<<<<< ours (deleted){eol}")),
     }
     if let Some(base_text) = base {
-        out.push_str(&format!("||||||| base{eol}{base_text}{eol}"));
+        out.push_str(&format!("||||||| base{eol}"));
+        push_marker_payload(&mut out, base_text, eol);
     }
     out.push_str(&format!("======={eol}"));
     match theirs {
         Some(text) => {
-            out.push_str(&format!("{text}{eol}>>>>>>> theirs{eol}"));
+            push_marker_payload(&mut out, text, eol);
+            out.push_str(&format!(">>>>>>> theirs{eol}"));
         }
         None => out.push_str(&format!(">>>>>>> theirs (deleted){eol}")),
     }

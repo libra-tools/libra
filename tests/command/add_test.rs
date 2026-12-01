@@ -6211,3 +6211,257 @@ fn plain_add_tty_summary_unchanged() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1041 I1041-04: index epoch publisher & add resolve-undo journal
+// ---------------------------------------------------------------------------
+
+fn setup_issue1041_conflict_repo(with_initial_commit: bool) -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "--vault", "false"], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tester"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], p),
+        "user.email",
+    );
+
+    if with_initial_commit {
+        fs::write(p.join("keep.txt"), "keep\n").expect("write keep.txt");
+        assert_cli_success(&run_libra_command(&["add", "keep.txt"], p), "add keep.txt");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+            "commit initial",
+        );
+    }
+
+    let hash_blob = |content: &str| -> git_internal::hash::ObjectHash {
+        let out = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], p, content);
+        assert_cli_success(&out, "hash-object -w");
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("parse blob hash")
+    };
+
+    let index_path = p.join(".libra/index");
+    let mut index = if index_path.exists() {
+        git_internal::internal::index::Index::load(&index_path).expect("load index")
+    } else {
+        git_internal::internal::index::Index::new()
+    };
+
+    for (stage, payload) in [(1u8, "base\n"), (2u8, "ours\n"), (3u8, "theirs\n")] {
+        let oid = hash_blob(payload);
+        let mut entry = git_internal::internal::index::IndexEntry::new_from_blob(
+            "conflict.txt".to_string(),
+            oid,
+            u32::try_from(payload.len()).expect("len fits u32"),
+        );
+        entry.flags.stage = stage;
+        index.add(entry);
+    }
+    index.save(&index_path).expect("save conflicted index");
+    fs::write(p.join("conflict.txt"), "resolved\n").expect("write resolved worktree file");
+    repo
+}
+
+#[test]
+fn add_issue1041_same_bytes_bump_epoch() {
+    let repo = setup_issue1041_conflict_repo(true);
+    let index_path = repo.path().join(".libra/index");
+
+    let index = git_internal::internal::index::Index::load(&index_path).expect("load index");
+    let state1 = libra::utils::index_tx::publish(&index, &index_path).expect("first publish");
+    let bytes1 = fs::read(&index_path).expect("read index bytes after first publish");
+
+    let state2 = libra::utils::index_tx::publish(&index, &index_path).expect("second publish");
+    let bytes2 = fs::read(&index_path).expect("read index bytes after second publish");
+
+    assert_eq!(
+        bytes1, bytes2,
+        "two publishes must write identical index bytes"
+    );
+    assert_eq!(
+        state2.epoch,
+        state1.epoch + 1,
+        "publishing identical index bytes must still bump epoch"
+    );
+
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let persisted: libra::utils::index_tx::EpochState =
+        serde_json::from_slice(&fs::read(&epoch_file).expect("read epoch file"))
+            .expect("parse epoch file");
+    assert_eq!(persisted.epoch, state2.epoch);
+}
+
+#[test]
+fn add_issue1041_preview_leaves_real_journal() {
+    let repo = setup_issue1041_conflict_repo(true);
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], p),
+        "add conflict.txt",
+    );
+
+    let index_path = p.join(".libra/index");
+    let journal_file = libra::utils::index_tx::journal_path(&index_path);
+    let before = fs::read(&journal_file).expect("real resolve-undo journal must exist");
+
+    // Modify another tracked file and run `commit --dry-run -a`, which writes a
+    // preview index in `.libra/`.
+    fs::write(p.join("keep.txt"), "modified keep\n").expect("modify keep.txt");
+    let dry_run = run_libra_command(&["commit", "--dry-run", "-a", "-m", "preview"], p);
+    assert_cli_success(&dry_run, "commit --dry-run -a");
+
+    let after = fs::read(&journal_file).expect("real resolve-undo journal still exists");
+    assert_eq!(
+        before, after,
+        "preview index from `commit --dry-run -a` must not alter real `.resolve-undo` bytes"
+    );
+}
+
+#[test]
+fn add_issue1041_publish_failure_keeps_journal() {
+    let repo = setup_issue1041_conflict_repo(true);
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], p),
+        "initial add conflict.txt",
+    );
+
+    let index_path = p.join(".libra/index");
+    let journal_file = libra::utils::index_tx::journal_path(&index_path);
+    let before_journal = fs::read(&journal_file).expect("read journal before failure");
+
+    fs::write(p.join("extra.txt"), "extra\n").expect("write extra.txt");
+    let failed = run_libra_command_with_env(
+        &["add", "extra.txt"],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_INDEX_TX_FAIL", "before-replace"),
+        ],
+    );
+    assert!(
+        !failed.status.success(),
+        "add with before-replace failpoint must fail"
+    );
+
+    let after_journal = fs::read(&journal_file).expect("read journal after failure");
+    assert_eq!(
+        before_journal, after_journal,
+        "publish failure before replacing final index must leave old journal bytes unchanged"
+    );
+}
+
+#[test]
+fn add_issue1041_epoch_file_failure_is_not_valid() {
+    let repo = setup_issue1041_conflict_repo(true);
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], p),
+        "initial add conflict.txt",
+    );
+
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let epoch_before = fs::read(&epoch_file).expect("read epoch file before failure");
+
+    fs::write(p.join("newfile.txt"), "brand new\n").expect("write newfile.txt");
+    let failed = run_libra_command_with_env(
+        &["add", "newfile.txt"],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_INDEX_TX_FAIL", "epoch-file"),
+        ],
+    );
+    assert!(
+        !failed.status.success(),
+        "add with LIBRA_TEST_INDEX_TX_FAIL=epoch-file must fail"
+    );
+
+    // AC4: final index was already replaced and contains newfile.txt.
+    let updated_index =
+        git_internal::internal::index::Index::load(&index_path).expect("load replaced index");
+    assert!(
+        updated_index.tracked("newfile.txt", 0),
+        "final index must already be replaced when epoch-file write fails"
+    );
+
+    // AC5: epoch file retains pre-failure bytes.
+    let epoch_after = fs::read(&epoch_file).expect("read epoch file after failure");
+    assert_eq!(
+        epoch_before, epoch_after,
+        "epoch file must retain pre-failure bytes after epoch-file failure"
+    );
+
+    // AC6: index_tx validity check reports invalid.
+    assert!(
+        !libra::utils::index_tx::is_valid(&index_path).expect("is_valid lock"),
+        "index_tx validity must report false when epoch file was not updated"
+    );
+}
+
+#[test]
+fn add_issue1041_oversize_journal_ignored() {
+    let repo = setup_issue1041_conflict_repo(true);
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], p),
+        "initial add conflict.txt",
+    );
+
+    let index_path = p.join(".libra/index");
+    let journal_file = libra::utils::index_tx::journal_path(&index_path);
+
+    // Write > 16 MiB (16_777_216 + 1 bytes) to `.resolve-undo`.
+    let oversized = vec![b' '; (libra::utils::index_tx::MAX_JOURNAL_BYTES as usize) + 1];
+    fs::write(&journal_file, &oversized).expect("write oversized journal");
+
+    let loaded = libra::utils::index_tx::load_valid_journal(&index_path)
+        .expect("load_valid_journal succeeds");
+    assert!(
+        loaded.is_none(),
+        "journal exceeding 16777216 bytes must be treated as no records"
+    );
+
+    // Subsequent `add` still succeeds cleanly and replaces the oversized journal.
+    fs::write(p.join("ok.txt"), "ok\n").expect("write ok.txt");
+    assert_cli_success(&run_libra_command(&["add", "ok.txt"], p), "add ok.txt");
+    assert!(
+        fs::metadata(&journal_file).expect("journal metadata").len()
+            <= libra::utils::index_tx::MAX_JOURNAL_BYTES
+    );
+}
+
+#[test]
+fn add_issue1041_unborn_head_zero_oid() {
+    let repo = setup_issue1041_conflict_repo(false);
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], p),
+        "add conflict.txt on unborn HEAD",
+    );
+
+    let index_path = p.join(".libra/index");
+    let journal = libra::utils::index_tx::load_valid_journal(&index_path)
+        .expect("load_valid_journal")
+        .expect("journal must be valid after add");
+    let record = journal
+        .records
+        .get("conflict.txt")
+        .expect("resolve-undo record for conflict.txt must exist");
+    assert_eq!(
+        record.head,
+        "0".repeat(40),
+        "unborn HEAD must record all-zero OID matching repo hash width"
+    );
+    assert!(record.stage1.is_some());
+    assert!(record.stage2.is_some());
+    assert!(record.stage3.is_some());
+}

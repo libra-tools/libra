@@ -1320,6 +1320,10 @@ impl SshClient {
 
         use super::ssh_github_port443 as repair;
 
+        if self.ext_spec.is_some() {
+            return false;
+        }
+
         let Some(interaction) = &self.host_key_confirmation else {
             return false;
         };
@@ -5332,5 +5336,229 @@ identityfile ~/.ssh/id_ed25519
             );
             assert_eq!(fixture.prompt_text(), "", "{spec}: nothing may be asked");
         }
+    }
+
+    #[cfg(unix)]
+    fn escape_ext_template_arg(path: &std::path::Path) -> String {
+        path.to_str()
+            .expect("utf-8 test path")
+            .replace('%', "%%")
+            .replace(' ', "% ")
+    }
+
+    #[cfg(unix)]
+    fn write_ext_test_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write ext test script");
+        let mut perms = std::fs::metadata(&path)
+            .expect("stat ext test script")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod ext test script");
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_argv_keeps_semicolon_literal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("argv.txt");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "record_argv.sh",
+            &format!(
+                "for arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done",
+                out_file.display()
+            ),
+        );
+        let spec = format!("ext::{} foo;bar %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::UploadPack)
+            .await
+            .expect("spawn ext service");
+        let output = child
+            .child
+            .wait_with_output()
+            .await
+            .expect("wait ext child");
+        assert!(output.status.success(), "script should exit 0");
+
+        let recorded = std::fs::read_to_string(&out_file).expect("read recorded argv");
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines, vec!["foo;bar", "upload-pack"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_no_shell_side_effect() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pwned = tmp.path().join("pwned");
+        let script = write_ext_test_script(tmp.path(), "noop.sh", "exit 0");
+        let spec = format!(
+            "ext::{} ;touch {}",
+            escape_ext_template_arg(&script),
+            escape_ext_template_arg(&pwned)
+        );
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::UploadPack)
+            .await
+            .expect("spawn ext service");
+        let output = child
+            .child
+            .wait_with_output()
+            .await
+            .expect("wait ext child");
+        assert!(output.status.success(), "script should exit 0");
+        assert!(
+            !pwned.exists(),
+            "shell metacharacters in ext:: template must not execute side effects"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_service_env_upload_pack() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("env.txt");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "record_env.sh",
+            &format!(
+                "printf '%s' \"$GIT_EXT_SERVICE\" > '{}'",
+                out_file.display()
+            ),
+        );
+        let spec = format!("ext::{} %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::UploadPack)
+            .await
+            .expect("spawn upload-pack");
+        let output = child.child.wait_with_output().await.expect("wait child");
+        assert!(output.status.success());
+        let recorded = std::fs::read_to_string(&out_file).expect("read env file");
+        assert_eq!(recorded, "git-upload-pack");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_service_env_no_prefix_upload_pack() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("env.txt");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "record_env.sh",
+            &format!(
+                "printf '%s' \"$GIT_EXT_SERVICE_NOPREFIX\" > '{}'",
+                out_file.display()
+            ),
+        );
+        let spec = format!("ext::{} %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::UploadPack)
+            .await
+            .expect("spawn upload-pack");
+        let output = child.child.wait_with_output().await.expect("wait child");
+        assert!(output.status.success());
+        let recorded = std::fs::read_to_string(&out_file).expect("read env file");
+        assert_eq!(recorded, "upload-pack");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_service_env_receive_pack() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("env.txt");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "record_env.sh",
+            &format!(
+                "printf '%s' \"$GIT_EXT_SERVICE\" > '{}'",
+                out_file.display()
+            ),
+        );
+        let spec = format!("ext::{} %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::ReceivePack)
+            .await
+            .expect("spawn receive-pack");
+        let output = child.child.wait_with_output().await.expect("wait child");
+        assert!(output.status.success());
+        let recorded = std::fs::read_to_string(&out_file).expect("read env file");
+        assert_eq!(recorded, "git-receive-pack");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_service_env_no_prefix_receive_pack() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("env.txt");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "record_env.sh",
+            &format!(
+                "printf '%s' \"$GIT_EXT_SERVICE_NOPREFIX\" > '{}'",
+                out_file.display()
+            ),
+        );
+        let spec = format!("ext::{} %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::ReceivePack)
+            .await
+            .expect("spawn receive-pack");
+        let output = child.child.wait_with_output().await.expect("wait child");
+        assert!(output.status.success());
+        let recorded = std::fs::read_to_string(&out_file).expect("read env file");
+        assert_eq!(recorded, "receive-pack");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_invalid_template_no_spawn() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sentinel = tmp.path().join("spawned");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "mark_spawned.sh",
+            &format!("touch '{}'", sentinel.display()),
+        );
+        let spec = format!("ext::{} %z", escape_ext_template_arg(&script));
+        let err = SshClient::from_ext_spec(&spec)
+            .err()
+            .expect("invalid ext:: template must fail before spawning");
+        assert!(
+            err.contains("unknown ext:: placeholder"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "invalid ext:: template must never spawn the child process"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_nonzero_child_exit_is_128() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script = write_ext_test_script(tmp.path(), "fail_one.sh", "exit 1");
+        let spec = format!("ext::{} %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let source = client
+            .discovery_reference(ServiceType::UploadPack)
+            .await
+            .expect_err("child exiting 1 must fail discovery");
+        let cli_error =
+            crate::utils::error::CliError::from(crate::command::fetch::FetchError::Discovery {
+                remote: "origin".to_string(),
+                source,
+            });
+        assert_eq!(cli_error.exit_code(), 128);
     }
 }

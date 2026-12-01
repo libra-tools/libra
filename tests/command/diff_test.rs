@@ -4417,3 +4417,350 @@ fn patch_with_raw_stat_and_cumulative_no_patch() {
         "AC8 --no-patch --patch-with-stat mismatch vs git"
     );
 }
+
+// ---------------------------------------------------------------------------
+// plan-20261117-diff DIFF-07: -U0 exact hunk headers & `\ No newline at end of file` (#808)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn u0_hunk_headers_and_no_newline_marker() {
+    let libra_repo = tempdir().expect("libra repo");
+    let git_repo = tempdir().expect("git repo");
+    let iso = tempdir().expect("isolated config dir");
+    let global_db = iso.path().join("global.db");
+    let system_db = iso.path().join("system.db");
+    let xdg_dir = iso.path().join("xdg");
+    let git_global_cfg = iso.path().join("git-global.cfg");
+    fs::create_dir_all(&xdg_dir).expect("create xdg");
+
+    let home_str = iso.path().to_str().expect("utf8 home");
+    let xdg_str = xdg_dir.to_str().expect("utf8 xdg");
+    let global_db_str = global_db.to_str().expect("utf8 global db");
+    let system_db_str = system_db.to_str().expect("utf8 system db");
+    let git_global_str = git_global_cfg.to_str().expect("utf8 git global");
+
+    let run_libra = |args: &[&str]| {
+        run_libra_command_with_env(
+            args,
+            libra_repo.path(),
+            &[
+                ("HOME", home_str),
+                ("XDG_CONFIG_HOME", xdg_str),
+                ("LIBRA_CONFIG_GLOBAL_DB", global_db_str),
+                ("LIBRA_CONFIG_SYSTEM_DB", system_db_str),
+            ],
+        )
+    };
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", home_str)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", git_global_str)
+            .output()
+            .expect("run git")
+    };
+
+    assert_cli_success(&run_libra(&["init", "--vault", "false"]), "libra init");
+    assert_cli_success(&run_libra(&["config", "user.name", "Tester"]), "libra name");
+    assert_cli_success(
+        &run_libra(&["config", "user.email", "tester@example.com"]),
+        "libra email",
+    );
+
+    assert!(run_git(git_repo.path(), &["init", "-q"]).status.success());
+    assert!(
+        run_git(git_repo.path(), &["config", "user.name", "Tester"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(
+            git_repo.path(),
+            &["config", "user.email", "tester@example.com"]
+        )
+        .status
+        .success()
+    );
+
+    // Fixture F07 committed state.
+    let old_a = "1\n2\n3\n4\n5\n";
+    let old_n = "x\ny";
+    fs::write(libra_repo.path().join("a.txt"), old_a).expect("write libra a.txt");
+    fs::write(libra_repo.path().join("n.txt"), old_n).expect("write libra n.txt");
+    assert_cli_success(&run_libra(&["add", "a.txt", "n.txt"]), "libra add");
+    assert_cli_success(
+        &run_libra(&["commit", "-m", "base", "--no-verify"]),
+        "libra commit",
+    );
+
+    fs::write(git_repo.path().join("a.txt"), old_a).expect("write git a.txt");
+    fs::write(git_repo.path().join("n.txt"), old_n).expect("write git n.txt");
+    assert!(
+        run_git(git_repo.path(), &["add", "a.txt", "n.txt"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(git_repo.path(), &["commit", "-q", "-m", "base"])
+            .status
+            .success()
+    );
+
+    // Fixture F07 working-tree edits.
+    let new_a = "1\ntwo\n3\n5\n";
+    let new_n = "x\nz";
+    fs::write(libra_repo.path().join("a.txt"), new_a).expect("edit libra a.txt");
+    fs::write(libra_repo.path().join("n.txt"), new_n).expect("edit libra n.txt");
+    fs::write(git_repo.path().join("a.txt"), new_a).expect("edit git a.txt");
+    fs::write(git_repo.path().join("n.txt"), new_n).expect("edit git n.txt");
+
+    // AC1: `libra diff -U0 -- a.txt` matches Git verbatim with empty stderr.
+    let l_a = run_libra(&["diff", "-U0", "--", "a.txt"]);
+    assert_cli_success(&l_a, "AC1 libra diff -U0 -- a.txt");
+    assert!(
+        l_a.stderr.is_empty(),
+        "AC1 unexpected stderr: {}",
+        String::from_utf8_lossy(&l_a.stderr)
+    );
+    let g_a = run_git(git_repo.path(), &["diff", "-U0", "--", "a.txt"]);
+    assert!(g_a.status.success());
+    let l_a_stdout = String::from_utf8_lossy(&l_a.stdout);
+    let g_a_stdout = String::from_utf8_lossy(&g_a.stdout);
+    assert_eq!(l_a_stdout, g_a_stdout, "AC1 diff -U0 -- a.txt mismatch");
+
+    // AC2: `libra diff -U0 -- n.txt` preserves `\ No newline at end of file` and matches Git verbatim.
+    let l_n = run_libra(&["diff", "-U0", "--", "n.txt"]);
+    assert_cli_success(&l_n, "AC2 libra diff -U0 -- n.txt");
+    assert!(
+        l_n.stderr.is_empty(),
+        "AC2 unexpected stderr: {}",
+        String::from_utf8_lossy(&l_n.stderr)
+    );
+    let g_n = run_git(git_repo.path(), &["diff", "-U0", "--", "n.txt"]);
+    assert!(g_n.status.success());
+    let l_n_stdout = String::from_utf8_lossy(&l_n.stdout);
+    let g_n_stdout = String::from_utf8_lossy(&g_n.stdout);
+    assert!(
+        l_n_stdout.contains("\\ No newline at end of file"),
+        "AC2 missing no-newline marker:\n{l_n_stdout}"
+    );
+    assert_eq!(l_n_stdout, g_n_stdout, "AC2 diff -U0 -- n.txt mismatch");
+
+    // AC3: unrestricted `libra diff -U0` patch is accepted by `git apply --unidiff-zero --check`.
+    let l_all = run_libra(&["diff", "-U0"]);
+    assert_cli_success(&l_all, "AC3 libra diff -U0");
+    assert!(
+        l_all.stderr.is_empty(),
+        "AC3 unexpected stderr: {}",
+        String::from_utf8_lossy(&l_all.stderr)
+    );
+    let apply_dir = tempdir().expect("apply tempdir");
+    fs::write(apply_dir.path().join("a.txt"), old_a).expect("write old a.txt");
+    fs::write(apply_dir.path().join("n.txt"), old_n).expect("write old n.txt");
+    let patch_path = iso.path().join("u0.patch");
+    fs::write(&patch_path, &l_all.stdout).expect("write patch");
+    let apply_out = run_git(
+        apply_dir.path(),
+        &[
+            "apply",
+            "--unidiff-zero",
+            "--check",
+            patch_path.to_str().expect("utf8 patch path"),
+        ],
+    );
+    assert!(
+        apply_out.status.success(),
+        "AC3 git apply --unidiff-zero --check failed:\nstdout: {}\nstderr: {}\npatch:\n{}",
+        String::from_utf8_lossy(&apply_out.stdout),
+        String::from_utf8_lossy(&apply_out.stderr),
+        String::from_utf8_lossy(&l_all.stdout)
+    );
+
+    // AC4: `libra diff -U0 --json -- a.txt` hunk header tuples match Git's `@@` headers.
+    let parse_span = |span: &str| -> (u64, u64) {
+        match span.split_once(',') {
+            Some((s, c)) => (s.parse().expect("start"), c.parse().expect("count")),
+            None => (span.parse().expect("start"), 1),
+        }
+    };
+    let expected_hunks: Vec<(u64, u64, u64, u64)> = g_a_stdout
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("@@ ")?;
+            let (spans, _) = rest.split_once(" @@")?;
+            let mut parts = spans.split_whitespace();
+            let (os, ol) = parse_span(parts.next()?.strip_prefix('-')?);
+            let (ns, nl) = parse_span(parts.next()?.strip_prefix('+')?);
+            Some((os, ol, ns, nl))
+        })
+        .collect();
+    assert!(!expected_hunks.is_empty(), "AC4 expected non-empty hunks");
+
+    let l_json = run_libra(&["diff", "-U0", "--json", "--", "a.txt"]);
+    assert_cli_success(&l_json, "AC4 libra diff -U0 --json -- a.txt");
+    assert!(
+        l_json.stderr.is_empty(),
+        "AC4 unexpected stderr: {}",
+        String::from_utf8_lossy(&l_json.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&l_json.stdout).expect("AC4 valid json");
+    type HunkRange = (u64, u64, u64, u64);
+    let projected: Vec<(String, Vec<HunkRange>)> = parsed["data"]["files"]
+        .as_array()
+        .expect("data.files array")
+        .iter()
+        .map(|file| {
+            let path = file["path"].as_str().expect("file.path").to_string();
+            let hunks = file["hunks"]
+                .as_array()
+                .expect("file.hunks array")
+                .iter()
+                .map(|h| {
+                    (
+                        h["old_start"].as_u64().expect("old_start"),
+                        h["old_lines"].as_u64().expect("old_lines"),
+                        h["new_start"].as_u64().expect("new_start"),
+                        h["new_lines"].as_u64().expect("new_lines"),
+                    )
+                })
+                .collect();
+            (path, hunks)
+        })
+        .collect();
+    assert_eq!(
+        projected,
+        vec![("a.txt".to_string(), expected_hunks)],
+        "AC4 JSON hunk projection mismatch"
+    );
+}
+
+#[test]
+fn u0_matches_git_on_t4024_samples() {
+    let libra_repo = tempdir().expect("libra repo");
+    let git_repo = tempdir().expect("git repo");
+    let iso = tempdir().expect("isolated config dir");
+    let global_db = iso.path().join("global.db");
+    let system_db = iso.path().join("system.db");
+    let xdg_dir = iso.path().join("xdg");
+    let git_global_cfg = iso.path().join("git-global.cfg");
+    fs::create_dir_all(&xdg_dir).expect("create xdg");
+
+    let home_str = iso.path().to_str().expect("utf8 home");
+    let xdg_str = xdg_dir.to_str().expect("utf8 xdg");
+    let global_db_str = global_db.to_str().expect("utf8 global db");
+    let system_db_str = system_db.to_str().expect("utf8 system db");
+    let git_global_str = git_global_cfg.to_str().expect("utf8 git global");
+
+    let run_libra = |args: &[&str]| {
+        run_libra_command_with_env(
+            args,
+            libra_repo.path(),
+            &[
+                ("HOME", home_str),
+                ("XDG_CONFIG_HOME", xdg_str),
+                ("LIBRA_CONFIG_GLOBAL_DB", global_db_str),
+                ("LIBRA_CONFIG_SYSTEM_DB", system_db_str),
+            ],
+        )
+    };
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(git_repo.path())
+            .env("HOME", home_str)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", git_global_str)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    assert_cli_success(&run_libra(&["init", "--vault", "false"]), "libra init");
+    assert_cli_success(&run_libra(&["config", "user.name", "Tester"]), "libra name");
+    assert_cli_success(
+        &run_libra(&["config", "user.email", "tester@example.com"]),
+        "libra email",
+    );
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.name", "Tester"]);
+    run_git(&["config", "user.email", "tester@example.com"]);
+
+    let samples = [1023usize, 1024, 1025, 2047, 4095];
+
+    // Upstream t4024-diff-optimize-common.sh setup: for each n in sample,
+    // create file-a<n>, file-b<n>, file-c<n>, file-d<n> covering common prefix
+    // and common suffix with and without trailing newlines.
+    for &n in &samples {
+        let z = "z".repeat(n);
+        let initial_files = [
+            (format!("file-a{n}"), format!("{z}\na\n")),
+            (format!("file-b{n}"), format!("{z}\na")),
+            (format!("file-c{n}"), format!("a\n{z}\n")),
+            (format!("file-d{n}"), format!("a\n{z}")),
+        ];
+        for (name, body) in initial_files {
+            fs::write(libra_repo.path().join(&name), &body).expect("write libra initial");
+            fs::write(git_repo.path().join(&name), &body).expect("write git initial");
+        }
+    }
+    assert_cli_success(&run_libra(&["add", "."]), "libra add all");
+    assert_cli_success(
+        &run_libra(&["commit", "-m", "initial", "--no-verify"]),
+        "libra commit initial",
+    );
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    for &n in &samples {
+        let z = "z".repeat(n);
+        let edited_files = [
+            (format!("file-a{n}"), format!("{z}\nb\n")),
+            (format!("file-b{n}"), format!("{z}\nb")),
+            (format!("file-c{n}"), format!("b\n{z}\n")),
+            (format!("file-d{n}"), format!("b\n{z}")),
+        ];
+        for (name, body) in edited_files {
+            fs::write(libra_repo.path().join(&name), &body).expect("write libra edited");
+            fs::write(git_repo.path().join(&name), &body).expect("write git edited");
+        }
+    }
+
+    let mut libra_concat = String::new();
+    let mut git_concat = String::new();
+    for &n in &samples {
+        let pattern = format!("file-?{n}");
+        let l_out = run_libra(&["diff", "-U0", &pattern]);
+        assert_cli_success(&l_out, &format!("libra diff -U0 {pattern}"));
+        assert!(
+            l_out.stderr.is_empty(),
+            "libra diff -U0 {pattern} unexpected stderr: {}",
+            String::from_utf8_lossy(&l_out.stderr)
+        );
+        libra_concat.push_str(&String::from_utf8_lossy(&l_out.stdout));
+
+        let g_out = run_git(&["diff", "-U0", &pattern]);
+        assert!(
+            g_out.stderr.is_empty(),
+            "git diff -U0 {pattern} unexpected stderr: {}",
+            String::from_utf8_lossy(&g_out.stderr)
+        );
+        git_concat.push_str(&String::from_utf8_lossy(&g_out.stdout));
+    }
+
+    assert!(
+        !libra_concat.is_empty(),
+        "AC5 concatenated output must not be empty"
+    );
+    assert_eq!(
+        libra_concat, git_concat,
+        "AC5 t4024 sample -U0 output mismatch vs Git"
+    );
+}

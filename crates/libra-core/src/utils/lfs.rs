@@ -45,6 +45,11 @@ where
     attributes::is_lfs_tracked(path.as_ref())
 }
 
+/// Resolve `filter=lfs` beneath an already-pinned worktree `root` descriptor.
+pub fn is_lfs_tracked_beneath(root_path: &Path, root: &File, relative: &Path) -> io::Result<bool> {
+    attributes::is_lfs_tracked_beneath(root_path, root, relative)
+}
+
 const LFS_VERSION: &str = "https://git-lfs.github.com/spec/v1";
 /// This is the original & default transfer adapter. All Git LFS clients and servers SHOULD support it.
 pub const LFS_TRANSFER_API: &str = "basic";
@@ -160,6 +165,26 @@ pub fn generate_pointer_from_reader<R: Read>(
     let oid = hex::encode(hash.finish().as_ref());
     let pointer = format_pointer_string(&oid, total);
     Ok((pointer, oid, total))
+}
+
+/// Compute an LFS pointer directly from an already-opened regular file handle
+/// without reopening by pathname, using the exact number of bytes hashed.
+pub fn generate_pointer_from_file(file: &mut File) -> io::Result<(String, String)> {
+    let mut hash = Context::new(&SHA256);
+    let mut reader = BufReader::new(file);
+    let mut buffer = [0u8; 65536];
+    let mut size: u64 = 0;
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        size = size.saturating_add(n as u64);
+        hash.update(&buffer[..n]);
+    }
+    let oid = hex::encode(hash.finish().as_ref());
+    let pointer = format_pointer_string(&oid, size);
+    Ok((pointer, oid))
 }
 
 pub fn format_pointer_string(oid: &str, size: u64) -> String {

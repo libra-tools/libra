@@ -1349,6 +1349,10 @@ fn render_output(
         return Ok(());
     }
 
+    if let Some(format) = &args.format {
+        validate_contents_lines_atoms(format)?;
+    }
+
     let quote = resolve_quote_style(args);
     // `%(raw)` is binary-unsafe under the quoting modes, so Git rejects it with
     // `--python`/`--shell`/`--tcl` (but allows `--perl`); match that.
@@ -1430,6 +1434,7 @@ pub(crate) async fn render_ref_format_lines(
     format: &str,
     color_enabled: bool,
 ) -> CliResult<Vec<String>> {
+    validate_contents_lines_atoms(format)?;
     let mut entries: Vec<RefEntry> = refs
         .iter()
         .map(|(refname, objectname)| {
@@ -1582,7 +1587,8 @@ fn render_format(
         "%(creatordate",
     ];
     let needs_fields = COMMIT_FIELD_ATOMS.iter().any(|a| format.contains(a))
-        || DATE_ATOM_PREFIXES.iter().any(|p| format.contains(p));
+        || DATE_ATOM_PREFIXES.iter().any(|p| format.contains(p))
+        || format.contains("%(contents:lines=");
     let fields = if needs_fields {
         commit_fields_for(entry)
     } else {
@@ -1801,6 +1807,14 @@ fn render_fragment(
                 &entry.objectname.chars().take(n).collect::<String>(),
                 quote,
             );
+        } else if let Some(raw) = token.strip_prefix("contents:lines=") {
+            let nlines = parse_contents_lines_arg(raw)?;
+            let contents = atoms
+                .iter()
+                .find_map(|(name, value)| (*name == "contents").then_some(*value))
+                .unwrap_or("");
+            let value = format_contents_lines(contents, nlines);
+            push_field(&mut out, &value, quote);
         } else if let Some(value) = date_atom_value(token, date_ctx) {
             push_field(&mut out, &value, quote);
         } else if token == "describe" || token.starts_with("describe:") {
@@ -2016,6 +2030,76 @@ fn stray_end_error() -> CliError {
 fn unsupported_atom_error() -> CliError {
     CliError::command_usage("unsupported for-each-ref format atom")
         .with_stable_code(StableErrorCode::CliInvalidArguments)
+}
+
+fn contents_lines_invalid_error(raw: &str) -> CliError {
+    CliError::fatal(format!("positive value expected contents:lines={raw}"))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128)
+}
+
+/// Parse the `<N>` argument of `%(contents:lines=<N>)` following Git's
+/// `strtoul_ui` semantics: skip leading ASCII whitespace, reject `-`, accept an
+/// optional single `+`, require one or more ASCII digits with no trailing
+/// characters (including trailing whitespace), and fit in `u32`.
+fn parse_contents_lines_arg(raw: &str) -> CliResult<u32> {
+    let trimmed_start = raw.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    if trimmed_start.starts_with('-') {
+        return Err(contents_lines_invalid_error(raw));
+    }
+    let digits = trimmed_start.strip_prefix('+').unwrap_or(trimmed_start);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(contents_lines_invalid_error(raw));
+    }
+    digits
+        .parse::<u32>()
+        .map_err(|_| contents_lines_invalid_error(raw))
+}
+
+/// Pre-validate every `%(contents:lines=...)` atom in `format` before any ref
+/// output is emitted (including when zero refs match or inside unselected
+/// conditional branches).
+fn validate_contents_lines_atoms(format: &str) -> CliResult<()> {
+    let mut rest = format;
+    while let Some(pos) = rest.find("%(") {
+        let after = &rest[pos + 2..];
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        let token = &after[..close];
+        if let Some(raw) = token.strip_prefix("contents:lines=") {
+            parse_contents_lines_arg(raw)?;
+        }
+        rest = &after[close + 1..];
+    }
+    Ok(())
+}
+
+/// Format the first `nlines` lines of a commit or annotated-tag message,
+/// matching Git's `%(contents:lines=N)` (`append_lines` in `ref-filter.c`):
+/// - `nlines` is cast to `i32` (Git's `unsigned int` -> `int` boundary), so
+///   `0` and values `>= 2^31` (such as `u32::MAX`) emit `""`.
+/// - Leading and trailing `\n` characters are stripped from the message.
+/// - Up to `limit` lines are emitted, with continuation lines indented by four
+///   spaces (`"    "`), and no trailing newline.
+fn format_contents_lines(contents: &str, nlines: u32) -> String {
+    let limit = nlines as i32;
+    if limit <= 0 {
+        return String::new();
+    }
+    let body = contents.trim_start_matches('\n').trim_end_matches('\n');
+    if body.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (idx, line) in body.split('\n').take(limit as usize).enumerate() {
+        if idx > 0 {
+            out.push('\n');
+            out.push_str("    ");
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// Commit-field atom values for one ref. `author_*`/`committer_*` are populated
@@ -2483,5 +2567,59 @@ mod color_spec_tests {
         // At most two colors (fg, bg); a third is a spec error.
         assert!(color_spec_to_ansi("red green blue").is_err());
         assert_eq!(color_spec_to_ansi("red green").unwrap(), "\x1b[31;42m");
+    }
+}
+
+#[cfg(test)]
+mod contents_lines_tests {
+    use super::{format_contents_lines, parse_contents_lines_arg, validate_contents_lines_atoms};
+
+    #[test]
+    fn parse_contents_lines_accepts_strtoul_ui_valid_values() {
+        assert_eq!(parse_contents_lines_arg("0").unwrap(), 0);
+        assert_eq!(parse_contents_lines_arg("1").unwrap(), 1);
+        assert_eq!(parse_contents_lines_arg("+1").unwrap(), 1);
+        assert_eq!(parse_contents_lines_arg(" 1").unwrap(), 1);
+        assert_eq!(parse_contents_lines_arg(" +42").unwrap(), 42);
+        assert_eq!(parse_contents_lines_arg("99999").unwrap(), 99999);
+        assert_eq!(parse_contents_lines_arg("4294967295").unwrap(), u32::MAX);
+    }
+
+    #[test]
+    fn parse_contents_lines_rejects_invalid_values() {
+        for bad in ["", "   ", "-1", " -1", "abc", "4294967296", "1 ", "++1"] {
+            let err = parse_contents_lines_arg(bad).unwrap_err();
+            assert_eq!(err.exit_code(), 128, "input={bad:?}");
+            assert_eq!(
+                err.message(),
+                format!("positive value expected contents:lines={bad}"),
+                "input={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_contents_lines_matches_git_contract() {
+        let msg = "line1\nline2\n\nline4\n";
+        assert_eq!(format_contents_lines(msg, 0), "");
+        assert_eq!(format_contents_lines(msg, 1), "line1");
+        assert_eq!(format_contents_lines(msg, 2), "line1\n    line2");
+        assert_eq!(format_contents_lines(msg, 3), "line1\n    line2\n    ");
+        assert_eq!(
+            format_contents_lines(msg, 99999),
+            "line1\n    line2\n    \n    line4"
+        );
+        assert_eq!(format_contents_lines(msg, u32::MAX), "");
+        assert_eq!(format_contents_lines("", 1), "");
+        assert_eq!(format_contents_lines("\n\n", 1), "");
+    }
+
+    #[test]
+    fn validate_contents_lines_prechecks_all_atoms() {
+        assert!(validate_contents_lines_atoms("%(refname) %(contents:lines=1)").is_ok());
+        assert!(
+            validate_contents_lines_atoms("%(if)%(then)ok%(else)%(contents:lines=-1)%(end)")
+                .is_err()
+        );
     }
 }

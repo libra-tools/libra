@@ -3037,6 +3037,7 @@ mod tests {
             },
         };
 
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let dir = tempfile::tempdir().expect("tempdir");
         let _cwd = ChangeDirGuard::new(dir.path());
         let repo_id = "11111111-2222-4333-8444-555555555555";
@@ -3319,6 +3320,7 @@ mod tests {
             },
         };
 
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let dir = tempfile::tempdir().expect("tempdir");
         let _cwd = ChangeDirGuard::new(dir.path());
         let repo_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";

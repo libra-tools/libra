@@ -3181,3 +3181,139 @@ fn restore_issue1041_worktree_does_not_touch_index() {
         "worktree-only restore must preserve intent-to-add bit on empty"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1041 I1041-03: conflict marker newline handling
+// ---------------------------------------------------------------------------
+
+fn setup_issue1041_marker_repo(
+    base: Option<&str>,
+    ours: Option<&str>,
+    theirs: Option<&str>,
+) -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "--vault", "false"], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tester"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], p),
+        "user.email",
+    );
+
+    let hash_blob = |content: &str| -> git_internal::hash::ObjectHash {
+        let out = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], p, content);
+        assert_cli_success(&out, "hash-object -w");
+        let hex = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        hex.parse().expect("parse blob hash")
+    };
+
+    let mut index = git_internal::internal::index::Index::new();
+    for (stage, payload) in [(1u8, base), (2u8, ours), (3u8, theirs)] {
+        if let Some(text) = payload {
+            let oid = hash_blob(text);
+            let mut entry = git_internal::internal::index::IndexEntry::new_from_blob(
+                "conflict.txt".to_string(),
+                oid,
+                u32::try_from(text.len()).expect("len fits u32"),
+            );
+            entry.flags.stage = stage;
+            index.add(entry);
+        }
+    }
+    index.save(p.join(".libra/index")).expect("save index");
+    std::fs::write(p.join("conflict.txt"), "placeholder\n").expect("write placeholder");
+    repo
+}
+
+#[test]
+fn restore_issue1041_markers_no_extra_blank() {
+    let repo = setup_issue1041_marker_repo(Some("base\n"), Some("ours\n"), Some("theirs\n"));
+    let out = run_libra_command(&["restore", "--merge", "conflict.txt"], repo.path());
+    assert_cli_success(&out, "restore --merge");
+    let content = std::fs::read_to_string(repo.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content, "<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\n",
+        "trailing newlines must not produce an extra blank line"
+    );
+}
+
+#[test]
+fn restore_issue1041_markers_missing_final_newline() {
+    // Non-empty bodies without trailing newline get one separator newline before markers.
+    let repo = setup_issue1041_marker_repo(None, Some("ours_no_nl"), Some("theirs_no_nl"));
+    let out = run_libra_command(&["restore", "--merge", "conflict.txt"], repo.path());
+    assert_cli_success(&out, "restore --merge without trailing newline");
+    let content = std::fs::read_to_string(repo.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content, "<<<<<<< ours\nours_no_nl\n=======\ntheirs_no_nl\n>>>>>>> theirs\n",
+        "non-empty body without trailing newline must still terminate before markers"
+    );
+
+    // Empty bodies must not emit an extra blank line.
+    let empty_repo = setup_issue1041_marker_repo(None, Some(""), Some(""));
+    let empty_out = run_libra_command(&["restore", "--merge", "conflict.txt"], empty_repo.path());
+    assert_cli_success(&empty_out, "restore --merge with empty bodies");
+    let empty_content =
+        std::fs::read_to_string(empty_repo.path().join("conflict.txt")).expect("read empty file");
+    assert_eq!(
+        empty_content, "<<<<<<< ours\n=======\n>>>>>>> theirs\n",
+        "empty conflict body must not emit an extra blank line"
+    );
+}
+
+#[test]
+fn restore_issue1041_markers_deleted_side() {
+    let ours_deleted = setup_issue1041_marker_repo(Some("base\n"), None, Some("theirs\n"));
+    let out = run_libra_command(&["restore", "--merge", "conflict.txt"], ours_deleted.path());
+    assert_cli_success(&out, "restore --merge ours deleted");
+    let content =
+        std::fs::read_to_string(ours_deleted.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content, "<<<<<<< ours (deleted)\n=======\ntheirs\n>>>>>>> theirs\n",
+        "deleted ours side must keep (deleted) without an extra blank line"
+    );
+
+    let theirs_deleted = setup_issue1041_marker_repo(Some("base\n"), Some("ours\n"), None);
+    let out2 = run_libra_command(
+        &["restore", "--merge", "conflict.txt"],
+        theirs_deleted.path(),
+    );
+    assert_cli_success(&out2, "restore --merge theirs deleted");
+    let content2 =
+        std::fs::read_to_string(theirs_deleted.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content2, "<<<<<<< ours\nours\n=======\n>>>>>>> theirs (deleted)\n",
+        "deleted theirs side must keep (deleted) without an extra blank line"
+    );
+}
+
+#[test]
+fn restore_issue1041_markers_diff3() {
+    let repo = setup_issue1041_marker_repo(Some("base\n"), Some("ours\n"), Some("theirs\n"));
+    let out = run_libra_command(
+        &["restore", "--conflict=diff3", "conflict.txt"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "restore --conflict=diff3");
+    let content = std::fs::read_to_string(repo.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content, "<<<<<<< ours\nours\n||||||| base\nbase\n=======\ntheirs\n>>>>>>> theirs\n",
+        "diff3 base block must use the same trailing-newline rule without extra blank lines"
+    );
+
+    let empty_base = setup_issue1041_marker_repo(Some(""), Some("ours"), Some("theirs"));
+    let out2 = run_libra_command(
+        &["restore", "--conflict=diff3", "conflict.txt"],
+        empty_base.path(),
+    );
+    assert_cli_success(&out2, "restore --conflict=diff3 empty base");
+    let content2 =
+        std::fs::read_to_string(empty_base.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content2, "<<<<<<< ours\nours\n||||||| base\n=======\ntheirs\n>>>>>>> theirs\n",
+        "diff3 empty base must not emit an extra blank line"
+    );
+}

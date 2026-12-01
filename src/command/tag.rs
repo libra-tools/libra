@@ -130,9 +130,19 @@ pub struct TagArgs {
     #[clap(long = "no-merged", value_name = "commit")]
     pub no_merged: Option<String>,
 
-    /// Sort tags by key. Supported: refname, -refname, creatordate, -creatordate.
-    #[clap(long, value_name = "key")]
-    pub sort: Option<String>,
+    /// Sort tags by key (may be repeated; last key is primary). Supported:
+    /// refname, -refname, creatordate, -creatordate, objecttype, -objecttype.
+    #[clap(
+        long,
+        value_name = "key",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true
+    )]
+    pub sort: Vec<String>,
+
+    /// Clear all previously specified `--sort` keys and any configured `tag.sort`.
+    #[clap(long = "no-sort", overrides_with = "no_sort")]
+    pub no_sort: bool,
 
     /// Display the tag list in columns. Accepts a comma/space-separated list of
     /// options: enablement `always` / `auto` (only when stdout is a terminal) /
@@ -171,6 +181,13 @@ pub struct TagArgs {
     #[clap(short = 'v', long = "verify", group = "action")]
     pub verify: bool,
 }
+
+/// Sentinel value injected into `--sort` by [`rewrite_tag_n_lines_args`]
+/// whenever `--no-sort` appears on the command line so that `--sort` and
+/// `--no-sort` preserve their exact relative order (ADR-TG-06 / TG-09).
+/// Uses ASCII unit separator (non-NUL) so storage backends that forbid NUL
+/// bytes in operation metadata never reject it.
+const NO_SORT_SENTINEL: &str = "\x1f";
 
 /// Rewrite Git's attached `-n<num>` shorthand (e.g. `-n0`, `-n2`, or stacked
 /// `-ln2`) into `-n=<num>` for the `tag` subcommand before clap parses it.
@@ -242,6 +259,13 @@ fn rewrite_tag_n_lines_tokens(tokens: &[std::ffi::OsString], out: &mut Vec<std::
         };
 
         if text.starts_with("--") {
+            if text == "--no-sort" {
+                out.push(token.clone());
+                out.push(std::ffi::OsString::from(format!(
+                    "--sort={NO_SORT_SENTINEL}"
+                )));
+                continue;
+            }
             if !text.contains('=')
                 && matches!(
                     text,
@@ -365,6 +389,8 @@ pub struct TagListEntry {
     pub name: String,
     pub hash: String,
     pub tag_type: String,
+    #[serde(skip_serializing)]
+    pub object_type: &'static str,
     pub message: Option<String>,
     #[serde(skip_serializing)]
     pub display_message: Option<String>,
@@ -433,8 +459,11 @@ pub(crate) fn validate_cli_args(args: &TagArgs) -> CliResult<()> {
     validate_list_only_options(args).map_err(CliError::from)?;
     validate_named_tag_action(args).map_err(CliError::from)?;
     validate_target_create_only(args).map_err(CliError::from)?;
-    if let Some(key) = args.sort.as_deref() {
-        validate_sort_key(key).map_err(CliError::from)?;
+    validate_create_tag_name(args).map_err(CliError::from)?;
+    for key in &args.sort {
+        if key != NO_SORT_SENTINEL {
+            validate_sort_key(key).map_err(CliError::from)?;
+        }
     }
     // Validate the `--column` mode up front so an invalid mode is rejected for
     // every output mode (including `--json`/`--quiet`, which skip the human
@@ -515,13 +544,61 @@ fn validate_list_only_options(args: &TagArgs) -> Result<(), TagError> {
     Ok(())
 }
 
+/// Validate a tag name against Git's `check_tag_ref` rules (GC-TG-01 / TG-08):
+/// non-empty, must not start with `-`, must not be `HEAD`, and
+/// `refs/tags/<name>` must pass `util::is_valid_refname`.
+fn is_valid_tag_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('-') || name == "HEAD" {
+        return false;
+    }
+    util::is_valid_refname(&format!("refs/tags/{name}"))
+}
+
+/// Validate the tag name in creation mode before any target resolution,
+/// message-file read, editor launch, or storage write.
+fn validate_create_tag_name(args: &TagArgs) -> Result<(), TagError> {
+    if args.delete || args.verify || tag_is_list_mode(args) {
+        return Ok(());
+    }
+    if let Some(name) = args.create_name()
+        && !is_valid_tag_name(name)
+    {
+        return Err(TagError::InvalidTagName(name.to_string()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagSortField {
+    Refname,
+    Creatordate,
+    Objecttype,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedSortKey {
+    field: TagSortField,
+    reverse: bool,
+}
+
+fn parse_sort_key(key: &str) -> Result<ParsedSortKey, TagError> {
+    let (field_name, reverse) = if let Some(stripped) = key.strip_prefix('-') {
+        (stripped, true)
+    } else {
+        (key, false)
+    };
+    let field = match field_name {
+        "refname" => TagSortField::Refname,
+        "creatordate" => TagSortField::Creatordate,
+        "objecttype" => TagSortField::Objecttype,
+        other => return Err(TagError::InvalidSortKey(other.to_string())),
+    };
+    Ok(ParsedSortKey { field, reverse })
+}
+
 /// Validate a CLI `--sort` key before any write or repository access.
 fn validate_sort_key(key: &str) -> Result<(), TagError> {
-    let field = key.strip_prefix('-').unwrap_or(key);
-    match field {
-        "refname" | "creatordate" => Ok(()),
-        other => Err(TagError::InvalidSortKey(other.to_string())),
-    }
+    parse_sort_key(key).map(|_| ())
 }
 
 /// Census predicate: verify and list forms must be `MutationClass::ReadOnly`.
@@ -665,12 +742,13 @@ enum TagError {
     #[error("failed to read the tag chain of '{name}'")]
     TagChainRead { name: String },
 
+    #[error("'{0}' is not a valid tag name.")]
+    InvalidTagName(String),
+
     #[error("unsupported tag sort key '{0}'")]
     InvalidSortKey(String),
 
-    #[error(
-        "bad config value '{value}' for 'tag.sort' (expected refname or creatordate, reversible with '-')"
-    )]
+    #[error("bad config value '{value}' for 'tag.sort'")]
     InvalidSortConfig { value: String },
 
     #[error("failed to read config 'tag.sort': {detail}")]
@@ -856,12 +934,19 @@ impl From<TagError> for CliError {
             TagError::TagChainRead { .. } => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::IoReadFailed)
                 .with_hint("check that the repository is readable and retry."),
+            TagError::InvalidTagName(_) => {
+                CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
+            }
             TagError::InvalidSortKey(_) => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_hint("supported sort keys: refname, -refname, creatordate, -creatordate"),
+                .with_hint(
+                    "supported sort keys: refname, -refname, creatordate, -creatordate, objecttype, -objecttype",
+                ),
             TagError::InvalidSortConfig { .. } => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_hint("fix the offending value with 'libra config tag.sort <key>' (refname, -refname, creatordate, -creatordate)"),
+                .with_hint(
+                    "fix the offending value with 'libra config tag.sort <key>' (refname, -refname, creatordate, -creatordate, objecttype, -objecttype)",
+                ),
             TagError::SortConfigRead { .. } => {
                 CliError::fatal(message).with_stable_code(StableErrorCode::IoReadFailed)
             }
@@ -1065,8 +1150,11 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
     validate_list_only_options(args)?;
     validate_named_tag_action(args)?;
     validate_target_create_only(args)?;
-    if let Some(key) = args.sort.as_deref() {
-        validate_sort_key(key)?;
+    validate_create_tag_name(args)?;
+    for key in &args.sort {
+        if key != NO_SORT_SENTINEL {
+            validate_sort_key(key)?;
+        }
     }
     util::require_repo().map_err(|_| TagError::NotInRepo)?;
 
@@ -1117,27 +1205,25 @@ async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
             no_merged.as_ref(),
         )
         .await?;
-        // `--sort` wins; otherwise the Git-compatible `tag.sort` config
-        // default applies (strict local→global→system cascade). Resolved here,
-        // after list-mode detection, so a configured sort never flips a tag
-        // CREATION into list mode. When neither is set, Git's default order is
-        // refname-ascending (Libra's raw store order is insertion order).
-        let config_sort = if args.sort.is_none() {
-            configured_tag_sort().await?
-        } else {
-            None
-        };
-        match (args.sort.as_deref(), config_sort.as_deref()) {
-            (Some(key), _) => sort_tags(&mut tags, Some(key), args.ignore_case)?,
-            (None, Some(key)) => {
-                sort_tags(&mut tags, Some(key), args.ignore_case).map_err(|_| {
-                    TagError::InvalidSortConfig {
-                        value: key.to_string(),
-                    }
-                })?
-            }
-            (None, None) => sort_tags(&mut tags, Some("refname"), args.ignore_case)?,
+        // Assemble the sort key list (ADR-TG-06 / TG-09): configured `tag.sort`
+        // precedes CLI `--sort` keys, and `--no-sort` clears all earlier keys
+        // (including any configured `tag.sort`). The last key in the resulting
+        // list is primary; ties fall back to refname-ascending regardless of `-`.
+        let config_cleared = args.no_sort || args.sort.iter().any(|key| key == NO_SORT_SENTINEL);
+        let mut sort_keys: Vec<ParsedSortKey> = Vec::new();
+        if !config_cleared && let Some(cfg_key) = configured_tag_sort().await? {
+            let parsed = parse_sort_key(&cfg_key)
+                .map_err(|_| TagError::InvalidSortConfig { value: cfg_key })?;
+            sort_keys.push(parsed);
         }
+        for raw in &args.sort {
+            if raw == NO_SORT_SENTINEL {
+                sort_keys.clear();
+            } else {
+                sort_keys.push(parse_sort_key(raw)?);
+            }
+        }
+        sort_tags_by_keys(&mut tags, &sort_keys, args.ignore_case);
         return Ok(TagOutput::List { tags });
     }
 
@@ -1651,43 +1737,42 @@ fn cmp_tag_refname(a: &str, b: &str, ignore_case: bool, reverse: bool) -> std::c
     ordered.then_with(|| a.cmp(b))
 }
 
-fn sort_tags(
-    tags: &mut [TagListEntry],
-    key: Option<&str>,
-    ignore_case: bool,
-) -> Result<(), TagError> {
-    let Some(key) = key else {
-        return Ok(());
-    };
-    let (field, reverse) = if let Some(stripped) = key.strip_prefix('-') {
-        (stripped, true)
-    } else {
-        (key, false)
-    };
-    match field {
-        "refname" => {
-            tags.sort_by(|a, b| cmp_tag_refname(&a.name, &b.name, ignore_case, reverse));
-        }
-        "creatordate" => {
-            // Tag entries don't carry commit timestamps in the list entry;
-            // fall back to hash ordering as a stable approximation.
-            if reverse {
-                tags.sort_by(|a, b| {
-                    b.hash
-                        .cmp(&a.hash)
-                        .then_with(|| cmp_tag_refname(&a.name, &b.name, ignore_case, false))
-                });
+fn sort_tags_by_keys(tags: &mut [TagListEntry], keys: &[ParsedSortKey], ignore_case: bool) {
+    tags.sort_by(|a, b| {
+        for key in keys.iter().rev() {
+            let primary = match key.field {
+                TagSortField::Refname => {
+                    if ignore_case {
+                        cmp_ascii_ignore_case(&a.name, &b.name)
+                    } else {
+                        a.name.cmp(&b.name)
+                    }
+                }
+                TagSortField::Objecttype => {
+                    if ignore_case {
+                        cmp_ascii_ignore_case(a.object_type, b.object_type)
+                    } else {
+                        a.object_type.cmp(b.object_type)
+                    }
+                }
+                TagSortField::Creatordate => {
+                    // Tag entries don't carry commit timestamps in the list entry;
+                    // fall back to hash ordering as a stable approximation (DEFER-TG-05).
+                    a.hash.cmp(&b.hash)
+                }
+            };
+            let ordered = if key.reverse {
+                primary.reverse()
             } else {
-                tags.sort_by(|a, b| {
-                    a.hash
-                        .cmp(&b.hash)
-                        .then_with(|| cmp_tag_refname(&a.name, &b.name, ignore_case, false))
-                });
+                primary
+            };
+            if ordered != std::cmp::Ordering::Equal {
+                return ordered;
             }
         }
-        other => return Err(TagError::InvalidSortKey(other.to_string())),
-    }
-    Ok(())
+        // Tie-break on ascending refname regardless of `-` reverse flags.
+        cmp_tag_refname(&a.name, &b.name, ignore_case, false)
+    });
 }
 
 /// Matcher for a `tag -l <pattern>` shell-glob. Falls back to exact literal
@@ -1905,6 +1990,12 @@ fn tag_object_to_list_entry(
         TagObject::Tree(tree) => tree.id.to_string(),
         TagObject::Blob(blob) => blob.id.to_string(),
     };
+    let object_type = match &object {
+        TagObject::Commit(_) => "commit",
+        TagObject::Tag(_) => "tag",
+        TagObject::Tree(_) => "tree",
+        TagObject::Blob(_) => "blob",
+    };
     let (tag_type, message, display_message) = match &object {
         TagObject::Tag(tag_object) => {
             let message = trim_tag_message(&tag_object.message, show_lines);
@@ -1935,6 +2026,7 @@ fn tag_object_to_list_entry(
         name: tag_name,
         hash,
         tag_type,
+        object_type,
         message,
         display_message,
     }
@@ -2536,6 +2628,34 @@ mod tests {
             let (msg, code) = classify_verify_failure("x", err_clone);
             assert_eq!(msg, *expected_msg);
             assert_eq!(code, *expected_code);
+        }
+    }
+
+    #[test]
+    fn tag_name_validation_matches_check_tag_ref() {
+        let cases: &[(&str, bool)] = &[
+            ("", false),
+            (".x", false),
+            ("a b", false),
+            ("a^", false),
+            ("a~b", false),
+            ("HEAD", false),
+            ("-x", false),
+            ("a..b", false),
+            ("x.lock", false),
+            ("a/", false),
+            ("a@{b", false),
+            ("@", true),
+            ("v1.0", true),
+            ("a/b", true),
+        ];
+
+        for (name, expected) in cases {
+            assert_eq!(
+                is_valid_tag_name(name),
+                *expected,
+                "is_valid_tag_name({name:?})"
+            );
         }
     }
 }

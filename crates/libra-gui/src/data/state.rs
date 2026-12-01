@@ -208,6 +208,7 @@ pub fn classify_storage_error(error: &crate::storage::StorageBackendError) -> So
             SourceState::Busy
         }
         StorageBackendError::NotFound { .. } => SourceState::Absent,
+        StorageBackendError::RefNamespaceConflict { .. } => SourceState::Corrupt,
         StorageBackendError::Io { kind, .. } => match *kind {
             ErrorKind::NotFound => SourceState::Absent,
             ErrorKind::WouldBlock | ErrorKind::TimedOut => SourceState::Busy,

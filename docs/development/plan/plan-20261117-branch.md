@@ -796,7 +796,7 @@
 ### Task BR-08: 修复 `libra branch -m` 无参数退出码为 128 并提示 `branch name required`（#687）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 Wave-J `E1`：验证并固化 `src/command/branch.rs` 中 `RENAME_FLAG_SENTINEL`（改为非 NUL `\x1f` 并在 `src/cli.rs` operation description 过滤以兼容 Redb NUL 校验）与 `BranchError::RenameMissingName` → `CliError::fatal("branch name required").with_stable_code(CliInvalidArguments).with_exit_code(128)` 及 0/1/2 参数重命名路径；在 `tests/command/branch_test.rs` 新增 `rename_missing_arg_exit_128` 与 `rename_one_and_two_arg_behaviour`。验证：SQLite & Redb 双后端 2/2 全绿，`libra --lib` `command::branch::tests::` 24/24（SQLite & Redb）全绿，`rustfmt +nightly --edition 2024 --check` 通过；已同步 `docs/commands/branch.md`、`docs/commands/zh-CN/branch.md`、`docs/development/commands/branch.md`。`COMPATIBILITY.md`、`docs/error-codes.md`、`plan-status.md` 与网站 `branch.en.md` 交协调器收口。）
 **Description:** 解决 Issue #687：将 `libra branch -m` 在无参数时的处理从 clap 的 129 参数缺失改为执行期 `branch name required` 报错并退出 128，对齐 Git。
 **Out of scope:** `-m` 迁移 reflog（由 `BR-09` 承接）；`-c`/`-C` 缺参处理（仅在显式需要时另开卡）；超过 2 个参数的退出码与文案（`DEFER-BR-05`，本卡不作断言）。
 **Current evidence:**
@@ -804,22 +804,22 @@
 |---|---|
 | `BranchArgs.rename` 声明 `num_args = 1..=2`，导致 `libra branch -m` 直接在 clap 解析层退出 129 | `src/command/branch.rs:429-430,2247-2255` |
 **Acceptance criteria:**
-- [ ] `libra branch -m`（0 个参数）的退出码为 128（`#687` Acceptance 1）。
-- [ ] 上一条命令的 stderr 含 `branch name required`（`#687` Acceptance 2）。
-- [ ] 在 `topic` 上 `libra branch -m renamed`（1 个参数）后 `libra branch --show-current` 输出 `renamed`（执行条件：退出码 0）。
-- [ ] 上一条重命名后 `libra rev-parse --verify refs/heads/topic` 以非零状态退出（旧名不存在）。
-- [ ] `libra branch -m other moved`（2 个参数）后 `libra rev-parse moved` 输出执行前 `other` 的提交 ID（执行条件：退出码 0）。
-- [ ] 上一条重命名后 `libra rev-parse --verify refs/heads/other` 以非零状态退出。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra branch -m`（0 个参数）的退出码为 128（`#687` Acceptance 1）。
+- [x] 上一条命令的 stderr 含 `branch name required`（`#687` Acceptance 2）。
+- [x] 在 `topic` 上 `libra branch -m renamed`（1 个参数）后 `libra branch --show-current` 输出 `renamed`（执行条件：退出码 0）。
+- [x] 上一条重命名后 `libra rev-parse --verify refs/heads/topic` 以非零状态退出（旧名不存在）。
+- [x] `libra branch -m other moved`（2 个参数）后 `libra rev-parse moved` 输出执行前 `other` 的提交 ID（执行条件：退出码 0）。
+- [x] 上一条重命名后 `libra rev-parse --verify refs/heads/other` 以非零状态退出。
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子；仓内 `branch` EN/zh-CN/dev 文档已完成，`COMPATIBILITY.md`、`docs/error-codes.md` 与网站页交协调器统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；分支 `main`、`topic`（当前）、`other`（与 `topic` 不同提交）。
 - AC1、AC2 → `command::branch_test::rename_missing_arg_exit_128`：AC1 判据 `status.code() == Some(128)`；AC2 判据 stderr 含该文案。
 - AC3–AC6 → `command::branch_test::rename_one_and_two_arg_behaviour`：AC3 判据 `--show-current` 输出 `renamed`；AC4、AC6 判据对应 `rev-parse --verify` 的退出码 ≠ 0；AC5 判据输出等于执行前记录的 `other` 提交 ID。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::rename_missing_arg_exit_128)'`（卡特有用例，new；覆盖 AC1、AC2）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::rename_one_and_two_arg_behaviour)'`（卡特有用例，new；覆盖 AC3–AC6）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::rename_missing_arg_exit_128)'`（SQLite & Redb 双后端 PASS；覆盖 AC1、AC2）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::rename_one_and_two_arg_behaviour)'`（SQLite & Redb 双后端 PASS；覆盖 AC3–AC6）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^command::branch::tests::/)'`（SQLite & Redb 双后端 PASS；共享回归组，不计入 G-03 VER）
 **Full-suite trigger:** T-1: 修改 `docs/error-codes.md`
 **Dependencies:** BR-07, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -839,7 +839,7 @@
 ### Task BR-09: 修复 `libra branch -m` 迁移源分支 reflog 至新分支（#688）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 Wave-J `E1`：在 `crates/libra-core/src/internal/reflog.rs` 新增 `Reflog::rename_reflog_with_conn`（按 `id ASC` 复制 8 字段记录至新 reflog、清理陈旧目标、追加 `Branch: renamed refs/heads/<old> to refs/heads/<new>` 并删除旧 reflog）；在 `src/command/branch.rs` 的 `rename_branch_impl` 中接入 SQLite 单事务全量迁移（ref、HEAD、`MetadataKv`、按 `id` 保序迁移动态/多值非加密 `branch.<old>.*` 配置、reflog、删除旧分支，任一步失败全量回滚）与 Redb 等价迁移路径；在 `tests/command/branch_test.rs` 新增 `rename_moves_reflog`（双后端，SQLite 直查 5 表 SNAP/8 字段/config 次序）与 `#[cfg(feature = "storage-sqlite")] rename_partial_failure_rollback`（`br-fi` 触发器注入验证 SNAP 相等）。验证：SQLite 2/2、Redb 1/1（回滚触发器用例为 SQLite 专属），`libra-core --lib` `internal::reflog::tests::` 双后端全绿，`rustfmt +nightly --edition 2024 --check` 通过；已同步 `docs/commands/branch.md`、`docs/commands/zh-CN/branch.md`、`docs/development/commands/branch.md`。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调器收口。）
 **Description:** 解决 Issue #688：`rename_branch_impl` 在重命名分支时将 `refs/heads/<old>` 的 reflog 完整迁移（并追加重命名记录）到 `refs/heads/<new>`，移除旧 reflog，使 `libra reflog exists <new>` 通过且 `<old>` 不再残留。
 **Out of scope:** `branch --copy` 复制 reflog（由 `BR-11` 承接）；`-M` 强制重命名及其覆盖目标时的迁移与恢复（`DEFER-BR-04`，`#675`；`BranchArgs` 现无 `-M`）；加密（`encrypted = 1`）配置行的迁移（`DEFER-BR-09`）。
 **Current evidence:**
@@ -847,24 +847,24 @@
 |---|---|
 | `rename_branch_impl` 仅更新 ref、HEAD 与 `MetadataKv`，未迁移 `src/internal/reflog.rs` 中的分支 reflog | `src/command/branch.rs:2282-2316` |
 **Acceptance criteria:**
-- [ ] `libra branch -m topic renamed` 后 `libra reflog exists refs/heads/renamed` 退出 0（`#688` Acceptance 2）。
-- [ ] `renamed` 的 reflog 去掉末条后，按顺序比较 `(old_oid, new_oid, committer_name, committer_email, timestamp, action, message, worktree_id)` 等于 `topic` 执行前的全部 reflog 条目（只有 `id` 与 `ref_name` 允许变化）。
-- [ ] `renamed` 的 reflog 末条 `message` 为 `Branch: renamed refs/heads/topic to refs/heads/renamed`（Git `builtin/branch.c:672`）。
-- [ ] 重命名后 `libra reflog exists refs/heads/topic` 以非零状态退出（旧 reflog 已移除）。
-- [ ] 重命名后 `config_kv` 中非加密（`encrypted = 0`）且键名以 `branch.topic.` 或 `branch.renamed.` 开头的行的（键, `value`, `encrypted`）按 `id` 排序的序列，等于执行前非加密 `branch.topic.*` 行的同一序列把前缀改为 `branch.renamed.` 的结果（整段迁移含自定义键与同键多值、保持次序与重复，旧名配置清理）。
-- [ ] 重命名后 `reference` 表中 `kind='Branch'` 的（name, remote, commit）集合，等于执行前该集合把 `topic` 改名为 `renamed` 的结果（新 ref 指向原提交、旧 ref 不存在、其它分支不变）。
-- [ ] 重命名后 `libra branch --show-current` 输出 `renamed`（当前分支随重命名移动）（执行条件：退出码 0）。
-- [ ] FI 使重命名在写入 `refs/heads/renamed` 的 reflog 时失败：`libra branch -m topic renamed` 执行前后 SNAP 相等（执行条件：以非零状态退出，且 stderr 含注入标识 `br-fi`，证明失败发生在注入点——`branch_config_write_error` 等错误包装保留底层 SQLite 消息，`src/command/branch.rs:1346-1350`）（ref、HEAD、metadata、config、reflog 全部保持操作前状态）。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] `libra branch -m topic renamed` 后 `libra reflog exists refs/heads/renamed` 退出 0（`#688` Acceptance 2）。
+- [x] `renamed` 的 reflog 去掉末条后，按顺序比较 `(old_oid, new_oid, committer_name, committer_email, timestamp, action, message, worktree_id)` 等于 `topic` 执行前的全部 reflog 条目（只有 `id` 与 `ref_name` 允许变化）。
+- [x] `renamed` 的 reflog 末条 `message` 为 `Branch: renamed refs/heads/topic to refs/heads/renamed`（Git `builtin/branch.c:672`）。
+- [x] 重命名后 `libra reflog exists refs/heads/topic` 以非零状态退出（旧 reflog 已移除）。
+- [x] 重命名后 `config_kv` 中非加密（`encrypted = 0`）且键名以 `branch.topic.` 或 `branch.renamed.` 开头的行的（键, `value`, `encrypted`）按 `id` 排序的序列，等于执行前非加密 `branch.topic.*` 行的同一序列把前缀改为 `branch.renamed.` 的结果（整段迁移含自定义键与同键多值、保持次序与重复，旧名配置清理）。
+- [x] 重命名后 `reference` 表中 `kind='Branch'` 的（name, remote, commit）集合，等于执行前该集合把 `topic` 改名为 `renamed` 的结果（新 ref 指向原提交、旧 ref 不存在、其它分支不变）。
+- [x] 重命名后 `libra branch --show-current` 输出 `renamed`（当前分支随重命名移动）（执行条件：退出码 0）。
+- [x] FI 使重命名在写入 `refs/heads/renamed` 的 reflog 时失败：`libra branch -m topic renamed` 执行前后 SNAP 相等（执行条件：以非零状态退出，且 stderr 含注入标识 `br-fi`，证明失败发生在注入点——`branch_config_write_error` 等错误包装保留底层 SQLite 消息，`src/command/branch.rs:1346-1350`）（ref、HEAD、metadata、config、reflog 全部保持操作前状态）。
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子；仓内 `branch` EN/zh-CN/dev 文档已完成，`COMPATIBILITY.md` 与网站页交协调器统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；`topic`（当前分支）在 `main` 之上有 2 个提交（reflog 至少 3 条），预置 `branch.topic.remote=origin`、`branch.topic.merge=refs/heads/topic`、`branch.topic.description=keep`、`branch.topic.custom-key=x`（自定义键，区分只迁移固定键的实现）与一条 `metadata_kv` 分支元数据，以及以 `libra config set --add` 依次写入的同键多值 `branch.topic.multi=a`、`b`、`a`（含重复值，区分合并重复或改变顺序的实现；夹具全部为非加密行，加密行见 `DEFER-BR-09`）；前置：执行前不存在任何 `branch.renamed.*` 行（目标名已有孤立配置时 Git 保留孤立段，pinned Git 实测，属 `DEFER-BR-10`）；执行前记录 SNAP 中 `ref_name='refs/heads/topic'` 的 reflog 行与 `branch.topic.*` 行。
 - AC1–AC7 → `command::branch_test::rename_moves_reflog`：AC1、AC4 判据对应 `reflog exists` 的退出码；AC2 判据 `ref_name='refs/heads/renamed'` 的行（按 `id` 排序）去掉末条后与执行前记录逐条比较所列八字段相等；AC3 判据末条 `message` 等于该文案；AC5 判据所述序列等式成立；AC6 判据所述集合等式成立；AC7 判据输出 `renamed`。
 - AC8 → `command::branch_test::rename_partial_failure_rollback`：同形夹具安装 FI（`BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/renamed'`）后取 SNAP，运行命令，再取 SNAP；判据两次 SNAP 相等。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::rename_moves_reflog)'`（卡特有用例，new；覆盖 AC1–AC7）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::rename_partial_failure_rollback)'`（卡特有用例，new；覆盖 AC8）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^internal::reflog::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::rename_moves_reflog)'`（SQLite & Redb 双后端 PASS；覆盖 AC1–AC7）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::rename_partial_failure_rollback)'`（SQLite PASS；`#[cfg(feature = "storage-sqlite")]` 触发器注入；覆盖 AC8）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^internal::reflog::tests::/)'`（SQLite & Redb 双后端 PASS；共享回归组，不计入 G-03 VER）
 **Full-suite trigger:** T-1: 修改共享 reflog 存储模块 `src/internal/reflog.rs`
 **Dependencies:** BR-08, DEP-BR-08, DEP-BR-11, DEP-BR-14
 **Deliverables:** N/A
@@ -884,7 +884,7 @@
 ### Task BR-10: 修复创建分支时的 D/F ref 冲突检查与错误点名（#689）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 Wave-J `E1`：在 `crates/libra-core/src/internal/branch.rs` 新增 `find_df_conflict_branch`、`Branch::find_df_conflict_{with_conn,with_store,result}` 及单测 `find_df_conflict_branch_detects_parent_and_child_collisions`；在 `src/command/branch.rs` 新增 `BranchError::RefNamespaceConflict`（`cannot lock ref 'refs/heads/<target>': 'refs/heads/<conflicting>' exists; cannot create 'refs/heads/<target>'`、`LBR-CONFLICT-002`、exit 128）并接入 `create_branch_impl` 预检与 SQLite/Redb 写事务；在 `tests/command/branch_test.rs` 新增 `ref_namespace_df_conflict_create`。验证：SQLite & Redb 双后端集成与 `internal::branch::tests::` 全部通过，`rustfmt +nightly --edition 2024 --check` 通过；已同步 `docs/commands/branch.md`、`docs/commands/zh-CN/branch.md`、`docs/development/commands/branch.md`。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md` 交协调器收口。）
 **Description:** 解决 Issue #689 的创建轴。当 `libra branch <name>` 的目标名与已有 ref 构成目录/文件冲突时，命令退出非零，并且 stderr 点名被碰撞的 ref。本卡拆出 `BR-34`（重命名）和 `BR-36`（复制）。创建轴的检查和错误文本在本卡一起交付，并独立 `patch + 1`。
 **Out of scope:** 重命名冲突（`BR-34`）；复制冲突（`BR-36`）；同名分支自身原地复制（`BR-12`）。
 **Current evidence:**
@@ -892,19 +892,19 @@
 |---|---|
 | `rename_branch_impl` 与 `Branch::update_branch` 仅做精确同名检查，未检查前缀/子路径冲突 | `src/command/branch.rs:2274-2280`、`src/internal/branch.rs` |
 **Acceptance criteria:**
-- [ ] 存在分支 `o/p` 时 `libra branch o` 退出 128（pinned Git 实测：exit 128，stderr 含 `'refs/heads/o/p' exists; cannot create 'refs/heads/o'`）。
-- [ ] 上一条失败的 stderr 含 `'refs/heads/o/p' exists`（点名被碰撞的 ref）。
-- [ ] 存在分支 `o` 时 `libra branch o/p` 退出 128。
-- [ ] 上一条失败的 stderr 含 `'refs/heads/o' exists`。
-- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子）。
+- [x] 存在分支 `o/p` 时 `libra branch o` 退出 128（pinned Git 实测：exit 128，stderr 含 `'refs/heads/o/p' exists; cannot create 'refs/heads/o'`）。
+- [x] 上一条失败的 stderr 含 `'refs/heads/o/p' exists`（点名被碰撞的 ref）。
+- [x] 存在分支 `o` 时 `libra branch o/p` 退出 128。
+- [x] 上一条失败的 stderr 含 `'refs/heads/o' exists`。
+- [ ] 同卡完成「Docs and compatibility impact」所列全部文档文件更新并逐文件验收通过（ER-06/ER-06a，不计入 G-03 卡特有 AC 分子；仓内 `branch` EN/zh-CN/dev 文档已完成，`COMPATIBILITY.md` 与网站页交协调器统一收口）。
 **AC → 断言映射:**（夹具 F0/FR/SNAP/FI/NOESC 见「验证执行协议」第 6 条；每条只写判定该 AC 所需的检查）
 - 夹具：F0；仓库 A 建分支 `o/p`；仓库 B 建分支 `o`。
 - AC1、AC2 → `command::branch_test::ref_namespace_df_conflict_create`：在仓库 A 运行 `libra branch o`；AC1 判据 exit = 128，AC2 判据 stderr 含该片段。
 - AC3、AC4 → 同一用例：在仓库 B 运行 `libra branch o/p`；AC3 判据 exit = 128，AC4 判据 stderr 含该片段。
 - 文档 AC → 「文档与网站验收命令」第 1–7 步（不计入卡特有 AC 分子）
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::ref_namespace_df_conflict_create)'`（卡特有用例，new；覆盖 AC1–AC4）
-- [ ] `source .env.test && cargo nextest run --lib -E 'test(/^internal::branch::tests::/)'`（共享回归组，不计入 G-03 VER）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::branch_test::ref_namespace_df_conflict_create)'`（SQLite & Redb 双后端 PASS；覆盖 AC1–AC4）
+- [x] `source .env.test && cargo nextest run --lib -E 'test(/^internal::branch::tests::/)'`（SQLite & Redb 双后端 PASS；共享回归组，不计入 G-03 VER）
 **Full-suite trigger:** T-1: 修改共享 helper `src/internal/branch.rs`
 **Dependencies:** BR-09, DEP-BR-08, DEP-BR-11, DEP-BR-12, DEP-BR-14
 **Deliverables:** N/A

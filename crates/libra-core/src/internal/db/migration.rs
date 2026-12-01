@@ -612,6 +612,7 @@ const AGENT_KIND_WITH_HERMES: &[&str] = &[
 /// stays.
 const AGENT_KIND_PI_VERSION: i64 = 2026103101;
 const SYMBOLIC_REF_VERSION: i64 = 2026111702;
+const SYMBOLIC_REFERENCE_VERSION: i64 = 2026120101;
 const AGENT_KIND_WITH_PI: &[&str] = &[
     "claude_code",
     "cursor",
@@ -3595,6 +3596,21 @@ pub(crate) fn repository_migrations() -> Vec<Migration> {
                 "/sql/migrations/2026111702_symbolic_ref_down.sql"
             )),
         ),
+        // SY-01 / GC-13 (issues/556): Repository-only generic symbolic
+        // reference table with `(name, COALESCE(worktree_id, ''))` unique
+        // scope index and guarded down (fails closed if any row exists).
+        sql_migration(
+            SYMBOLIC_REFERENCE_VERSION,
+            "symbolic_reference",
+            include_str!(concat!(
+                env!("LIBRA_WORKSPACE_ROOT"),
+                "/sql/migrations/2026120101_symbolic_reference.sql"
+            )),
+            include_str!(concat!(
+                env!("LIBRA_WORKSPACE_ROOT"),
+                "/sql/migrations/2026120101_symbolic_reference_down.sql"
+            )),
+        ),
     ]
 }
 
@@ -4056,9 +4072,9 @@ mod tests {
         // `builtin_migrations()` so silent registry regressions surface
         // here in addition to `tests/db_migration_test.rs`.
         let runner = builtin_runner().expect("CEX-12.5 builtin registry must build clean");
-        assert_eq!(runner.len(), 74);
+        assert_eq!(runner.len(), 75);
         assert!(!runner.is_empty());
-        assert_eq!(runner.max_registered_version(), Some(2026111702));
+        assert_eq!(runner.max_registered_version(), Some(2026120101));
     }
 
     #[test]

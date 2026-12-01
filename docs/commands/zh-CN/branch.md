@@ -23,7 +23,7 @@ libra branch --show-current
 
 ## 说明
 
-`libra branch` 管理存储在 SQLite 数据库中的本地和远程跟踪分支引用。不带参数时，它按 refname 列出本地分支，并用 `*` 标记当前分支（不再置顶）。`-v` / `-vv` 按本次最长显示名对齐名称列，分离 HEAD 时首行为 `* (HEAD detached at <abbrev7>)`。`-a` 将远程跟踪名显示为 `remotes/<remote>/<branch>`，`-r` 省略 `remotes/` 前缀。已缓存的远程 HEAD 在 `-a` 下显示为 `remotes/<remote>/HEAD -> <remote>/<branch>`，在 `-r` 下为 `<remote>/HEAD -> <remote>/<branch>`（JSON 仍使用完整名 `refs/remotes/<remote>/HEAD`）。给出位置参数 `<new_branch>` 时，它会创建一个指向 HEAD 的新分支；如果同时提供 `<commit_hash>`，则指向该提交。
+`libra branch` 管理存储在 SQLite 数据库中的本地和远程跟踪分支引用。不带参数时，它按 refname 列出本地分支，并用 `*` 标记当前分支（不再置顶）。`-v` / `-vv` 按本次最长显示名对齐名称列，分离 HEAD 时首行为 `* (HEAD detached at <abbrev7>)`。`-a` 将远程跟踪名显示为 `remotes/<remote>/<branch>`，`-r` 省略 `remotes/` 前缀。已缓存的远程 HEAD 在 `-a` 下显示为 `remotes/<remote>/HEAD -> <remote>/<branch>`，在 `-r` 下为 `<remote>/HEAD -> <remote>/<branch>`（JSON 仍使用完整名 `refs/remotes/<remote>/HEAD`）。给出位置参数 `<new_branch>` 时，它会创建一个指向 HEAD 的新分支；如果同时提供 `<commit_hash>`，则指向该提交。若新分支名与已有分支构成目录/文件命名空间冲突（D/F 冲突，例如 `o` 与 `o/p`），命令以退出码 128 失败并点名冲突引用 `'refs/heads/<conflicting>' exists`。
 
 删除有两种形式：`-d` 执行安全删除，移除前会检查该分支是否已完全合并到当前分支；`-D` 无论合并状态如何都会强制删除。两者都拒绝删除你当前所在的分支。
 
@@ -53,7 +53,7 @@ branch 的**查询**形态（裸列表、`-l`/`-r`/`-a`、`--show-current`、`-v
 | | `--unset-upstream` | `[branch]` | 移除当前分支或指定分支（支持解析为本地分支的 `@{-N}` 与 `@{-N}@{upstream}` / `@{upstream}`）的上游追踪配置（`branch.<name>.remote` 与 `branch.<name>.merge`）；若目标分支未配置这两项则以退出码 128 失败并输出 `fatal: branch '<name>' has no upstream information`（`LBR-REPO-003`）。 |
 | | `--edit-description` | `[branch]` | 在配置的编辑器中编辑分支描述（`branch.<name>.description`）；空/仅注释的缓冲会清除该描述。默认当前分支。 |
 | | `--show-current` | | 打印当前分支名或 detached HEAD 状态 |
-| `-m` | `--move` | `[<old>] <new>` | 重命名分支；一个参数时重命名当前分支；配合 `-f`/`--force` 执行强制重命名 |
+| `-m` | `--move` | `[<old>] <new>` | 重命名分支；一个参数时重命名当前分支，零个参数时以退出码 128 报 `fatal: branch name required`。原子迁移源分支的 reflog（追加 `Branch: renamed refs/heads/<old> to refs/heads/<new>`）、分支元数据与全部非加密 `branch.<old>.*` 配置（reflog 写入失败时整批回滚）；配合 `-f`/`--force` 执行强制重命名 |
 | `-M` | `--move-force` | `[<old>] <new>` | 强制重命名分支（等价于 `-m -f`），可覆盖非锁定已有目标或改名为缺失的 `main`；拒绝覆盖既有 `main`、AI 管理分支及被其它 worktree 检出的分支 |
 | `-c` | `--copy` | `<old> <new>` 或 `<new>` | 复制分支（连同上游配置）到新名称，保留源分支；目标已存在则失败 |
 | `-f` | `--force` | `[<name> [<start-point>]]` | 创建分支或重置未检出且未受 protect/archive 策略保护的已有分支（本地上游支持 `@{upstream}` 解释），或配合 `-m`/`--move` 强制重命名；不带 `-f` 时同名分支以 `fatal: a branch named '<name>' already exists` 拒绝 |

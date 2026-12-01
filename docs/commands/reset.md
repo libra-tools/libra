@@ -5,10 +5,10 @@ Move `HEAD` and reset the index or working tree depending on the selected mode.
 ## Synopsis
 
 ```
-libra reset [<target>] [--soft | --mixed | --hard | --merge | --keep]
+libra reset [--end-of-options] [<target>] [--soft | --mixed | --hard | --merge | --keep]
 libra reset -p/--patch [<tree-ish>] [--] [<pathspec>...]
 libra reset <pathspec>...
-libra reset [<tree-ish>] [--] <pathspec>...
+libra reset [--end-of-options] [<tree-ish>] [--] <pathspec>...
 libra reset [<tree-ish>] --pathspec-from-file=<file> [--pathspec-file-nul]
 libra reset --recover --list
 libra reset --recover <uuid> [--confirm <path>]
@@ -81,7 +81,8 @@ Revert currently stores textual conflicts as stage-0 blobs. A whole-tree reset a
 | | `--pathspec-from-file` | `<file>` | Read pathspecs from a file (`-` for stdin) instead of the command line. Mutually exclusive with command-line pathspecs |
 | | `--pathspec-file-nul` | | Treat `--pathspec-from-file` input as NUL-separated rather than line-separated. No-op without `--pathspec-from-file` |
 | | `--refresh` | | Refresh the index after reset (default; last one wins with `--no-refresh`) |
-| | `--no-refresh` | | Skip refreshing the index after a mixed reset (last one wins with `--refresh`; mixed stat refresh pending #660) |
+| | `--no-refresh` | | Skip refreshing the index after a mixed reset (last one wins with `--refresh`) |
+| | `--end-of-options` | | Stop parsing options; subsequent arguments (until `--`, if any) are treated as positional operands even if they start with `-` (useful for branch names starting with `-`) |
 | `-p` | `--patch` | optional `[<tree-ish>]` | Interactively unstage or apply hunks to the index. `--[no-]auto-advance` last-wins |
 | | `--recover` | optional `<uuid>` | Inspect or recover an interrupted `reset --hard` operation (pair with `--list` or `<uuid> [--confirm <path>]`) |
 | | `--list` | | With `--recover`, list recovery manifests, statuses, and remaining backup paths |
@@ -105,7 +106,11 @@ In a bare repository (`core.bare=true`), only `--soft` is permitted:
 
 ### `--refresh` and `--no-refresh`
 
-Both `--refresh` and `--no-refresh` are accepted and follow last-one-wins resolution (defaulting to `--refresh`). `reset --hard` refreshes index stat metadata (`ctime`, `mtime`, `dev`, `ino`, and `size`) to the Git index encoding for unchanged entries; full `--mixed` / pathspec stat refresh and `--no-refresh` gating are tracked in #660, so `--refresh` and `--no-refresh` do not yet alter `--mixed` output.
+Both `--refresh` and `--no-refresh` are accepted and follow last-one-wins resolution (defaulting to `--refresh`). `reset --hard` refreshes index stat metadata (`ctime`, `mtime`, `dev`, `ino`, and `size`) to the Git index encoding for unchanged entries; furthermore, reset --merge and reset --mixed clear diff-files for unchanged paths; a real content change stays visible; a stat failure rolls back (mapping non-`NotFound` worktree stat/read errors to `LBR-IO-001` with non-zero exit while restoring the pre-mutation index and dirty worktree). Pathspec stat refresh and `--no-refresh` gating are tracked in follow-up cards of #660.
+
+### `--end-of-options`
+
+Passing `--end-of-options` ends option parsing for `libra reset`: all following tokens before an optional `--` pathspec separator are passed as literal positional operands even if they begin with `-` (for example, `libra reset --hard --end-of-options --foo` resets to the branch `refs/heads/--foo`, and `libra reset --end-of-options --foo -- file1` resets `file1` from `--foo`). Output-mode error scanning also stops at `--end-of-options`, so `libra reset --end-of-options --json` renders a human invalid-reference diagnostic rather than JSON. A `--end-of-options` token appearing after `--` is treated as a literal pathspec.
 
 ### Flag examples
 

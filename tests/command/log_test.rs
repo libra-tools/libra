@@ -10687,3 +10687,449 @@ fn log_issue1040_reflog_range_negative_exit() {
     let out = run_libra_command(&["log", "-g", "^HEAD"], repo.path());
     assert_eq!(out.status.code(), Some(128));
 }
+
+// ===========================================================================
+// Issue #1040 I1040-05: `log -g` rejects --oneline, --json, and --machine
+// ===========================================================================
+
+#[test]
+fn log_issue1040_reflog_oneline_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "--oneline"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn log_issue1040_reflog_json_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--json", "log", "-g"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn log_issue1040_reflog_json_stderr() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--json", "log", "-g"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--walk-reflogs is not supported with --json"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_json_stdout() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--json", "log", "-g"], repo.path());
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_machine_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--machine", "log", "-g"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn log_issue1040_reflog_machine_stderr() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--machine", "log", "-g"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--walk-reflogs is not supported with --machine"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_machine_stdout() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--machine", "log", "-g"], repo.path());
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_json_graph_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--json", "log", "-g", "--graph"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+// ===========================================================================
+// Issue #1040 I1040-02: `--graph` Git layout & t6016 full history
+// ===========================================================================
+
+fn i1040_commit_at(
+    repo: &std::path::Path,
+    file: &str,
+    content: &str,
+    message: &str,
+    epoch_secs: u64,
+    tag_name: Option<&str>,
+) {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    std::fs::write(repo.join(file), content).expect("write commit file");
+    assert_cli_success(&run_libra_command(&["add", file], repo), "add file");
+    let ts = format!("{epoch_secs} +0000");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-m", message, "--no-verify"],
+            repo,
+            &[("GIT_AUTHOR_DATE", &ts), ("GIT_COMMITTER_DATE", &ts)],
+        ),
+        &format!("commit {message}"),
+    );
+    if let Some(tag) = tag_name {
+        assert_cli_success(&run_libra_command(&["tag", tag], repo), "tag commit");
+    }
+}
+
+fn i1040_init_repo_with_branch(initial_branch: &str) -> tempfile::TempDir {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = tempfile::tempdir().expect("create i1040 graph repo");
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", initial_branch], p),
+        "init initial branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Graph Tester"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "graph@example.com"], p),
+        "config user.email",
+    );
+    repo
+}
+
+fn i1040_setup_t6016_repo() -> tempfile::TempDir {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let repo = i1040_init_repo_with_branch("A");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+
+    // 3 commits on branch A
+    i1040_commit_at(p, "foo.txt", "A1\n", "A1", base + 60, Some("A1"));
+    i1040_commit_at(p, "bar.txt", "A2\n", "A2", base + 120, Some("A2"));
+    i1040_commit_at(p, "bar.txt", "A3\n", "A3", base + 180, Some("A3"));
+
+    // 2 commits on branch B, started from A1
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "B", "A1"], p),
+        "checkout B",
+    );
+    i1040_commit_at(p, "foo.txt", "B1\n", "B1", base + 240, Some("B1"));
+    i1040_commit_at(p, "abc.txt", "B2\n", "B2", base + 300, Some("B2"));
+
+    // 2 commits on branch C, started from A2
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "C", "A2"], p),
+        "checkout C",
+    );
+    i1040_commit_at(p, "xyz.txt", "C1\n", "C1", base + 360, Some("C1"));
+    i1040_commit_at(p, "xyz.txt", "C2\n", "C2", base + 420, Some("C2"));
+
+    // Octopus merge B and C into branch A
+    assert_cli_success(&run_libra_command(&["checkout", "A"], p), "checkout A");
+    let ts_a4 = format!("{} +0000", base + 480);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "B", "C", "-m", "A4", "--no-verify"],
+            p,
+            &[("GIT_AUTHOR_DATE", &ts_a4), ("GIT_COMMITTER_DATE", &ts_a4)],
+        ),
+        "octopus merge A4",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "A4"], p), "tag A4");
+
+    i1040_commit_at(p, "bar.txt", "A5\n", "A5", base + 540, Some("A5"));
+
+    // More commits on C, then merge -s ours C into A
+    assert_cli_success(
+        &run_libra_command(&["checkout", "C"], p),
+        "checkout C again",
+    );
+    i1040_commit_at(p, "foo.txt", "C3\n", "C3", base + 600, Some("C3"));
+    i1040_commit_at(p, "bar.txt", "C4\n", "C4", base + 660, Some("C4"));
+    assert_cli_success(
+        &run_libra_command(&["checkout", "A"], p),
+        "checkout A again",
+    );
+    let ts_a6 = format!("{} +0000", base + 720);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "-s", "ours", "C", "-m", "A6", "--no-verify"],
+            p,
+            &[("GIT_AUTHOR_DATE", &ts_a6), ("GIT_COMMITTER_DATE", &ts_a6)],
+        ),
+        "merge -s ours A6",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "A6"], p), "tag A6");
+
+    i1040_commit_at(p, "bar.txt", "A7\n", "A7", base + 780, Some("A7"));
+    repo
+}
+
+#[test]
+fn log_issue1040_graph_t6016_all() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_t6016_repo();
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], repo.path());
+    assert_cli_success(&out, "log --graph --format=%s --all");
+    let actual: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| line.trim_end().to_string())
+        .collect();
+    let expected: Vec<&str> = vec![
+        "* A7", "*   A6", "|\\", "| * C4", "| * C3", "* | A5", "| |", "|  \\", "*-. | A4",
+        "|\\ \\|", "| | * C2", "| | * C1", "| * | B2", "| * | B1", "* | | A3", "| |/", "|/|",
+        "* | A2", "|/", "* A1",
+    ];
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn log_issue1040_graph_linear() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+    i1040_commit_at(p, "a.txt", "1\n", "one", base + 60, None);
+    i1040_commit_at(p, "a.txt", "2\n", "two", base + 120, None);
+    i1040_commit_at(p, "a.txt", "3\n", "three", base + 180, None);
+
+    let out = run_libra_command(&["log", "--graph", "--format=%s"], p);
+    assert_cli_success(&out, "log --graph --format=%s linear");
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines, vec!["* three", "* two", "* one"]);
+}
+
+fn i1040_setup_two_parent_merge_repo() -> tempfile::TempDir {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+    i1040_commit_at(p, "base.txt", "base\n", "base", base + 60, None);
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side"], p),
+        "checkout side",
+    );
+    i1040_commit_at(
+        p,
+        "side.txt",
+        "side\n",
+        "side1\n\nside body",
+        base + 120,
+        None,
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    i1040_commit_at(
+        p,
+        "main.txt",
+        "main\n",
+        "main1\n\nmain body",
+        base + 180,
+        None,
+    );
+    let ts_merge = format!("{} +0000", base + 240);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "--no-ff", "side", "-m", "merge2", "--no-verify"],
+            p,
+            &[
+                ("GIT_AUTHOR_DATE", &ts_merge),
+                ("GIT_COMMITTER_DATE", &ts_merge),
+            ],
+        ),
+        "merge side",
+    );
+    repo
+}
+
+#[test]
+fn log_issue1040_graph_merge_commit_row() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_parent_merge_repo();
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], repo.path());
+    assert_cli_success(&out, "log --graph merge commit row");
+    let first_line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        first_line.starts_with("*   "),
+        "two-parent merge row must start with '*   ', got: {first_line:?}"
+    );
+}
+
+#[test]
+fn log_issue1040_graph_merge_post_row() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_parent_merge_repo();
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], repo.path());
+    assert_cli_success(&out, "log --graph merge post row");
+    let second_line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .nth(1)
+        .unwrap_or("")
+        .trim_end()
+        .to_string();
+    assert_eq!(second_line, "|\\");
+}
+
+#[test]
+fn log_issue1040_graph_octopus_row() {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+    i1040_commit_at(p, "base.txt", "base\n", "base", base + 60, None);
+    assert_cli_success(&run_libra_command(&["checkout", "-b", "b1"], p), "b1");
+    i1040_commit_at(p, "b1.txt", "1\n", "b1", base + 120, None);
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    assert_cli_success(&run_libra_command(&["checkout", "-b", "b2"], p), "b2");
+    i1040_commit_at(p, "b2.txt", "2\n", "b2", base + 180, None);
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main2");
+    i1040_commit_at(p, "m.txt", "m\n", "m1", base + 240, None);
+    let ts = format!("{} +0000", base + 300);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "--no-ff", "b1", "b2", "-m", "octo", "--no-verify"],
+            p,
+            &[("GIT_AUTHOR_DATE", &ts), ("GIT_COMMITTER_DATE", &ts)],
+        ),
+        "octopus merge",
+    );
+
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], p);
+    assert_cli_success(&out, "log --graph octopus");
+    let first_line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        first_line.starts_with("*-."),
+        "octopus merge row must start with '*-.', got: {first_line:?}"
+    );
+}
+
+#[test]
+fn log_issue1040_graph_body_padding() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_parent_merge_repo();
+    let out = run_libra_command(&["log", "--graph", "--format=%s%n%b", "--all"], repo.path());
+    assert_cli_success(&out, "log --graph --format=%s%n%b");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let body_line = stdout
+        .lines()
+        .find(|line| line.contains("side body"))
+        .unwrap_or_else(|| panic!("missing side body line in output:\n{stdout}"));
+    assert!(
+        body_line.starts_with("| "),
+        "parallel-column body line must start with '| ', got: {body_line:?}\nfull output:\n{stdout}"
+    );
+}
+
+#[test]
+fn log_issue1040_graph_render_prefix() {
+    use git_internal::{
+        hash::ObjectHash,
+        internal::object::{
+            commit::Commit,
+            signature::{Signature, SignatureType},
+        },
+    };
+    use libra::command::log::GraphState;
+
+    let tree_id = ObjectHash::from_bytes(&[1u8; 20]).expect("valid tree hash");
+    let author = Signature::new(
+        SignatureType::Author,
+        "Graph Tester".to_string(),
+        "graph@example.com".to_string(),
+    );
+    let committer = Signature::new(
+        SignatureType::Committer,
+        "Graph Tester".to_string(),
+        "graph@example.com".to_string(),
+    );
+    let parent = Commit::new(author.clone(), committer.clone(), tree_id, vec![], "parent");
+    let child = Commit::new(author, committer, tree_id, vec![parent.id], "child");
+
+    let mut state = GraphState::new();
+    let rendered = state.render(&child);
+    assert!(
+        rendered.prefix.starts_with("* "),
+        "GraphState::render prefix on linear history must start with '* ', got: {:?}",
+        rendered.prefix
+    );
+}
+
+#[test]
+fn log_issue1040_graph_parent_after_child() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    // Parent timestamp is strictly LATER than child timestamp.
+    i1040_commit_at(
+        p,
+        "a.txt",
+        "parent\n",
+        "parent-newer-ts",
+        1_700_010_000,
+        None,
+    );
+    i1040_commit_at(p, "a.txt", "child\n", "child-older-ts", 1_700_000_000, None);
+
+    let out = run_libra_command(&["log", "--graph", "--format=%s"], p);
+    assert_cli_success(&out, "log --graph parent after child");
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines, vec!["* child-older-ts", "* parent-newer-ts"]);
+}
