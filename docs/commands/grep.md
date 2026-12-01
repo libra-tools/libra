@@ -360,6 +360,21 @@ When using `-l`:
 }
 ```
 
+### Function Header Lines (`-p` / `--show-function`)
+
+Passing `-p` or `--show-function` prints the nearest enclosing function header before each matching block using `=` as the field separator (including after the line number when `-n` is active):
+
+```text
+hello.c=int main(int argc, const char **argv)
+hello.c:	return 0;
+```
+
+- **Header detection rules:** When a file has a `diff=<driver>` attribute in `.gitattributes`/`.libra_attributes` (resolved via the same source rules as binary detection: worktree with index fallback for working-tree/`--cached`, worktree-only for commits and `<rev>:<path>` blobs, and default rule only for bare tree objects such as `HEAD^{tree}`), Libra looks up `diff.<driver>.xfuncname` (falling back to `diff.<driver>.funcname`). Multi-line rules support `!`-prefixed exclusion lines. Otherwise, Libra uses Git's default rule (lines beginning with an ASCII letter, `_`, or `$`).
+- **Context and match interaction:** When the function header already falls within `-B`/`-C` context, its separator changes from `-` to `=` in place. When the function header line itself matches, it is printed once as a normal match (`:`). Function headers are suppressed under `-c`, `-l`, `-L`, and `-q`, and are not counted toward `--max-count` or JSON `total_matches`.
+- **With `-o`/`--only-matching`:** A function header line that contains atomic matches emits each matched fragment on its own `=`-separated line (headers with no atomic matches are omitted). With `-o -p --column`, Libra emits the actual 1-based byte column for each function-header fragment (an intentional improvement over Git 2.54's inconsistent header-fragment columns).
+- **JSON output:** Function header rows appear in `matches[]` with `"is_function": true` and are excluded from `total_matches`.
+- **Pre-search validation:** All configured `diff.<driver>.xfuncname` and `diff.<driver>.funcname` rules are compiled before searching so a negated last expression (`Last expression must not be negated: <line>`) or invalid regex (`Invalid regexp to look for hunk header: <pattern>`) fails with `LBR-CLI-002` (exit `2`) before any output is emitted.
+
 ### Binary Files
 
 Libra follows Git's binary file detection and reporting contract:
@@ -449,7 +464,7 @@ jj does not have a built-in grep command. Users are expected to use external too
 | Perl regexp | `-P` / `--perl-regexp` (`fancy-regex`; lookaround and backreferences) | `-P` / `--perl-regexp` | `\K`, recursion and `(*VERB)` are usage errors (exit 2) |
 | Max count | `-m` / `--max-count` | `-m` / `--max-count` | N/A |
 | Only matching | `-o` / `--only-matching` | `-o` / `--only-matching` | N/A |
-| Show function | Not supported | `-p` / `--show-function` | N/A |
+| Show function | `-p` / `--show-function` | `-p` / `--show-function` | N/A |
 | No index | | `--no-index` | `--no-index` | N/A |
 | Full name | `--full-name` | `--full-name` | N/A |
 | Max depth | `--max-depth <DEPTH>` | `--max-depth <DEPTH>` | Equivalent when a pathspec is given (depth is measured relative to the pathspec). With no pathspec, both measure from the current directory (Libra scopes a no-pathspec repository search to the current directory) — pass `:/` to search the whole tree. |
@@ -474,3 +489,5 @@ Note: jj does not have a built-in grep command. Users rely on external tools lik
 | `--[no-]exclude-standard` on tracked contents (default / `--cached` / `--tree`) | `LBR-CLI-002` (CliInvalidArguments) | 2 |
 | Failed to read file (non-fatal) | Warning in output, file skipped | 0 |
 | Failed to read pattern file (`-f`) | Error with file path details | 2 |
+| Invalid `diff.<driver>.xfuncname`/`funcname` regex under `-p` (`Invalid regexp to look for hunk header: <pattern>`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
+| Negated last line in `diff.<driver>.xfuncname`/`funcname` under `-p` (`Last expression must not be negated: <line>`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |

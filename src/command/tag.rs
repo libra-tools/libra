@@ -353,8 +353,12 @@ pub async fn execute_safe(args: TagArgs, output: &OutputConfig) -> CliResult<()>
 
 pub(crate) fn validate_cli_args(args: &TagArgs) -> CliResult<()> {
     validate_message_source_create_only(args).map_err(CliError::from)?;
+    validate_list_only_options(args).map_err(CliError::from)?;
     validate_named_tag_action(args).map_err(CliError::from)?;
     validate_target_create_only(args).map_err(CliError::from)?;
+    if let Some(key) = args.sort.as_deref() {
+        validate_sort_key(key).map_err(CliError::from)?;
+    }
     // Validate the `--column` mode up front so an invalid mode is rejected for
     // every output mode (including `--json`/`--quiet`, which skip the human
     // column renderer). The boolean enable decision is recomputed at render.
@@ -385,6 +389,8 @@ impl TagArgs {
 /// Explicit list-mode flags, shared by [`tag_is_list_mode`] and create-only
 /// validation. Bare `tag` (no name) is a separate list fallthrough and is not
 /// one of these flags, so `tag -m` without a name still fails as a missing name.
+/// `--sort`, `--column`, and `--no-column` do not imply list mode (matching Git
+/// `builtin/tag.c`, TG-05 / ADR-TG-04).
 fn tag_requests_list(args: &TagArgs) -> bool {
     args.list > 0
         || args.n_lines.is_some()
@@ -393,17 +399,52 @@ fn tag_requests_list(args: &TagArgs) -> bool {
         || args.no_contains.is_some()
         || args.merged.is_some()
         || args.no_merged.is_some()
-        || args.sort.is_some()
-        || args.column.is_some()
-        || args.no_column
 }
 
 /// Whether [`run_tag`] dispatches to list mode.
 ///
-/// Includes `no_column`. The previous condition only tested `column.is_some()`,
-/// so `tag --no-column <pattern>` created a tag instead of listing.
+/// Delete (`-d`) and verify (`-v`) are never list mode; otherwise list mode is
+/// entered when an explicit list flag is present or no positional arguments are
+/// given.
 pub(crate) fn tag_is_list_mode(args: &TagArgs) -> bool {
-    tag_requests_list(args) || args.args.is_empty()
+    !args.delete && !args.verify && (tag_requests_list(args) || args.args.is_empty())
+}
+
+/// Reject list-only options when combined with `-d`/`--delete` or `-v`/`--verify`,
+/// reporting the first offending option in Git's `builtin/tag.c` check order:
+/// `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`, `--no-merged`.
+fn validate_list_only_options(args: &TagArgs) -> Result<(), TagError> {
+    if !args.delete && !args.verify {
+        return Ok(());
+    }
+    let bad_option = if args.n_lines.is_some() {
+        Some("-n")
+    } else if args.contains.is_some() {
+        Some("--contains")
+    } else if args.no_contains.is_some() {
+        Some("--no-contains")
+    } else if !args.points_at.is_empty() {
+        Some("--points-at")
+    } else if args.merged.is_some() {
+        Some("--merged")
+    } else if args.no_merged.is_some() {
+        Some("--no-merged")
+    } else {
+        None
+    };
+    if let Some(opt) = bad_option {
+        return Err(TagError::ListOnlyOption(opt));
+    }
+    Ok(())
+}
+
+/// Validate a CLI `--sort` key before any write or repository access.
+fn validate_sort_key(key: &str) -> Result<(), TagError> {
+    let field = key.strip_prefix('-').unwrap_or(key);
+    match field {
+        "refname" | "creatordate" => Ok(()),
+        other => Err(TagError::InvalidSortKey(other.to_string())),
+    }
 }
 
 /// Census predicate: verify and list forms must be `MutationClass::ReadOnly`.
@@ -456,6 +497,9 @@ enum TagError {
 
     #[error("too many arguments")]
     TooManyArguments,
+
+    #[error("the '{0}' option is only allowed in list mode")]
+    ListOnlyOption(&'static str),
 
     #[error("Failed to resolve '{0}' as a valid ref.")]
     InvalidTarget(String),
@@ -622,6 +666,9 @@ impl From<TagError> for CliError {
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("list, delete and verify take a single tag name or pattern."),
             TagError::TooManyArguments => {
+                CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
+            }
+            TagError::ListOnlyOption(_) => {
                 CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
             }
             TagError::InvalidTarget(_) => CliError::fatal(message)
@@ -899,11 +946,16 @@ fn map_create_tag_error(tag_name: &str, error: tag::CreateTagError) -> TagError 
 }
 
 async fn run_tag(args: &TagArgs) -> Result<TagOutput, TagError> {
-    // Create-only checks first so `tag -a -l` / `tag -e -d` report the mode
-    // conflict (129) instead of a missing-name error.
+    // Create-only and list-only checks first so `tag -a -l` / `tag -e -d` /
+    // `tag -d --contains HEAD v1.0` report the mode conflict (129) before any
+    // repository read or write.
     validate_message_source_create_only(args)?;
+    validate_list_only_options(args)?;
     validate_named_tag_action(args)?;
     validate_target_create_only(args)?;
+    if let Some(key) = args.sort.as_deref() {
+        validate_sort_key(key)?;
+    }
     util::require_repo().map_err(|_| TagError::NotInRepo)?;
 
     if args.verify {
@@ -2144,9 +2196,10 @@ mod tests {
             (&["tag", "--no-merged", "HEAD"], true, true),
             (&["tag", "--sort=creatordate"], true, true),
             (&["tag", "--column=always"], true, true),
-            (&["tag", "--column=always", "v*"], true, true),
             (&["tag", "--no-column"], true, true),
-            (&["tag", "--no-column", "v*"], true, true),
+            (&["tag", "--sort=creatordate", "v1"], false, false),
+            (&["tag", "--column=always", "v1"], false, false),
+            (&["tag", "--no-column", "v1"], false, false),
             (&["tag", "--verify", "v1.0"], false, true),
             (&["tag", "-v", "v1.0"], false, true),
             (&["tag", "v1.0"], false, false),

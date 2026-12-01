@@ -529,7 +529,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 03:00:34 UTC：核实 `src/command/format_patch.rs::resolve_committer_identity` 已满足 AC1–AC6（`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL` 优先于 `user.*` 且在 `user.useConfigOnly=true` 下仍生效，缺失时按 `EMAIL` 回退，空 `GIT_COMMITTER_EMAIL=""` 产出 `<>`）；`tests/command/format_patch_test.rs` 新增 `signoff_git_committer_env_precedence` 覆盖 AC1–AC6。双后端全过：SQLite `format_patch_test` 389/389、`compat_format_patch_*` 15/15；Redb `format_patch_test` + `compat_format_patch_*` 全过；`rustfmt` 与 `compat_command_docs_examples_section` 1/1 通过。仓库侧 `docs/development/commands/format-patch.md` 已更新（EN/zh-CN 命令页已含 `GIT_COMMITTER_*`）；`COMPATIBILITY.md:224`、网站同步与 `plan-status.md` 交由协调者统一合入。）
 
 **Description:** 按 GC-01 核实 `529 FP-11`（ADR-FP-07）合入后的 `resolve_signoff_identity` 是否严格遵循 Git 规则（`GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL` 优先于 `user.name`/`user.email`，`user.useConfigOnly=true` 时环境变量仍优先，邮箱再回退 `EMAIL`；空邮箱成功输出 `<>`），补齐边缘测试并完成身份切片成功路径验收；3 类 ADR-FP-07 失败路径由自本卡拆出的 `FPG-53` 核实。本卡不关闭 `#881`（完整 `#881` t4036 闭环在 `FPG-51` 达成）。
 

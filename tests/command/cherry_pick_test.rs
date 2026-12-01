@@ -5995,3 +5995,574 @@ fn cherry_pick_continue_commit_reset_author() {
         "author line missing: {body}"
     );
 }
+
+// ============================================================================
+// Issue #631 (I631-02): Vault signing decisions in `libra cherry-pick`
+// ============================================================================
+
+fn run_cp_vault_iso(
+    args: &[&str],
+    cwd: &Path,
+    env_root: &Path,
+    extra: &[(&str, &str)],
+) -> std::process::Output {
+    let home = env_root.join("home");
+    let xdg = home.join(".config");
+    let global_db = home.join("global.db");
+    let system_db = home.join("system.db");
+    let _ = fs::create_dir_all(&xdg);
+    let home_s = home.to_string_lossy().into_owned();
+    let xdg_s = xdg.to_string_lossy().into_owned();
+    let global_s = global_db.to_string_lossy().into_owned();
+    let system_s = system_db.to_string_lossy().into_owned();
+    let mut env: Vec<(&str, &str)> = vec![
+        ("HOME", &home_s),
+        ("XDG_CONFIG_HOME", &xdg_s),
+        ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+        ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+    ];
+    env.extend_from_slice(extra);
+    run_libra_command_with_env(args, cwd, &env)
+}
+
+fn init_cp_vault_repo(env_root: &Path) -> std::path::PathBuf {
+    let repo = env_root.join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_cp_vault_iso(&["init"], &repo, env_root, &[]), "init");
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["config", "user.name", "Vault Tester"],
+            &repo,
+            env_root,
+            &[],
+        ),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["config", "user.email", "vault@example.com"],
+            &repo,
+            env_root,
+            &[],
+        ),
+        "user.email",
+    );
+    fs::write(repo.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(
+        &run_cp_vault_iso(&["add", "base.txt"], &repo, env_root, &[]),
+        "add base",
+    );
+    assert_cli_success(
+        &run_cp_vault_iso(&["commit", "-m", "base"], &repo, env_root, &[]),
+        "commit base",
+    );
+    repo
+}
+
+fn create_cp_side_commit(repo: &Path, env_root: &Path, branch: &str, file: &str) -> String {
+    assert_cli_success(
+        &run_cp_vault_iso(&["switch", "-c", branch, "main"], repo, env_root, &[]),
+        "switch -c",
+    );
+    fs::write(repo.join(file), format!("{branch}\n")).expect("write side");
+    assert_cli_success(
+        &run_cp_vault_iso(&["add", file], repo, env_root, &[]),
+        "add side",
+    );
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["commit", "--no-gpg-sign", "-m", branch],
+            repo,
+            env_root,
+            &[],
+        ),
+        "commit side",
+    );
+    let sha = String::from_utf8_lossy(
+        &run_cp_vault_iso(&["rev-parse", "HEAD"], repo, env_root, &[]).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_cp_vault_iso(&["switch", "main"], repo, env_root, &[]),
+        "switch main",
+    );
+    sha
+}
+
+fn cp_gpgsig_count(repo: &Path, env_root: &Path) -> usize {
+    let out = run_cp_vault_iso(&["cat-file", "-p", "HEAD"], repo, env_root, &[]);
+    assert_cli_success(&out, "cat-file -p HEAD");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("gpgsig "))
+        .count()
+}
+
+fn cp_rev_list_count(repo: &Path, env_root: &Path) -> usize {
+    let out = run_cp_vault_iso(&["rev-list", "--count", "HEAD"], repo, env_root, &[]);
+    assert_cli_success(&out, "rev-list --count HEAD");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("parse count")
+}
+
+fn create_cp_conflict_commit(
+    repo: &Path,
+    env_root: &Path,
+    branch: &str,
+    ours_content: &str,
+    theirs_content: &str,
+) -> String {
+    assert_cli_success(
+        &run_cp_vault_iso(&["switch", "-c", branch, "main"], repo, env_root, &[]),
+        "switch -c conflict",
+    );
+    fs::write(repo.join("base.txt"), theirs_content).expect("write theirs");
+    assert_cli_success(
+        &run_cp_vault_iso(&["add", "base.txt"], repo, env_root, &[]),
+        "add theirs",
+    );
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["commit", "--no-gpg-sign", "-m", branch],
+            repo,
+            env_root,
+            &[],
+        ),
+        "commit theirs",
+    );
+    let sha = String::from_utf8_lossy(
+        &run_cp_vault_iso(&["rev-parse", "HEAD"], repo, env_root, &[]).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_cp_vault_iso(&["switch", "main"], repo, env_root, &[]),
+        "switch main",
+    );
+    fs::write(repo.join("base.txt"), ours_content).expect("write ours");
+    assert_cli_success(
+        &run_cp_vault_iso(&["add", "base.txt"], repo, env_root, &[]),
+        "add ours",
+    );
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["commit", "--no-gpg-sign", "-m", "ours"],
+            repo,
+            env_root,
+            &[],
+        ),
+        "commit ours",
+    );
+    sha
+}
+
+#[test]
+fn vault_signing_precedence_and_signing() {
+    let env_root = tempfile::tempdir().expect("tempdir");
+    let repo = init_cp_vault_repo(env_root.path());
+
+    // AC29-AC30: vault.signing=true + key => gpgsig=1
+    let c1 = create_cp_side_commit(&repo, env_root.path(), "s1", "s1.txt");
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["config", "set", "vault.signing", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing true",
+    );
+    assert_cli_success(
+        &run_cp_vault_iso(&["cherry-pick", &c1], &repo, env_root.path(), &[]),
+        "cherry-pick c1",
+    );
+    assert_eq!(cp_gpgsig_count(&repo, env_root.path()), 1);
+
+    // AC61: commit.gpgSign=false suppresses vault.signing=true
+    let c2 = create_cp_side_commit(&repo, env_root.path(), "s2", "s2.txt");
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["config", "set", "commit.gpgSign", "false"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set commit.gpgSign false",
+    );
+    assert_cli_success(
+        &run_cp_vault_iso(&["cherry-pick", &c2], &repo, env_root.path(), &[]),
+        "cherry-pick c2",
+    );
+    assert_eq!(cp_gpgsig_count(&repo, env_root.path()), 0);
+
+    // AC62: --no-gpg-sign suppresses vault.signing=true
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["config", "unset", "commit.gpgSign"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "unset commit.gpgSign",
+    );
+    let c3 = create_cp_side_commit(&repo, env_root.path(), "s3", "s3.txt");
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["cherry-pick", "--no-gpg-sign", &c3],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "cherry-pick --no-gpg-sign c3",
+    );
+    assert_eq!(cp_gpgsig_count(&repo, env_root.path()), 0);
+
+    // AC63: -S overrides vault.signing=false
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["config", "set", "vault.signing", "false"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing false",
+    );
+    let c4 = create_cp_side_commit(&repo, env_root.path(), "s4", "s4.txt");
+    assert_cli_success(
+        &run_cp_vault_iso(&["cherry-pick", "-S", &c4], &repo, env_root.path(), &[]),
+        "cherry-pick -S c4",
+    );
+    assert_eq!(cp_gpgsig_count(&repo, env_root.path()), 1);
+
+    // AC65: commit.gpgSign=true with vault.signing unset signs
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["config", "unset", "vault.signing"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "unset vault.signing",
+    );
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["config", "set", "commit.gpgSign", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set commit.gpgSign true",
+    );
+    let c5 = create_cp_side_commit(&repo, env_root.path(), "s5", "s5.txt");
+    assert_cli_success(
+        &run_cp_vault_iso(&["cherry-pick", &c5], &repo, env_root.path(), &[]),
+        "cherry-pick c5",
+    );
+    assert_eq!(cp_gpgsig_count(&repo, env_root.path()), 1);
+}
+
+#[test]
+fn vault_signing_missing_key_reports_auth_code() {
+    let env_root = tempfile::tempdir().expect("tempdir");
+    let repo = init_cp_vault_repo(env_root.path());
+    let side = create_cp_side_commit(&repo, env_root.path(), "side", "side.txt");
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["config", "set", "vault.signing", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing true",
+    );
+    let keys_dir = env_root.path().join("home/.libra/vault-keys");
+    let keys_off = env_root.path().join("home/.libra/vault-keys.off");
+    fs::rename(&keys_dir, &keys_off).expect("move keys aside");
+
+    let out = run_cp_vault_iso(&["cherry-pick", &side], &repo, env_root.path(), &[]);
+    assert!(!out.status.success(), "AC31/AC67 missing key must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.to_ascii_lowercase().contains("unseal"),
+        "AC32: {stderr}"
+    );
+    assert!(
+        stderr.contains("Error-Code: LBR-AUTH-001"),
+        "AC67 expected LBR-AUTH-001 (not LBR-IO-002):\n{stderr}"
+    );
+    fs::rename(&keys_off, &keys_dir).expect("restore keys");
+}
+
+#[test]
+fn vault_signing_config_error_reports_io_code() {
+    let env_root = tempfile::tempdir().expect("tempdir");
+    let repo = init_cp_vault_repo(env_root.path());
+    let side = create_cp_side_commit(&repo, env_root.path(), "side", "side.txt");
+    let out = run_cp_vault_iso(
+        &["cherry-pick", &side],
+        &repo,
+        env_root.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            (
+                "LIBRA_TEST_VAULT_SIGNING_CONFIG_ERROR",
+                "injected read fault",
+            ),
+        ],
+    );
+    assert!(!out.status.success(), "AC68 config error must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Error-Code: LBR-IO-001"),
+        "AC68 expected LBR-IO-001:\n{stderr}"
+    );
+}
+
+#[test]
+fn vault_signing_policy_snapshot_survives_conflict() {
+    // AC70: Force (-S) snapshot survives conflict even if vault.signing=false
+    {
+        let env_root = tempfile::tempdir().expect("tempdir");
+        let repo = init_cp_vault_repo(env_root.path());
+        let sha =
+            create_cp_conflict_commit(&repo, env_root.path(), "c_force", "ours1\n", "theirs1\n");
+        assert_cli_success(
+            &run_cp_vault_iso(
+                &["config", "set", "vault.signing", "false"],
+                &repo,
+                env_root.path(),
+                &[],
+            ),
+            "vault.signing false",
+        );
+        let conflict = run_cp_vault_iso(&["cherry-pick", "-S", &sha], &repo, env_root.path(), &[]);
+        assert!(!conflict.status.success(), "expected conflict");
+        fs::write(repo.join("base.txt"), "resolved1\n").expect("resolve");
+        assert_cli_success(
+            &run_cp_vault_iso(&["add", "base.txt"], &repo, env_root.path(), &[]),
+            "add resolved",
+        );
+        assert_cli_success(
+            &run_cp_vault_iso(&["cherry-pick", "--continue"], &repo, env_root.path(), &[]),
+            "AC70 continue -S",
+        );
+        assert_eq!(
+            cp_gpgsig_count(&repo, env_root.path()),
+            1,
+            "AC70 Force snapshot must sign"
+        );
+    }
+
+    // AC71: Disable (--no-gpg-sign) snapshot survives conflict even if vault.signing=true
+    {
+        let env_root = tempfile::tempdir().expect("tempdir");
+        let repo = init_cp_vault_repo(env_root.path());
+        let sha =
+            create_cp_conflict_commit(&repo, env_root.path(), "c_dis", "ours2\n", "theirs2\n");
+        assert_cli_success(
+            &run_cp_vault_iso(
+                &["config", "set", "vault.signing", "true"],
+                &repo,
+                env_root.path(),
+                &[],
+            ),
+            "vault.signing true",
+        );
+        let conflict = run_cp_vault_iso(
+            &["cherry-pick", "--no-gpg-sign", &sha],
+            &repo,
+            env_root.path(),
+            &[],
+        );
+        assert!(!conflict.status.success(), "expected conflict");
+        fs::write(repo.join("base.txt"), "resolved2\n").expect("resolve");
+        assert_cli_success(
+            &run_cp_vault_iso(&["add", "base.txt"], &repo, env_root.path(), &[]),
+            "add resolved",
+        );
+        assert_cli_success(
+            &run_cp_vault_iso(&["cherry-pick", "--continue"], &repo, env_root.path(), &[]),
+            "AC71 continue --no-gpg-sign",
+        );
+        assert_eq!(
+            cp_gpgsig_count(&repo, env_root.path()),
+            0,
+            "AC71 Disable snapshot must not sign"
+        );
+    }
+
+    // AC72: InheritVault snapshot preserved across mid-conflict config change
+    {
+        let env_root = tempfile::tempdir().expect("tempdir");
+        let repo = init_cp_vault_repo(env_root.path());
+        let sha =
+            create_cp_conflict_commit(&repo, env_root.path(), "c_inh", "ours3\n", "theirs3\n");
+        assert_cli_success(
+            &run_cp_vault_iso(
+                &["config", "set", "vault.signing", "true"],
+                &repo,
+                env_root.path(),
+                &[],
+            ),
+            "vault.signing true",
+        );
+        let conflict = run_cp_vault_iso(&["cherry-pick", &sha], &repo, env_root.path(), &[]);
+        assert!(!conflict.status.success(), "expected conflict");
+        // Flip config mid-conflict — snapshot from start must still govern!
+        assert_cli_success(
+            &run_cp_vault_iso(
+                &["config", "set", "vault.signing", "false"],
+                &repo,
+                env_root.path(),
+                &[],
+            ),
+            "flip vault.signing false mid-conflict",
+        );
+        fs::write(repo.join("base.txt"), "resolved3\n").expect("resolve");
+        assert_cli_success(
+            &run_cp_vault_iso(&["add", "base.txt"], &repo, env_root.path(), &[]),
+            "add resolved",
+        );
+        assert_cli_success(
+            &run_cp_vault_iso(&["cherry-pick", "--continue"], &repo, env_root.path(), &[]),
+            "AC72 continue InheritVault",
+        );
+        assert_eq!(
+            cp_gpgsig_count(&repo, env_root.path()),
+            1,
+            "AC72 InheritVault snapshot must survive mid-conflict config change"
+        );
+    }
+
+    // AC73: InheritVault snapshot fails with LBR-AUTH-001 when key removed before --continue
+    {
+        let env_root = tempfile::tempdir().expect("tempdir");
+        let repo = init_cp_vault_repo(env_root.path());
+        let sha =
+            create_cp_conflict_commit(&repo, env_root.path(), "c_key", "ours4\n", "theirs4\n");
+        assert_cli_success(
+            &run_cp_vault_iso(
+                &["config", "set", "vault.signing", "true"],
+                &repo,
+                env_root.path(),
+                &[],
+            ),
+            "vault.signing true",
+        );
+        let conflict = run_cp_vault_iso(&["cherry-pick", &sha], &repo, env_root.path(), &[]);
+        assert!(!conflict.status.success(), "expected conflict");
+        fs::write(repo.join("base.txt"), "resolved4\n").expect("resolve");
+        assert_cli_success(
+            &run_cp_vault_iso(&["add", "base.txt"], &repo, env_root.path(), &[]),
+            "add resolved",
+        );
+        let keys_dir = env_root.path().join("home/.libra/vault-keys");
+        let keys_off = env_root.path().join("home/.libra/vault-keys.off");
+        fs::rename(&keys_dir, &keys_off).expect("move keys aside");
+        let cont = run_cp_vault_iso(&["cherry-pick", "--continue"], &repo, env_root.path(), &[]);
+        assert!(
+            !cont.status.success(),
+            "AC73 continue without key must fail"
+        );
+        let stderr = String::from_utf8_lossy(&cont.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-AUTH-001"),
+            "AC73 expected LBR-AUTH-001:\n{stderr}"
+        );
+        fs::rename(&keys_off, &keys_dir).expect("restore keys");
+    }
+}
+
+#[test]
+fn vault_signing_continue_missing_key_leaves_head_and_count() {
+    let env_root = tempfile::tempdir().expect("tempdir");
+    let repo = init_cp_vault_repo(env_root.path());
+    let sha = create_cp_conflict_commit(&repo, env_root.path(), "c_cnt", "ours5\n", "theirs5\n");
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["config", "set", "vault.signing", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "vault.signing true",
+    );
+    let conflict = run_cp_vault_iso(&["cherry-pick", &sha], &repo, env_root.path(), &[]);
+    assert!(!conflict.status.success(), "expected conflict");
+    fs::write(repo.join("base.txt"), "resolved5\n").expect("resolve");
+    assert_cli_success(
+        &run_cp_vault_iso(&["add", "base.txt"], &repo, env_root.path(), &[]),
+        "add resolved",
+    );
+    let head_before = String::from_utf8_lossy(
+        &run_cp_vault_iso(&["rev-parse", "HEAD"], &repo, env_root.path(), &[]).stdout,
+    )
+    .trim()
+    .to_string();
+    let count_before = cp_rev_list_count(&repo, env_root.path());
+    let keys_dir = env_root.path().join("home/.libra/vault-keys");
+    let keys_off = env_root.path().join("home/.libra/vault-keys.off");
+    fs::rename(&keys_dir, &keys_off).expect("move keys aside");
+
+    let cont = run_cp_vault_iso(&["cherry-pick", "--continue"], &repo, env_root.path(), &[]);
+    assert!(!cont.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_cp_vault_iso(&["rev-parse", "HEAD"], &repo, env_root.path(), &[]).stdout
+        )
+        .trim(),
+        head_before,
+        "AC74 HEAD must not move"
+    );
+    assert_eq!(
+        cp_rev_list_count(&repo, env_root.path()),
+        count_before,
+        "AC75 commit count must not change"
+    );
+    fs::rename(&keys_off, &keys_dir).expect("restore keys");
+}
+
+#[test]
+fn vault_signing_failure_leaves_commit_count_unchanged() {
+    let env_root = tempfile::tempdir().expect("tempdir");
+    let repo = init_cp_vault_repo(env_root.path());
+    let side = create_cp_side_commit(&repo, env_root.path(), "side_fail", "side_fail.txt");
+    assert_cli_success(
+        &run_cp_vault_iso(
+            &["config", "set", "vault.signing", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "vault.signing true",
+    );
+    let head_before = String::from_utf8_lossy(
+        &run_cp_vault_iso(&["rev-parse", "HEAD"], &repo, env_root.path(), &[]).stdout,
+    )
+    .trim()
+    .to_string();
+    let count_before = cp_rev_list_count(&repo, env_root.path());
+    let keys_dir = env_root.path().join("home/.libra/vault-keys");
+    let keys_off = env_root.path().join("home/.libra/vault-keys.off");
+    fs::rename(&keys_dir, &keys_off).expect("move keys aside");
+
+    let out = run_cp_vault_iso(&["cherry-pick", &side], &repo, env_root.path(), &[]);
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_cp_vault_iso(&["rev-parse", "HEAD"], &repo, env_root.path(), &[]).stdout
+        )
+        .trim(),
+        head_before,
+        "AC33 HEAD must remain unchanged"
+    );
+    assert_eq!(
+        cp_rev_list_count(&repo, env_root.path()),
+        count_before,
+        "AC79 commit count must remain unchanged"
+    );
+    fs::rename(&keys_off, &keys_dir).expect("restore keys");
+}

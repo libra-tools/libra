@@ -1442,13 +1442,15 @@ async fn edit_interactive_commit_message(commit_id: ObjectHash) -> Result<Object
     let (committer, _) = crate::command::commit::create_committer_signature()
         .await
         .map_err(|error| RebaseError::IdentityMissing(error.to_string()))?;
-    let new_commit = Commit::new(
-        commit.author.clone(),
+    let new_commit = finalize_replayed_commit(UnsignedReplayContent {
+        author: commit.author.clone(),
         committer,
-        commit.tree_id,
-        commit.parent_commit_ids.clone(),
-        trimmed,
-    );
+        tree_id: commit.tree_id,
+        parents: commit.parent_commit_ids.clone(),
+        message: trimmed.to_string(),
+    })
+    .await
+    .map_err(|error| RebaseError::Finalize(error.into_detail()))?;
     save_object(&new_commit, &new_commit.id)
         .map_err(|error| RebaseError::CommitSave(error.to_string()))?;
     Ok(new_commit.id)
@@ -2139,13 +2141,15 @@ async fn amend_head_from_index_if_staged(state: &mut RebaseState) -> Result<(), 
         .await
         .map_err(|error| RebaseError::IdentityMissing(error.to_string()))?;
     let (clean, _) = parse_commit_msg(&head_commit.message);
-    let new_commit = Commit::new(
-        head_commit.author.clone(),
+    let new_commit = finalize_replayed_commit(UnsignedReplayContent {
+        author: head_commit.author.clone(),
         committer,
-        new_tree_id,
-        head_commit.parent_commit_ids.clone(),
-        clean.trim(),
-    );
+        tree_id: new_tree_id,
+        parents: head_commit.parent_commit_ids.clone(),
+        message: clean.trim().to_string(),
+    })
+    .await
+    .map_err(|error| RebaseError::Finalize(error.into_detail()))?;
     save_object(&new_commit, &new_commit.id)
         .map_err(|error| RebaseError::CommitSave(error.to_string()))?;
     update_detached_head_auto(new_commit.id).await?;
@@ -4129,6 +4133,12 @@ async fn continue_replay(
 ) -> Result<RebaseReplaySummary, RebaseError> {
     let rerere_autoupdate = persisted_rerere_autoupdate()?;
     let interactive = rebase_aux_is_interactive();
+    let ends_with_edit = interactive
+        && state
+            .todo_actions
+            .back()
+            .copied()
+            .is_some_and(|action| action == RebaseTodoAction::Edit);
     let mut squash_needs_editor = false;
     let mut summary = RebaseReplaySummary::default();
 
@@ -4322,10 +4332,10 @@ async fn continue_replay(
     }
 
     // All commits replayed successfully - finalize unless interactive
-    // instructions (exec/break/later picks) are still waiting.
+    // instructions (exec/break/later picks) or an `edit` stop are waiting.
     if interactive {
         consume_leading_interactive_drops()?;
-        if interactive_has_remaining_work() {
+        if ends_with_edit || interactive_has_remaining_work() {
             return Ok(summary);
         }
     }
@@ -6325,37 +6335,26 @@ async fn create_replayed_commit(
     let (committer, _) = crate::command::commit::create_committer_signature()
         .await
         .map_err(|error| ReplayCommitError::Identity(error.to_string()))?;
-    let built = match action {
-        // SA-08a: a plain pick goes through the single signing exit. The
-        // `--signoff` path keeps the legacy shape until SA-08h moves it.
-        RebaseTodoAction::Pick if signoff.is_none() => {
-            let content = UnsignedReplayContent {
+    let mut content = match action {
+        RebaseTodoAction::Pick | RebaseTodoAction::Reword | RebaseTodoAction::Edit => {
+            UnsignedReplayContent {
                 author: original_commit.author.clone(),
                 committer,
                 tree_id,
                 parents: vec![new_parent_id],
                 message: parse_commit_msg(&original_commit.message).0.to_string(),
-            };
-            return finalize_replayed_commit(content).await;
+            }
         }
-        RebaseTodoAction::Pick => Ok(Commit::new(
-            original_commit.author.clone(),
-            committer,
-            tree_id,
-            vec![new_parent_id],
-            &original_commit.message,
-        )),
         RebaseTodoAction::Fixup => {
             let target: Commit = load_object(&new_parent_id)
                 .map_err(|error| ReplayCommitError::ObjectLoad(error.to_string()))?;
-            return finalize_replayed_commit(UnsignedReplayContent {
+            UnsignedReplayContent {
                 author: target.author.clone(),
                 committer,
                 tree_id,
                 parents: target.parent_commit_ids.clone(),
                 message: parse_commit_msg(&target.message).0.to_string(),
-            })
-            .await;
+            }
         }
         RebaseTodoAction::Squash => {
             let target: Commit = load_object(&new_parent_id)
@@ -6363,14 +6362,13 @@ async fn create_replayed_commit(
             let (target_clean, _) = parse_commit_msg(&target.message);
             let (this_clean, _) = parse_commit_msg(&original_commit.message);
             let message = format!("{}\n\n{}", target_clean.trim(), this_clean.trim());
-            return finalize_replayed_commit(UnsignedReplayContent {
+            UnsignedReplayContent {
                 author: target.author.clone(),
                 committer,
                 tree_id,
                 parents: target.parent_commit_ids.clone(),
                 message,
-            })
-            .await;
+            }
         }
         RebaseTodoAction::Amend => {
             let target: Commit = load_object(&new_parent_id)
@@ -6378,62 +6376,35 @@ async fn create_replayed_commit(
             // The replacement message is unsigned content; the signing exit
             // decides whether the folded commit gets a fresh signature.
             let message = amend_replacement_message(&original_commit.message);
-            return finalize_replayed_commit(UnsignedReplayContent {
+            UnsignedReplayContent {
                 author: target.author.clone(),
                 committer,
                 tree_id,
                 parents: target.parent_commit_ids.clone(),
                 message,
-            })
-            .await;
-        }
-        RebaseTodoAction::Reword | RebaseTodoAction::Edit => {
-            return finalize_replayed_commit(UnsignedReplayContent {
-                author: original_commit.author.clone(),
-                committer,
-                tree_id,
-                parents: vec![new_parent_id],
-                message: parse_commit_msg(&original_commit.message).0.to_string(),
-            })
-            .await;
+            }
         }
         RebaseTodoAction::FixupKeep | RebaseTodoAction::FixupKeepEdit => {
             let target: Commit = load_object(&new_parent_id)
                 .map_err(|error| ReplayCommitError::ObjectLoad(error.to_string()))?;
             let (this_clean, _) = parse_commit_msg(&original_commit.message);
-            return finalize_replayed_commit(UnsignedReplayContent {
+            UnsignedReplayContent {
                 author: target.author.clone(),
                 committer,
                 tree_id,
                 parents: target.parent_commit_ids.clone(),
                 message: this_clean.trim().to_string(),
-            })
-            .await;
+            }
         }
-    }?;
-    // `--signoff` adds the trailer to every replayed commit. `append_trailers`
-    // keeps an existing trailer block intact and skips a duplicate line, which
-    // is exactly Git's `--signoff` behaviour on an already-signed commit.
-    let Some(line) = signoff else {
-        return Ok(built);
     };
-    let (clean, gpg) = parse_commit_msg(&built.message);
-    let signed = crate::command::commit::append_trailers(clean, &[line.to_string()]);
-    Ok(Commit::new(
-        built.author.clone(),
-        built.committer.clone(),
-        built.tree_id,
-        built.parent_commit_ids.clone(),
-        &rejoin_commit_message(&signed, gpg),
-    ))
-}
-
-/// Re-attach the original `gpgsig` header (if any) after rewriting a message.
-fn rejoin_commit_message(message: &str, gpg: Option<&str>) -> String {
-    match gpg {
-        Some(signature) => format!("{message}\n\n{signature}"),
-        None => message.to_string(),
+    // SA-08h: `--signoff` adds the trailer to unsigned content BEFORE
+    // `finalize_replayed_commit` signs the final commit. `append_trailers`
+    // keeps an existing trailer block intact and skips a duplicate line.
+    if let Some(line) = signoff {
+        content.message =
+            crate::command::commit::append_trailers(&content.message, &[line.to_string()]);
     }
+    finalize_replayed_commit(content).await
 }
 
 fn amend_replacement_message(message: &str) -> String {

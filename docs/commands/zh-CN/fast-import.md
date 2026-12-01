@@ -23,6 +23,10 @@ A from line may name a full refs/ path or a full object ID followed by ^0.
 
 上述窄 `^0` 剥层语法仅用于 `commit`、`tag` 与 `reset` 的 `from` 行（支持把注释 tag 剥到目标提交）；裸引用名、短哈希及其它修订后缀仍被拒绝。
 
+Without a from line, a commit continues from the tip that this stream last set for the same ref.
+
+无 `from` 的同引用后续提交沿用流内尖端，`reset` 清除或重设尖端（`checkpoint` 保留尖端），`refs/notes/*` 引用除外（仍走独立 notes 暂存路径）。
+
 路径支持 Git C 风格 quoting；绝对、空、遍历路径或 Libra tree 模型无法表示的非 UTF-8 路径会被拒绝。commit/tag 消息也必须是 UTF-8，无法表示时会失败而不是有损改写。`M` 会校验文件 mode 与对象类型，避免写出损坏的 tree entry。
 
 分支和 tag 写入正常 ref 存储。`refs/notes/*` commit 无论使用 `N` 记录还是 Git 的 notes-tree 形式，都会翻译为 Libra notes 表。其他 ref 命名空间 fail-closed。

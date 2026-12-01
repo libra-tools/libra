@@ -56,18 +56,30 @@ from, or `eval` it into the current shell for a one-off session.
 
 ## Examples
 
-```bash
-# bash: install system-wide
-libra completions bash | sudo tee /etc/bash_completion.d/libra >/dev/null
+### POSIX shells (bash, zsh, fish, elvish)
 
-# bash: generate completion for the `lba` alias
-libra completions bash --bin-name lba > ~/.local/share/bash-completion/completions/lba
+```bash
+# bash: user-local completion file
+mkdir -p "$HOME/.local/share/bash-completion/completions"
+libra completions bash > "$HOME/.local/share/bash-completion/completions/libra"
+
+# bash: generate completion for the `lba` alias using --bin-name
+libra completions bash --bin-name lba > "$HOME/.local/share/bash-completion/completions/lba"
 
 # zsh: drop into a directory on $fpath
-libra completions zsh > ~/.zsh/completions/_libra
+mkdir -p "$HOME/.zsh/completions"
+libra completions zsh > "$HOME/.zsh/completions/_libra"
+libra completions zsh --bin-name lba > "$HOME/.zsh/completions/_lba"
 
 # fish
-libra completions fish > ~/.config/fish/completions/libra.fish
+mkdir -p "$HOME/.config/fish/completions"
+libra completions fish > "$HOME/.config/fish/completions/libra.fish"
+libra completions fish --bin-name lba > "$HOME/.config/fish/completions/lba.fish"
+
+# elvish
+mkdir -p "$HOME/.config/elvish/lib"
+libra completions elvish > "$HOME/.config/elvish/lib/libra.elv"
+libra completions elvish --bin-name lba > "$HOME/.config/elvish/lib/lba.elv"
 
 # Load into the current shell without installing
 eval "$(libra completions bash)"
@@ -75,6 +87,21 @@ eval "$(libra completions bash)"
 # Structured output for tooling
 libra --json completions bash
 ```
+
+### Windows PowerShell
+
+```powershell
+# Save static completion script to a user-local file and dot-source it from $PROFILE
+New-Item -ItemType Directory -Force -Path (Join-Path $HOME '.config\libra\completions') | Out-Null
+libra completions powershell | Set-Content -Path (Join-Path $HOME '.config\libra\completions\libra.ps1') -Encoding UTF8
+# Then add to $PROFILE:  . (Join-Path $HOME '.config\libra\completions\libra.ps1')
+
+# Register the `lba` alias using --bin-name lba
+libra completions powershell --bin-name lba | Set-Content -Path (Join-Path $HOME '.config\libra\completions\lba.ps1') -Encoding UTF8
+# Then add to $PROFILE:  . (Join-Path $HOME '.config\libra\completions\lba.ps1')
+```
+
+> Both `install.sh` (POSIX) and `install.ps1` (Windows PowerShell) print these opt-in static installation commands after a successful install (including `--bin-name lba` when the optional `lba` alias is installed). Neither installer writes shell completion files or modifies PowerShell `$PROFILE` automatically.
 
 ## Comparison with Git
 

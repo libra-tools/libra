@@ -37,18 +37,30 @@ libra completions [--bin-name <NAME>] <shell>
 
 ## 示例
 
-```bash
-# bash：系统级安装
-libra completions bash | sudo tee /etc/bash_completion.d/libra >/dev/null
+### POSIX Shell（bash、zsh、fish、elvish）
 
-# bash：为 `lba` 别名生成补全脚本
-libra completions bash --bin-name lba > ~/.local/share/bash-completion/completions/lba
+```bash
+# bash：安装到当前用户补全目录
+mkdir -p "$HOME/.local/share/bash-completion/completions"
+libra completions bash > "$HOME/.local/share/bash-completion/completions/libra"
+
+# bash：使用 --bin-name 为 `lba` 别名生成补全脚本
+libra completions bash --bin-name lba > "$HOME/.local/share/bash-completion/completions/lba"
 
 # zsh：放入 $fpath 中的某个目录
-libra completions zsh > ~/.zsh/completions/_libra
+mkdir -p "$HOME/.zsh/completions"
+libra completions zsh > "$HOME/.zsh/completions/_libra"
+libra completions zsh --bin-name lba > "$HOME/.zsh/completions/_lba"
 
 # fish
-libra completions fish > ~/.config/fish/completions/libra.fish
+mkdir -p "$HOME/.config/fish/completions"
+libra completions fish > "$HOME/.config/fish/completions/libra.fish"
+libra completions fish --bin-name lba > "$HOME/.config/fish/completions/lba.fish"
+
+# elvish
+mkdir -p "$HOME/.config/elvish/lib"
+libra completions elvish > "$HOME/.config/elvish/lib/libra.elv"
+libra completions elvish --bin-name lba > "$HOME/.config/elvish/lib/lba.elv"
 
 # 不安装，直接加载到当前 shell
 eval "$(libra completions bash)"
@@ -56,6 +68,21 @@ eval "$(libra completions bash)"
 # 面向工具的结构化输出
 libra --json completions bash
 ```
+
+### Windows PowerShell
+
+```powershell
+# 将静态补全脚本保存到用户目录，并在 $PROFILE 中 dot-source
+New-Item -ItemType Directory -Force -Path (Join-Path $HOME '.config\libra\completions') | Out-Null
+libra completions powershell | Set-Content -Path (Join-Path $HOME '.config\libra\completions\libra.ps1') -Encoding UTF8
+# 然后在 $PROFILE 中添加：. (Join-Path $HOME '.config\libra\completions\libra.ps1')
+
+# 使用 --bin-name lba 为 `lba` 别名注册补全
+libra completions powershell --bin-name lba | Set-Content -Path (Join-Path $HOME '.config\libra\completions\lba.ps1') -Encoding UTF8
+# 然后在 $PROFILE 中添加：. (Join-Path $HOME '.config\libra\completions\lba.ps1')
+```
+
+> `install.sh`（POSIX）与 `install.ps1`（Windows PowerShell）在安装成功后都会打印上述可选的静态补全安装指引（启用 `lba` 别名时一并给出 `--bin-name lba` 命令）；安装脚本绝不会自动写入任何 shell 补全文件或修改 PowerShell `$PROFILE`。
 
 ## 与 Git 对比
 

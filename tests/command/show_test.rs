@@ -2439,3 +2439,117 @@ fn show_issue1055_index_path_pretty() {
     assert_cli_success(&out, "show :hello with format.pretty=oneline");
     assert_eq!(out.stdout, b"hello\n");
 }
+
+// ---------------------------------------------------------------------------
+// I979-01 (#979): `--pretty=format:` must not append a terminating newline
+// ---------------------------------------------------------------------------
+
+fn setup_i979_single_commit_repo(message: &str) -> tempfile::TempDir {
+    let repo = tempfile::tempdir().expect("tempdir");
+    super::init_repo_via_cli(repo.path());
+    super::configure_identity_via_cli(repo.path());
+    fs::write(repo.path().join("f"), "a\n").expect("write f");
+    assert_cli_success(&run_libra_command(&["add", "f"], repo.path()), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", message, "--no-verify"], repo.path()),
+        "commit",
+    );
+    repo
+}
+
+#[test]
+fn format_body_without_body_is_zero_bytes() {
+    let repo = setup_i979_single_commit_repo("only subject");
+    let out = run_libra_command(&["show", "-s", "--pretty=format:%b", "HEAD"], repo.path());
+    assert_cli_success(&out, "show -s --pretty=format:%b HEAD");
+    assert_eq!(out.stdout, b"", "AC7: %b without body must be 0 bytes");
+}
+
+#[test]
+fn format_subject_has_no_trailing_newline() {
+    let repo = setup_i979_single_commit_repo("only subject");
+    let out = run_libra_command(&["show", "-s", "--pretty=format:%s", "HEAD"], repo.path());
+    assert_cli_success(&out, "show -s --pretty=format:%s HEAD");
+    assert_eq!(out.stdout, b"only subject");
+}
+
+#[test]
+fn tformat_subject_has_one_trailing_newline() {
+    let repo = setup_i979_single_commit_repo("only subject");
+    let out = run_libra_command(&["show", "-s", "--pretty=tformat:%s", "HEAD"], repo.path());
+    assert_cli_success(&out, "show -s --pretty=tformat:%s HEAD");
+    assert_eq!(out.stdout, b"only subject\n");
+}
+
+#[test]
+fn format_alias_matches_pretty_format() {
+    let repo = setup_i979_single_commit_repo("only subject");
+    let via_format = run_libra_command(&["show", "-s", "--format=format:%s", "HEAD"], repo.path());
+    let via_pretty = run_libra_command(&["show", "-s", "--pretty=format:%s", "HEAD"], repo.path());
+    assert_cli_success(&via_format, "show --format=format:%s");
+    assert_cli_success(&via_pretty, "show --pretty=format:%s");
+    assert_eq!(via_format.stdout, via_pretty.stdout);
+}
+
+#[test]
+fn default_output_unchanged_by_terminator_work() {
+    let repo = setup_i979_single_commit_repo("only subject");
+    let out = run_libra_command(&["show", "-s", "--color=never", "HEAD"], repo.path());
+    assert_cli_success(&out, "show -s default");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("commit "), "{text}");
+    assert!(text.contains("\nAuthor: "), "{text}");
+    assert!(text.contains("\nDate:   "), "{text}");
+    assert!(text.ends_with("\n\n    only subject\n"), "{text}");
+}
+
+#[test]
+fn oneline_output_unchanged_by_terminator_work() {
+    let repo = setup_i979_single_commit_repo("only subject");
+    let short_hash = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "--short", "HEAD"], repo.path()).stdout,
+    )
+    .trim()
+    .to_string();
+    let out = run_libra_command(
+        &["show", "-s", "--oneline", "--color=never", "HEAD"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "show -s --oneline");
+    assert_eq!(
+        out.stdout,
+        format!("{short_hash} only subject\n").as_bytes()
+    );
+}
+
+#[test]
+fn format_raw_body_single_commit_keeps_newline() {
+    let repo = setup_i979_single_commit_repo("only subject");
+    let out = run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], repo.path());
+    assert_cli_success(&out, "show -s --pretty=format:%B HEAD");
+    assert_eq!(out.stdout, b"only subject\n");
+}
+
+#[test]
+fn bare_template_subject_has_one_trailing_newline() {
+    let repo = setup_i979_single_commit_repo("only subject");
+    let out = run_libra_command(&["show", "-s", "--pretty=%s", "HEAD"], repo.path());
+    assert_cli_success(&out, "show -s --pretty=%s HEAD");
+    assert_eq!(out.stdout, b"only subject\n");
+}
+
+#[test]
+fn format_alias_has_no_trailing_newline() {
+    let repo = setup_i979_single_commit_repo("only subject");
+    let out = run_libra_command(&["show", "-s", "--format=format:%s", "HEAD"], repo.path());
+    assert_cli_success(&out, "show -s --format=format:%s HEAD");
+    assert_eq!(out.stdout, b"only subject");
+}
+
+#[test]
+fn pretty_format_has_no_trailing_newline() {
+    let repo = setup_i979_single_commit_repo("only subject");
+    let out = run_libra_command(&["show", "-s", "--pretty=format:%s", "HEAD"], repo.path());
+    assert_cli_success(&out, "show -s --pretty=format:%s HEAD");
+    assert_eq!(out.stdout, b"only subject");
+}

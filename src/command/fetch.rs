@@ -109,6 +109,28 @@ impl RemoteClient {
         remote: Option<&str>,
         host_key_confirmation: Option<HostKeyConfirmation>,
     ) -> Result<Self, String> {
+        // ADR-I1048-01: intercept `ext::` before `is_ssh_spec` so denied or
+        // external specs never fall through to SCP-style SSH (`host=ext`).
+        if crate::internal::protocol::allow_policy::is_ext_spec(spec) {
+            let local_target = if util::try_get_storage_path(None).is_ok() {
+                crate::internal::config::LocalIdentityTarget::CurrentRepo
+            } else {
+                crate::internal::config::LocalIdentityTarget::None
+            };
+            match crate::internal::protocol::allow_policy::evaluate_ext_policy(local_target).await {
+                Ok(crate::internal::protocol::allow_policy::ProtocolPolicyDecision::Deny) => {
+                    return Err("transport 'ext' not allowed".to_string());
+                }
+                Ok(crate::internal::protocol::allow_policy::ProtocolPolicyDecision::Allow) => {
+                    return Err(
+                        "transport 'ext' is allowed by policy, but ext:: subprocess transport is not yet enabled"
+                            .to_string(),
+                    );
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+
         // Check for SSH-style URLs first (before Url::parse which doesn't handle SCP-style)
         if is_ssh_spec(spec) {
             let client = configure_ssh_client(

@@ -350,6 +350,26 @@ pub fn write_regular_file_beneath(
     write_regular_file_beneath_platform(root, rel, bytes, create)
 }
 
+/// Remove a regular file beneath an already-pinned root without following a
+/// symlink or reparse point at any path component.
+///
+/// On Unix, traversal uses `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and
+/// deletion uses `unlinkat` directly on the verified parent directory
+/// descriptor. On Windows, the leaf handle is opened with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, verified to be a non-reparse regular file
+/// beneath `root` via `assert_handle_beneath`, and unlinked via
+/// `SetFileInformationByHandle(FileDispositionInfo)` on that exact handle.
+pub fn remove_regular_file_beneath(root: &fs::File, rel: &Path) -> io::Result<()> {
+    if rel.is_absolute() || is_root_rel(rel) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath file path must be a non-empty relative path",
+        ));
+    }
+    reject_dotdot(rel)?;
+    remove_regular_file_beneath_platform(root, rel)
+}
+
 /// Read a symlink's target bytes relative to a pinned root and parent
 /// descriptor. This never follows the symlink or reopens it by pathname.
 pub fn read_symlink_beneath(root: &fs::File, rel: &Path) -> io::Result<Vec<u8>> {
@@ -526,6 +546,46 @@ fn write_regular_file_beneath_platform(
     file.set_len(0)?;
     io::Write::write_all(&mut file, bytes)?;
     io::Write::flush(&mut file)
+}
+
+#[cfg(unix)]
+fn remove_regular_file_beneath_platform(root: &fs::File, rel: &Path) -> io::Result<()> {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, io::AsRawFd},
+    };
+
+    let parent = rel.parent().filter(|parent| !is_root_rel(parent));
+    let name = rel.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath file path has no final component",
+        )
+    })?;
+    let directory = match parent {
+        Some(parent) => open_beneath(root, parent)?,
+        None => dup_file(root)?,
+    };
+    let lstat = lstat_beneath(&directory, Path::new(name))?;
+    if lstat.is_symlink || !lstat.is_file {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath file path is not a regular file",
+        ));
+    }
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath file name contains NUL",
+        )
+    })?;
+    // SAFETY: `directory` is an open, verified directory descriptor beneath `root` and `c_name` is a valid NUL-terminated path segment.
+    let rc = unsafe { libc::unlinkat(directory.as_raw_fd(), c_name.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = directory.sync_all();
+    Ok(())
 }
 
 fn read_symlink_in_dir(
@@ -1649,6 +1709,84 @@ fn write_regular_file_beneath_platform(
     file.set_len(0)?;
     io::Write::write_all(&mut file, bytes)?;
     io::Write::flush(&mut file)
+}
+
+#[cfg(windows)]
+fn remove_regular_file_beneath_platform(root: &fs::File, rel: &Path) -> io::Result<()> {
+    use std::{
+        mem::size_of,
+        os::windows::io::{AsRawHandle, FromRawHandle},
+        ptr,
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FileDispositionInfo, GetFileInformationByHandle, OPEN_EXISTING, SYNCHRONIZE,
+            SetFileInformationByHandle,
+        },
+    };
+
+    let parent = rel.parent().filter(|parent| !is_root_rel(parent));
+    let name = rel.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath file path has no final component",
+        )
+    })?;
+    let directory = match parent {
+        Some(parent) => open_beneath(root, parent)?,
+        None => dup_file(root)?,
+    };
+    let root_path = final_path_name(root.as_raw_handle() as HANDLE)?;
+    let directory_path = final_path_name(directory.as_raw_handle() as HANDLE)?;
+    let wide = wide_path(&directory_path.join(name))?;
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle as _) };
+    let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let ok = unsafe { GetFileInformationByHandle(owned.as_raw_handle() as HANDLE, &mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || info.dwFileAttributes & 0x10 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath file path is not a regular file",
+        ));
+    }
+    let file = fs::File::from(owned);
+    assert_handle_beneath(&file, &root_path)?;
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let set_ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileDispositionInfo,
+            (&disp as *const FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if set_ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

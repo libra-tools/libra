@@ -383,8 +383,13 @@ libra commit --author "Jane Doe <jane@example.com>" -m "Patch"
 Set the author date for the new commit. The committer date still uses the
 current time unless `GIT_COMMITTER_DATE` is set. Accepted formats include Git
 raw dates (`<unix> <+HHMM|-HHMM>`), RFC 3339, `YYYY-MM-DD HH:MM:SS +HHMM`,
-`YYYY-MM-DD`, relative dates such as `2 days ago`, and Unix timestamps.
-`--date` takes precedence over `GIT_AUTHOR_DATE`.
+timezone-less local wall times `YYYY-MM-DD HH:MM[:SS]`, `YYYY-MM-DD`, relative
+dates such as `2 days ago`, and Unix timestamps.
+`GIT_COMMITTER_DATE`/`GIT_AUTHOR_DATE`/`--date` accept `YYYY-MM-DD HH:MM[:SS]`
+in local time (recording the local `+HHMM` offset); a DST fold picks the
+earliest instant, and a DST gap fails closed with `LBR-CLI-002`
+(`local time does not exist`). `--date` takes precedence over
+`GIT_AUTHOR_DATE`.
 
 ```bash
 libra commit --date "1700000000 +0000" -m "Backdated author timestamp"
@@ -566,12 +571,18 @@ libra commit --no-status       # omit status for this commit
 ### `--no-gpg-sign`
 
 Force an unsigned commit: skip Libra's vault GPG signing for this commit,
-matching `git commit --no-gpg-sign`. Vault signing runs when `vault.signing=true`
-(the `libra init` default) and a vault unseal key is available. The Git-compatible
-`commit.gpgSign=true|false` default overrides `vault.signing`: `true` force-signs
-with the configured signing source and `false` disables signing. `--no-gpg-sign` has
-precedence over configuration. When combined with `-S`/`--gpg-sign`, the last
-CLI signing flag wins.
+matching `git commit --no-gpg-sign`. Vault signing runs when `vault.signing` is
+explicitly enabled (`vault.signing` accepts Git bool-or-int spellings such as
+`true`/`yes`/`on`/`1`/`1k` and their negatives `false`/`no`/`off`/`0`) and a
+vault unseal key is available. `commit.gpgSign` takes precedence over
+`vault.signing` for the same invocation: `true` force-signs with the configured
+signing source and `false` disables signing. `-S`/`--gpg-sign` forces signing
+even when signing is configured off, and `--no-gpg-sign` suppresses signing
+even when signing is configured on; when combined, the last CLI signing flag
+wins. A `vault.signing` configuration read failure (`LBR-IO-001`), a
+non-boolean value (`LBR-CLI-002`), or a missing unseal key (`LBR-AUTH-001`)
+fails closed instead of silently committing unsigned (no commit object is
+written and `HEAD` stays unchanged).
 
 When `vault.gpg.source=imported` (set by `libra config import-gpg-key`), commit
 signing uses the imported signing key instead of the generated vault key; removal

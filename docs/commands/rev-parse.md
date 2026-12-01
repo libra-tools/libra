@@ -21,10 +21,11 @@ It also supports `--show-toplevel` to print the absolute repository root for a w
 The shared strict object-spec parser supports `@` as `HEAD`, full tag refs,
 `^N`/`~N`, `^{commit|tree|blob|tag|object}` and recursive `^{}` peeling,
 numeric reflog selectors (`main@{1}`, `HEAD@{0}`, or `@{1}` for the current
-branch), and `<tree-ish>:<path>`. It consumes the entire spec, so malformed
-suffixes cannot silently degrade to a different object. Reflog date selectors,
-`@{-N}`, `@{upstream}`/`@{push}`, and relative `./`/`../` tree paths remain
-unsupported and fail explicitly. The Git options `--all`, `--exclude`, and `--exclude-hidden` are not supported yet: they are rejected as unresolvable revisions (exit 129). They are tracked in #947.
+branch), `@{upstream}` / `<branch>@{upstream}` upstream selectors, and
+`<tree-ish>:<path>`. It consumes the entire spec, so malformed suffixes cannot
+silently degrade to a different object. Reflog date selectors, `@{-N}`,
+`@{push}`, and relative `./`/`../` tree paths remain unsupported and fail
+explicitly. With `--verify` or `--short`, a full-length object ID is accepted without checking that the object exists (as in Git); use `<id>^{object}` to require that the object is present. The Git options `--all`, `--exclude`, and `--exclude-hidden` are not supported yet: they are rejected as unresolvable revisions (exit 129). They are tracked in #947.
 
 rev-parse git-path queries resolve objects, hooks and index paths to the files Libra actually uses.
 
@@ -92,9 +93,9 @@ suffix). The `refs/`-qualified forms (`refs/tags/`, `refs/heads/`,
 
 | Flag | Description |
 |------|-------------|
-| `--verify` | Assert that `<SPEC>` resolves to exactly one object; print it, or exit 128 on failure (including when no revision is given; silent exit 1 under the global `--quiet` / `-q`). |
+| `--verify` | Assert that `<SPEC>` names exactly one object; print it, or exit 128 on failure (including when no revision is given; silent exit 1 under the global `--quiet` / `-q`). A full-length object ID is accepted without checking that the object exists (use `<id>^{object}` to require it). |
 | `--show-object-format[=<mode>]` | Print the repository's object format (`sha1`, `sha256`, or Libra's `blake3`). `storage` (the default), `input`, and `output` all report `core.objectformat`; `compat` prints an empty line because Libra has no compatibility hash. Other modes are `LBR-CLI-002`. Mutually exclusive with a SPEC. |
-| `--short[=<n>]` | Print a non-ambiguous abbreviated object ID: start at `<n>` (default 7, minimum 4) and lengthen digit by digit until no OTHER object shares the prefix. Fails with exit 128 when no revision is given. A full-length object ID of the repository's hash kind is accepted even when the object is absent (Git abbreviates it anyway); `--verify --short` keeps that behaviour, while `--verify` without `--short` still requires the object to exist. |
+| `--short[=<n>]` | Print a non-ambiguous abbreviated object ID: start at `<n>` (default 7, minimum 4) and lengthen digit by digit until no other object shares the prefix; an object that is not in the object database is abbreviated to the shortest prefix, at least the requested length, that no existing object shares. Fails with exit 128 when no revision is given. If the object database cannot be read while abbreviating, the command fails instead of printing an abbreviation. |
 | `--sq` | Shell-quote the resolved object name (single-quoted) for safe shell consumption. Only affects the resolved-revision output, not query modes like `--show-toplevel`. |
 | `--abbrev-ref` | Print the symbolic branch name instead of a commit hash. |
 | `--symbolic-full-name` | Resolve the spec to its full ref name (`refs/heads/<branch>`, `refs/tags/<tag>`, `refs/remotes/<remote>/<branch>`, or `HEAD` when detached). A valid object that is not a ref prints nothing (exit 0); an unresolvable name fails with exit 128. |

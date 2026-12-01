@@ -14,7 +14,11 @@ use git_internal::{hash::ObjectHash, internal::index::Index};
 use serde::Serialize;
 
 use crate::{
-    internal::tree_plumbing,
+    internal::{
+        operation::{OperationError, PinnedRequestScope, ScopeLease},
+        tree_plumbing,
+        worktree_io::recovery,
+    },
     utils::{
         error::{CliError, CliResult, StableErrorCode},
         output::{OutputConfig, emit_json_data},
@@ -69,6 +73,35 @@ pub async fn execute(args: ReadTreeArgs) {
 /// is not modified.
 pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResult<()> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
+
+    // Acquire the worktree ScopeLease directly (WC-11b) without triggering the
+    // central WorkspaceSnapshotter, so `read-tree` cannot race `reset --hard`
+    // or `worktree remove` while also never fabricating missing tree objects.
+    let cwd = std::env::current_dir().map_err(|e| {
+        CliError::fatal(format!("failed to determine current directory: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let scope = PinnedRequestScope::try_resolve(cwd)
+        .map_err(|e| {
+            CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+        })?
+        .ok_or_else(CliError::repo_not_found)?;
+    let repo_id = recovery::resolve_repo_id_for_scope(&scope)
+        .await
+        .map_err(|e| {
+            CliError::fatal(e.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let _lease = ScopeLease::acquire(&scope, &repo_id)
+        .await
+        .map_err(|e| match e {
+            OperationError::LeaseBusy { .. }
+            | OperationError::ResetRecoveryPending { .. }
+            | OperationError::WorktreeDetached { .. } => CliError::conflict(e.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+            other => {
+                CliError::fatal(other.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+            }
+        })?;
 
     let tree_id = resolve_tree_ish(&args.tree_ish).await?;
     let index_path = args

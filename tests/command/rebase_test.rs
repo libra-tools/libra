@@ -8549,3 +8549,384 @@ fn rebase_force_rebase_long_form_replays_up_to_date_branch() {
         "AC8: second commit parent is first replayed commit"
     );
 }
+
+// ============================================================================
+// SA-08g: `rebase` replay signing with `gpg.format=ssh`
+// ============================================================================
+
+fn verify_ssh_signed_commit(
+    repo: &std::path::Path,
+    env: &[(String, String)],
+    allowed_signers: &std::path::Path,
+) {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let cat = run_with_env(repo, &["cat-file", "-p", "HEAD"], env);
+    assert_cli_success(&cat, "cat-file -p HEAD");
+    let raw = String::from_utf8(cat.stdout).expect("commit UTF-8");
+
+    let mut sig_lines = Vec::new();
+    let mut payload = String::new();
+    let mut in_sig = false;
+    let mut found_sig = false;
+
+    for chunk in raw.split_inclusive('\n') {
+        if !found_sig && let Some(rest) = chunk.strip_prefix("gpgsig ") {
+            in_sig = true;
+            found_sig = true;
+            sig_lines.push(rest);
+        } else if in_sig {
+            if let Some(rest) = chunk.strip_prefix(' ') {
+                sig_lines.push(rest);
+            } else {
+                in_sig = false;
+                payload.push_str(chunk);
+            }
+        } else {
+            payload.push_str(chunk);
+        }
+    }
+    assert!(found_sig, "expected gpgsig header in commit:\n{raw}");
+    let sig_content: String = sig_lines.concat();
+    assert!(
+        sig_content.contains("-----BEGIN SSH SIGNATURE-----"),
+        "expected SSH signature block:\n{sig_content}"
+    );
+
+    let sig_dir = tempdir().expect("sig_dir");
+    let sig_path = sig_dir.path().join("commit.sig");
+    std::fs::write(&sig_path, &sig_content).expect("write sig");
+
+    let run_verify = |input: &[u8]| -> std::process::Output {
+        let mut child = Command::new("ssh-keygen")
+            .args(["-Y", "verify", "-n", "git", "-f"])
+            .arg(allowed_signers)
+            .args(["-I", "test@example.com", "-s"])
+            .arg(&sig_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ssh-keygen must be available");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input)
+            .expect("write payload");
+        child.wait_with_output().expect("wait ssh-keygen")
+    };
+
+    let ok = run_verify(payload.as_bytes());
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "ssh-keygen -Y verify must exit 0:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let mut tampered = payload.into_bytes();
+    assert!(!tampered.is_empty());
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let bad = run_verify(&tampered);
+    assert_ne!(
+        bad.status.code(),
+        Some(0),
+        "ssh-keygen -Y verify must reject tampered payload"
+    );
+}
+
+fn generate_ssh_signing_key() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let key_dir = tempdir().expect("key_dir");
+    let priv_key = key_dir.path().join("id_ed25519");
+    let out = std::process::Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-f"])
+        .arg(&priv_key)
+        .output()
+        .expect("ssh-keygen must be available");
+    assert!(
+        out.status.success(),
+        "ssh-keygen failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pub_key_path = key_dir.path().join("id_ed25519.pub");
+    let pub_key = std::fs::read_to_string(&pub_key_path).expect("read pubkey");
+    let allowed = key_dir.path().join("allowed_signers");
+    std::fs::write(&allowed, format!("test@example.com {}\n", pub_key.trim()))
+        .expect("write allowed_signers");
+    (key_dir, priv_key, allowed)
+}
+
+/// SA-08g AC1: `pick` replay with `gpg.format=ssh` produces a valid SSH signature.
+#[test]
+fn rebase_replay_pick_signs_ssh() {
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let (_key_dir, priv_key, allowed_signers) = generate_ssh_signing_key();
+    let (repo, upstream) = signing_rebase_fixture(true, false, &env);
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_with_env(p, &["config", "gpg.format", "ssh"], &env),
+        "gpg.format=ssh",
+    );
+    assert_cli_success(
+        &run_with_env(
+            p,
+            &["config", "user.signingkey", &priv_key.display().to_string()],
+            &env,
+        ),
+        "user.signingkey",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "true"], &env),
+        "commit.gpgSign=true",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["rebase", &upstream], &env),
+        "rebase ssh pick",
+    );
+    verify_ssh_signed_commit(p, &env, &allowed_signers);
+}
+
+/// SA-08g AC2: `squash!` fold with `gpg.format=ssh` produces a valid SSH signature.
+#[test]
+fn rebase_replay_squash_signs_ssh() {
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let (_key_dir, priv_key, allowed_signers) = generate_ssh_signing_key();
+    let repo = tempdir().expect("repo");
+    let p = repo.path();
+
+    assert_cli_success(&run_with_env(p, &["init", "-q", "."], &env), "init");
+    assert_cli_success(
+        &run_with_env(p, &["config", "user.name", "t"], &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["config", "user.email", "t@t"], &env),
+        "email",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "false"], &env),
+        "gpgSign=false",
+    );
+    std::fs::write(p.join("f.txt"), "f\n").unwrap();
+    assert_cli_success(&run_with_env(p, &["add", "f.txt"], &env), "add B");
+    assert_cli_success(
+        &run_with_env(p, &["commit", "-m", "B", "--no-verify"], &env),
+        "commit B",
+    );
+    assert_cli_success(&run_with_env(p, &["switch", "-c", "topic"], &env), "topic");
+    std::fs::write(p.join("f.txt"), "f2\n").unwrap();
+    assert_cli_success(&run_with_env(p, &["add", "f.txt"], &env), "add T");
+    assert_cli_success(
+        &run_with_env(p, &["commit", "-m", "T", "--no-verify"], &env),
+        "commit T",
+    );
+    std::fs::write(p.join("f.txt"), "f3\n").unwrap();
+    assert_cli_success(&run_with_env(p, &["add", "f.txt"], &env), "add squash");
+    assert_cli_success(
+        &run_with_env(p, &["commit", "-m", "squash! T", "--no-verify"], &env),
+        "commit squash! T",
+    );
+    assert_cli_success(&run_with_env(p, &["switch", "main"], &env), "main");
+    std::fs::write(p.join("u.txt"), "u\n").unwrap();
+    assert_cli_success(&run_with_env(p, &["add", "u.txt"], &env), "add U");
+    assert_cli_success(
+        &run_with_env(p, &["commit", "-m", "U", "--no-verify"], &env),
+        "commit U",
+    );
+    assert_cli_success(&run_with_env(p, &["switch", "topic"], &env), "back topic");
+
+    assert_cli_success(
+        &run_with_env(p, &["config", "gpg.format", "ssh"], &env),
+        "gpg.format=ssh",
+    );
+    assert_cli_success(
+        &run_with_env(
+            p,
+            &["config", "user.signingkey", &priv_key.display().to_string()],
+            &env,
+        ),
+        "user.signingkey",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "true"], &env),
+        "commit.gpgSign=true",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["rebase", "--autosquash", "main"], &env),
+        "rebase --autosquash ssh",
+    );
+    verify_ssh_signed_commit(p, &env, &allowed_signers);
+}
+
+// ============================================================================
+// SA-08h: Post-replay rewrites (`--signoff`, `reword` edit, `edit --continue`)
+//         occur BEFORE signing through the single exit
+// ============================================================================
+
+/// SA-08h AC1: `commit.gpgSign=false` with `--signoff` strips any stale `gpgsig`.
+#[test]
+fn rebase_replay_signoff_unsigned_strips_stale_gpgsig() {
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let (repo, upstream) = signing_rebase_fixture(true, true, &env);
+    let p = repo.path();
+    assert!(rebased_has_gpgsig(p, &env), "fixture commit starts signed");
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "false"], &env),
+        "gpgSign=false",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["rebase", "--signoff", &upstream], &env),
+        "rebase --signoff",
+    );
+    assert!(
+        !rebased_has_gpgsig(p, &env),
+        "SA-08h AC1 stale gpgsig must be stripped"
+    );
+}
+
+/// SA-08h AC2 & AC3: `--signoff` appends `Signed-off-by:` BEFORE signing so the
+/// signature verifies over the final signed-off commit.
+#[test]
+fn rebase_replay_signoff_then_sign_pick() {
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let (repo, upstream) = signing_rebase_fixture(true, false, &env);
+    let p = repo.path();
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "true"], &env),
+        "gpgSign=true",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["rebase", "--signoff", &upstream], &env),
+        "rebase --signoff",
+    );
+    let cat = run_with_env(p, &["cat-file", "-p", "HEAD"], &env);
+    assert_cli_success(&cat, "cat-file -p HEAD");
+    let body = String::from_utf8_lossy(&cat.stdout);
+    let last_non_empty = body
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    assert!(
+        last_non_empty.starts_with("Signed-off-by:"),
+        "SA-08h AC2 expected trailing Signed-off-by line:\n{body}"
+    );
+    assert_signed_tip(p, &upstream, &env);
+}
+
+/// SA-08h AC4 & AC5: interactive `reword` rewriting the message via `GIT_EDITOR`
+/// signs the newly written commit through `finalize_replayed_commit`.
+#[cfg(unix)]
+#[test]
+fn rebase_replay_reword_editor_rewrite_signs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let (repo, upstream) = signing_rebase_fixture(true, false, &env);
+    let p = repo.path();
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "true"], &env),
+        "gpgSign=true",
+    );
+
+    let seq_script = home.path().join("seq-reword.sh");
+    std::fs::write(
+        &seq_script,
+        "#!/bin/sh\nsed -i 's/^pick /reword /' \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&seq_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let msg_script = home.path().join("msg-reword.sh");
+    std::fs::write(&msg_script, "#!/bin/sh\nprintf 'reworded\\n' > \"$1\"\n").unwrap();
+    std::fs::set_permissions(&msg_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut all = env.clone();
+    all.push((
+        "GIT_SEQUENCE_EDITOR".to_string(),
+        seq_script.display().to_string(),
+    ));
+    all.push(("GIT_EDITOR".to_string(), msg_script.display().to_string()));
+
+    assert_cli_success(
+        &run_with_env(p, &["rebase", "-i", &upstream], &all),
+        "rebase -i reword",
+    );
+
+    let cat = run_with_env(p, &["cat-file", "-p", "HEAD"], &env);
+    assert_cli_success(&cat, "cat-file -p HEAD");
+    let body = String::from_utf8_lossy(&cat.stdout);
+    let msg_body = body.split_once("\n\n").map(|(_, m)| m).unwrap_or("");
+    let first_line = msg_body.lines().next().unwrap_or("");
+    assert_eq!(
+        first_line, "reworded",
+        "SA-08h AC4 message first line:\n{body}"
+    );
+    assert_signed_tip(p, &upstream, &env);
+}
+
+/// SA-08h AC6 & AC7: interactive `edit` absorbing staged changes during
+/// `--continue` signs the amended commit through `finalize_replayed_commit`.
+#[cfg(unix)]
+#[test]
+fn rebase_replay_edit_amend_continue_signs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempdir().expect("home");
+    let env = rebase_signing_env(home.path());
+    let (repo, upstream) = signing_rebase_fixture(true, false, &env);
+    let p = repo.path();
+    assert_cli_success(
+        &run_with_env(p, &["config", "commit.gpgSign", "true"], &env),
+        "gpgSign=true",
+    );
+
+    let seq_script = home.path().join("seq-edit.sh");
+    std::fs::write(&seq_script, "#!/bin/sh\nsed -i 's/^pick /edit /' \"$1\"\n").unwrap();
+    std::fs::set_permissions(&seq_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut all = env.clone();
+    all.push((
+        "GIT_SEQUENCE_EDITOR".to_string(),
+        seq_script.display().to_string(),
+    ));
+    all.push(("GIT_EDITOR".to_string(), "true".to_string()));
+
+    assert_cli_success(
+        &run_with_env(p, &["rebase", "-i", &upstream], &all),
+        "rebase -i edit stop",
+    );
+
+    std::fs::write(p.join("f.txt"), "edited\n").unwrap();
+    assert_cli_success(
+        &run_with_env(p, &["add", "f.txt"], &env),
+        "add edited f.txt",
+    );
+    assert_cli_success(
+        &run_with_env(p, &["rebase", "--continue"], &all),
+        "rebase --continue after edit",
+    );
+
+    let blob_rev = run_with_env(p, &["rev-parse", "topic:f.txt"], &env);
+    assert_cli_success(&blob_rev, "rev-parse topic:f.txt");
+    let expected_blob = run_libra_command_with_stdin(&["hash-object", "--stdin"], p, "edited\n");
+    assert_cli_success(&expected_blob, "hash-object");
+    assert_eq!(
+        String::from_utf8_lossy(&blob_rev.stdout).trim(),
+        String::from_utf8_lossy(&expected_blob.stdout).trim(),
+        "SA-08h AC6 staged edit must be absorbed"
+    );
+    assert_signed_tip(p, &upstream, &env);
+}

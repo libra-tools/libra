@@ -97,7 +97,7 @@ libra show HEAD:dir1
 libra show <tree-oid>
 ```
 
-使用 `--pretty=format:<模板>` / `--format=format:<模板>` 时，若其后没有补丁或 `--stat` 输出（`--no-patch`），模板渲染结果即全部输出，不再追加多余空行；其后有补丁或统计块时保留分隔换行。`tformat:` 与命名/隐式模板保持结尾换行。
+使用 `--pretty=format:<模板>` / `--format=format:<模板>` 时，若其后没有补丁或 `--stat` 输出（`--no-patch`），模板渲染结果即全部输出，不再追加终止换行（例如无正文提交上的 `libra show -s --pretty=format:%b HEAD` 恰为 0 字节，而 `%B` 保留自身结尾换行）；其后有补丁或统计块时保留分隔换行。`tformat:` 与裸模板/命名预设保持结尾换行。
 
 ## 选项
 

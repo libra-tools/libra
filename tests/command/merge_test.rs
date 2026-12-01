@@ -16539,3 +16539,660 @@ fn rename_rename_df_conflict_materializes() {
     assert!(p.join("two/file").exists());
     assert!(!p.join("original").exists());
 }
+
+// ============================================================================
+// Issue #631 (I631-02): Vault signing decisions in `libra merge`
+// ============================================================================
+
+fn run_merge_vault_iso(
+    args: &[&str],
+    cwd: &Path,
+    env_root: &Path,
+    extra: &[(&str, &str)],
+) -> std::process::Output {
+    let home = env_root.join("home");
+    let xdg = home.join(".config");
+    let global_db = home.join("global.db");
+    let system_db = home.join("system.db");
+    let _ = std::fs::create_dir_all(&xdg);
+    let home_s = home.to_string_lossy().into_owned();
+    let xdg_s = xdg.to_string_lossy().into_owned();
+    let global_s = global_db.to_string_lossy().into_owned();
+    let system_s = system_db.to_string_lossy().into_owned();
+    let mut env: Vec<(&str, &str)> = vec![
+        ("HOME", &home_s),
+        ("XDG_CONFIG_HOME", &xdg_s),
+        ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+        ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+    ];
+    env.extend_from_slice(extra);
+    run_libra_command_with_env(args, cwd, &env)
+}
+
+fn init_merge_vault_repo(env_root: &Path) -> std::path::PathBuf {
+    let repo = env_root.join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(
+        &run_merge_vault_iso(&["init"], &repo, env_root, &[]),
+        "init",
+    );
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["config", "user.name", "Vault Tester"],
+            &repo,
+            env_root,
+            &[],
+        ),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["config", "user.email", "vault@example.com"],
+            &repo,
+            env_root,
+            &[],
+        ),
+        "user.email",
+    );
+    std::fs::write(repo.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(
+        &run_merge_vault_iso(&["add", "base.txt"], &repo, env_root, &[]),
+        "add base",
+    );
+    assert_cli_success(
+        &run_merge_vault_iso(&["commit", "-m", "base"], &repo, env_root, &[]),
+        "commit base",
+    );
+    repo
+}
+
+fn create_side_branch_commit(repo: &Path, env_root: &Path, branch: &str, file: &str) {
+    assert_cli_success(
+        &run_merge_vault_iso(&["switch", "-c", branch, "main"], repo, env_root, &[]),
+        "switch -c",
+    );
+    std::fs::write(repo.join(file), format!("{branch}\n")).expect("write side");
+    assert_cli_success(
+        &run_merge_vault_iso(&["add", file], repo, env_root, &[]),
+        "add side",
+    );
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["commit", "--no-gpg-sign", "-m", branch],
+            repo,
+            env_root,
+            &[],
+        ),
+        "commit side",
+    );
+    assert_cli_success(
+        &run_merge_vault_iso(&["switch", "main"], repo, env_root, &[]),
+        "switch main",
+    );
+}
+
+fn merge_gpgsig_count(repo: &Path, env_root: &Path) -> usize {
+    let out = run_merge_vault_iso(&["cat-file", "-p", "HEAD"], repo, env_root, &[]);
+    assert_cli_success(&out, "cat-file -p HEAD");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("gpgsig "))
+        .count()
+}
+
+fn merge_rev_list_count(repo: &Path, env_root: &Path) -> usize {
+    let out = run_merge_vault_iso(&["rev-list", "--count", "HEAD"], repo, env_root, &[]);
+    assert_cli_success(&out, "rev-list --count HEAD");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("parse count")
+}
+
+#[test]
+fn vault_signing_precedence_and_signing() {
+    let env_root = tempfile::tempdir().expect("tempdir");
+    let repo = init_merge_vault_repo(env_root.path());
+
+    // AC24-AC25: vault.signing=true + key => gpgsig=1
+    create_side_branch_commit(&repo, env_root.path(), "b1", "b1.txt");
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["config", "set", "vault.signing", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing true",
+    );
+    assert_cli_success(
+        &run_merge_vault_iso(&["merge", "--no-ff", "b1"], &repo, env_root.path(), &[]),
+        "merge b1",
+    );
+    assert_eq!(merge_gpgsig_count(&repo, env_root.path()), 1);
+
+    // AC58: commit.gpgSign=false suppresses vault.signing=true
+    create_side_branch_commit(&repo, env_root.path(), "b2", "b2.txt");
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["config", "set", "commit.gpgSign", "false"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set commit.gpgSign false",
+    );
+    assert_cli_success(
+        &run_merge_vault_iso(&["merge", "--no-ff", "b2"], &repo, env_root.path(), &[]),
+        "merge b2",
+    );
+    assert_eq!(merge_gpgsig_count(&repo, env_root.path()), 0);
+
+    // AC59: --no-gpg-sign suppresses vault.signing=true
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["config", "unset", "commit.gpgSign"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "unset commit.gpgSign",
+    );
+    create_side_branch_commit(&repo, env_root.path(), "b3", "b3.txt");
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["merge", "--no-ff", "--no-gpg-sign", "b3"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "merge b3 --no-gpg-sign",
+    );
+    assert_eq!(merge_gpgsig_count(&repo, env_root.path()), 0);
+
+    // AC60: -S overrides vault.signing=false
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["config", "set", "vault.signing", "false"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing false",
+    );
+    create_side_branch_commit(&repo, env_root.path(), "b4", "b4.txt");
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["merge", "--no-ff", "-S", "b4"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "merge b4 -S",
+    );
+    assert_eq!(merge_gpgsig_count(&repo, env_root.path()), 1);
+
+    // AC64: commit.gpgSign=true overrides vault.signing=false
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["config", "set", "commit.gpgSign", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set commit.gpgSign true",
+    );
+    create_side_branch_commit(&repo, env_root.path(), "b5", "b5.txt");
+    assert_cli_success(
+        &run_merge_vault_iso(&["merge", "--no-ff", "b5"], &repo, env_root.path(), &[]),
+        "merge b5",
+    );
+    assert_eq!(merge_gpgsig_count(&repo, env_root.path()), 1);
+}
+
+#[test]
+fn vault_signing_invalid_bool_reports_cli_code() {
+    let env_root = tempfile::tempdir().expect("tempdir");
+    let repo = init_merge_vault_repo(env_root.path());
+    create_side_branch_commit(&repo, env_root.path(), "feat", "feat.txt");
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["config", "set", "vault.signing", "maybe"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing maybe",
+    );
+    let out = run_merge_vault_iso(&["merge", "--no-ff", "feat"], &repo, env_root.path(), &[]);
+    assert!(!out.status.success(), "AC69 invalid bool must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Error-Code: LBR-CLI-002"),
+        "AC69 expected LBR-CLI-002:\n{stderr}"
+    );
+}
+
+#[test]
+fn vault_signing_missing_key_reports_auth_code() {
+    let env_root = tempfile::tempdir().expect("tempdir");
+    let repo = init_merge_vault_repo(env_root.path());
+    create_side_branch_commit(&repo, env_root.path(), "feat", "feat.txt");
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["config", "set", "vault.signing", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing true",
+    );
+    let keys_dir = env_root.path().join("home/.libra/vault-keys");
+    let keys_off = env_root.path().join("home/.libra/vault-keys.off");
+    std::fs::rename(&keys_dir, &keys_off).expect("move keys aside");
+
+    let out = run_merge_vault_iso(&["merge", "--no-ff", "feat"], &repo, env_root.path(), &[]);
+    assert!(!out.status.success(), "AC26/AC66 missing key must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.to_ascii_lowercase().contains("unseal"),
+        "AC27: {stderr}"
+    );
+    assert!(
+        stderr.contains("Error-Code: LBR-AUTH-001"),
+        "AC66 expected LBR-AUTH-001:\n{stderr}"
+    );
+    std::fs::rename(&keys_off, &keys_dir).expect("restore keys");
+}
+
+#[test]
+fn vault_signing_failure_leaves_commit_count_unchanged() {
+    let env_root = tempfile::tempdir().expect("tempdir");
+    let repo = init_merge_vault_repo(env_root.path());
+    create_side_branch_commit(&repo, env_root.path(), "feat", "feat.txt");
+    assert_cli_success(
+        &run_merge_vault_iso(
+            &["config", "set", "vault.signing", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing true",
+    );
+    let head_before = String::from_utf8_lossy(
+        &run_merge_vault_iso(&["rev-parse", "HEAD"], &repo, env_root.path(), &[]).stdout,
+    )
+    .trim()
+    .to_string();
+    let count_before = merge_rev_list_count(&repo, env_root.path());
+    let keys_dir = env_root.path().join("home/.libra/vault-keys");
+    let keys_off = env_root.path().join("home/.libra/vault-keys.off");
+    std::fs::rename(&keys_dir, &keys_off).expect("move keys aside");
+
+    let out = run_merge_vault_iso(&["merge", "--no-ff", "feat"], &repo, env_root.path(), &[]);
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_merge_vault_iso(&["rev-parse", "HEAD"], &repo, env_root.path(), &[]).stdout
+        )
+        .trim(),
+        head_before,
+        "AC28 HEAD must remain unchanged"
+    );
+    assert_eq!(
+        merge_rev_list_count(&repo, env_root.path()),
+        count_before,
+        "AC78 commit count must remain unchanged"
+    );
+    std::fs::rename(&keys_off, &keys_dir).expect("restore keys");
+}
+
+// ============================================================================
+// Issue #978 (I978-01): `branch.<name>.mergeOptions`
+// Issue #984 (I984-01): `merge --no-squash` last-wins
+// ============================================================================
+
+fn init_ff_able_merge_repo() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "left"], p),
+        "switch -c left",
+    );
+    std::fs::write(p.join("l.txt"), "left\n").expect("write l.txt");
+    assert_cli_success(&run_libra_command(&["add", "l.txt"], p), "add l.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "Left #1", "--no-verify"], p),
+        "commit Left #1",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    repo
+}
+
+fn init_diverged_merge_repo() -> tempfile::TempDir {
+    let repo = init_ff_able_merge_repo();
+    let p = repo.path();
+    std::fs::write(p.join("m.txt"), "main\n").expect("write m.txt");
+    assert_cli_success(&run_libra_command(&["add", "m.txt"], p), "add m.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "Main change", "--no-verify"], p),
+        "commit Main change",
+    );
+    repo
+}
+
+fn head_parent_count(repo: &Path) -> usize {
+    let out = run_libra_command(&["cat-file", "-p", "HEAD"], repo);
+    assert_cli_success(&out, "cat-file -p HEAD");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("parent "))
+        .count()
+}
+
+#[test]
+fn merge_options_no_ff_creates_merge_commit() {
+    let repo = init_ff_able_merge_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.mergeOptions", "--", "--no-ff"], p),
+        "set mergeOptions --no-ff",
+    );
+    assert_cli_success(&run_libra_command(&["merge", "left"], p), "merge left");
+    assert_eq!(
+        head_parent_count(p),
+        2,
+        "AC7 must create a 2-parent merge commit"
+    );
+}
+
+#[test]
+fn explicit_ff_overrides_merge_options() {
+    let repo = init_ff_able_merge_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.mergeOptions", "--", "--no-ff"], p),
+        "set mergeOptions --no-ff",
+    );
+    let left = stdout_trimmed(&run_libra_command(&["rev-parse", "left"], p));
+    assert_cli_success(
+        &run_libra_command(&["merge", "--ff", "left"], p),
+        "merge --ff left",
+    );
+    assert_eq!(head_commit(p), left, "AC8 explicit --ff must fast-forward");
+}
+
+#[test]
+fn merge_options_squash_stages_only() {
+    let repo = init_diverged_merge_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.mergeOptions", "--", "--squash"], p),
+        "set mergeOptions --squash",
+    );
+    assert_cli_success(&run_libra_command(&["merge", "left"], p), "merge left");
+    assert!(
+        p.join(".libra/SQUASH_MSG").exists(),
+        "AC9 SQUASH_MSG must exist"
+    );
+    let staged = stdout_trimmed(&run_libra_command(&["diff", "--staged", "--name-only"], p));
+    assert_eq!(staged, "l.txt", "AC9 l.txt must be staged");
+}
+
+#[test]
+fn merge_options_squash_keeps_head() {
+    let repo = init_diverged_merge_repo();
+    let p = repo.path();
+    let before = head_commit(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.mergeOptions", "--", "--squash"], p),
+        "set mergeOptions --squash",
+    );
+    assert_cli_success(&run_libra_command(&["merge", "left"], p), "merge left");
+    assert_eq!(
+        head_commit(p),
+        before,
+        "AC10 HEAD must not advance on squash"
+    );
+}
+
+#[test]
+fn merge_options_log_limits_shortlog() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "left"], p),
+        "switch -c left",
+    );
+    for i in 1..=5 {
+        let name = format!("f{i}.txt");
+        std::fs::write(p.join(&name), format!("v{i}\n")).expect("write");
+        assert_cli_success(&run_libra_command(&["add", &name], p), "add");
+        assert_cli_success(
+            &run_libra_command(
+                &["commit", "-m", &format!("Side commit {i}"), "--no-verify"],
+                p,
+            ),
+            "commit",
+        );
+    }
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    std::fs::write(p.join("m.txt"), "main\n").expect("write m");
+    assert_cli_success(&run_libra_command(&["add", "m.txt"], p), "add m");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "Main change", "--no-verify"], p),
+        "commit main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.mergeOptions", "--", "--log=3"], p),
+        "set mergeOptions --log=3",
+    );
+    assert_cli_success(&run_libra_command(&["merge", "left"], p), "merge left");
+    let body = String::from_utf8_lossy(&run_libra_command(&["cat-file", "-p", "HEAD"], p).stdout)
+        .to_string();
+    let subject_hits = body.lines().filter(|l| l.contains("Side commit ")).count();
+    assert_eq!(
+        subject_hits, 3,
+        "AC11 --log=3 must limit shortlog to 3 entries:\n{body}"
+    );
+}
+
+#[test]
+fn absent_merge_options_is_unchanged() {
+    let repo = init_ff_able_merge_repo();
+    let p = repo.path();
+    let left = stdout_trimmed(&run_libra_command(&["rev-parse", "left"], p));
+    assert_cli_success(&run_libra_command(&["merge", "left"], p), "merge left");
+    assert_eq!(
+        head_commit(p),
+        left,
+        "AC12 absent mergeOptions fast-forwards as before"
+    );
+}
+
+#[test]
+fn merge_options_unknown_token_fails_closed() {
+    let repo = init_diverged_merge_repo();
+    let p = repo.path();
+    let before = head_commit(p);
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "branch.main.mergeOptions", "--", "--bogus-flag"],
+            p,
+        ),
+        "set bogus mergeOptions",
+    );
+    let out = run_libra_command(&["merge", "left"], p);
+    assert!(
+        !out.status.success(),
+        "AC13 unknown mergeOptions token must fail closed"
+    );
+    assert_eq!(head_commit(p), before, "AC13 HEAD must remain unchanged");
+}
+
+#[test]
+fn merge_options_unknown_token_names_key() {
+    let repo = init_diverged_merge_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "branch.main.mergeOptions", "--", "--bogus-flag"],
+            p,
+        ),
+        "set bogus mergeOptions",
+    );
+    let out = run_libra_command(&["merge", "left"], p);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("branch.main.mergeOptions"),
+        "AC14 stderr must name branch.main.mergeOptions:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("--bogus-flag"),
+        "AC14 stderr must name offending token:\n{stderr}"
+    );
+}
+
+#[test]
+fn merge_ff_config_precedence_unchanged() {
+    let repo = init_ff_able_merge_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "merge.ff", "false"], p),
+        "set merge.ff false",
+    );
+    assert_cli_success(&run_libra_command(&["merge", "left"], p), "merge left");
+    assert_eq!(
+        head_parent_count(p),
+        2,
+        "AC15 merge.ff=false still creates a merge commit when mergeOptions is absent"
+    );
+}
+
+#[test]
+fn merge_options_conflicting_effective_args_fail_closed() {
+    let repo = init_diverged_merge_repo();
+    let p = repo.path();
+    let before = head_commit(p);
+    let index_before = std::fs::read(p.join(".libra/index")).expect("index bytes");
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.mergeOptions", "--", "--squash"], p),
+        "set mergeOptions --squash",
+    );
+    let out = run_libra_command(&["merge", "--no-commit", "left"], p);
+    assert!(
+        !out.status.success(),
+        "AC18 configured --squash + explicit --no-commit must fail closed"
+    );
+    assert_eq!(head_commit(p), before, "AC18 HEAD must remain unchanged");
+    assert_eq!(
+        std::fs::read(p.join(".libra/index")).expect("index bytes"),
+        index_before,
+        "AC18 index must remain unchanged"
+    );
+}
+
+#[test]
+fn no_squash_creates_merge_commit() {
+    let repo = init_diverged_merge_repo();
+    let p = repo.path();
+    let before = head_commit(p);
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-squash", "-m", "merged", "left"], p),
+        "merge --no-squash",
+    );
+    assert_ne!(head_commit(p), before, "I984 AC9 HEAD must advance");
+    assert_eq!(
+        head_parent_count(p),
+        2,
+        "I984 AC9 must create 2-parent merge commit"
+    );
+}
+
+#[test]
+fn no_squash_leaves_no_squash_msg() {
+    let repo = init_diverged_merge_repo();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-squash", "-m", "merged", "left"], p),
+        "merge --no-squash",
+    );
+    assert!(
+        !p.join(".libra/SQUASH_MSG").exists(),
+        "I984 AC10 SQUASH_MSG must not exist"
+    );
+}
+
+#[test]
+fn squash_then_no_squash_commits() {
+    let repo = init_diverged_merge_repo();
+    let p = repo.path();
+    let before = head_commit(p);
+    assert_cli_success(
+        &run_libra_command(
+            &["merge", "--squash", "--no-squash", "-m", "merged", "left"],
+            p,
+        ),
+        "merge --squash --no-squash",
+    );
+    assert_ne!(head_commit(p), before);
+    assert_eq!(
+        head_parent_count(p),
+        2,
+        "I984 AC11 last-wins must create merge commit"
+    );
+}
+
+#[test]
+fn no_squash_then_squash_stages_only() {
+    let repo = init_diverged_merge_repo();
+    let p = repo.path();
+    let before = head_commit(p);
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-squash", "--squash", "left"], p),
+        "merge --no-squash --squash",
+    );
+    assert_eq!(head_commit(p), before, "I984 AC12 HEAD must stay unchanged");
+    assert!(
+        p.join(".libra/SQUASH_MSG").exists(),
+        "I984 AC12 SQUASH_MSG must exist"
+    );
+}
+
+#[test]
+fn squash_flag_behavior_unchanged() {
+    let repo = init_diverged_merge_repo();
+    let p = repo.path();
+    let before = head_commit(p);
+    assert_cli_success(
+        &run_libra_command(&["merge", "--squash", "left"], p),
+        "merge --squash",
+    );
+    assert_eq!(head_commit(p), before, "I984 AC13 HEAD must stay unchanged");
+    assert!(p.join(".libra/SQUASH_MSG").exists());
+    let staged = stdout_trimmed(&run_libra_command(&["diff", "--staged", "--name-only"], p));
+    assert_eq!(staged, "l.txt");
+}
+
+#[test]
+fn no_squash_overrides_merge_options_squash() {
+    let repo = init_diverged_merge_repo();
+    let p = repo.path();
+    let before = head_commit(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.mergeOptions", "--", "--squash"], p),
+        "set mergeOptions --squash",
+    );
+    assert_cli_success(
+        &run_libra_command(&["merge", "--no-squash", "-m", "merged", "left"], p),
+        "merge --no-squash overrides mergeOptions",
+    );
+    assert_ne!(head_commit(p), before, "I984 AC17 HEAD must advance");
+    assert_eq!(
+        head_parent_count(p),
+        2,
+        "I984 AC17 must create merge commit"
+    );
+    assert!(!p.join(".libra/SQUASH_MSG").exists());
+}

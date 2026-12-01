@@ -355,6 +355,21 @@ HEAD~3:src/main.rs:// TODO: old code
 }
 ```
 
+### 函数行（`-p` / `--show-function`）
+
+使用 `-p` 或 `--show-function` 时，会在每个匹配块之前输出最近的函数头行，并以 `=` 作为分隔符（含 `-n` 时行号后同样为 `=`）：
+
+```text
+hello.c=int main(int argc, const char **argv)
+hello.c:	return 0;
+```
+
+- **函数头规则与来源：** 当文件在 `.gitattributes`/`.libra_attributes` 中设置了 `diff=<driver>` 属性时（来源规则同二进制判定：工作树与 `--cached` 优先读工作树并按目录回退索引，提交与 `<rev>:<path>` blob 仅读工作树，裸树对象如 `HEAD^{tree}` 不应用路径属性），优先查找 `diff.<driver>.xfuncname`（否则回退 `diff.<driver>.funcname`），多行规则支持 `!` 前缀排除行；未匹配任何驱动配置时使用默认规则（以 ASCII 字母、`_` 或 `$` 开头）。
+- **与上下文、命中行和计数的关系：** 函数行落在 `-B`/`-C` 上下文窗口内时就地以 `=` 替代 `-`；函数行本身命中时只按命中行（`:`）输出一次；`-c`、`-l`、`-L`、`-q` 不输出函数行；`--max-count` 与 JSON `total_matches` 均不把函数行计入命中数。
+- **与 `-o`/`--only-matching` 组合：** 含有原子命中的函数行会按每个匹配片段各输出一行，并以 `=` 分隔（无原子命中的函数行不输出）。在 `-o -p --column` 下，Libra 对函数行片段输出实际 1-based 字节列号（有意优于 Git 2.54 函数行片段列号不一致的行为）。
+- **JSON 输出：** 函数行出现在 `matches[]` 中并带有 `"is_function": true`，不计入 `total_matches`。
+- **搜索前校验：** 给出 `-p` 时会在搜索前预编译配置中全部 `diff.<driver>.xfuncname`/`funcname`；末行以 `!` 否定（`Last expression must not be negated: <行>`）或正则编译失败（`Invalid regexp to look for hunk header: <模式>`）均在产生任何输出前以 `LBR-CLI-002`（退出码 `2`）拒绝。
+
 ### 二进制文件
 
 Libra 按 Git 契约判定并报告二进制文件：
@@ -444,7 +459,7 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | Perl 正则 | 拒绝（退出 2） | `-P` / `--perl-regexp` | N/A |
 | 最大匹配数 | `-m` / `--max-count` | `-m` / `--max-count` | N/A |
 | 仅匹配部分 | `-o` / `--only-matching` | `-o` / `--only-matching` | N/A |
-| 显示函数 | 不支持 | `-p` / `--show-function` | N/A |
+| 显示函数 | `-p` / `--show-function` | `-p` / `--show-function` | N/A |
 | 最大深度 | `--max-depth <DEPTH>` | `--max-depth <DEPTH>` | 给定 pathspec 时等价（深度相对 pathspec 度量）。未给 pathspec 时，Libra 从工作树根度量深度而非当前目录，因为 `libra grep` 始终搜索整个工作树并使用工作树相对路径——若要限定到某目录，请将其作为 pathspec 传入。 |
 | 线程 | 不支持 | `--threads` | N/A |
 | 颜色 | 自动（终端检测） | `--color` | N/A |
@@ -467,3 +482,5 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | 在已跟踪内容上使用 `--[no-]exclude-standard`（默认 / `--cached` / `--tree`） | `LBR-CLI-002`（CliInvalidArguments） | 2 |
 | 无法读取文件（非致命） | 输出中的 warning，跳过文件 | 0 |
 | 无法读取模式文件（`-f`） | 带文件路径详情的错误 | 2 |
+| `-p` 下 `diff.<driver>.xfuncname`/`funcname` 正则无效（`Invalid regexp to look for hunk header: <pattern>`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
+| `-p` 下 `diff.<driver>.xfuncname`/`funcname` 最后一行以 `!` 否定（`Last expression must not be negated: <line>`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |

@@ -18,6 +18,7 @@ use crate::{
 
 pub mod allow_policy; // issues/1048 I1048-01: ext:: transport allow policy & strict cascade
 pub mod bundle_client;
+pub mod ext_template; // issues/1048 I1048-03: git-remote-ext template parser
 pub mod git_client; // to support git server protocol (git://) over TCP
 pub mod https_client;
 pub mod lfs_client;

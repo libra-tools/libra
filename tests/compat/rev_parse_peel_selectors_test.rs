@@ -148,13 +148,31 @@ fn typed_peel_tree_paths_and_commit_tree_share_one_strict_resolver() {
     );
     let verify_missing = fixture.run(&repo, &["rev-parse", "--verify", missing_oid]);
     assert!(
-        !verify_missing.status.success(),
-        "--verify must prove that a full object id exists"
+        verify_missing.status.success(),
+        "--verify accepts a full-length object id without proving existence (RP-01): {}",
+        String::from_utf8_lossy(&verify_missing.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&verify_missing.stdout).trim(),
+        missing_oid,
+        "--verify must echo the full-length object id"
+    );
+    let verify_missing_object = fixture.run(
+        &repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{missing_oid}^{{object}}"),
+        ],
     );
     assert!(
-        String::from_utf8_lossy(&verify_missing.stderr).contains(missing_oid),
+        !verify_missing_object.status.success(),
+        "--verify <oid>^{{object}} must prove that the object exists"
+    );
+    assert!(
+        String::from_utf8_lossy(&verify_missing_object.stderr).contains(missing_oid),
         "unexpected missing-object error: {}",
-        String::from_utf8_lossy(&verify_missing.stderr)
+        String::from_utf8_lossy(&verify_missing_object.stderr)
     );
 
     fs::remove_file(

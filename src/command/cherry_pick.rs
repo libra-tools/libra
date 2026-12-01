@@ -209,6 +209,12 @@ enum CherryPickError {
 
     #[error("failed to read merge.default config: {0}")]
     MergeDriverConfigRead(String),
+
+    #[error("failed to sign cherry-pick commit: {0}")]
+    CommitSigning(String),
+
+    #[error("{0}")]
+    HistoryConfig(#[from] crate::command::history_config::HistoryConfigError),
 }
 
 impl CherryPickError {
@@ -240,6 +246,13 @@ impl CherryPickError {
             Self::InvalidConflictStyle(_) => StableErrorCode::RepoStateInvalid,
             Self::ConflictStyleRead(_) => StableErrorCode::IoReadFailed,
             Self::MergeDriverConfigRead(_) => StableErrorCode::IoReadFailed,
+            Self::CommitSigning(_) => StableErrorCode::AuthMissingCredentials,
+            Self::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
+                ..
+            }) => StableErrorCode::IoReadFailed,
+            Self::HistoryConfig(crate::command::history_config::HistoryConfigError::Invalid {
+                ..
+            }) => StableErrorCode::CliInvalidArguments,
         }
     }
 }
@@ -358,6 +371,24 @@ impl From<CherryPickError> for CliError {
             CherryPickError::MergeDriverConfigRead(_) => CliError::fatal(message)
                 .with_stable_code(stable_code)
                 .with_hint("check repository config readability and retry"),
+            CherryPickError::CommitSigning(_) => CliError::fatal(message)
+                .with_stable_code(stable_code)
+                .with_hint("check vault configuration with 'libra config --list'"),
+            CherryPickError::HistoryConfig(
+                crate::command::history_config::HistoryConfigError::Read { key, .. },
+            ) => {
+                let cli_err = CliError::fatal(message).with_stable_code(stable_code);
+                if key == "vault.signing" {
+                    cli_err.with_hint("check vault configuration with 'libra config --list'")
+                } else {
+                    cli_err
+                }
+            }
+            CherryPickError::HistoryConfig(
+                crate::command::history_config::HistoryConfigError::Invalid { .. },
+            ) => CliError::command_usage(message)
+                .with_stable_code(stable_code)
+                .with_hint("fix the offending value with 'libra config <key> <value>'"),
         }
     }
 }
@@ -433,6 +464,8 @@ enum CherryPickSingleError {
     /// The pick's three-way inputs carry a gitlink the cherry-pick would have to
     /// arbitrate — refused before any index/worktree write (ADR-MG-01).
     GitlinkUnsupported(String),
+    CommitSigning(String),
+    HistoryConfig(crate::command::history_config::HistoryConfigError),
 }
 
 impl From<std::io::Error> for CherryPickSingleError {
@@ -493,6 +526,14 @@ struct CherryPickOpts {
     keep_redundant_commits: bool,
     #[serde(default)]
     gpg_sign: bool,
+    /// Snapshotted signing policy (`Force`/`Disable`/`InheritVault`) captured
+    /// when the sequence started, so `--continue` after a conflict honors the
+    /// original decision even if config changes mid-conflict (I631-02).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signing_policy: Option<crate::command::history_config::CommitSigningPolicy>,
+    /// Snapshotted effective boolean signing decision at sequence start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signing_resolved: Option<bool>,
     /// Explicit rerere staging policy. `None` inherits `rerere.autoUpdate`;
     /// either value must survive a conflict + resumed sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -531,6 +572,8 @@ impl CherryPickOpts {
             allow_empty_message: args.allow_empty_message,
             keep_redundant_commits: args.keep_redundant_commits,
             gpg_sign: args.gpg_sign,
+            signing_policy: None,
+            signing_resolved: None,
             rerere_autoupdate: rerere_autoupdate_override(args),
             mainline: args.mainline,
             cleanup: args.cleanup.clone(),
@@ -936,6 +979,8 @@ fn map_single_error(err: CherryPickSingleError, commit_label: &str) -> CherryPic
         CherryPickSingleError::GitlinkUnsupported(detail) => {
             CherryPickError::GitlinkUnsupported(detail)
         }
+        CherryPickSingleError::CommitSigning(detail) => CherryPickError::CommitSigning(detail),
+        CherryPickSingleError::HistoryConfig(err) => CherryPickError::HistoryConfig(err),
     }
 }
 
@@ -1051,6 +1096,34 @@ async fn reset_hard(target: &str, output: &OutputConfig) -> Result<(), CherryPic
     })
 }
 
+async fn resolve_cherry_pick_signing_snapshot(
+    args: &CherryPickArgs,
+) -> Result<(crate::command::history_config::CommitSigningPolicy, bool), CherryPickError> {
+    use crate::command::history_config::{
+        CommitSigningPolicy, commit_signing_policy, vault_signing_enabled,
+    };
+
+    if args.gpg_sign {
+        return Ok((CommitSigningPolicy::Force, true));
+    }
+    if args.no_gpg_sign {
+        return Ok((CommitSigningPolicy::Disable, false));
+    }
+    let policy = commit_signing_policy(false)
+        .await
+        .map_err(CherryPickError::HistoryConfig)?;
+    match policy {
+        CommitSigningPolicy::Force => Ok((CommitSigningPolicy::Force, true)),
+        CommitSigningPolicy::Disable => Ok((CommitSigningPolicy::Disable, false)),
+        CommitSigningPolicy::InheritVault => {
+            let enabled = vault_signing_enabled()
+                .await
+                .map_err(CherryPickError::HistoryConfig)?;
+            Ok((CommitSigningPolicy::InheritVault, enabled == Some(true)))
+        }
+    }
+}
+
 async fn run_cherry_pick(
     args: CherryPickArgs,
     output: &OutputConfig,
@@ -1150,10 +1223,23 @@ async fn run_cherry_pick(
         return Err(CherryPickError::InvalidCommit(args.commits.join(" ")));
     }
 
+    // Resolve and snapshot signing policy before any mutation or conflict stop
+    // so config read/value errors fail closed immediately and `--continue`
+    // honors the start-time signing decision (I631-02).
+    let (signing_policy, signing_resolved) = if !args.no_commit {
+        let (policy, resolved) = resolve_cherry_pick_signing_snapshot(&args).await?;
+        (Some(policy), Some(resolved))
+    } else {
+        (None, None)
+    };
+
     // Anchors for sequencer persistence if a commit-per-pick conflict occurs.
     let head_name = current_branch_name().await?;
     let head_orig = Head::current_commit().await;
-    let opts_json = serde_json::to_string(&CherryPickOpts::from_args(&args))
+    let mut initial_opts = CherryPickOpts::from_args(&args);
+    initial_opts.signing_policy = signing_policy;
+    initial_opts.signing_resolved = signing_resolved;
+    let opts_json = serde_json::to_string(&initial_opts)
         .map_err(|e| CherryPickError::SaveFailed(format!("failed to serialize options: {e}")))?;
 
     // ADR-MG-01: refuse the whole sequence before the first pick mutates the
@@ -1195,7 +1281,8 @@ async fn run_cherry_pick(
             }
             None => SequenceAdvance::NoRow,
         };
-        match cherry_pick_single_commit(commit_id, &args, output, &advance).await {
+        match cherry_pick_single_commit(commit_id, &args, signing_resolved, output, &advance).await
+        {
             Ok(outcome) => {
                 if matches!(outcome, PickOutcome::Dropped(_)) {
                     // HF-31 X6: a dropped pick moves no HEAD, so no transaction
@@ -1638,11 +1725,13 @@ fn decide_pick_gitlinks(inputs: &[merge::GitlinkEntries]) -> Result<(), CherryPi
         .map_err(|refusal| CherryPickError::GitlinkUnsupported(refusal.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resume_picks(
     head_name: &str,
     head_orig: ObjectHash,
     mut todo: VecDeque<ObjectHash>,
     opts_args: &CherryPickArgs,
+    signing_resolved: Option<bool>,
     opts_json: &str,
     output: &OutputConfig,
     acc: &mut PickAccumulator,
@@ -1674,7 +1763,9 @@ async fn resume_picks(
         pending.save().await.map_err(CherryPickError::SaveFailed)?;
         let advance = SequenceAdvance::after(head_name, head_orig, &commit_id, &todo, opts_json);
 
-        match cherry_pick_single_commit(&commit_id, opts_args, output, &advance).await {
+        match cherry_pick_single_commit(&commit_id, opts_args, signing_resolved, output, &advance)
+            .await
+        {
             Ok(outcome) => {
                 if matches!(outcome, PickOutcome::Dropped(_)) {
                     // HF-31 X6: a dropped pick moves no HEAD; advance the row here.
@@ -1754,6 +1845,7 @@ async fn run_cherry_pick_continue(
         let opts: CherryPickOpts = serde_json::from_str(&state.opts_json).map_err(|e| {
             CherryPickError::LoadObject(format!("failed to read saved options: {e}"))
         })?;
+        let signing_resolved = opts.signing_resolved;
         let opts_args = opts.into_args();
         let mut acc = PickAccumulator::default();
         resume_picks(
@@ -1761,6 +1853,7 @@ async fn run_cherry_pick_continue(
             state.head_orig,
             state.todo,
             &opts_args,
+            signing_resolved,
             &state.opts_json,
             output,
             &mut acc,
@@ -1797,6 +1890,7 @@ async fn run_cherry_pick_continue(
     let reattempt_current =
         !opts.stopped_on_conflict && opts_json_has_conflict_flag(&state.opts_json);
     let ff_landed = opts.ff_landing.as_deref() == Some(state.current_oid.to_string().as_str());
+    let signing_resolved = opts.signing_resolved;
     let opts_args = opts.into_args();
 
     if reattempt_current {
@@ -1817,6 +1911,7 @@ async fn run_cherry_pick_continue(
             state.head_orig,
             todo,
             &opts_args,
+            signing_resolved,
             &state.opts_json,
             output,
             &mut acc,
@@ -1854,10 +1949,17 @@ async fn run_cherry_pick_continue(
         &state.todo,
         &state.opts_json,
     );
-    let new_commit =
-        create_cherry_pick_commit(&original, &parent, tree_id, &opts_args, output, &advance)
-            .await
-            .map_err(|e| map_single_error(e, &state.current_oid.to_string()))?;
+    let new_commit = create_cherry_pick_commit(
+        &original,
+        &parent,
+        tree_id,
+        &opts_args,
+        signing_resolved,
+        output,
+        &advance,
+    )
+    .await
+    .map_err(|e| map_single_error(e, &state.current_oid.to_string()))?;
 
     let mut acc = PickAccumulator {
         picked: vec![make_entry(&state.current_oid, Some(new_commit))],
@@ -1868,6 +1970,7 @@ async fn run_cherry_pick_continue(
         state.head_orig,
         state.todo,
         &opts_args,
+        signing_resolved,
         &state.opts_json,
         output,
         &mut acc,
@@ -1907,6 +2010,7 @@ async fn run_cherry_pick_skip(output: &OutputConfig) -> Result<CherryPickOutput,
 
     let opts: CherryPickOpts = serde_json::from_str(&state.opts_json)
         .map_err(|e| CherryPickError::LoadObject(format!("failed to read saved options: {e}")))?;
+    let signing_resolved = opts.signing_resolved;
     let opts_args = opts.into_args();
 
     let mut acc = PickAccumulator::default();
@@ -1915,6 +2019,7 @@ async fn run_cherry_pick_skip(output: &OutputConfig) -> Result<CherryPickOutput,
         state.head_orig,
         state.todo,
         &opts_args,
+        signing_resolved,
         &state.opts_json,
         output,
         &mut acc,
@@ -2034,6 +2139,7 @@ fn render_cherry_pick_output(result: &CherryPickOutput, output: &OutputConfig) -
 async fn cherry_pick_single_commit(
     commit_id: &ObjectHash,
     args: &CherryPickArgs,
+    signing_resolved: Option<bool>,
     output: &OutputConfig,
     advance: &SequenceAdvance,
 ) -> Result<PickOutcome, CherryPickSingleError> {
@@ -2525,6 +2631,7 @@ async fn cherry_pick_single_commit(
         &current_head,
         tree_id,
         args,
+        signing_resolved,
         output,
         advance,
     )
@@ -2671,6 +2778,7 @@ async fn create_cherry_pick_commit(
     parent_id: &ObjectHash,
     tree_id: ObjectHash,
     args: &CherryPickArgs,
+    signing_resolved: Option<bool>,
     output: &OutputConfig,
     advance: &SequenceAdvance,
 ) -> Result<ObjectHash, CherryPickSingleError> {
@@ -2693,38 +2801,61 @@ async fn create_cherry_pick_commit(
     let (committer, _identity) = create_committer_signature()
         .await
         .map_err(|e| CherryPickSingleError::SaveFailed(e.to_string()))?;
-    let commit = if args.gpg_sign {
-        // Sign via the libra vault (force=true so it signs regardless of the
-        // `vault.signing` default).
-        let gpgsig = crate::command::commit::vault_sign_commit(
-            &tree_id, &parents, &author, &committer, &message, true,
-        )
-        .await
-        .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to sign commit: {e}")))?;
-        match gpgsig {
-            Some(sig) => Commit::new(
-                author,
-                committer,
-                tree_id,
-                parents,
-                &format_commit_msg(&message, Some(&sig)),
-            ),
-            None => {
-                return Err(CherryPickSingleError::SaveFailed(
-                    "vault signing key unavailable; configure libra vault to use --gpg-sign"
-                        .to_string(),
-                ));
+    let map_sign_err = |error: crate::command::commit::CommitError| match error {
+        crate::command::commit::CommitError::HistoryConfig(err) => {
+            CherryPickSingleError::HistoryConfig(err)
+        }
+        other => CherryPickSingleError::CommitSigning(other.to_string()),
+    };
+    let should_sign = match signing_resolved {
+        Some(resolved) => Some(resolved),
+        None => {
+            if args.gpg_sign {
+                Some(true)
+            } else if args.no_gpg_sign {
+                Some(false)
+            } else {
+                match crate::command::history_config::commit_signing_policy(false)
+                    .await
+                    .map_err(CherryPickSingleError::HistoryConfig)?
+                {
+                    crate::command::history_config::CommitSigningPolicy::Force => Some(true),
+                    crate::command::history_config::CommitSigningPolicy::Disable => Some(false),
+                    crate::command::history_config::CommitSigningPolicy::InheritVault => None,
+                }
             }
         }
-    } else {
-        Commit::new(
-            author,
-            committer,
-            tree_id,
-            parents,
-            &format_commit_msg(&message, None),
-        )
     };
+    let gpgsig = match should_sign {
+        Some(false) => None,
+        Some(true) => {
+            let sig = crate::command::commit::vault_sign_commit(
+                &tree_id, &parents, &author, &committer, &message, true,
+            )
+            .await
+            .map_err(map_sign_err)?;
+            match sig {
+                Some(sig) => Some(sig),
+                None => {
+                    return Err(CherryPickSingleError::CommitSigning(
+                        "vault signing enabled but no unseal key found".to_string(),
+                    ));
+                }
+            }
+        }
+        None => crate::command::commit::vault_sign_commit(
+            &tree_id, &parents, &author, &committer, &message, false,
+        )
+        .await
+        .map_err(map_sign_err)?,
+    };
+    let commit = Commit::new(
+        author,
+        committer,
+        tree_id,
+        parents,
+        &format_commit_msg(&message, gpgsig.as_deref()),
+    );
 
     save_object(&commit, &commit.id)
         .map_err(|e| CherryPickSingleError::SaveFailed(format!("failed to save commit: {e}")))?;

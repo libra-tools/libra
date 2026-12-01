@@ -1495,3 +1495,126 @@ fn ls_remote_issue1044_alias_not_in_clone() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1048 I1048-02: `ext::` caller policy and rejection contract
+// ---------------------------------------------------------------------------
+
+fn i1048_make_marker_stub(dir: &std::path::Path) -> (String, std::path::PathBuf) {
+    let marker = dir.join("child-spawned.marker");
+    #[cfg(unix)]
+    let stub = {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("ext-stub.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho spawned > \"{}\"\n", marker.display()),
+        )
+        .expect("write ext stub script");
+        let mut perms = std::fs::metadata(&script).expect("stat stub").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod stub");
+        script
+    };
+    #[cfg(not(unix))]
+    let stub = {
+        let script = dir.join("ext-stub.cmd");
+        std::fs::write(
+            &script,
+            format!("@echo spawned > \"{}\"\r\n", marker.display()),
+        )
+        .expect("write ext stub script");
+        script
+    };
+    (format!("ext::{} %s", stub.display()), marker)
+}
+
+#[test]
+fn ls_remote_issue1048_ls_remote_denied_exit_129() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["ls-remote", "ext::git %s ../pushee"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "expected exit 129, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn ls_remote_issue1048_ls_remote_denied_cli003() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["ls-remote", "ext::git %s ../pushee"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-CLI-003") && stderr.contains("transport 'ext' not allowed"),
+        "expected LBR-CLI-003 and transport 'ext' not allowed, got stderr: {stderr}"
+    );
+}
+
+#[test]
+fn ls_remote_issue1048_fetch_denied_exit_129() {
+    let repo = create_committed_repo_via_cli();
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "extr", "ext::git %s ../pushee"],
+            repo.path(),
+        ),
+        "remote add extr",
+    );
+    let out = run_libra_command(&["fetch", "extr"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "expected exit 129, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn ls_remote_issue1048_fetch_denied_cli003() {
+    let repo = create_committed_repo_via_cli();
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "extr", "ext::git %s ../pushee"],
+            repo.path(),
+        ),
+        "remote add extr",
+    );
+    let out = run_libra_command(&["fetch", "extr"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-CLI-003") && stderr.contains("transport 'ext' not allowed"),
+        "expected LBR-CLI-003 and transport 'ext' not allowed, got stderr: {stderr}"
+    );
+}
+
+#[test]
+fn ls_remote_issue1048_ls_remote_denied_no_child() {
+    let repo = create_committed_repo_via_cli();
+    let stub_dir = tempdir().expect("stub dir");
+    let (ext_url, marker) = i1048_make_marker_stub(stub_dir.path());
+    let out = run_libra_command(&["ls-remote", &ext_url], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+    assert!(
+        !marker.exists(),
+        "denied ext:: ls-remote must not spawn child process"
+    );
+}
+
+#[test]
+fn ls_remote_issue1048_fetch_denied_no_child() {
+    let repo = create_committed_repo_via_cli();
+    let stub_dir = tempdir().expect("stub dir");
+    let (ext_url, marker) = i1048_make_marker_stub(stub_dir.path());
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "extr", &ext_url], repo.path()),
+        "remote add extr",
+    );
+    let out = run_libra_command(&["fetch", "extr"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+    assert!(
+        !marker.exists(),
+        "denied ext:: fetch must not spawn child process"
+    );
+}

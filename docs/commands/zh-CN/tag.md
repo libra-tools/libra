@@ -19,7 +19,7 @@ libra tag -d <name>
 
 标签引用与分支引用一起存储在 SQLite 数据库中，提供相同的事务保证。
 
-列表形态（`-l`、`-n`、`--contains`、`--no-contains`、`--points-at`、`--merged`、`--no-merged`、`--sort`、`--column`、`--no-column`，含 `--no-column <pattern>`）以及 `--verify` / `-v` 不会写入 Operation v2 记录。创建或删除标签仍各记录一笔（`libra op log --command tag`）。
+列表形态（`-l`、`-n`、`--contains`、`--no-contains`、`--points-at`、`--merged`、`--no-merged`，或无位置参数）以及 `--verify` / `-v` 不会写入 Operation v2 记录。`--sort`、`--column` 与 `--no-column` 不再隐含列表模式——`libra tag --sort=<k> <name>` 与 `libra tag --column <name>` 现在会创建 tag（与 Git 一致），按模式列表请加 `-l`（`libra tag -l --sort=<k> <pattern>`）。创建或删除标签仍各记录一笔（`libra op log --command tag`）。
 
 ## 选项
 
@@ -241,6 +241,8 @@ Libra 保留 Git 的两层标签模型，以保持磁盘格式兼容。轻量标
 | 无法解析的 `--contains`/`--no-contains`/`--merged`/`--no-merged` 对象（`fatal: not a valid object name: '<x>'`） | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." |
 | --delete/--message/--file/--edit/--force 缺少标签名 | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag"（`--edit` 为 "tag name is required when using --edit"） |
 | `-m`/`-F`/`-e` 与非创建模式（list/delete/verify/过滤）组合 | `LBR-CLI-002` | "-m/--message, -F/--file, and -e/--edit are only valid when creating a tag" |
+| `-n`/`--contains`/`--no-contains`/`--points-at`/`--merged`/`--no-merged` 与 `-d`/`-v` 同用："the '<opt>' option is only allowed in list mode" | `LBR-CLI-002` | --（退出码 129，Git 为 128；在打开仓库前的预检中按 Git 选项顺序检查，因此 `-d --points-at nosuch <tag>` 先报 `only allowed in list mode` 而非 `malformed object name`） |
+| 非法 `--sort` 键（任意模式：创建、删除、验证或列表） | `LBR-CLI-002` | "supported sort keys: refname, -refname, creatordate, -creatordate"（在任何写入前校验） |
 | 编辑消息为空（`-e` 缓冲全为注释/空白） | `LBR-REPO-003` | "write a non-comment message in the editor, or pass -m/--message." |
 | `-e` 无可用编辑器（无 GIT_EDITOR/core.editor/VISUAL/EDITOR 且无 TTY） | `LBR-REPO-003` | "set GIT_EDITOR, core.editor, VISUAL, or EDITOR" |
 | 无法解析 HEAD | `LBR-IO-001` 或 `LBR-REPO-002` | -- |

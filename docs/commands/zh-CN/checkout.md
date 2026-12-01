@@ -315,6 +315,8 @@ Git 肌肉记忆根深蒂固。使用 `git checkout` 多年的开发者会本能
 | 分支存储查询失败 | `LBR-IO-001` | "failed to resolve checkout target: {detail}" | 128 |
 | 分支引用损坏 | `LBR-REPO-002` | "failed to resolve checkout target: {detail}" | 128 |
 
+unborn orphan 上的 checkout 只有在 index 与已跟踪工作树已经等于既有附着分支的提交、且没有会被目标覆盖的未跟踪路径时，才能回到该分支。index 不一致、已跟踪工作树被改过、checkout --detach、裸提交和 tag 仍以退出码 128 和 LBR-REPO-003 拒绝，并且不移动 HEAD。会被目标覆盖的未跟踪文件仍以退出码 128 和 LBR-CONFLICT-002 拒绝，HEAD 留在 orphan，文件内容保持不变。
+
 ## Issue #477 notes
 
 仍不支持的交互入口返回 `LBR-UNSUPPORTED-001`

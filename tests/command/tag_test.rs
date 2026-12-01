@@ -1634,11 +1634,13 @@ fn tag_column_lays_out_in_column_major_order() {
         "unknown --column mode must error even with --json (upfront validation)"
     );
 
-    // `-m` (create) combined with the list-only `--column` is a usage error.
-    let create_conflict = run_libra_command(&["tag", "-m", "msg", "--column=always", "vX"], p);
+    // `-m` (create) combined with `-l` (list mode) is a usage error; after TG-05,
+    // `--column=always` alone does not imply list mode.
+    let create_conflict =
+        run_libra_command(&["tag", "-m", "msg", "-l", "--column=always", "vX"], p);
     assert!(
         !create_conflict.status.success(),
-        "-m with --column must be a usage error"
+        "-m with -l --column must be a usage error"
     );
 
     // --column cannot be combined with -n.
@@ -2108,7 +2110,7 @@ fn tag_validate_cli_args_stable_code_unchanged_under_read_only() {
             "-m/--message, -F/--file, -e/--edit, and -a/--annotate are only valid when creating a tag",
         ),
         (
-            vec!["tag", "--no-column", "-m", "msg", "v1"],
+            vec!["tag", "--contains", "HEAD", "-m", "msg", "v1"],
             "-m/--message, -F/--file, -e/--edit, and -a/--annotate are only valid when creating a tag",
         ),
     ];
@@ -5189,5 +5191,179 @@ fn tg04_bare_i_lists() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "initial\ntag-one\nTAG-two\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TG-05 (issues/533.md): list-mode detection and list-only options
+// ---------------------------------------------------------------------------
+
+tag_refusal_gates!(
+    U tg05_delete_n__msg, tg05_delete_n__code, tg05_delete_n__exit, tg05_delete_n__stdout,
+      tg05_delete_n__state, tg05_delete_n__state_sentinel, tg05_delete_n__json,
+      tg05_delete_n__machine_lines, tg05_delete_n__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-d", "-n2", "v1.0"],
+    extra_tags = &["v1.0"],
+    msg = "the '-n' option is only allowed in list mode"
+);
+tag_refusal_gates!(
+    U tg05_delete_contains__msg, tg05_delete_contains__code, tg05_delete_contains__exit,
+      tg05_delete_contains__stdout, tg05_delete_contains__state,
+      tg05_delete_contains__state_sentinel, tg05_delete_contains__json,
+      tg05_delete_contains__machine_lines, tg05_delete_contains__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-d", "--contains", "HEAD", "v1.0"],
+    extra_tags = &["v1.0"],
+    msg = "the '--contains' option is only allowed in list mode"
+);
+tag_refusal_gates!(
+    U tg05_delete_no_contains__msg, tg05_delete_no_contains__code, tg05_delete_no_contains__exit,
+      tg05_delete_no_contains__stdout, tg05_delete_no_contains__state,
+      tg05_delete_no_contains__state_sentinel, tg05_delete_no_contains__json,
+      tg05_delete_no_contains__machine_lines, tg05_delete_no_contains__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-d", "--no-contains", "HEAD", "v1.0"],
+    extra_tags = &["v1.0"],
+    msg = "the '--no-contains' option is only allowed in list mode"
+);
+tag_refusal_gates!(
+    U tg05_delete_points_at__msg, tg05_delete_points_at__code, tg05_delete_points_at__exit,
+      tg05_delete_points_at__stdout, tg05_delete_points_at__state,
+      tg05_delete_points_at__state_sentinel, tg05_delete_points_at__json,
+      tg05_delete_points_at__machine_lines, tg05_delete_points_at__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-d", "--points-at", "HEAD", "v1.0"],
+    extra_tags = &["v1.0"],
+    msg = "the '--points-at' option is only allowed in list mode"
+);
+tag_refusal_gates!(
+    U tg05_delete_merged__msg, tg05_delete_merged__code, tg05_delete_merged__exit,
+      tg05_delete_merged__stdout, tg05_delete_merged__state,
+      tg05_delete_merged__state_sentinel, tg05_delete_merged__json,
+      tg05_delete_merged__machine_lines, tg05_delete_merged__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-d", "--merged", "HEAD", "v1.0"],
+    extra_tags = &["v1.0"],
+    msg = "the '--merged' option is only allowed in list mode"
+);
+tag_refusal_gates!(
+    U tg05_delete_no_merged__msg, tg05_delete_no_merged__code, tg05_delete_no_merged__exit,
+      tg05_delete_no_merged__stdout, tg05_delete_no_merged__state,
+      tg05_delete_no_merged__state_sentinel, tg05_delete_no_merged__json,
+      tg05_delete_no_merged__machine_lines, tg05_delete_no_merged__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-d", "--no-merged", "HEAD", "v1.0"],
+    extra_tags = &["v1.0"],
+    msg = "the '--no-merged' option is only allowed in list mode"
+);
+tag_refusal_gates!(
+    U tg05_verify_points_at__msg, tg05_verify_points_at__code, tg05_verify_points_at__exit,
+      tg05_verify_points_at__stdout, tg05_verify_points_at__state,
+      tg05_verify_points_at__state_sentinel, tg05_verify_points_at__json,
+      tg05_verify_points_at__machine_lines, tg05_verify_points_at__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-v", "--points-at", "HEAD", "v2.0"],
+    extra_tags = &["v2.0"],
+    msg = "the '--points-at' option is only allowed in list mode"
+);
+tag_refusal_gates!(
+    U tg05_first_in_git_order__msg, tg05_first_in_git_order__code, tg05_first_in_git_order__exit,
+      tg05_first_in_git_order__stdout, tg05_first_in_git_order__state,
+      tg05_first_in_git_order__state_sentinel, tg05_first_in_git_order__json,
+      tg05_first_in_git_order__machine_lines, tg05_first_in_git_order__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-d", "--no-merged", "HEAD", "--contains", "HEAD", "v1.0"],
+    extra_tags = &["v1.0"],
+    msg = "the '--contains' option is only allowed in list mode"
+);
+tag_refusal_gates!(
+    U tg05_mode_before_object__msg, tg05_mode_before_object__code, tg05_mode_before_object__exit,
+      tg05_mode_before_object__stdout, tg05_mode_before_object__state,
+      tg05_mode_before_object__state_sentinel, tg05_mode_before_object__json,
+      tg05_mode_before_object__machine_lines, tg05_mode_before_object__machine_json;
+    fixture = tag533_f1,
+    argv = &["tag", "-d", "--points-at", "nosuch", "v1.0"],
+    extra_tags = &["v1.0", "nosuch"],
+    msg = "the '--points-at' option is only allowed in list mode"
+);
+
+tag_refusal_gates!(
+    R tg05_create_bad_sort__code, tg05_create_bad_sort__exit, tg05_create_bad_sort__stdout,
+      tg05_create_bad_sort__state;
+    fixture = tag533_f1,
+    argv = &["tag", "--sort=bogus", "newb"],
+    envs = &[],
+    extra_tags = &["newb"],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+tag_refusal_gates!(
+    R tg05_delete_bad_sort__code, tg05_delete_bad_sort__exit, tg05_delete_bad_sort__stdout,
+      tg05_delete_bad_sort__state;
+    fixture = tag533_f1,
+    argv = &["tag", "-d", "--sort=bogus", "v1.0"],
+    envs = &[],
+    extra_tags = &["v1.0"],
+    code = "LBR-CLI-002",
+    exit = 129
+);
+
+#[test]
+fn tg05_sort_creates() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "--sort=refname", "newt"], repo.path());
+    assert_cli_success(&out, "tag --sort=refname newt");
+    assert_eq!(
+        tag_rev_parse(repo.path(), "newt"),
+        tag_rev_parse(repo.path(), "HEAD")
+    );
+}
+
+#[test]
+fn tg05_column_creates() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "--column", "newc"], repo.path());
+    assert_cli_success(&out, "tag --column newc");
+    assert_eq!(
+        tag_rev_parse(repo.path(), "newc"),
+        tag_rev_parse(repo.path(), "HEAD")
+    );
+}
+
+#[test]
+fn tg05_no_column_creates() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "--no-column", "newnc"], repo.path());
+    assert_cli_success(&out, "tag --no-column newnc");
+    assert_eq!(
+        tag_rev_parse(repo.path(), "newnc"),
+        tag_rev_parse(repo.path(), "HEAD")
+    );
+}
+
+#[test]
+fn tg05_delete_with_sort() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "-d", "--sort=refname", "v1.0"], repo.path());
+    assert_cli_success(&out, "tag -d --sort=refname v1.0");
+    let refs = run_libra_command(&["show-ref", "--tags"], repo.path());
+    assert_cli_success(&refs, "show-ref --tags");
+    assert!(
+        !String::from_utf8_lossy(&refs.stdout).contains("refs/tags/v1.0"),
+        "refs/tags/v1.0 must be deleted"
+    );
+}
+
+#[test]
+fn tg05_delete_with_column() {
+    let repo = tag533_f1();
+    let out = run_libra_command(&["tag", "-d", "--column", "v4.0"], repo.path());
+    assert_cli_success(&out, "tag -d --column v4.0");
+    let refs = run_libra_command(&["show-ref", "--tags"], repo.path());
+    assert_cli_success(&refs, "show-ref --tags");
+    assert!(
+        !String::from_utf8_lossy(&refs.stdout).contains("refs/tags/v4.0"),
+        "refs/tags/v4.0 must be deleted"
     );
 }

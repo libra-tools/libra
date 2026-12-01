@@ -323,11 +323,15 @@ fn build_cases(valid_idx: &str) -> Vec<Case> {
             &["rev-parse", "--verify", "HEAD"],
         ),
         Case::new(
-            "rev-parse --verify absent object",
+            "rev-parse --verify absent object ^{object}",
             "rev-parse",
             Quadrant::MissingObject,
             128,
-            &["rev-parse", "--verify", ABSENT_SHA1],
+            &[
+                "rev-parse",
+                "--verify",
+                "1111111111111111111111111111111111111111^{object}",
+            ],
         )
         .with_error_code("LBR-CLI-003"),
         Case::new(

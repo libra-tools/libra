@@ -749,23 +749,13 @@ async fn resolve_rev_parse(spec: &str, args: &RevParseArgs) -> CliResult<RevPars
         });
     }
 
-    // `--short` accepts a full-length object id even when the object is absent
-    // (Git abbreviates it anyway); every other spelling still resolves normally.
-    // `--verify` without `--short` keeps its existence proof.
-    let object_id = match crate::internal::object_format::parse_repo_oid(spec) {
-        Ok(full_oid) if args.short.is_some() => full_oid,
-        _ => {
-            let resolved = util::resolve_object_spec_with_auto_merge_typed(spec)
-                .await
-                .map_err(|err| rev_parse_target_error(spec, err))?;
-            if args.verify && args.short.is_none() {
-                util::require_object_exists_typed(resolved, spec)
-                    .map_err(|err| rev_parse_target_error(spec, err))?
-            } else {
-                resolved
-            }
-        }
-    };
+    // Single-revision modes (`--verify` and `--short`) follow Git's object-name
+    // semantics: a full-length object id is accepted without checking that the
+    // object exists in the object database; peel, parent, and tree-path forms
+    // still load the object and fail when it is absent (RP-01 / ADR-RP-02).
+    let object_id = util::resolve_object_spec_with_auto_merge_typed(spec)
+        .await
+        .map_err(|err| rev_parse_target_error(spec, err))?;
     let value = if let Some(short_len) = &args.short {
         let requested_len: usize = short_len.parse().map_err(|_| {
             CliError::command_usage(format!("invalid --short length: '{short_len}'"))
@@ -1006,7 +996,7 @@ async fn resolve_short_commit(
 
     for len in min_len..=full.len() {
         let prefix = &full[..len];
-        let matches = storage.search_result(prefix).await.map_err(|error| {
+        let matches = storage.search_checked(prefix).await.map_err(|error| {
             CliError::fatal(format!(
                 "failed to search objects while abbreviating '{full}': {error}"
             ))
@@ -1208,8 +1198,16 @@ fn rev_parse_target_error(spec: &str, error: CommitBaseError) -> CliError {
         .with_stable_code(StableErrorCode::CliInvalidTarget)
         .with_hint("create a commit before resolving HEAD."),
         CommitBaseError::InvalidReference(detail) => {
-            CliError::failure(format!("not a valid object name: '{spec}' ({detail})"))
-                .with_stable_code(StableErrorCode::CliInvalidTarget)
+            if detail.starts_with("no upstream configured for branch ")
+                || detail == "HEAD does not point to a branch"
+            {
+                CliError::fatal(detail)
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+            } else {
+                CliError::failure(format!("not a valid object name: '{spec}' ({detail})"))
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+            }
         }
         CommitBaseError::Ambiguous { name, candidates } => {
             util::ambiguous_short_oid_error(&name, &candidates)

@@ -173,7 +173,7 @@ libra log --pretty=reference
 默认 `medium` 与 `short`/`full`/`fuller`/`raw` 预设在每个提交记录之间输出一个空行，
 最后一个记录后不输出空行。`Date:` 行使用 Git 默认形式，日期不补零
 （`Fri Jan 2 00:00:00 2026 +0000`）。`oneline`、`reference` 与自定义
-`--format`/`--pretty` 记录之间仅一个换行、不插入空行。`--oneline`、`--pretty`、
+`--format`/`--pretty` 记录之间仅一个换行、不插入空行；其中 `format:<模板>` 采用分隔符语义（不在最后一条之后追加终止换行，单条无正文 `%b` 为 0 字节，`--null` 下不额外补换行），而 `tformat:<模板>` 与裸模板采用终止符语义（每条之后都以换行结束，`%b` 有正文时与 `%B` 仍以单换行结束）。`--oneline`、`--pretty`、
 `--format` 按命令行顺序后者生效，而非互斥；`show` 保留头部与缩进消息之间的空行。
 
 ### `--date=<format>`

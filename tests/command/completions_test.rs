@@ -1565,3 +1565,291 @@ Write-Output ("BINFLAG:" + (($r3.CompletionMatches | ForEach-Object { $_.Complet
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// plan-20260923 CP-05: Static completion installation guidance in installers
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn cp05_run_posix_installer(
+    work: &std::path::Path,
+    extra_args: &[&str],
+) -> (std::process::Output, std::path::PathBuf) {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let installer = repo.join("install.sh");
+    let fake_bin = work.join("fake-bin");
+    let home = work.join("home");
+    let install_dir = home.join(".libra/bin");
+    std::fs::create_dir_all(&fake_bin).expect("create fake-bin");
+    std::fs::create_dir_all(&install_dir).expect("create install_dir");
+
+    let fake_libra = work.join("libra-fixture");
+    std::fs::write(
+        &fake_libra,
+        "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then printf 'libra 0.30.805\\n'; exit 0; fi\nprintf 'fixture libra\\n'\n",
+    )
+    .expect("write fake libra");
+    let mut perms = std::fs::metadata(&fake_libra).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_libra, perms).unwrap();
+
+    let fake_curl = fake_bin.join("curl");
+    std::fs::write(
+        &fake_curl,
+        r#"#!/bin/sh
+if [ "${1:-}" = "--version" ]; then printf 'curl 8.0.0 fixture\n'; exit 0; fi
+url=
+out=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) out=$2; shift 2 ;;
+        http://*|https://*) url=$1; shift ;;
+        *) shift ;;
+    esac
+done
+case "$url" in
+    *.sha256) exit 22 ;;
+    '') exit 2 ;;
+esac
+cp "$FAKE_LIBRA_SOURCE" "$out"
+"#,
+    )
+    .expect("write fake curl");
+    let mut curl_perms = std::fs::metadata(&fake_curl).unwrap().permissions();
+    curl_perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_curl, curl_perms).unwrap();
+
+    let mut args = vec![
+        installer.to_str().expect("utf8 installer"),
+        "-v",
+        "v0.30.805",
+        "--no-modify-path",
+    ];
+    args.extend_from_slice(extra_args);
+
+    let out = Command::new("sh")
+        .args(&args)
+        .env("HOME", &home)
+        .env("LIBRA_HOME", home.join(".libra"))
+        .env("LIBRA_INSTALL_DIR", &install_dir)
+        .env("LIBRA_BASE_URL", "https://fixture.invalid/releases")
+        .env("NO_COLOR", "1")
+        .env("FAKE_LIBRA_SOURCE", &fake_libra)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", fake_bin.display()),
+        )
+        .output()
+        .expect("run install.sh");
+
+    (out, home)
+}
+
+#[test]
+fn completions_install_guidance_posix_installer_prints_valid_instructions() {
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let syntax = Command::new("sh")
+            .args(["-n", repo.join("install.sh").to_str().unwrap()])
+            .output()
+            .expect("sh -n install.sh");
+        assert!(
+            syntax.status.success(),
+            "install.sh failed POSIX syntax check: {}",
+            String::from_utf8_lossy(&syntax.stderr)
+        );
+
+        let work = tempdir().expect("tempdir");
+        let (out, _home) = cp05_run_posix_installer(work.path(), &[]);
+        assert!(
+            out.status.success(),
+            "install.sh failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for expected in [
+            "shell completions (optional; printed only",
+            "libra completions bash > \"$HOME/.local/share/bash-completion/completions/libra\"",
+            "libra completions zsh > \"$HOME/.zsh/completions/_libra\"",
+            "libra completions fish > \"$HOME/.config/fish/completions/libra.fish\"",
+            "libra completions elvish > \"$HOME/.config/elvish/lib/libra.elv\"",
+            "libra completions bash --bin-name lba > \"$HOME/.local/share/bash-completion/completions/lba\"",
+            "libra completions zsh --bin-name lba > \"$HOME/.zsh/completions/_lba\"",
+            "libra completions fish --bin-name lba > \"$HOME/.config/fish/completions/lba.fish\"",
+            "libra completions elvish --bin-name lba > \"$HOME/.config/elvish/lib/lba.elv\"",
+        ] {
+            assert!(
+                stdout.contains(expected),
+                "install.sh output missing expected guidance `{expected}`:\n{stdout}"
+            );
+        }
+
+        // Re-running on an already-installed version also prints completion guidance.
+        let (rerun, _) = cp05_run_posix_installer(work.path(), &[]);
+        assert!(rerun.status.success());
+        assert!(
+            String::from_utf8_lossy(&rerun.stdout).contains("libra completions bash"),
+            "already-installed path should still print completion guidance"
+        );
+
+        // `--no-alias` omits lba alias completion commands while keeping libra guidance.
+        let no_alias_work = tempdir().expect("tempdir no-alias");
+        let (no_alias_out, _) = cp05_run_posix_installer(no_alias_work.path(), &["--no-alias"]);
+        assert!(no_alias_out.status.success());
+        let no_alias_stdout = String::from_utf8_lossy(&no_alias_out.stdout);
+        assert!(no_alias_stdout.contains("libra completions bash >"));
+        assert!(
+            !no_alias_stdout.contains("--bin-name lba"),
+            "--no-alias install should not print lba alias completion commands:\n{no_alias_stdout}"
+        );
+    }
+}
+
+#[test]
+fn completions_install_guidance_posix_installer_writes_no_completion_or_startup_files() {
+    #[cfg(unix)]
+    {
+        let work = tempdir().expect("tempdir");
+        let (out, home) = cp05_run_posix_installer(work.path(), &[]);
+        assert!(
+            out.status.success(),
+            "install.sh failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for forbidden in [
+            ".bashrc",
+            ".bash_profile",
+            ".profile",
+            ".zshrc",
+            ".zshenv",
+            ".local/share/bash-completion",
+            ".zsh",
+            ".config/fish",
+            ".config/elvish",
+        ] {
+            assert!(
+                !home.join(forbidden).exists(),
+                "installer must not write completion or startup path `{forbidden}` under isolated HOME"
+            );
+        }
+    }
+}
+
+#[test]
+fn completions_install_guidance_windows_installer_prints_powershell_syntax_and_no_writes() {
+    use std::process::Command;
+
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = std::fs::read_to_string(repo.join("install.ps1")).expect("read install.ps1");
+
+    assert!(
+        script.contains("function Write-CompletionGuidance"),
+        "install.ps1 must define Write-CompletionGuidance"
+    );
+    assert!(
+        script.contains("Write-CompletionGuidance -IncludeLbaAlias $script:LbaAliasReady"),
+        "install.ps1 must invoke Write-CompletionGuidance after Install-LbaAlias"
+    );
+    assert!(
+        script.contains("libra completions powershell | Set-Content"),
+        "install.ps1 must print PowerShell file-install guidance"
+    );
+    assert!(
+        script.contains("libra completions powershell --bin-name lba | Set-Content"),
+        "install.ps1 must print PowerShell lba alias guidance using --bin-name lba"
+    );
+    assert!(
+        script.contains("not installed automatically"),
+        "install.ps1 must state completions are not installed automatically"
+    );
+    // Keep Windows syntax separate from POSIX shell instructions.
+    let guidance_start = script
+        .find("function Write-CompletionGuidance")
+        .expect("guidance start");
+    let guidance_end = script[guidance_start..]
+        .find("\n}")
+        .map(|off| guidance_start + off + 2)
+        .expect("guidance end");
+    let guidance_body = &script[guidance_start..guidance_end];
+    assert!(
+        !guidance_body.contains("bash-completion") && !guidance_body.contains("config/fish"),
+        "Windows installer guidance must keep POSIX shell syntax separate:\n{guidance_body}"
+    );
+    assert!(
+        !guidance_body.contains("Add-Content") && !guidance_body.contains("Out-File"),
+        "Write-CompletionGuidance must only print instructions, never write files:\n{guidance_body}"
+    );
+
+    // If PowerShell (`pwsh`) is installed on this host, validate `install.ps1` parses cleanly
+    // AND execute `Write-CompletionGuidance` in an isolated temp HOME to verify zero writes.
+    if Command::new("pwsh").arg("--version").output().is_ok() {
+        let dir = tempdir().expect("tempdir pwsh");
+        let ps_probe = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{}', [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) {{
+    $errors | ForEach-Object {{ Write-Error $_.Message }}
+    exit 1
+}}
+function Write-Info([string]$Message) {{ Write-Output $Message }}
+$fn = $ast.Find({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-CompletionGuidance' }}, $true)
+if ($null -eq $fn) {{ throw 'Write-CompletionGuidance AST not found' }}
+Invoke-Expression $fn.Extent.Text
+Write-CompletionGuidance -IncludeLbaAlias $true
+"#,
+            repo.join("install.ps1").display()
+        );
+        let res = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_probe])
+            .env("HOME", dir.path())
+            .output()
+            .expect("run pwsh syntax and guidance check");
+        assert!(
+            res.status.success(),
+            "pwsh check failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(stdout.contains("libra completions powershell | Set-Content"));
+        assert!(stdout.contains("libra completions powershell --bin-name lba | Set-Content"));
+        assert!(
+            !dir.path().join(".config/libra").exists(),
+            "Write-CompletionGuidance must not create .config/libra completion files"
+        );
+        assert!(
+            !dir.path()
+                .join(".config/powershell/Microsoft.PowerShell_profile.ps1")
+                .exists(),
+            "Write-CompletionGuidance must not write PowerShell $PROFILE"
+        );
+    }
+}
+
+#[test]
+fn completions_install_guidance_alias_instructions_use_delivered_bin_name_option() {
+    let dir = tempdir().expect("tempdir");
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        let out = run_libra_command(&["completions", shell, "--bin-name", "lba"], dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "guidance command `libra completions {shell} --bin-name lba` must succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let script = String::from_utf8(out.stdout).expect("UTF-8 script");
+        assert!(
+            script.contains("lba"),
+            "generated {shell} completion script must bind `lba`"
+        );
+    }
+}

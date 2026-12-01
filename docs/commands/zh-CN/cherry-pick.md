@@ -97,9 +97,9 @@ libra cherry-pick -m 1 <merge-commit>
 
 当被 pick 的提交是 HEAD 的直接单父子提交、且未设置任何会重写提交的修饰符（如 `-x`/`-s`/`-e`/`-m`）时，直接将 HEAD 快进到该提交，而不重放或重写它（无 hash 漂移）。
 
-### `-S`, `--gpg-sign`
+### `-S`, `--gpg-sign` / `--no-gpg-sign`
 
-使用 libra vault 签名密钥对 cherry-pick 出的提交签名。未传入 `-S`/`--gpg-sign` 时按 `commit.gpgSign` > 显式 `vault.signing=true` > 默认不签名（新初始化/克隆仓库默认）决策；显式请求时无论配置如何都会签名。若 vault 无可用签名密钥，则该 pick 失败，而不会产出未签名提交。
+使用 libra vault 签名密钥对 cherry-pick 出的提交签名（或显式抑制签名）。`-S`/`--gpg-sign` 在配置关闭时仍强制签名，`--no-gpg-sign` 在配置开启时抑制签名，两者同时出现时最后一个生效。未传显式标志时，`commit.gpgSign` 优先于 `vault.signing`（后者接受 Git bool-or-int 写法 `true`/`yes`/`on`/`1`/`1k` 及否定形式 `false`/`no`/`off`/`0`），二者均未配置时默认不签名。序列启动时会把本次签名决策快照进 sequencer 状态，冲突后 `--continue` 沿用启动时的判定而不受中途配置修改影响。配置读取失败（`LBR-IO-001`）、非布尔值（`LBR-CLI-002`）或缺少仓库 unseal key（`LBR-AUTH-001`）一律 fail-closed，不写 commit 对象且 `HEAD` 保持不变，绝不静默产出未签名提交。
 
 ### `--allow-empty`
 

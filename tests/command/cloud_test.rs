@@ -1264,3 +1264,128 @@ fn cloud_sync_missing_configuration_emits_no_starting_progress() {
         "missing config must not leak Starting cloud sync... on stderr: {json_prog_stderr}"
     );
 }
+
+/// I1063-05 VER-5: `LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS=0` gives up after the
+/// initial attempt with zero backoff sleep while preserving durable markers.
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn commit_index_failure_respects_zero_retry_budget() {
+    let repo = tempdir().expect("create temp repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    // Install a SQLite trigger that forces every object_index insert to fail.
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(set_object_index_write_rejection(root, true));
+
+    std::fs::write(root.join("a.txt"), "hello zero budget\n").expect("write a.txt");
+    let add = run_libra_command_with_env(
+        &["add", "a.txt"],
+        root,
+        &[("LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS", "0")],
+    );
+    assert_cli_success(&add, "add with zero budget");
+
+    let start = std::time::Instant::now();
+    let commit = run_libra_command_with_env(
+        &["commit", "--no-verify", "-m", "zero budget commit"],
+        root,
+        &[("LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS", "0")],
+    );
+    let elapsed = start.elapsed();
+    assert_cli_success(&commit, "commit with zero budget");
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "zero retry budget must avoid multi-second retry backoff, took {elapsed:?}"
+    );
+
+    let repair_dir = root.join(".libra").join("object-index-repair");
+    let marker_count = std::fs::read_dir(&repair_dir)
+        .expect("read repair marker dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        .count();
+    assert!(
+        marker_count > 0,
+        "durable repair markers must remain on disk when budget is exhausted"
+    );
+}
+
+/// I1063-05 VER-6: multiple failing object-index updates in one invocation
+/// share a single wall-clock sleep budget instead of multiplying N * 9s, and
+/// preserve durable markers until the next command replays them.
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn commit_index_failures_share_one_sleep_budget() {
+    let repo = tempdir().expect("create temp repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(set_object_index_write_rejection(root, true));
+
+    for idx in 0..6 {
+        std::fs::write(root.join(format!("f{idx}.txt")), format!("content {idx}\n"))
+            .expect("write file");
+    }
+    let add = run_libra_command_with_env(
+        &["add", "."],
+        root,
+        &[("LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS", "250")],
+    );
+    assert_cli_success(&add, "add 6 files with shared 250ms budget");
+
+    let start = std::time::Instant::now();
+    let commit = run_libra_command_with_env(
+        &["commit", "--no-verify", "-m", "shared budget commit"],
+        root,
+        &[("LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS", "250")],
+    );
+    let commit_elapsed = start.elapsed();
+    assert_cli_success(&commit, "commit with shared 250ms budget");
+    assert!(
+        commit_elapsed < std::time::Duration::from_secs(5),
+        "6 failing objects must share one sleep budget (not 6 * 9s), took {commit_elapsed:?}"
+    );
+
+    // Preflight batch replay also shares the single 250ms sleep budget.
+    let replay_start = std::time::Instant::now();
+    let status = run_libra_command_with_env(
+        &["status", "--short"],
+        root,
+        &[("LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS", "250")],
+    );
+    let replay_elapsed = replay_start.elapsed();
+    assert_cli_success(&status, "status replay with shared 250ms budget");
+    assert!(
+        replay_elapsed < std::time::Duration::from_secs(5),
+        "batch replay must share one sleep budget, took {replay_elapsed:?}"
+    );
+
+    let repair_dir = root.join(".libra").join("object-index-repair");
+    let markers_before = std::fs::read_dir(&repair_dir)
+        .expect("read repair marker dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        .count();
+    assert!(
+        markers_before > 0,
+        "markers must remain preserved while trigger rejects inserts"
+    );
+
+    // Drop the trigger and confirm the next command replays all markers cleanly.
+    rt.block_on(set_object_index_write_rejection(root, false));
+
+    let status_ok = run_libra_command(&["status", "--short"], root);
+    assert_cli_success(&status_ok, "status replays markers after trigger removed");
+    let markers_after = std::fs::read_dir(&repair_dir)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(markers_after, 0, "all markers must replay cleanly");
+}

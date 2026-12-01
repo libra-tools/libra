@@ -65,7 +65,7 @@ use crate::{
         branch::Branch,
         log::{
             date_parser::parse_date,
-            formatter::{CommitFormatter, FormatContext, FormatType},
+            formatter::{CommitFormatter, FormatContext, FormatType, Terminator},
         },
         tag::{self, TagObject},
     },
@@ -650,8 +650,11 @@ fn render_format_group(
         }
     }
 
-    let mut formatter =
-        CommitFormatter::new(FormatType::Custom(expanded)).with_color_enabled(color_enabled);
+    let mut formatter = CommitFormatter::new(FormatType::Custom {
+        template: expanded,
+        terminator: Terminator::None,
+    })
+    .with_color_enabled(color_enabled);
     if let Some(mode) = date_mode {
         formatter = formatter.with_date_mode(mode.to_string());
     }
@@ -692,7 +695,11 @@ fn aggregate_shortlog(
     // `libra log --format`) instead of its subject. The short-hash width matches
     // what `libra log` uses so `%h` is consistent across the two commands.
     let formatter = args.format.as_ref().map(|fmt| {
-        CommitFormatter::new(FormatType::Custom(fmt.clone())).with_color_enabled(color_enabled)
+        CommitFormatter::new(FormatType::Custom {
+            template: fmt.clone(),
+            terminator: Terminator::None,
+        })
+        .with_color_enabled(color_enabled)
     });
     let abbrev_len = util::get_min_unique_hash_length(&commits).max(7);
 

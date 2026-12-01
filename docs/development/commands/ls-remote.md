@@ -314,3 +314,9 @@ host-key 优先，坏帧保留 `LBR-NET-002`。固定 hint 指向 SSH 设置指�
 原 stderr；该可伪造启发式不证明拒绝访问的具体原因。
 迁移窗口从 v0.24.1 发布起至少30天且至少跨过下一次 patch 发布（两者取较晚）；窗口内
 自动化应同时接受该失败的 `LBR-AUTH-002` 与旧 `LBR-NET-002`。
+
+## Issue #1048 `ext::` 传输拒绝合同（I1048-02）
+
+ext:: transport follows the configured policy
+
+`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `ls-remote` 经 `LsRemoteError::InvalidRemote` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。

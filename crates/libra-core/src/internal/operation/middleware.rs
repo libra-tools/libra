@@ -71,7 +71,7 @@ pub(crate) fn operation_scope_lease_is_held() -> bool {
     std::env::var_os(OPERATION_SCOPE_LEASE_HELD_ENV).is_some_and(|value| value == "1")
 }
 
-pub(crate) async fn with_repository_ref_lease<T>(future: impl Future<Output = T>) -> T {
+pub async fn with_repository_ref_lease<T>(future: impl Future<Output = T>) -> T {
     CURRENT_REPOSITORY_REF_LEASE.scope((), future).await
 }
 

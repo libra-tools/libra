@@ -19,7 +19,7 @@ Without arguments (or with `-l`), the command lists all tags. When given a name,
 
 Tag references are stored in the SQLite database alongside branch references, providing the same transactional guarantees.
 
-List forms (`-l`, `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`, `--no-merged`, `--sort`, `--column`, `--no-column`, including `--no-column <pattern>`) and `--verify` / `-v` do not record an Operation v2 entry. Creating or deleting a tag still records one (`libra op log --command tag`).
+List forms (`-l`, `-n`, `--contains`, `--no-contains`, `--points-at`, `--merged`, `--no-merged`, or no positional arguments) and `--verify` / `-v` do not record an Operation v2 entry. `--sort`, `--column`, and `--no-column` do not imply list mode — `libra tag --sort=<key> <name>` and `libra tag --column <name>` create a tag (matching Git); pass `-l` to list with a pattern (`libra tag -l --sort=<key> <pattern>`). Creating or deleting a tag still records an Operation v2 entry (`libra op log --command tag`).
 
 ## Options
 
@@ -247,6 +247,8 @@ Libra preserves Git's two-tier tag model for on-disk format compatibility. Light
 | Unresolvable `--contains`/`--no-contains`/`--merged`/`--no-merged` object (`fatal: not a valid object name: '<x>'`) | `LBR-CLI-003` | "use 'libra log --oneline' to see available commits." |
 | Missing tag name for --delete/--message/--file/--edit/--annotate/--force | `LBR-CLI-002` | "use 'libra tag <name>' to create or update a tag" (for `--edit`: "tag name is required when using --edit"; for `--annotate`: "tag name is required when using --annotate") |
 | `-m`/`-F`/`-e`/`-a` combined with a non-create mode (list/delete/verify/filters) | `LBR-CLI-002` | "-m/--message, -F/--file, -e/--edit, and -a/--annotate are only valid when creating a tag" |
+| `-n`/`--contains`/`--no-contains`/`--points-at`/`--merged`/`--no-merged` combined with `-d` or `-v`: "the '<opt>' option is only allowed in list mode" | `LBR-CLI-002` | -- (exit 129; Git exits 128. Checked in Git's option order before opening the repository, so `-d --points-at nosuch <tag>` reports the list-only mode error instead of `malformed object name`) |
+| Invalid `--sort` key in any mode (create, delete, verify, or list) | `LBR-CLI-002` | "supported sort keys: refname, -refname, creatordate, -creatordate" (validated before any write) |
 | Empty edited message (`-e` buffer is all comments/blank) | `LBR-REPO-003` | "write a non-comment message in the editor, or pass -m/--message." |
 | No editor configured for `-e` (no GIT_EDITOR/core.editor/VISUAL/EDITOR, no TTY) | `LBR-REPO-003` | "set GIT_EDITOR, core.editor, VISUAL, or EDITOR" |
 | Failed to resolve HEAD | `LBR-IO-001` or `LBR-REPO-002` | -- |

@@ -1257,7 +1257,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-08g: `rebase` 重放提交的 `gpg.format=ssh` 签名（#780 前置，#787）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 03:13:08 UTC：在 `src/command/commit.rs::vault_sign_commit_with_key` 支持 `gpg.format=ssh`（经 `gpg.ssh.program` 默认 `ssh-keygen -Y sign -n git` 与 `user.signingkey` 生成 `BEGIN SSH SIGNATURE` 装甲块并输出 `gpgsig`），经 `finalize_replayed_commit` 覆盖 `rebase` 的 `pick` 与 `squash!` 重放；同步 rebase EN/zh-CN/开发文档。SQLite 与 Redb 双后端通过：`command::rebase_test::rebase_replay_pick_signs_ssh` 与 `rebase_replay_squash_signs_ssh`（含 `ssh-keygen -Y verify` 与 1 字节篡改拒签校验）全绿。`COMPATIBILITY.md`、`plan-status.md` 与网站 `rebase.en.md` 留待协调者统一同步。）
 **Description:** 自 `SA-08a` 拆出（`REL-SA-01` 家族子卡 4/6，只做本地签名+DCO 提交）：`gpg.format=ssh` 时 `finalize_replayed_commit` 经 `DEP-SA-02` 交付的 SSH 签名入口签名，`pick` 与折叠结果均得到有效 SSH 签名。
 **Out of scope:** 出口、OpenPGP 与出口级签名失败（由 `SA-08a` 承接）；其余 action 迁入出口（由 `SA-08b`、`SA-08m` 承接）；`--signoff` 与其它重放后改写（由 `SA-08h` 承接）；签名失败停止与恢复（由 `SA-08j` 承接）。
 
@@ -1270,16 +1270,16 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；fixture（在隔离的 `HOME`、`LIBRA_CONFIG_GLOBAL_DB`、`LIBRA_CONFIG_SYSTEM_DB` 下）：以默认 `libra init` 建仓，在临时目录以 `ssh-keygen -t ed25519 -N ''` 生成测试密钥，以其公钥生成「验证执行协议」第 8 条所用的 `allowed_signers`；先在 `commit.gpgSign=false` 下建出提交形状（旧提交均无签名，只有新生成的重放或折叠结果可能带有效签名）：在 `main` 上建基点 `B`，从 `B` 建分支 `topic` 并提交 1 个只修改 `f.txt` 的提交（AC2 另在其后提交对应的 `squash!` 提交），切回 `main` 提交只修改 `u.txt` 的 `<upstream>`（`topic` 与 `<upstream>` 分叉于 `B`，rebase 必须重放）；再按 `DEP-SA-02` 交付的 SSH 签名配置项把该密钥设为签名密钥并设 `gpg.format=ssh`、`commit.gpgSign=true`；AC1 在 `topic` 上运行 `libra rebase <upstream>`，AC2 运行 `libra rebase --autosquash <upstream>`；两条 AC 的验签对象均为 rebase 之后 `topic` 的 tip）
 
-- [ ] AC1：`pick` 重放结果：按「验证执行协议」第 8 条的 SSH 验签规则验签通过。
-- [ ] AC2：`squash!` 折叠结果：按「验证执行协议」第 8 条的 SSH 验签规则验签通过。
+- [x] AC1：`pick` 重放结果：按「验证执行协议」第 8 条的 SSH 验签规则验签通过。
+- [x] AC2：`squash!` 折叠结果：按「验证执行协议」第 8 条的 SSH 验签规则验签通过。
 - [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-01` 执行。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的 CLI 错误类；重放签名失败的 CLI 错误类「rebase 重放签名失败停止」及其代表路径由 `SA-08j` 交付。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_pick_signs_ssh)'`（new；AC1）
-- [ ] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_squash_signs_ssh)'`（new；AC2）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_pick_signs_ssh)'`（new；AC1）
+- [x] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_squash_signs_ssh)'`（new；AC2）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::rebase_test::/) | test(/^command::rebase_interactive_test::/)'`；`source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(/^command::rebase::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_noninteractive_history_controls --test compat_sequencer_message_author`。
 **D 组:** 继承 `REL-SA-01` 的 D 组登记表 D1–D6。
@@ -1304,7 +1304,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-08h: `rebase` 重放后的改写先于签名：`--signoff` 尾注、交互式消息编辑与 `edit` 停止后的修订（#780 前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 03:13:08 UTC：`src/command/rebase.rs` 将 `--signoff` 尾注前移至 `UnsignedReplayContent` 构造并删除 `rejoin_commit_message`；`edit_interactive_commit_message` 与 `amend_head_from_index_if_staged` 均迁入 `finalize_replayed_commit` 单一出口，并修复末条指令为 `edit` 时 `continue_replay` 提前 finalize 的问题；同步 rebase EN/zh-CN/开发文档。SQLite 与 Redb 双后端通过：VER1–VER4 4 条专项回归、`rebase_test` + `rebase_interactive_test` 及 `command::rebase::*` 20 条单测全绿。`COMPATIBILITY.md`、`plan-status.md` 与网站 `rebase.en.md` 留待协调者统一同步。）
 **Description:** 自 `SA-08a` 拆出（`REL-SA-01` 家族子卡 5/6，只做本地签名+DCO 提交）：签名必须覆盖 rebase 生成提交的最终内容（`ADR-SA-03`）。①`--signoff` 时 `Signed-off-by:` 尾注在构造 `UnsignedReplayContent` 时追加、先于 `finalize_replayed_commit` 签名，删除 `rejoin_commit_message` 对旧签名的重附；②交互式消息编辑（`edit_interactive_commit_message`：`reword`、`fixup -c` 与折叠组末尾的 `squash` 消息编辑经同一调用点 `src/command/rebase.rs:4045` 进入该函数）在编辑器改动消息时生成的新提交改经 `finalize_replayed_commit` 签名——签名在该函数内完成，三种触发共用同一提交生成代码，故以 `reword` 验收；③`edit` 停止后 `libra rebase --continue` 吸收已暂存改动（`amend_head_from_index_if_staged`）生成的新提交改经 `finalize_replayed_commit` 签名。三处都是「重放后改写提交内容再生成新提交」的同一类路径，改完后 rebase 生成的每个提交都只经单一出口。改写路径的二次签名失败：出口返回错误且不写对象；其停止态与恢复合同、专项门登记 `DEFER-SA-08`（本卡只验收签名成功路径）。
 **Out of scope:** 出口与出口级签名失败（由 `SA-08a` 承接）；其余 action 迁入出口（由 `SA-08b`、`SA-08m` 承接）；`gpg.format=ssh`（由 `SA-08g` 承接）；重放步签名失败的停止与恢复（由 `SA-08j` 承接）；改写路径二次签名失败的停止态与恢复（`DEFER-SA-08`）；用户在 `edit` 停止期间自行运行 `libra commit --amend` 生成的提交（由 `libra commit` 自身的签名决策负责，`--continue` 只采纳该 HEAD）。
 
@@ -1319,23 +1319,23 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；fixture（在隔离的 `HOME`、`LIBRA_CONFIG_GLOBAL_DB`、`LIBRA_CONFIG_SYSTEM_DB` 下）：AC1 以默认 `libra init`（含 vault）建仓，`commit.gpgSign=true` 下在 `main` 上建基点 `B`（含已跟踪文件 `f.txt`、`g.txt`、`h.txt`）；从 `B` 建分支 `topic` 并提交恰好 1 个只修改 `f.txt` 的提交，记 `T_SHA="$(libra rev-parse HEAD)"`；切回 `main` 提交只修改 `u.txt` 的 `<upstream>`，再切回 `topic`（`topic` 与 `<upstream>` 分叉于 `B`，`<upstream>` 不是 `topic` 的祖先，rebase 必须重放该提交，不走「已是最新」短路）（待重放提交带 vault 签名），再设 `commit.gpgSign=false` 后在 `topic` 上运行 `libra rebase --signoff <upstream>`；AC2–AC7 同样建仓，但在 `commit.gpgSign=false` 下建出同形历史（基点 `B`、`topic` 上恰好 1 个只修改 `f.txt` 的提交 `T`、`main` 上只修改 `u.txt` 的 `<upstream>`；旧提交无签名，只有新生成的提交可能带有效签名），再设 `commit.gpgSign=true`：AC2、AC3 运行 `libra rebase --signoff <upstream>`；「reword」fixture（AC4、AC5）以 `GIT_SEQUENCE_EDITOR` 指向把 todo 中 `T` 一行的 `pick` 改为 `reword` 的脚本、以 `GIT_EDITOR` 指向把消息文件整体改写为 `reworded` 的脚本，运行 `libra rebase -i <upstream>`；「edit」fixture（AC6、AC7）以 `GIT_SEQUENCE_EDITOR` 把该行改为 `edit` 运行 `libra rebase -i <upstream>`，停止后把 `f.txt` 改写为 `edited` 加换行并 `libra add f.txt`，再运行 `libra rebase --continue`；各对 AC 针对同一结果（`topic` 的 tip））
 
-- [ ] AC1：`commit.gpgSign=false` 时 `--signoff` 重放结果的 `libra cat-file -p` 输出不含 `gpgsig` 行。
-- [ ] AC2：vault OpenPGP 且 `commit.gpgSign=true` 时 `--signoff` 重放结果（`topic` 的 tip）的消息末尾含 `Signed-off-by:` 尾注行。
-- [ ] AC3：AC2 的同一次 rebase 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
-- [ ] AC4：「reword」fixture 的 rebase 之后 `topic` tip 的消息首行为 `reworded`（编辑器改写已生效）。
-- [ ] AC5：「reword」fixture 的同一次 rebase 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
-- [ ] AC6：「edit」fixture 的 `--continue` 之后 `libra rev-parse topic:f.txt` 等于 `edited` 加换行这一内容的 `libra hash-object` 结果（已暂存改动被吸收）。
-- [ ] AC7：「edit」fixture 的同一次 `--continue` 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
+- [x] AC1：`commit.gpgSign=false` 时 `--signoff` 重放结果的 `libra cat-file -p` 输出不含 `gpgsig` 行。
+- [x] AC2：vault OpenPGP 且 `commit.gpgSign=true` 时 `--signoff` 重放结果（`topic` 的 tip）的消息末尾含 `Signed-off-by:` 尾注行。
+- [x] AC3：AC2 的同一次 rebase 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
+- [x] AC4：「reword」fixture 的 rebase 之后 `topic` tip 的消息首行为 `reworded`（编辑器改写已生效）。
+- [x] AC5：「reword」fixture 的同一次 rebase 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
+- [x] AC6：「edit」fixture 的 `--continue` 之后 `libra rev-parse topic:f.txt` 等于 `edited` 加换行这一内容的 `libra hash-object` 结果（已暂存改动被吸收）。
+- [x] AC7：「edit」fixture 的同一次 `--continue` 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
 - [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-01` 执行。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的 CLI 错误类；重放签名失败的 CLI 错误类「rebase 重放签名失败停止」及其代表路径由 `SA-08j` 交付。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_signoff_unsigned_strips_stale_gpgsig)'`（new；AC1）
-- [ ] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_signoff_then_sign_pick)'`（new；AC2、AC3）
-- [ ] VER3 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_reword_editor_rewrite_signs)'`（new；AC4、AC5）
-- [ ] VER4 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_edit_amend_continue_signs)'`（new；AC6、AC7）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_signoff_unsigned_strips_stale_gpgsig)'`（new；AC1）
+- [x] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_signoff_then_sign_pick)'`（new；AC2、AC3）
+- [x] VER3 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_reword_editor_rewrite_signs)'`（new；AC4、AC5）
+- [x] VER4 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_edit_amend_continue_signs)'`（new；AC6、AC7）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::rebase_test::/) | test(/^command::rebase_interactive_test::/)'`；`source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(/^command::rebase::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_noninteractive_history_controls --test compat_sequencer_message_author`。
 **D 组:** 继承 `REL-SA-01` 的 D 组登记表 D1–D6。

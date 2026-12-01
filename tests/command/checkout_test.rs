@@ -2379,3 +2379,388 @@ fn checkout_auto_advance_requires_patch() {
             .to_string();
     assert_eq!(head_after_switch, "refs/heads/other");
 }
+
+// ---------------------------------------------------------------------------
+// Issue #676 (I676-01): unborn orphan -> existing attached branch checkout
+// ---------------------------------------------------------------------------
+
+fn i676_setup_equivalent_orphan_fixture(root: &std::path::Path) -> String {
+    assert_cli_success(&run_libra_command(&["init"], root), "i676 init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], root),
+        "i676 user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "a@example.com"], root),
+        "i676 user.email",
+    );
+    fs::write(root.join("f"), "x\n").expect("write f");
+    assert_cli_success(&run_libra_command(&["add", "f"], root), "i676 add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial"], root),
+        "i676 commit initial",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "v676", "main"], root),
+        "i676 tag v676",
+    );
+    let rev = run_libra_command(&["rev-parse", "main"], root);
+    assert_cli_success(&rev, "i676 rev-parse main");
+    let main_oid = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "orphan"], root),
+        "i676 checkout --orphan orphan",
+    );
+    main_oid
+}
+
+fn i676_setup_untracked_overwrite_orphan_fixture(root: &std::path::Path) {
+    assert_cli_success(&run_libra_command(&["init"], root), "i676 uo init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "A U Thor"], root),
+        "i676 uo user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "a@example.com"], root),
+        "i676 uo user.email",
+    );
+    fs::write(root.join("f"), "x\n").expect("write f");
+    fs::write(root.join("conflict.txt"), "tracked\n").expect("write conflict.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "f", "conflict.txt"], root),
+        "i676 uo add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial"], root),
+        "i676 uo commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "orphan"], root),
+        "i676 uo checkout --orphan orphan",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "conflict.txt"], root),
+        "i676 uo rm --cached conflict.txt",
+    );
+}
+
+#[test]
+fn i676_ac01_checkout_main_exits_zero() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    let out = run_libra_command(&["checkout", "main"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn i676_ac02_show_current_is_main() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], repo.path()),
+        "checkout main",
+    );
+    let out = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "main");
+}
+
+#[test]
+fn i676_ac03_index_has_no_staged_diff() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], repo.path()),
+        "checkout main",
+    );
+    let diff = run_libra_command(&["diff", "--cached"], repo.path());
+    assert!(
+        diff.status.success() && String::from_utf8_lossy(&diff.stdout).trim().is_empty(),
+        "expected empty staged diff, got stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&diff.stdout),
+        String::from_utf8_lossy(&diff.stderr)
+    );
+}
+
+#[test]
+fn i676_ac04_worktree_file_f_is_x() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], repo.path()),
+        "checkout main",
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("f")).expect("read f"),
+        "x\n"
+    );
+}
+
+#[test]
+fn i676_ac05_branch_t_exits_zero() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], repo.path()),
+        "checkout main",
+    );
+    let out = run_libra_command(&["branch", "t"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn i676_ac06_verbose_delete_exits_zero() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], repo.path()),
+        "checkout main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "t"], repo.path()),
+        "branch t",
+    );
+    let out = run_libra_command(&["branch", "-v", "-d", "t"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn i676_ac07_deleted_ref_verify_nonzero() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], repo.path()),
+        "checkout main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "t"], repo.path()),
+        "branch t",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-v", "-d", "t"], repo.path()),
+        "branch -v -d t",
+    );
+    let out = run_libra_command(&["rev-parse", "--verify", "refs/heads/t"], repo.path());
+    assert!(
+        !out.status.success(),
+        "expected deleted ref verify to exit non-zero"
+    );
+}
+
+#[test]
+fn i676_ac09_nonmatching_index_exits_128() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    fs::write(repo.path().join("extra.txt"), "extra\n").expect("write extra.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "extra.txt"], repo.path()),
+        "add extra.txt",
+    );
+    let out = run_libra_command(&["checkout", "main"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn i676_ac10_nonmatching_index_code_lbr_repo_003() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    fs::write(repo.path().join("extra.txt"), "extra\n").expect("write extra.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "extra.txt"], repo.path()),
+        "add extra.txt",
+    );
+    let out = run_libra_command(&["checkout", "main"], repo.path());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
+}
+
+#[test]
+fn i676_ac11_nonmatching_index_keeps_head() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    fs::write(repo.path().join("extra.txt"), "extra\n").expect("write extra.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "extra.txt"], repo.path()),
+        "add extra.txt",
+    );
+    let _ = run_libra_command(&["checkout", "main"], repo.path());
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
+}
+
+#[test]
+fn i676_ac12_detach_equivalent_unborn_exits_128() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    let out = run_libra_command(&["checkout", "--detach", "main"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn i676_ac13_detach_equivalent_unborn_keeps_head() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    let _ = run_libra_command(&["checkout", "--detach", "main"], repo.path());
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
+}
+
+#[test]
+fn i676_ac14_detach_equivalent_unborn_code_lbr_repo_003() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    let out = run_libra_command(&["checkout", "--detach", "main"], repo.path());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
+}
+
+#[test]
+fn i676_ac15_matching_index_dirty_worktree_exits_128() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    fs::write(repo.path().join("f"), "dirty\n").expect("modify f");
+    let out = run_libra_command(&["checkout", "main"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn i676_ac16_matching_index_dirty_worktree_code_lbr_repo_003() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    fs::write(repo.path().join("f"), "dirty\n").expect("modify f");
+    let out = run_libra_command(&["checkout", "main"], repo.path());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
+}
+
+#[test]
+fn i676_ac17_matching_index_dirty_worktree_keeps_head() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    fs::write(repo.path().join("f"), "dirty\n").expect("modify f");
+    let _ = run_libra_command(&["checkout", "main"], repo.path());
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
+}
+
+#[test]
+fn i676_ac18_switch_equivalent_unborn_exits_128() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    let out = run_libra_command(&["switch", "main"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn i676_ac19_switch_equivalent_unborn_code_lbr_repo_003() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    let out = run_libra_command(&["switch", "main"], repo.path());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
+}
+
+#[test]
+fn i676_ac20_switch_equivalent_unborn_keeps_head() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    let _ = run_libra_command(&["switch", "main"], repo.path());
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
+}
+
+#[test]
+fn i676_ac21_raw_oid_equivalent_unborn_exits_128() {
+    let repo = tempdir().expect("tempdir");
+    let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
+    let out = run_libra_command(&["checkout", &main_oid], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn i676_ac22_raw_oid_equivalent_unborn_code_lbr_repo_003() {
+    let repo = tempdir().expect("tempdir");
+    let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
+    let out = run_libra_command(&["checkout", &main_oid], repo.path());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
+}
+
+#[test]
+fn i676_ac23_raw_oid_equivalent_unborn_keeps_head() {
+    let repo = tempdir().expect("tempdir");
+    let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
+    let _ = run_libra_command(&["checkout", &main_oid], repo.path());
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
+}
+
+#[test]
+fn i676_ac24_tag_equivalent_unborn_exits_128() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    let out = run_libra_command(&["checkout", "v676"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn i676_ac25_tag_equivalent_unborn_code_lbr_repo_003() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    let out = run_libra_command(&["checkout", "v676"], repo.path());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
+}
+
+#[test]
+fn i676_ac26_tag_equivalent_unborn_keeps_head() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_equivalent_orphan_fixture(repo.path());
+    let _ = run_libra_command(&["checkout", "v676"], repo.path());
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
+}
+
+#[test]
+fn i676_ac27_untracked_overwrite_unborn_exits_128() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_untracked_overwrite_orphan_fixture(repo.path());
+    let out = run_libra_command(&["checkout", "main"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn i676_ac28_untracked_overwrite_unborn_code_lbr_conflict_002() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_untracked_overwrite_orphan_fixture(repo.path());
+    let out = run_libra_command(&["checkout", "main"], repo.path());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-CONFLICT-002"));
+}
+
+#[test]
+fn i676_ac29_untracked_overwrite_unborn_keeps_head() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_untracked_overwrite_orphan_fixture(repo.path());
+    let _ = run_libra_command(&["checkout", "main"], repo.path());
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
+}
+
+#[test]
+fn i676_ac30_untracked_overwrite_unborn_keeps_file() {
+    let repo = tempdir().expect("tempdir");
+    i676_setup_untracked_overwrite_orphan_fixture(repo.path());
+    let _ = run_libra_command(&["checkout", "main"], repo.path());
+    assert_eq!(
+        fs::read_to_string(repo.path().join("conflict.txt")).expect("read conflict.txt"),
+        "tracked\n"
+    );
+}

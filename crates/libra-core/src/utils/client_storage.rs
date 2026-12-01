@@ -100,6 +100,7 @@ struct IndexUpdateMsg {
     _marker_lock: Option<Arc<ObjectIndexRepairLock>>,
     failure_counter: Arc<AtomicUsize>,
     pending_counter: Arc<AtomicUsize>,
+    retry_budget: RetryBudgetHandle,
 }
 
 /// In-process object-index fault controls used only by this module's unit
@@ -1347,7 +1348,14 @@ async fn apply_queued_index_update(msg: &IndexUpdateMsg) -> Result<(), String> {
         }
     }
 
-    update_object_index(&msg.db_path, &msg.hash, &msg.obj_type, msg.size).await?;
+    update_object_index_with_budget(
+        &msg.db_path,
+        &msg.hash,
+        &msg.obj_type,
+        msg.size,
+        &msg.retry_budget,
+    )
+    .await?;
     retire_index_repair_marker(&msg.db_path, marker_path).map_err(|error| {
         format!(
             "object index updated for {}, but its repair marker '{}' could not be retired: {error}",
@@ -1361,14 +1369,125 @@ async fn apply_queued_index_update(msg: &IndexUpdateMsg) -> Result<(), String> {
 // Counter for active background tasks. Read by `wait_for_background_tasks` so the CLI
 // can drain pending index updates before exiting.
 static PENDING_TASKS: AtomicUsize = AtomicUsize::new(0);
-// Each top-level embedded CLI invocation owns a distinct failure counter.
-// Queue messages clone that counter at enqueue time, so a task that finishes
-// after the 60-second foreground budget cannot charge the next invocation.
-// Direct library callers outside a CLI invocation share the fallback counter.
+// Wall-clock sleep budget for object-index upsert retries (ADR-I1063-04 / I1063-05).
+const OBJECT_INDEX_RETRY_BUDGET_ENV: &str = "LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS";
+const OBJECT_INDEX_RETRY_BUDGET_DEFAULT_MS: u64 = 2_000;
+const OBJECT_INDEX_RETRY_BUDGET_MAX_MS: u64 = 60_000;
+const OBJECT_INDEX_RETRY_BASE_BACKOFF_MS: u64 = 50;
+const OBJECT_INDEX_RETRY_MAX_BACKOFF_MS: u64 = 400;
+
+fn parse_object_index_retry_budget_ms(raw: Option<&str>) -> u64 {
+    match raw {
+        None => OBJECT_INDEX_RETRY_BUDGET_DEFAULT_MS,
+        Some(value) => {
+            let trimmed = value.trim();
+            match trimmed.parse::<u64>() {
+                Ok(parsed) => parsed.min(OBJECT_INDEX_RETRY_BUDGET_MAX_MS),
+                Err(_) => {
+                    tracing::warn!(
+                        env = OBJECT_INDEX_RETRY_BUDGET_ENV,
+                        value = value,
+                        default_ms = OBJECT_INDEX_RETRY_BUDGET_DEFAULT_MS,
+                        "Invalid LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS value; falling back to default"
+                    );
+                    OBJECT_INDEX_RETRY_BUDGET_DEFAULT_MS
+                }
+            }
+        }
+    }
+}
+
+fn compute_object_index_retry_delay(
+    attempt: usize,
+    jitter_seed: u64,
+    remaining: Duration,
+) -> Duration {
+    if remaining.is_zero() {
+        return Duration::ZERO;
+    }
+    let shift = attempt.saturating_sub(1).min(4) as u32;
+    let base_ms = OBJECT_INDEX_RETRY_BASE_BACKOFF_MS
+        .saturating_mul(1u64 << shift)
+        .min(OBJECT_INDEX_RETRY_MAX_BACKOFF_MS);
+    let max_jitter_ms = base_ms / 4;
+    let jitter_ms = if max_jitter_ms == 0 {
+        0
+    } else {
+        jitter_seed % (max_jitter_ms + 1)
+    };
+    Duration::from_millis(base_ms.saturating_add(jitter_ms)).min(remaining)
+}
+
+fn retry_jitter_seed(attempt: usize) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ (attempt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+#[derive(Clone, Debug)]
+struct RetryBudgetHandle {
+    budget_ms: u64,
+    started_at: Arc<std::sync::OnceLock<Instant>>,
+    deadline: Arc<std::sync::OnceLock<Instant>>,
+}
+
+impl RetryBudgetHandle {
+    fn from_env() -> Self {
+        let raw = std::env::var(OBJECT_INDEX_RETRY_BUDGET_ENV).ok();
+        let budget_ms = parse_object_index_retry_budget_ms(raw.as_deref());
+        Self::with_budget_ms(budget_ms)
+    }
+
+    fn with_budget_ms(budget_ms: u64) -> Self {
+        Self {
+            budget_ms: budget_ms.min(OBJECT_INDEX_RETRY_BUDGET_MAX_MS),
+            started_at: Arc::new(std::sync::OnceLock::new()),
+            deadline: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    fn start_if_needed(&self, now: Instant) -> (Instant, Instant) {
+        let started = *self.started_at.get_or_init(|| now);
+        let deadline = *self
+            .deadline
+            .get_or_init(|| started + Duration::from_millis(self.budget_ms));
+        (started, deadline)
+    }
+
+    fn remaining(&self, now: Instant) -> Duration {
+        let (_, deadline) = self.start_if_needed(now);
+        deadline.saturating_duration_since(now)
+    }
+
+    fn elapsed(&self, now: Instant) -> Duration {
+        let (started, _) = self.start_if_needed(now);
+        now.saturating_duration_since(started)
+    }
+
+    fn budget_ms(&self) -> u64 {
+        self.budget_ms
+    }
+
+    #[cfg(test)]
+    fn shares_deadline_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.deadline, &other.deadline)
+    }
+}
+
+// Each top-level embedded CLI invocation owns a distinct failure counter and
+// wall-clock retry budget handle. Queue messages clone those handles at enqueue
+// time, so a task that finishes after the 60-second foreground budget cannot
+// charge the next invocation, and N objects in one invocation share a single
+// sleep deadline. Direct library callers outside a CLI invocation keep
+// `retry_budget: None` on the global fallback scope so every top-level call
+// gets a fresh deadline and re-reads `LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS`.
 #[derive(Clone)]
 struct IndexWorkScope {
     failures: Arc<AtomicUsize>,
     pending: Arc<AtomicUsize>,
+    retry_budget: Option<RetryBudgetHandle>,
 }
 
 impl IndexWorkScope {
@@ -1376,8 +1495,32 @@ impl IndexWorkScope {
         Self {
             failures: Arc::new(AtomicUsize::new(0)),
             pending: Arc::new(AtomicUsize::new(0)),
+            retry_budget: None,
         }
     }
+
+    fn for_invocation() -> Self {
+        Self {
+            failures: Arc::new(AtomicUsize::new(0)),
+            pending: Arc::new(AtomicUsize::new(0)),
+            retry_budget: Some(RetryBudgetHandle::from_env()),
+        }
+    }
+
+    #[cfg(test)]
+    fn for_invocation_with_budget(budget: RetryBudgetHandle) -> Self {
+        Self {
+            failures: Arc::new(AtomicUsize::new(0)),
+            pending: Arc::new(AtomicUsize::new(0)),
+            retry_budget: Some(budget),
+        }
+    }
+}
+
+fn active_or_fresh_retry_budget() -> RetryBudgetHandle {
+    current_index_work_scope()
+        .retry_budget
+        .unwrap_or_else(RetryBudgetHandle::from_env)
 }
 
 static UNSCOPED_INDEX_WORK_SCOPE: Lazy<IndexWorkScope> = Lazy::new(IndexWorkScope::new);
@@ -1395,11 +1538,6 @@ impl BackgroundIndexFailureScope {
         self.scope.failures.load(Ordering::SeqCst)
     }
 }
-
-// Object-index updates run behind foreground repository writes. SQLite can keep
-// the repository database locked for longer than a single short busy timeout, so
-// cloud backup correctness depends on retrying instead of silently dropping rows.
-const INDEX_UPDATE_MAX_ATTEMPTS: usize = 12;
 
 /// Synchronous facade for the configured object backend.
 ///
@@ -2418,7 +2556,7 @@ impl ClientStorage {
         F: std::future::Future,
     {
         ACTIVE_INDEX_WORK_SCOPE
-            .scope(IndexWorkScope::new(), future)
+            .scope(IndexWorkScope::for_invocation(), future)
             .await
     }
 
@@ -3016,6 +3154,7 @@ impl ClientStorage {
                 _marker_lock: None,
                 failure_counter: current_index_failure_counter(),
                 pending_counter: current_index_pending_counter(),
+                retry_budget: active_or_fresh_retry_budget(),
             };
             let (batching, single_msg) = with_object_index_batch_state(&db_path, |state| {
                 if state.depth > 0 {
@@ -3450,6 +3589,7 @@ pub fn enqueue_agent_blob_object_index_update(
         _marker_lock: None,
         failure_counter: current_index_failure_counter(),
         pending_counter: current_index_pending_counter(),
+        retry_budget: active_or_fresh_retry_budget(),
     };
     msg.marker_path =
         Some(persist_index_repair_marker(&msg).map_err(object_index_marker_registration_error)?);
@@ -4528,9 +4668,15 @@ async fn apply_pending_object_index_page(
         return Err("injected object index update failure".to_string());
     }
     let repo_id = resolve_repo_id_for_index(db_conn).await?;
+    let replay_budget = page
+        .updates
+        .first()
+        .map(|msg| msg.retry_budget.clone())
+        .unwrap_or_else(active_or_fresh_retry_budget);
     let mut repaired = 0;
     for batch in page.updates.chunks(INDEX_REPAIR_BATCH_SIZE) {
-        update_object_index_batch(db_conn, db_path, &repo_id, batch).await?;
+        update_object_index_batch_with_budget(db_conn, db_path, &repo_id, batch, &replay_budget)
+            .await?;
         for msg in batch {
             if let Some(marker_path) = msg.marker_path.as_deref() {
                 retire_index_repair_marker(db_path, marker_path).map_err(|error| {
@@ -4680,6 +4826,7 @@ fn load_pending_object_index_updates(
     }
     marker_paths.sort_by(|left, right| left.0.cmp(&right.0));
 
+    let replay_budget = active_or_fresh_retry_budget();
     let mut pending = Vec::with_capacity(marker_paths.len());
     for (marker_path, marker_lock) in marker_paths {
         let mut file = match fs::File::open(&marker_path) {
@@ -4729,6 +4876,7 @@ fn load_pending_object_index_updates(
             _marker_lock: Some(marker_lock),
             failure_counter: current_index_failure_counter(),
             pending_counter: current_index_pending_counter(),
+            retry_budget: replay_budget.clone(),
         });
     }
     Ok(PendingObjectIndexPage {
@@ -4883,38 +5031,62 @@ async fn update_object_index_batch_once<T: std::borrow::Borrow<IndexUpdateMsg>>(
     }
 }
 
-async fn update_object_index_batch<T: std::borrow::Borrow<IndexUpdateMsg>>(
+async fn update_object_index_batch_with_budget<T: std::borrow::Borrow<IndexUpdateMsg>>(
     db_conn: &DatabaseConnection,
     db_path: &Path,
     repo_id: &str,
     updates: &[T],
+    budget: &RetryBudgetHandle,
 ) -> Result<(), String> {
     if updates.is_empty() {
         return Ok(());
     }
 
-    let mut last_error = None;
-    for attempt in 1..=INDEX_UPDATE_MAX_ATTEMPTS {
+    let mut attempt: usize = 0;
+    loop {
+        attempt += 1;
         match update_object_index_batch_once(db_conn, db_path, repo_id, updates).await {
             Ok(()) => return Ok(()),
             Err(error) => {
                 if error.starts_with("object-index database disappeared during durable repair:") {
                     return Err(error);
                 }
-                last_error = Some(error);
-                if attempt < INDEX_UPDATE_MAX_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;
+                let now = Instant::now();
+                let remaining = budget.remaining(now);
+                if remaining.is_zero() {
+                    let failed_markers = updates
+                        .iter()
+                        .filter(|entry| entry.borrow().marker_path.is_some())
+                        .count();
+                    tracing::warn!(
+                        db_path = %db_path.display(),
+                        attempts = attempt,
+                        elapsed_ms = budget.elapsed(now).as_millis() as u64,
+                        budget_ms = budget.budget_ms(),
+                        failed_objects = updates.len(),
+                        failed_markers,
+                        error = %error,
+                        "Giving up on object-index repair batch after retry budget exhausted"
+                    );
+                    return Err(error);
                 }
+                let delay = compute_object_index_retry_delay(
+                    attempt,
+                    retry_jitter_seed(attempt),
+                    remaining,
+                );
+                tracing::debug!(
+                    db_path = %db_path.display(),
+                    batch_len = updates.len(),
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %error,
+                    "Retrying durable object-index repair batch after transient failure"
+                );
+                tokio::time::sleep(delay).await;
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| {
-        format!(
-            "failed to reconcile {} durable object-index repair marker(s) in {}: database update failed",
-            updates.len(),
-            db_path.display(),
-        )
-    }))
 }
 
 /// Resolve repository ID for object-index rows.
@@ -4948,30 +5120,52 @@ async fn update_object_index_msgs_batch(
         return Err("injected object index update failure".to_string());
     }
 
-    let mut last_err = None;
-    for attempt in 1..=INDEX_UPDATE_MAX_ATTEMPTS {
+    let budget = updates
+        .first()
+        .map(|msg| msg.retry_budget.clone())
+        .unwrap_or_else(active_or_fresh_retry_budget);
+    let mut attempt: usize = 0;
+    loop {
+        attempt += 1;
         match update_object_index_msgs_batch_once(db_path, updates).await {
             Ok(()) => return Ok(()),
             Err(err) => {
-                if attempt == INDEX_UPDATE_MAX_ATTEMPTS {
-                    last_err = Some(err);
-                    break;
+                let now = Instant::now();
+                let remaining = budget.remaining(now);
+                if remaining.is_zero() {
+                    let failed_markers = updates
+                        .iter()
+                        .filter(|entry| entry.marker_path.is_some())
+                        .count();
+                    tracing::warn!(
+                        db_path = %db_path.display(),
+                        attempts = attempt,
+                        elapsed_ms = budget.elapsed(now).as_millis() as u64,
+                        budget_ms = budget.budget_ms(),
+                        failed_objects = updates.len(),
+                        failed_markers,
+                        error = %err,
+                        "Giving up on batched object-index update after retry budget exhausted"
+                    );
+                    return Err(err);
                 }
+                let delay = compute_object_index_retry_delay(
+                    attempt,
+                    retry_jitter_seed(attempt),
+                    remaining,
+                );
                 tracing::debug!(
                     db_path = %db_path.display(),
                     batch_len = updates.len(),
                     attempt,
-                    max_attempts = INDEX_UPDATE_MAX_ATTEMPTS,
+                    delay_ms = delay.as_millis() as u64,
                     error = %err,
                     "Retrying batched object index update after transient failure"
                 );
-                let delay_ms = 100 * attempt as u64;
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                tokio::time::sleep(delay).await;
             }
         }
     }
-
-    Err(last_err.unwrap_or_else(|| "batched object index update failed".to_string()))
 }
 
 async fn update_object_index_msgs_batch_once(
@@ -5064,55 +5258,71 @@ async fn update_object_index_msgs_batch_once(
     update_object_index_batch_once(&db_conn, db_path, &repo_id, updates).await
 }
 
-/// Insert (or no-op) an entry in the `object_index` table with bounded retries on
-/// transient failures.
-///
-/// Functional scope:
-/// - Calls [`update_object_index_once`] up to [`INDEX_UPDATE_MAX_ATTEMPTS`] times.
-///   SQLite locking errors are normally transient because object writes race with
-///   foreground commit/reference updates; dropping the row would make `cloud sync`
-///   upload an incomplete object graph.
-///
-/// Boundary conditions:
-/// - A missing database is an error. Every production caller owns a durable
-///   repair marker, so treating repository removal or replacement as success
-///   would retire the only evidence for a row that was never reconciled.
+/// Insert (or no-op) an entry in the `object_index` table with a wall-clock
+/// sleep budget shared per top-level invocation (ADR-I1063-04 / I1063-05).
+#[cfg_attr(not(test), allow(dead_code))]
 async fn update_object_index(
     db_path: &Path,
     o_id: &str,
     o_type: &str,
     o_size: i64,
 ) -> Result<(), String> {
+    let budget = active_or_fresh_retry_budget();
+    update_object_index_with_budget(db_path, o_id, o_type, o_size, &budget).await
+}
+
+async fn update_object_index_with_budget(
+    db_path: &Path,
+    o_id: &str,
+    o_type: &str,
+    o_size: i64,
+    budget: &RetryBudgetHandle,
+) -> Result<(), String> {
     #[cfg(any(test, feature = "test-support"))]
     if test_object_index_faults(db_path).update_failure {
         return Err("injected object index update failure".to_string());
     }
-    let mut last_err = None;
 
-    for attempt in 1..=INDEX_UPDATE_MAX_ATTEMPTS {
+    let mut attempt: usize = 0;
+    loop {
+        attempt += 1;
         match update_object_index_once(db_path, o_id, o_type, o_size).await {
             Ok(()) => return Ok(()),
             Err(err) => {
-                if attempt == INDEX_UPDATE_MAX_ATTEMPTS {
-                    last_err = Some(err);
-                    break;
+                let now = Instant::now();
+                let remaining = budget.remaining(now);
+                if remaining.is_zero() {
+                    tracing::warn!(
+                        db_path = %db_path.display(),
+                        object_id = o_id,
+                        attempts = attempt,
+                        elapsed_ms = budget.elapsed(now).as_millis() as u64,
+                        budget_ms = budget.budget_ms(),
+                        failed_objects = 1usize,
+                        failed_markers = 1usize,
+                        error = %err,
+                        "Giving up on object-index update after retry budget exhausted"
+                    );
+                    return Err(err);
                 }
 
+                let delay = compute_object_index_retry_delay(
+                    attempt,
+                    retry_jitter_seed(attempt),
+                    remaining,
+                );
                 tracing::debug!(
                     db_path = %db_path.display(),
                     object_id = o_id,
                     attempt,
-                    max_attempts = INDEX_UPDATE_MAX_ATTEMPTS,
+                    delay_ms = delay.as_millis() as u64,
                     error = %err,
                     "Retrying object index update after transient failure"
                 );
-                let delay_ms = 100 * attempt as u64;
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                tokio::time::sleep(delay).await;
             }
         }
     }
-
-    Err(last_err.unwrap_or_else(|| "object index update failed".to_string()))
 }
 
 /// Update `object_index` for cloud backup tracking — single attempt.
@@ -6182,6 +6392,7 @@ mod tests {
             _marker_lock: None,
             failure_counter: super::current_index_failure_counter(),
             pending_counter: super::current_index_pending_counter(),
+            retry_budget: super::active_or_fresh_retry_budget(),
         };
         let first_hash = format!("{:040x}", 1);
         let second_hash = format!("{:040x}", 2);
@@ -6316,6 +6527,7 @@ mod tests {
             _marker_lock: None,
             failure_counter: super::current_index_failure_counter(),
             pending_counter: super::current_index_pending_counter(),
+            retry_budget: super::active_or_fresh_retry_budget(),
         })
         .expect("a coarse shard collision must not block durable marker publication");
 
@@ -6733,6 +6945,7 @@ mod tests {
             _marker_lock: None,
             failure_counter: super::current_index_failure_counter(),
             pending_counter: super::current_index_pending_counter(),
+            retry_budget: super::active_or_fresh_retry_budget(),
         };
         let marker_path = super::persist_index_repair_marker(&msg)
             .expect("persist repair marker before queueing");
@@ -6745,6 +6958,7 @@ mod tests {
             _marker_lock: None,
             failure_counter: super::current_index_failure_counter(),
             pending_counter: super::current_index_pending_counter(),
+            retry_budget: super::active_or_fresh_retry_budget(),
         })
         .expect("persist distinct semantic-type repair marker");
         assert_ne!(marker_path, agent_marker_path);
@@ -6897,6 +7111,7 @@ mod tests {
                 _marker_lock: None,
                 failure_counter: super::current_index_failure_counter(),
                 pending_counter: super::current_index_pending_counter(),
+                retry_budget: super::active_or_fresh_retry_budget(),
             })
             .expect("persist paged repair marker");
         }
@@ -6958,6 +7173,7 @@ mod tests {
             _marker_lock: None,
             failure_counter: super::current_index_failure_counter(),
             pending_counter: super::current_index_pending_counter(),
+            retry_budget: super::active_or_fresh_retry_budget(),
         })
         .expect("persist real repair marker behind scratch fixtures");
 
@@ -7045,6 +7261,7 @@ mod tests {
             _marker_lock: None,
             failure_counter: super::current_index_failure_counter(),
             pending_counter: super::current_index_pending_counter(),
+            retry_budget: super::active_or_fresh_retry_budget(),
         })
         .expect("persist structurally valid SHA-256 marker");
 
@@ -7084,6 +7301,7 @@ mod tests {
             _marker_lock: None,
             failure_counter: super::current_index_failure_counter(),
             pending_counter: super::current_index_pending_counter(),
+            retry_budget: super::active_or_fresh_retry_budget(),
         })
         .expect("persist SHA-256 repair marker");
 
@@ -7634,6 +7852,7 @@ mod tests {
             _marker_lock: None,
             failure_counter: super::current_index_failure_counter(),
             pending_counter: super::current_index_pending_counter(),
+            retry_budget: super::active_or_fresh_retry_budget(),
         })
         .expect("persist deletion-conflict marker");
 
@@ -7670,6 +7889,7 @@ mod tests {
             _marker_lock: None,
             failure_counter: super::current_index_failure_counter(),
             pending_counter: super::current_index_pending_counter(),
+            retry_budget: super::active_or_fresh_retry_budget(),
         };
         let marker_path = super::persist_index_repair_marker(&msg)
             .expect("persist marker before queued reconciliation");
@@ -7726,6 +7946,7 @@ mod tests {
                 _marker_lock: None,
                 failure_counter: super::current_index_failure_counter(),
                 pending_counter: super::current_index_pending_counter(),
+                retry_budget: super::active_or_fresh_retry_budget(),
             });
             result_tx.send(result).ok();
         });
@@ -9587,5 +9808,192 @@ mod tests {
             rendered.contains(&blocked.display().to_string()),
             "mkdir failure must name the path: {rendered}"
         );
+    }
+
+    #[test]
+    fn object_index_retry_budget_defaults_clamps_and_backoff_bounds() {
+        use std::sync::{Arc, Mutex};
+
+        use tracing_subscriber::layer::SubscriberExt;
+
+        // AC-1: unset env defaults to 2000 ms.
+        assert_eq!(
+            super::parse_object_index_retry_budget_ms(None),
+            super::OBJECT_INDEX_RETRY_BUDGET_DEFAULT_MS
+        );
+        assert_eq!(super::parse_object_index_retry_budget_ms(None), 2_000);
+
+        // AC-2: clamp into 0..=60_000.
+        assert_eq!(super::parse_object_index_retry_budget_ms(Some("0")), 0);
+        assert_eq!(super::parse_object_index_retry_budget_ms(Some("500")), 500);
+        assert_eq!(
+            super::parse_object_index_retry_budget_ms(Some("60000")),
+            60_000
+        );
+        assert_eq!(
+            super::parse_object_index_retry_budget_ms(Some("999999")),
+            60_000
+        );
+
+        // AC-3 + AC-4: invalid/non-numeric value falls back to default and emits one tracing::warn!
+        struct WarnCapture(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCapture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut buf = String::new();
+                    struct MsgVisitor<'a>(&'a mut String);
+                    impl tracing::field::Visit for MsgVisitor<'_> {
+                        fn record_debug(
+                            &mut self,
+                            field: &tracing::field::Field,
+                            value: &dyn std::fmt::Debug,
+                        ) {
+                            use std::fmt::Write as _;
+                            let _ = write!(self.0, "{}={value:?} ", field.name());
+                        }
+                    }
+                    event.record(&mut MsgVisitor(&mut buf));
+                    self.0.lock().expect("lock warn capture").push(buf);
+                }
+            }
+        }
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(WarnCapture(Arc::clone(&warnings)));
+        let parsed = tracing::subscriber::with_default(subscriber, || {
+            super::parse_object_index_retry_budget_ms(Some("not-a-number"))
+        });
+        assert_eq!(parsed, 2_000, "invalid value must fall back to default");
+        let captured = warnings.lock().expect("read warnings");
+        assert_eq!(
+            captured.len(),
+            1,
+            "invalid value must emit exactly one tracing::warn!: {captured:?}"
+        );
+        assert!(
+            captured[0].contains("LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS"),
+            "warning must name env var: {:?}",
+            captured[0]
+        );
+
+        // ADR backoff sequence: min(50 * 2^(n-1), 400) + <=25% jitter, capped by remaining.
+        let large_rem = Duration::from_secs(10);
+        for (attempt, base_ms) in [
+            (1, 50u64),
+            (2, 100),
+            (3, 200),
+            (4, 400),
+            (5, 400),
+            (10, 400),
+        ] {
+            let min_d = super::compute_object_index_retry_delay(attempt, 0, large_rem);
+            let max_d = super::compute_object_index_retry_delay(attempt, base_ms / 4, large_rem);
+            assert_eq!(min_d, Duration::from_millis(base_ms));
+            assert_eq!(max_d, Duration::from_millis(base_ms + base_ms / 4));
+        }
+        // AC-7: sleep never exceeds remaining budget, and 0 remaining yields 0 sleep.
+        assert_eq!(
+            super::compute_object_index_retry_delay(4, 999, Duration::from_millis(120)),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            super::compute_object_index_retry_delay(1, 0, Duration::ZERO),
+            Duration::ZERO
+        );
+    }
+
+    #[tokio::test]
+    async fn object_index_retry_budget_is_scoped_per_invocation() {
+        let budget_a = super::RetryBudgetHandle::with_budget_ms(0);
+        let budget_b = super::RetryBudgetHandle::with_budget_ms(5_000);
+        assert!(
+            !budget_a.shares_deadline_with(&budget_b),
+            "distinct invocations must have distinct deadline handles"
+        );
+
+        // Exhausting scope A's deadline must not affect scope B.
+        super::ACTIVE_INDEX_WORK_SCOPE
+            .scope(
+                super::IndexWorkScope::for_invocation_with_budget(budget_a.clone()),
+                async {
+                    let h = super::active_or_fresh_retry_budget();
+                    assert!(h.shares_deadline_with(&budget_a));
+                    assert_eq!(h.remaining(Instant::now()), Duration::ZERO);
+                },
+            )
+            .await;
+
+        super::ACTIVE_INDEX_WORK_SCOPE
+            .scope(
+                super::IndexWorkScope::for_invocation_with_budget(budget_b.clone()),
+                async {
+                    let h = super::active_or_fresh_retry_budget();
+                    assert!(h.shares_deadline_with(&budget_b));
+                    assert!(
+                        h.remaining(Instant::now()) > Duration::from_secs(4),
+                        "second invocation must start with a fresh budget"
+                    );
+                },
+            )
+            .await;
+    }
+
+    #[test]
+    fn object_index_retry_budget_unscoped_calls_get_fresh_deadline() {
+        assert!(
+            super::UNSCOPED_INDEX_WORK_SCOPE.retry_budget.is_none(),
+            "global fallback scope must never hold a shared retry budget"
+        );
+        let first = super::active_or_fresh_retry_budget();
+        let second = super::active_or_fresh_retry_budget();
+        assert!(
+            !first.shares_deadline_with(&second),
+            "two unscoped top-level calls must receive independent deadline handles"
+        );
+    }
+
+    #[tokio::test]
+    async fn object_index_queue_message_carries_enqueue_budget() {
+        let invocation_budget = super::RetryBudgetHandle::with_budget_ms(1_500);
+        super::ACTIVE_INDEX_WORK_SCOPE
+            .scope(
+                super::IndexWorkScope::for_invocation_with_budget(invocation_budget.clone()),
+                async {
+                    let msg1 = super::IndexUpdateMsg {
+                        hash: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                        obj_type: "blob".to_string(),
+                        size: 10,
+                        db_path: PathBuf::from("/tmp/fake.db"),
+                        marker_path: None,
+                        _marker_lock: None,
+                        failure_counter: super::current_index_failure_counter(),
+                        pending_counter: super::current_index_pending_counter(),
+                        retry_budget: super::active_or_fresh_retry_budget(),
+                    };
+                    let msg2 = super::IndexUpdateMsg {
+                        hash: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
+                        obj_type: "blob".to_string(),
+                        size: 12,
+                        db_path: PathBuf::from("/tmp/fake.db"),
+                        marker_path: None,
+                        _marker_lock: None,
+                        failure_counter: super::current_index_failure_counter(),
+                        pending_counter: super::current_index_pending_counter(),
+                        retry_budget: super::active_or_fresh_retry_budget(),
+                    };
+                    assert!(
+                        msg1.retry_budget.shares_deadline_with(&invocation_budget),
+                        "enqueued message must share the invoking scope's Arc deadline"
+                    );
+                    assert!(
+                        msg1.retry_budget.shares_deadline_with(&msg2.retry_budget),
+                        "multiple messages in one invocation must share one Arc deadline"
+                    );
+                },
+            )
+            .await;
     }
 }

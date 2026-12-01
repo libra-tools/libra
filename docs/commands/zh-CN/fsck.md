@@ -41,6 +41,17 @@ libra fsck 2f24194cb3d41c1ac5b1f40c4c9331a2a40a76a7
 libra fsck --verbose
 ```
 
+### `--progress` / `--no-progress`
+
+fsck --progress and --no-progress are booleans。多个子命令级布尔标志按最后一个生效，并覆盖根级 `--progress=<MODE>`；未指定子命令级布尔时，根级 `libra --progress=none fsck` 同样抑制进度行。同层分离值 `libra fsck --progress=text` 以退出码 129（`LBR-CLI-002`）拒绝；`libra fsck --progress <object-id>` 将 `<object-id>` 保留为位置参数。Libra 的对象目录与 pack 进度行仍输出在 stdout（Git 输出在 stderr）。
+
+```bash
+libra fsck --progress                # 显示对象目录与 pack 进度行
+libra fsck --no-progress             # 抑制进度行
+libra fsck --progress <object-id>    # 检查单个对象，不把 OID 当作 MODE
+libra --progress=none fsck           # 通过根级全局模式抑制进度行
+```
+
 ### `--no-reflogs`
 
 跳过 reflog 验证。默认情况下，reflog 会作为可达性分析的起点。排除 reflog 可能导致更多对象被报告为 dangling。

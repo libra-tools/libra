@@ -54,6 +54,14 @@ Local `object_index` bookkeeping and durable repair markers (`.libra/object-inde
 - If cloud backup is **configured** or **partially configured** (or the read-only probe returns `Unknown`, failing open), Libra preserves the post-envelope stderr warning(s) explaining that `libra cloud sync` will fail closed until repair succeeds, and `--exit-code-on-warning` exits 9.
 - When a subsequent repository command's **preflight marker replay** fails or makes partial progress with markers remaining, Libra always emits a cloud-neutral `object-index` durability warning (`durable object-index repair is still pending ...` / `replayed <N> durable object-index repair marker(s), but more remain ...`) stating that the next repository command will retry; because an un-replayed marker is a real local durability signal, `--exit-code-on-warning` still exits 9 regardless of cloud configuration.
 
+#### Object-index retry sleep budget (`LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS`)
+
+Both single-object bookkeeping updates and batch marker replay share one per-invocation wall-clock backoff sleep budget instead of retrying a fixed 12 attempts per object:
+
+- **Environment variable:** `LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS` (advanced/diagnostic knob, default `2000` ms, clamped to `0..=60000`). Setting `0` disables backoff sleep entirely; invalid/non-numeric values fall back to `2000` ms and emit a `tracing::warn!`.
+- **Shared per invocation:** every object queued or replayed within one CLI invocation shares a single deadline; backoff uses bounded exponential delay `min(50 ms * 2^(n-1), 400 ms)` plus up to 25% jitter, capped to the remaining sleep budget.
+- **No data loss on exhaustion:** once the sleep budget is exhausted, each remaining object gets one final no-sleep attempt (still bounded by the 200 ms SQLite busy timeout), emits one diagnostic `tracing::warn!` with attempts, elapsed time, budget, and failure counts, and leaves its durable repair marker on disk (`is_synced = 0`) for automatic replay by the next repository command.
+
 ## Global Config Schema Guard
 
 Configuration schema compatibility is role-scoped. Before `libra cloud` trusts

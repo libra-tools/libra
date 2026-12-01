@@ -707,23 +707,27 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
         } => {
             let common = worktree_layout::current_common_storage()
                 .map_err(|error| CliError::fatal(error.to_string()))?;
-            let _registry_guard = legacy::acquire_registry_lock_async()
+            let _ref_lease = legacy::acquire_worktree_ref_lease()
                 .await
                 .map_err(legacy::WorktreeError::into_cli_error)?;
-            let location = legacy::resolve_worktree_selector(name.as_deref(), path.as_deref())
-                .map_err(legacy::WorktreeError::into_cli_error)?;
-            let target = location.path.to_string_lossy().to_string();
-            if location.is_fuse {
-                remove_fuse_worktree(&common, &target)
-                    .await
-                    .map_err(|error| CliError::fatal(error.to_string()))?;
-                Ok(())
-            } else {
-                let result = legacy::remove_worktree_locked(target, delete_dir, 0)
+            crate::internal::operation::middleware::with_repository_ref_lease(async {
+                let _registry_guard = legacy::acquire_registry_lock_async()
                     .await
                     .map_err(legacy::WorktreeError::into_cli_error)?;
-                legacy::render_remove_worktree(&result, output)
-            }
+                let location = legacy::resolve_worktree_selector(name.as_deref(), path.as_deref())
+                    .map_err(legacy::WorktreeError::into_cli_error)?;
+                let target = location.path.to_string_lossy().to_string();
+                if location.is_fuse {
+                    remove_fuse_worktree(&common, &target).await?;
+                    Ok(())
+                } else {
+                    let result = legacy::remove_worktree_locked(target, delete_dir, 0)
+                        .await
+                        .map_err(legacy::WorktreeError::into_cli_error)?;
+                    legacy::render_remove_worktree(&result, output)
+                }
+            })
+            .await
         }
         WorktreeSubcommand::Umount { path, cleanup } => {
             let result = umount_fuse_path(path, cleanup)
@@ -736,21 +740,28 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             from_path,
             path,
         } => {
-            let _registry_guard = legacy::acquire_registry_lock_async()
+            let _ref_lease = legacy::acquire_worktree_ref_lease()
                 .await
                 .map_err(legacy::WorktreeError::into_cli_error)?;
-            let location = legacy::resolve_worktree_selector(name.as_deref(), from_path.as_deref())
-                .map_err(legacy::WorktreeError::into_cli_error)?;
-            if location.is_fuse {
-                return Err(CliError::fatal(
-                    "moving a FUSE worktree is not supported; remove it and create a new worktree at the desired path",
-                ));
-            }
-            let result =
-                legacy::move_worktree_locked(location.path.to_string_lossy().to_string(), path)
+            crate::internal::operation::middleware::with_repository_ref_lease(async {
+                let _registry_guard = legacy::acquire_registry_lock_async()
                     .await
                     .map_err(legacy::WorktreeError::into_cli_error)?;
-            legacy::render_move_worktree(&result, output)
+                let location =
+                    legacy::resolve_worktree_selector(name.as_deref(), from_path.as_deref())
+                        .map_err(legacy::WorktreeError::into_cli_error)?;
+                if location.is_fuse {
+                    return Err(CliError::fatal(
+                        "moving a FUSE worktree is not supported; remove it and create a new worktree at the desired path",
+                    ));
+                }
+                let result =
+                    legacy::move_worktree_locked(location.path.to_string_lossy().to_string(), path)
+                        .await
+                        .map_err(legacy::WorktreeError::into_cli_error)?;
+                legacy::render_move_worktree(&result, output)
+            })
+            .await
         }
         WorktreeSubcommand::Prune => {
             let common = worktree_layout::current_common_storage()
@@ -1499,14 +1510,58 @@ fn unlock_fuse_worktree(common: &Path, path: &str) -> io::Result<bool> {
     Ok(found)
 }
 
-async fn remove_fuse_worktree(common: &Path, path: &str) -> io::Result<bool> {
-    let registry_root = beneath::open_root(common)?;
+#[cfg(debug_assertions)]
+fn test_fuse_treat_mount_active() -> bool {
+    std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_FUSE_TREAT_MOUNT_ACTIVE").is_ok_and(|value| value == "1")
+}
+
+#[cfg(not(debug_assertions))]
+fn test_fuse_treat_mount_active() -> bool {
+    false
+}
+
+fn fuse_scope_operation_error_to_cli(err: crate::internal::operation::OperationError) -> CliError {
+    use crate::{internal::operation::OperationError, utils::error::StableErrorCode};
+
+    match &err {
+        OperationError::LeaseBusy { scope_key, path } => CliError::conflict(err.to_string())
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_detail("scope_key", scope_key.clone())
+            .with_detail("lock_path", path.clone()),
+        OperationError::ResetRecoveryPending {
+            op_id,
+            manifest_path,
+        } => CliError::conflict(err.to_string())
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_detail("operation_id", op_id.clone())
+            .with_detail("manifest_path", manifest_path.display().to_string()),
+        OperationError::WorktreeDetached { gitdir } => CliError::conflict(err.to_string())
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_detail("gitdir", gitdir.display().to_string()),
+        OperationError::Storage(_) => {
+            CliError::fatal(err.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+        }
+        OperationError::Cli(cli) => cli.clone(),
+        _ => CliError::fatal(err.to_string()),
+    }
+}
+
+async fn remove_fuse_worktree(common: &Path, path: &str) -> CliResult<bool> {
+    use crate::internal::{
+        operation::{PinnedRequestScope, ScopeLease},
+        worktree_io::recovery,
+        worktree_scope::WorktreeScope,
+    };
+
+    let io_fatal = |err: io::Error| CliError::fatal(err.to_string());
+    let registry_root = beneath::open_root(common).map_err(io_fatal)?;
     let target = PathBuf::from(path);
     let entry = {
         let _state_guard = fuse_state_lock()
             .lock()
-            .map_err(|_| io::Error::other("fuse state lock poisoned"))?;
-        let state = load_fuse_state_from(&registry_root)?;
+            .map_err(|_| CliError::fatal("fuse state lock poisoned".to_string()))?;
+        let state = load_fuse_state_from(&registry_root).map_err(io_fatal)?;
         let Some(found) = state
             .worktrees
             .iter()
@@ -1519,12 +1574,96 @@ async fn remove_fuse_worktree(common: &Path, path: &str) -> io::Result<bool> {
     };
 
     if entry.locked {
-        return Err(io::Error::other("cannot remove locked worktree"));
+        return Err(CliError::fatal("cannot remove locked worktree".to_string()));
     }
+
+    // ADR-WC-02 / WC-11b: validate upper ownership BEFORE checking leases,
+    // unmounting, or removing any directory or registry entry.
+    let upper = Path::new(&entry.upper_dir);
+    let upper_relative = upper.strip_prefix(common).map_err(|_| {
+        CliError::fatal(
+            "refusing to delete FUSE upper directory outside the invoking repository; repair its registration first"
+                .to_string(),
+        )
+    })?;
+    let managed_root = if let Some(name) = &entry.name {
+        let expected_upper = worktree_layout::fuse_upper(common, name).map_err(io_fatal)?;
+        if upper != expected_upper {
+            return Err(CliError::fatal(
+                "FUSE upper directory does not match its registered name; refusing cleanup"
+                    .to_string(),
+            ));
+        }
+        worktree_layout::validate_managed_path(common, upper).map_err(io_fatal)?;
+        Some(worktree_layout::fuse_root(common, name).map_err(io_fatal)?)
+    } else {
+        let parts: Vec<_> = upper_relative.components().collect();
+        if parts.len() != 3
+            || parts[0].as_os_str() != "worktrees-fuse"
+            || parts[2].as_os_str() != "upper"
+            || !matches!(parts[1], std::path::Component::Normal(_))
+        {
+            return Err(CliError::fatal(
+                "legacy FUSE upper directory is outside its owned worktrees-fuse container; refusing cleanup"
+                    .to_string(),
+            ));
+        }
+        None
+    };
+
+    // Guard `<upper>/.libra` (and active mountpoint `<target>/.libra`) with
+    // non-blocking `ScopeLease::acquire_for_worktree_lifecycle` so an active
+    // `reset --hard` or unfinished recovery blocks removal with
+    // `LBR-CONFLICT-002` before unmount or deletion.
+    let upper_scope = PinnedRequestScope {
+        scope: WorktreeScope::Linked(
+            entry
+                .name
+                .clone()
+                .unwrap_or_else(|| entry.upper_dir.clone()),
+        ),
+        workdir: upper.to_path_buf(),
+        gitdir: upper.join(util::ROOT_DIR),
+        storage: common.to_path_buf(),
+        worktree_root: upper.to_path_buf(),
+    };
+    let repo_id = recovery::resolve_repo_id_for_scope(&upper_scope)
+        .await
+        .map_err(|err| CliError::fatal(err.to_string()))?;
+    let _upper_scope_lease =
+        ScopeLease::acquire_for_worktree_lifecycle(&upper_scope, &repo_id, false)
+            .await
+            .map_err(fuse_scope_operation_error_to_cli)?;
+
+    if fuse_utils::is_mount_active(&target) || test_fuse_treat_mount_active() {
+        let target_scope = PinnedRequestScope {
+            scope: WorktreeScope::Linked(
+                entry
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| target.to_string_lossy().into_owned()),
+            ),
+            workdir: target.clone(),
+            gitdir: target.join(util::ROOT_DIR),
+            storage: common.to_path_buf(),
+            worktree_root: target.clone(),
+        };
+        let target_scope_lease =
+            ScopeLease::acquire_for_worktree_lifecycle(&target_scope, &repo_id, false)
+                .await
+                .map_err(fuse_scope_operation_error_to_cli)?;
+        // Drop the mountpoint lease right before unmount so an open FD inside
+        // the mount does not cause EBUSY; `_upper_scope_lease` stays held
+        // across unmount and `remove_registered_tree`.
+        drop(target_scope_lease);
+    }
+
     // Stored paths are canonical. A symlink introduced at any component
     // after registration must not redirect an unmount to another worktree.
-    let filesystem_root = beneath::open_root(Path::new("/"))?;
-    let relative_target = target.strip_prefix("/").map_err(io::Error::other)?;
+    let filesystem_root = beneath::open_root(Path::new("/")).map_err(io_fatal)?;
+    let relative_target = target
+        .strip_prefix("/")
+        .map_err(|err| CliError::fatal(err.to_string()))?;
     match beneath::open_beneath(&filesystem_root, relative_target) {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1536,7 +1675,7 @@ async fn remove_fuse_worktree(common: &Path, path: &str) -> io::Result<bool> {
             // unmounting. NOFOLLOW traversal above rejects a symlink instead.
         }
         Err(error) => {
-            return Err(io::Error::other(format!(
+            return Err(CliError::fatal(format!(
                 "cannot safely access registered FUSE mountpoint '{}': {error}; restore its original directory path before removing it",
                 target.display()
             )));
@@ -1546,7 +1685,7 @@ async fn remove_fuse_worktree(common: &Path, path: &str) -> io::Result<bool> {
     if let Err(err) = unmount_path(&target).await
         && fuse_utils::is_mount_active(&target)
     {
-        return Err(err);
+        return Err(CliError::fatal(err.to_string()));
     }
     // Mount-table strings can miss path aliases. Prove that the pinned
     // workspace is back on its parent's device and empty before deleting
@@ -1554,79 +1693,61 @@ async fn remove_fuse_worktree(common: &Path, path: &str) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let parent_relative = relative_target
         .parent()
-        .ok_or_else(|| io::Error::other("FUSE mountpoint has no parent"))?;
-    let parent = beneath::open_beneath(&filesystem_root, parent_relative)?;
+        .ok_or_else(|| CliError::fatal("FUSE mountpoint has no parent".to_string()))?;
+    let parent = beneath::open_beneath(&filesystem_root, parent_relative).map_err(io_fatal)?;
     let workspace = beneath::open_beneath(&filesystem_root, relative_target).map_err(|error| {
-        io::Error::other(format!(
+        CliError::fatal(format!(
             "cannot verify the unmounted FUSE workspace '{}': {error}; retain its upper directory and registration",
             target.display()
         ))
     })?;
-    if workspace.metadata()?.dev() != parent.metadata()?.dev() {
-        return Err(io::Error::other(format!(
+    if workspace.metadata().map_err(io_fatal)?.dev() != parent.metadata().map_err(io_fatal)?.dev() {
+        return Err(CliError::fatal(format!(
             "FUSE workspace '{}' is still mounted; refusing to delete its upper directory",
             target.display()
         )));
     }
-    if beneath::read_dir_fd(workspace)?
+    if beneath::read_dir_fd(workspace)
+        .map_err(io_fatal)?
         .next()
-        .transpose()?
+        .transpose()
+        .map_err(io_fatal)?
         .is_some()
     {
-        return Err(io::Error::other(format!(
+        return Err(CliError::fatal(format!(
             "FUSE workspace '{}' is not empty after unmount; retain its upper directory and inspect it",
             target.display()
         )));
     }
-    let upper = Path::new(&entry.upper_dir);
-    let upper_relative = upper.strip_prefix(common).map_err(|_| io::Error::other(
-        "refusing to delete FUSE upper directory outside the invoking repository; repair its registration first"))?;
-    let managed_root = if let Some(name) = &entry.name {
-        let expected_upper = worktree_layout::fuse_upper(common, name)?;
-        if upper != expected_upper {
-            return Err(io::Error::other(
-                "FUSE upper directory does not match its registered name; refusing cleanup",
-            ));
-        }
-        worktree_layout::validate_managed_path(common, upper)?;
-        Some(worktree_layout::fuse_root(common, name)?)
-    } else {
-        let parts: Vec<_> = upper_relative.components().collect();
-        if parts.len() != 3
-            || parts[0].as_os_str() != "worktrees-fuse"
-            || parts[2].as_os_str() != "upper"
-            || !matches!(parts[1], std::path::Component::Normal(_))
-        {
-            return Err(io::Error::other(
-                "legacy FUSE upper directory is outside its owned worktrees-fuse container; refusing cleanup",
-            ));
-        }
-        None
-    };
-    fuse_utils::managed::remove_registered_tree(&registry_root, upper_relative)?;
+    fuse_utils::managed::remove_registered_tree(&registry_root, upper_relative)
+        .map_err(io_fatal)?;
     if let Some(root) = managed_root {
         let default_workspace = root.join("workspace");
         if target == default_workspace {
             let relative = default_workspace
                 .strip_prefix(common)
-                .map_err(io::Error::other)?;
-            fuse_utils::managed::remove_empty_registered_directory(&registry_root, relative)?;
+                .map_err(|err| CliError::fatal(err.to_string()))?;
+            fuse_utils::managed::remove_empty_registered_directory(&registry_root, relative)
+                .map_err(io_fatal)?;
         }
-        let relative = root.strip_prefix(common).map_err(io::Error::other)?;
-        fuse_utils::managed::remove_empty_registered_directory(&registry_root, relative)?;
+        let relative = root
+            .strip_prefix(common)
+            .map_err(|err| CliError::fatal(err.to_string()))?;
+        fuse_utils::managed::remove_empty_registered_directory(&registry_root, relative)
+            .map_err(io_fatal)?;
     }
     {
         let _state_guard = fuse_state_lock()
             .lock()
-            .map_err(|_| io::Error::other("fuse state lock poisoned"))?;
-        let mut state = load_fuse_state_from(&registry_root)?;
+            .map_err(|_| CliError::fatal("fuse state lock poisoned".to_string()))?;
+        let mut state = load_fuse_state_from(&registry_root).map_err(io_fatal)?;
         if let Some(index) = state
             .worktrees
             .iter()
             .position(|w| Path::new(&w.path) == target)
         {
             state.worktrees.remove(index);
-            save_fuse_state_to(&registry_root, &state)?;
+            save_fuse_state_to(&registry_root, &state).map_err(io_fatal)?;
         }
     }
     Ok(true)

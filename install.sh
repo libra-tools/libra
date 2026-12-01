@@ -1233,6 +1233,8 @@ screen_already_installed() {
     printf '  %s✓%s libra %s%s · %s%s\n\n' \
         "$C_SUCCESS" "$C_RESET" "$C_TEXT" "$VERSION" "$EXISTING_PATH" "$C_RESET"
 
+    print_completion_guidance
+
     printf '  %sneed a different version?%s\n' "$C_DIM" "$C_RESET"
     printf '  %scurl -fsSL https://download.libra.tools/install.sh | sh -s -- -v <version>%s\n\n' "$C_TEXT" "$C_RESET"
 }
@@ -1464,6 +1466,40 @@ screen_shell() {
     fi
 }
 
+# Print opt-in static AOT completion setup commands without writing any
+# completion or shell startup files (plan-20260923 CP-05).
+print_completion_guidance() {
+    section "shell completions (optional; printed only — not installed automatically)"
+    # shellcheck disable=SC2016
+    printf '  %sbash:%s   mkdir -p "$HOME/.local/share/bash-completion/completions" && libra completions bash > "$HOME/.local/share/bash-completion/completions/libra"\n' \
+        "$C_DIM" "$C_RESET"
+    # shellcheck disable=SC2016
+    printf '  %szsh:%s    mkdir -p "$HOME/.zsh/completions" && libra completions zsh > "$HOME/.zsh/completions/_libra"  %s# add ~/.zsh/completions to $fpath%s\n' \
+        "$C_DIM" "$C_RESET" "$C_DIM" "$C_RESET"
+    # shellcheck disable=SC2016
+    printf '  %sfish:%s   mkdir -p "$HOME/.config/fish/completions" && libra completions fish > "$HOME/.config/fish/completions/libra.fish"\n' \
+        "$C_DIM" "$C_RESET"
+    # shellcheck disable=SC2016
+    printf '  %selvish:%s mkdir -p "$HOME/.config/elvish/lib" && libra completions elvish > "$HOME/.config/elvish/lib/libra.elv"\n' \
+        "$C_DIM" "$C_RESET"
+    if [ "${ALIAS_STATUS:-}" = "ready" ]; then
+        printf '  %slba alias completions (using --bin-name lba):%s\n' "$C_DIM" "$C_RESET"
+        # shellcheck disable=SC2016
+        printf '    %slibra completions bash --bin-name lba > "$HOME/.local/share/bash-completion/completions/lba"%s\n' \
+            "$C_TEXT" "$C_RESET"
+        # shellcheck disable=SC2016
+        printf '    %slibra completions zsh --bin-name lba > "$HOME/.zsh/completions/_lba"%s\n' \
+            "$C_TEXT" "$C_RESET"
+        # shellcheck disable=SC2016
+        printf '    %slibra completions fish --bin-name lba > "$HOME/.config/fish/completions/lba.fish"%s\n' \
+            "$C_TEXT" "$C_RESET"
+        # shellcheck disable=SC2016
+        printf '    %slibra completions elvish --bin-name lba > "$HOME/.config/elvish/lib/lba.elv"%s\n' \
+            "$C_TEXT" "$C_RESET"
+    fi
+    printf '\n'
+}
+
 screen_success() {
     success_box
     if [ "${ALIAS_STATUS:-}" = "ready" ]; then
@@ -1513,6 +1549,8 @@ screen_success() {
                 "$C_ACCENT" "$C_RESET" "$C_ACCENT2" "$LIBRA_HOME" "$C_RESET"
             ;;
     esac
+
+    print_completion_guidance
 
     section "next"
     printf '  %s📖 docs.libra.tools%s\n'                          "$C_TEXT" "$C_RESET"

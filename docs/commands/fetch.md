@@ -834,3 +834,9 @@ refuses a local upstream (`branch.<name>.remote=.`)
 A command-line refspec becomes a mergeable FETCH_HEAD line, while --all and configured refspecs stay not-for-merge.
 
 Specifically, each ref selected by an explicit command-line refspec (`libra fetch . left`, `libra fetch origin main`) is written to `.libra/FETCH_HEAD` with an empty second tab-separated field (`<oid>\t\tbranch '<name>' of <url>`), enabling `libra merge FETCH_HEAD` and `fmt-merge-msg`. Records produced by `--all`, configured `remote.<name>.fetch` expansions, or auto-followed tags retain `not-for-merge` in the second field (`<oid>\tnot-for-merge\t<desc>`). `--append` preserves prior lines and appends newly fetched records with their own candidate flag; `--dry-run` writes nothing. When no mergeable line exists in `FETCH_HEAD`, the `FETCH_HEAD` pseudo-ref falls back to the first advertised head.
+
+## `ext::` Transport Policy
+
+ext:: transport follows the configured policy
+
+By default, `ext::` remote specs are denied before SSH spec parsing and before any child process is spawned. `fetch` rejects denied `ext::` remotes with `LBR-CLI-003` and exit code `129` (message includes `transport 'ext' not allowed`), which is an intentional compatibility difference from Git's `fatal` exit code `128`.

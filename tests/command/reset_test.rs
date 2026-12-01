@@ -6215,3 +6215,1044 @@ fn reset_hard_installed_edit_and_commit_marker_recovery() {
         );
     }
 }
+
+// ===========================================================================
+// I670-01 (Issue #670): implicit unborn HEAD `reset` and `reset --hard`
+// ===========================================================================
+
+fn i670_orphan_repo(via_checkout: bool) -> tempfile::TempDir {
+    let repo = tempdir().expect("create i670 repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    fs::write(root.join("f"), "a\n").expect("write f");
+    assert_cli_success(&run_libra_command(&["add", "f"], root), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "i"], root),
+        "commit initial",
+    );
+    if via_checkout {
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-f", "--orphan", "orph3"], root),
+            "checkout -f --orphan orph3",
+        );
+    } else {
+        assert_cli_success(
+            &run_libra_command(&["switch", "--orphan", "orph"], root),
+            "switch --orphan orph",
+        );
+        // `switch --orphan` clears the index/worktree like Git; recreate and stage `f`
+        // so the orphan branch starts with a non-empty staged index entry.
+        fs::write(root.join("f"), "a\n").expect("write f on orphan");
+        assert_cli_success(&run_libra_command(&["add", "f"], root), "add f on orphan");
+    }
+    repo
+}
+
+#[test]
+fn unborn_implicit_mixed_and_hard_reset_clear_index_and_preserve_worktree() {
+    // AC1..AC3, AC7, AC9..AC11, AC15..AC16: `switch --orphan` + `libra reset`
+    let repo = i670_orphan_repo(false);
+    let root = repo.path();
+    let ls_before = run_libra_command(&["ls-files"], root);
+    assert_cli_success(&ls_before, "ls-files before mixed reset");
+    assert!(!String::from_utf8_lossy(&ls_before.stdout).trim().is_empty());
+
+    let out = run_libra_command(&["reset"], root);
+    assert_cli_success(&out, "implicit reset on unborn HEAD");
+    assert!(out.stdout.is_empty(), "AC2 stdout must be empty");
+    assert!(out.stderr.is_empty(), "AC3 stderr must be empty");
+
+    let ls_after = run_libra_command(&["ls-files"], root);
+    assert_cli_success(&ls_after, "ls-files after mixed reset");
+    assert!(
+        String::from_utf8_lossy(&ls_after.stdout).trim().is_empty(),
+        "AC7 index must be empty"
+    );
+    assert!(root.join("f").is_file(), "AC9 f must exist");
+    assert_eq!(fs::read_to_string(root.join("f")).expect("read f"), "a\n");
+    let st = run_libra_command(&["status", "--short"], root);
+    assert_cli_success(&st, "status after mixed reset");
+    assert!(String::from_utf8_lossy(&st.stdout).contains("?? f"));
+    let br = run_libra_command(&["branch", "--show-current"], root);
+    assert_cli_success(&br, "branch --show-current");
+    assert_eq!(String::from_utf8_lossy(&br.stdout).trim(), "orph");
+    let head = run_libra_command(&["rev-parse", "HEAD"], root);
+    assert!(
+        !head.status.success(),
+        "unborn HEAD must remain unresolvable"
+    );
+
+    // AC4..AC6, AC8, AC12..AC14, AC54..AC55: `switch --orphan` + `libra reset --hard`
+    let repo2 = i670_orphan_repo(false);
+    let root2 = repo2.path();
+    let out2 = run_libra_command(&["reset", "--hard"], root2);
+    assert_cli_success(&out2, "implicit reset --hard on unborn HEAD");
+    assert!(out2.stdout.is_empty(), "AC5 stdout must be empty");
+    assert!(out2.stderr.is_empty(), "AC6 stderr must be empty");
+    let ls_after2 = run_libra_command(&["ls-files"], root2);
+    assert_cli_success(&ls_after2, "ls-files after hard reset");
+    assert!(String::from_utf8_lossy(&ls_after2.stdout).trim().is_empty());
+    assert!(root2.join("f").is_file());
+    assert_eq!(fs::read_to_string(root2.join("f")).expect("read f"), "a\n");
+    let st2 = run_libra_command(&["status", "--short"], root2);
+    assert!(String::from_utf8_lossy(&st2.stdout).contains("?? f"));
+    let br2 = run_libra_command(&["branch", "--show-current"], root2);
+    assert_eq!(String::from_utf8_lossy(&br2.stdout).trim(), "orph");
+    let head2 = run_libra_command(&["rev-parse", "HEAD"], root2);
+    assert!(
+        !head2.status.success(),
+        "unborn HEAD must remain unresolvable after reset --hard"
+    );
+
+    // AC49..AC53: `checkout -f --orphan orph3` + `libra reset`
+    let repo3 = i670_orphan_repo(true);
+    let root3 = repo3.path();
+    let out3 = run_libra_command(&["reset"], root3);
+    assert_cli_success(&out3, "checkout --orphan + reset");
+    let ls_after3 = run_libra_command(&["ls-files"], root3);
+    assert!(String::from_utf8_lossy(&ls_after3.stdout).trim().is_empty());
+    assert!(root3.join("f").is_file());
+    assert_eq!(fs::read_to_string(root3.join("f")).expect("read f"), "a\n");
+    let st3 = run_libra_command(&["status", "--short"], root3);
+    assert!(String::from_utf8_lossy(&st3.stdout).contains("?? f"));
+}
+
+#[cfg(unix)]
+fn run_i670_pre_replace_failure_scenario()
+-> (std::process::Output, Vec<u8>, Vec<u8>, String, Option<i32>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = i670_orphan_repo(false);
+    let root = repo.path();
+    let libra_dir = root.join(".libra");
+    let index_before = fs::read(libra_dir.join("index")).expect("read index before");
+    let orig_mode = fs::metadata(&libra_dir).expect("stat .libra").permissions();
+    fs::set_permissions(&libra_dir, fs::Permissions::from_mode(0o555)).expect("chmod 555 .libra");
+    let out = run_libra_command(&["reset"], root);
+    fs::set_permissions(&libra_dir, orig_mode).expect("restore .libra perms");
+    let index_after = fs::read(libra_dir.join("index")).expect("read index after");
+    let br =
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim()
+            .to_string();
+    let head_rc = run_libra_command(&["rev-parse", "HEAD"], root)
+        .status
+        .code();
+    (out, index_before, index_after, br, head_rc)
+}
+
+#[cfg(unix)]
+#[test]
+fn unborn_implicit_pre_replace_failure_returns_error() {
+    let (out, _, _, _, _) = run_i670_pre_replace_failure_scenario();
+    assert!(!out.status.success(), "read-only .libra must fail reset");
+}
+
+#[cfg(unix)]
+#[test]
+fn unborn_implicit_pre_replace_failure_index_unchanged() {
+    let (out, before, after, _, _) = run_i670_pre_replace_failure_scenario();
+    assert!(!out.status.success());
+    assert_eq!(
+        before, after,
+        "index bytes must stay unchanged on pre-replace failure"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unborn_implicit_pre_replace_failure_head_unchanged() {
+    let (out, _, _, br, head_rc) = run_i670_pre_replace_failure_scenario();
+    assert!(!out.status.success());
+    assert_eq!(br, "orph");
+    assert_ne!(head_rc, Some(0));
+}
+
+#[test]
+fn unborn_implicit_post_replace_failure_returns_error() {
+    let repo = i670_orphan_repo(false);
+    let out = run_libra_command_with_env(
+        &["reset"],
+        repo.path(),
+        &[("LIBRA_TEST_RESET_UNBORN_POST_REPLACE_FAIL", "1")],
+    );
+    assert!(
+        !out.status.success(),
+        "injected post-replace fsync failure must error"
+    );
+}
+
+#[test]
+fn unborn_implicit_post_replace_failure_head_unchanged() {
+    let repo = i670_orphan_repo(false);
+    let out = run_libra_command_with_env(
+        &["reset"],
+        repo.path(),
+        &[("LIBRA_TEST_RESET_UNBORN_POST_REPLACE_FAIL", "1")],
+    );
+    assert!(!out.status.success());
+    let br = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&br.stdout).trim(), "orph");
+    assert!(
+        !run_libra_command(&["rev-parse", "HEAD"], repo.path())
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn unborn_implicit_post_replace_failure_rerun_index_empty() {
+    let repo = i670_orphan_repo(false);
+    let fail = run_libra_command_with_env(
+        &["reset"],
+        repo.path(),
+        &[("LIBRA_TEST_RESET_UNBORN_POST_REPLACE_FAIL", "1")],
+    );
+    assert!(!fail.status.success());
+    let rerun = run_libra_command(&["reset"], repo.path());
+    assert_cli_success(&rerun, "idempotent rerun after post-replace failure");
+    let ls = run_libra_command(&["ls-files"], repo.path());
+    assert!(String::from_utf8_lossy(&ls.stdout).trim().is_empty());
+}
+
+#[test]
+fn unborn_implicit_post_replace_failure_rerun_head_unborn() {
+    let repo = i670_orphan_repo(false);
+    let fail = run_libra_command_with_env(
+        &["reset"],
+        repo.path(),
+        &[("LIBRA_TEST_RESET_UNBORN_POST_REPLACE_FAIL", "1")],
+    );
+    assert!(!fail.status.success());
+    let rerun = run_libra_command(&["reset"], repo.path());
+    assert_cli_success(&rerun, "idempotent rerun");
+    assert!(
+        !run_libra_command(&["rev-parse", "HEAD"], repo.path())
+            .status
+            .success()
+    );
+}
+
+#[cfg(unix)]
+fn run_i670_symlink_index_scenario() -> (std::process::Output, Vec<u8>) {
+    let repo = i670_orphan_repo(false);
+    let root = repo.path();
+    let target = root.join("external_sentinel.txt");
+    fs::write(&target, b"sentinel-untouched\n").expect("write sentinel");
+    let index_path = root.join(".libra/index");
+    fs::remove_file(&index_path).expect("remove real index");
+    std::os::unix::fs::symlink(&target, &index_path).expect("symlink index");
+    let out = run_libra_command(&["reset"], root);
+    let after = fs::read(&target).expect("read sentinel");
+    (out, after)
+}
+
+#[cfg(unix)]
+#[test]
+fn unborn_implicit_symlink_index_fails_closed_error() {
+    let (out, _) = run_i670_symlink_index_scenario();
+    assert!(!out.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn unborn_implicit_symlink_index_returns_lbr_cli_003() {
+    let (out, _) = run_i670_symlink_index_scenario();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-CLI-003"),
+        "expected LBR-CLI-003: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unborn_implicit_symlink_index_stderr_diagnostic() {
+    let (out, _) = run_i670_symlink_index_scenario();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("refusing to reset index: index is a symbolic link"),
+        "expected symlink diagnostic: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unborn_implicit_symlink_target_content_preserved() {
+    let (out, after) = run_i670_symlink_index_scenario();
+    assert!(!out.status.success());
+    assert_eq!(after, b"sentinel-untouched\n");
+}
+
+#[test]
+fn unborn_soft_head_returns_exit_128() {
+    let repo = i670_orphan_repo(false);
+    let out = run_libra_command(&["reset", "--soft"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn unborn_soft_head_returns_repo_state_invalid() {
+    let repo = i670_orphan_repo(false);
+    let out = run_libra_command(&["reset", "--soft"], repo.path());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
+}
+
+#[test]
+fn unborn_soft_head_leaves_refs_unchanged() {
+    let repo = i670_orphan_repo(false);
+    let out = run_libra_command(&["reset", "--soft"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+    let br = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_eq!(String::from_utf8_lossy(&br.stdout).trim(), "orph");
+    assert!(
+        !run_libra_command(&["rev-parse", "HEAD"], repo.path())
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn unborn_soft_head_leaves_index_unchanged() {
+    let repo = i670_orphan_repo(false);
+    let before = fs::read(repo.path().join(".libra/index")).expect("read index");
+    let out = run_libra_command(&["reset", "--soft"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+    let after = fs::read(repo.path().join(".libra/index")).expect("read index");
+    assert_eq!(before, after);
+}
+
+#[test]
+fn explicit_target_reset_hard_returns_zero() {
+    let fx = rs_f_lin();
+    let out = run_libra_command(&["reset", "--hard", &fx.one], &fx.root);
+    assert_cli_success(&out, "explicit target reset --hard");
+}
+
+#[test]
+fn explicit_target_reset_hard_checks_out_commit() {
+    let fx = rs_f_lin();
+    let out = run_libra_command(&["reset", "--hard", &fx.one], &fx.root);
+    assert_cli_success(&out, "explicit target reset --hard");
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &fx.root).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(head, fx.one);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("file1")).expect("read file1"),
+        "a1\n"
+    );
+}
+
+#[test]
+fn pathspec_reset_committed_head_returns_zero() {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("file1"), "changed1\n").expect("write file1");
+    fs::write(fx.root.join("file2"), "changed2\n").expect("write file2");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "file2"], &fx.root),
+        "add",
+    );
+    let out = run_libra_command(&["reset", "--", "file1"], &fx.root);
+    assert_cli_success(&out, "reset -- file1");
+}
+
+#[test]
+fn pathspec_reset_committed_head_resets_target_path() {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("file1"), "changed1\n").expect("write file1");
+    fs::write(fx.root.join("file2"), "changed2\n").expect("write file2");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "file2"], &fx.root),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--", "file1"], &fx.root),
+        "reset",
+    );
+    let cached = String::from_utf8_lossy(
+        &run_libra_command(&["diff", "--cached", "--name-only"], &fx.root).stdout,
+    )
+    .to_string();
+    assert!(
+        !cached.contains("file1"),
+        "file1 must be unstaged: {cached}"
+    );
+}
+
+#[test]
+fn pathspec_reset_committed_head_preserves_other_staged() {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("file1"), "changed1\n").expect("write file1");
+    fs::write(fx.root.join("file2"), "changed2\n").expect("write file2");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "file2"], &fx.root),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--", "file1"], &fx.root),
+        "reset",
+    );
+    let cached = String::from_utf8_lossy(
+        &run_libra_command(&["diff", "--cached", "--name-only"], &fx.root).stdout,
+    )
+    .to_string();
+    assert!(
+        cached.contains("file2"),
+        "file2 must remain staged: {cached}"
+    );
+}
+
+fn run_i670_structured(flag: &str) -> serde_json::Value {
+    let repo = i670_orphan_repo(false);
+    let out = run_libra_command(&[flag, "reset"], repo.path());
+    assert_cli_success(&out, "structured unborn reset");
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse structured reset json");
+    v["data"].clone()
+}
+
+#[test]
+fn unborn_reset_json_empty_commit() {
+    assert_eq!(run_i670_structured("--json")["commit"], "");
+}
+
+#[test]
+fn unborn_reset_json_empty_short_commit() {
+    assert_eq!(run_i670_structured("--json")["short_commit"], "");
+}
+
+#[test]
+fn unborn_reset_json_empty_subject() {
+    assert_eq!(run_i670_structured("--json")["subject"], "");
+}
+
+#[test]
+fn unborn_reset_json_previous_commit_none() {
+    assert!(run_i670_structured("--json")["previous_commit"].is_null());
+}
+
+#[test]
+fn unborn_reset_json_files_unstaged_count() {
+    assert_eq!(run_i670_structured("--json")["files_unstaged"], 1);
+}
+
+#[test]
+fn unborn_reset_json_files_restored_zero() {
+    assert_eq!(run_i670_structured("--json")["files_restored"], 0);
+}
+
+#[test]
+fn unborn_reset_machine_commit_matches_json() {
+    assert_eq!(
+        run_i670_structured("--machine")["commit"],
+        run_i670_structured("--json")["commit"]
+    );
+}
+
+#[test]
+fn unborn_reset_machine_short_commit_matches_json() {
+    assert_eq!(
+        run_i670_structured("--machine")["short_commit"],
+        run_i670_structured("--json")["short_commit"]
+    );
+}
+
+#[test]
+fn unborn_reset_machine_subject_matches_json() {
+    assert_eq!(
+        run_i670_structured("--machine")["subject"],
+        run_i670_structured("--json")["subject"]
+    );
+}
+
+#[test]
+fn unborn_reset_machine_previous_commit_matches_json() {
+    assert_eq!(
+        run_i670_structured("--machine")["previous_commit"],
+        run_i670_structured("--json")["previous_commit"]
+    );
+}
+
+#[test]
+fn unborn_reset_machine_files_unstaged_matches_json() {
+    assert_eq!(
+        run_i670_structured("--machine")["files_unstaged"],
+        run_i670_structured("--json")["files_unstaged"]
+    );
+}
+
+#[test]
+fn unborn_reset_machine_files_restored_matches_json() {
+    assert_eq!(
+        run_i670_structured("--machine")["files_restored"],
+        run_i670_structured("--json")["files_restored"]
+    );
+}
+
+#[test]
+fn explicit_head_unborn_reset_returns_repo_state_invalid() {
+    let repo = i670_orphan_repo(false);
+    let out = run_libra_command(&["reset", "HEAD"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
+}
+
+#[test]
+fn explicit_head_unborn_reset_hard_returns_repo_state_invalid() {
+    let repo = i670_orphan_repo(false);
+    let out = run_libra_command(&["reset", "--hard", "HEAD"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
+}
+
+// ===========================================================================
+// RS-11 (ADR-RS-13): pathspec directory prefix, `.`, and stage 0..=3 reset
+// ===========================================================================
+
+fn rs11_f_dir() -> (RsFixture, String) {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("file1"), "staged-change\n").expect("write file1");
+    fs::create_dir_all(fx.root.join("d")).expect("mkdir d");
+    fs::write(fx.root.join("d/y"), "y\n").expect("write d/y");
+    assert_cli_success(
+        &run_libra_command(&["add", "file1", "d/y"], &fx.root),
+        "add file1 and d/y",
+    );
+    let ls_file1 = run_libra_command(&["ls-files", "-s", "file1"], &fx.root);
+    assert_cli_success(&ls_file1, "ls-files -s file1");
+    let s1 = String::from_utf8_lossy(&ls_file1.stdout)
+        .split_whitespace()
+        .nth(1)
+        .expect("blob id for file1")
+        .to_string();
+    (fx, s1)
+}
+
+fn rs11_f_file2dir() -> RsFixture {
+    let fx = rs_f_lin();
+    fs::create_dir_all(fx.root.join("d")).expect("mkdir d");
+    fs::write(fx.root.join("d/y"), "y\n").expect("write d/y");
+    assert_cli_success(&run_libra_command(&["add", "d/y"], &fx.root), "add d/y");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "add d/y"], &fx.root),
+        "commit d/y",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "d/y"], &fx.root),
+        "rm --cached d/y",
+    );
+    fs::remove_dir_all(fx.root.join("d")).expect("rm dir d");
+    fs::write(fx.root.join("d"), "file-d\n").expect("write file d");
+    assert_cli_success(&run_libra_command(&["add", "d"], &fx.root), "add file d");
+    fx
+}
+
+fn rs11_f_dir2file() -> RsFixture {
+    let fx = rs_f_lin();
+    fs::write(fx.root.join("d"), "file-d\n").expect("write file d");
+    assert_cli_success(&run_libra_command(&["add", "d"], &fx.root), "add file d");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "add file d"], &fx.root),
+        "commit file d",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "d"], &fx.root),
+        "rm --cached d",
+    );
+    fs::remove_file(fx.root.join("d")).expect("rm file d");
+    fs::create_dir_all(fx.root.join("d")).expect("mkdir d");
+    fs::write(fx.root.join("d/y"), "y\n").expect("write d/y");
+    assert_cli_success(&run_libra_command(&["add", "d/y"], &fx.root), "add d/y");
+    fx
+}
+
+fn rs11_f_unmerged_ancestor() -> RsFixture {
+    let fx = rs_f_lin();
+    fs::create_dir_all(fx.root.join("d")).expect("mkdir d");
+    fs::write(fx.root.join("d/y"), "y\n").expect("write d/y");
+    assert_cli_success(&run_libra_command(&["add", "d/y"], &fx.root), "add d/y");
+    assert_cli_success(
+        &run_libra_command(&["commit", "--no-verify", "-m", "add d/y"], &fx.root),
+        "commit d/y",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "d/y"], &fx.root),
+        "rm --cached d/y",
+    );
+    let idx_path = fx.root.join(".libra/index");
+    let mut index = git_internal::internal::index::Index::load(&idx_path).expect("load index");
+    let head_blob =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:file1"], &fx.root).stdout)
+            .trim()
+            .to_string();
+    let hash: git_internal::hash::ObjectHash = head_blob.parse().expect("parse blob hash");
+    let mut e1 = git_internal::internal::index::IndexEntry::new_from_blob("d".to_string(), hash, 4);
+    e1.flags.stage = 1;
+    let mut e2 = git_internal::internal::index::IndexEntry::new_from_blob("d".to_string(), hash, 4);
+    e2.flags.stage = 2;
+    index.add(e1);
+    index.add(e2);
+    index
+        .save(&idx_path)
+        .expect("save index with unmerged ancestor d");
+    fx
+}
+
+fn rs11_write_tree(root: &std::path::Path) -> String {
+    let out = run_libra_command(&["write-tree"], root);
+    assert_cli_success(&out, "write-tree");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn rs11_head_tree(root: &std::path::Path) -> String {
+    let out = run_libra_command(&["rev-parse", "HEAD^{tree}"], root);
+    assert_cli_success(&out, "rev-parse HEAD^{tree}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn rs11_dot_resets_all() {
+    let (fx, _) = rs11_f_dir();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "."], &fx.root),
+        "reset HEAD -- .",
+    );
+    assert_eq!(rs11_write_tree(&fx.root), rs11_head_tree(&fx.root));
+}
+
+#[test]
+fn rs11_dir_resets_subtree() {
+    let (fx, _) = rs11_f_dir();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "d"], &fx.root),
+        "reset HEAD -- d",
+    );
+    let ls = run_libra_command(&["ls-files", "d/y"], &fx.root);
+    assert_cli_success(&ls, "ls-files d/y");
+    assert!(String::from_utf8_lossy(&ls.stdout).trim().is_empty());
+}
+
+#[test]
+fn rs11_dir_keeps_outside() {
+    let (fx, s1) = rs11_f_dir();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "d"], &fx.root),
+        "reset HEAD -- d",
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "file1"], &fx.root);
+    assert_cli_success(&ls, "ls-files -s file1");
+    let after = String::from_utf8_lossy(&ls.stdout)
+        .split_whitespace()
+        .nth(1)
+        .expect("file1 blob id")
+        .to_string();
+    assert_eq!(after, s1);
+}
+
+#[test]
+fn rs11_subdir_dot_resets_inside() {
+    let (fx, _) = rs11_f_dir();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "."], &fx.root.join("d")),
+        "reset HEAD -- . inside d/",
+    );
+    let ls = run_libra_command(&["ls-files", "d/y"], &fx.root);
+    assert_cli_success(&ls, "ls-files d/y");
+    assert!(String::from_utf8_lossy(&ls.stdout).trim().is_empty());
+}
+
+#[test]
+fn rs11_subdir_dot_keeps_outside() {
+    let (fx, s1) = rs11_f_dir();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "."], &fx.root.join("d")),
+        "reset HEAD -- . inside d/",
+    );
+    let ls = run_libra_command(&["ls-files", "-s", "file1"], &fx.root);
+    assert_cli_success(&ls, "ls-files -s file1");
+    let after = String::from_utf8_lossy(&ls.stdout)
+        .split_whitespace()
+        .nth(1)
+        .expect("file1 blob id")
+        .to_string();
+    assert_eq!(after, s1);
+}
+
+#[test]
+fn rs11_file_to_dir_restores_tree() {
+    let fx = rs11_f_file2dir();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "d"], &fx.root),
+        "reset HEAD -- d",
+    );
+    assert_eq!(rs11_write_tree(&fx.root), rs11_head_tree(&fx.root));
+}
+
+#[test]
+fn rs11_dir_to_file_restores_tree() {
+    let fx = rs11_f_dir2file();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "d"], &fx.root),
+        "reset HEAD -- d",
+    );
+    assert_eq!(rs11_write_tree(&fx.root), rs11_head_tree(&fx.root));
+}
+
+#[test]
+fn rs11_child_path_removes_file_ancestor() {
+    let fx = rs11_f_file2dir();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "d/y"], &fx.root),
+        "reset HEAD -- d/y",
+    );
+    assert_eq!(rs11_write_tree(&fx.root), rs11_head_tree(&fx.root));
+}
+
+#[test]
+fn rs11_glob_conflict_cleared() {
+    let fx = rs_f_conflict();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "f*"], &fx.root),
+        "reset HEAD -- f*",
+    );
+    let unmerged = run_libra_command(&["ls-files", "--unmerged"], &fx.root);
+    assert_cli_success(&unmerged, "ls-files --unmerged");
+    assert!(String::from_utf8_lossy(&unmerged.stdout).trim().is_empty());
+}
+
+#[test]
+fn rs11_unmerged_ancestor_kept() {
+    let fx = rs11_f_unmerged_ancestor();
+    let before =
+        String::from_utf8_lossy(&run_libra_command(&["ls-files", "--unmerged"], &fx.root).stdout)
+            .to_string();
+    assert!(!before.trim().is_empty());
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "d/y"], &fx.root),
+        "reset HEAD -- d/y",
+    );
+    let after =
+        String::from_utf8_lossy(&run_libra_command(&["ls-files", "--unmerged"], &fx.root).stdout)
+            .to_string();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn rs11_unmerged_ancestor_child_installed() {
+    let fx = rs11_f_unmerged_ancestor();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "d/y"], &fx.root),
+        "reset HEAD -- d/y",
+    );
+    let expected =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:d/y"], &fx.root).stdout)
+            .trim()
+            .to_string();
+    let ls = run_libra_command(&["ls-files", "-s", "d/y"], &fx.root);
+    assert_cli_success(&ls, "ls-files -s d/y");
+    let actual = String::from_utf8_lossy(&ls.stdout)
+        .split_whitespace()
+        .nth(1)
+        .expect("d/y blob id")
+        .to_string();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn rs11_conflict_dot_clears_stages() {
+    let fx = rs_f_conflict();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "."], &fx.root),
+        "reset HEAD -- .",
+    );
+    let unmerged = run_libra_command(&["ls-files", "--unmerged"], &fx.root);
+    assert!(String::from_utf8_lossy(&unmerged.stdout).trim().is_empty());
+}
+
+#[test]
+fn rs11_conflict_dot_index_tree() {
+    let fx = rs_f_conflict();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "."], &fx.root),
+        "reset HEAD -- .",
+    );
+    assert_eq!(rs11_write_tree(&fx.root), rs11_head_tree(&fx.root));
+}
+
+#[test]
+fn rs11_conflict_dot_keeps_worktree() {
+    let fx = rs_f_conflict();
+    let before = fs::read(fx.root.join("f")).expect("read worktree f before");
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "."], &fx.root),
+        "reset HEAD -- .",
+    );
+    let after = fs::read(fx.root.join("f")).expect("read worktree f after");
+    assert_eq!(after, before);
+}
+
+#[test]
+fn rs11_conflict_only_path_removed() {
+    let fx = rs_f_du();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "."], &fx.root),
+        "reset HEAD -- .",
+    );
+    let stage_f = run_libra_command(&["ls-files", "--stage", "f"], &fx.root);
+    assert!(String::from_utf8_lossy(&stage_f.stdout).trim().is_empty());
+}
+
+#[test]
+fn rs11_exact_conflict_cleared() {
+    let fx = rs_f_conflict();
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD", "--", "f"], &fx.root),
+        "reset HEAD -- f",
+    );
+    let unmerged = run_libra_command(&["ls-files", "--unmerged"], &fx.root);
+    assert!(String::from_utf8_lossy(&unmerged.stdout).trim().is_empty());
+}
+
+#[test]
+fn rs11_unmatched_dir_refused() {
+    let (fx, _) = rs11_f_dir();
+    let out = run_libra_command(&["reset", "HEAD", "--", "nodir/"], &fx.root);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line2 = stderr.lines().nth(1).unwrap_or("");
+    assert_eq!(line2, "Error-Code: LBR-CLI-003", "stderr: {stderr}");
+}
+
+#[test]
+fn rs11_outside_workdir_refused() {
+    let (fx, _) = rs11_f_dir();
+    let out = run_libra_command(&["reset", "HEAD", "--", ".."], &fx.root);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line2 = stderr.lines().nth(1).unwrap_or("");
+    assert_eq!(line2, "Error-Code: LBR-CLI-002", "stderr: {stderr}");
+}
+
+// ===========================================================================
+// WC-11b (ADR-WC-02): `reset --recover --list / <uuid> / --confirm <path>`
+// ===========================================================================
+
+#[test]
+fn reset_recover_list_confirm_and_reject() {
+    let fx = wc11a_du_conflict_fixture();
+
+    // Manufacture two distinct incomplete recoveries (U1 and U2) with distinct backup paths.
+    let c1 = fx.run(
+        &["reset", "--hard"],
+        &[("LIBRA_TEST_RESET_FAILPOINT", "installed")],
+    );
+    assert_eq!(c1.status.code(), Some(137), "U1 must crash at installed");
+    let u1 = fx.latest_recovery_uuid();
+
+    // Add a second distinct file in a nested directory so U2 has a distinct backup path (`sub/u2.txt`)
+    // and we can test both cross-UUID rejection and directory-prefix rejection.
+    fs::create_dir_all(fx.root.join("sub")).expect("mkdir sub");
+    fs::write(fx.root.join("sub/u2.txt"), b"u2-content\n").expect("write sub/u2.txt");
+    fx.run_ok(
+        &["add", "sub/u2.txt"],
+        &[("LIBRA_TEST_RESET_BYPASS_RECOVERY_GUARD", "1")],
+        "stage sub/u2.txt under bypass",
+    );
+    let c2 = fx.run(
+        &["reset", "--hard"],
+        &[
+            ("LIBRA_TEST_RESET_FAILPOINT", "installed"),
+            ("LIBRA_TEST_RESET_BYPASS_RECOVERY_GUARD", "1"),
+        ],
+    );
+    assert_eq!(c2.status.code(), Some(137), "U2 must crash at installed");
+    let manifests = libra::internal::worktree_io::recovery::list_manifests(&fx.root.join(".libra"))
+        .expect("list manifests");
+    assert_eq!(manifests.len(), 2, "expected exactly U1 and U2");
+    let u2 = manifests
+        .iter()
+        .find(|(_, m)| m.op_uuid != u1)
+        .expect("find U2")
+        .1
+        .op_uuid
+        .clone();
+
+    // AC1: `reset --recover --list` (human + --json) lists exactly U1 and U2 with UUID, status, and backup paths.
+    let list_human = fx.run_ok(&["reset", "--recover", "--list"], &[], "recover --list");
+    assert!(
+        list_human.contains(&u1),
+        "list must include U1: {list_human}"
+    );
+    assert!(
+        list_human.contains(&u2),
+        "list must include U2: {list_human}"
+    );
+    assert!(
+        list_human.contains("backup:"),
+        "list must show backup paths: {list_human}"
+    );
+
+    let list_json_raw = fx.run_ok(
+        &["--json", "reset", "--recover", "--list"],
+        &[],
+        "recover --list --json",
+    );
+    let list_json: serde_json::Value =
+        serde_json::from_str(&list_json_raw).expect("parse recover --list json");
+    let recoveries = list_json["data"]["recoveries"]
+        .as_array()
+        .expect("recoveries array");
+    assert_eq!(recoveries.len(), 2, "JSON list must have exactly 2 entries");
+    for item in recoveries {
+        assert!(item["op_uuid"].is_string());
+        assert!(item["status"].is_string());
+        assert!(item["manifest_path"].is_string());
+        assert!(
+            item["backups"].as_array().is_some_and(|b| !b.is_empty()),
+            "each recovery must list non-empty backups: {item}"
+        );
+    }
+
+    // AC4 + AC6: nonexistent UUID fails with exit 129 + LBR-CLI-003 naming the UUID and changes nothing.
+    let snapshot_recovery = || -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let mut snap = std::collections::BTreeMap::new();
+        let rec_dir = fx.root.join(".libra/info/reset-recovery");
+        fn walk(
+            dir: &std::path::Path,
+            out: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        ) {
+            for entry in fs::read_dir(dir).expect("read_dir") {
+                let p = entry.expect("entry").path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else {
+                    out.insert(p.clone(), fs::read(&p).expect("read file"));
+                }
+            }
+        }
+        walk(&rec_dir, &mut snap);
+        snap
+    };
+
+    let missing_uuid = "99999999-9999-4999-8999-999999999999";
+    let before = snapshot_recovery();
+    let bad_recover = fx.run(&["reset", "--recover", missing_uuid], &[]);
+    assert_eq!(bad_recover.status.code(), Some(129));
+    let bad_recover_err = String::from_utf8_lossy(&bad_recover.stderr);
+    assert!(bad_recover_err.contains(missing_uuid));
+    assert!(bad_recover_err.contains("LBR-CLI-003"));
+    assert_eq!(
+        snapshot_recovery(),
+        before,
+        "AC6: rejected recover must not modify backups/manifests"
+    );
+
+    let bad_confirm_uuid = fx.run(
+        &["reset", "--recover", missing_uuid, "--confirm", "file1"],
+        &[],
+    );
+    assert_eq!(bad_confirm_uuid.status.code(), Some(129));
+    let bad_confirm_err = String::from_utf8_lossy(&bad_confirm_uuid.stderr);
+    assert!(bad_confirm_err.contains(missing_uuid));
+    assert!(bad_confirm_err.contains("LBR-CLI-003"));
+    assert_eq!(
+        snapshot_recovery(),
+        before,
+        "AC6: rejected confirm UUID must not modify backups/manifests"
+    );
+
+    // AC5 + AC6: cross-UUID path -> LBR-CLI-003 (129); empty/dir-prefix/glob -> LBR-CLI-002 (129).
+    let cross_path = fx.run(&["reset", "--recover", &u1, "--confirm", "sub/u2.txt"], &[]);
+    assert_eq!(cross_path.status.code(), Some(129));
+    assert!(String::from_utf8_lossy(&cross_path.stderr).contains("LBR-CLI-003"));
+    assert_eq!(snapshot_recovery(), before);
+
+    for invalid in ["", "sub", "sub/", "*.txt", "file?"] {
+        let bad = fx.run(&["reset", "--recover", &u2, "--confirm", invalid], &[]);
+        assert_eq!(
+            bad.status.code(),
+            Some(129),
+            "invalid confirm '{invalid}' must exit 129"
+        );
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "invalid confirm '{invalid}' must return LBR-CLI-002: {stderr}"
+        );
+        assert_eq!(
+            snapshot_recovery(),
+            before,
+            "AC6: invalid confirm '{invalid}' must not change disk"
+        );
+    }
+
+    // AC2: `reset --recover U1` succeeds while guard is active, recovering ONLY U1 and leaving U2 untouched.
+    let u2_manifest_before = fs::read(libra::internal::worktree_io::recovery::manifest_path(
+        &fx.root.join(".libra"),
+        &u2,
+    ))
+    .expect("read U2 manifest before");
+    let u2_backups_before = fx.backup_files(&u2);
+    fx.run_ok(
+        &["reset", "--recover", &u1],
+        &[],
+        "recover U1 while guard active",
+    );
+    let u2_manifest_after = fs::read(libra::internal::worktree_io::recovery::manifest_path(
+        &fx.root.join(".libra"),
+        &u2,
+    ))
+    .expect("read U2 manifest after");
+    assert_eq!(
+        u2_manifest_after, u2_manifest_before,
+        "U2 manifest must be untouched"
+    );
+    assert_eq!(
+        fx.backup_files(&u2),
+        u2_backups_before,
+        "U2 backups must be untouched"
+    );
+
+    // AC7 + AC3: after U1 recovery finishes, `--list` still shows U1's unconfirmed backups,
+    // and `--confirm <path>` deletes ONLY that path's backup.
+    let list_after_recover_raw = fx.run_ok(
+        &["--json", "reset", "--recover", "--list"],
+        &[],
+        "list after U1 recover",
+    );
+    let list_after_recover: serde_json::Value =
+        serde_json::from_str(&list_after_recover_raw).expect("parse post-recover list json");
+    let u1_entry = list_after_recover["data"]["recoveries"]
+        .as_array()
+        .expect("recoveries")
+        .iter()
+        .find(|item| item["op_uuid"] == u1)
+        .expect("U1 still listed after recovery");
+    let u1_backups = u1_entry["backups"].as_array().expect("U1 backups");
+    assert!(
+        u1_backups.len() >= 2,
+        "AC7: U1 must still list its unconfirmed backups after recovery: {u1_backups:?}"
+    );
+    let first_logical_path = u1_backups[0]["path"]
+        .as_str()
+        .expect("first backup path")
+        .to_string();
+    let count_before = fx.backup_files(&u1).len();
+    fx.run_ok(
+        &["reset", "--recover", &u1, "--confirm", &first_logical_path],
+        &[],
+        "confirm first backup of U1",
+    );
+    assert_eq!(
+        fx.backup_files(&u1).len(),
+        count_before - 1,
+        "AC3: --confirm must delete exactly one backup file"
+    );
+    assert_eq!(
+        fx.backup_files(&u2),
+        u2_backups_before,
+        "AC3: U2 backups must remain untouched"
+    );
+}

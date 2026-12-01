@@ -26,6 +26,10 @@ A from line may name a full refs/ path or a full object ID followed by ^0.
 
 This narrow `^0` peel syntax is supported on `commit`, `tag`, and `reset` `from` lines (peeling tags to their target commit); bare ref names, short object IDs, and other revision operators remain rejected.
 
+Without a from line, a commit continues from the tip that this stream last set for the same ref.
+
+For non-notes refs, each commit records its new commit ID as the ref's in-stream tip (persisted across `checkpoint`); `reset <ref>` with `from <commit>` updates that tip, while `reset <ref>` without `from` (or with a non-commit target) clears it. `refs/notes/*` commits keep their separate notes staging path and do not chain via the in-stream tip table.
+
 Paths accept Git C-style quoting and are rejected if they are absolute, empty,
 traversing, or not valid UTF-8 for Libra's tree model. Commit/tag messages must
 also be UTF-8 and fail rather than being lossily changed. `M` validates that the

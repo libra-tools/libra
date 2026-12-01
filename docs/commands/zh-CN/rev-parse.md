@@ -18,7 +18,7 @@ libra rev-parse [OPTIONS] [SPEC]...
 
 它还支持 `--show-toplevel`，用于打印工作树的绝对仓库根目录。在仓库内未提供 `<SPEC>` 且未指定查询模式或 `--default` 时，不输出任何内容并退出 `0`；提供多个 `<SPEC>` 时各自单独成行解析。输出过滤标志（`--flags`/`--no-flags`/`--revs-only`/`--no-revs`）则把每个参数分类为 flag、revision 或 path，并打印过滤后的子集。
 
-共享的严格对象 spec 解析器支持：`@` 作为 `HEAD`、完整 tag ref、`^N`/`~N`、`^{commit|tree|blob|tag|object}` 与递归 `^{}` peel、数字 reflog selector（`main@{1}`、`HEAD@{0}`，以及表示当前分支的 `@{1}`）和 `<tree-ish>:<path>`。解析必须消费完整输入，非法后缀不会静默退化到另一个对象。reflog 日期 selector、`@{-N}`、`@{upstream}`/`@{push}` 与相对 `./`/`../` tree path 仍不支持，并会明确失败。Git 的 `--all`、`--exclude`、`--exclude-hidden` 选项尚未支持，会被当作无法解析的修订拒绝（退出码 129），由 #947 跟踪。
+共享的严格对象 spec 解析器支持：`@` 作为 `HEAD`、完整 tag ref、`^N`/`~N`、`^{commit|tree|blob|tag|object}` 与递归 `^{}` peel、数字 reflog selector（`main@{1}`、`HEAD@{0}`，以及表示当前分支的 `@{1}`）、上游选择器（`@{upstream}` 与 `<branch>@{upstream}`）和 `<tree-ish>:<path>`。解析必须消费完整输入，非法后缀不会静默退化到另一个对象。reflog 日期 selector、`@{-N}`、`@{push}` 与相对 `./`/`../` tree path 仍不支持，并会明确失败。使用 `--verify` 或 `--short` 时，完整长度对象 ID 不检查对象是否已写入对象库（与 Git 一致）；如需证明对象存在，请使用 `<id>^{object}`。Git 的 `--all`、`--exclude`、`--exclude-hidden` 选项尚未支持，会被当作无法解析的修订拒绝（退出码 129），由 #947 跟踪。
 
 rev-parse git-path queries resolve objects, hooks and index paths to the files Libra actually uses.
 
@@ -50,9 +50,9 @@ libra rev-parse --show-ref-storage-format
 
 | 标志 | 说明 |
 |------|-------------|
-| `--verify` | 断言 `<SPEC>` 恰好解析为一个实际存在的对象；成功时打印对象 ID，失败（含没有修订参数时）退出 128（全局 `--quiet` / `-q` 下静默退出 1）。 |
+| `--verify` | 断言 `<SPEC>` 恰好指向一个对象；成功时打印对象 ID，失败（含没有修订参数时）退出 128（全局 `--quiet` / `-q` 下静默退出 1）。完整长度对象 ID 不检查对象是否存在（如需验证存在请用 `<id>^{object}`）。 |
 | `--show-object-format[=<mode>]` | 打印仓库的对象格式（`sha1`、`sha256`，或 Libra 的 `blake3`）。`storage`（默认）、`input`、`output` 均报告 `core.objectformat`；`compat` 输出一个空行（Libra 没有兼容哈希）；其它取值以 `LBR-CLI-002` 拒绝。与 SPEC 互斥。 |
-| `--short[=<n>]` | 打印无歧义的缩写对象 ID：从 `<n>`（默认 7，最小 4）开始逐位加长，直到没有**其它**对象共享该前缀；没有修订参数时以 128 失败。当前哈希长度的全长对象 ID，即使对象不在库中也接受（Git 同样会缩写）；`--verify --short` 保持该行为，而 `--verify` 不带 `--short` 仍要求对象存在。 |
+| `--short[=<n>]` | 打印无歧义的缩写对象 ID：从 `<n>`（默认 7，最小 4）开始逐位加长，直到没有其它对象共享该前缀；不在对象库中的完整长度对象 ID 缩写为不短于请求长度且没有任何现存对象共享的最短前缀。没有修订参数时以 128 失败。若缩写期间无法读取对象库，命令会直接失败而不是打印缩写。 |
 | `--sq` | 对解析出的对象名做单引号 shell 引用，便于安全地交给 shell 消费。仅影响解析出的修订输出，不影响 `--show-toplevel` 等查询模式。 |
 | `--abbrev-ref` | 打印符号分支名，而不是提交哈希。 |
 | `--symbolic-full-name` | 将 spec 解析为完整 ref 名（`refs/heads/<分支>`、`refs/tags/<标签>`、`refs/remotes/<远程>/<分支>`，分离 HEAD 时为 `HEAD`）。有效但非 ref 的对象不输出（退出码 0）；不可解析名以退出码 128 失败。 |

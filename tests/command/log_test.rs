@@ -10051,3 +10051,253 @@ fn show_diff_filter_selects_files() {
         "AC4 code"
     );
 }
+
+// ---------------------------------------------------------------------------
+// I979-01 (#979): `--pretty=format:` separator vs `tformat:` terminator
+// ---------------------------------------------------------------------------
+
+fn setup_i979_log_repo(subjects: &[&str]) -> tempfile::TempDir {
+    use super::{
+        assert_cli_success, configure_identity_via_cli, init_repo_via_cli, run_libra_command,
+    };
+
+    let repo = tempfile::tempdir().expect("tempdir");
+    init_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+    for (idx, subject) in subjects.iter().enumerate() {
+        let name = if idx == 0 {
+            "f".to_string()
+        } else {
+            format!("f{idx}")
+        };
+        std::fs::write(repo.path().join(&name), format!("line{idx}\n")).expect("write file");
+        assert_cli_success(&run_libra_command(&["add", &name], repo.path()), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", subject, "--no-verify"], repo.path()),
+            "commit",
+        );
+    }
+    repo
+}
+
+#[test]
+fn format_multi_commit_separator_is_one_newline() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let out = run_libra_command(&["log", "--pretty=format:%s"], repo.path());
+    assert_cli_success(&out, "log --pretty=format:%s");
+    assert_eq!(out.stdout, b"two\none");
+}
+
+#[test]
+fn tformat_multi_commit_terminates_each() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let out = run_libra_command(&["log", "--pretty=tformat:%s"], repo.path());
+    assert_cli_success(&out, "log --pretty=tformat:%s");
+    assert_eq!(out.stdout, b"two\none\n");
+}
+
+#[test]
+fn medium_output_unchanged_by_terminator_work() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(&["log", "--color=never", "--pretty=medium"], repo.path());
+    assert_cli_success(&out, "log --pretty=medium");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("commit "), "{text}");
+    assert!(text.contains("\nAuthor: "), "{text}");
+    assert!(text.contains("\nDate:   "), "{text}");
+    assert!(text.ends_with("\n\n    only subject\n"), "{text}");
+}
+
+#[test]
+fn format_alias_matches_pretty_format() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let via_format = run_libra_command(&["log", "--format=format:%s"], repo.path());
+    let via_pretty = run_libra_command(&["log", "--pretty=format:%s"], repo.path());
+    assert_cli_success(&via_format, "log --format=format:%s");
+    assert_cli_success(&via_pretty, "log --pretty=format:%s");
+    assert_eq!(via_format.stdout, via_pretty.stdout);
+}
+
+#[test]
+fn format_name_only_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &[
+            "log",
+            "-1",
+            "--color=never",
+            "--pretty=format:%s",
+            "--name-only",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --pretty=format:%s --name-only");
+    assert_eq!(out.stdout, b"only subject\n\nf\n");
+}
+
+#[test]
+fn tformat_name_only_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &[
+            "log",
+            "-1",
+            "--color=never",
+            "--pretty=tformat:%s",
+            "--name-only",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --pretty=tformat:%s --name-only");
+    assert_eq!(out.stdout, b"only subject\n\nf\n");
+}
+
+#[test]
+fn format_stat_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &["log", "-1", "--color=never", "--pretty=format:%s", "--stat"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --pretty=format:%s --stat");
+    assert_eq!(
+        out.stdout,
+        b"only subject\n f | 1 +\n 1 file changed, 1 insertion(+)\n"
+    );
+}
+
+#[test]
+fn tformat_stat_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &[
+            "log",
+            "-1",
+            "--color=never",
+            "--pretty=tformat:%s",
+            "--stat",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --pretty=tformat:%s --stat");
+    assert_eq!(
+        out.stdout,
+        b"only subject\n f | 1 +\n 1 file changed, 1 insertion(+)\n"
+    );
+}
+
+#[test]
+fn format_null_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(&["log", "-1", "--pretty=format:%s", "--null"], repo.path());
+    assert_cli_success(&out, "log --pretty=format:%s --null");
+    assert_eq!(out.stdout, b"only subject\0");
+}
+
+#[test]
+fn tformat_null_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(&["log", "-1", "--pretty=tformat:%s", "--null"], repo.path());
+    assert_cli_success(&out, "log --pretty=tformat:%s --null");
+    assert_eq!(out.stdout, b"only subject\n\0");
+}
+
+#[test]
+fn format_notes_does_not_append_block() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    assert_cli_success(
+        &run_libra_command(
+            &["notes", "add", "-m", "attached note", "HEAD"],
+            repo.path(),
+        ),
+        "notes add",
+    );
+    let out = run_libra_command(&["log", "-1", "--pretty=format:%s", "--notes"], repo.path());
+    assert_cli_success(&out, "log --pretty=format:%s --notes");
+    assert_eq!(out.stdout, b"only subject");
+}
+
+#[test]
+fn format_graph_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &["log", "--color=never", "--graph", "--pretty=format:%s"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --graph --pretty=format:%s");
+    assert_eq!(out.stdout, b"* only subject\n");
+}
+
+#[test]
+fn tformat_graph_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &["log", "--color=never", "--graph", "--pretty=tformat:%s"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --graph --pretty=tformat:%s");
+    assert_eq!(out.stdout, b"* only subject\n");
+}
+
+#[test]
+fn format_multi_commit_last_has_no_newline() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let out = run_libra_command(&["log", "--pretty=format:%s"], repo.path());
+    assert_cli_success(&out, "log --pretty=format:%s");
+    assert_ne!(
+        out.stdout.last().copied(),
+        Some(b'\n'),
+        "AC31: last record must not end with newline"
+    );
+    assert_eq!(out.stdout, b"two\none");
+}
+
+#[test]
+fn format_alias_has_no_trailing_newline() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let out = run_libra_command(&["log", "--format=format:%s"], repo.path());
+    assert_cli_success(&out, "log --format=format:%s");
+    assert_ne!(out.stdout.last().copied(), Some(b'\n'));
+    assert_eq!(out.stdout, b"two\none");
+}
+
+#[test]
+fn pretty_format_has_no_trailing_newline() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let out = run_libra_command(&["log", "--pretty=format:%s"], repo.path());
+    assert_cli_success(&out, "log --pretty=format:%s");
+    assert_ne!(out.stdout.last().copied(), Some(b'\n'));
+    assert_eq!(out.stdout, b"two\none");
+}

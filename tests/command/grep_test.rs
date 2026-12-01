@@ -4320,3 +4320,495 @@ fn gp05_index_loaded_once() {
         "grep-attr-stats: index-loads=1\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #535 GP-04: `-p`/`--show-function` function header lines (40 gates)
+// ---------------------------------------------------------------------------
+
+fn gp04_setup_custom_funcname(repo: &Path) {
+    fs::write(repo.join(".gitattributes"), "hello.c diff=custom\n").expect("write .gitattributes");
+    assert_cli_success(
+        &run_libra_command(&["config", "diff.custom.funcname", "^#"], repo),
+        "config diff.custom.funcname",
+    );
+}
+
+fn gp04_setup_custom_xfuncname(repo: &Path) {
+    fs::write(repo.join(".gitattributes"), "hello.ps1 diff=custom\n")
+        .expect("write .gitattributes");
+    assert_cli_success(
+        &run_libra_command(&["config", "diff.custom.xfuncname", "^function .*$"], repo),
+        "config diff.custom.xfuncname",
+    );
+}
+
+fn gp04_setup_negated_last(repo: &Path) {
+    fs::write(repo.join(".gitattributes"), "hello.c diff=custom\n").expect("write .gitattributes");
+    assert_cli_success(
+        &run_libra_command(&["config", "diff.custom.xfuncname", "!foo"], repo),
+        "config diff.custom.xfuncname !foo",
+    );
+}
+
+fn gp04_setup_bad_funcname(repo: &Path) {
+    fs::write(repo.join(".gitattributes"), "hello.c diff=custom\n").expect("write .gitattributes");
+    assert_cli_success(
+        &run_libra_command(&["config", "diff.custom.xfuncname", "^("], repo),
+        "config diff.custom.xfuncname ^(",
+    );
+}
+
+#[test]
+fn gp04_show_function() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-p", "return", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_show_function");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello.c=int main(int argc, const char **argv)\nhello.c:\treturn 0;\n"
+    );
+}
+
+#[test]
+fn gp04_before_context() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-p", "-B5", "return", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_before_context");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "hello.c-#include <stdio.h>\n",
+            "hello.c-\n",
+            "hello.c=int main(int argc, const char **argv)\n",
+            "hello.c-{\n",
+            "hello.c-\tprintf(\"Hello world.\\n\");\n",
+            "hello.c:\treturn 0;\n",
+        )
+    );
+}
+
+#[test]
+fn gp04_context_and() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "-p", "-C3", "-e", "int", "--and", "-e", "Hello", "hello.c",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp04_context_and");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "hello.c-\n",
+            "hello.c=int main(int argc, const char **argv)\n",
+            "hello.c-{\n",
+            "hello.c:\tprintf(\"Hello world.\\n\");\n",
+            "hello.c-\treturn 0;\n",
+            "hello.c-\t/* char ?? */\n",
+            "hello.c-}\n",
+        )
+    );
+}
+
+#[test]
+fn gp04_header_is_match() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-p", "int", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_header_is_match");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "hello.c:int main(int argc, const char **argv)\n",
+            "hello.c:\tprintf(\"Hello world.\\n\");\n",
+        )
+    );
+}
+
+#[test]
+fn gp04_line_number() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-n", "-p", "return", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_line_number");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello.c=3=int main(int argc, const char **argv)\nhello.c:6:\treturn 0;\n"
+    );
+}
+
+#[test]
+fn gp04_between_matches() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &["grep", "-p", "-e", "Hello", "-e", "dummy", "hello.ps1"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp04_between_matches");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "hello.ps1:function dummy() {}\n",
+            "hello.ps1=function hello() {\n",
+            "hello.ps1:  echo \"Hello world.\"\n",
+            "hello.ps1:  echo \"Hello again.\"\n",
+            "hello.ps1:function dummy() {}\n",
+        )
+    );
+}
+
+#[test]
+fn gp04_max_count_1() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--max-count",
+            "1",
+            "--show-function",
+            "Hello",
+            "hello.ps1",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp04_max_count_1");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello.ps1=function hello() {\nhello.ps1:  echo \"Hello world.\"\n"
+    );
+}
+
+#[test]
+fn gp04_max_count_2() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--max-count",
+            "2",
+            "--show-function",
+            "Hello",
+            "hello.ps1",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp04_max_count_2");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "hello.ps1=function hello() {\n",
+            "hello.ps1:  echo \"Hello world.\"\n",
+            "hello.ps1:  echo \"Hello again.\"\n",
+        )
+    );
+}
+
+#[test]
+fn gp04_only_matching() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-o", "-p", "return", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_only_matching");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello.c:return\n");
+}
+
+#[test]
+fn gp04_header_match_fragments() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "-o", "-p", "-e", "int", "-e", "int main", "--", "hello.c",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp04_header_match_fragments");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello.c:int main\nhello.c:int\nhello.c:int\n"
+    );
+}
+
+#[test]
+fn gp04_commit_rev_driver() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp04_setup_custom_funcname(&repo);
+    let out = run_libra_command(&["grep", "-p", "return", "HEAD", "--", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_commit_rev_driver");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "HEAD:hello.c=#include <stdio.h>\nHEAD:hello.c:\treturn 0;\n"
+    );
+}
+
+#[test]
+fn gp04_tree_object_default_rule() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp04_setup_custom_funcname(&repo);
+    let out = run_libra_command(
+        &["grep", "-p", "return", "HEAD^{tree}", "--", "hello.c"],
+        &repo,
+    );
+    assert_cli_success(&out, "gp04_tree_object_default_rule");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "HEAD^{tree}:hello.c=int main(int argc, const char **argv)\nHEAD^{tree}:hello.c:\treturn 0;\n"
+    );
+}
+
+#[test]
+fn gp04_blob_rev_driver() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp04_setup_custom_funcname(&repo);
+    let out = run_libra_command(&["grep", "-p", "return", "HEAD:hello.c"], &repo);
+    assert_cli_success(&out, "gp04_blob_rev_driver");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "HEAD:hello.c=#include <stdio.h>\nHEAD:hello.c:\treturn 0;\n"
+    );
+}
+
+#[test]
+fn gp04_only_matching_header_fragments() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "-o", "-p", "-e", "int", "--and", "-e", "Hello", "--", "hello.c",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp04_only_matching_header_fragments");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello.c=int\nhello.c=int\nhello.c:int\nhello.c:Hello\n"
+    );
+}
+
+#[test]
+fn gp04_only_matching_line_number() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "-o", "-n", "-p", "-e", "int", "--and", "-e", "Hello", "--", "hello.c",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp04_only_matching_line_number");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello.c=3=int\nhello.c=3=int\nhello.c:5:int\nhello.c:5:Hello\n"
+    );
+}
+
+#[test]
+fn gp04_only_matching_column() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(
+        &[
+            "grep", "-o", "--column", "-p", "-e", "int", "--and", "-e", "Hello", "--", "hello.c",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "gp04_only_matching_column");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello.c=1=int\nhello.c=10=int\nhello.c:4:int\nhello.c:10:Hello\n"
+    );
+}
+
+#[test]
+fn gp04_count() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-c", "-p", "return", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_count");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello.c:1\n");
+}
+
+#[test]
+fn gp04_rev_prefix() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-p", "return", "HEAD", "--", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_rev_prefix");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "HEAD:hello.c=int main(int argc, const char **argv)\nHEAD:hello.c:\treturn 0;\n"
+    );
+}
+
+#[test]
+fn gp04_funcname_config() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp04_setup_custom_funcname(&repo);
+    let out = run_libra_command(&["grep", "-p", "return", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_funcname_config");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello.c=#include <stdio.h>\nhello.c:\treturn 0;\n"
+    );
+}
+
+#[test]
+fn gp04_xfuncname_config() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    gp04_setup_custom_xfuncname(&repo);
+    let out = run_libra_command(&["grep", "-p", "echo", "hello.ps1"], &repo);
+    assert_cli_success(&out, "gp04_xfuncname_config");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "hello.ps1=function hello() {\n",
+            "hello.ps1:  echo \"Hello world.\"\n",
+            "hello.ps1:  echo \"Hello again.\"\n",
+        )
+    );
+}
+
+#[test]
+fn gp04_default_rule_comments() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "-p", "-e", "#", "hello.ps1"], &repo);
+    assert_cli_success(&out, "gp04_default_rule_comments");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "hello.ps1:# No-op.\n",
+            "hello.ps1=function dummy() {}\n",
+            "hello.ps1:# Say hello.\n",
+            "hello.ps1=function hello() {\n",
+            "hello.ps1:} # hello\n",
+            "hello.ps1:# Still a no-op.\n",
+        )
+    );
+}
+
+#[test]
+fn gp04_no_index() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["grep", "--no-index", "-p", "return", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_no_index");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello.c=int main(int argc, const char **argv)\nhello.c:\treturn 0;\n"
+    );
+}
+
+#[test]
+fn gp04_json_function_entry() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["--json", "grep", "-p", "return", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_json_function_entry");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"]["matches"][0],
+        serde_json::json!({
+            "path": "hello.c",
+            "line_number": 3,
+            "line": "int main(int argc, const char **argv)",
+            "is_function": true
+        })
+    );
+}
+
+#[test]
+fn gp04_json_total_excludes_function() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    let out = run_libra_command(&["--json", "grep", "-p", "return", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_json_total_excludes_function");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["total_matches"], serde_json::json!(1));
+}
+
+#[test]
+fn gp04_exclusion_then_positive() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    fs::write(repo.join(".gitattributes"), "hello.c diff=custom\n").expect("write .gitattributes");
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "diff.custom.xfuncname", "!^int\n^[a-z#]"],
+            &repo,
+        ),
+        "config multiline xfuncname",
+    );
+    let out = run_libra_command(&["grep", "-p", "return", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_exclusion_then_positive");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello.c=#include <stdio.h>\nhello.c:\treturn 0;\n"
+    );
+}
+
+#[test]
+fn gp04_cached_index_attr() {
+    let root = tempdir().unwrap();
+    let repo = grep_fx(root.path());
+    fs::write(repo.join(".gitattributes"), "hello.c diff=custom\n").expect("write .gitattributes");
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes"], &repo),
+        "add .gitattributes",
+    );
+    fs::remove_file(repo.join(".gitattributes")).expect("remove worktree .gitattributes");
+    assert_cli_success(
+        &run_libra_command(&["config", "diff.custom.funcname", "^#"], &repo),
+        "config diff.custom.funcname",
+    );
+    let out = run_libra_command(&["grep", "--cached", "-p", "return", "hello.c"], &repo);
+    assert_cli_success(&out, "gp04_cached_index_attr");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello.c=#include <stdio.h>\nhello.c:\treturn 0;\n"
+    );
+}
+
+grep_refusal_gates!(
+    U gp04_negated_last__msg,
+    gp04_negated_last__code,
+    gp04_negated_last__exit,
+    gp04_negated_last__stdout,
+    gp04_negated_last__json,
+    gp04_negated_last__machine_lines,
+    gp04_negated_last__machine_json;
+    code = "LBR-CLI-002",
+    category = "cli",
+    msg = "Last expression must not be negated: !foo",
+    argv = &["grep", "-p", "return", "hello.c"],
+    env = &[],
+    setup = gp04_setup_negated_last
+);
+
+grep_refusal_gates!(
+    U gp04_bad_funcname__msg,
+    gp04_bad_funcname__code,
+    gp04_bad_funcname__exit,
+    gp04_bad_funcname__stdout,
+    gp04_bad_funcname__json,
+    gp04_bad_funcname__machine_lines,
+    gp04_bad_funcname__machine_json;
+    code = "LBR-CLI-002",
+    category = "cli",
+    msg = "Invalid regexp to look for hunk header: ^(",
+    argv = &["grep", "-p", "return", "hello.c"],
+    env = &[],
+    setup = gp04_setup_bad_funcname
+);

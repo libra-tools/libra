@@ -556,6 +556,7 @@ const FSCK_AFTER_HELP: &str = "EXAMPLES:
     libra fsck --root                   Print root commit ids in the report
     libra fsck --tags                   Print tag ids in the report
     libra fsck --connectivity-only      Skip blob content checks; verify graph only
+    libra fsck --no-progress            Suppress object-directory and pack progress lines
     libra fsck --strict                 Apply stricter commit/tree format checks
     libra fsck --heal                   Re-fetch missing/corrupt objects from the durable tier
     libra fsck <object-id>              Verify a single object by id";
@@ -774,7 +775,7 @@ fn fsck_failed(result: &FsckResult) -> bool {
 }
 
 pub async fn execute(args: FsckArgs) {
-    let exit_code = match run_fsck(&args).await {
+    let exit_code = match run_fsck(&args, crate::utils::output::ProgressPreference::Auto).await {
         Ok(fsck_result) => {
             // Exit with failure code only for serious issues (not dangling/unreachable).
             if fsck_failed(&fsck_result) { 1 } else { 0 }
@@ -789,7 +790,10 @@ pub async fn execute(args: FsckArgs) {
     }
 }
 
-async fn run_fsck(args: &FsckArgs) -> CliResult<FsckResult> {
+async fn run_fsck(
+    args: &FsckArgs,
+    progress_preference: crate::utils::output::ProgressPreference,
+) -> CliResult<FsckResult> {
     // ADR-MX-06: publish the `--strict` state so `report` can escalate warnings.
     STRICT.store(args.strict, Ordering::Relaxed);
     clear_messages();
@@ -936,7 +940,7 @@ async fn run_fsck(args: &FsckArgs) -> CliResult<FsckResult> {
     let mut result = if let Some(ref object_id) = args.object {
         check_single_object(object_id, &storage, args.strict).await?
     } else {
-        check_all_objects(args, &storage).await?
+        check_all_objects(args, &storage, progress_preference).await?
     };
     result.heal = heal_report;
     // lore.md 2.3: a dangling alternate is an integrity error (fails fsck).
@@ -1122,7 +1126,7 @@ pub async fn execute_safe(args: FsckArgs, output: &OutputConfig) -> CliResult<()
     if json_mode {
         SUPPRESS_STDOUT.store(true, Ordering::Relaxed);
     }
-    let fsck_result = run_fsck(&args).await;
+    let fsck_result = run_fsck(&args, output.progress_preference).await;
     if json_mode {
         SUPPRESS_STDOUT.store(false, Ordering::Relaxed);
     }
@@ -1273,7 +1277,11 @@ async fn check_single_object(
     })
 }
 
-async fn check_all_objects(args: &FsckArgs, storage: &ClientStorage) -> CliResult<FsckResult> {
+async fn check_all_objects(
+    args: &FsckArgs,
+    storage: &ClientStorage,
+    progress_preference: crate::utils::output::ProgressPreference,
+) -> CliResult<FsckResult> {
     let mut result = FsckResult {
         objects_checked: 0,
         objects_ok: 0,
@@ -1303,7 +1311,7 @@ async fn check_all_objects(args: &FsckArgs, storage: &ClientStorage) -> CliResul
         .map_err(|e| CliError::fatal(format!("failed to list objects: {}", e)))?;
 
     // Stage 1: Check all 256 object directories
-    check_directories(storage, &all_hashes, args.verbose)?;
+    check_directories(storage, &all_hashes, args.verbose, progress_preference)?;
 
     // Sort hashes lexicographically for stage 2
     let mut sorted_hashes: Vec<String> = all_hashes.iter().map(|h| h.to_string()).collect();
@@ -1574,6 +1582,7 @@ fn check_directories(
     storage: &ClientStorage,
     all_hashes: &[ObjectHash],
     verbose: bool,
+    progress_preference: crate::utils::output::ProgressPreference,
 ) -> CliResult<()> {
     // Count objects per prefix directory
     let mut prefix_counts = vec![0usize; 256];
@@ -1602,19 +1611,22 @@ fn check_directories(
         }
     }
 
+    let suppress_progress = stdout_suppressed()
+        || progress_preference == crate::utils::output::ProgressPreference::None;
+
     // Print directory progress
     if verbose {
         // --verbose: match git fsck output
         if !stdout_suppressed() {
             println!("Checking object directory");
         }
-    } else if !stdout_suppressed() {
+    } else if !suppress_progress {
         // default: show progress
         println!("Checking object directories: 100% (256/256), done.");
     }
 
     // Print pack objects if any
-    if pack_count > 0 && !stdout_suppressed() {
+    if pack_count > 0 && !suppress_progress {
         println!(
             "Checking objects: 100% ({}/{}), done.",
             pack_count, pack_count

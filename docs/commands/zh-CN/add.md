@@ -21,6 +21,8 @@ libra add -N [PATHSPEC...]
 
 该命令相对于当前工作目录解析 pathspec，验证它们位于仓库根内，并遵守 Git/Libra ignore 来源。由 LFS 跟踪的文件会自动作为指针文件暂存。`-A` 标志会暂存整个工作树中的所有更改（新增、修改、删除），而 `-u` 只更新已跟踪文件，不添加新文件。
 
+空仓库（无 `HEAD` 提交且索引为空）中，解析后指向仓库根的普通正向 pathspec（如 `libra add -A .`、`libra add -A -- .`、`libra add --all .`、`libra add .`、`libra add :/` 以及直接子目录下的 `libra add ..`）作为成功的无操作静默退出 `0`，且不创建或改写 `.libra/index`。非根或混合未匹配 pathspec（如 `libra add nonexistent`、`libra add . nonexistent` 或子目录下的 `libra add .`）、长 magic 写法（`:(top).`、`:(literal).`、`:(glob).`、`:(icase).`）、裸 `:` 以及非普通模式（`-N`、`-u`、`--refresh`、`--renormalize`、`--sparse`、`--ignore-missing`）保持既有失败或诊断语义。
+
 符号链接会按 Git 兼容的 symlink blob 暂存：索引 mode 为 `120000`，blob 内容为链接目标字节。暂存时不会跟随链接，因此指向工作树外部的 symlink 也只会被记录为链接本身，而不会读取目标文件内容。
 
 ### 行尾转换

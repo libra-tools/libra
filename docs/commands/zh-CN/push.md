@@ -554,3 +554,9 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 ## Issue #477 notes
 
 早期关于本地 upstream（`remote=.`）的拒绝策略已由 issues/480 HP-16 取代；本地 upstream 现已作为匿名本地目标直接推送。
+
+## `ext::` 传输策略
+
+ext:: transport follows the configured policy
+
+默认情况下，`ext::` 远程 spec 会在 SSH spec 解析之前且不启动任何子进程时被拒绝。`push` 对被拒绝的 `ext::` 远程返回 `LBR-CLI-002` 与退出码 `129`（消息含 `transport 'ext' not allowed`），这是相对 Git `fatal` 退出码 `128` 的显式兼容差异。

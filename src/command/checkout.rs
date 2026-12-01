@@ -624,6 +624,14 @@ async fn run_checkout(
         None
     };
 
+    let is_existing_local_branch = match args.branch.as_deref() {
+        Some(target_branch) => Branch::find_branch_result(target_branch, None)
+            .await
+            .map_err(|error| map_checkout_branch_store_error("resolve checkout target", error))?
+            .is_some(),
+        None => false,
+    };
+
     let clean_status = if args.force {
         // `-f` discards local modifications to tracked files — `restore_to_commit`
         // overwrites them below. We deliberately do NOT skip the whole gate:
@@ -633,6 +641,24 @@ async fn run_checkout(
         match target_commit {
             Some(target_commit) => switch::ensure_no_untracked_overwrite(target_commit),
             None => Ok(()),
+        }
+    } else if previous_commit.is_none() && !args.detach && is_existing_local_branch {
+        // ADR-I676-01: on an unborn orphan branch returning to an existing attached
+        // local branch, reject any untracked overwrite first (`LBR-CONFLICT-002`),
+        // then skip the shared dirty check only when the index and tracked
+        // worktree already match the target commit identically.
+        match target_commit {
+            Some(target_commit) => match switch::ensure_no_untracked_overwrite(target_commit) {
+                Err(err) => Err(err),
+                Ok(()) => match unborn_index_and_worktree_match_commit(target_commit) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        switch::ensure_clean_status_for_commit(target_commit, output).await
+                    }
+                    Err(err) => Err(err),
+                },
+            },
+            None => switch::ensure_clean_status(output).await,
         }
     } else {
         match target_commit {
@@ -659,10 +685,7 @@ async fn run_checkout(
 
     match args.branch {
         Some(target_branch) => {
-            let is_branch = Branch::find_branch_result(&target_branch, None)
-                .await
-                .map_err(|error| map_checkout_branch_store_error("resolve checkout target", error))?
-                .is_some();
+            let is_branch = is_existing_local_branch;
             match target_commit {
                 // `--detach` forces the detach path even for a branch name.
                 Some(commit_id) if !is_branch || args.detach => {
@@ -690,6 +713,44 @@ async fn run_checkout(
         }
         None => show_current_branch(previous_branch, previous_commit).await,
     }
+}
+
+/// Returns `true` when the repository's index and tracked working tree already
+/// match `target_commit` identically (no staged diff vs `target_commit`, no
+/// unmerged or intent-to-add index entries, and no tracked worktree changes or
+/// deletions).
+///
+/// Used exclusively by `checkout` when returning from an unborn orphan branch
+/// to an existing attached local branch (issues/676, ADR-I676-01).
+fn unborn_index_and_worktree_match_commit(
+    target_commit: ObjectHash,
+) -> Result<bool, switch::SwitchError> {
+    let index_path = crate::utils::path::try_index()
+        .map_err(|err| switch::SwitchError::StatusCheck(err.to_string()))?;
+    let index = git_internal::internal::index::Index::load(&index_path)
+        .map_err(|err| switch::SwitchError::StatusCheck(err.to_string()))?;
+    if !index.tracked_entries(1).is_empty()
+        || !index.tracked_entries(2).is_empty()
+        || !index.tracked_entries(3).is_empty()
+        || index
+            .tracked_entries(0)
+            .iter()
+            .any(|entry| entry.flags.intent_to_add)
+    {
+        return Ok(false);
+    }
+
+    let target_tree = crate::command::status::load_head_tree_snapshot(&target_commit)
+        .map_err(|err| switch::SwitchError::StatusCheck(err.to_string()))?;
+    if !crate::command::status::changes_to_be_committed_with_head(&index, Some(&target_tree))
+        .is_empty()
+    {
+        return Ok(false);
+    }
+
+    let unstaged = crate::command::status::changes_to_be_staged()
+        .map_err(|err| switch::SwitchError::StatusCheck(err.to_string()))?;
+    Ok(unstaged.deleted.is_empty() && unstaged.modified.is_empty())
 }
 
 /// Git's `checkout <token>` disambiguation (issues/522): a token that resolves

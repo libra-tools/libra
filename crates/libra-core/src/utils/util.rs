@@ -2263,9 +2263,9 @@ fn validate_referenced_object(
 
 /// Require that a resolved object id exists in the current repository.
 ///
-/// This is the additional contract used by `rev-parse --verify`/`--short`:
-/// plain rev parsing may echo a syntactically complete object id, while these
-/// modes must prove that the object is readable.
+/// Used by callers that must prove a syntactically complete object id is
+/// present and readable in the object database (for example, `tag` target
+/// resolution).
 pub fn require_object_exists_typed(
     object_id: ObjectHash,
     display_name: &str,
@@ -2931,6 +2931,154 @@ fn parse_decimal_prefix(
     Ok((parsed, digit_len))
 }
 
+/// Configured upstream target for a local branch (`branch.<name>.remote` +
+/// `branch.<name>.merge`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamRef {
+    /// Local upstream branch (`branch.<name>.remote = .`), carrying the short
+    /// branch name without the `refs/heads/` prefix.
+    Local(String),
+    /// Remote-tracking upstream branch (`refs/remotes/<remote>/<branch>`).
+    Remote { remote: String, branch: String },
+}
+
+async fn resolve_branch_upstream_ref(branch_name: &str) -> Result<UpstreamRef, CommitBaseError> {
+    let remote_key = format!("branch.{branch_name}.remote");
+    let merge_key = format!("branch.{branch_name}.merge");
+    let remote = ConfigKv::get(&remote_key)
+        .await
+        .map_err(|error| {
+            CommitBaseError::ReadFailure(format!(
+                "failed to read config '{remote_key}' while resolving upstream for '{branch_name}': {error}"
+            ))
+        })?
+        .map(|entry| entry.value)
+        .filter(|value| !value.is_empty());
+    let merge = ConfigKv::get(&merge_key)
+        .await
+        .map_err(|error| {
+            CommitBaseError::ReadFailure(format!(
+                "failed to read config '{merge_key}' while resolving upstream for '{branch_name}': {error}"
+            ))
+        })?
+        .map(|entry| entry.value)
+        .filter(|value| !value.is_empty());
+
+    let (Some(remote), Some(merge)) = (remote, merge) else {
+        return Err(CommitBaseError::InvalidReference(format!(
+            "no upstream configured for branch '{branch_name}'"
+        )));
+    };
+    let merge_short = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
+    if merge_short.is_empty() {
+        return Err(CommitBaseError::InvalidReference(format!(
+            "no upstream configured for branch '{branch_name}'"
+        )));
+    }
+    if remote == "." {
+        Ok(UpstreamRef::Local(merge_short.to_string()))
+    } else {
+        Ok(UpstreamRef::Remote {
+            remote,
+            branch: merge_short.to_string(),
+        })
+    }
+}
+
+async fn resolve_current_head_branch_name(display_name: &str) -> Result<String, CommitBaseError> {
+    match Head::current_result().await {
+        Ok(Head::Branch(name)) => Ok(name),
+        Ok(Head::Detached(_)) => Err(CommitBaseError::InvalidReference(
+            "HEAD does not point to a branch".to_string(),
+        )),
+        Err(error) => Err(CommitBaseError::from_branch_store_error(
+            format!("failed to read HEAD while resolving '{display_name}'"),
+            error,
+        )),
+    }
+}
+
+/// Resolve an `@{upstream}` or `<branch>@{upstream}` expression to its
+/// configured [`UpstreamRef`] for branch-name interpretation (e.g.
+/// `libra branch -f @{upstream} <start-point>`).
+///
+/// Returns `Ok(None)` when `spec` does not use the `@{upstream}` suffix.
+pub async fn resolve_upstream_spec(spec: &str) -> Result<Option<UpstreamRef>, CommitBaseError> {
+    let Some(prefix) = spec.strip_suffix("@{upstream}") else {
+        return Ok(None);
+    };
+    let branch_name = if prefix.is_empty() || prefix == "HEAD" || prefix == "@" {
+        resolve_current_head_branch_name(spec).await?
+    } else {
+        let candidate = prefix.strip_prefix("refs/heads/").unwrap_or(prefix);
+        match Branch::find_branch_result(candidate, None).await {
+            Ok(Some(_)) => candidate.to_string(),
+            Ok(None) => return Err(invalid_reference(spec)),
+            Err(error) => {
+                return Err(CommitBaseError::from_branch_store_error(
+                    format!("failed to look up branch '{candidate}' for '{spec}'"),
+                    error,
+                ));
+            }
+        }
+    };
+    resolve_branch_upstream_ref(&branch_name).await.map(Some)
+}
+
+async fn resolve_upstream_atom_typed(
+    branch_name: &str,
+    display_name: &str,
+) -> Result<ResolvedAtom, CommitBaseError> {
+    let upstream = resolve_branch_upstream_ref(branch_name).await?;
+    let storage = objects_storage()?;
+    match upstream {
+        UpstreamRef::Local(target_branch) => {
+            let commit = resolve_branch_commit_typed(&target_branch, None, display_name)
+                .await?
+                .ok_or_else(|| {
+                    CommitBaseError::InvalidReference(format!(
+                        "upstream branch 'refs/heads/{target_branch}' not found"
+                    ))
+                })?;
+            let object_id = validate_referenced_object(
+                &storage,
+                commit,
+                display_name,
+                Some(ObjectType::Commit),
+            )?;
+            Ok(ResolvedAtom {
+                object_id,
+                reflog_ref: Some(format!("refs/heads/{target_branch}")),
+            })
+        }
+        UpstreamRef::Remote {
+            remote,
+            branch: target_branch,
+        } => {
+            let full_ref = format!("refs/remotes/{remote}/{target_branch}");
+            let mut commit =
+                resolve_branch_commit_typed(&full_ref, Some(&remote), display_name).await?;
+            if commit.is_none() {
+                commit = resolve_branch_commit_typed(&target_branch, Some(&remote), display_name)
+                    .await?;
+            }
+            let commit = commit.ok_or_else(|| {
+                CommitBaseError::InvalidReference(format!("upstream branch '{full_ref}' not found"))
+            })?;
+            let object_id = validate_referenced_object(
+                &storage,
+                commit,
+                display_name,
+                Some(ObjectType::Commit),
+            )?;
+            Ok(ResolvedAtom {
+                object_id,
+                reflog_ref: Some(full_ref),
+            })
+        }
+    }
+}
+
 async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, CommitBaseError> {
     if spec.is_empty() {
         return Err(invalid_reference(spec));
@@ -2948,6 +3096,26 @@ async fn resolve_revision_expression_typed(spec: &str) -> Result<ObjectHash, Com
         if let Some(selector) = rest.strip_prefix("@{") {
             let close = selector.find('}').ok_or_else(|| invalid_reference(spec))?;
             let index_text = &selector[..close];
+            if index_text == "upstream" {
+                let branch_name = if atom.is_none() && atom_text.is_empty() {
+                    resolve_current_head_branch_name(spec).await?
+                } else {
+                    match atom
+                        .as_ref()
+                        .and_then(|resolved| resolved.reflog_ref.as_deref())
+                    {
+                        Some("HEAD") => resolve_current_head_branch_name(spec).await?,
+                        Some(ref_name) => ref_name
+                            .strip_prefix("refs/heads/")
+                            .map(str::to_string)
+                            .ok_or_else(|| invalid_reference(spec))?,
+                        None => return Err(invalid_reference(spec)),
+                    }
+                };
+                atom = Some(resolve_upstream_atom_typed(&branch_name, spec).await?);
+                rest = &selector[close + 1..];
+                continue;
+            }
             if index_text.is_empty() || !index_text.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(CommitBaseError::InvalidReference(format!(
                     "unsupported reflog selector in '{spec}'; use a non-negative numeric index"

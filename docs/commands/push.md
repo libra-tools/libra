@@ -799,3 +799,9 @@ existing command hints and structured error fields retain their behavior.
 ## Issue #477 notes
 
 The earlier refusal of local upstream (`branch.<name>.remote=.`) was superseded by issues/480 HP-16; local upstreams now push directly as anonymous local targets.
+
+## `ext::` Transport Policy
+
+ext:: transport follows the configured policy
+
+By default, `ext::` remote specs are denied before SSH spec parsing and before any child process is spawned. `push` rejects denied `ext::` remotes with `LBR-CLI-002` and exit code `129` (message includes `transport 'ext' not allowed`), which is an intentional compatibility difference from Git's `fatal` exit code `128`.

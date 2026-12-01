@@ -33,7 +33,9 @@ use crate::{
     internal::{
         branch::Branch,
         head::Head,
-        log::formatter::{CommitFormatter, FormatContext, format_timestamp_with},
+        log::formatter::{
+            CommitFormatter, FormatContext, FormatType, Terminator, format_timestamp_with,
+        },
         tag,
     },
     utils::{
@@ -1327,7 +1329,8 @@ fn display_commit_info(
     {
         // `--pretty=<fmt>` renders the commit header through the shared log
         // formatter (oneline / format:<tmpl> / tformat:<tmpl> / custom template).
-        let formatter = CommitFormatter::new(parse_pretty_format(pretty.clone()))
+        let format_type = parse_pretty_format(pretty.clone());
+        let formatter = CommitFormatter::new(format_type.clone())
             .with_date_mode(args.date.clone().unwrap_or_default())
             .with_color_enabled(color_enabled);
         let ctx = FormatContext {
@@ -1340,13 +1343,22 @@ fn display_commit_info(
             notes,
         };
         output.push_str(&formatter.format(commit, &ctx));
-        // SA-06: `format:` has Git's separator semantics — it only ends with a
-        // newline when a patch/stat block follows; with `--no-patch` (or quiet
-        // header-only mode) the format output is the whole payload, so no extra
-        // blank line is appended. `tformat:` and the implicit templates keep
-        // their terminating newline.
-        let is_format = pretty.as_str().starts_with("format:");
-        if !(is_format && (args.no_patch || suppress_patch)) {
+        // ADR-I979-02 / SA-06: `Terminator::None` (`format:`) and
+        // `FormatType::Separator` use separator semantics — they only end with
+        // a newline when a patch/stat block follows; with `--no-patch` (or
+        // quiet header-only mode) the formatted output is the whole payload, so
+        // no extra newline is appended. `Terminator::Newline` (`tformat:` and
+        // bare templates) and presets keep their terminating newline.
+        let append_newline = match &format_type {
+            FormatType::Silent => false,
+            FormatType::Separator
+            | FormatType::Custom {
+                terminator: Terminator::None,
+                ..
+            } => !(args.no_patch || suppress_patch),
+            _ => true,
+        };
+        if append_newline {
             output.push('\n');
         }
         return;

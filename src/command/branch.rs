@@ -314,6 +314,22 @@ fn parse_track_mode(raw: &str) -> Result<BranchTrackMode, String> {
     }
 }
 
+/// Sentinel stored by clap when `-m`/`-M` is given without inline values
+/// (e.g. `branch -m -f old new`), distinguished from any real OS argument.
+const RENAME_FLAG_SENTINEL: &str = "\0";
+
+/// Sentinel stored by clap when bare `--abbrev` is passed without `=<n>`.
+const BARE_ABBREV_SENTINEL: &str = "\0";
+
+/// Resolved human `-v`/`-vv` object ID display width for `libra branch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchVerboseAbbrev {
+    /// Truncate object IDs to `width` hex characters (clamped to OID length).
+    Width(usize),
+    /// Show the full object ID (`--no-abbrev`, `--abbrev=0`, `core.abbrev=no`).
+    Full,
+}
+
 #[derive(Parser, Debug, Default)]
 #[command(after_help = BRANCH_AFTER_HELP)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -342,7 +358,6 @@ pub struct BranchArgs {
         "unset_upstream",
         "edit_description",
         "show_current",
-        "rename",
         "copy",
         "copy_force",
     ])]
@@ -356,9 +371,9 @@ pub struct BranchArgs {
     #[clap(requires = "commit_hash", value_name = "PATTERN")]
     pub list_patterns: Vec<String>,
 
-    /// Reset `<new_branch>` to `<start-point>` even when it already exists
-    /// (Git's `-f` / `--force`). Without it an existing name is refused.
-    #[clap(short = 'f', long = "force", requires = "new_branch")]
+    /// Reset `<new_branch>` to `<start-point>` even when it already exists, or
+    /// combine with `-m`/`--move` to force-rename (Git's `-f` / `--force`).
+    #[clap(short = 'f', long = "force")]
     pub force: bool,
 
     /// Create the branch's reflog (Git's `--create-reflog`). Branch creation
@@ -398,6 +413,7 @@ pub struct BranchArgs {
             "edit_description",
             "show_current",
             "rename",
+            "rename_force",
             "copy",
             "copy_force"
         ]
@@ -438,9 +454,27 @@ pub struct BranchArgs {
     #[clap(long, group = "action")]
     pub show_current: bool,
 
-    /// Rename a branch. With one argument, renames the current branch. With two arguments, renames OLD_BRANCH to NEW_BRANCH.
-    #[clap(short = 'm', long = "move", group = "action", value_names = ["OLD_BRANCH", "NEW_BRANCH"], num_args = 1..=2)]
+    /// Rename a branch. With one argument, renames the current branch. With two arguments, renames OLD_BRANCH to NEW_BRANCH. Combine with `-f`/`--force` (or use `-M`) to overwrite a non-locked destination.
+    #[clap(
+        short = 'm',
+        long = "move",
+        group = "action",
+        value_names = ["OLD_BRANCH", "NEW_BRANCH"],
+        num_args = 0..=2,
+        default_missing_value = RENAME_FLAG_SENTINEL
+    )]
     pub rename: Vec<String>,
+
+    /// Like `-m`, but overwrite an existing non-locked destination branch (or rename onto missing `main`).
+    #[clap(
+        short = 'M',
+        long = "move-force",
+        group = "action",
+        value_names = ["OLD_BRANCH", "NEW_BRANCH"],
+        num_args = 0..=2,
+        default_missing_value = RENAME_FLAG_SENTINEL
+    )]
+    pub rename_force: Vec<String>,
 
     /// Copy a branch (and its upstream config) to a new name, keeping the
     /// original. With one argument, copies the current branch. Fails if the
@@ -518,6 +552,23 @@ pub struct BranchArgs {
     /// `[<upstream>: ahead N, behind M]` for branches with a configured upstream.
     #[clap(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
     pub verbose: u8,
+
+    /// Abbreviate object IDs in `-v`/`-vv` human output to `<n>` hex characters
+    /// (default 7; `0` shows full object IDs). Overrides `core.abbrev`.
+    #[clap(
+        long = "abbrev",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = BARE_ABBREV_SENTINEL,
+        value_name = "n",
+        overrides_with = "no_abbrev"
+    )]
+    pub abbrev: Option<String>,
+
+    /// Show full object IDs in `-v`/`-vv` human output (equivalent to
+    /// `--abbrev=0`). Overrides `core.abbrev` and any earlier `--abbrev`.
+    #[clap(long = "no-abbrev", overrides_with = "abbrev")]
+    pub no_abbrev: bool,
 }
 
 impl BranchArgs {
@@ -532,6 +583,35 @@ impl BranchArgs {
             || self.sort.is_some()
             || self.no_sort
             || self.format.is_some()
+    }
+
+    /// True when `-m`/`--move` or `-M`/`--move-force` was requested.
+    fn is_rename_mode(&self) -> bool {
+        !self.rename.is_empty() || !self.rename_force.is_empty()
+    }
+
+    /// True when rename should force-overwrite (`-M`/`--move-force` or `-m -f`).
+    fn is_force_rename(&self) -> bool {
+        !self.rename_force.is_empty() || self.force
+    }
+
+    /// Collect the `[<old>] <new>` arguments for `-m`/`-M`, merging inline flag
+    /// values with trailing positionals (as in `branch -m -f old new`).
+    fn collected_rename_args(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in self.rename.iter().chain(self.rename_force.iter()) {
+            if raw != RENAME_FLAG_SENTINEL {
+                out.push(raw.clone());
+            }
+        }
+        if let Some(first) = &self.new_branch {
+            out.push(first.clone());
+        }
+        if let Some(second) = &self.commit_hash {
+            out.push(second.clone());
+        }
+        out.extend(self.list_patterns.iter().cloned());
+        out
     }
 
     /// Positional arguments interpreted as wildcard patterns in list mode.
@@ -844,7 +924,15 @@ async fn execute_reset_safe(args: BranchResetArgs, output: &OutputConfig) -> Cli
         new_commit,
         target: args.target,
     };
-    render_branch_output(&reset_output, output, None, 0, None).await?;
+    render_branch_output(
+        &reset_output,
+        output,
+        None,
+        0,
+        None,
+        BranchVerboseAbbrev::Width(crate::utils::text::SHORT_HASH_LEN),
+    )
+    .await?;
     if reset_output.mutated_repo_state() {
         dispatch_current_repo_vcs_event_to_history(VCS_EVENT_POST_BRANCH).await;
     }
@@ -1067,6 +1155,7 @@ pub async fn execute_safe(args: BranchArgs, output: &OutputConfig) -> CliResult<
     if !args.implies_list_mode()
         && !args.remotes
         && !args.all
+        && !args.is_rename_mode()
         && let Some(verb @ ("diff" | "reset")) = args.new_branch.as_deref()
     {
         return Err(CliError::command_usage(format!(
@@ -1077,6 +1166,19 @@ pub async fn execute_safe(args: BranchArgs, output: &OutputConfig) -> CliResult<
         .with_hint(format!(
             "to create a branch literally named `{verb}`: `libra switch -c {verb}`"
         )));
+    }
+    if args.force
+        && args.new_branch.is_none()
+        && !args.is_rename_mode()
+        && args.copy.is_empty()
+        && args.copy_force.is_empty()
+        && args.delete.is_none()
+        && args.delete_safe.is_none()
+    {
+        return Err(CliError::command_usage(
+            "option '--force' requires a branch name or action ('-m', '-c', '-d')",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
     if (args.remotes || args.all) && !args.implies_list_mode() && args.new_branch.is_some() {
         return Err(CliError::fatal(
@@ -1097,13 +1199,29 @@ pub async fn execute_safe(args: BranchArgs, output: &OutputConfig) -> CliResult<
             .with_exit_code(128));
         }
     }
+    // Validate explicit CLI `--abbrev` up front so bad CLI values fail closed
+    // before any repository mutation or stdout output (I677-01 / ADR-I677-02).
+    let cli_abbrev = parse_cli_branch_abbrev(&args).map_err(CliError::from)?;
     let result = run_branch(&args).await.map_err(CliError::from)?;
+    let verbose_abbrev = if matches!(result, BranchOutput::List { .. })
+        && args.verbose >= 1
+        && args.format.is_none()
+    {
+        resolve_branch_verbose_abbrev(cli_abbrev)
+            .await
+            .map_err(CliError::from)?
+    } else {
+        cli_abbrev.unwrap_or(BranchVerboseAbbrev::Width(
+            crate::utils::text::SHORT_HASH_LEN,
+        ))
+    };
     render_branch_output(
         &result,
         output,
         args.column.as_deref(),
         args.verbose,
         args.format.as_deref(),
+        verbose_abbrev,
     )
     .await?;
     if result.mutated_repo_state() {
@@ -1165,6 +1283,21 @@ enum BranchError {
 
     #[error("cannot force-copy onto the currently checked-out branch '{0}'")]
     CopyOntoCurrentBranch(String),
+
+    #[error("cannot force-rename onto the currently checked-out branch '{0}'")]
+    RenameOntoCurrentBranch(String),
+
+    #[error("branch name required")]
+    RenameMissingName,
+
+    #[error("option 'abbrev' expects a non-negative integer, got '{0}'")]
+    InvalidAbbrevValue(String),
+
+    #[error("bad config value '{value}' for 'core.abbrev'")]
+    InvalidAbbrevConfig { value: String },
+
+    #[error("failed to read config 'core.abbrev': {detail}")]
+    AbbrevConfigRead { detail: String },
 
     #[error("not a valid object name: '{0}'")]
     InvalidCommit(String),
@@ -1330,6 +1463,26 @@ impl From<BranchError> for CliError {
             ))
             .with_stable_code(StableErrorCode::RepoStateInvalid)
             .with_hint("switch to a different branch first, or copy to a new name"),
+            BranchError::RenameOntoCurrentBranch(name) => CliError::fatal(format!(
+                "cannot force-rename onto the currently checked-out branch '{name}'"
+            ))
+            .with_stable_code(StableErrorCode::RepoStateInvalid)
+            .with_hint("switch to a different branch first, or rename to a different name"),
+            BranchError::RenameMissingName => CliError::fatal("branch name required")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+            BranchError::InvalidAbbrevValue(raw) => CliError::command_usage(format!(
+                "option 'abbrev' expects a non-negative integer, got '{raw}'"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments),
+            BranchError::InvalidAbbrevConfig { value } => {
+                CliError::command_usage(format!("bad config value '{value}' for 'core.abbrev'"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+            }
+            BranchError::AbbrevConfigRead { detail } => {
+                CliError::fatal(format!("failed to read config 'core.abbrev': {detail}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            }
             BranchError::InvalidCommit(target) => {
                 CliError::fatal(format!("not a valid object name: '{target}'"))
                     .with_stable_code(StableErrorCode::CliInvalidTarget)
@@ -1817,6 +1970,9 @@ pub(crate) fn branch_mode_structural(args: &BranchArgs) -> BranchMode {
             idempotent: false,
         };
     }
+    if args.is_rename_mode() {
+        return BranchMode::Rename;
+    }
     if args.implies_list_mode() || args.remotes || args.all {
         return BranchMode::List;
     }
@@ -1837,9 +1993,6 @@ pub(crate) fn branch_mode_structural(args: &BranchArgs) -> BranchMode {
     }
     if args.edit_description.is_some() {
         return BranchMode::EditDescription;
-    }
-    if !args.rename.is_empty() {
-        return BranchMode::Rename;
     }
     if !args.copy.is_empty() {
         return BranchMode::Copy;
@@ -2547,10 +2700,42 @@ async fn plan_create_tracking(
     }
 }
 
+/// Interpret `@{upstream}` / `<branch>@{upstream}` as a local branch name for
+/// branch-management commands (e.g. `libra branch -f @{upstream} <start-point>`).
+///
+/// Matches Git's `interpret_branch_name` for `@{upstream}` (BR-06 / #684):
+/// - Local upstream (`branch.<name>.remote = .`) resolves to the short local
+///   branch name.
+/// - Remote-tracking upstream (`refs/remotes/<r>/<b>`) is NOT a local branch
+///   name and fails closed with [`BranchError::InvalidName`] without updating
+///   any reference (`t3204#4`).
+/// - Plain branch names pass through untouched.
+async fn interpret_local_branch_name(raw: &str) -> Result<String, BranchError> {
+    match crate::utils::util::resolve_upstream_spec(raw).await {
+        Ok(Some(crate::utils::util::UpstreamRef::Local(local_name))) => Ok(local_name),
+        Ok(Some(crate::utils::util::UpstreamRef::Remote { .. })) => {
+            Err(BranchError::InvalidName(raw.to_string()))
+        }
+        Ok(None) => Ok(raw.to_string()),
+        Err(crate::utils::util::CommitBaseError::ReadFailure(detail)) => {
+            Err(BranchError::DelegatedCli(
+                CliError::fatal(detail).with_stable_code(StableErrorCode::IoReadFailed),
+            ))
+        }
+        Err(crate::utils::util::CommitBaseError::CorruptReference(detail)) => {
+            Err(BranchError::DelegatedCli(
+                CliError::fatal(detail).with_stable_code(StableErrorCode::RepoCorrupt),
+            ))
+        }
+        Err(_) => Err(BranchError::InvalidName(raw.to_string())),
+    }
+}
+
 async fn create_branch_with_optional_track(
     new_branch: String,
     args: &BranchArgs,
 ) -> Result<BranchOutput, BranchError> {
+    let new_branch = interpret_local_branch_name(&new_branch).await?;
     let track_mode = if args.no_track { None } else { args.track };
     let start_label = start_point_label(args.commit_hash.as_deref()).await;
     let planned = match track_mode {
@@ -2670,15 +2855,24 @@ async fn delete_branch_impl(branch_name: String, force: bool) -> Result<BranchOu
 /// Functional scope:
 /// - One argument: rename the current branch (errors on detached HEAD).
 /// - Two arguments: rename the named source branch.
+/// - When `force == true` (`-M`/`--move-force` or `-m -f`), overwrites an
+///   existing non-locked destination branch, or renames a non-locked source
+///   onto a missing `main` (ADR-BM-02 / #675). Existing `main` and AI-managed
+///   branches remain protected as both source and destination.
 /// - When the rename touches the checked-out branch, HEAD is updated to
 ///   point at the new name before deleting the old row.
 ///
 /// Boundary conditions:
-/// - Returns [`BranchError::RenameTooManyArgs`] for argv with >2 names.
+/// - Returns [`BranchError::RenameMissingName`] for 0 names, and
+///   [`BranchError::RenameTooManyArgs`] for >2 names.
 /// - Returns [`BranchError::AlreadyExists`] if the destination already
-///   exists; the rename is non-destructive.
-async fn rename_branch_impl(args: &[String]) -> Result<BranchOutput, BranchError> {
+///   exists and `force == false`.
+/// - Refuses atomically before any write if either source or an overwritten
+///   destination is checked out in another worktree (or if an overwritten
+///   destination is currently checked out in this worktree).
+async fn rename_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, BranchError> {
     let (old_name, new_name) = match args.len() {
+        0 => return Err(BranchError::RenameMissingName),
         1 => match Head::current().await {
             Head::Branch(name) => (name, args[0].clone()),
             Head::Detached(_) => return Err(detached_head_branch_error()),
@@ -2690,11 +2884,25 @@ async fn rename_branch_impl(args: &[String]) -> Result<BranchOutput, BranchError
     if !is_valid_git_branch_name(&new_name) {
         return Err(BranchError::InvalidName(new_name));
     }
-    if branch::is_locked_branch(&new_name) {
-        return Err(BranchError::Locked(new_name));
-    }
+    // Source lock check: neither `main` nor any AI-managed branch can be renamed.
     if branch::is_locked_branch(&old_name) {
         return Err(BranchError::Locked(old_name));
+    }
+    // AI-managed branches are never valid rename destinations, even with `-M`.
+    if branch::is_ai_managed_branch(&new_name) {
+        return Err(BranchError::Locked(new_name));
+    }
+
+    let destination_exists = Branch::find_branch_result(&new_name, None)
+        .await
+        .map_err(map_branch_store_error)?
+        .is_some();
+
+    // ADR-BM-02: `-M` may rename a non-locked branch onto a MISSING `main`,
+    // but must never overwrite an EXISTING `main`; plain `-m` keeps refusing
+    // locked destinations unconditionally.
+    if branch::is_locked_branch(&new_name) && (!force || destination_exists) {
+        return Err(BranchError::Locked(new_name));
     }
 
     let old_branch = require_existing_local_branch(&old_name).await?;
@@ -2704,12 +2912,25 @@ async fn rename_branch_impl(args: &[String]) -> Result<BranchOutput, BranchError
     if let Some(other) = checked_out_elsewhere_or_refuse(&old_name).await? {
         return Err(BranchError::CheckedOutElsewhere("rename", old_name, other));
     }
-    if Branch::find_branch_result(&new_name, None)
-        .await
-        .map_err(map_branch_store_error)?
-        .is_some()
-    {
-        return Err(BranchError::AlreadyExists(new_name));
+
+    if destination_exists {
+        if !force {
+            return Err(BranchError::AlreadyExists(new_name));
+        }
+        if old_name != new_name {
+            if let Some(other) = checked_out_elsewhere_or_refuse(&new_name).await? {
+                return Err(BranchError::CheckedOutElsewhere("rename", new_name, other));
+            }
+            if let Head::Branch(current) = Head::current().await
+                && current == new_name
+            {
+                return Err(BranchError::RenameOntoCurrentBranch(new_name));
+            }
+        }
+    }
+
+    if old_name == new_name {
+        return Ok(BranchOutput::Rename { old_name, new_name });
     }
 
     let commit_hash = old_branch.commit.to_string();
@@ -2728,8 +2949,8 @@ async fn rename_branch_impl(args: &[String]) -> Result<BranchOutput, BranchError
 
     // Move branch metadata (lore.md §1.5) BEFORE deleting the old ref — the
     // delete's metadata cascade would otherwise wipe the rows being moved.
-    // The destination has no rows (rename onto an existing branch is refused
-    // above), so the defensive dest-clear inside rename_target is a no-op.
+    // Under `-M` overwriting an existing destination, `rename_target_*` clears
+    // any stale destination metadata before moving source rows.
     {
         match crate::storage::runtime::detect_current_repo_backend()
             .map_err(|e| branch_config_write_error("branch metadata", anyhow::anyhow!(e)))?
@@ -3225,7 +3446,10 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
             let set = edit_description_impl(&branch).await?;
             Ok(BranchOutput::EditDescription { branch, set })
         }
-        BranchMode::Rename => rename_branch_impl(&args.rename).await,
+        BranchMode::Rename => {
+            let rename_args = args.collected_rename_args();
+            rename_branch_impl(&rename_args, args.is_force_rename()).await
+        }
         BranchMode::Copy => copy_branch_impl(&args.copy, false).await,
         BranchMode::CopyForce => copy_branch_impl(&args.copy_force, true).await,
         BranchMode::List => collect_branch_output(args).await,
@@ -3275,13 +3499,106 @@ fn format_branch_columns(entries: &[String], width: usize) -> String {
     out
 }
 
-/// Build the `-v`/`-vv` suffix for a branch's tip commit. The short sha is
-/// always shown (Git lists it regardless); the subject is best-effort and
-/// omitted if the commit object cannot be loaded. At verbosity >= 2 (`-vv`) the
-/// upstream-tracking segment (`[<upstream>: ahead N, behind M]`) is inserted
-/// between the sha and the subject for branches with a configured upstream.
-async fn branch_verbose_suffix(branch_name: &str, commit_hash: &str, verbose: u8) -> String {
-    let short = short_display_hash(commit_hash);
+/// Parse explicit CLI `--abbrev` / `--no-abbrev` flags (I677-01 / ADR-I677-02).
+///
+/// Returns `Ok(None)` when neither CLI flag was provided so the caller can
+/// fall back to `core.abbrev` and then the default 7-character width.
+fn parse_cli_branch_abbrev(args: &BranchArgs) -> Result<Option<BranchVerboseAbbrev>, BranchError> {
+    if args.no_abbrev {
+        return Ok(Some(BranchVerboseAbbrev::Full));
+    }
+    let Some(raw) = args.abbrev.as_deref() else {
+        return Ok(None);
+    };
+    if raw == BARE_ABBREV_SENTINEL {
+        return Ok(Some(BranchVerboseAbbrev::Width(
+            crate::utils::text::SHORT_HASH_LEN,
+        )));
+    }
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BranchError::InvalidAbbrevValue(raw.to_string()));
+    }
+    let parsed = raw
+        .parse::<usize>()
+        .map_err(|_| BranchError::InvalidAbbrevValue(raw.to_string()))?;
+    if parsed == 0 {
+        Ok(Some(BranchVerboseAbbrev::Full))
+    } else {
+        Ok(Some(BranchVerboseAbbrev::Width(parsed)))
+    }
+}
+
+/// Resolve the effective human `-v`/`-vv` OID display width: explicit CLI
+/// `--abbrev`/`--no-abbrev` wins over `core.abbrev` (strict cascade), which in
+/// turn defaults to `SHORT_HASH_LEN` (7). Invalid or unreadable config values
+/// fail closed before any stdout is emitted.
+async fn resolve_branch_verbose_abbrev(
+    cli_abbrev: Option<BranchVerboseAbbrev>,
+) -> Result<BranchVerboseAbbrev, BranchError> {
+    if let Some(abbrev) = cli_abbrev {
+        return Ok(abbrev);
+    }
+    let configured = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "core.abbrev",
+    )
+    .await
+    .map_err(|error| BranchError::AbbrevConfigRead {
+        detail: format!("{error:#}"),
+    })?;
+    let Some(raw) = configured else {
+        return Ok(BranchVerboseAbbrev::Width(
+            crate::utils::text::SHORT_HASH_LEN,
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return Ok(BranchVerboseAbbrev::Full);
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(BranchVerboseAbbrev::Width(
+            crate::utils::text::SHORT_HASH_LEN,
+        ));
+    }
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let parsed = trimmed
+            .parse::<usize>()
+            .map_err(|_| BranchError::InvalidAbbrevConfig { value: raw.clone() })?;
+        if parsed == 0 {
+            return Ok(BranchVerboseAbbrev::Full);
+        }
+        return Ok(BranchVerboseAbbrev::Width(parsed));
+    }
+    Err(BranchError::InvalidAbbrevConfig { value: raw })
+}
+
+fn format_branch_oid(commit_hash: &str, abbrev: BranchVerboseAbbrev) -> &str {
+    match abbrev {
+        BranchVerboseAbbrev::Full => commit_hash,
+        BranchVerboseAbbrev::Width(width) => {
+            let len = width.min(commit_hash.len());
+            commit_hash.get(..len).unwrap_or(commit_hash)
+        }
+    }
+}
+
+/// Build the `-v`/`-vv` suffix for a branch's tip commit. The OID is formatted
+/// according to `abbrev` (default 7, overridden by `--abbrev`/`--no-abbrev`/
+/// `core.abbrev`); the subject is best-effort and omitted if the commit object
+/// cannot be loaded. At `-v` (`verbose == 1`), ahead/behind counts are shown
+/// as `[ahead N]` / `[behind M]` / `[ahead N, behind M]` when non-zero; at
+/// `-vv` (`verbose >= 2`), the upstream-tracking segment
+/// `[<upstream>: ahead N, behind M]` is always included for tracked branches.
+async fn branch_verbose_suffix(
+    branch_name: &str,
+    commit_hash: &str,
+    verbose: u8,
+    abbrev: BranchVerboseAbbrev,
+) -> String {
+    let short = format_branch_oid(commit_hash, abbrev);
     let subject = crate::internal::object_format::parse_repo_oid(commit_hash)
         .ok()
         .and_then(|hash| load_object::<Commit>(&hash).ok())
@@ -3295,7 +3612,9 @@ async fn branch_verbose_suffix(branch_name: &str, commit_hash: &str, verbose: u8
         })
         .unwrap_or_default();
     let upstream = if verbose >= 2 {
-        branch_upstream_segment(branch_name, commit_hash).await
+        branch_upstream_segment(branch_name, commit_hash, true).await
+    } else if verbose == 1 && !branch_name.is_empty() {
+        branch_upstream_segment(branch_name, commit_hash, false).await
     } else {
         None
     };
@@ -3311,12 +3630,17 @@ async fn branch_verbose_suffix(branch_name: &str, commit_hash: &str, verbose: u8
     format!(" {}", parts.join(" "))
 }
 
-/// Resolve the `[<upstream>: ahead N, behind M]` tracking segment for a local
-/// branch (`-vv`). Returns `None` when the branch has no configured upstream.
-/// When the remote-tracking ref cannot be resolved (e.g. never fetched), or the
-/// counts cannot be computed (a warning says why), the ahead/behind counts are
-/// omitted and only `[<upstream>]` is shown.
-async fn branch_upstream_segment(branch_name: &str, branch_commit: &str) -> Option<String> {
+/// Resolve the upstream-tracking segment for a local branch.
+/// - `include_upstream_name == true` (`-vv`): returns `[<upstream>: ahead N, behind M]`
+///   or `[<upstream>]` for any branch with a configured upstream.
+/// - `include_upstream_name == false` (`-v`): returns `[ahead N]` / `[behind M]` /
+///   `[ahead N, behind M]` only when the branch is ahead or behind its upstream
+///   (matching `git branch -v`).
+async fn branch_upstream_segment(
+    branch_name: &str,
+    branch_commit: &str,
+    include_upstream_name: bool,
+) -> Option<String> {
     let remote = ConfigKv::get(&format!("branch.{branch_name}.remote"))
         .await
         .ok()
@@ -3352,6 +3676,16 @@ async fn branch_upstream_segment(branch_name: &str, branch_commit: &str) -> Opti
         }
         _ => None,
     };
+    if !include_upstream_name {
+        return match counts {
+            Some((ahead, behind)) if ahead > 0 && behind > 0 => {
+                Some(format!("[ahead {ahead}, behind {behind}]"))
+            }
+            Some((ahead, _)) if ahead > 0 => Some(format!("[ahead {ahead}]")),
+            Some((_, behind)) if behind > 0 => Some(format!("[behind {behind}]")),
+            _ => None,
+        };
+    }
     let segment = match counts {
         Some((ahead, behind)) if ahead > 0 && behind > 0 => {
             format!("[{upstream_display}: ahead {ahead}, behind {behind}]")
@@ -3379,6 +3713,7 @@ async fn render_branch_output(
     column: Option<&str>,
     verbose: u8,
     format: Option<&str>,
+    verbose_abbrev: BranchVerboseAbbrev,
 ) -> CliResult<()> {
     if output.is_json() {
         return emit_json_data("branch", result, output);
@@ -3490,7 +3825,7 @@ async fn render_branch_output(
                     let name = format_list_name_column(label, name_width, verbose >= 1);
                     let suffix = if verbose >= 1 {
                         if let Some(oid) = detached_head.as_ref() {
-                            branch_verbose_suffix("", oid, verbose).await
+                            branch_verbose_suffix("", oid, verbose, verbose_abbrev).await
                         } else {
                             String::new()
                         }
@@ -3504,7 +3839,8 @@ async fn render_branch_output(
                     // Remote HEAD symlinks never carry `-v`/`-vv` tip metadata
                     // (matches `git branch -a -v`: `remotes/origin/HEAD -> …`).
                     let suffix = if verbose >= 1 && !is_remote_head_symlink(&branch) {
-                        branch_verbose_suffix(&branch.name, &branch.commit, verbose).await
+                        branch_verbose_suffix(&branch.name, &branch.commit, verbose, verbose_abbrev)
+                            .await
                     } else {
                         String::new()
                     };
@@ -3722,6 +4058,7 @@ pub async fn list_branches(
         format: None,
         column: None,
         verbose: 0,
+        ..Default::default()
     };
     let result = collect_branch_output(&args).await.map_err(CliError::from)?;
     render_branch_output(
@@ -3730,6 +4067,7 @@ pub async fn list_branches(
         args.column.as_deref(),
         args.verbose,
         args.format.as_deref(),
+        BranchVerboseAbbrev::Width(crate::utils::text::SHORT_HASH_LEN),
     )
     .await
 }
@@ -4166,11 +4504,12 @@ mod tests {
 
     use super::{
         Branch, BranchArgs, BranchError, BranchListEntry, BranchListMode, BranchMode,
-        ResolvedUpstream, branch_mode_structural, clean_branch_description, commit_contains,
-        format_branch_name, format_list_name_column, format_upstream_ref, is_remote_head_symlink,
-        list_name_column_width, load_remote_branches_with_conn, map_head_commit_store_error,
-        remote_head_symlink_plain_name, resolve_branch_mode, resolve_upstream_spec,
-        set_upstream_impl, set_upstream_is_idempotent, sort_entries_default_refname,
+        BranchVerboseAbbrev, ResolvedUpstream, branch_mode_structural, clean_branch_description,
+        commit_contains, format_branch_name, format_list_name_column, format_upstream_ref,
+        is_remote_head_symlink, list_name_column_width, load_remote_branches_with_conn,
+        map_head_commit_store_error, parse_cli_branch_abbrev, remote_head_symlink_plain_name,
+        resolve_branch_mode, resolve_upstream_spec, set_upstream_impl, set_upstream_is_idempotent,
+        sort_entries_default_refname,
     };
     use crate::utils::{
         error::{CliError, StableErrorCode},
@@ -4810,5 +5149,99 @@ mod tests {
             format!("{:<20}", "main")
         );
         assert_eq!(format_list_name_column("main", 20, false), "main");
+    }
+
+    #[test]
+    fn force_rename_flag_matrix_675() {
+        let cases: &[(&[&str], &[&str], bool)] = &[
+            (&["branch", "-M", "new"], &["new"], true),
+            (&["branch", "-M", "old", "new"], &["old", "new"], true),
+            (
+                &["branch", "--move-force", "old", "new"],
+                &["old", "new"],
+                true,
+            ),
+            (&["branch", "-m", "-f", "old", "new"], &["old", "new"], true),
+            (&["branch", "-f", "-m", "old", "new"], &["old", "new"], true),
+            (
+                &["branch", "--move", "--force", "old", "new"],
+                &["old", "new"],
+                true,
+            ),
+            (&["branch", "-m", "-f", "new"], &["new"], true),
+            (&["branch", "-m", "old", "new"], &["old", "new"], false),
+            (&["branch", "-m", "new"], &["new"], false),
+        ];
+
+        for (argv, expected_names, expected_force) in cases {
+            let parsed = BranchArgs::try_parse_from(*argv)
+                .unwrap_or_else(|err| panic!("failed to parse {argv:?}: {err}"));
+            assert_eq!(
+                branch_mode_structural(&parsed),
+                BranchMode::Rename,
+                "mode for {argv:?}"
+            );
+            assert_eq!(
+                parsed.is_force_rename(),
+                *expected_force,
+                "force for {argv:?}"
+            );
+            let collected = parsed.collected_rename_args();
+            let actual_refs: Vec<&str> = collected.iter().map(String::as_str).collect();
+            assert_eq!(
+                actual_refs.as_slice(),
+                *expected_names,
+                "names for {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_abbrev_cli_flag_matrix_677() {
+        let bare = BranchArgs::try_parse_from(["branch", "-v", "--list", "--abbrev", "t"])
+            .expect("parse bare --abbrev");
+        assert_eq!(branch_mode_structural(&bare), BranchMode::List);
+        assert_eq!(bare.new_branch.as_deref(), Some("t"));
+        assert_eq!(
+            parse_cli_branch_abbrev(&bare).expect("bare abbrev"),
+            Some(BranchVerboseAbbrev::Width(
+                crate::utils::text::SHORT_HASH_LEN
+            ))
+        );
+
+        let zero = BranchArgs::try_parse_from(["branch", "-v", "--list", "--abbrev=0", "t"])
+            .expect("parse --abbrev=0");
+        assert_eq!(
+            parse_cli_branch_abbrev(&zero).expect("--abbrev=0"),
+            Some(BranchVerboseAbbrev::Full)
+        );
+
+        let no_abbrev = BranchArgs::try_parse_from(["branch", "-v", "--list", "--no-abbrev", "t"])
+            .expect("parse --no-abbrev");
+        assert_eq!(
+            parse_cli_branch_abbrev(&no_abbrev).expect("--no-abbrev"),
+            Some(BranchVerboseAbbrev::Full)
+        );
+
+        let override_back = BranchArgs::try_parse_from([
+            "branch",
+            "-v",
+            "--list",
+            "--no-abbrev",
+            "--abbrev=36",
+            "t",
+        ])
+        .expect("parse override --no-abbrev --abbrev=36");
+        assert_eq!(
+            parse_cli_branch_abbrev(&override_back).expect("last wins"),
+            Some(BranchVerboseAbbrev::Width(36))
+        );
+
+        let bad = BranchArgs::try_parse_from(["branch", "-v", "--list", "--abbrev=zz", "t"])
+            .expect("parse --abbrev=zz");
+        assert!(matches!(
+            parse_cli_branch_abbrev(&bad),
+            Err(BranchError::InvalidAbbrevValue(_))
+        ));
     }
 }

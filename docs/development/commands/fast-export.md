@@ -24,6 +24,10 @@
 
 ## 实现历史
 
+- 2026-12-01（I1050-03 / #1050）：每个无父提交（根提交）的 `commit <ref>` 之前先输出 `reset <ref>`，与 Git `builtin/fast-export.c:794-795` 对齐，确保多根历史往返导入（Git 与 Libra）不会串错父提交。回归：`fast_export_issue1050_root_reset`、`fast_export_issue1050_multi_root_resets`、`fast_export_issue1050_multi_root_git_import`、`fast_export_issue1050_multi_root_round_trip`。
+
+A commit without parents is preceded by a reset line for its ref, as in Git.
+
 - 2026-06-30（GGT-13）：首版单 revision、blob/commit、整树 M。
 - 2026-07-14（P1-11）：multi-ref/range、annotated tag、notes、quoting、真实 Git 双向 round-trip、SHA-256 smoke 与 fail-closed note closure。
 

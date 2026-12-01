@@ -72,6 +72,7 @@ struct Pathspec {
     matcher: PathMatcher,
     exclude: bool,
     icase: bool,
+    has_long_magic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +95,7 @@ struct Magic {
     icase: bool,
     literal: bool,
     glob: bool,
+    has_long_magic: bool,
 }
 
 impl PathspecSet {
@@ -223,6 +225,31 @@ impl PathspecSet {
             .map(|spec| (spec.normalized.as_str(), spec.icase))
     }
 
+    /// Whether `raw` is a positive pathspec that normalizes to the repository
+    /// root without any `:(...)` long-form magic (ADR-EMPTY-01, issues/662).
+    ///
+    /// Accepts root-resolving plain specs such as `.` at the repository root,
+    /// `..` from a direct child directory, and the short top magic `:/`.
+    /// Rejects `:(top).`, `:(literal).`, `:(glob).`, `:(icase).`, `:(exclude).`,
+    /// exclude short magic, and any spec that resolves to a non-root path.
+    pub fn is_plain_repo_root_positive(&self, raw: &str) -> bool {
+        self.specs.iter().any(|spec| {
+            !spec.exclude && !spec.has_long_magic && spec.normalized.is_empty() && spec.raw == raw
+        })
+    }
+
+    /// Whether the pathspec set is empty or consists exclusively of plain
+    /// repository-root positive pathspecs (ADR-EMPTY-02, issues/662).
+    ///
+    /// Returns `false` for exclude-only sets such as `:(exclude).` so they keep
+    /// their existing `save_index` path rather than taking the empty-repo no-op
+    /// early return.
+    pub fn all_plain_repo_root_positive_or_empty(&self) -> bool {
+        self.specs
+            .iter()
+            .all(|spec| !spec.exclude && !spec.has_long_magic && spec.normalized.is_empty())
+    }
+
     /// Return plain positive prefix pathspecs that can be passed to older
     /// command engines as a pre-filter without changing behavior.
     pub fn plain_positive_prefixes(&self) -> Option<Vec<PathBuf>> {
@@ -322,6 +349,7 @@ impl Pathspec {
             matcher,
             exclude: magic.exclude,
             icase,
+            has_long_magic: magic.has_long_magic,
         })
     }
 
@@ -381,7 +409,10 @@ fn parse_magic(raw: &str) -> Result<(Magic, &str), PathspecError> {
         });
     };
 
-    let mut magic = Magic::default();
+    let mut magic = Magic {
+        has_long_magic: true,
+        ..Magic::default()
+    };
     let magic_words = &long[..close];
     if !magic_words.is_empty() {
         for word in magic_words.split(',') {

@@ -1732,3 +1732,133 @@ fn fsck_storage_read_error_is_not_missing() {
         "a pack read failure must not be reported as missing: {stderr}"
     );
 }
+
+fn create_packed_repo_for_issue1046() -> (tempfile::TempDir, String) {
+    let repo = create_committed_repo_via_cli();
+    let repo_path = repo.path();
+    let head_out = run_libra_command(&["rev-parse", "HEAD"], repo_path);
+    assert_cli_success(&head_out, "rev-parse HEAD");
+    let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let repack = run_libra_command(&["repack", "-a", "-d"], repo_path);
+    assert_cli_success(&repack, "repack -a -d");
+    (repo, head_oid)
+}
+
+#[test]
+fn fsck_issue1046_no_progress_hides_directory_line() {
+    let repo = create_committed_repo_via_cli();
+    let output = run_libra_command(&["fsck", "--no-progress"], repo.path());
+    assert_cli_success(&output, "fsck --no-progress");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("Checking object directories:"),
+        "fsck --no-progress must hide directory progress line, got: {stdout}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_progress_shows_directory_line() {
+    let repo = create_committed_repo_via_cli();
+    let output = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert_cli_success(&output, "fsck --progress");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Checking object directories: 100%"),
+        "fsck --progress must show directory progress line, got: {stdout}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_no_progress_hides_objects_line() {
+    let (repo, _) = create_packed_repo_for_issue1046();
+    let output = run_libra_command(&["fsck", "--no-progress"], repo.path());
+    assert_cli_success(&output, "fsck --no-progress on packed repo");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("Checking objects:"),
+        "fsck --no-progress must hide pack objects line, got: {stdout}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_separated_value_rejected() {
+    let repo = create_committed_repo_via_cli();
+    let output = run_libra_command(&["fsck", "--progress=text"], repo.path());
+    assert_eq!(
+        output.status.code(),
+        Some(129),
+        "fsck --progress=text must exit 129, got status={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn fsck_issue1046_progress_then_object_id() {
+    let repo = create_committed_repo_via_cli();
+    let head_out = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&head_out, "rev-parse HEAD");
+    let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let output = run_libra_command(&["fsck", "--progress", &head_oid], repo.path());
+    assert_cli_success(&output, "fsck --progress <HEAD>");
+}
+
+#[test]
+fn index_pack_duplicate_progress_rejected() {
+    let repo = create_committed_repo_via_cli();
+    let output = run_libra_command(
+        &["index-pack", "--progress", "--no-progress", "missing.pack"],
+        repo.path(),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(129),
+        "index-pack --progress --no-progress must exit 129, got status={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--progress"),
+        "stderr must mention duplicate --progress: {stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_global_none_hides_lines() {
+    let (repo, _) = create_packed_repo_for_issue1046();
+    let output = run_libra_command(&["--progress=none", "fsck"], repo.path());
+    assert_cli_success(&output, "libra --progress=none fsck");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("Checking object directories:"),
+        "root --progress=none must hide directory line: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Checking objects:"),
+        "root --progress=none must hide objects line: {stdout}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_last_flag_wins() {
+    let repo = create_committed_repo_via_cli();
+    let off = run_libra_command(&["fsck", "--progress", "--no-progress"], repo.path());
+    assert_cli_success(&off, "fsck --progress --no-progress");
+    let off_stdout = String::from_utf8_lossy(&off.stdout);
+    assert!(
+        !off_stdout.contains("Checking object directories:"),
+        "last flag --no-progress must hide directory line: {off_stdout}"
+    );
+
+    let on = run_libra_command(
+        &["--progress=none", "fsck", "--no-progress", "--progress"],
+        repo.path(),
+    );
+    assert_cli_success(&on, "libra --progress=none fsck --no-progress --progress");
+    let on_stdout = String::from_utf8_lossy(&on.stdout);
+    assert!(
+        on_stdout.contains("Checking object directories: 100%"),
+        "last flag --progress must override root --progress=none: {on_stdout}"
+    );
+}

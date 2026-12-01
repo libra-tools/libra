@@ -11868,3 +11868,155 @@ fn format_numbered_config_layers() {
         );
     }
 }
+
+#[test]
+fn signoff_git_committer_env_precedence() {
+    let extract_signoff = |stdout: &str| -> String {
+        stdout
+            .lines()
+            .find(|line| line.starts_with("Signed-off-by: "))
+            .unwrap_or_else(|| panic!("expected Signed-off-by line in stdout:\n{stdout}"))
+            .to_string()
+    };
+
+    // AC1: no user.* config, only GIT_COMMITTER_NAME and GIT_COMMITTER_EMAIL.
+    {
+        let repo = repo_with_commits(1);
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", "user.name"], repo.path()),
+            "AC1 unset user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", "user.email"], repo.path()),
+            "AC1 unset user.email",
+        );
+        let output = run_libra_command_with_env(
+            &["format-patch", "-s", "--stdout", "-1"],
+            repo.path(),
+            &[
+                ("GIT_COMMITTER_NAME", "C O Mitter"),
+                ("GIT_COMMITTER_EMAIL", "committer@example.com"),
+            ],
+        );
+        assert_cli_success(&output, "AC1 -s --stdout -1");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            extract_signoff(&stdout),
+            "Signed-off-by: C O Mitter <committer@example.com>",
+            "AC1: Signed-off-by must match GIT_COMMITTER_*"
+        );
+    }
+
+    // AC2: GIT_COMMITTER_NAME overrides user.name.
+    {
+        let repo = repo_with_commits(1);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Cfg Name"], repo.path()),
+            "AC2 set user.name",
+        );
+        let output = run_libra_command_with_env(
+            &["format-patch", "--signoff", "--stdout", "-1"],
+            repo.path(),
+            &[("GIT_COMMITTER_NAME", "Env Name")],
+        );
+        assert_cli_success(&output, "AC2 --signoff");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Signed-off-by: Env Name <"),
+            "AC2: expected Env Name in stdout:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("Cfg Name"),
+            "AC2: must not contain Cfg Name in stdout:\n{stdout}"
+        );
+    }
+
+    // AC3: GIT_COMMITTER_EMAIL overrides user.email.
+    {
+        let repo = repo_with_commits(1);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "cfg@example.com"], repo.path()),
+            "AC3 set user.email",
+        );
+        let output = run_libra_command_with_env(
+            &["format-patch", "--signoff", "--stdout", "-1"],
+            repo.path(),
+            &[("GIT_COMMITTER_EMAIL", "env@example.com")],
+        );
+        assert_cli_success(&output, "AC3 --signoff");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            extract_signoff(&stdout).ends_with("<env@example.com>"),
+            "AC3: expected <env@example.com> in stdout:\n{stdout}"
+        );
+    }
+
+    // AC4: EMAIL fallback when user.email and GIT_COMMITTER_EMAIL are unset and useConfigOnly is off.
+    {
+        let repo = repo_with_commits(1);
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", "user.email"], repo.path()),
+            "AC4 unset user.email",
+        );
+        let output = run_libra_command_with_env(
+            &["format-patch", "--signoff", "--stdout", "-1"],
+            repo.path(),
+            &[("EMAIL", "fallback@example.com")],
+        );
+        assert_cli_success(&output, "AC4 EMAIL fallback");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            extract_signoff(&stdout).ends_with("<fallback@example.com>"),
+            "AC4: expected <fallback@example.com> in stdout:\n{stdout}"
+        );
+    }
+
+    // AC5: empty GIT_COMMITTER_EMAIL emits <> without falling back to user.email.
+    {
+        let repo = repo_with_commits(1);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "cfg@example.com"], repo.path()),
+            "AC5 set user.email",
+        );
+        let output = run_libra_command_with_env(
+            &["format-patch", "--signoff", "--stdout", "-1"],
+            repo.path(),
+            &[("GIT_COMMITTER_EMAIL", "")],
+        );
+        assert_cli_success(&output, "AC5 empty GIT_COMMITTER_EMAIL");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let signoff = extract_signoff(&stdout);
+        assert!(
+            signoff.ends_with(" <>"),
+            "AC5: expected empty angle brackets, got: {signoff}"
+        );
+        assert!(
+            !signoff.contains("cfg@example.com"),
+            "AC5: must not fall back to user.email, got: {signoff}"
+        );
+    }
+
+    // AC6: user.useConfigOnly=true with no user.email still accepts GIT_COMMITTER_EMAIL.
+    {
+        let repo = repo_with_commits(1);
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", "user.email"], repo.path()),
+            "AC6 unset user.email",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.useConfigOnly", "true"], repo.path()),
+            "AC6 set user.useConfigOnly=true",
+        );
+        let output = run_libra_command_with_env(
+            &["format-patch", "-s", "--stdout", "-1"],
+            repo.path(),
+            &[("GIT_COMMITTER_EMAIL", "e@x")],
+        );
+        assert_cli_success(&output, "AC6 useConfigOnly with GIT_COMMITTER_EMAIL");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            extract_signoff(&stdout).ends_with("<e@x>"),
+            "AC6: expected <e@x> in stdout:\n{stdout}"
+        );
+    }
+}

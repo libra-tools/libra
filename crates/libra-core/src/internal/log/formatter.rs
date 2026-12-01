@@ -28,12 +28,24 @@ pub enum LogPreset {
     Raw,
 }
 
+/// Terminator policy for custom `--pretty` / `--format` templates (ADR-I979-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Terminator {
+    /// `format:<tmpl>`: separator semantics (no trailing newline per commit).
+    None,
+    /// `tformat:<tmpl>` and bare `<tmpl>`: terminate each commit with `\n`.
+    Newline,
+}
+
 /// Supported log output formats.
 #[derive(Clone)]
 pub enum FormatType {
     Full,
     Oneline,
-    Custom(String),
+    Custom {
+        template: String,
+        terminator: Terminator,
+    },
     Preset(LogPreset),
     /// `--format=` / `--format=tformat:` / `--pretty=`: no bytes per commit.
     Silent,
@@ -97,7 +109,7 @@ impl CommitFormatter {
         match &self.format {
             FormatType::Full => self.format_full(commit, ctx),
             FormatType::Oneline => self.format_oneline(commit, ctx),
-            FormatType::Custom(template) => self.format_custom(commit, ctx, template),
+            FormatType::Custom { template, .. } => self.format_custom(commit, ctx, template),
             FormatType::Preset(preset) => self.format_preset(commit, ctx, *preset),
             FormatType::Silent | FormatType::Separator => String::new(),
         }
@@ -870,11 +882,20 @@ pub fn parse_pretty_format(pretty: String) -> FormatType {
         "raw" => FormatType::Preset(LogPreset::Raw),
         _ => {
             if let Some(fmt) = pretty.strip_prefix("format:") {
-                FormatType::Custom(fmt.to_string())
+                FormatType::Custom {
+                    template: fmt.to_string(),
+                    terminator: Terminator::None,
+                }
             } else if let Some(fmt) = pretty.strip_prefix("tformat:") {
-                FormatType::Custom(fmt.to_string())
+                FormatType::Custom {
+                    template: fmt.to_string(),
+                    terminator: Terminator::Newline,
+                }
             } else {
-                FormatType::Custom(pretty)
+                FormatType::Custom {
+                    template: pretty,
+                    terminator: Terminator::Newline,
+                }
             }
         }
     }
@@ -904,7 +925,10 @@ mod tests {
     #[test]
     fn format_custom_short_hash() {
         let commit = build_commit("Test subject");
-        let formatter = CommitFormatter::new(FormatType::Custom("%h - %s".into()));
+        let formatter = CommitFormatter::new(FormatType::Custom {
+            template: "%h - %s".into(),
+            terminator: Terminator::Newline,
+        });
         let ctx = FormatContext {
             graph_prefix: "",
             decoration: "",
@@ -927,7 +951,10 @@ mod tests {
         let parent_b = ObjectHash::new_for_kind(git_internal::hash::get_hash_kind(), &[3; 20]);
         commit.parent_commit_ids = vec![parent_a, parent_b];
 
-        let formatter = CommitFormatter::new(FormatType::Custom("%P|%p".into()));
+        let formatter = CommitFormatter::new(FormatType::Custom {
+            template: "%P|%p".into(),
+            terminator: Terminator::Newline,
+        });
         let ctx = FormatContext {
             graph_prefix: "",
             decoration: "",
@@ -1010,9 +1037,10 @@ mod tests {
         commit.committer.email = "committer@test.com".into();
         commit.committer.timestamp = 1_700_000_000;
 
-        let formatter = CommitFormatter::new(FormatType::Custom(
-            "%H %h %s %f %an %ae %ad %cn %ce %cd %d".into(),
-        ));
+        let formatter = CommitFormatter::new(FormatType::Custom {
+            template: "%H %h %s %f %an %ae %ad %cn %ce %cd %d".into(),
+            terminator: Terminator::Newline,
+        });
         let ctx = FormatContext {
             graph_prefix: "* ",
             decoration: "tag: v1.0",
@@ -1061,6 +1089,44 @@ mod tests {
         assert_eq!(format_timestamp_with(ts, "bogus"), format_timestamp(ts));
         assert_eq!(format_timestamp_with(ts, ""), format_timestamp(ts));
     }
+
+    #[test]
+    fn body_placeholder_empty_without_body() {
+        let commit = build_commit("only subject");
+        let formatter = CommitFormatter::new(FormatType::Custom {
+            template: "%b".into(),
+            terminator: Terminator::None,
+        });
+        let ctx = FormatContext {
+            graph_prefix: "",
+            decoration: "",
+            decoration_wrapped: "",
+            commit_color: None,
+            abbrev_len: 7,
+            notes: "",
+            extra_hashes: "",
+        };
+        assert_eq!(formatter.format(&commit, &ctx), "");
+    }
+
+    #[test]
+    fn body_placeholder_ends_with_single_newline() {
+        let commit = build_commit("only subject\n\nbody line");
+        let formatter = CommitFormatter::new(FormatType::Custom {
+            template: "%b".into(),
+            terminator: Terminator::None,
+        });
+        let ctx = FormatContext {
+            graph_prefix: "",
+            decoration: "",
+            decoration_wrapped: "",
+            commit_color: None,
+            abbrev_len: 7,
+            notes: "",
+            extra_hashes: "",
+        };
+        assert_eq!(formatter.format(&commit, &ctx), "body line\n");
+    }
 }
 
 #[cfg(test)]
@@ -1087,8 +1153,11 @@ mod fixed_date_tests {
     }
 
     fn render(template: &str, date_mode: &str) -> String {
-        let formatter = CommitFormatter::new(FormatType::Custom(template.into()))
-            .with_date_mode(date_mode.to_string());
+        let formatter = CommitFormatter::new(FormatType::Custom {
+            template: template.into(),
+            terminator: Terminator::Newline,
+        })
+        .with_date_mode(date_mode.to_string());
         let ctx = FormatContext {
             graph_prefix: "",
             decoration: "",

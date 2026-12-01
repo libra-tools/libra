@@ -15,7 +15,10 @@ use std::path::Path;
 /// relative paths. Mirrors the `ls-remote` heuristic and Git's local-path
 /// transport (see `ADR-HP-05`).
 pub fn is_anonymous_repository_spec(spec: &str) -> bool {
-    if super::ssh_client::is_ssh_spec(spec) || url::Url::parse(spec).is_ok() {
+    if super::allow_policy::is_ext_spec(spec)
+        || super::ssh_client::is_ssh_spec(spec)
+        || url::Url::parse(spec).is_ok()
+    {
         return true;
     }
     // `.` and `..` name the current / parent repository directory directly.

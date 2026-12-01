@@ -5143,3 +5143,733 @@ async fn commit_amend_notes_rewrite() {
         "AC8",
     );
 }
+
+// ============================================================================
+// Issue #673 (I673-01): Naive local signature dates (`YYYY-MM-DD HH:MM[:SS]`)
+// ============================================================================
+
+fn init_date_test_repo() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().expect("tempdir");
+    assert_cli_success(&run_libra_command(&["init"], repo.path()), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Date Tester"], repo.path()),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "date@example.com"], repo.path()),
+        "config user.email",
+    );
+    fs::write(repo.path().join("init.txt"), "hello\n").expect("write init.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "init.txt"], repo.path()),
+        "add init.txt",
+    );
+    repo
+}
+
+fn extract_sig_ts_and_offset(repo: &Path, header_prefix: &str) -> (String, String) {
+    let cat = run_libra_command(&["cat-file", "-p", "HEAD"], repo);
+    assert_cli_success(&cat, "cat-file -p HEAD");
+    let body = String::from_utf8_lossy(&cat.stdout);
+    let line = body
+        .lines()
+        .find(|l| l.starts_with(header_prefix))
+        .unwrap_or_else(|| panic!("missing {header_prefix} line in:\n{body}"));
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    assert!(parts.len() >= 2, "malformed signature line: {line}");
+    let offset = parts[parts.len() - 1].to_string();
+    let ts = parts[parts.len() - 2].to_string();
+    (ts, offset)
+}
+
+const SHANGHAI_2005_05_27_22_00: &str = "1117202400";
+const SHANGHAI_2005_05_27_22_00_17: &str = "1117202417";
+
+#[test]
+fn date_committer_minutes_exits_zero() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "Asia/Shanghai"),
+            ("GIT_COMMITTER_DATE", "2005-05-27 22:00"),
+        ],
+    );
+    assert_cli_success(&out, "AC1 committer minutes");
+}
+
+#[test]
+fn date_committer_minutes_writes_timestamp() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "Asia/Shanghai"),
+            ("GIT_COMMITTER_DATE", "2005-05-27 22:00"),
+        ],
+    );
+    assert_cli_success(&out, "AC2 committer minutes");
+    let (ts, _) = extract_sig_ts_and_offset(repo.path(), "committer ");
+    assert_eq!(ts, SHANGHAI_2005_05_27_22_00);
+}
+
+#[test]
+fn date_committer_minutes_writes_offset() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "Asia/Shanghai"),
+            ("GIT_COMMITTER_DATE", "2005-05-27 22:00"),
+        ],
+    );
+    assert_cli_success(&out, "AC3 committer minutes");
+    let (_, offset) = extract_sig_ts_and_offset(repo.path(), "committer ");
+    assert_eq!(offset, "+0800");
+}
+
+#[test]
+fn date_author_env_minutes_writes_timestamp() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "Asia/Shanghai"),
+            ("GIT_AUTHOR_DATE", "2005-05-27 22:00"),
+        ],
+    );
+    assert_cli_success(&out, "AC4 author env minutes");
+    let (ts, _) = extract_sig_ts_and_offset(repo.path(), "author ");
+    assert_eq!(ts, SHANGHAI_2005_05_27_22_00);
+}
+
+#[test]
+fn date_author_env_minutes_writes_offset() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "Asia/Shanghai"),
+            ("GIT_AUTHOR_DATE", "2005-05-27 22:00"),
+        ],
+    );
+    assert_cli_success(&out, "AC5 author env minutes");
+    let (_, offset) = extract_sig_ts_and_offset(repo.path(), "author ");
+    assert_eq!(offset, "+0800");
+}
+
+#[test]
+fn date_flag_minutes_writes_timestamp() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "--date", "2005-05-27 22:00", "-m", "initial"],
+        repo.path(),
+        &[("TZ", "Asia/Shanghai")],
+    );
+    assert_cli_success(&out, "AC6 --date minutes");
+    let (ts, _) = extract_sig_ts_and_offset(repo.path(), "author ");
+    assert_eq!(ts, SHANGHAI_2005_05_27_22_00);
+}
+
+#[test]
+fn date_flag_minutes_writes_offset() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "--date", "2005-05-27 22:00", "-m", "initial"],
+        repo.path(),
+        &[("TZ", "Asia/Shanghai")],
+    );
+    assert_cli_success(&out, "AC7 --date minutes");
+    let (_, offset) = extract_sig_ts_and_offset(repo.path(), "author ");
+    assert_eq!(offset, "+0800");
+}
+
+#[test]
+fn date_committer_seconds_writes_timestamp() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "Asia/Shanghai"),
+            ("GIT_COMMITTER_DATE", "2005-05-27 22:00:17"),
+        ],
+    );
+    assert_cli_success(&out, "AC8 committer seconds");
+    let (ts, _) = extract_sig_ts_and_offset(repo.path(), "committer ");
+    assert_eq!(ts, SHANGHAI_2005_05_27_22_00_17);
+}
+
+#[test]
+fn date_committer_seconds_writes_offset() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "Asia/Shanghai"),
+            ("GIT_COMMITTER_DATE", "2005-05-27 22:00:17"),
+        ],
+    );
+    assert_cli_success(&out, "AC9 committer seconds");
+    let (_, offset) = extract_sig_ts_and_offset(repo.path(), "committer ");
+    assert_eq!(offset, "+0800");
+}
+
+#[test]
+fn date_author_env_seconds_writes_timestamp() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "Asia/Shanghai"),
+            ("GIT_AUTHOR_DATE", "2005-05-27 22:00:17"),
+        ],
+    );
+    assert_cli_success(&out, "AC10 author env seconds");
+    let (ts, _) = extract_sig_ts_and_offset(repo.path(), "author ");
+    assert_eq!(ts, SHANGHAI_2005_05_27_22_00_17);
+}
+
+#[test]
+fn date_author_env_seconds_writes_offset() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "Asia/Shanghai"),
+            ("GIT_AUTHOR_DATE", "2005-05-27 22:00:17"),
+        ],
+    );
+    assert_cli_success(&out, "AC11 author env seconds");
+    let (_, offset) = extract_sig_ts_and_offset(repo.path(), "author ");
+    assert_eq!(offset, "+0800");
+}
+
+#[test]
+fn date_flag_seconds_writes_timestamp() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "--date", "2005-05-27 22:00:17", "-m", "initial"],
+        repo.path(),
+        &[("TZ", "Asia/Shanghai")],
+    );
+    assert_cli_success(&out, "AC12 --date seconds");
+    let (ts, _) = extract_sig_ts_and_offset(repo.path(), "author ");
+    assert_eq!(ts, SHANGHAI_2005_05_27_22_00_17);
+}
+
+#[test]
+fn date_flag_seconds_writes_offset() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "--date", "2005-05-27 22:00:17", "-m", "initial"],
+        repo.path(),
+        &[("TZ", "Asia/Shanghai")],
+    );
+    assert_cli_success(&out, "AC13 --date seconds");
+    let (_, offset) = extract_sig_ts_and_offset(repo.path(), "author ");
+    assert_eq!(offset, "+0800");
+}
+
+#[test]
+fn date_dst_gap_exits_129() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "America/New_York"),
+            ("GIT_COMMITTER_DATE", "2024-03-10 02:30"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(129), "AC14 DST gap must exit 129");
+}
+
+#[test]
+fn date_dst_gap_uses_cli_error_code() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "America/New_York"),
+            ("GIT_COMMITTER_DATE", "2024-03-10 02:30"),
+        ],
+    );
+    let (_, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-002");
+}
+
+#[test]
+fn date_dst_gap_reports_nonexistent_local_time() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "America/New_York"),
+            ("GIT_COMMITTER_DATE", "2024-03-10 02:30"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "invalid GIT_COMMITTER_DATE date '2024-03-10 02:30': local time does not exist"
+        ),
+        "AC16 unexpected stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn date_dst_gap_creates_no_commit() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[
+            ("TZ", "America/New_York"),
+            ("GIT_COMMITTER_DATE", "2024-03-10 02:30"),
+        ],
+    );
+    assert!(!out.status.success());
+    let head = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert!(
+        !head.status.success(),
+        "AC17 HEAD must remain unborn after DST gap failure"
+    );
+}
+
+#[test]
+fn date_invalid_value_exits_129() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[("GIT_COMMITTER_DATE", "2005-13-45 99:99")],
+    );
+    assert_eq!(out.status.code(), Some(129), "AC18 invalid date exits 129");
+}
+
+#[test]
+fn date_invalid_value_keeps_cli_error_code() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[("GIT_COMMITTER_DATE", "2005-13-45 99:99")],
+    );
+    let (_, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-002");
+}
+
+#[test]
+fn date_invalid_value_hint_includes_naive_datetime() {
+    let repo = init_date_test_repo();
+    let out = run_libra_command_with_env(
+        &["commit", "-m", "initial"],
+        repo.path(),
+        &[("GIT_COMMITTER_DATE", "2005-13-45 99:99")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("'YYYY-MM-DD HH:MM[:SS]'"),
+        "AC20 hint must mention naive datetime format:\n{stderr}"
+    );
+}
+
+// ============================================================================
+// Issue #631 (I631-02): Explicit fail-closed vault signing decisions
+// ============================================================================
+
+fn run_vault_iso(
+    args: &[&str],
+    cwd: &Path,
+    env_root: &Path,
+    extra: &[(&str, &str)],
+) -> std::process::Output {
+    let home = env_root.join("home");
+    let xdg = home.join(".config");
+    let global_db = home.join("global.db");
+    let system_db = home.join("system.db");
+    let _ = fs::create_dir_all(&xdg);
+    let home_s = home.to_string_lossy().into_owned();
+    let xdg_s = xdg.to_string_lossy().into_owned();
+    let global_s = global_db.to_string_lossy().into_owned();
+    let system_s = system_db.to_string_lossy().into_owned();
+    let mut env: Vec<(&str, &str)> = vec![
+        ("HOME", &home_s),
+        ("XDG_CONFIG_HOME", &xdg_s),
+        ("LIBRA_CONFIG_GLOBAL_DB", &global_s),
+        ("LIBRA_CONFIG_SYSTEM_DB", &system_s),
+    ];
+    env.extend_from_slice(extra);
+    run_libra_command_with_env(args, cwd, &env)
+}
+
+fn init_vault_repo(env_root: &Path) -> std::path::PathBuf {
+    let repo = env_root.join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_vault_iso(&["init"], &repo, env_root, &[]), "init");
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "user.name", "Vault Tester"],
+            &repo,
+            env_root,
+            &[],
+        ),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "user.email", "vault@example.com"],
+            &repo,
+            env_root,
+            &[],
+        ),
+        "user.email",
+    );
+    fs::write(repo.join("a.txt"), "a\n").expect("write a.txt");
+    assert_cli_success(
+        &run_vault_iso(&["add", "a.txt"], &repo, env_root, &[]),
+        "add",
+    );
+    assert_cli_success(
+        &run_vault_iso(&["commit", "-m", "base"], &repo, env_root, &[]),
+        "base commit",
+    );
+    repo
+}
+
+fn count_gpgsig_headers(repo: &Path, env_root: &Path) -> usize {
+    let out = run_vault_iso(&["cat-file", "-p", "HEAD"], repo, env_root, &[]);
+    assert_cli_success(&out, "cat-file -p HEAD");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("gpgsig "))
+        .count()
+}
+
+fn rev_list_count(repo: &Path, env_root: &Path) -> usize {
+    let out = run_vault_iso(&["rev-list", "--count", "HEAD"], repo, env_root, &[]);
+    assert_cli_success(&out, "rev-list --count HEAD");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("parse count")
+}
+
+#[test]
+fn vault_signing_matrix_and_precedence() {
+    let env_root = tempfile::tempdir().expect("tempdir");
+    let repo = init_vault_repo(env_root.path());
+
+    // AC4-AC5: vault.signing=true + key => gpgsig=1
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "set", "vault.signing", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing true",
+    );
+    assert_cli_success(
+        &run_vault_iso(
+            &["commit", "--allow-empty", "-m", "signed"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "commit signed",
+    );
+    assert_eq!(count_gpgsig_headers(&repo, env_root.path()), 1);
+
+    // AC6-AC7: vault.signing=false => gpgsig=0
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "set", "vault.signing", "false"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing false",
+    );
+    assert_cli_success(
+        &run_vault_iso(
+            &["commit", "--allow-empty", "-m", "unsigned"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "commit unsigned",
+    );
+    assert_eq!(count_gpgsig_headers(&repo, env_root.path()), 0);
+
+    // AC8-AC9, AC55: vault.signing=maybe => non-zero, LBR-CLI-002, mentions bool/integer
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "set", "vault.signing", "maybe"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing maybe",
+    );
+    let bad = run_vault_iso(
+        &["commit", "--allow-empty", "-m", "bad"],
+        &repo,
+        env_root.path(),
+        &[],
+    );
+    assert!(!bad.status.success(), "AC8 invalid bool must fail");
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_stderr.contains("Error-Code: LBR-CLI-002"),
+        "AC55 expected LBR-CLI-002:\n{bad_stderr}"
+    );
+    assert!(
+        bad_stderr.contains("bool") || bad_stderr.contains("integer"),
+        "AC9 expected bool-or-int hint:\n{bad_stderr}"
+    );
+
+    // AC10-AC13: commit.gpgSign=false and --no-gpg-sign suppress vault.signing=true
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "set", "vault.signing", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing true",
+    );
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "set", "commit.gpgSign", "false"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set commit.gpgSign false",
+    );
+    assert_cli_success(
+        &run_vault_iso(
+            &["commit", "--allow-empty", "-m", "suppressed"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "commit suppressed",
+    );
+    assert_eq!(count_gpgsig_headers(&repo, env_root.path()), 0);
+
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "unset", "commit.gpgSign"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "unset commit.gpgSign",
+    );
+    assert_cli_success(
+        &run_vault_iso(
+            &["commit", "--allow-empty", "--no-gpg-sign", "-m", "no-sign"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "commit --no-gpg-sign",
+    );
+    assert_eq!(count_gpgsig_headers(&repo, env_root.path()), 0);
+
+    // AC14-AC15: -S overrides vault.signing=false
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "set", "vault.signing", "false"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing false",
+    );
+    assert_cli_success(
+        &run_vault_iso(
+            &["commit", "--allow-empty", "-S", "-m", "forced"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "commit -S",
+    );
+    assert_eq!(count_gpgsig_headers(&repo, env_root.path()), 1);
+
+    // AC34-AC51: Git bool-or-int matrix on vault.signing
+    for truthy in ["TRUE", "Yes", "ON", "1", "1k"] {
+        assert_cli_success(
+            &run_vault_iso(
+                &["config", "set", "vault.signing", truthy],
+                &repo,
+                env_root.path(),
+                &[],
+            ),
+            truthy,
+        );
+        assert_cli_success(
+            &run_vault_iso(
+                &["commit", "--allow-empty", "-m", truthy],
+                &repo,
+                env_root.path(),
+                &[],
+            ),
+            truthy,
+        );
+        assert_eq!(
+            count_gpgsig_headers(&repo, env_root.path()),
+            1,
+            "truthy {truthy}"
+        );
+    }
+    for falsy in ["FALSE", "No", "OFF", "0"] {
+        assert_cli_success(
+            &run_vault_iso(
+                &["config", "set", "vault.signing", falsy],
+                &repo,
+                env_root.path(),
+                &[],
+            ),
+            falsy,
+        );
+        assert_cli_success(
+            &run_vault_iso(
+                &["commit", "--allow-empty", "-m", falsy],
+                &repo,
+                env_root.path(),
+                &[],
+            ),
+            falsy,
+        );
+        assert_eq!(
+            count_gpgsig_headers(&repo, env_root.path()),
+            0,
+            "falsy {falsy}"
+        );
+    }
+
+    // AC22-AC23, AC52-AC53: commit.gpgSign=true with vault.signing unset + --amend => gpgsig=1
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "unset", "vault.signing"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "unset vault.signing",
+    );
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "set", "commit.gpgSign", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set commit.gpgSign true",
+    );
+    assert_cli_success(
+        &run_vault_iso(
+            &["commit", "--allow-empty", "--amend", "--no-edit"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "amend signed",
+    );
+    assert_eq!(count_gpgsig_headers(&repo, env_root.path()), 1);
+}
+
+#[test]
+fn vault_signing_failures_leave_commit_count_unchanged() {
+    let env_root = tempfile::tempdir().expect("tempdir");
+    let repo = init_vault_repo(env_root.path());
+    assert_cli_success(
+        &run_vault_iso(
+            &["config", "set", "vault.signing", "true"],
+            &repo,
+            env_root.path(),
+            &[],
+        ),
+        "set vault.signing true",
+    );
+
+    let keys_dir = env_root.path().join("home/.libra/vault-keys");
+    let keys_off = env_root.path().join("home/.libra/vault-keys.off");
+    fs::rename(&keys_dir, &keys_off).expect("move vault-keys aside");
+
+    let head_before = String::from_utf8_lossy(
+        &run_vault_iso(&["rev-parse", "HEAD"], &repo, env_root.path(), &[]).stdout,
+    )
+    .trim()
+    .to_string();
+    let count_before = rev_list_count(&repo, env_root.path());
+
+    // AC16-AC18, AC56, AC76: normal path missing unseal key
+    let normal_fail = run_vault_iso(
+        &["commit", "--allow-empty", "-m", "fail1"],
+        &repo,
+        env_root.path(),
+        &[],
+    );
+    assert!(!normal_fail.status.success());
+    let normal_stderr = String::from_utf8_lossy(&normal_fail.stderr);
+    assert!(
+        normal_stderr.to_ascii_lowercase().contains("unseal"),
+        "{normal_stderr}"
+    );
+    assert!(
+        normal_stderr.contains("Error-Code: LBR-AUTH-001"),
+        "{normal_stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_vault_iso(&["rev-parse", "HEAD"], &repo, env_root.path(), &[]).stdout
+        )
+        .trim(),
+        head_before
+    );
+    assert_eq!(rev_list_count(&repo, env_root.path()), count_before);
+
+    // AC19-AC21, AC57, AC77: -S path missing unseal key
+    let force_fail = run_vault_iso(
+        &["commit", "--allow-empty", "-S", "-m", "fail2"],
+        &repo,
+        env_root.path(),
+        &[],
+    );
+    assert!(!force_fail.status.success());
+    let force_stderr = String::from_utf8_lossy(&force_fail.stderr);
+    assert!(
+        force_stderr.to_ascii_lowercase().contains("unseal"),
+        "{force_stderr}"
+    );
+    assert!(
+        force_stderr.contains("Error-Code: LBR-AUTH-001"),
+        "{force_stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_vault_iso(&["rev-parse", "HEAD"], &repo, env_root.path(), &[]).stdout
+        )
+        .trim(),
+        head_before
+    );
+    assert_eq!(rev_list_count(&repo, env_root.path()), count_before);
+
+    fs::rename(&keys_off, &keys_dir).expect("restore vault-keys");
+}

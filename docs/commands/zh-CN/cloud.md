@@ -52,6 +52,14 @@ D1 初始化之后、第一次远端写入之前，`cloud sync` 用只读的 `sq
 - 若仓库**已配置**或**部分配置** cloud（或只读探针返回 `Unknown` 按 fail-open 处理），Libra 保留原 post-envelope stderr 告警（说明 `libra cloud sync` 在修复成功前会 fail-closed），`--exit-code-on-warning` 仍返回退出码 9。
 - 当后续仓库命令的**预检修复标记回放**失败或仍有剩余标记时，Libra 仍无条件发出不含 cloud 字样的本地 `object-index` 持久性告警（说明下一条仓库命令会重试）；由于这是尚未记账的真实本地信号，`--exit-code-on-warning` 在任何 cloud 配置状态下均仍返回退出码 9。
 
+#### object-index 重试睡眠预算（`LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS`）
+
+单条 object-index 记账与批量 marker 回放共用按顶层调用隔离的墙钟退避睡眠预算，取代早期的固定 12 次退避：
+
+- **诊断环境变量：** `LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS`（默认 `2000` ms，clamp 到 `0..=60000`）。设为 `0` 可关闭退避睡眠；非法/非数字值回落默认 `2000` ms 并记录一次 `tracing::warn!`。
+- **按调用共享：** 单次 CLI 调用内入队或回放的所有对象共用同一 deadline，退避为 `min(50 ms * 2^(n-1), 400 ms)` 加 ≤25% 抖动且不超过剩余预算。
+- **预算耗尽不是数据丢失：** 睡眠预算耗尽后，剩余对象各自执行一次无退避尝试（仍受既有 200 ms 锁超时约束），放弃时输出一次含 `attempts`、`elapsed_ms`、`budget_ms` 与失败计数的 `tracing::warn!`，并保留本地修复标记供下一条仓库命令自动回放。
+
 ## 全局配置 Schema 保护
 
 配置 schema 兼容性按角色判定。`libra cloud` 在信任配置前，以只读方式检查 GlobalConfig 与 SystemConfig 元数据。真正的配置 future schema，或未注册／名称不匹配的迁移 receipt，在命令需要该作用域时以 `LBR-CONFIG-001` fail-closed。当前 manifest 已知的 Repository-only receipt（包括 `2026090801`）不会使配置库被误判为 future，受支持的配置值仍可读取。本 build 能识别 configuration-owned legacy-reader barrier；详见[配置兼容性](config.md#配置-schema-兼容性)。

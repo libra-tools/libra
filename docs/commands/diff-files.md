@@ -6,7 +6,7 @@ point that reuses the one `diff` engine (see [`diff`](diff.md)).
 ## Synopsis
 
 ```
-libra diff-files [-p] [-s] [--raw] [--patch-with-raw] [--stat] [--numstat] [--summary] [--compact-summary] [--name-only] [--name-status] [--exit-code] [--quiet] [-- <path>...]
+libra diff-files [-p] [-s] [--raw] [--patch-with-raw] [--stat] [--numstat] [--shortstat] [--summary] [--compact-summary] [-X|--dirstat[=<param>,...]] [--cumulative] [--dirstat-by-file[=<param>,...]] [--name-only] [--name-status] [--exit-code] [--quiet] [-- <path>...]
 ```
 
 ## Description
@@ -49,11 +49,15 @@ Plumbing raw records use full-width object ids (40-hex SHA-1 / 64-hex SHA-256) a
 | `--patch-with-raw` | Emit raw records, a blank line, and a unified patch (same as `-p --raw`). Follows command-line last-wins order with `-s`/`--no-patch` (`--patch-with-raw --no-patch` suppresses output; `--no-patch --patch-with-raw` emits raw + patch). | `libra diff-files --patch-with-raw` |
 | `--stat` | Generate a diffstat summary. Combining with `-s`/`--no-patch` suppresses only the patch body and preserves the diffstat. | `libra diff-files --stat` |
 | `--numstat` | Generate machine-readable insertion/deletion counts per file. Combining with `-s`/`--no-patch` preserves the numstat output. | `libra diff-files --numstat` |
+| `--shortstat` | Output only the last line of `--stat` (files changed, insertions, deletions). Combining with `-s`/`--no-patch` preserves the shortstat output. | `libra diff-files --shortstat` |
 | `--summary` | Output a condensed summary of extended header information (creations, deletions, mode changes). Combining with `-s`/`--no-patch` preserves the summary. | `libra diff-files --summary` |
 | `--compact-summary` | Output a condensed summary of extended header information inside the diffstat. Combining with `-s`/`--no-patch` preserves the compact summary. | `libra diff-files --compact-summary` |
+| `-X`, `--dirstat[=<param>,...]` | Output the per-directory distribution of changes. Combining with `-s`/`--no-patch` preserves the dirstat output. | `libra diff-files --dirstat` |
+| `--cumulative` | Synonym for `--dirstat=cumulative`. Combining with `-s`/`--no-patch` preserves the cumulative dirstat output. | `libra diff-files --cumulative` |
+| `--dirstat-by-file[=<param>,...]` | Synonym for `--dirstat=files[,<param>,...]`, counting changed files rather than lines. Combining with `-s`/`--no-patch` preserves the dirstat-by-file output. | `libra diff-files --dirstat-by-file` |
 | `--name-only` | Print changed path names only. | `libra diff-files --name-only` |
 | `--name-status` | Print the status letter for each changed path. | `libra diff-files --name-status` |
-| `-s`, `--no-patch` | Suppress the patch/raw body. Follows command-line last-wins order with `-p`/`--patch` and `--patch-with-raw`, and leaves `--stat`/`--numstat`/`--summary`/`--compact-summary` output active. | `libra diff-files -s` |
+| `-s`, `--no-patch` | Suppress the patch/raw body. Follows command-line last-wins order with `-p`/`--patch` and `--patch-with-raw`, and leaves `--stat`/`--numstat`/`--shortstat`/`--summary`/`--compact-summary`/`--dirstat`/`--cumulative`/`--dirstat-by-file` output active. | `libra diff-files -s` |
 | `--exit-code` | Exit 1 when there are differences instead of the default 0. | `libra diff-files --exit-code` |
 | `--quiet` | Print nothing and exit 1 when there are differences. | `libra diff-files --quiet` |
 | `-- <path>...` | Limit the diff to paths. | `libra diff-files -- src/` |

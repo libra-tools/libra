@@ -623,7 +623,7 @@
 ### Task BR-06: 支持 `@{upstream}` 核心修订解析与分支名解释（#684 部分 1/9）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 03:03:35 UTC：Wave-G `G1` 在 `crates/libra-core/src/utils/util.rs` 新增 `UpstreamRef`/`resolve_upstream_spec` 并在 `resolve_revision_expression_typed` 支持 `@{upstream}` 与 `<branch>@{upstream}`，在 `src/command/rev_parse.rs` 将缺失上游/非分支 HEAD 映射为 exit 128 + `no upstream configured for branch '<name>'`，并在 `src/command/branch.rs` 的 `create_branch_with_optional_track` 接入 `interpret_local_branch_name`（本地上游解析为目标分支名、远程追踪上游 fail-closed 拒绝且 SNAP 不变）。验证：SQLite `rev_parse_test` 140/140（含 `upstream_revision`）、`branch_test` 114/114（含 `branch_upstream_name_interpretation`）、`libra-core utils::util` 63/63；Redb `rev_parse_test` 140/140、`branch_test` 113/113、`libra-core utils::util` 64/64；`cargo +nightly fmt --check` 通过；已同步 `docs/commands/{branch,rev-parse}.md`、`docs/commands/zh-CN/{branch,rev-parse}.md`、`docs/development/commands/{branch,rev-parse}.md`。`COMPATIBILITY.md`、`plan-status.md` 与网站 `branch.en.md`/`rev-parse.en.md` 由协调者统一收口。）
 **Description:** 解决 Issue #684 中 `@{upstream}` 核心解析轴：在 `src/utils/util.rs` 提供提交解析（`resolve_revision_expression_typed`）与分支名解释 helper，支持 `@{upstream}` 与 `<branch>@{upstream}`，接入 `src/command/branch.rs` 分支名参数路径（`branch -f @{upstream} two`），并在指向远程追踪分支或无上游配置时 fail-closed 拒绝。
 **Out of scope:** `@{u}` 短写与大小写变体 `@{UPSTREAM}`/`@{U}`（拆出 `BR-32`）；detached HEAD `@{upstream}` 隐式拒绝与显式 `<branch>@{upstream}` 允许规则（拆出 `BR-31`）；`@{push}` 轴（拆出 `BR-25`/`29`/`27`/`30`/`26`/`28`）；`@{-N}` 与 `@{-1}@{upstream}` 链式语法（由 `BR-07` 承接）。
 **Current evidence:**

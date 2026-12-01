@@ -47,6 +47,7 @@ flowchart TD
 
 ## 实现历史
 
+- 2026-12-01（issues/979 I979-01，ADR-I979-01/02/03）：`FormatType::Custom` 扩为 `{ template, terminator: Terminator::{None, Newline} }`，`parse_pretty_format` 将 `format:` 映射为 `Terminator::None`、`tformat:` 与裸模板映射为 `Terminator::Newline`；`log` 渲染路径对 `Terminator::Newline` 在记录末尾补单换行、对 `Terminator::None` 仅在多提交间插分隔换行且末条不补换行（`--null` 下 `format:` 为 `<rendered>\0`、`tformat:` 为 `<rendered>\n\0`，`--graph` 保持单行换行）；`shortlog` 仅同步枚举构造，不解析 `format:` 前缀也不追加终止符。回归：`command::log::tests::parse_*`、`internal::log::formatter::tests::body_placeholder_*`、`command::log_test::*`（16 项）、`command::show_test::*`（10 项）、`command::shortlog_test::*`（2 项）。
 - 2026-11-20（LS-01 / #949）：`create_reference_commit_map` 对附注 tag 由单层解引用改为沿整条 tag 链迭代剥皮（`util::peel_to_non_tag_typed`），嵌套 tag 的每一层都装饰目标提交；显式 `--format`/`--pretty` 含 `%D`/`%d` 时在无终端也请求装饰（short，除非 `--decorate=full`/`log.decorate=full` 选择 full），且不受 `--decorate=no`/`--no-decorate` 影响（与 Git 一致）；配置 `format.pretty` 中的 `%D`/`%d` 请求不在本卡范围。回归：`command::log_test::decorate_nested_annotated_tags`（含 200 层链）。
 
 - 本节依据本地 main 分支提交历史重写，筛选与该命令实现、测试或文档路径直接相关的提交；以下是归纳后的实现脉络。

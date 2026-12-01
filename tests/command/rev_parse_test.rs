@@ -3454,3 +3454,480 @@ fn rev_parse_issue1054_symbolic_full_name_empty() {
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// RP-01 (issues/539.md + #839): single-revision mode resolves unwritten full
+// object IDs and abbreviates via `ClientStorage::search_checked`
+// ---------------------------------------------------------------------------
+
+const RP01_U: &str = "4e7f78bd9739219f24b0205c82e90a7cc9271530";
+const RP01_X: &str = "4e7f7f59ceb6e4cd995c984bd7eaa0a33ae8299f";
+const RP01_U256: &str = "176f3ee60a7b798cce6f604d066d817a69cdf0c6080afa511366bc2b97e3eb5e";
+
+fn rp01_f1_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create F1 repo");
+    init_repo_via_cli(repo.path());
+    let check = run_libra_command(&["cat-file", "-e", RP01_U], repo.path());
+    assert_eq!(
+        check.status.code(),
+        Some(1),
+        "F1 precondition: U must be absent from object database"
+    );
+    repo
+}
+
+fn rp01_f2_repo() -> tempfile::TempDir {
+    let repo = rp01_f1_repo();
+    let hashed =
+        run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], repo.path(), "c968856\n");
+    assert_cli_success(&hashed, "F2 write collision peer X");
+    assert_eq!(
+        String::from_utf8_lossy(&hashed.stdout),
+        format!("{RP01_X}\n"),
+        "F2 precondition: hash-object must produce X"
+    );
+    let check = run_libra_command(&["cat-file", "-e", RP01_U], repo.path());
+    assert_eq!(
+        check.status.code(),
+        Some(1),
+        "F2 precondition: U must remain absent from object database"
+    );
+    repo
+}
+
+fn rp01_f3_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create F3 sha256 repo");
+    init_repo_via_cli_with_format(repo.path(), "sha256");
+    let check = run_libra_command(&["cat-file", "-e", RP01_U256], repo.path());
+    assert_eq!(
+        check.status.code(),
+        Some(1),
+        "F3 precondition: U256 must be absent from object database"
+    );
+    repo
+}
+
+#[cfg(unix)]
+struct ShardPermGuard {
+    path: std::path::PathBuf,
+    original_mode: u32,
+}
+
+#[cfg(unix)]
+impl Drop for ShardPermGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            &self.path,
+            std::fs::Permissions::from_mode(self.original_mode),
+        );
+    }
+}
+
+#[cfg(unix)]
+fn rp01_f4_unreadable_shard() -> Option<(tempfile::TempDir, ShardPermGuard)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = rp01_f2_repo();
+    let shard = repo.path().join(".libra").join("objects").join("4e");
+    let original_mode = std::fs::metadata(&shard)
+        .expect("stat shard dir")
+        .permissions()
+        .mode();
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod shard dir 0o000");
+    let guard = ShardPermGuard {
+        path: shard.clone(),
+        original_mode,
+    };
+    match std::fs::read_dir(&shard) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Some((repo, guard)),
+        Ok(_) => {
+            eprintln!("skipped (directory mode bits do not constrain root)");
+            None
+        }
+        Err(err) => panic!(
+            "unexpected error reading unreadable shard {}: {err}",
+            shard.display()
+        ),
+    }
+}
+
+#[test]
+fn rp01_short_unwritten() {
+    let repo = rp01_f1_repo();
+    let out = run_libra_command(&["rev-parse", "--short", RP01_U], repo.path());
+    assert_cli_success(&out, "rev-parse --short U");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "4e7f78b\n");
+}
+
+#[test]
+fn rp01_short_len_unwritten() {
+    let repo = rp01_f1_repo();
+    let out = run_libra_command(&["rev-parse", "--short=12", RP01_U], repo.path());
+    assert_cli_success(&out, "rev-parse --short=12 U");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "4e7f78bd9739\n");
+}
+
+#[test]
+fn rp01_verify_unwritten() {
+    let repo = rp01_f1_repo();
+    let out = run_libra_command(&["rev-parse", "--verify", RP01_U], repo.path());
+    assert_cli_success(&out, "rev-parse --verify U");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{RP01_U}\n"));
+}
+
+#[test]
+fn rp01_verify_uppercase() {
+    let repo = rp01_f1_repo();
+    let upper = RP01_U.to_ascii_uppercase();
+    let out = run_libra_command(&["rev-parse", "--verify", &upper], repo.path());
+    assert_cli_success(&out, "rev-parse --verify UPPER");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{RP01_U}\n"));
+}
+
+#[test]
+fn rp01_verify_null_oid() {
+    let repo = rp01_f1_repo();
+    let zero = "0000000000000000000000000000000000000000";
+    let out = run_libra_command(&["rev-parse", "--verify", zero], repo.path());
+    assert_cli_success(&out, "rev-parse --verify zero oid");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{zero}\n"));
+}
+
+#[test]
+fn rp01_default_verify_unwritten() {
+    let repo = rp01_f1_repo();
+    let out = run_libra_command(&["rev-parse", "--default", RP01_U, "--verify"], repo.path());
+    assert_cli_success(&out, "rev-parse --default U --verify");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{RP01_U}\n"));
+}
+
+#[test]
+fn rp01_quiet_verify_unwritten_exit() {
+    let repo = rp01_f1_repo();
+    let out = run_libra_command(&["--quiet", "rev-parse", "--verify", RP01_U], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn rp01_json_short_unwritten() {
+    let repo = rp01_f1_repo();
+    let out = run_libra_command(&["--json", "rev-parse", "--short", RP01_U], repo.path());
+    assert_cli_success(&out, "--json rev-parse --short U");
+    let json = parse_json_stdout(&out);
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "mode": "short",
+            "input": RP01_U,
+            "value": "4e7f78b",
+        })
+    );
+}
+
+#[test]
+fn rp01_short_collision_extends() {
+    let repo = rp01_f2_repo();
+    let out = run_libra_command(&["rev-parse", "--short=4", RP01_U], repo.path());
+    assert_cli_success(&out, "rev-parse --short=4 U on F2");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "4e7f78\n");
+}
+
+#[test]
+fn rp01_short_existing_peer_unchanged() {
+    let repo = rp01_f2_repo();
+    let out = run_libra_command(&["rev-parse", "--short=4", RP01_X], repo.path());
+    assert_cli_success(&out, "rev-parse --short=4 X on F2");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "4e7f\n");
+}
+
+#[test]
+fn rp01_sha256_short_unwritten() {
+    let repo = rp01_f3_repo();
+    let out = run_libra_command(&["rev-parse", "--short", RP01_U256], repo.path());
+    assert_cli_success(&out, "rev-parse --short U256");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "176f3ee\n");
+}
+
+#[test]
+fn rp01_sha256_verify_unwritten() {
+    let repo = rp01_f3_repo();
+    let out = run_libra_command(&["rev-parse", "--verify", RP01_U256], repo.path());
+    assert_cli_success(&out, "rev-parse --verify U256");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{RP01_U256}\n")
+    );
+}
+
+#[test]
+fn rp01_verify_peel_object_absent() {
+    let repo = rp01_f1_repo();
+    let spec = format!("{RP01_U}^{{object}}");
+    let out = run_libra_command(&["rev-parse", "--verify", &spec], repo.path());
+    assert!(!out.status.success(), "must fail for absent ^{{object}}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        format!("fatal: Needed a single revision (could not resolve '{spec}')")
+    );
+}
+
+#[test]
+fn rp01_verify_parent_absent() {
+    let repo = rp01_f1_repo();
+    let spec = format!("{RP01_U}^0");
+    let out = run_libra_command(&["rev-parse", "--verify", &spec], repo.path());
+    assert!(!out.status.success(), "must fail for absent ^0");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        format!("fatal: Needed a single revision (could not resolve '{spec}')")
+    );
+}
+
+#[test]
+fn rp01_verify_tree_path_absent() {
+    let repo = rp01_f1_repo();
+    let spec = format!("{RP01_U}:x");
+    let out = run_libra_command(&["rev-parse", "--verify", &spec], repo.path());
+    assert!(!out.status.success(), "must fail for absent :x");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        format!("fatal: Needed a single revision (could not resolve '{spec}')")
+    );
+}
+
+#[test]
+fn rp01_verify_abbrev_absent() {
+    let repo = rp01_f1_repo();
+    let spec = "4e7f78bd97";
+    let out = run_libra_command(&["rev-parse", "--verify", spec], repo.path());
+    assert!(!out.status.success(), "must fail for absent abbrev");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        format!("fatal: Needed a single revision (could not resolve '{spec}')")
+    );
+}
+
+#[test]
+fn rp01_verify_overlong_hex() {
+    let repo = rp01_f1_repo();
+    let spec = format!("{RP01_U}0");
+    let out = run_libra_command(&["rev-parse", "--verify", &spec], repo.path());
+    assert!(!out.status.success(), "must fail for 41-char hex");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        format!("fatal: Needed a single revision (could not resolve '{spec}')")
+    );
+}
+
+#[test]
+fn rp01_sha256_verify_sha1_length() {
+    let repo = rp01_f3_repo();
+    let out = run_libra_command(&["rev-parse", "--verify", RP01_U], repo.path());
+    assert!(
+        !out.status.success(),
+        "must fail for 40-char hex in sha256 repo"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        format!("fatal: Needed a single revision (could not resolve '{RP01_U}')")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(non_snake_case)]
+fn rp01_short_unreadable_shard__msg() {
+    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
+        return;
+    };
+    let out = run_libra_command(&["rev-parse", "--short=4", RP01_U], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().next().unwrap_or(""),
+        format!("fatal: Needed a single revision (could not resolve '{RP01_U}')")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(non_snake_case)]
+fn rp01_short_unreadable_shard__code() {
+    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
+        return;
+    };
+    let out = run_libra_command(&["rev-parse", "--short=4", RP01_U], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().nth(1).unwrap_or(""),
+        "Error-Code: LBR-CLI-003"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(non_snake_case)]
+fn rp01_short_unreadable_shard__exit() {
+    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
+        return;
+    };
+    let out = run_libra_command(&["rev-parse", "--short=4", RP01_U], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(non_snake_case)]
+fn rp01_short_unreadable_shard__stdout() {
+    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
+        return;
+    };
+    let out = run_libra_command(&["rev-parse", "--short=4", RP01_U], repo.path());
+    assert!(out.stdout.is_empty(), "expected 0-byte stdout");
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(non_snake_case)]
+fn rp01_short_unreadable_shard__json() {
+    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
+        return;
+    };
+    let out = run_libra_command(&["--json", "rev-parse", "--short=4", RP01_U], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let actual: serde_json::Value = serde_json::from_str(&stderr).expect("parse --json stderr");
+    let expected = serde_json::json!({
+        "ok": false,
+        "error_code": "LBR-CLI-003",
+        "category": "cli",
+        "exit_code": 128,
+        "severity": "fatal",
+        "message": format!("Needed a single revision (could not resolve '{RP01_U}')"),
+    });
+    assert_eq!(actual, expected);
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(non_snake_case)]
+fn rp01_short_unreadable_shard__machine_exit() {
+    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
+        return;
+    };
+    let out = run_libra_command(
+        &["--machine", "rev-parse", "--short=4", RP01_U],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(non_snake_case)]
+fn rp01_short_unreadable_shard__machine_stdout() {
+    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
+        return;
+    };
+    let out = run_libra_command(
+        &["--machine", "rev-parse", "--short=4", RP01_U],
+        repo.path(),
+    );
+    assert!(out.stdout.is_empty(), "expected 0-byte stdout");
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(non_snake_case)]
+fn rp01_short_unreadable_shard__machine_stderr() {
+    let Some((repo, _guard)) = rp01_f4_unreadable_shard() else {
+        return;
+    };
+    let out = run_libra_command(
+        &["--machine", "rev-parse", "--short=4", RP01_U],
+        repo.path(),
+    );
+    assert!(out.stderr.is_empty(), "expected 0-byte stderr");
+}
+
+// ---------------------------------------------------------------------------
+// BR-06 (plan-20261117-branch.md / #684): @{upstream} and <branch>@{upstream}
+// ---------------------------------------------------------------------------
+
+#[test]
+fn upstream_revision() {
+    // Fixture FU: F0 repo with c1, c2 on main; branch `up` at c1, `two` at c2;
+    // `main` tracks local branch `up`.
+    let repo = tempdir().expect("create FU repo");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "config user.email",
+    );
+
+    std::fs::write(p.join("f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["branch", "up"], p), "create up");
+
+    std::fs::write(p.join("f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "commit c2",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "two"], p), "create two");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "."], p),
+        "set branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/up"], p),
+        "set branch.main.merge",
+    );
+
+    // AC1: on `main`, `rev-parse @{upstream}` prints `up`'s commit (c1).
+    let ac1 = run_libra_command(&["rev-parse", "@{upstream}"], p);
+    assert_cli_success(&ac1, "AC1 rev-parse @{upstream}");
+    assert_eq!(String::from_utf8_lossy(&ac1.stdout).trim_end(), c1);
+
+    // AC2: on `two`, `rev-parse main@{upstream}` prints `up`'s commit (c1).
+    assert_cli_success(&run_libra_command(&["switch", "two"], p), "switch two");
+    let ac2 = run_libra_command(&["rev-parse", "main@{upstream}"], p);
+    assert_cli_success(&ac2, "AC2 rev-parse main@{upstream}");
+    assert_eq!(String::from_utf8_lossy(&ac2.stdout).trim_end(), c1);
+
+    // AC5 & AC6: fresh repo with `main` having no upstream configured exits 128
+    // and reports `no upstream configured for branch 'main'`.
+    let no_up = create_committed_repo_via_cli();
+    let ac56 = run_libra_command(&["rev-parse", "@{upstream}"], no_up.path());
+    assert_eq!(
+        ac56.status.code(),
+        Some(128),
+        "AC5 expected exit 128, stderr={}",
+        String::from_utf8_lossy(&ac56.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&ac56.stderr);
+    assert!(
+        stderr.contains("no upstream configured for branch 'main'"),
+        "AC6 expected upstream diagnostic, got: {stderr}"
+    );
+}

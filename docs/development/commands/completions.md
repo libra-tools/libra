@@ -32,6 +32,7 @@ Phase 0 编号 0.1）。脚本由 clap 命令树实时生成，始终跟随真�
 
 - 2026-07-02（`lore.md` Phase 0 / 0.1）：Lore→Libra 能力差距补齐计划首个落地项；
   新增 `clap_complete` 依赖；独立 PR。
+- 2026-12-01（`plan-20260923.md` CP-05）：在 `install.sh`（`print_completion_guidance`）与 `install.ps1`（`Write-CompletionGuidance`）安装成功/已安装分支打印各 shell 静态 AOT 补全安装指引及 `--bin-name lba` 别名指引，保持 Windows PowerShell 与 POSIX 语法分离，绝不自动写入任何补全或 shell 启动文件。回归：`tests/command/completions_test.rs::completions_install_guidance_*` 与 `compat_install_alias`。
 
 ## 当前状态
 

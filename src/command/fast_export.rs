@@ -135,6 +135,9 @@ pub async fn execute_safe(args: FastExportArgs, _output: &OutputConfig) -> CliRe
         next_mark += 1;
         let commit_mark = next_mark;
         marks.insert(*oid, commit_mark);
+        if commit.parent_commit_ids.is_empty() {
+            writeln!(out, "reset {primary_ref}").map_err(write_err)?;
+        }
         writeln!(out, "commit {primary_ref}\nmark :{commit_mark}").map_err(write_err)?;
         writeln!(out, "author {}", format_ident(&commit.author)).map_err(write_err)?;
         writeln!(out, "committer {}", format_ident(&commit.committer)).map_err(write_err)?;

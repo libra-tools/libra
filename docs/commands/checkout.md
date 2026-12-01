@@ -326,6 +326,8 @@ Patch mode (`-p`/`--patch`) and its navigation flags (`--auto-advance` / `--no-a
 | Branch storage query failure | `LBR-IO-001` | "failed to resolve checkout target: {detail}" | 128 |
 | Corrupt branch reference | `LBR-REPO-002` | "failed to resolve checkout target: {detail}" | 128 |
 
+An unborn orphan checkout may return only to an existing attached branch when its index and tracked worktree already match that branch commit and no untracked path would be overwritten. A non-matching index, a tracked worktree change, checkout --detach, a raw commit, and a tag still exit 128 with LBR-REPO-003 and do not move HEAD. An untracked path that the target would overwrite still exits 128 with LBR-CONFLICT-002, leaves HEAD on the orphan, and keeps that file.
+
 ## Issue #477 notes
 
 remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`

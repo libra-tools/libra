@@ -7990,3 +7990,44 @@ fn ps04_mixed_sequence() {
     );
     ps04_assert_exact_one_writing_line(&out, "ps04_mixed_sequence");
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1048 I1048-02: `ext::` push rejection contract
+// ---------------------------------------------------------------------------
+
+#[test]
+fn push_issue1048_push_denied_exit_129() {
+    let repo = create_committed_repo_via_cli();
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "extr", "ext::git %s ../pushee"],
+            repo.path(),
+        ),
+        "remote add extr",
+    );
+    let out = run_libra_command(&["push", "extr", "main"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "expected exit 129, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn push_issue1048_push_denied_cli002() {
+    let repo = create_committed_repo_via_cli();
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "extr", "ext::git %s ../pushee"],
+            repo.path(),
+        ),
+        "remote add extr",
+    );
+    let out = run_libra_command(&["push", "extr", "main"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-CLI-002") && stderr.contains("transport 'ext' not allowed"),
+        "expected LBR-CLI-002 and transport 'ext' not allowed, got stderr: {stderr}"
+    );
+}

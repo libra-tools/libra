@@ -204,6 +204,14 @@ Choose the commit display format. Accepts the named presets and the
 `format:`/`tformat:` custom-template prefixes (and a bare `%`-placeholder
 template). `--format` is Git's alias for `--pretty`.
 
+`format:<template>` uses separator semantics: commits are separated by a single
+newline with no trailing newline after the last commit (so `%b` on a single
+commit without a body produces `0` bytes, and `--null` emits `<rendered>\0`).
+`tformat:<template>` and bare templates use terminator semantics: every commit
+ends with a newline (and `--null` emits `<rendered>\n\0`). `%b` renders empty
+without a body and ends with a single newline when a body is present; `%B`
+always ends with a newline.
+
 | Preset | Output |
 |---|---|
 | `oneline` | `<hash> <subject>` on one line |

@@ -5,7 +5,6 @@ use std::{
     fs, io,
     io::{BufRead, Read, Write},
     path::{Component, Path, PathBuf},
-    str::FromStr,
 };
 
 use clap::Parser;
@@ -43,7 +42,7 @@ use crate::{
         object_ext::{BlobExt, TreeExt},
         output::{OutputConfig, emit_json_data},
         path,
-        pathspec::PathspecSet,
+        pathspec::{PathspecError, PathspecSet},
         text::short_display_hash,
         util, worktree,
     },
@@ -689,6 +688,9 @@ enum ResetError {
     #[error("failed to save index: {0}")]
     IndexSave(String),
 
+    #[error("refusing to reset index: index is a symbolic link")]
+    SymlinkIndexUnsupported,
+
     #[error("failed to update HEAD: {0}")]
     HeadUpdate(String),
 
@@ -798,6 +800,7 @@ impl ResetError {
             Self::ObjectLoad { .. } => StableErrorCode::RepoCorrupt,
             Self::IndexLoad(_) => StableErrorCode::RepoCorrupt,
             Self::IndexSave(_) => StableErrorCode::IoWriteFailed,
+            Self::SymlinkIndexUnsupported => StableErrorCode::CliInvalidTarget,
             Self::HeadUpdate(_) => StableErrorCode::IoWriteFailed,
             Self::WorktreeRead(_) => StableErrorCode::IoReadFailed,
             Self::WorktreeRestore(_) => StableErrorCode::IoWriteFailed,
@@ -843,6 +846,9 @@ impl ResetError {
             Self::HeadCorrupt(_) => Some("the HEAD reference or branch metadata may be corrupted."),
             Self::ObjectLoad { .. } => Some("the object store may be corrupted."),
             Self::IndexLoad(_) => Some("the index file may be corrupted."),
+            Self::SymlinkIndexUnsupported => {
+                Some("remove or dereference the index symbolic link before running reset.")
+            }
             Self::InvalidPathspecEncoding(_) => {
                 Some("rename the path or invoke libra from a path representable as UTF-8.")
             }
@@ -988,7 +994,24 @@ pub(crate) async fn validate_core_bare_preflight(args: &ResetArgs) -> CliResult<
     is_bare_repository()
         .await
         .map(|_| ())
-        .map_err(CliError::from)
+        .map_err(CliError::from)?;
+
+    // I670-01 / ADR-I670-02: if an implicit unborn mixed/hard reset sees a
+    // symlinked index, fail closed with `LBR-CLI-003` before Operation v2's
+    // pre-command snapshot tries to parse the symlink target as an index.
+    if !args.merge
+        && !args.keep
+        && args.target.is_none()
+        && !args.pathspec_separator
+        && args.pathspecs.is_empty()
+        && args.pathspec_from_file.is_none()
+        && matches!(Head::current_commit_result().await, Ok(None))
+        && fs::symlink_metadata(path::index()).is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(CliError::from(ResetError::SymlinkIndexUnsupported));
+    }
+
+    Ok(())
 }
 
 async fn is_bare_repository() -> Result<bool, ResetError> {
@@ -1025,6 +1048,7 @@ async fn reject_bare_repository_for_mode(mode: ResetMode) -> Result<(), ResetErr
 
 struct ResetRequest {
     target: String,
+    implicit_target: bool,
     pathspecs: Vec<String>,
 }
 
@@ -1094,6 +1118,35 @@ async fn run_reset(
     }
 
     reject_reset_on_ai_managed_current_branch().await?;
+
+    // I670-01 (ADR-I670-01 / ADR-I670-02 / ADR-I670-03): when HEAD is unborn
+    // and no explicit target was supplied, `reset` (default `--mixed`) and
+    // `reset --hard` clear the index atomically while leaving working-tree
+    // files untouched and keeping HEAD unborn. `--soft` and explicit targets
+    // (including explicit `HEAD`) fall through to `resolve_commit` and keep
+    // rejecting unborn HEAD with `LBR-REPO-003`.
+    if request.implicit_target && matches!(mode, ResetMode::Mixed | ResetMode::Hard) {
+        let head_commit = Head::current_commit_result()
+            .await
+            .map_err(map_reset_head_commit_error)?;
+        if head_commit.is_none() {
+            reject_bare_repository_for_mode(mode).await?;
+            let files_unstaged = clear_index_for_unborn_head()?;
+            return Ok(ResetExecution {
+                output: ResetOutput {
+                    mode: mode.as_str().to_string(),
+                    commit: String::new(),
+                    short_commit: String::new(),
+                    subject: String::new(),
+                    previous_commit: None,
+                    files_unstaged,
+                    files_restored: 0,
+                    pathspecs: Vec::new(),
+                },
+                warnings: Vec::new(),
+            });
+        }
+    }
 
     let target_commit_id = resolve_commit(&request.target).await?;
     reject_bare_repository_for_mode(mode).await?;
@@ -1195,6 +1248,7 @@ async fn normalize_reset_request(args: &ResetArgs) -> Result<ResetRequest, Reset
     // sources flow through the same `reset_pathspecs` execution and
     // containment checks below.
     let mut pathspecs = resolve_effective_pathspecs(args)?;
+    let implicit_target = args.target.is_none() && !args.pathspec_separator;
     let target = args
         .target
         .as_deref()
@@ -1202,29 +1256,46 @@ async fn normalize_reset_request(args: &ResetArgs) -> Result<ResetRequest, Reset
         .to_string();
 
     if args.pathspec_separator || args.target.is_none() || args.pathspec_from_file.is_some() {
-        return Ok(ResetRequest { target, pathspecs });
+        return Ok(ResetRequest {
+            target,
+            implicit_target,
+            pathspecs,
+        });
     }
 
     let Some(target_arg) = args.target.as_deref() else {
-        return Ok(ResetRequest { target, pathspecs });
+        return Ok(ResetRequest {
+            target,
+            implicit_target,
+            pathspecs,
+        });
     };
     let resolves_as_revision = target_resolves_as_revision(target_arg).await?;
     if resolves_as_revision {
         if pathspec_exists_in_worktree(target_arg) {
             return Err(ResetError::AmbiguousRevisionPath(target_arg.to_string()));
         }
-        return Ok(ResetRequest { target, pathspecs });
+        return Ok(ResetRequest {
+            target,
+            implicit_target: false,
+            pathspecs,
+        });
     }
 
     if pathspec_matches_known_path(target_arg).await? {
         pathspecs.insert(0, target_arg.to_string());
         return Ok(ResetRequest {
             target: DEFAULT_RESET_TARGET.to_string(),
+            implicit_target: true,
             pathspecs,
         });
     }
 
-    Ok(ResetRequest { target, pathspecs })
+    Ok(ResetRequest {
+        target,
+        implicit_target: false,
+        pathspecs,
+    })
 }
 
 async fn target_resolves_as_revision(target: &str) -> Result<bool, ResetError> {
@@ -1250,7 +1321,12 @@ async fn pathspec_matches_known_path(pathspec: &str) -> Result<bool, ResetError>
         .ok_or_else(|| ResetError::InvalidPathspecEncoding(relative_path.display().to_string()))?;
 
     let index = Index::load(path::index()).map_err(|e| ResetError::IndexLoad(e.to_string()))?;
-    if index.get(path_str, 0).is_some() {
+    let all_paths = all_index_paths(&index);
+    let dir_prefix = format!("{path_str}/");
+    if all_paths
+        .iter()
+        .any(|entry_path| entry_path == path_str || entry_path.starts_with(&dir_prefix))
+    {
         return Ok(true);
     }
 
@@ -1272,6 +1348,71 @@ fn pathspec_exists_in_worktree(pathspec: &str) -> bool {
     absolute.symlink_metadata().is_ok() && util::is_sub_path(&absolute, util::working_dir())
 }
 
+fn all_index_paths(index: &Index) -> BTreeSet<String> {
+    (0..=3)
+        .flat_map(|stage| index.tracked_entries(stage))
+        .map(|entry| entry.name.clone())
+        .collect()
+}
+
+fn clear_index_for_unborn_head() -> Result<usize, ResetError> {
+    let index_path = path::index();
+    let existing_entries = match fs::symlink_metadata(&index_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ResetError::SymlinkIndexUnsupported);
+            }
+            let existing =
+                Index::load(&index_path).map_err(|e| ResetError::IndexLoad(e.to_string()))?;
+            all_index_paths(&existing).len()
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
+        Err(err) => {
+            return Err(ResetError::IndexSave(format!(
+                "failed to inspect index '{}': {err}",
+                index_path.display()
+            )));
+        }
+    };
+
+    let parent = index_path.parent().ok_or_else(|| {
+        ResetError::IndexSave(format!(
+            "index path '{}' has no parent",
+            index_path.display()
+        ))
+    })?;
+    let tmp = parent.join(format!(".index-unborn-reset-{}.tmp", uuid::Uuid::new_v4()));
+    let empty = Index::new();
+    if let Err(err) = empty.save(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ResetError::IndexSave(err.to_string()));
+    }
+    if let Err(err) = fs::File::open(&tmp).and_then(|file| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ResetError::IndexSave(format!(
+            "failed to fsync staged index: {err}"
+        )));
+    }
+    fs::rename(&tmp, &index_path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        ResetError::IndexSave(format!("failed to replace index: {err}"))
+    })?;
+
+    #[cfg(debug_assertions)]
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV).is_ok_and(|value| value == "1")
+        && std::env::var("LIBRA_TEST_RESET_UNBORN_POST_REPLACE_FAIL")
+            .is_ok_and(|value| value == "1")
+    {
+        return Err(ResetError::IndexSave(
+            "test-injected post-replace directory fsync failure".to_string(),
+        ));
+    }
+
+    crate::internal::worktree_io::recovery::fsync_dir(parent)
+        .map_err(|err| ResetError::IndexSave(format!("failed to fsync index directory: {err}")))?;
+    Ok(existing_entries)
+}
+
 /// Reset specific files in the index to their state in the target commit.
 /// This function only affects the index, not the working directory.
 async fn reset_pathspecs(
@@ -1287,116 +1428,80 @@ async fn reset_pathspecs(
 
     let index_file = path::index();
     let mut index = Index::load(&index_file).map_err(|e| ResetError::IndexLoad(e.to_string()))?;
+
+    // Containment and parsing (RS-11 / ADR-RS-13): compile the whole pathspec
+    // list against the current working directory and repository worktree so
+    // plain names match files and directory prefixes (including `.`, `./`, and
+    // subdir-relative paths), wildcards/` :(magic)` keep their shared-engine
+    // semantics, and escaping paths (`..`) fail closed with `LBR-CLI-002`.
+    let set = reset_pathspec_set(pathspecs)?;
+
+    let mut all_candidates = all_index_paths(&target_index);
+    all_candidates.extend(all_index_paths(&index));
+    let candidates_pb: Vec<PathBuf> = all_candidates.iter().map(PathBuf::from).collect();
+
+    if !(all_candidates.is_empty() && set.is_full_tree_match())
+        && let Some(spec) = set.unmatched_positive_specs(&candidates_pb).first()
+    {
+        return Err(ResetError::PathspecNotMatched((*spec).to_string()));
+    }
+
+    let selected_paths: Vec<String> = all_candidates
+        .into_iter()
+        .filter(|path_str| set.matches_path(Path::new(path_str)))
+        .collect();
+
     let mut changed = false;
     let mut changed_paths = Vec::new();
 
-    // Containment: a pathspec is workdir-relative, so resolve it against the
-    // working directory and reject anything that escapes the repository (a
-    // `../` traversal). This applies uniformly to command-line and
-    // `--pathspec-from-file` sources. `is_sub_path` normalises `..` components
-    // without touching the filesystem.
-    for pathspec in pathspecs {
-        let absolute = util::workdir_to_absolute(PathBuf::from(pathspec));
-        if !util::is_sub_path(&absolute, util::working_dir()) {
-            return Err(ResetError::PathspecOutsideWorkdir(pathspec.clone()));
-        }
-    }
-
-    // `FIX-AD-01`: compile the WHOLE spec list at once whenever any wildcard /
-    // `:(magic)` spec is present — building a one-spec set per iteration would
-    // turn an `:(exclude)` spec into an exclude-only set, whose positive half
-    // is the whole tree, silently unstaging every path the user did not name
-    // (FIX-AD-01 review P0-1).
-    if pathspecs.iter().any(|spec| pathspec_needs_engine(spec)) {
-        let set = reset_pathspec_set(pathspecs)?;
-        let mut changed = false;
-        let mut changed_paths = Vec::new();
-        let original_tracked = index.tracked_files();
-
-        for entry_path in target_index.tracked_files() {
-            if !set.matches_path(&entry_path) {
-                continue;
+    for path_str in &selected_paths {
+        // ADR-RS-13: remove all stages (0..=3) for every selected path before
+        // installing the target stage-0 entry (if present in target).
+        let mut had_any_stage = false;
+        for stage in 0..=3 {
+            if index.remove(path_str, stage).is_some() {
+                had_any_stage = true;
             }
-            let Some(path_str) = entry_path.to_str() else {
-                continue;
-            };
-            let Some(target_entry) = target_index.get(path_str, 0) else {
-                continue;
-            };
+        }
+
+        if let Some(target_entry) = target_index.get(path_str, 0) {
+            // File/directory conflict cleanup (ADR-RS-13 / Git `read-cache.c`):
+            // when installing a stage-0 entry, remove conflicting stage-0 file
+            // ancestors and stage-0 descendant entries even if outside the
+            // selected set, while preserving unselected stage 1..=3 conflicts.
+            let mut prefix_end = 0;
+            while let Some(slash_offset) = path_str[prefix_end..].find('/') {
+                let ancestor = &path_str[..prefix_end + slash_offset];
+                let _ = index.remove(ancestor, 0);
+                prefix_end += slash_offset + 1;
+            }
+            let child_prefix = format!("{path_str}/");
+            let conflicting_children: Vec<String> = index
+                .tracked_entries(0)
+                .into_iter()
+                .filter(|entry| entry.name.starts_with(&child_prefix))
+                .map(|entry| entry.name.clone())
+                .collect();
+            for child in conflicting_children {
+                let _ = index.remove(&child, 0);
+            }
+
             let blob: git_internal::internal::object::blob::Blob = load_object(&target_entry.hash)
                 .map_err(|e| {
                     object_load_error("blob", target_entry.hash.to_string(), e.to_string())
                 })?;
             let mut entry = IndexEntry::new_from_blob(
-                path_str.to_string(),
+                path_str.clone(),
                 target_entry.hash,
                 blob.data.len() as u32,
             );
             entry.mode = target_entry.mode;
             index.add(entry);
             changed = true;
-            changed_paths.push(path_str.to_string());
-        }
-
-        let to_remove: Vec<String> = index
-            .tracked_files()
-            .iter()
-            .filter(|entry_path| set.matches_path(entry_path))
-            .filter_map(|entry_path| entry_path.to_str().map(ToString::to_string))
-            .filter(|path_str| target_index.get(path_str, 0).is_none())
-            .collect();
-        for path_str in to_remove {
-            index.remove(&path_str, 0);
+            changed_paths.push(path_str.clone());
+        } else if had_any_stage {
             changed = true;
-            changed_paths.push(path_str);
-        }
-
-        // A positive spec that selected nothing is still an error (the same
-        // contract the exact-path branch below keeps per spec).
-        let mut candidates: Vec<PathBuf> = target_index.tracked_files();
-        candidates.extend(original_tracked);
-        if let Some(spec) = set.unmatched_positive_specs(&candidates).first() {
-            return Err(ResetError::PathspecNotMatched((*spec).to_string()));
-        }
-
-        if changed {
-            index
-                .save(&index_file)
-                .map_err(|e| ResetError::IndexSave(e.to_string()))?;
-        }
-        return Ok(changed_paths);
-    }
-
-    for pathspec in pathspecs {
-        let relative_path = util::workdir_to_current(PathBuf::from(pathspec));
-        let path_str = relative_path.to_str().ok_or_else(|| {
-            ResetError::InvalidPathspecEncoding(relative_path.display().to_string())
-        })?;
-        match target_index.get(path_str, 0) {
-            Some(target_entry) => {
-                let blob: git_internal::internal::object::blob::Blob =
-                    load_object(&target_entry.hash).map_err(|e| {
-                        object_load_error("blob", target_entry.hash.to_string(), e.to_string())
-                    })?;
-                let mut entry = IndexEntry::new_from_blob(
-                    path_str.to_string(),
-                    target_entry.hash,
-                    blob.data.len() as u32,
-                );
-                entry.mode = target_entry.mode;
-                index.add(entry);
-                changed = true;
-                changed_paths.push(pathspec.clone());
-            }
-            None => {
-                if index.get(path_str, 0).is_some() {
-                    index.remove(path_str, 0);
-                    changed = true;
-                    changed_paths.push(pathspec.clone());
-                } else {
-                    return Err(ResetError::PathspecNotMatched(pathspec.clone()));
-                }
-            }
+            changed_paths.push(path_str.clone());
         }
     }
 
@@ -1413,20 +1518,24 @@ async fn reset_pathspecs(
 /// commands share one ceiling.
 const MAX_PATHSPEC_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// `FIX-AD-01`: whether a raw spec uses the shared engine's wildcard / magic
-/// forms (and therefore needs expansion rather than an exact-path lookup).
-fn pathspec_needs_engine(raw: &str) -> bool {
-    raw.starts_with(':') || raw.contains(['*', '?', '['])
-}
-
-/// `FIX-AD-01`: build a shared-engine pathspec set for `reset`.
+/// Build a shared-engine pathspec set for `reset`, resolving relative paths
+/// against the current directory when inside the repository worktree.
 fn reset_pathspec_set(raw: &[String]) -> Result<PathspecSet, ResetError> {
     let workdir = util::working_dir();
     let current_dir = std::env::current_dir().map_err(|error| {
         ResetError::PathspecOutsideWorkdir(format!("failed to resolve current directory: {error}"))
     })?;
-    PathspecSet::from_workdir(raw, &current_dir, &workdir)
-        .map_err(|error| ResetError::PathspecNotMatched(error.to_string()))
+    let canonical_workdir = fs::canonicalize(&workdir).unwrap_or_else(|_| workdir.clone());
+    let canonical_cwd = fs::canonicalize(&current_dir).unwrap_or_else(|_| current_dir.clone());
+    let base_dir = if util::is_sub_path(&canonical_cwd, &canonical_workdir) {
+        canonical_cwd
+    } else {
+        canonical_workdir.clone()
+    };
+    PathspecSet::from_workdir(raw, &base_dir, &canonical_workdir).map_err(|error| match error {
+        PathspecError::OutsideRepository { spec, .. } => ResetError::PathspecOutsideWorkdir(spec),
+        other => ResetError::PathspecNotMatched(other.to_string()),
+    })
 }
 
 /// Resolve the pathspecs the reset should operate on.
@@ -1615,7 +1724,10 @@ fn validate_guarded_relative_path(path: &Path) -> Result<(), ResetError> {
             path.display()
         )));
     }
-    if matches!(first, Some(Component::Normal(name)) if name == ".libra") {
+    if matches!(
+        first,
+        Some(Component::Normal(name)) if name.to_string_lossy().eq_ignore_ascii_case(".libra")
+    ) {
         return Err(ResetError::RevisionCorrupt(format!(
             "reset index/tree path '{}' targets repository metadata",
             path.display()
@@ -3672,7 +3784,8 @@ fn install_target_entry_noreplace(
 
 fn restore_resource_from_backup(
     workdir: &Path,
-    bdir: &Path,
+    gitdir: &Path,
+    op_uuid: &str,
     res: &mut crate::internal::worktree_io::recovery::ResetResourceRecord,
 ) -> Result<(), ResetError> {
     use crate::{
@@ -3768,14 +3881,13 @@ fn restore_resource_from_backup(
             }
             EntryKind::File | EntryKind::Other => {
                 if let Some(backup_rel) = res.backup_rel_path.as_deref() {
-                    let backup_path = bdir.join(backup_rel);
-                    let bytes = fs::read(&backup_path).map_err(|e| {
-                        ResetError::WorktreeRestore(format!(
-                            "read backup {} for {}: {e}",
-                            backup_path.display(),
-                            res.path
-                        ))
-                    })?;
+                    let bytes = recovery::read_backup_file_nofollow(gitdir, op_uuid, backup_rel)
+                        .map_err(|e| {
+                            ResetError::WorktreeRestore(format!(
+                                "read backup {} for {}: {e}",
+                                backup_rel, res.path
+                            ))
+                        })?;
                     recovery::install_bytes_noreplace_fsync(
                         &full_path,
                         &bytes,
@@ -3802,8 +3914,6 @@ fn rollback_hard_reset_from_manifest(
 ) -> Result<(), ResetError> {
     use crate::internal::worktree_io::recovery::{self, ResetRecoveryPhase};
 
-    let bdir = recovery::backups_dir(gitdir, &manifest.op_uuid);
-
     // Restore index from backup if it was modified by us (without clobbering
     // external edits).
     let index_path = gitdir.join("index");
@@ -3814,16 +3924,17 @@ fn rollback_hard_reset_from_manifest(
             && (manifest.index_backup.post_identity.is_none()
                 || current_idx == manifest.index_backup.post_identity);
         if should_restore_idx {
-            let backup_idx = bdir.join(backup_rel);
-            if backup_idx.exists() {
-                let bytes = fs::read(&backup_idx).map_err(|e| {
-                    ResetError::IndexSave(format!(
-                        "read index backup {}: {e}",
-                        backup_idx.display()
-                    ))
-                })?;
-                recovery::write_file_atomic_fsync(&index_path, &bytes)
-                    .map_err(|e| ResetError::IndexSave(format!("restore index backup: {e}")))?;
+            match recovery::read_backup_file_nofollow(gitdir, &manifest.op_uuid, backup_rel) {
+                Ok(bytes) => {
+                    recovery::write_file_atomic_fsync(&index_path, &bytes)
+                        .map_err(|e| ResetError::IndexSave(format!("restore index backup: {e}")))?;
+                }
+                Err(recovery::ResetRecoveryError::NotFound(_)) => {}
+                Err(e) => {
+                    return Err(ResetError::IndexSave(format!(
+                        "read index backup {backup_rel}: {e}"
+                    )));
+                }
             }
         }
     }
@@ -3838,13 +3949,34 @@ fn rollback_hard_reset_from_manifest(
     dirs_to_create.sort_by_key(|p| p.components().count());
     dirs_to_create.dedup();
     for rel_dir in dirs_to_create {
-        let full_dir = workdir.join(rel_dir);
-        fs::create_dir_all(&full_dir).map_err(|e| {
-            ResetError::WorktreeRestore(format!(
-                "restore removed directory {} during rollback: {e}",
-                rel_dir.display()
-            ))
-        })?;
+        validate_guarded_relative_path(rel_dir)?;
+        let mut cursor = workdir.to_path_buf();
+        for comp in rel_dir.components() {
+            cursor.push(comp.as_os_str());
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(ResetError::WorktreeRestore(format!(
+                        "refusing to traverse symlink '{}' during rollback directory restore",
+                        cursor.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&cursor).map_err(|err| {
+                        ResetError::WorktreeRestore(format!(
+                            "restore removed directory {} during rollback: {err}",
+                            rel_dir.display()
+                        ))
+                    })?;
+                }
+                Err(e) => {
+                    return Err(ResetError::WorktreeRestore(format!(
+                        "inspect directory {} during rollback: {e}",
+                        cursor.display()
+                    )));
+                }
+            }
+        }
     }
 
     // Restore worktree resources deepest-first (to clear nested files first)
@@ -3857,7 +3989,12 @@ fn rollback_hard_reset_from_manifest(
         ) {
             continue;
         }
-        restore_resource_from_backup(workdir, &bdir, &mut manifest.resources[idx])?;
+        restore_resource_from_backup(
+            workdir,
+            gitdir,
+            &manifest.op_uuid,
+            &mut manifest.resources[idx],
+        )?;
     }
 
     // Restore exact Unix permissions on removed empty directories deepest-first
@@ -3872,9 +4009,37 @@ fn rollback_hard_reset_from_manifest(
             .collect();
         dir_modes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
         for (rel_dir, unix_mode) in dir_modes {
-            let full_dir = workdir.join(rel_dir);
-            if full_dir.exists() {
-                fs::set_permissions(&full_dir, fs::Permissions::from_mode(unix_mode)).map_err(
+            validate_guarded_relative_path(rel_dir)?;
+            let mut cursor = workdir.to_path_buf();
+            let mut valid_target = true;
+            for comp in rel_dir.components() {
+                cursor.push(comp.as_os_str());
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(ResetError::WorktreeRestore(format!(
+                            "refusing to set permissions through symlink '{}'",
+                            cursor.display()
+                        )));
+                    }
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        valid_target = false;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        valid_target = false;
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(ResetError::WorktreeRestore(format!(
+                            "inspect directory {} during rollback: {e}",
+                            cursor.display()
+                        )));
+                    }
+                }
+            }
+            if valid_target {
+                fs::set_permissions(&cursor, fs::Permissions::from_mode(unix_mode)).map_err(
                     |e| {
                         ResetError::WorktreeRestore(format!(
                             "restore permissions for directory {} during rollback: {e}",
@@ -4501,7 +4666,7 @@ async fn perform_hard_reset_durable(
         let target_mode = manifest.resources[idx].target_mode.unwrap_or(0o100644);
         let rel_path = PathBuf::from(&manifest.resources[idx].path);
         let full_path = workdir.join(&rel_path);
-        let blob_oid = ObjectHash::from_str(&blob_oid_str)
+        let blob_oid = crate::internal::object_format::parse_repo_oid(&blob_oid_str)
             .map_err(|e| object_load_error("blob", blob_oid_str.clone(), e.to_string()))?;
         if let Err(err) =
             install_target_entry_noreplace(&full_path, &rel_path, &blob_oid, target_mode)
@@ -4517,8 +4682,11 @@ async fn perform_hard_reset_durable(
         files_restored += 1;
     }
 
-    // Stage & atomically fsync the new index.
-    let new_index = index_for_commit(&target_commit_id)?;
+    // Stage & atomically fsync the new index, preserving skip-worktree bits
+    // across the rebuild (matching Git's `unpack_trees(reset)`).
+    let previous_index = Index::load(&index_path).unwrap_or_else(|_| Index::new());
+    let mut new_index = index_for_commit(&target_commit_id)?;
+    crate::utils::index_ext::preserve_skip_worktree_from(&previous_index, &mut new_index);
     if let Err(err) = save_index_atomic_fsync(&new_index, &index_path) {
         let _ = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
         return Err(err);
@@ -4738,25 +4906,41 @@ async fn run_reset_recover(args: &ResetArgs, output: &OutputConfig) -> CliResult
             let items: Vec<serde_json::Value> = manifests
                 .iter()
                 .map(|(path, manifest)| {
+                    let backups: Vec<serde_json::Value> =
+                        recovery::remaining_backups(&scope.gitdir, manifest)
+                            .into_iter()
+                            .map(|(logical_path, backup_path)| {
+                                serde_json::json!({
+                                    "path": logical_path,
+                                    "backup_path": backup_path.display().to_string(),
+                                })
+                            })
+                            .collect();
                     serde_json::json!({
                         "op_uuid": manifest.op_uuid,
+                        "status": manifest.phase,
                         "phase": manifest.phase,
                         "incomplete": recovery::is_manifest_incomplete(manifest),
                         "external_ref_conflict": manifest.external_ref_conflict,
                         "target_oid": manifest.target_oid,
                         "manifest_path": path.display().to_string(),
+                        "backups": backups,
                     })
                 })
                 .collect();
             emit_json_data("reset", &serde_json::json!({ "recoveries": items }), output)?;
         } else if !output.quiet {
             for (path, manifest) in &manifests {
+                let backups = recovery::remaining_backups(&scope.gitdir, manifest);
                 println!(
                     "{}\t{:?}\t{}",
                     manifest.op_uuid,
                     manifest.phase,
                     path.display()
                 );
+                for (logical_path, backup_path) in backups {
+                    println!("  backup: {logical_path}\t{}", backup_path.display());
+                }
             }
         }
         return Ok(());
@@ -4861,16 +5045,33 @@ pub async fn recover_reset_hard_operation(
                     .with_stable_code(StableErrorCode::ConflictOperationBlocked)
             })?;
 
+        if !recovery::validate_op_uuid(&op_uuid_owned) {
+            return Err(CliError::fatal(format!(
+                "invalid reset recovery operation id '{op_uuid_owned}'"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
         let mpath = recovery::manifest_path(&scope_clone.gitdir, &op_uuid_owned);
         let mut manifest = recovery::read_manifest(&mpath).map_err(|e| match e {
-            recovery::ResetRecoveryError::NotFound(_) => CliError::fatal(e.to_string())
-                .with_stable_code(StableErrorCode::CliInvalidTarget),
+            recovery::ResetRecoveryError::NotFound(_) => {
+                CliError::fatal(format!("reset recovery '{op_uuid_owned}' was not found"))
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+            }
             recovery::ResetRecoveryError::CorruptManifest { .. } => CliError::fatal(e.to_string())
                 .with_stable_code(StableErrorCode::RepoCorrupt),
             other => {
                 CliError::fatal(other.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
         })?;
+        if manifest.op_uuid != op_uuid_owned {
+            return Err(CliError::fatal(format!(
+                "corrupt reset recovery manifest {}: op_uuid '{}' does not match requested '{}'",
+                mpath.display(),
+                manifest.op_uuid,
+                op_uuid_owned
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
 
         let receipt = recovery::check_commit_journal_receipt(&scope_clone, &op_uuid_owned)
             .await
@@ -4922,12 +5123,15 @@ pub async fn recover_reset_hard_operation(
             // Reconcile index & worktree idempotently to committed target without
             // clobbering post-install user edits. Fail closed on index errors so
             // recovery cannot mark COMMITTED with an unreconciled index.
-            let target_oid = ObjectHash::from_str(&manifest.target_oid).map_err(|e| {
-                CliError::fatal(format!("invalid target_oid in manifest: {e}"))
-                    .with_stable_code(StableErrorCode::RepoCorrupt)
-            })?;
+            let target_oid = crate::internal::object_format::parse_repo_oid(&manifest.target_oid)
+                .map_err(|e| {
+                    CliError::fatal(format!("invalid target_oid in manifest: {e}"))
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
             let index_path = gitdir.join("index");
-            let target_idx = index_for_commit(&target_oid).map_err(CliError::from)?;
+            let previous_idx = Index::load(&index_path).unwrap_or_else(|_| Index::new());
+            let mut target_idx = index_for_commit(&target_oid).map_err(CliError::from)?;
+            crate::utils::index_ext::preserve_skip_worktree_from(&previous_idx, &mut target_idx);
             let current_idx = recovery::capture_file_identity(&index_path).map_err(|e| {
                 CliError::fatal(format!("failed to inspect index '{}': {e}", index_path.display()))
                     .with_stable_code(StableErrorCode::IoReadFailed)
@@ -4959,10 +5163,13 @@ pub async fn recover_reset_hard_operation(
                     if res.installed_identity.is_some() && current_id == res.installed_identity {
                         res.outcome = ResourceRecoveryOutcome::Committed;
                     } else if current_id.is_none() {
-                        let blob_oid = ObjectHash::from_str(blob_oid_str).map_err(|e| {
-                            CliError::fatal(e.to_string())
-                                .with_stable_code(StableErrorCode::RepoCorrupt)
-                        })?;
+                        let blob_oid =
+                            crate::internal::object_format::parse_repo_oid(blob_oid_str).map_err(
+                                |e| {
+                                    CliError::fatal(e.to_string())
+                                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                                },
+                            )?;
                         install_target_entry_noreplace(
                             &full_path,
                             rel_path,
@@ -5338,7 +5545,14 @@ fn worktree_entry_matches(
 ) -> Result<bool, ResetError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
         Err(error) => {
             return Err(ResetError::WorktreeRead(format!(
                 "failed to inspect file {}: {}",
@@ -5711,6 +5925,9 @@ fn render_reset_output(result: &ResetOutput, output: &OutputConfig) -> CliResult
     }
 
     if result.pathspecs.is_empty() {
+        if result.commit.is_empty() {
+            return Ok(());
+        }
         if result.subject.is_empty() {
             println!("HEAD is now at {}", result.short_commit);
         } else {
@@ -6121,6 +6338,14 @@ mod tests {
         assert_eq!(
             ResetError::RecoveryCorrupt("bad json".to_string()).stable_code(),
             StableErrorCode::RepoCorrupt,
+        );
+        assert_eq!(
+            ResetError::SymlinkIndexUnsupported.stable_code(),
+            StableErrorCode::CliInvalidTarget,
+        );
+        assert_eq!(
+            ResetError::SymlinkIndexUnsupported.to_string(),
+            "refusing to reset index: index is a symbolic link",
         );
         // Rollback delegates to its primary error's stable_code via
         // recursion; pinning the delegation surfaces a future change

@@ -10,6 +10,8 @@ libra reset -p/--patch [<tree-ish>] [--] [<pathspec>...]
 libra reset <pathspec>...
 libra reset [<target>] [--] <pathspec>...
 libra reset [<target>] --pathspec-from-file=<file> [--pathspec-file-nul]
+libra reset --recover --list
+libra reset --recover <uuid> [--confirm <path>]
 ```
 
 ## Description
@@ -35,7 +37,23 @@ A path-scoped reset removes an intent-to-add entry (`libra add -N`) from the
 index, leaving the worktree file untracked — Git's `reset <path>` behavior. The
 same applies to `libra restore --staged`.
 
-When pathspecs are provided, the command performs a targeted mixed reset: only the named files are reset in the index to match the target commit, without moving HEAD. This is the primary way to un-stage specific files. Like Git, a bare first positional that is a known path and not a revision is treated as a pathspec with target `HEAD`, so `libra reset src/lib.rs` is equivalent to `libra reset HEAD -- src/lib.rs`. If a token is both a revision and a filename, reset refuses it as ambiguous; use `libra reset <revision> -- <file>` for a target revision or `libra reset -- <file>` for a path. Pathspecs are incompatible with `--soft`, `--hard`, `--merge`, and `--keep`. When a pathspec reset restores a symlink from the target commit, the index entry keeps mode `120000` and the blob remains the link target bytes. Plain names match their exact index path; a wildcard or `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)` spec is expanded through the shared pathspec engine, matching every target and current index entry it covers (`--literal-pathspecs` turns them literal).
+When pathspecs are provided, the command performs a targeted mixed reset: only the named files are reset in the index to match the target commit, without moving HEAD. This is the primary way to un-stage specific files. Like Git, a bare first positional that is a known path and not a revision is treated as a pathspec with target `HEAD`, so `libra reset src/lib.rs` is equivalent to `libra reset HEAD -- src/lib.rs`. If a token is both a revision and a filename, reset refuses it as ambiguous; use `libra reset <revision> -- <file>` for a target revision or `libra reset -- <file>` for a path. Pathspecs are incompatible with `--soft`, `--hard`, `--merge`, and `--keep`. When a pathspec reset restores a symlink from the target commit, the index entry keeps mode `120000` and the blob remains the link target bytes. Following Git, plain names match files exactly or directories by prefix (`.` matches the current directory, and relative paths resolve from the current subdirectory); wildcard or `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)` specs are expanded through the shared pathspec engine (`--literal-pathspecs` turns them literal). For every selected path across both the target tree and all current index stages (0–3), all conflict stages are cleared and replaced by the target entry (or removed when absent from the target); file/directory transitions also clear conflicting stage-0 ancestors or descendants while preserving unselected stage 1–3 entries.
+
+### Unborn HEAD
+
+When `HEAD` is unborn (for example, on a freshly initialized repository or after `libra switch --orphan <name>` / `libra checkout -f --orphan <name>`) and no explicit target is provided:
+
+- `libra reset` (default `--mixed`) and `libra reset --hard` clear the index atomically while leaving working-tree files untouched (they become untracked) and keeping the current branch name and unborn `HEAD` unchanged. Human output is silent (matching Git), and `--json` / `--machine` keep the existing schema with empty strings for `commit`, `short_commit`, and `subject`, `null` for `previous_commit`, the cleared entry count in `files_unstaged`, and `0` in `files_restored`.
+- If `.libra/index` is a symbolic link, reset fails closed with `LBR-CLI-003` (`refusing to reset index: index is a symbolic link`) without following or modifying the link target.
+- `libra reset --soft` and any explicit target (including explicit `libra reset HEAD` and `libra reset --hard HEAD`) still fail closed on an unborn `HEAD` with `LBR-REPO-003` (exit 128).
+
+### Crash recovery and `--recover`
+
+When an interrupted `libra reset --hard` leaves an unfinished manifest under `<gitdir>/info/reset-recovery/<uuid>.json`, Libra blocks `status` and all mutating commands (including `read-tree`, cross-worktree `worktree remove` / `worktree move`, and `cloud restore`) with `LBR-CONFLICT-002` (exit 128), naming the `operation_id` and `manifest_path`:
+
+- `libra reset --recover --list`: lists every recovery manifest with its UUID, status, manifest path, and remaining unconfirmed backup paths (read-only; allowed while recovery is pending).
+- `libra reset --recover <uuid>`: idempotently completes or rolls back only `<uuid>` under the worktree `ScopeLease`, converging the outer operation status while preserving quarantined backups.
+- `libra reset --recover <uuid> --confirm <path>`: deletes only the explicitly named quarantined backup file belonging to `<uuid>`. Unknown UUIDs and paths outside that manifest fail with `LBR-CLI-003` (exit 129); missing paths, directory prefixes, and globs fail with `LBR-CLI-002` (exit 129) without altering any backup or manifest. After recovery completes, `--list` continues showing unconfirmed backups until each is confirmed.
 
 A whole-tree reset (no pathspecs) ends a stopped sequence item only when its resulting index has no unresolved conflict stages: it clears a stopped single-commit cherry-pick or revert, so the next pick or revert starts cleanly. A multi-commit sequence keeps its remaining commits and records that the stopped commit was concluded here; finish it with `libra cherry-pick --skip` (or `--quit`) or `libra revert --skip` to apply remaining commits on the reset target. `libra revert --abort` instead restores the pre-revert HEAD/index/tracked files and discards later tracked changes. A reset with pathspecs changes no sequence state, and in-progress rebase metadata is left alone. A whole-tree reset also clears an in-progress merge (`merge-state.json`); if that merge held an autostash, the held commit is promoted into the stash list first. Promotion failure leaves both merge sidecars in place and still exits 0 with a warning naming `libra merge --abort`. When a merge is in progress or the index contains unmerged entries, whole-tree `--soft` and `--keep` resets refuse before writing with `Cannot do a soft reset in the middle of a merge.` or `Cannot do a keep reset in the middle of a merge.` (`LBR-REPO-003`, exit 128, matching Git). Because `--merge` clears unmerged conflict stages by resetting those paths to the target, it also concludes any stopped cherry-pick or revert sequence (just like `--mixed` and `--hard`). If the post-reset index cannot be read, state is also preserved with a warning; the already-completed reset is not rolled back. If other bookkeeping fails, the reset still succeeds and the leftover state is named in a warning. In a repository with linked-worktree history (including removed worktrees), a common-storage revert sidecar without proven main-worktree ownership is left byte-for-byte unchanged. Reset still succeeds and warns to inspect it with `libra worktree doctor`; it neither deletes that evidence nor assigns it a new owner.
 
@@ -64,6 +82,9 @@ Revert currently stores textual conflicts as stage-0 blobs. A whole-tree reset a
 | | `--pathspec-file-nul` | | Treat `--pathspec-from-file` input as NUL-separated rather than line-separated. No-op without `--pathspec-from-file` |
 | | `--no-refresh` | | Accepted for Git compatibility; a no-op in Libra (see below) |
 | `-p` | `--patch` | optional `[<tree-ish>]` | Interactively unstage or apply hunks to the index. `--[no-]auto-advance` last-wins |
+| | `--recover` | optional `<uuid>` | Inspect or recover an interrupted `reset --hard` operation (pair with `--list` or `<uuid> [--confirm <path>]`) |
+| | `--list` | | With `--recover`, list recovery manifests, statuses, and remaining backup paths |
+| | `--confirm` | `<path>` | With `--recover <uuid>`, delete a single explicitly named quarantined backup file |
 
 ### Reading pathspecs from a file
 
@@ -262,7 +283,11 @@ Mixed mode is the safest general-purpose reset: it un-stages changes without dis
 | AI-managed branch target (`intent`, `traces`, `agent-traces`) | `LBR-CLI-003` | "Libra-managed branches like 'intent' and 'traces' cannot be used as reset targets." |
 | Blob or unknown `reset -p` target | `LBR-CLI-003` | exits 129 with `LBR-CLI-003` for a blob or unknown `reset -p` target (Git: 128) |
 | Ambiguous revision/path token | `LBR-CLI-002` | "use '--' to separate paths from revisions, like 'libra reset <revision> -- <file>' or 'libra reset -- <file>'." |
-| HEAD is unborn | `LBR-REPO-003` | "create a commit first before resetting HEAD." |
+| HEAD is unborn (`--soft` or explicit target, including `HEAD`) | `LBR-REPO-003` | "create a commit first before resetting HEAD." |
+| Index is a symbolic link during unborn reset | `LBR-CLI-003` | "remove or dereference the index symbolic link before running reset." |
+| Unfinished `reset --hard` recovery blocks command | `LBR-CONFLICT-002` | Lists `operation_id` and `manifest_path`; resolve with `libra reset --recover <uuid>` |
+| Unknown recovery UUID or backup path outside UUID manifest | `LBR-CLI-003` | Check `libra reset --recover --list` (exit 129; no files modified) |
+| Invalid `--confirm` path (empty, directory prefix, or glob) | `LBR-CLI-002` | Specify an explicit file path from the manifest (exit 129; no files modified) |
 | Failed to resolve HEAD | `LBR-IO-001` | "check whether the repository database is readable." |
 | HEAD reference corrupt | `LBR-REPO-002` | "the HEAD reference or branch metadata may be corrupted." |
 | Object load failure | `LBR-REPO-002` | "the object store may be corrupted." |

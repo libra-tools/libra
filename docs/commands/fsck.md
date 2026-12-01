@@ -45,6 +45,17 @@ Print detailed progress information during verification.
 libra fsck --verbose
 ```
 
+### `--progress` / `--no-progress`
+
+fsck --progress and --no-progress are booleans. Passing multiple boolean flags resolves last-one-wins, and any subcommand-level boolean overrides a root-level `--progress=<MODE>` flag (while root-level `libra --progress=none fsck` suppresses progress when no subcommand boolean is given). Separated values such as `libra fsck --progress=text` exit 129 (`LBR-CLI-002`), and `libra fsck --progress <object-id>` preserves `<object-id>` as a positional argument. Object directory and pack progress lines stay on stdout in Libra (Git writes progress to stderr).
+
+```bash
+libra fsck --progress                # Show object directory / pack progress lines
+libra fsck --no-progress             # Suppress progress lines
+libra fsck --progress <object-id>    # Verify a single object without consuming its OID as a mode
+libra --progress=none fsck           # Suppress progress via root-level global mode
+```
+
 ### `--no-reflogs`
 
 Skip reflog validation. By default, reflogs are used as starting points for reachability analysis.

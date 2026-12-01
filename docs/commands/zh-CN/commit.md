@@ -242,7 +242,7 @@ libra commit --author "Jane Doe <jane@example.com>" -m "Patch"
 
 ### `--date <DATE>`
 
-设置新提交的 author date。committer date 仍取当前时间，除非设置 `GIT_COMMITTER_DATE`。支持 Git raw 日期（`<unix> <+HHMM|-HHMM>`）、RFC 3339、`YYYY-MM-DD HH:MM:SS +HHMM`、`YYYY-MM-DD`、`2 days ago` 这类相对日期，以及 Unix timestamp。`--date` 优先于 `GIT_AUTHOR_DATE`。
+设置新提交的 author date。committer date 仍取当前时间，除非设置 `GIT_COMMITTER_DATE`。支持 Git raw 日期（`<unix> <+HHMM|-HHMM>`）、RFC 3339、`YYYY-MM-DD HH:MM:SS +HHMM`、无时区本地时间 `YYYY-MM-DD HH:MM[:SS]`、`YYYY-MM-DD`、`2 days ago` 这类相对日期，以及 Unix timestamp。`GIT_COMMITTER_DATE`/`GIT_AUTHOR_DATE`/`--date` 按本地时区解析 `YYYY-MM-DD HH:MM[:SS]` 并写入本地 `+HHMM` 偏移；DST 回拨歧义（fold）确定性选择最早瞬间，DST 跳变空洞（gap）以 `LBR-CLI-002`（`local time does not exist`）fail-closed。`--date` 优先于 `GIT_AUTHOR_DATE`。
 
 ```bash
 libra commit --date "1700000000 +0000" -m "Backdated author timestamp"
@@ -293,7 +293,7 @@ libra commit --no-status       # 本次省略状态段
 
 ### `--no-gpg-sign`
 
-强制生成未签名提交：跳过本次提交的 Libra vault GPG 签名，对齐 `git commit --no-gpg-sign`。Git 兼容的 `commit.gpgSign=true|false` 默认值优先于 `vault.signing`：`true` 使用已配置的签名来源强制签名，`false` 禁用签名；未配置时继续使用 `vault.signing`。显式 CLI 签名标志优先于配置；与 `-S`/`--gpg-sign` 同时使用时，最后一个标志生效。
+强制生成未签名提交：跳过本次提交的 Libra vault GPG 签名，对齐 `git commit --no-gpg-sign`。`vault.signing` 接受 Git bool-or-int 写法（`true`/`yes`/`on`/`1`/`1k` 及其否定形式 `false`/`no`/`off`/`0`）。Git 兼容的 `commit.gpgSign=true|false` 优先于 `vault.signing`：`true` 使用已配置的签名来源强制签名，`false` 禁用签名；未配置时继承 `vault.signing`。`-S`/`--gpg-sign` 在配置关闭时仍强制签名，`--no-gpg-sign` 在配置开启时抑制签名，显式 CLI 签名标志同时出现时最后一个生效。配置读取失败（`LBR-IO-001`）、非布尔值（`LBR-CLI-002`）或缺少仓库 unseal key（`LBR-AUTH-001`）一律 fail-closed，不写 commit 对象且保持 `HEAD` 不变，绝不静默生成未签名提交。
 
 ```bash
 libra commit --no-gpg-sign -m "message"

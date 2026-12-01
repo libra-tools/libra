@@ -1918,6 +1918,80 @@ fn rewrite_index_pack_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::f
     out
 }
 
+/// Rewrite Git-style boolean `fsck --progress` / `--no-progress` flags into
+/// global `--progress=<MODE>` (ADR-I1046-01 / I1046-01).
+///
+/// Only acts when the subcommand is `fsck`. Multiple boolean flags after `fsck`
+/// (before `--`) resolve last-one-wins and override any root-level `--progress`.
+/// Separated values such as `fsck --progress=text` are rejected with exit 129
+/// (`LBR-CLI-002`). Tokens after `--` are left untouched.
+fn rewrite_fsck_progress_args(args: Vec<std::ffi::OsString>) -> CliResult<Vec<std::ffi::OsString>> {
+    let Some((fsck_index, from_double_dash)) = find_subcommand_index(&args) else {
+        return Ok(args);
+    };
+    if !matches!(args.get(fsck_index), Some(name) if name == "fsck") {
+        return Ok(args);
+    }
+
+    let mut last_bool_mode: Option<&'static str> = None;
+    let mut after_double_dash = false;
+    let mut tail: Vec<std::ffi::OsString> =
+        Vec::with_capacity(args.len().saturating_sub(fsck_index));
+    for arg in args.iter().skip(fsck_index + 1) {
+        if after_double_dash {
+            tail.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            tail.push(arg.clone());
+            continue;
+        }
+        match arg.to_str() {
+            Some("--progress") => {
+                last_bool_mode = Some("text");
+            }
+            Some("--no-progress") => {
+                last_bool_mode = Some("none");
+            }
+            Some(s) if s.starts_with("--progress=") || s.starts_with("--no-progress=") => {
+                return Err(CliError::command_usage(
+                    "option '--progress' for 'fsck' is a boolean flag and does not take a value; use '--progress' or '--no-progress' (or pass global '--progress=<MODE>' before 'fsck')",
+                )
+                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments));
+            }
+            _ => tail.push(arg.clone()),
+        }
+    }
+
+    let mut out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() + 1);
+    let mut skip_next_root_progress_value = false;
+    for (idx, arg) in args.iter().enumerate().take(fsck_index + 1) {
+        if from_double_dash && idx + 1 == fsck_index && arg == "--" {
+            continue;
+        }
+        if idx < fsck_index && last_bool_mode.is_some() {
+            if skip_next_root_progress_value {
+                skip_next_root_progress_value = false;
+                continue;
+            }
+            if arg == "--progress" {
+                skip_next_root_progress_value = true;
+                continue;
+            }
+            if arg.to_str().is_some_and(|s| s.starts_with("--progress=")) {
+                continue;
+            }
+        }
+        out.push(arg.clone());
+    }
+    if let Some(mode) = last_bool_mode {
+        out.push(std::ffi::OsString::from(format!("--progress={mode}")));
+    }
+    out.extend(tail);
+    Ok(out)
+}
+
 /// Rewrite Git-style boolean `push --progress` into the hidden local flag
 /// `--force-progress` before clap parses global `--progress <MODE>` (ADR-PS-04).
 ///
@@ -2704,6 +2778,7 @@ fn pointer_layout_permits(command: &Commands) -> bool {
                 && args.unset_upstream.is_none()
                 && args.edit_description.is_none()
                 && args.rename.is_empty()
+                && args.rename_force.is_empty()
                 && args.copy.is_empty()
                 && args.copy_force.is_empty()
         }
@@ -3413,7 +3488,6 @@ fn command_has_existing_operation_boundary(command: &Commands) -> bool {
         command,
         Commands::Op(_)
             | Commands::Config(_)
-            | Commands::ReadTree(_)
             | Commands::Repack(_)
             | Commands::Maintenance(_)
             | Commands::Gc(_)
@@ -3432,15 +3506,256 @@ fn command_has_existing_operation_boundary(command: &Commands) -> bool {
                 command: command::cloud::CloudCommand::Restore(_),
             })
             | Commands::Reset(command::reset::ResetArgs { recover: true, .. })
+            // `read-tree` acquires its own worktree `ScopeLease` in `execute_safe`
+            // without running `WorkspaceSnapshotter::capture`, which would otherwise
+            // write a tree object for the working tree before `read-tree` inspects a
+            // corrupt/missing tree-ish.
+            | Commands::ReadTree(_)
     ) || matches!(
         command,
         Commands::Worktree(command::worktree::WorktreeArgs {
             command: command::worktree::WorktreeSubcommand::Remove {
                 delete_dir: true,
                 ..
-            },
+            } | command::worktree::WorktreeSubcommand::Move { .. },
         })
     )
+}
+
+/// Exhaustive reset-recovery guard classification (ADR-WC-02 §5 / WC-11b).
+///
+/// Deliberately omits any `_ =>` catch-all on `Commands` so adding a new CLI
+/// command variant fails compilation until its guard policy is explicitly
+/// decided.
+async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
+    match command {
+        // ── Reset: normal modes blocked; `--recover` entries allowed ──────
+        Commands::Reset(args) => !args.recover,
+
+        // ── Status: always blocked while recovery is unfinished ───────────
+        Commands::Status(_) => true,
+
+        // ── Worktree mutations (dry-run previews allowed) ─────────────────
+        Commands::Add(args) => !args.dry_run,
+        Commands::Rm(args) => !args.dry_run,
+        Commands::Mv(args) => !args.dry_run,
+        Commands::Clean(args) => !args.dry_run,
+        Commands::Restore(_)
+        | Commands::Checkout(_)
+        | Commands::Switch(_)
+        | Commands::Apply(_)
+        | Commands::UpdateIndex(_)
+        | Commands::Hydrate(_)
+        | Commands::Mergetool(_)
+        | Commands::Rerere(_)
+        | Commands::ReadTree(_)
+        | Commands::MergeFile(_) => true,
+
+        Commands::Dirty(args) => !args.list,
+        Commands::SparseView(args) => !matches!(
+            args.command,
+            command::sparse_view::SparseViewCommand::List
+                | command::sparse_view::SparseViewCommand::Status
+        ),
+        Commands::Layer(args) => !matches!(
+            args.command,
+            command::layer::LayerCommand::List | command::layer::LayerCommand::Status
+        ),
+        Commands::SymbolicRef(args) => args.target.is_some(),
+
+        // ── Composite / sequencer / remote sync ───────────────────────────
+        Commands::Commit(args) => !(args.dry_run || args.porcelain),
+        Commands::Merge(args) => !args.dry_run,
+        Commands::Rebase(_) | Commands::CherryPick(_) | Commands::Revert(_) | Commands::Am(_) => {
+            true
+        }
+        Commands::Bisect(sub) => !matches!(sub, Bisect::Log | Bisect::View | Bisect::Terms { .. }),
+        Commands::Fetch(_) | Commands::Pull(_) => true,
+        Commands::Stash(sub) => !matches!(sub, Stash::List | Stash::Show { .. }),
+        Commands::Automation(args) => !matches!(
+            args.command,
+            command::automation::AutomationSubcommand::List
+                | command::automation::AutomationSubcommand::History { .. }
+        ),
+        Commands::Sandbox(_) => true,
+
+        // ── Repository refs / plumbing / storage ──────────────────────────
+        Commands::Branch(args) => !command::branch::branch_is_read_only_query(args).await,
+        Commands::Tag(args) => !command::tag::tag_is_read_only_query(args),
+        Commands::Remote(args) => !command::remote::remote_is_read_only_query(args),
+        Commands::Reflog(args) => !command::reflog::reflog_is_read_only_query(args),
+        Commands::Notes(args) => !command::notes::notes_is_read_only_query(args),
+        Commands::UpdateRef(_)
+        | Commands::Replace(_)
+        | Commands::Push(_)
+        | Commands::FastImport(_)
+        | Commands::WriteTree(_)
+        | Commands::CommitTree(_)
+        | Commands::PackObjects(_)
+        | Commands::Bundle(_)
+        | Commands::Lfs(_)
+        | Commands::Deps(_)
+        | Commands::Metadata(_)
+        | Commands::Revision(_) => true,
+        #[cfg(feature = "fastcdc")]
+        Commands::Media(_) => true,
+        Commands::Alternates(args) => !matches!(
+            args.command,
+            command::alternates::AlternatesCommand::Prune { dry_run: true, .. }
+        ),
+        Commands::Cache(args) => !matches!(
+            args.command,
+            command::cache::CacheCommand::Info
+                | command::cache::CacheCommand::Evict { dry_run: true, .. }
+        ),
+
+        // ── Self-bounded commands (excluded from central run_with_operation) ──
+        Commands::Op(args) => !matches!(
+            &args.command,
+            command::op::OpCommand::Log { .. }
+                | command::op::OpCommand::Show { .. }
+                | command::op::OpCommand::Doctor { fix: false, .. }
+                | command::op::OpCommand::Reconcile { dry_run: true }
+                | command::op::OpCommand::Restore { dry_run: true, .. }
+                | command::op::OpCommand::Undo { dry_run: true, .. }
+                | command::op::OpCommand::Redo { dry_run: true, .. }
+                | command::op::OpCommand::Revert { dry_run: true, .. }
+        ),
+        Commands::Worktree(args) => match &args.command {
+            command::worktree::WorktreeSubcommand::List { .. } => false,
+            command::worktree::WorktreeSubcommand::Doctor {
+                adopt_capture_session: None,
+                adopt_info_to: None,
+                clear_common_info: false,
+                ..
+            } => false,
+            command::worktree::WorktreeSubcommand::Doctor { confirm: false, .. } => false,
+            command::worktree::WorktreeSubcommand::Doctor { .. } => true,
+            command::worktree::WorktreeSubcommand::Repair {
+                migrate_layout: true,
+                dry_run: true,
+                ..
+            } => false,
+            command::worktree::WorktreeSubcommand::Repair { .. }
+                if repair_invocation_refused_without_confirmation(&args.command) =>
+            {
+                false
+            }
+            command::worktree::WorktreeSubcommand::Repair { .. }
+            | command::worktree::WorktreeSubcommand::Add { .. }
+            | command::worktree::WorktreeSubcommand::Lock { .. }
+            | command::worktree::WorktreeSubcommand::Unlock { .. }
+            | command::worktree::WorktreeSubcommand::Move { .. }
+            | command::worktree::WorktreeSubcommand::Prune
+            | command::worktree::WorktreeSubcommand::Remove { .. } => true,
+            #[cfg(unix)]
+            command::worktree::WorktreeSubcommand::Umount { .. } => true,
+        },
+        Commands::Config(args) => !config_command_is_read_only(args),
+        Commands::HashObject(args) => args.write,
+        Commands::IndexPack(_)
+        | Commands::Gc(_)
+        | Commands::Repack(_)
+        | Commands::Maintenance(_)
+        | Commands::File(_) => true,
+        Commands::Cloud(args) => {
+            !args.is_managed()
+                && !matches!(
+                    args.command,
+                    command::cloud::CloudCommand::Status(_)
+                        | command::cloud::CloudCommand::Sync(_)
+                        | command::cloud::CloudCommand::Snapshot(_)
+                )
+        }
+        Commands::Service(args) => !matches!(
+            args.command,
+            command::service::ServiceCommand::Status | command::service::ServiceCommand::Events
+        ),
+        Commands::Agent(args) => {
+            !agent_command_is_read_only(args)
+                && !matches!(args.command, command::agent::AgentSubcommand::Hooks(_))
+        }
+        Commands::Review(_) | Commands::Investigate(_) => true,
+
+        // ── Explicitly allowed diagnostics, hooks, global/out-of-repo & pure reads ──
+        Commands::Hooks(_)
+        | Commands::Fsck(_)
+        | Commands::Init(_)
+        | Commands::Clone(_)
+        | Commands::Auth(_)
+        | Commands::Login(_)
+        | Commands::Logout(_)
+        | Commands::Credential(_)
+        | Commands::Log(_)
+        | Commands::Logfile(_)
+        | Commands::Ui(_)
+        | Commands::Upgrade(_)
+        | Commands::LsFiles(_)
+        | Commands::LsTree(_)
+        | Commands::LsRemote(_)
+        | Commands::ShowRef(_)
+        | Commands::ForEachRef(_)
+        | Commands::RevParse(_)
+        | Commands::RevList(_)
+        | Commands::Diff(_)
+        | Commands::DiffTree(_)
+        | Commands::DiffIndex(_)
+        | Commands::DiffFiles(_)
+        | Commands::MergeBase(_)
+        | Commands::Grep(_)
+        | Commands::Blame(_)
+        | Commands::Describe(_)
+        | Commands::Show(_)
+        | Commands::Shortlog(_)
+        | Commands::CatFile(_)
+        | Commands::CheckIgnore(_)
+        | Commands::CheckAttr(_)
+        | Commands::CheckMailmap(_)
+        | Commands::FastExport(_)
+        | Commands::Archive(_)
+        | Commands::FormatPatch(_)
+        | Commands::Mailinfo(_)
+        | Commands::VerifyPack(_)
+        | Commands::CountObjects(_)
+        | Commands::Completions(_)
+        | Commands::Open(_)
+        | Commands::Mega2(_)
+        | Commands::Whoami(_)
+        | Commands::Memory(_)
+        | Commands::Var(_) => false,
+    }
+}
+
+/// Fail-closed pre-dispatch guard for interrupted `reset --hard` recoveries
+/// (ADR-WC-02 §1 / WC-11b).
+async fn enforce_reset_recovery_guard(command: &Commands, gitdir: &Path) -> CliResult<()> {
+    use crate::internal::worktree_io::recovery::{
+        ResetRecoveryError, find_incomplete_reset_recovery, recovery_guard_bypassed_for_test,
+    };
+
+    if recovery_guard_bypassed_for_test() {
+        return Ok(());
+    }
+    if !command_blocked_by_reset_recovery(command).await {
+        return Ok(());
+    }
+    match find_incomplete_reset_recovery(gitdir) {
+        Ok(None) => Ok(()),
+        Ok(Some((op_id, manifest_path))) => Err(CliError::conflict(format!(
+            "unfinished reset --hard recovery '{op_id}' blocks this command; run `libra reset --recover {op_id}` (manifest: '{}')",
+            manifest_path.display()
+        ))
+        .with_stable_code(crate::utils::error::StableErrorCode::ConflictOperationBlocked)
+        .with_detail("operation_id", op_id)
+        .with_detail("manifest_path", manifest_path.display().to_string())),
+        Err(ResetRecoveryError::CorruptManifest { path, detail }) => Err(CliError::fatal(format!(
+            "reset recovery manifest '{}' is corrupt: {detail}",
+            path.display()
+        ))
+        .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt)),
+        Err(err) => Err(CliError::fatal(err.to_string())
+            .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)),
+    }
 }
 
 /// Build metadata for commands that use the central v2 operation boundary.
@@ -3477,6 +3792,8 @@ async fn operation_metadata_for_command(
                 format!("delete branch {name}")
             } else if !args.rename.is_empty() {
                 format!("rename branch {}", args.rename.join(" -> "))
+            } else if !args.rename_force.is_empty() {
+                format!("rename branch {}", args.rename_force.join(" -> "))
             } else if !args.copy.is_empty() {
                 format!("copy branch {}", args.copy.join(" -> "))
             } else if !args.copy_force.is_empty() {
@@ -4682,6 +4999,7 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     let argv = command::commit::rewrite_commit_gpg_sign_args(argv);
     let argv = command::tag::rewrite_tag_n_lines_args(argv);
     let argv = rewrite_index_pack_progress_args(argv);
+    let argv = rewrite_fsck_progress_args(argv)?;
     let argv = rewrite_push_progress_args(argv);
     let argv = rewrite_clone_progress_args(argv);
     let argv = rewrite_reset_pathspec_separator_args(argv);
@@ -4943,6 +5261,10 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
         if let Commands::Reset(reset_args) = &args.command {
             command::reset::validate_core_bare_preflight(reset_args).await?;
         }
+        let recovery_gitdir = crate::internal::worktree_scope::WorktreeScope::request_scope()
+            .map(|scope| scope.gitdir)
+            .unwrap_or_else(|| storage.to_path_buf());
+        enforce_reset_recovery_guard(&args.command, &recovery_gitdir).await?;
     } else if preflight.set_hash_kind {
         set_hash_kind(HashKind::Sha1);
     }
@@ -5426,6 +5748,29 @@ fn operation_error_to_cli(
     error: crate::internal::operation::OperationError,
     remote_prune_name: Option<&str>,
 ) -> CliError {
+    match &error {
+        crate::internal::operation::OperationError::ResetRecoveryPending {
+            op_id,
+            manifest_path,
+        } => {
+            return CliError::conflict(error.to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::ConflictOperationBlocked)
+                .with_detail("operation_id", op_id.clone())
+                .with_detail("manifest_path", manifest_path.display().to_string());
+        }
+        crate::internal::operation::OperationError::LeaseBusy { scope_key, path } => {
+            return CliError::conflict(error.to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::ConflictOperationBlocked)
+                .with_detail("scope_key", scope_key.clone())
+                .with_detail("lock_path", path.clone());
+        }
+        crate::internal::operation::OperationError::WorktreeDetached { gitdir } => {
+            return CliError::conflict(error.to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::ConflictOperationBlocked)
+                .with_detail("gitdir", gitdir.display().to_string());
+        }
+        _ => {}
+    }
     let detail = error.to_string();
     let lower = detail.to_ascii_lowercase();
     // ADR-IN-02 (#473): corrupt stored repository metadata (a reference row or
@@ -7696,6 +8041,496 @@ mod tests {
         let argv = os_argv(&["libra", "rev-parse", "--git-dir"]);
         let out = extract_git_dir_and_work_tree_overrides(argv.clone()).expect("rev-parse");
         assert_eq!(out, argv);
+    }
+
+    #[tokio::test]
+    async fn reset_recovery_guard_classifies_every_command() {
+        use std::collections::BTreeSet;
+
+        use crate::internal::worktree_io::recovery::{
+            IndexBackupRecord, ResetRecoveryManifest, ResetRecoveryPhase,
+            write_manifest_atomic_fsync,
+        };
+
+        // 1. Recursively collect every top-level command name from `Cli::command()`
+        //    so adding a new command cannot silently bypass the guard table.
+        let root_cmd = <Cli as CommandFactory>::command();
+        let mut discovered_top_level: BTreeSet<String> = BTreeSet::new();
+        let mut discovered_subcommands: BTreeSet<String> = BTreeSet::new();
+        fn walk_cmd(cmd: &clap::Command, prefix: &str, out: &mut BTreeSet<String>) {
+            let name = cmd.get_name();
+            if name == "help" {
+                return;
+            }
+            let path = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix} {name}")
+            };
+            out.insert(path.clone());
+            for sub in cmd.get_subcommands() {
+                walk_cmd(sub, &path, out);
+            }
+        }
+        for sub in root_cmd.get_subcommands() {
+            if sub.get_name() == "help" {
+                continue;
+            }
+            discovered_top_level.insert(sub.get_name().to_string());
+            walk_cmd(sub, "", &mut discovered_subcommands);
+        }
+
+        // Prepare a temporary gitdir with an incomplete `reset --hard` manifest.
+        let tmp = tempfile::tempdir().expect("tempdir for reset recovery guard test");
+        let gitdir = tmp.path().join(".libra");
+        let test_uuid = "11111111-2222-4333-8444-555555555555";
+        let manifest = ResetRecoveryManifest {
+            version: 1,
+            op_uuid: test_uuid.to_string(),
+            outer_op_id: None,
+            workspace_id: "main".to_string(),
+            phase: ResetRecoveryPhase::Installed,
+            external_ref_conflict: false,
+            ref_kind: "branch".to_string(),
+            branch_name: Some("main".to_string()),
+            old_oid: "a".repeat(40),
+            target_oid: "b".repeat(40),
+            target_ref_str: "HEAD".to_string(),
+            index_backup: IndexBackupRecord {
+                existed: false,
+                backup_rel_path: None,
+                pre_identity: None,
+                post_identity: None,
+            },
+            resources: Vec::new(),
+            removed_empty_dirs: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let manifest_path =
+            write_manifest_atomic_fsync(&gitdir, &manifest).expect("write incomplete manifest");
+
+        // 2. Explicit classification matrix covering EVERY top-level command
+        //    and every read/write split branch from ADR-WC-02 §5.
+        //    Tuple: (top_level_name, argv, expected_blocked)
+        let cases: Vec<(&str, Vec<&str>, bool)> = vec![
+            // Reset: normal blocked; --recover allowed
+            ("reset", vec!["libra", "reset", "--hard"], true),
+            ("reset", vec!["libra", "reset", "--mixed"], true),
+            ("reset", vec!["libra", "reset", "--soft", "HEAD"], true),
+            (
+                "reset",
+                vec!["libra", "reset", "--recover", "--list"],
+                false,
+            ),
+            (
+                "reset",
+                vec!["libra", "reset", "--recover", test_uuid],
+                false,
+            ),
+            (
+                "reset",
+                vec!["libra", "reset", "--recover", test_uuid, "--confirm", "f"],
+                false,
+            ),
+            // Status: always blocked
+            ("status", vec!["libra", "status"], true),
+            ("status", vec!["libra", "status", "--short"], true),
+            // Worktree mutations & dry-run previews
+            ("add", vec!["libra", "add", "a.txt"], true),
+            ("add", vec!["libra", "add", "--dry-run", "a.txt"], false),
+            ("rm", vec!["libra", "rm", "a.txt"], true),
+            ("rm", vec!["libra", "rm", "--dry-run", "a.txt"], false),
+            ("mv", vec!["libra", "mv", "a.txt", "b.txt"], true),
+            (
+                "mv",
+                vec!["libra", "mv", "--dry-run", "a.txt", "b.txt"],
+                false,
+            ),
+            ("clean", vec!["libra", "clean", "-f"], true),
+            ("clean", vec!["libra", "clean", "-n"], false),
+            ("restore", vec!["libra", "restore", "a.txt"], true),
+            ("checkout", vec!["libra", "checkout", "main"], true),
+            ("switch", vec!["libra", "switch", "main"], true),
+            ("apply", vec!["libra", "apply", "p.patch"], true),
+            (
+                "update-index",
+                vec!["libra", "update-index", "--refresh"],
+                true,
+            ),
+            ("hydrate", vec!["libra", "hydrate", "a.txt"], true),
+            ("mergetool", vec!["libra", "mergetool"], true),
+            ("rerere", vec!["libra", "rerere"], true),
+            ("read-tree", vec!["libra", "read-tree", "HEAD"], true),
+            (
+                "merge-file",
+                vec!["libra", "merge-file", "a", "b", "c"],
+                true,
+            ),
+            ("dirty", vec!["libra", "dirty", "--list"], false),
+            ("dirty", vec!["libra", "dirty", "a.txt"], true),
+            ("sparse-view", vec!["libra", "sparse-view", "list"], false),
+            ("sparse-view", vec!["libra", "sparse-view", "status"], false),
+            ("sparse-view", vec!["libra", "sparse-view", "disable"], true),
+            ("layer", vec!["libra", "layer", "list"], false),
+            ("layer", vec!["libra", "layer", "status"], false),
+            (
+                "layer",
+                vec!["libra", "layer", "add", "--source", "s", "x"],
+                true,
+            ),
+            ("symbolic-ref", vec!["libra", "symbolic-ref", "HEAD"], false),
+            (
+                "symbolic-ref",
+                vec!["libra", "symbolic-ref", "HEAD", "refs/heads/main"],
+                true,
+            ),
+            // Composite / sequencer / remote sync
+            ("commit", vec!["libra", "commit", "-m", "msg"], true),
+            ("commit", vec!["libra", "commit", "--dry-run"], false),
+            ("commit", vec!["libra", "commit", "--porcelain"], false),
+            ("merge", vec!["libra", "merge", "side"], true),
+            ("merge", vec!["libra", "merge", "--dry-run", "side"], false),
+            ("rebase", vec!["libra", "rebase", "main"], true),
+            ("cherry-pick", vec!["libra", "cherry-pick", "HEAD"], true),
+            ("revert", vec!["libra", "revert", "HEAD"], true),
+            ("am", vec!["libra", "am", "p.patch"], true),
+            ("bisect", vec!["libra", "bisect", "log"], false),
+            ("bisect", vec!["libra", "bisect", "view"], false),
+            ("bisect", vec!["libra", "bisect", "terms"], false),
+            ("bisect", vec!["libra", "bisect", "start"], true),
+            ("fetch", vec!["libra", "fetch"], true),
+            ("pull", vec!["libra", "pull"], true),
+            ("stash", vec!["libra", "stash", "list"], false),
+            ("stash", vec!["libra", "stash", "show"], false),
+            ("stash", vec!["libra", "stash", "push"], true),
+            ("automation", vec!["libra", "automation", "list"], false),
+            ("automation", vec!["libra", "automation", "history"], false),
+            ("automation", vec!["libra", "automation", "run"], true),
+            ("sandbox", vec!["libra", "sandbox", "status"], true),
+            // Repository refs / plumbing / storage
+            ("branch", vec!["libra", "branch", "new-br"], true),
+            ("tag", vec!["libra", "tag", "--list"], false),
+            ("tag", vec!["libra", "tag", "v1"], true),
+            ("remote", vec!["libra", "remote", "-v"], false),
+            (
+                "remote",
+                vec![
+                    "libra",
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://example.invalid/r.git",
+                ],
+                true,
+            ),
+            ("reflog", vec!["libra", "reflog", "show"], false),
+            ("reflog", vec!["libra", "reflog", "expire"], true),
+            ("notes", vec!["libra", "notes", "list"], false),
+            ("notes", vec!["libra", "notes", "add", "-m", "hi"], true),
+            (
+                "update-ref",
+                vec!["libra", "update-ref", "refs/heads/x", "HEAD"],
+                true,
+            ),
+            ("replace", vec!["libra", "replace", "-l"], true),
+            ("push", vec!["libra", "push"], true),
+            ("fast-import", vec!["libra", "fast-import"], true),
+            ("write-tree", vec!["libra", "write-tree"], true),
+            (
+                "commit-tree",
+                vec!["libra", "commit-tree", "deadbeef"],
+                true,
+            ),
+            (
+                "pack-objects",
+                vec!["libra", "pack-objects", "--stdout"],
+                true,
+            ),
+            (
+                "bundle",
+                vec!["libra", "bundle", "create", "a.bundle", "HEAD"],
+                true,
+            ),
+            ("lfs", vec!["libra", "lfs", "track"], true),
+            ("deps", vec!["libra", "deps", "list"], true),
+            (
+                "metadata",
+                vec!["libra", "metadata", "get", "--repo", "k"],
+                true,
+            ),
+            (
+                "revision",
+                vec!["libra", "revision", "find", "-n", "1"],
+                true,
+            ),
+            (
+                "alternates",
+                vec!["libra", "alternates", "prune", "--dry-run"],
+                false,
+            ),
+            (
+                "alternates",
+                vec!["libra", "alternates", "add", "/tmp/x"],
+                true,
+            ),
+            ("cache", vec!["libra", "cache", "info"], false),
+            ("cache", vec!["libra", "cache", "evict", "--dry-run"], false),
+            ("cache", vec!["libra", "cache", "evict"], true),
+            // Self-bounded commands
+            ("op", vec!["libra", "op", "log"], false),
+            ("op", vec!["libra", "op", "show", "@{0}"], false),
+            ("op", vec!["libra", "op", "doctor"], false),
+            ("op", vec!["libra", "op", "doctor", "--fix"], true),
+            ("op", vec!["libra", "op", "reconcile", "--dry-run"], false),
+            ("op", vec!["libra", "op", "reconcile"], true),
+            (
+                "op",
+                vec!["libra", "op", "restore", "@{0}", "--dry-run"],
+                false,
+            ),
+            ("op", vec!["libra", "op", "restore", "@{0}"], true),
+            (
+                "op",
+                vec!["libra", "op", "undo", "@{0}", "--dry-run"],
+                false,
+            ),
+            ("op", vec!["libra", "op", "undo", "@{0}"], true),
+            (
+                "op",
+                vec!["libra", "op", "redo", "@{0}", "--dry-run"],
+                false,
+            ),
+            ("op", vec!["libra", "op", "redo", "@{0}"], true),
+            (
+                "op",
+                vec![
+                    "libra",
+                    "op",
+                    "revert",
+                    "@{0}",
+                    "--parent",
+                    "@{1}",
+                    "--dry-run",
+                ],
+                false,
+            ),
+            (
+                "op",
+                vec!["libra", "op", "revert", "@{0}", "--parent", "@{1}"],
+                true,
+            ),
+            ("worktree", vec!["libra", "worktree", "list"], false),
+            ("worktree", vec!["libra", "worktree", "doctor"], false),
+            ("worktree", vec!["libra", "worktree", "add", "wt1"], true),
+            (
+                "worktree",
+                vec![
+                    "libra",
+                    "worktree",
+                    "move",
+                    "--from-path",
+                    "/a",
+                    "--path",
+                    "/b",
+                ],
+                true,
+            ),
+            (
+                "worktree",
+                vec!["libra", "worktree", "remove", "--path", "/a"],
+                true,
+            ),
+            (
+                "worktree",
+                vec![
+                    "libra",
+                    "worktree",
+                    "remove",
+                    "--delete-dir",
+                    "--path",
+                    "/a",
+                ],
+                true,
+            ),
+            ("config", vec!["libra", "config", "--list"], false),
+            (
+                "config",
+                vec!["libra", "config", "set", "user.name", "A"],
+                true,
+            ),
+            ("hash-object", vec!["libra", "hash-object", "a.txt"], false),
+            (
+                "hash-object",
+                vec!["libra", "hash-object", "-w", "a.txt"],
+                true,
+            ),
+            ("index-pack", vec!["libra", "index-pack", "a.pack"], true),
+            ("gc", vec!["libra", "gc"], true),
+            ("repack", vec!["libra", "repack"], true),
+            ("maintenance", vec!["libra", "maintenance", "run"], true),
+            (
+                "file",
+                vec!["libra", "file", "obliterate", "deadbeef"],
+                true,
+            ),
+            ("cloud", vec!["libra", "cloud", "status"], false),
+            ("cloud", vec!["libra", "cloud", "sync"], false),
+            (
+                "cloud",
+                vec!["libra", "cloud", "restore", "--repo-id", "r1"],
+                true,
+            ),
+            ("service", vec!["libra", "service", "status"], false),
+            ("service", vec!["libra", "service", "events"], false),
+            ("service", vec!["libra", "service", "run"], true),
+            ("agent", vec!["libra", "agent", "status"], false),
+            (
+                "agent",
+                vec!["libra", "agent", "hooks", "claude-code", "stop"],
+                false,
+            ),
+            ("agent", vec!["libra", "agent", "clean"], true),
+            ("review", vec!["libra", "review"], true),
+            ("investigate", vec!["libra", "investigate", "list"], true),
+            // Allowed diagnostics, hooks, global/out-of-repo & pure reads
+            ("hooks", vec!["libra", "hooks", "claude", "stop"], false),
+            ("fsck", vec!["libra", "fsck"], false),
+            ("init", vec!["libra", "init"], false),
+            (
+                "clone",
+                vec!["libra", "clone", "https://example.invalid/r.git"],
+                false,
+            ),
+            ("auth", vec!["libra", "auth", "status"], false),
+            ("login", vec!["libra", "login"], false),
+            ("logout", vec!["libra", "logout"], false),
+            ("credential", vec!["libra", "credential", "fill"], false),
+            ("log", vec!["libra", "log"], false),
+            ("logfile", vec!["libra", "logfile", "info"], false),
+            ("ui", vec!["libra", "ui"], false),
+            ("upgrade", vec!["libra", "upgrade"], false),
+            ("ls-files", vec!["libra", "ls-files"], false),
+            ("ls-tree", vec!["libra", "ls-tree", "HEAD"], false),
+            ("ls-remote", vec!["libra", "ls-remote", "origin"], false),
+            ("show-ref", vec!["libra", "show-ref"], false),
+            ("for-each-ref", vec!["libra", "for-each-ref"], false),
+            ("rev-parse", vec!["libra", "rev-parse", "HEAD"], false),
+            ("rev-list", vec!["libra", "rev-list", "HEAD"], false),
+            ("diff", vec!["libra", "diff"], false),
+            ("diff-tree", vec!["libra", "diff-tree", "HEAD"], false),
+            ("diff-index", vec!["libra", "diff-index", "HEAD"], false),
+            ("diff-files", vec!["libra", "diff-files"], false),
+            (
+                "merge-base",
+                vec!["libra", "merge-base", "HEAD", "HEAD"],
+                false,
+            ),
+            ("grep", vec!["libra", "grep", "pat"], false),
+            ("blame", vec!["libra", "blame", "a.txt"], false),
+            ("describe", vec!["libra", "describe"], false),
+            ("show", vec!["libra", "show"], false),
+            ("shortlog", vec!["libra", "shortlog"], false),
+            ("cat-file", vec!["libra", "cat-file", "-t", "HEAD"], false),
+            (
+                "check-ignore",
+                vec!["libra", "check-ignore", "a.txt"],
+                false,
+            ),
+            (
+                "check-attr",
+                vec!["libra", "check-attr", "text", "a.txt"],
+                false,
+            ),
+            (
+                "check-mailmap",
+                vec!["libra", "check-mailmap", "A <a@b>"],
+                false,
+            ),
+            ("fast-export", vec!["libra", "fast-export"], false),
+            ("archive", vec!["libra", "archive", "HEAD"], false),
+            ("format-patch", vec!["libra", "format-patch", "-1"], false),
+            ("mailinfo", vec!["libra", "mailinfo", "msg", "patch"], false),
+            ("verify-pack", vec!["libra", "verify-pack", "a.idx"], false),
+            ("count-objects", vec!["libra", "count-objects"], false),
+            ("completions", vec!["libra", "completions", "bash"], false),
+            ("open", vec!["libra", "open"], false),
+            (
+                "mega2",
+                vec![
+                    "libra",
+                    "mega2",
+                    "browser",
+                    "--server",
+                    "http://127.0.0.1:8000",
+                ],
+                false,
+            ),
+            ("whoami", vec!["libra", "whoami"], false),
+            ("memory", vec!["libra", "memory", "list"], false),
+            ("var", vec!["libra", "var", "-l"], false),
+        ];
+
+        #[cfg(feature = "fastcdc")]
+        let mut cases = cases;
+        #[cfg(feature = "fastcdc")]
+        cases.push(("media", vec!["libra", "media", "info", "a"], true));
+
+        let covered_top_level: BTreeSet<String> = cases
+            .iter()
+            .map(|(name, _, _)| (*name).to_string())
+            .collect();
+        let missing_top_level: Vec<_> = discovered_top_level
+            .difference(&covered_top_level)
+            .cloned()
+            .collect();
+        assert!(
+            missing_top_level.is_empty(),
+            "top-level CLI commands missing from reset-recovery guard matrix: {missing_top_level:?} (discovered {} subcommand paths)",
+            discovered_subcommands.len()
+        );
+
+        let mut parse_errors = Vec::new();
+        let mut parsed_cases = Vec::new();
+        for (label, argv, expect_blocked) in cases {
+            match Cli::try_parse_from(&argv) {
+                Ok(parsed) => parsed_cases.push((label, argv, expect_blocked, parsed)),
+                Err(err) => parse_errors.push(format!("{label} ({argv:?}): {err}")),
+            }
+        }
+        assert!(
+            parse_errors.is_empty(),
+            "failed to parse guard matrix cases:\n{}",
+            parse_errors.join("\n---\n")
+        );
+
+        for (_label, argv, expect_blocked, parsed) in parsed_cases {
+            let result = enforce_reset_recovery_guard(&parsed.command, &gitdir).await;
+            if expect_blocked {
+                let err = result.expect_err(&format!(
+                    "expected {argv:?} to be blocked by incomplete reset recovery"
+                ));
+                assert_eq!(
+                    err.stable_code(),
+                    crate::utils::error::StableErrorCode::ConflictOperationBlocked,
+                    "wrong stable code for {argv:?}: {err:?}"
+                );
+                assert_eq!(err.exit_code(), 128, "wrong exit code for {argv:?}");
+                let rendered = err.to_string();
+                assert!(
+                    rendered.contains(test_uuid),
+                    "error for {argv:?} must include operation UUID: {rendered}"
+                );
+                assert!(
+                    rendered.contains(&manifest_path.display().to_string()),
+                    "error for {argv:?} must include manifest path: {rendered}"
+                );
+            } else {
+                result.unwrap_or_else(|err| {
+                    panic!("expected {argv:?} to be allowed during reset recovery, got {err:?}")
+                });
+            }
+        }
     }
 }
 

@@ -309,7 +309,7 @@ pub struct MergeArgs {
     #[arg(long, conflicts_with_all = [
         "branch", "continue_merge", "abort", "restart", "ff", "ff_only", "no_ff",
         "strategy", "strategy_option", "allow_unrelated_histories", "log", "no_log",
-        "message", "file", "into_name", "cleanup", "edit", "squash", "no_commit",
+        "message", "file", "into_name", "cleanup", "edit", "squash", "no_squash", "no_commit",
         "no_verify", "autostash", "no_autostash", "no_edit", "stat", "no_stat",
         "no_progress", "verify_signatures",
         "no_verify_signatures", "rerere_autoupdate", "no_rerere_autoupdate", "gpg_sign", "no_gpg_sign",
@@ -323,7 +323,7 @@ pub struct MergeArgs {
     /// which paths). No index, worktree, HEAD, reflog, object, or merge-state
     /// write happens. Exits 0 for a clean preview and 1 when the merge would
     /// conflict.
-    #[arg(long = "dry-run", conflicts_with_all = ["continue_merge", "abort", "restart", "squash", "no_commit"])]
+    #[arg(long = "dry-run", conflicts_with_all = ["continue_merge", "abort", "restart", "squash", "no_squash", "no_commit"])]
     pub dry_run: bool,
 
     /// Restart the in-progress conflicted merge from scratch (Libra extension,
@@ -335,7 +335,7 @@ pub struct MergeArgs {
     /// `--allow-unrelated-histories` permission but otherwise uses default
     /// merge options (an original `-m`/`--no-ff`/`--squash`/`--no-commit` is
     /// not replayed).
-    #[arg(long, conflicts_with_all = ["branch", "continue_merge", "abort", "ff", "ff_only", "no_ff", "message", "file", "into_name", "cleanup", "edit", "squash", "no_commit", "verify_signatures"])]
+    #[arg(long, conflicts_with_all = ["branch", "continue_merge", "abort", "ff", "ff_only", "no_ff", "message", "file", "into_name", "cleanup", "edit", "squash", "no_squash", "no_commit", "verify_signatures"])]
     pub restart: bool,
 
     /// Refuse to merge unless the current branch can fast-forward to the
@@ -412,12 +412,17 @@ pub struct MergeArgs {
 
     /// Merge changes but stage the result without committing or moving HEAD
     /// (no merge info recorded); finalize with a normal `commit`.
-    #[arg(long, conflicts_with_all = ["continue_merge", "abort"])]
+    #[arg(long, overrides_with_all = ["squash", "no_squash"], conflicts_with_all = ["continue_merge", "abort"])]
     pub squash: bool,
+
+    /// Perform a regular merge and commit the result, overriding `--squash`
+    /// and `branch.<name>.mergeOptions`. Last one wins with `--squash`.
+    #[arg(long = "no-squash", overrides_with_all = ["squash", "no_squash"], conflicts_with_all = ["continue_merge", "abort"])]
+    pub no_squash: bool,
 
     /// Perform the merge and stage the result but stop before committing,
     /// recording merge state; finalize with `libra merge --continue`.
-    #[arg(long = "no-commit", overrides_with = "commit", conflicts_with_all = ["squash", "continue_merge", "abort"])]
+    #[arg(long = "no-commit", overrides_with = "commit", conflicts_with_all = ["squash", "no_squash", "continue_merge", "abort"])]
     pub no_commit: bool,
 
     /// Force the merge commit even when `branch.<name>.mergeOptions` asks to
@@ -498,18 +503,18 @@ pub struct MergeArgs {
     pub no_rerere_autoupdate: bool,
 
     /// Force vault-signing of the merge commit.
-    #[arg(short = 'S', long = "gpg-sign", overrides_with = "no_gpg_sign", conflicts_with_all = ["abort", "restart", "squash", "dry_run"])]
+    #[arg(short = 'S', long = "gpg-sign", overrides_with = "no_gpg_sign", conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"])]
     pub gpg_sign: bool,
 
     /// Do not vault-sign the merge commit. This takes precedence over
     /// `commit.gpgSign` and explicit `vault.signing=true`.
-    #[arg(long = "no-gpg-sign", overrides_with = "gpg_sign", conflicts_with_all = ["abort", "restart", "squash", "dry_run"])]
+    #[arg(long = "no-gpg-sign", overrides_with = "gpg_sign", conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"])]
     pub no_gpg_sign: bool,
 
     /// Append a `Signed-off-by` trailer, using the resolved committer identity.
     /// Git reserves `-s` for selecting a merge strategy, so merge exposes no
     /// short spelling for this option.
-    #[arg(long, conflicts_with_all = ["abort", "restart", "squash", "dry_run"])]
+    #[arg(long, conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"])]
     pub signoff: bool,
 }
 
@@ -1159,8 +1164,16 @@ impl From<PullMergeError> for CliError {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
             PullMergeError::HistoryConfig(
-                crate::command::history_config::HistoryConfigError::Read { .. },
-            ) => CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed),
+                crate::command::history_config::HistoryConfigError::Read { key, .. },
+            ) => {
+                let cli_err = CliError::fatal(error.to_string())
+                    .with_stable_code(StableErrorCode::IoReadFailed);
+                if key == "vault.signing" {
+                    cli_err.with_hint("check vault configuration with 'libra config --list'")
+                } else {
+                    cli_err
+                }
+            }
             PullMergeError::HistoryConfig(
                 crate::command::history_config::HistoryConfigError::Invalid { .. },
             ) => CliError::command_usage(error.to_string())
@@ -1380,7 +1393,37 @@ async fn run_merge(mut args: MergeArgs, output: &OutputConfig) -> Result<MergeOu
                 )
                 .await;
             }
-            apply_branch_merge_options(&mut args, &current_head_name().await?).await?;
+            let current_branch = match Head::current_result()
+                .await
+                .map_err(|error| PullMergeError::HeadResolve(error.to_string()))?
+            {
+                Head::Branch(name) => Some(name),
+                Head::Detached(_) => None,
+            };
+            if let Some(branch) = current_branch.as_deref() {
+                apply_branch_merge_options(&mut args, branch).await?;
+            } else {
+                validate_effective_merge_args(&args)?;
+            }
+            if let Some(cleanup) = &args.cleanup
+                && parse_cleanup_mode(cleanup).is_none()
+            {
+                return Err(MergeError::InvalidCleanup(cleanup.clone()));
+            }
+            let message_override = match message_override {
+                Some(msg) => Some(msg),
+                None => match &args.file {
+                    Some(path) => Some(read_merge_message(Path::new(path))?),
+                    None => args.message.clone(),
+                },
+            };
+            let explicit_signing_policy = match explicit_signing_policy {
+                Some(policy) => Some(policy),
+                None if args.gpg_sign || args.no_gpg_sign => {
+                    Some(signing::resolve_signing_policy(args.gpg_sign, args.no_gpg_sign).await?)
+                }
+                None => None,
+            };
             let requested_strategies = args.strategy.clone();
             let strategy_options = parse_merge_strategy_options(&args.strategy_option);
             let (ff_only, no_ff) = if args.ff_only {
@@ -1689,57 +1732,139 @@ async fn merge_comment_char() -> Result<char, MergeError> {
         .unwrap_or('#'))
 }
 
-async fn apply_branch_merge_options(args: &mut MergeArgs, branch: &str) -> Result<(), MergeError> {
-    let key = format!("branch.{branch}.mergeOptions");
-    let Some(raw) = crate::internal::config::read_cascaded_config_value_strict(
-        crate::internal::config::LocalIdentityTarget::CurrentRepo,
-        &key,
-    )
-    .await
-    .map_err(|error| {
-        MergeError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
-            key: key.clone(),
-            detail: format!("{error:#}"),
-        })
-    })?
-    else {
-        if args.squash && args.commit && !args.no_commit {
-            return Err(MergeError::InvalidOptions(
-                "options '--squash' and '--commit.' cannot be used together".to_string(),
-            ));
-        }
-        return Ok(());
-    };
-    let mut configured_commit: Option<bool> = None;
-    let mut configured_squash = false;
-    for token in raw.split_whitespace() {
-        match token {
-            "--commit" => configured_commit = Some(false),
-            "--no-commit" => configured_commit = Some(true),
-            "--squash" => configured_squash = true,
-            _ => {
-                return Err(MergeError::InvalidOptions(format!(
-                    "unsupported option in {key}: '{token}'"
-                )));
-            }
-        }
-    }
-    if !args.commit
-        && !args.no_commit
-        && let Some(no_commit) = configured_commit
-    {
-        args.no_commit = no_commit;
-        args.commit = !no_commit;
-    }
-    if configured_squash {
-        args.squash = true;
+fn validate_effective_merge_args(args: &MergeArgs) -> Result<(), MergeError> {
+    if args.squash && args.no_commit {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--no-commit' cannot be used together".to_string(),
+        ));
     }
     if args.squash && args.commit && !args.no_commit {
         return Err(MergeError::InvalidOptions(
             "options '--squash' and '--commit.' cannot be used together".to_string(),
         ));
     }
+    if args.squash && args.no_ff {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--no-ff.' cannot be used together".to_string(),
+        ));
+    }
+    if args.squash && args.dry_run {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--dry-run' cannot be used together".to_string(),
+        ));
+    }
+    if args.squash && (args.gpg_sign || args.no_gpg_sign) {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--gpg-sign'/'--no-gpg-sign' cannot be used together"
+                .to_string(),
+        ));
+    }
+    if args.squash && args.signoff {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--signoff' cannot be used together".to_string(),
+        ));
+    }
+    if args.edit && args.dry_run {
+        return Err(MergeError::InvalidOptions(
+            "options '--edit' and '--dry-run' cannot be used together".to_string(),
+        ));
+    }
+    if args.autostash && args.dry_run {
+        return Err(MergeError::InvalidOptions(
+            "options '--autostash' and '--dry-run' cannot be used together".to_string(),
+        ));
+    }
     Ok(())
+}
+
+fn merge_branch_options_into_args(args: &mut MergeArgs, cfg: MergeArgs) -> Result<(), MergeError> {
+    // Precedence (ADR-I978-03): default < branch.<name>.mergeOptions < explicit CLI.
+    if !args.ff && !args.no_ff && !args.ff_only {
+        args.ff = cfg.ff;
+        args.no_ff = cfg.no_ff;
+        args.ff_only = cfg.ff_only;
+    }
+    if !args.squash && !args.no_squash {
+        args.squash = cfg.squash;
+        args.no_squash = cfg.no_squash;
+    }
+    if !args.commit && !args.no_commit {
+        args.commit = cfg.commit;
+        args.no_commit = cfg.no_commit;
+    }
+    if args.log.is_none() && !args.no_log {
+        args.log = cfg.log;
+        args.no_log = cfg.no_log;
+    }
+    if !args.edit && !args.no_edit {
+        args.edit = cfg.edit;
+        args.no_edit = cfg.no_edit;
+    }
+    if !args.stat && !args.no_stat {
+        args.stat = cfg.stat;
+        args.no_stat = cfg.no_stat;
+    }
+    if !args.verify_signatures && !args.no_verify_signatures {
+        args.verify_signatures = cfg.verify_signatures;
+        args.no_verify_signatures = cfg.no_verify_signatures;
+    }
+    if !args.autostash && !args.no_autostash {
+        args.autostash = cfg.autostash;
+        args.no_autostash = cfg.no_autostash;
+    }
+    if !args.rerere_autoupdate && !args.no_rerere_autoupdate {
+        args.rerere_autoupdate = cfg.rerere_autoupdate;
+        args.no_rerere_autoupdate = cfg.no_rerere_autoupdate;
+    }
+    if !args.gpg_sign && !args.no_gpg_sign {
+        args.gpg_sign = cfg.gpg_sign;
+        args.no_gpg_sign = cfg.no_gpg_sign;
+    }
+    if args.strategy.is_empty() {
+        args.strategy = cfg.strategy;
+    }
+    if !cfg.strategy_option.is_empty() {
+        let mut combined = cfg.strategy_option;
+        combined.append(&mut args.strategy_option);
+        args.strategy_option = combined;
+    }
+    if args.message.is_none() && args.file.is_none() {
+        args.message = cfg.message;
+        args.file = cfg.file;
+    }
+    if args.into_name.is_none() {
+        args.into_name = cfg.into_name;
+    }
+    if args.cleanup.is_none() {
+        args.cleanup = cfg.cleanup;
+    }
+    args.allow_unrelated_histories |= cfg.allow_unrelated_histories;
+    args.no_verify |= cfg.no_verify;
+    args.verbose |= cfg.verbose;
+    args.no_progress |= cfg.no_progress;
+    args.signoff |= cfg.signoff;
+    args.dry_run |= cfg.dry_run;
+
+    validate_effective_merge_args(args)
+}
+
+async fn apply_branch_merge_options(args: &mut MergeArgs, branch: &str) -> Result<(), MergeError> {
+    let tokens = crate::command::history_config::branch_merge_options(branch).await?;
+    if tokens.is_empty() {
+        return validate_effective_merge_args(args);
+    }
+    let key = format!("branch.{branch}.mergeOptions");
+    let argv = std::iter::once("merge").chain(tokens.iter().map(String::as_str));
+    let cfg = MergeArgs::try_parse_from(argv).map_err(|_| {
+        MergeError::HistoryConfig(
+            crate::command::history_config::HistoryConfigError::Invalid {
+                key,
+                value: tokens.join(" "),
+                expected: "a space-separated option list",
+            },
+        )
+    })?;
+    merge_branch_options_into_args(args, cfg)
 }
 
 const fn rerere_autoupdate_override(enabled: bool, disabled: bool) -> Option<bool> {
@@ -1902,6 +2027,12 @@ async fn build_merge_commit(
     } else {
         message.to_string()
     };
+    let map_sign_err = |error: crate::command::commit::CommitError| match error {
+        crate::command::commit::CommitError::HistoryConfig(err) => {
+            PullMergeError::HistoryConfig(err)
+        }
+        other => PullMergeError::CommitSigning(other.to_string()),
+    };
     let gpg_signature = match signing_policy {
         crate::command::history_config::CommitSigningPolicy::Disable => None,
         crate::command::history_config::CommitSigningPolicy::Force => {
@@ -1914,7 +2045,7 @@ async fn build_merge_commit(
                 true,
             )
             .await
-            .map_err(|error| PullMergeError::CommitSigning(error.to_string()))?
+            .map_err(map_sign_err)?
         }
         crate::command::history_config::CommitSigningPolicy::InheritVault => {
             crate::command::commit::vault_sign_commit(
@@ -1926,7 +2057,7 @@ async fn build_merge_commit(
                 false,
             )
             .await
-            .map_err(|error| PullMergeError::CommitSigning(error.to_string()))?
+            .map_err(map_sign_err)?
         }
     };
     Ok(Commit::new(
@@ -12998,6 +13129,133 @@ mod tests {
         assert_eq!(resolved.name, "origin/x");
         assert_eq!(resolved.oid, commit_id);
         Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // Issue #978 (I978-01) & Issue #984 (I984-01): mergeOptions & --no-squash
+    // ------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn merge_options_ignore_other_branch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        crate::command::init::execute_safe(
+            crate::command::init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "--vault",
+                "false",
+                "-b",
+                "main",
+                repo_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse InitArgs"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("init repo");
+        let _cwd = crate::utils::test::ChangeDirGuard::new(&repo_dir);
+        crate::internal::config::ConfigKv::set(
+            "branch.other.mergeOptions",
+            "--no-ff --squash",
+            false,
+        )
+        .await
+        .expect("set other branch mergeOptions");
+        let mut args = MergeArgs::try_parse_from(["merge", "left"]).expect("parse MergeArgs");
+        apply_branch_merge_options(&mut args, "main")
+            .await
+            .expect("apply for main");
+        assert!(!args.no_ff, "other branch --no-ff must not apply to main");
+        assert!(!args.squash, "other branch --squash must not apply to main");
+    }
+
+    #[test]
+    fn merge_args_has_no_squash_default_false() {
+        let args = MergeArgs::try_parse_from(["merge", "left"]).expect("parse");
+        assert!(!args.no_squash);
+        assert!(!args.squash);
+    }
+
+    #[test]
+    fn squash_flag_sets_squash() {
+        let args = MergeArgs::try_parse_from(["merge", "--squash", "left"]).expect("parse");
+        assert!(args.squash);
+        assert!(!args.no_squash);
+    }
+
+    #[test]
+    fn no_squash_flag_clears_squash() {
+        let args = MergeArgs::try_parse_from(["merge", "--no-squash", "left"]).expect("parse");
+        assert!(!args.squash);
+        assert!(args.no_squash);
+    }
+
+    #[test]
+    fn squash_then_no_squash_last_wins() {
+        let args =
+            MergeArgs::try_parse_from(["merge", "--squash", "--no-squash", "left"]).expect("parse");
+        assert!(!args.squash);
+        assert!(args.no_squash);
+    }
+
+    #[test]
+    fn no_squash_then_squash_last_wins() {
+        let args =
+            MergeArgs::try_parse_from(["merge", "--no-squash", "--squash", "left"]).expect("parse");
+        assert!(args.squash);
+        assert!(!args.no_squash);
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_continue() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--continue"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_abort() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--abort"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_no_commit() {
+        assert!(
+            MergeArgs::try_parse_from(["merge", "--no-squash", "--no-commit", "left"]).is_err()
+        );
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_dry_run() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--dry-run", "left"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_restart() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--restart"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_quit() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--quit"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_gpg_sign() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--gpg-sign", "left"]).is_err());
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "-S", "left"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_no_gpg_sign() {
+        assert!(
+            MergeArgs::try_parse_from(["merge", "--no-squash", "--no-gpg-sign", "left"]).is_err()
+        );
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_signoff() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--signoff", "left"]).is_err());
     }
 }
 

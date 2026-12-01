@@ -440,7 +440,10 @@ async fn resolve_remote(
 }
 
 fn is_unambiguous_direct_remote_spec(repository: &str) -> bool {
-    if is_ssh_spec(repository) || Url::parse(repository).is_ok() {
+    if crate::internal::protocol::allow_policy::is_ext_spec(repository)
+        || is_ssh_spec(repository)
+        || Url::parse(repository).is_ok()
+    {
         return true;
     }
 
@@ -508,7 +511,10 @@ fn resolve_local_upload_pack_target(
 /// The original URL is preserved for `From <url>`, `--get-url`, `--json`, and
 /// diagnostic messages (ADR-I1044-03).
 fn resolve_missing_dot_git_libra_alias(spec: &str) -> Option<String> {
-    if is_ssh_spec(spec) || Url::parse(spec).is_ok() {
+    if crate::internal::protocol::allow_policy::is_ext_spec(spec)
+        || is_ssh_spec(spec)
+        || Url::parse(spec).is_ok()
+    {
         return None;
     }
 

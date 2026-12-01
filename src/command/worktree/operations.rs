@@ -2011,6 +2011,10 @@ pub(crate) async fn move_worktree_locked(
         )));
     }
 
+    // ADR-WC-02 / WC-11b: refuse moving a worktree with active sidecar state,
+    // an active operation lease, or an incomplete `reset --hard` recovery.
+    refuse_active_sidecar_state(&src_path.join(util::ROOT_DIR), "moving the worktree")?;
+
     // Durable intent BEFORE the first cross-medium mutation (§C.7): a crash
     // between the registry write and the directory rename is rolled forward
     // (or back) by `worktree repair` from this record.
@@ -2018,6 +2022,13 @@ pub(crate) async fn move_worktree_locked(
         .worktree_id
         .clone()
         .or_else(|| resolve_worktree_id(&src_path));
+    let target_scope_lease = acquire_target_worktree_scope_lease(
+        &src_path,
+        journal_worktree_id.as_deref(),
+        &storage,
+        false,
+    )
+    .await?;
     // W3-s3: moving a worktree with an UNFINISHED layout migration would
     // strand its journal at the old path and let reconciliation unfreeze
     // the relocated (still-unmigrated) state — refuse until repair settles
@@ -2081,7 +2092,37 @@ pub(crate) async fn move_worktree_locked(
     // A cross-filesystem copy cannot preserve symlinks and unrelated sibling
     // directories safely through the old fs_extra fallback. Keep the source
     // authoritative when an atomic rename is unavailable.
-    let move_result = rename_pinned_worktree(&mut directory_guard, &dest_path);
+    // On Windows, an open OS lock handle inside `src_path/.libra/info` would
+    // block renaming the parent directory: freeze the worktree with
+    // `DETACHED_MARKER` while holding `target_scope_lease`, release the handle
+    // immediately before rename, and clear the marker once rename completes.
+    #[cfg(windows)]
+    let move_result = {
+        directory_guard.write_detached_marker()?;
+        drop(target_scope_lease);
+        let res = rename_pinned_worktree(&mut directory_guard, &dest_path);
+        match res {
+            Ok(()) => {
+                let marker = dest_path.join(util::ROOT_DIR).join(util::DETACHED_MARKER);
+                match fs::remove_file(&marker) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(WorktreeError::Io(format!(
+                        "worktree renamed to '{}', but failed to clear detached marker '{}': {err}",
+                        dest_path.display(),
+                        marker.display()
+                    ))),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    };
+    #[cfg(not(windows))]
+    let move_result = {
+        let res = rename_pinned_worktree(&mut directory_guard, &dest_path);
+        drop(target_scope_lease);
+        res
+    };
     if let Err(e) = move_result {
         let source_unchanged = crate::utils::beneath::open_root(&src_path)
             .and_then(|directory| {
@@ -2091,6 +2132,8 @@ pub(crate) async fn move_worktree_locked(
         // A failed rename never copied data. Restore the original registration
         // only while the pinned source still has its original identity.
         if source_unchanged {
+            #[cfg(windows)]
+            let _ = fs::remove_file(src_path.join(util::ROOT_DIR).join(util::DETACHED_MARKER));
             state.entries[index].path = old_path;
             write_state(&state)?;
             let _ = journal_resolve(&db, journal_id).await;
@@ -2793,6 +2836,42 @@ fn clear_pinned_worktree(
     }
 }
 
+/// Acquire the target worktree's `ScopeLease` via non-blocking `try_lock`
+/// (with identity-aware handoff when the outer central boundary already holds
+/// the same worktree's lease) so `worktree remove` / `worktree move` fail
+/// closed with `LBR-CONFLICT-002` when the target is actively mutating or has
+/// an unfinished `reset --hard` recovery (ADR-WC-02 §1 / WC-11b).
+async fn acquire_target_worktree_scope_lease(
+    target: &Path,
+    worktree_id: Option<&str>,
+    common_storage: &Path,
+    allow_detached: bool,
+) -> WorktreeResult<Option<crate::internal::operation::ScopeLease>> {
+    use crate::internal::{
+        operation::{PinnedRequestScope, ScopeLease},
+        worktree_io::recovery,
+        worktree_scope::WorktreeScope,
+    };
+
+    let gitdir = target.join(util::ROOT_DIR);
+    let scope = PinnedRequestScope {
+        scope: match worktree_id {
+            Some(id) if !id.is_empty() => WorktreeScope::Linked(id.to_string()),
+            _ => WorktreeScope::Main,
+        },
+        workdir: target.to_path_buf(),
+        gitdir,
+        storage: common_storage.to_path_buf(),
+        worktree_root: target.to_path_buf(),
+    };
+    let repo_id = recovery::resolve_repo_id_for_scope(&scope)
+        .await
+        .map_err(|err| WorktreeError::OperationBlocked(err.to_string()))?;
+    ScopeLease::acquire_for_worktree_lifecycle(&scope, &repo_id, allow_detached)
+        .await
+        .map_err(|err| WorktreeError::OperationBlocked(err.to_string()))
+}
+
 /// Caller holds the common registry lock; path selectors are already resolved.
 pub(crate) async fn remove_worktree_locked(
     path: String,
@@ -2937,6 +3016,20 @@ pub(crate) async fn remove_worktree_locked(
     // held autostash live in the target's gitdir, not in DB rows.
     refuse_active_sidecar_state(&target.join(util::ROOT_DIR), "removing the worktree")?;
 
+    // ADR-WC-02 / WC-11b: acquire the target worktree's `ScopeLease` (non-
+    // blocking `try_lock` with identity-aware handoff) before detaching or
+    // deleting it so active mutations and unfinished `reset --hard` recoveries
+    // fail closed with `LBR-CONFLICT-002`.
+    let common_storage = util::try_get_storage_path(None)
+        .map_err(|err| WorktreeError::OperationBlocked(err.to_string()))?;
+    let target_scope_lease = acquire_target_worktree_scope_lease(
+        &target,
+        worktree_id_for_gc.as_deref(),
+        &common_storage,
+        entry_state == WorktreeEntryState::DetachedFromRegistry,
+    )
+    .await?;
+
     directory_guard.verify()?;
     if delete_dir {
         drop(directory_guard);
@@ -2948,10 +3041,11 @@ pub(crate) async fn remove_worktree_locked(
             worktree_id_for_gc,
             entry_state,
             force > 0,
+            target_scope_lease,
         )
         .await
     } else {
-        remove_worktree_detach(
+        let result = remove_worktree_detach(
             &db,
             &mut state,
             index,
@@ -2959,7 +3053,9 @@ pub(crate) async fn remove_worktree_locked(
             worktree_id_for_gc,
             directory_guard,
         )
-        .await
+        .await;
+        drop(target_scope_lease);
+        result
     }
 }
 
@@ -3039,6 +3135,7 @@ async fn remove_worktree_delete_dir(
     worktree_id: Option<String>,
     entry_state: WorktreeEntryState,
     force: bool,
+    target_scope_lease: Option<crate::internal::operation::ScopeLease>,
 ) -> WorktreeResult<WorktreeRemoveOutput> {
     let mut directory_guard = RegisteredDirectoryGuard::open(target, worktree_id.as_deref())?;
     let payload = serde_json::json!({
@@ -3112,7 +3209,19 @@ async fn remove_worktree_delete_dir(
             let _ = env::set_current_dir(parent);
         }
     }
+    #[cfg(windows)]
+    {
+        // On Windows, an open lock handle inside `<target>/.libra/info` blocks
+        // directory deletion. Persist `DETACHED_MARKER` while holding the
+        // target `ScopeLease`, then drop the handle right before deletion so
+        // any concurrent process with a pre-pinned scope is rejected both at
+        // scope admission and inside `ScopeLease::acquire`.
+        directory_guard.write_detached_marker()?;
+        drop(target_scope_lease);
+    }
     if let Err(e) = delete_pinned_worktree(&mut directory_guard) {
+        #[cfg(not(windows))]
+        drop(target_scope_lease);
         // Re-freeze a detached entry before surfacing the error — the
         // journal row stays pending either way (no resolve on this path),
         // so repair re-establishes whatever this restore could not.
@@ -3126,6 +3235,8 @@ async fn remove_worktree_delete_dir(
             target.display()
         )));
     }
+    #[cfg(not(windows))]
+    drop(target_scope_lease);
     // The tombstone contract says "directory DURABLY deleted" — so a real
     // fsync failure keeps the entry as a tombstone (rows preserved, repair
     // retries) rather than proceeding to destroy the scoped rows on the

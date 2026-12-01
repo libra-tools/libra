@@ -1922,3 +1922,45 @@ fn shortlog_format_groups_apply_mailmap() {
     );
     drop(repo);
 }
+
+/// I979-01 AC21: `shortlog --format=%s` emits no extra terminator blank line.
+#[test]
+fn format_percent_s_exact_bytes() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+    std::fs::write(repo.path().join("f"), "a\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f"], repo.path()), "add f");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "only subject", "--no-verify"],
+            repo.path(),
+        ),
+        "commit",
+    );
+
+    let out = run_libra_command(&["shortlog", "--format=%s", "HEAD"], repo.path());
+    assert_cli_success(&out, "shortlog --format=%s HEAD");
+    assert_eq!(out.stdout, b"Test User (1):\n      only subject\n\n");
+}
+
+/// I979-01 AC40: `shortlog --format=format:%s` keeps `format:` as a literal prefix.
+#[test]
+fn format_literal_prefix_exact_bytes() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+    std::fs::write(repo.path().join("f"), "a\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f"], repo.path()), "add f");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "only subject", "--no-verify"],
+            repo.path(),
+        ),
+        "commit",
+    );
+
+    let out = run_libra_command(&["shortlog", "--format=format:%s", "HEAD"], repo.path());
+    assert_cli_success(&out, "shortlog --format=format:%s HEAD");
+    assert_eq!(out.stdout, b"Test User (1):\n      format:only subject\n\n");
+}

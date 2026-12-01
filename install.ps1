@@ -554,12 +554,15 @@ function Install-CmdShim {
 # - rewriting our own shim is idempotent, so reinstalling is a no-op;
 # - opting out via -NoAlias / LIBRA_NO_ALIAS is honoured;
 # - failure to create the shim warns, it does not fail the installation.
+$script:LbaAliasReady = $false
+
 function Install-LbaAlias {
     param(
         [string]$TargetExe,
         [string]$ShimDir
     )
 
+    $script:LbaAliasReady = $false
     if ($NoAlias -or $env:LIBRA_NO_ALIAS -eq "1") {
         Write-Info "lba alias: disabled"
         return
@@ -598,9 +601,27 @@ function Install-LbaAlias {
             $ShimMarker,
             "`"$TargetExe`" %*"
         )
+        $script:LbaAliasReady = $true
         Write-Info "lba alias: $aliasPath -> $TargetExe"
     } catch {
         Write-Info "lba alias: skipped - could not write $aliasPath"
+    }
+}
+
+# Print opt-in static AOT completion setup commands for PowerShell without
+# writing any completion script or modifying $PROFILE (plan-20260923 CP-05).
+function Write-CompletionGuidance {
+    param([bool]$IncludeLbaAlias = $false)
+
+    Write-Info "Shell completions (optional; printed only - not installed automatically):"
+    Write-Info "  PowerShell (save to a file and dot-source it from `$PROFILE):"
+    Write-Info "    New-Item -ItemType Directory -Force -Path (Join-Path `$HOME '.config\libra\completions') | Out-Null"
+    Write-Info "    libra completions powershell | Set-Content -Path (Join-Path `$HOME '.config\libra\completions\libra.ps1') -Encoding UTF8"
+    Write-Info "    # Add to `$PROFILE: . (Join-Path `$HOME '.config\libra\completions\libra.ps1')"
+    if ($IncludeLbaAlias) {
+        Write-Info "  PowerShell (lba alias, using --bin-name lba):"
+        Write-Info "    libra completions powershell --bin-name lba | Set-Content -Path (Join-Path `$HOME '.config\libra\completions\lba.ps1') -Encoding UTF8"
+        Write-Info "    # Add to `$PROFILE: . (Join-Path `$HOME '.config\libra\completions\lba.ps1')"
     }
 }
 
@@ -752,6 +773,7 @@ try {
     Add-UserPath $InstallDir
     $shimDir = Install-CmdShim -TargetExe $targetExe -InstallBin $InstallDir
     Install-LbaAlias -TargetExe $targetExe -ShimDir $shimDir
+    Write-CompletionGuidance -IncludeLbaAlias $script:LbaAliasReady
 
     Write-Info "Installation complete."
     Write-Info "Run: libra --version"

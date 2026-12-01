@@ -382,6 +382,160 @@ pub fn write_manifest_atomic_fsync(
     Ok(path)
 }
 
+pub fn validate_op_uuid(op_uuid: &str) -> bool {
+    !op_uuid.is_empty()
+        && op_uuid.len() <= 128
+        && op_uuid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn validate_manifest_rel_path(path: &str, allow_dot_libra: bool) -> bool {
+    if path.is_empty() || path.contains('\0') || path.starts_with('/') || path.ends_with('/') {
+        return false;
+    }
+    let p = Path::new(path);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut comps = p.components();
+    let Some(first) = comps.next() else {
+        return false;
+    };
+    let check_comp = |c: std::path::Component<'_>| matches!(c, std::path::Component::Normal(_));
+    if !check_comp(first) {
+        return false;
+    }
+    if !allow_dot_libra
+        && let std::path::Component::Normal(seg) = first
+        && seg.to_string_lossy().eq_ignore_ascii_case(".libra")
+    {
+        return false;
+    }
+    comps.all(check_comp)
+}
+
+/// Build the validated `<gitdir>`-relative path
+/// `info/reset-recovery/<op_uuid>/backups/<backup_rel>`.
+fn validated_backup_rel_path(
+    op_uuid: &str,
+    backup_rel: &str,
+) -> Result<PathBuf, ResetRecoveryError> {
+    if !validate_op_uuid(op_uuid) {
+        return Err(ResetRecoveryError::InvalidPath(op_uuid.to_string()));
+    }
+    if !validate_manifest_rel_path(backup_rel, false) {
+        return Err(ResetRecoveryError::InvalidPath(backup_rel.to_string()));
+    }
+    Ok(Path::new("info")
+        .join(RESET_RECOVERY_DIR)
+        .join(op_uuid)
+        .join("backups")
+        .join(backup_rel))
+}
+
+fn map_beneath_backup_err(context: &str, path: &Path, err: io::Error) -> ResetRecoveryError {
+    if err.kind() == io::ErrorKind::NotFound {
+        ResetRecoveryError::NotFound(path.display().to_string())
+    } else if err.kind() == io::ErrorKind::InvalidInput
+        || err.kind() == io::ErrorKind::InvalidData
+        || err.kind() == io::ErrorKind::NotADirectory
+        || err.raw_os_error().is_some_and(|code| {
+            #[cfg(unix)]
+            {
+                code == libc::ELOOP || code == libc::ENOTDIR
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = code;
+                false
+            }
+        })
+    {
+        ResetRecoveryError::CorruptManifest {
+            path: path.to_path_buf(),
+            detail: format!("{context}: {err}"),
+        }
+    } else {
+        ResetRecoveryError::Io(format!("{context} {}: {err}", path.display()))
+    }
+}
+
+/// Read a backup file under `<gitdir>/info/reset-recovery/<op_uuid>/backups/<backup_rel>`
+/// strictly via descriptor-relative (`openat` / `O_NOFOLLOW | O_DIRECTORY`) traversal
+/// from a pinned `gitdir` root, preventing any symlink or TOCTOU redirection.
+pub fn read_backup_file_nofollow(
+    gitdir: &Path,
+    op_uuid: &str,
+    backup_rel: &str,
+) -> Result<Vec<u8>, ResetRecoveryError> {
+    let rel = validated_backup_rel_path(op_uuid, backup_rel)?;
+    let full = gitdir.join(&rel);
+    let gitdir_fd = crate::utils::beneath::open_root(gitdir)
+        .map_err(|err| map_beneath_backup_err("open gitdir root", gitdir, err))?;
+    crate::utils::beneath::read_file_beneath(&gitdir_fd, &rel)
+        .map_err(|err| map_beneath_backup_err("read backup", &full, err))
+}
+
+/// Remove a backup file under `<gitdir>/info/reset-recovery/<op_uuid>/backups/<backup_rel>`
+/// strictly via `beneath::remove_regular_file_beneath` from a pinned `gitdir` root
+/// (`openat` + `unlinkat` on Unix, verified handle `SetFileInformationByHandle` on Windows),
+/// preventing any symlink/junction or TOCTOU redirection.
+fn remove_backup_file_nofollow(
+    gitdir: &Path,
+    op_uuid: &str,
+    backup_rel: &str,
+) -> Result<PathBuf, ResetRecoveryError> {
+    let rel = validated_backup_rel_path(op_uuid, backup_rel)?;
+    let full = gitdir.join(&rel);
+    let gitdir_fd = crate::utils::beneath::open_root(gitdir)
+        .map_err(|err| map_beneath_backup_err("open gitdir root", gitdir, err))?;
+    crate::utils::beneath::remove_regular_file_beneath(&gitdir_fd, &rel)
+        .map_err(|err| map_beneath_backup_err("remove confirmed backup", &full, err))?;
+    Ok(full)
+}
+
+fn validate_manifest(
+    path: &Path,
+    manifest: &ResetRecoveryManifest,
+) -> Result<(), ResetRecoveryError> {
+    let corrupt = |detail: String| ResetRecoveryError::CorruptManifest {
+        path: path.to_path_buf(),
+        detail,
+    };
+    if !validate_op_uuid(&manifest.op_uuid) {
+        return Err(corrupt(format!("invalid op_uuid '{}'", manifest.op_uuid)));
+    }
+    if let Some(backup_rel) = manifest.index_backup.backup_rel_path.as_deref()
+        && !validate_manifest_rel_path(backup_rel, false)
+    {
+        return Err(corrupt(format!(
+            "invalid index backup_rel_path '{backup_rel}'"
+        )));
+    }
+    for res in &manifest.resources {
+        if !validate_manifest_rel_path(&res.path, false) {
+            return Err(corrupt(format!("invalid resource path '{}'", res.path)));
+        }
+        if let Some(backup_rel) = res.backup_rel_path.as_deref()
+            && !validate_manifest_rel_path(backup_rel, false)
+        {
+            return Err(corrupt(format!(
+                "invalid resource backup_rel_path '{backup_rel}'"
+            )));
+        }
+    }
+    for dir in &manifest.removed_empty_dirs {
+        if !validate_manifest_rel_path(&dir.path, false) {
+            return Err(corrupt(format!(
+                "invalid removed_empty_dirs path '{}'",
+                dir.path
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn read_manifest(path: &Path) -> Result<ResetRecoveryManifest, ResetRecoveryError> {
     let bytes = fs::read(path).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
@@ -390,10 +544,13 @@ pub fn read_manifest(path: &Path) -> Result<ResetRecoveryManifest, ResetRecovery
             ResetRecoveryError::Io(format!("read manifest {}: {err}", path.display()))
         }
     })?;
-    serde_json::from_slice(&bytes).map_err(|err| ResetRecoveryError::CorruptManifest {
-        path: path.to_path_buf(),
-        detail: err.to_string(),
-    })
+    let manifest: ResetRecoveryManifest =
+        serde_json::from_slice(&bytes).map_err(|err| ResetRecoveryError::CorruptManifest {
+            path: path.to_path_buf(),
+            detail: err.to_string(),
+        })?;
+    validate_manifest(path, &manifest)?;
+    Ok(manifest)
 }
 
 pub fn list_manifests(
@@ -754,6 +911,31 @@ pub fn install_bytes_noreplace_fsync(
     Ok(())
 }
 
+/// List remaining unconfirmed `(logical_path, backup_file_path)` pairs for
+/// `manifest` that still exist on disk under `<gitdir>/info/reset-recovery/<uuid>/backups/`.
+pub fn remaining_backups(
+    gitdir: &Path,
+    manifest: &ResetRecoveryManifest,
+) -> Vec<(String, PathBuf)> {
+    let bdir = backups_dir(gitdir, &manifest.op_uuid);
+    let mut out = Vec::new();
+    if let Some(rel) = manifest.index_backup.backup_rel_path.as_deref() {
+        let full = bdir.join(rel);
+        if fs::symlink_metadata(&full).is_ok() {
+            out.push((".libra/index".to_string(), full));
+        }
+    }
+    for resource in &manifest.resources {
+        if let Some(rel) = resource.backup_rel_path.as_deref() {
+            let full = bdir.join(rel);
+            if fs::symlink_metadata(&full).is_ok() {
+                out.push((resource.path.clone(), full));
+            }
+        }
+    }
+    out
+}
+
 /// Explicitly delete one quarantined backup belonging to `op_uuid` after user
 /// confirmation (`libra reset --recover <uuid> --confirm <path>`).
 pub fn confirm_delete_backup(
@@ -761,17 +943,46 @@ pub fn confirm_delete_backup(
     op_uuid: &str,
     rel_path: &str,
 ) -> Result<PathBuf, ResetRecoveryError> {
+    if !validate_op_uuid(op_uuid) {
+        return Err(ResetRecoveryError::NotFound(op_uuid.to_string()));
+    }
+    let mpath = manifest_path(gitdir, op_uuid);
+    let manifest = read_manifest(&mpath).map_err(|err| match err {
+        ResetRecoveryError::NotFound(_) => ResetRecoveryError::NotFound(op_uuid.to_string()),
+        other => other,
+    })?;
+    if manifest.op_uuid != op_uuid {
+        return Err(ResetRecoveryError::CorruptManifest {
+            path: mpath,
+            detail: format!(
+                "manifest op_uuid '{}' does not match requested '{}'",
+                manifest.op_uuid, op_uuid
+            ),
+        });
+    }
+
     if rel_path.is_empty()
+        || rel_path.ends_with('/')
+        || rel_path.ends_with('\\')
         || rel_path.contains('*')
         || rel_path.contains('?')
+        || rel_path.contains('[')
+        || rel_path.contains(']')
         || rel_path.contains("..")
         || Path::new(rel_path).is_absolute()
     {
         return Err(ResetRecoveryError::InvalidPath(rel_path.to_string()));
     }
-    let mpath = manifest_path(gitdir, op_uuid);
-    let manifest = read_manifest(&mpath)?;
-    let bdir = backups_dir(gitdir, op_uuid);
+    let dir_prefix = format!("{rel_path}/");
+    if manifest
+        .resources
+        .iter()
+        .any(|r| r.path.starts_with(&dir_prefix))
+    {
+        return Err(ResetRecoveryError::InvalidPath(format!(
+            "{rel_path} (directory prefix is not allowed; specify an explicit file path)"
+        )));
+    }
 
     let backup_rel = if rel_path == ".libra/index" || rel_path == "index" {
         manifest.index_backup.backup_rel_path.clone()
@@ -787,26 +998,7 @@ pub fn confirm_delete_backup(
             "no backup for '{rel_path}' in reset recovery '{op_uuid}'"
         )));
     };
-    let backup_path = bdir.join(&backup_rel);
-    match fs::symlink_metadata(&backup_path) {
-        Ok(_) => {
-            fs::remove_file(&backup_path).map_err(|err| {
-                ResetRecoveryError::Io(format!(
-                    "remove confirmed backup {}: {err}",
-                    backup_path.display()
-                ))
-            })?;
-            let _ = fsync_dir(&bdir);
-            Ok(backup_path)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(ResetRecoveryError::NotFound(
-            format!("backup '{}' already removed", backup_path.display()),
-        )),
-        Err(err) => Err(ResetRecoveryError::Io(format!(
-            "inspect backup {}: {err}",
-            backup_path.display()
-        ))),
-    }
+    remove_backup_file_nofollow(gitdir, op_uuid, &backup_rel)
 }
 
 async fn open_operation_store(

@@ -3377,3 +3377,530 @@ fn worktree_remove_interrupt_after_dir_recovers_via_prune() {
         "prune removes the deleted worktree entry"
     );
 }
+
+// ===========================================================================
+// WC-11b (ADR-WC-02 AC8): Incomplete reset recovery blocks writes,
+// cross-worktree remove/move, and FUSE worktree remove.
+// ===========================================================================
+
+fn run_isolated_libra(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    args: &[&str],
+    extra_envs: &[(&str, &str)],
+) -> std::process::Output {
+    let global_db = home.join("global-config.db");
+    let system_db = home.join("system-config.db");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+    cmd.current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env("LIBRA_TEST", "1")
+        .args(args);
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("spawn isolated libra binary")
+}
+
+#[test]
+fn incomplete_reset_recovery_blocks_writes() {
+    // Part 1: Main worktree with unfinished recovery blocks status and all representative writes.
+    let repo1 = tempdir().expect("part1 repo");
+    let home1 = tempdir().expect("part1 home");
+    let root1 = repo1.path();
+    assert_cli_success(
+        &run_isolated_libra(home1.path(), root1, &["init"], &[]),
+        "init",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home1.path(),
+            root1,
+            &["config", "user.name", "Test User"],
+            &[],
+        ),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home1.path(),
+            root1,
+            &["config", "user.email", "test@example.com"],
+            &[],
+        ),
+        "user.email",
+    );
+    std::fs::write(root1.join("a.txt"), "v1\n").expect("write a.txt");
+    assert_cli_success(
+        &run_isolated_libra(home1.path(), root1, &["add", "a.txt"], &[]),
+        "add v1",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home1.path(),
+            root1,
+            &["commit", "--no-verify", "-m", "c1"],
+            &[],
+        ),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_isolated_libra(home1.path(), root1, &["branch", "side"], &[]),
+        "branch side",
+    );
+    std::fs::write(root1.join("a.txt"), "v2\n").expect("write a.txt v2");
+    assert_cli_success(
+        &run_isolated_libra(home1.path(), root1, &["add", "a.txt"], &[]),
+        "add v2",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home1.path(),
+            root1,
+            &["commit", "--no-verify", "-m", "c2"],
+            &[],
+        ),
+        "commit c2",
+    );
+
+    let crash = run_isolated_libra(
+        home1.path(),
+        root1,
+        &["reset", "--hard", "HEAD~1"],
+        &[("LIBRA_TEST_RESET_FAILPOINT", "installed")],
+    );
+    assert_eq!(crash.status.code(), Some(137), "crash at installed");
+    let manifests = libra::internal::worktree_io::recovery::list_manifests(&root1.join(".libra"))
+        .expect("list manifests");
+    assert_eq!(manifests.len(), 1);
+    let (manifest_path, manifest) = &manifests[0];
+    let op_uuid = manifest.op_uuid.clone();
+    let manifest_str = manifest_path.display().to_string();
+
+    std::fs::write(root1.join("x"), "x\n").expect("write x");
+    let wt_guard_dir = tempdir().expect("wt-guard parent");
+    let wt_guard_path = wt_guard_dir.path().join("wt-guard");
+    let wt_guard_str = wt_guard_path.to_string_lossy().to_string();
+
+    let blocked_invocations: Vec<Vec<&str>> = vec![
+        vec!["status"],
+        vec!["add", "x"],
+        vec!["rm", "x"],
+        vec!["clean", "-f"],
+        vec!["restore", "a.txt"],
+        vec!["commit", "-m", "x"],
+        vec!["checkout", "side"],
+        vec!["reset", "--hard"],
+        vec!["read-tree", "HEAD"],
+        vec!["branch", "b2"],
+        vec!["worktree", "add", "wt-guard", "--path", &wt_guard_str],
+    ];
+    for argv in blocked_invocations {
+        let out = run_isolated_libra(home1.path(), root1, &argv, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "command {argv:?} must exit 128 during incomplete recovery; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CONFLICT-002"),
+            "{argv:?} must return LBR-CONFLICT-002: {stderr}"
+        );
+        assert!(
+            stderr.contains(&op_uuid),
+            "{argv:?} stderr must name operation UUID {op_uuid}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&manifest_str),
+            "{argv:?} stderr must name manifest path {manifest_str}: {stderr}"
+        );
+    }
+
+    // Part 2: Independent clean main worktree + linked worktree `wt-linked` with incomplete recovery
+    // blocks cross-worktree `remove --delete-dir`, keep-dir `remove`, and `move`.
+    let repo2 = tempdir().expect("part2 repo");
+    let home2 = tempdir().expect("part2 home");
+    let wt_parent = tempdir().expect("part2 wt parent");
+    let root2 = repo2.path();
+    assert_cli_success(
+        &run_isolated_libra(home2.path(), root2, &["init"], &[]),
+        "init2",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &["config", "user.name", "Test User"],
+            &[],
+        ),
+        "user.name2",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &["config", "user.email", "test@example.com"],
+            &[],
+        ),
+        "user.email2",
+    );
+    std::fs::write(root2.join("f.txt"), "v1\n").expect("write f.txt");
+    assert_cli_success(
+        &run_isolated_libra(home2.path(), root2, &["add", "f.txt"], &[]),
+        "add f",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &["commit", "--no-verify", "-m", "c1"],
+            &[],
+        ),
+        "commit c1",
+    );
+    std::fs::write(root2.join("f.txt"), "v2\n").expect("write f.txt v2");
+    assert_cli_success(
+        &run_isolated_libra(home2.path(), root2, &["add", "f.txt"], &[]),
+        "add f2",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &["commit", "--no-verify", "-m", "c2"],
+            &[],
+        ),
+        "commit c2",
+    );
+
+    let wt_linked = wt_parent.path().join("wt-linked");
+    let wt_clean = wt_parent.path().join("wt-clean");
+    let wt_moved = wt_parent.path().join("wt-moved");
+    let wt_blocked_dest = wt_parent.path().join("wt-blocked-dest");
+
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &[
+                "worktree",
+                "add",
+                "wt-linked",
+                "--path",
+                &wt_linked.to_string_lossy(),
+                "--detach",
+            ],
+            &[],
+        ),
+        "add wt-linked",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &[
+                "worktree",
+                "add",
+                "wt-clean",
+                "--path",
+                &wt_clean.to_string_lossy(),
+                "--detach",
+            ],
+            &[],
+        ),
+        "add wt-clean",
+    );
+
+    // Crash a `reset --hard HEAD~1` ONLY inside `wt-linked` (main worktree stays clean!).
+    let wt_crash = run_isolated_libra(
+        home2.path(),
+        &wt_linked,
+        &["reset", "--hard", "HEAD~1"],
+        &[("LIBRA_TEST_RESET_FAILPOINT", "installed")],
+    );
+    assert_eq!(wt_crash.status.code(), Some(137), "wt-linked crash");
+    let wt_manifests =
+        libra::internal::worktree_io::recovery::list_manifests(&wt_linked.join(".libra"))
+            .expect("list wt-linked manifests");
+    assert_eq!(wt_manifests.len(), 1);
+    let (wt_mpath, wt_manifest) = &wt_manifests[0];
+    let u_wt = wt_manifest.op_uuid.clone();
+    let wt_mpath_str = wt_mpath.display().to_string();
+
+    let wt_linked_str = wt_linked.to_string_lossy().to_string();
+    let wt_blocked_dest_str = wt_blocked_dest.to_string_lossy().to_string();
+
+    for argv in [
+        vec![
+            "worktree",
+            "remove",
+            "--delete-dir",
+            "--path",
+            &wt_linked_str,
+        ],
+        vec!["worktree", "remove", "--path", &wt_linked_str],
+        vec![
+            "worktree",
+            "move",
+            "--from-path",
+            &wt_linked_str,
+            "--path",
+            &wt_blocked_dest_str,
+        ],
+    ] {
+        let out = run_isolated_libra(home2.path(), root2, &argv, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "cross-worktree {argv:?} must exit 128; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CONFLICT-002"),
+            "cross-worktree {argv:?} must return LBR-CONFLICT-002: {stderr}"
+        );
+        assert!(
+            stderr.contains(&u_wt),
+            "cross-worktree {argv:?} must name target UUID {u_wt}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&wt_mpath_str),
+            "cross-worktree {argv:?} must name target manifest {wt_mpath_str}: {stderr}"
+        );
+        assert!(wt_linked.is_dir(), "wt-linked must be preserved");
+        assert!(wt_mpath.is_file(), "wt-linked manifest must be preserved");
+    }
+
+    // Part 3: Clean `wt-clean` self-move from inside `wt-clean` and subsequent keep-dir self-remove
+    // from inside `wt-moved` must both exit 0 (identity-aware lease handoff, no self LeaseBusy).
+    let wt_clean_str = wt_clean.to_string_lossy().to_string();
+    let wt_moved_str = wt_moved.to_string_lossy().to_string();
+    let self_move = run_isolated_libra(
+        home2.path(),
+        &wt_clean,
+        &[
+            "worktree",
+            "move",
+            "--from-path",
+            &wt_clean_str,
+            "--path",
+            &wt_moved_str,
+        ],
+        &[],
+    );
+    assert_cli_success(&self_move, "self-move wt-clean -> wt-moved");
+    assert!(wt_moved.is_dir(), "wt-moved must exist");
+
+    let self_remove = run_isolated_libra(
+        home2.path(),
+        &wt_moved,
+        &["worktree", "remove", "--path", &wt_moved_str],
+        &[],
+    );
+    assert_cli_success(&self_remove, "keep-dir self-remove from inside wt-moved");
+}
+
+#[cfg(all(unix, feature = "worktree-fuse"))]
+#[test]
+fn incomplete_reset_recovery_blocks_fuse_worktree_remove() {
+    use libra::internal::worktree_io::recovery::{
+        IndexBackupRecord, ResetRecoveryManifest, ResetRecoveryPhase, write_manifest_atomic_fsync,
+    };
+
+    let repo = tempdir().expect("fuse repo");
+    let home = tempdir().expect("fuse home");
+    let root = repo.path();
+    assert_cli_success(
+        &run_isolated_libra(home.path(), root, &["init"], &[]),
+        "init",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home.path(),
+            root,
+            &["config", "user.name", "Test User"],
+            &[],
+        ),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home.path(),
+            root,
+            &["config", "user.email", "test@example.com"],
+            &[],
+        ),
+        "user.email",
+    );
+    std::fs::write(root.join("a.txt"), "base\n").expect("write a.txt");
+    assert_cli_success(
+        &run_isolated_libra(home.path(), root, &["add", "a.txt"], &[]),
+        "add",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home.path(),
+            root,
+            &["commit", "--no-verify", "-m", "base"],
+            &[],
+        ),
+        "commit",
+    );
+
+    let common = std::fs::canonicalize(root.join(".libra")).expect("canonical common");
+    let fuse_root = common.join("worktree/fuse/fuse-wt");
+    let workspace = fuse_root.join("workspace");
+    let upper = fuse_root.join("upper");
+    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
+    std::fs::create_dir_all(&upper).expect("mkdir upper");
+    let retained = upper.join("retained.txt");
+    std::fs::write(&retained, b"precious-upper-data\n").expect("write retained");
+
+    let canon_root = std::fs::canonicalize(root).expect("canonical root");
+    let fuse_registry = common.join("worktrees-fuse.json");
+    let registry_json = serde_json::json!({
+        "schema_version": 1,
+        "entries": [{
+            "name": "fuse-wt",
+            "path": workspace.to_string_lossy(),
+            "branch": "main",
+            "upper_dir": upper.to_string_lossy(),
+            "lower_dirs": [canon_root.to_string_lossy()],
+            "locked": false,
+            "lock_reason": null,
+            "privileged": false,
+            "allow_other": false
+        }]
+    });
+    let registry_bytes =
+        serde_json::to_vec_pretty(&registry_json).expect("serialize fuse registry");
+    std::fs::write(&fuse_registry, &registry_bytes).expect("write worktrees-fuse.json");
+
+    let make_manifest = |uuid: &str| ResetRecoveryManifest {
+        version: 1,
+        op_uuid: uuid.to_string(),
+        outer_op_id: None,
+        workspace_id: "fuse-wt".to_string(),
+        phase: ResetRecoveryPhase::Installed,
+        external_ref_conflict: false,
+        ref_kind: "detached".to_string(),
+        branch_name: None,
+        old_oid: "a".repeat(40),
+        target_oid: "b".repeat(40),
+        target_ref_str: "HEAD".to_string(),
+        index_backup: IndexBackupRecord {
+            existed: false,
+            backup_rel_path: None,
+            pre_identity: None,
+            post_identity: None,
+        },
+        resources: Vec::new(),
+        removed_empty_dirs: Vec::new(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+
+    // (i) Unmounted `<upper>/.libra` unfinished recovery blocks both `remove fuse-wt` and `remove --delete-dir --path <workspace>`.
+    let u_fuse = "aaaaaaaa-1111-4111-8111-111111111111";
+    let upper_mpath = write_manifest_atomic_fsync(&upper.join(".libra"), &make_manifest(u_fuse))
+        .expect("write upper manifest");
+    let ws_str = workspace.to_string_lossy().to_string();
+    for argv in [
+        vec!["worktree", "remove", "fuse-wt"],
+        vec!["worktree", "remove", "--delete-dir", "--path", &ws_str],
+    ] {
+        let out = run_isolated_libra(home.path(), root, &argv, &[]);
+        assert_eq!(out.status.code(), Some(128));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("LBR-CONFLICT-002"), "{stderr}");
+        assert!(stderr.contains(u_fuse), "{stderr}");
+        assert!(
+            stderr.contains(&upper_mpath.display().to_string()),
+            "{stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&retained).expect("retained"),
+            b"precious-upper-data\n"
+        );
+        assert_eq!(
+            std::fs::read(&fuse_registry).expect("registry"),
+            registry_bytes
+        );
+    }
+
+    // (ii) Active mountpoint `<workspace>/.libra` LeaseBusy blocks removal under LIBRA_TEST_FUSE_TREAT_MOUNT_ACTIVE=1.
+    std::fs::remove_dir_all(upper.join(".libra/info/reset-recovery"))
+        .expect("clear upper recovery");
+    let mount_info = workspace.join(".libra/info");
+    std::fs::create_dir_all(&mount_info).expect("mkdir mount info");
+    let lock_path = mount_info.join("operation-v2.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open mount lock");
+    lock_file.try_lock().expect("hold mount lock");
+    let busy_out = run_isolated_libra(
+        home.path(),
+        root,
+        &["worktree", "remove", "fuse-wt"],
+        &[("LIBRA_TEST_FUSE_TREAT_MOUNT_ACTIVE", "1")],
+    );
+    assert_eq!(busy_out.status.code(), Some(128));
+    let busy_stderr = String::from_utf8_lossy(&busy_out.stderr);
+    assert!(busy_stderr.contains("LBR-CONFLICT-002"), "{busy_stderr}");
+    assert!(
+        busy_stderr.contains(&lock_path.display().to_string()),
+        "{busy_stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&retained).expect("retained"),
+        b"precious-upper-data\n"
+    );
+    assert_eq!(
+        std::fs::read(&fuse_registry).expect("registry"),
+        registry_bytes
+    );
+    drop(lock_file);
+
+    // (iii) Active mountpoint `<workspace>/.libra` unfinished recovery blocks removal.
+    let u_mount = "bbbbbbbb-2222-4222-8222-222222222222";
+    let mount_mpath =
+        write_manifest_atomic_fsync(&workspace.join(".libra"), &make_manifest(u_mount))
+            .expect("write mount manifest");
+    let mount_out = run_isolated_libra(
+        home.path(),
+        root,
+        &["worktree", "remove", "fuse-wt"],
+        &[("LIBRA_TEST_FUSE_TREAT_MOUNT_ACTIVE", "1")],
+    );
+    assert_eq!(mount_out.status.code(), Some(128));
+    let mount_stderr = String::from_utf8_lossy(&mount_out.stderr);
+    assert!(mount_stderr.contains("LBR-CONFLICT-002"), "{mount_stderr}");
+    assert!(mount_stderr.contains(u_mount), "{mount_stderr}");
+    assert!(
+        mount_stderr.contains(&mount_mpath.display().to_string()),
+        "{mount_stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&retained).expect("retained"),
+        b"precious-upper-data\n"
+    );
+    assert_eq!(
+        std::fs::read(&fuse_registry).expect("registry"),
+        registry_bytes
+    );
+}

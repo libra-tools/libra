@@ -31,7 +31,7 @@ use crate::{
         head::Head,
         log::{
             date_parser::parse_date,
-            formatter::{CommitFormatter, FormatContext, FormatType, LogPreset},
+            formatter::{CommitFormatter, FormatContext, FormatType, LogPreset, Terminator},
         },
         shallow::ShallowSet,
         tag::{self, TagObject},
@@ -3406,10 +3406,12 @@ async fn execute_safe_with_diff_formats(
     // ADR-LG-03: built-in formats show notes by default; `--notes[=<ref>]` /
     // `--show-notes[=<ref>]` select refs explicitly, `--no-notes` disables, and
     // `notes.displayRef` appends. `%N` expands notes for any format.
-    let custom_format = matches!(format_type, FormatType::Custom(_));
+    let custom_format = matches!(format_type, FormatType::Custom { .. });
     let notes_refs = resolve_notes_display_refs(&args, custom_format).await?;
-    let format_uses_notes_placeholder =
-        matches!(&format_type, FormatType::Custom(template) if template.contains("%N"));
+    let format_uses_notes_placeholder = matches!(
+        &format_type,
+        FormatType::Custom { template, .. } if template.contains("%N")
+    );
     let load_notes = !notes_refs.is_empty() || format_uses_notes_placeholder;
     let append_notes_block = !notes_refs.is_empty() && !custom_format;
     let color_enabled = match output.color {
@@ -3689,12 +3691,25 @@ async fn execute_safe_with_diff_formats(
             notes: &note_text,
         };
         let mut message = formatter.format(&commit, &ctx);
+        if matches!(
+            format_type,
+            FormatType::Custom {
+                terminator: Terminator::Newline,
+                ..
+            }
+        ) && !message.ends_with('\n')
+        {
+            message.push('\n');
+        }
         if append_notes_block {
             for (notes_ref, text) in &note_blocks {
                 message.push_str(&notes_block_for_ref(notes_ref, text));
             }
         }
         if let Some(graph) = &graph {
+            if !message.is_empty() && !message.ends_with('\n') {
+                message.push('\n');
+            }
             for line in &graph.trailing {
                 if !message.is_empty() && !message.ends_with('\n') {
                     message.push('\n');
@@ -3863,11 +3878,20 @@ async fn execute_safe_with_diff_formats(
             }
             pager.write_str(&message)?;
         } else {
-            // ADR-LG-05 item 1: the separator belongs *before* each commit
-            // after the first, so no blank line is emitted after the last
-            // commit. Only the blank-line formats get an extra newline.
-            let separator_between =
-                blank_line_between_commits || matches!(format_type, FormatType::Separator);
+            let custom_no_terminator = matches!(
+                format_type,
+                FormatType::Custom {
+                    terminator: Terminator::None,
+                    ..
+                }
+            );
+            // ADR-LG-05 item 1 / ADR-I979-02: the separator belongs *before*
+            // each commit after the first, so no trailing newline is emitted
+            // after the last commit for `format:` (`Terminator::None`) or
+            // `FormatType::Separator`.
+            let separator_between = blank_line_between_commits
+                || matches!(format_type, FormatType::Separator)
+                || (custom_no_terminator && graph.is_none());
             if !first_commit && separator_between && !matches!(format_type, FormatType::Silent) {
                 pager.write_str("\n")?;
             }
@@ -3875,6 +3899,7 @@ async fn execute_safe_with_diff_formats(
             if !message.is_empty()
                 && !message.ends_with('\n')
                 && !matches!(format_type, FormatType::Separator)
+                && !custom_no_terminator
             {
                 pager.write_str("\n")?;
             }
@@ -4813,6 +4838,7 @@ fn append_changed_paths(
         }
         message.push('\n');
         message.push_str(&format_changes(changes, include_status, false));
+        message.push('\n');
     }
 }
 
@@ -6848,17 +6874,100 @@ mod tests {
             FormatType::Separator
         ));
         match parse_pretty_format("format:%h %s".into()) {
-            FormatType::Custom(t) => assert_eq!(t, "%h %s"),
+            FormatType::Custom {
+                template,
+                terminator,
+            } => {
+                assert_eq!(template, "%h %s");
+                assert_eq!(terminator, Terminator::None);
+            }
             _ => panic!("format: prefix should map to a custom template"),
         }
         match parse_pretty_format("tformat:%H".into()) {
-            FormatType::Custom(t) => assert_eq!(t, "%H"),
+            FormatType::Custom {
+                template,
+                terminator,
+            } => {
+                assert_eq!(template, "%H");
+                assert_eq!(terminator, Terminator::Newline);
+            }
             _ => panic!("tformat: prefix should map to a custom template"),
         }
         match parse_pretty_format("%an".into()) {
-            FormatType::Custom(t) => assert_eq!(t, "%an"),
+            FormatType::Custom {
+                template,
+                terminator,
+            } => {
+                assert_eq!(template, "%an");
+                assert_eq!(terminator, Terminator::Newline);
+            }
             _ => panic!("a bare template should map to a custom template"),
         }
+    }
+
+    #[test]
+    fn parse_pretty_format_prefix_has_no_terminator() {
+        assert!(matches!(
+            parse_pretty_format("format:%s".into()),
+            FormatType::Custom {
+                ref template,
+                terminator: Terminator::None,
+            } if template == "%s"
+        ));
+    }
+
+    #[test]
+    fn parse_tpretty_prefix_has_newline_terminator() {
+        assert!(matches!(
+            parse_pretty_format("tformat:%s".into()),
+            FormatType::Custom {
+                ref template,
+                terminator: Terminator::Newline,
+            } if template == "%s"
+        ));
+    }
+
+    #[test]
+    fn parse_bare_template_defaults_to_newline() {
+        assert!(matches!(
+            parse_pretty_format("%s".into()),
+            FormatType::Custom {
+                ref template,
+                terminator: Terminator::Newline,
+            } if template == "%s"
+        ));
+    }
+
+    #[test]
+    fn parse_pretty_format_presets() {
+        assert!(matches!(
+            parse_pretty_format("oneline".into()),
+            FormatType::Oneline
+        ));
+        assert!(matches!(
+            parse_pretty_format("medium".into()),
+            FormatType::Full
+        ));
+        assert!(matches!(
+            parse_pretty_format("short".into()),
+            FormatType::Preset(LogPreset::Short)
+        ));
+        assert!(matches!(
+            parse_pretty_format("full".into()),
+            FormatType::Preset(LogPreset::Full)
+        ));
+        assert!(matches!(
+            parse_pretty_format("fuller".into()),
+            FormatType::Preset(LogPreset::Fuller)
+        ));
+        assert!(matches!(
+            parse_pretty_format("reference".into()),
+            FormatType::Preset(LogPreset::Reference)
+        ));
+        assert!(matches!(
+            parse_pretty_format("raw".into()),
+            FormatType::Preset(LogPreset::Raw)
+        ));
     }
 
     #[test]

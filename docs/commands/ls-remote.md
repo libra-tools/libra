@@ -312,3 +312,9 @@ reason that does not echo the remote bytes. It is no longer reported as a
 successful empty response. Check the remote Git service or proxy response before
 retrying. Valid empty repositories, supported SHA-1/SHA-256 advertisements,
 existing command hints and structured error fields retain their behavior.
+
+## `ext::` Transport Policy
+
+ext:: transport follows the configured policy
+
+By default, `ext::` remote specs are denied before SSH spec parsing and before any child process is spawned. `ls-remote` rejects denied `ext::` remotes with `LBR-CLI-003` and exit code `129` (message includes `transport 'ext' not allowed`), which is an intentional compatibility difference from Git's `fatal` exit code `128`.

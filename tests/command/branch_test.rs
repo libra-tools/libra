@@ -4795,3 +4795,900 @@ fn unset_upstream_with_config_succeeds() {
     assert_eq!(before_reflogs, after_reflogs, "AC7: reflogs unchanged");
     assert_eq!(before_meta, after_meta, "AC7: metadata unchanged");
 }
+
+// ---------------------------------------------------------------------------
+// BR-06 (plan-20261117-branch.md / #684): branch -f @{upstream} interpretation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn branch_upstream_name_interpretation() {
+    let repo = tempdir().expect("create FU repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["branch", "up"], root), "create up");
+
+    fs::write(root.join("f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["branch", "two"], root), "create two");
+
+    // Local upstream: main -> up.
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "."], root),
+        "set local remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/up"], root),
+        "set local merge",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c1,
+        "precondition: up starts at c1"
+    );
+
+    // AC3: `branch -f @{upstream} two` moves local upstream branch `up` to `two`.
+    let ac3 = run_libra_command(&["branch", "-f", "@{upstream}", "two"], root);
+    assert_cli_success(&ac3, "AC3 branch -f @{upstream} two");
+    let up_after = run_libra_command(&["rev-parse", "up"], root);
+    assert_cli_success(&up_after, "rev-parse up after AC3");
+    assert_eq!(String::from_utf8_lossy(&up_after.stdout).trim(), c2);
+
+    // AC4: remote-tracking upstream (`origin/x` via FR remote fetch) must fail
+    // non-zero and leave SNAP unchanged.
+    let remote_repo = tempdir().expect("create FR remote repo");
+    let rp = remote_repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "x"], rp),
+        "init remote repo on branch x",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], rp),
+        "remote user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], rp),
+        "remote user.email",
+    );
+    fs::write(rp.join("r.txt"), "remote\n").expect("write remote file");
+    assert_cli_success(&run_libra_command(&["add", "r.txt"], rp), "remote add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "remote commit", "--no-verify"], rp),
+        "remote commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", &rp.to_string_lossy()], root),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], root),
+        "fetch origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], root),
+        "set remote origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/x"], root),
+        "set remote merge x",
+    );
+    let snap_before = br04_repo_snap(root);
+    let ac4 = run_libra_command(&["branch", "-f", "@{upstream}", "two"], root);
+    assert!(
+        !ac4.status.success(),
+        "AC4: branch -f @{{upstream}} must fail when upstream is a remote-tracking branch"
+    );
+    let snap_after = br04_repo_snap(root);
+    assert_eq!(
+        snap_before, snap_after,
+        "AC4: repository snapshot must be unchanged after refusal"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// I675-01 (issues/675.md): force rename (`branch -M` and `branch -m -f`)
+// ---------------------------------------------------------------------------
+
+fn i675_committed_repo(initial_branch: &str) -> (tempfile::TempDir, String, String) {
+    let repo = tempdir().expect("create I675 repo");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", initial_branch], root),
+        "init repo",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+    fs::write(root.join("f.txt"), "one\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "src"], root),
+        "create src",
+    );
+    fs::write(root.join("f.txt"), "two\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], root),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "dst", &c1], root),
+        "create dst",
+    );
+    (repo, c1, c2)
+}
+
+#[test]
+fn branch_uppercase_move_renames_current_675() {
+    let (repo, _, c2) = i675_committed_repo("main");
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-M", "renamed"], root);
+    assert_cli_success(&out, "branch -M renamed");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "renamed"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "renamed"], root).stdout).trim(),
+        c2
+    );
+}
+
+#[test]
+fn branch_uppercase_move_renames_named_675() {
+    let (repo, _, c2) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let out = run_libra_command(&["branch", "-M", "src", "dst"], root);
+    assert_cli_success(&out, "branch -M src dst");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "dst"], root).stdout).trim(),
+        c2
+    );
+}
+
+#[test]
+fn branch_move_force_renames_named_675() {
+    let (repo, _, c2) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let out = run_libra_command(&["branch", "-m", "-f", "src", "dst"], root);
+    assert_cli_success(&out, "branch -m -f src dst");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "dst"], root).stdout).trim(),
+        c2
+    );
+}
+
+#[test]
+fn branch_force_rename_moves_source_tip_675() {
+    let (repo, c1, c2) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_ne!(c1, c2);
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let out = run_libra_command(&["branch", "-M", "src", "dst"], root);
+    assert_cli_success(&out, "branch -M src dst");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "dst"], root).stdout).trim(),
+        c2
+    );
+}
+
+#[test]
+fn branch_force_rename_removes_source_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["branch", "-M", "src", "dst"], root),
+        "branch -M src dst",
+    );
+    let check = run_libra_command(&["rev-parse", "--verify", "refs/heads/src"], root);
+    assert!(!check.status.success(), "source branch must be deleted");
+}
+
+#[test]
+fn branch_force_rename_moves_current_head_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    // Currently on `src`; force-renaming onto existing `dst` moves HEAD to `dst`.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-M", "dst"], root),
+        "branch -M dst while on src",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "dst"
+    );
+}
+
+#[test]
+fn branch_force_rename_creates_missing_main_675() {
+    let (repo, c1, _) = i675_committed_repo("master");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["switch", "master"], root),
+        "switch master",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/main"], root)
+            .status
+            .success(),
+        "precondition: main does not exist"
+    );
+    let out = run_libra_command(&["branch", "-M", "main"], root);
+    assert_cli_success(&out, "branch -M main from master");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], root).stdout).trim(),
+        c1
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "main"
+    );
+}
+
+#[test]
+fn branch_force_rename_refuses_existing_main_675() {
+    let (repo, c1, _) = i675_committed_repo("main");
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-M", "src", "main"], root);
+    assert!(
+        !out.status.success(),
+        "must refuse overwriting existing main"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CONFLICT-002"), "stderr={stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], root).stdout).trim(),
+        c1
+    );
+}
+
+#[test]
+fn branch_force_rename_refuses_ai_source_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-M", "intent", "renamed"], root);
+    assert!(
+        !out.status.success(),
+        "must refuse renaming AI branch source"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CONFLICT-002"), "stderr={stderr}");
+}
+
+#[test]
+fn branch_force_rename_refuses_ai_destination_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-M", "src", "intent"], root);
+    assert!(!out.status.success(), "must refuse AI branch destination");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CONFLICT-002"), "stderr={stderr}");
+    assert!(
+        run_libra_command(&["rev-parse", "--verify", "refs/heads/src"], root)
+            .status
+            .success(),
+        "src must remain intact"
+    );
+}
+
+#[test]
+fn branch_force_rename_refuses_other_worktree_target_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-src", "src"], root),
+        "add worktree for src",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-dst", "dst"], root),
+        "add worktree for dst",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "free-src", "HEAD"], root),
+        "create free-src",
+    );
+
+    // Refuses when source is checked out in another worktree.
+    let src_refused = run_libra_command(&["branch", "-M", "src", "unused"], root);
+    assert!(
+        !src_refused.status.success(),
+        "must refuse source in other worktree"
+    );
+    assert!(
+        String::from_utf8_lossy(&src_refused.stderr).contains("checked out at worktree"),
+        "stderr={}",
+        String::from_utf8_lossy(&src_refused.stderr)
+    );
+
+    // Refuses when overwritten destination is checked out in another worktree.
+    let dst_refused = run_libra_command(&["branch", "-M", "free-src", "dst"], root);
+    assert!(
+        !dst_refused.status.success(),
+        "must refuse destination in other worktree"
+    );
+    assert!(
+        String::from_utf8_lossy(&dst_refused.stderr).contains("checked out at worktree"),
+        "stderr={}",
+        String::from_utf8_lossy(&dst_refused.stderr)
+    );
+}
+
+#[test]
+fn branch_force_rename_worktree_refusal_is_atomic_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-src", "src"], root),
+        "add worktree for src",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-dst", "dst"], root),
+        "add worktree for dst",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "free-src", "HEAD"], root),
+        "create free-src",
+    );
+
+    let before_src = br04_repo_snap(root);
+    let r1 = run_libra_command(&["branch", "-M", "src", "unused"], root);
+    assert!(!r1.status.success());
+    assert_eq!(
+        before_src,
+        br04_repo_snap(root),
+        "source refusal must be atomic"
+    );
+
+    let before_dst = br04_repo_snap(root);
+    let r2 = run_libra_command(&["branch", "-M", "free-src", "dst"], root);
+    assert!(!r2.status.success());
+    assert_eq!(
+        before_dst,
+        br04_repo_snap(root),
+        "destination refusal must be atomic"
+    );
+}
+
+#[test]
+fn branch_plain_move_still_refuses_existing_destination_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let out = run_libra_command(&["branch", "-m", "src", "dst"], root);
+    assert!(
+        !out.status.success(),
+        "plain -m must still refuse existing dst"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("LBR-CONFLICT-002"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn branch_force_rename_json_action_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let out = run_libra_command(&["--json", "branch", "-M", "src", "dst"], root);
+    assert_cli_success(&out, "--json branch -M src dst");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["action"], "rename");
+    assert_eq!(json["data"]["old_name"], "src");
+    assert_eq!(json["data"]["new_name"], "dst");
+}
+
+fn i675_t3201_setup() -> (tempfile::TempDir, String, String) {
+    let repo = tempdir().expect("create t3201 repo");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "master"], root),
+        "init master",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+    fs::write(root.join("a.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base commit", "--no-verify"], root),
+        "commit base",
+    );
+    let base_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-M", "main"], root),
+        "branch -M main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "topic", "main"], root),
+        "branch --track topic main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "topic"], root),
+        "switch topic",
+    );
+    fs::write(root.join("a.txt"), "topic\n").expect("write topic");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add topic");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "topic commit", "--no-verify"], root),
+        "commit topic",
+    );
+    let topic_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    (repo, base_oid, topic_oid)
+}
+
+#[test]
+fn branch_force_rename_unblocks_track_675() {
+    let (repo, _, _) = i675_t3201_setup();
+    let root = repo.path();
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "branch.topic.remote"], root).stdout
+        )
+        .trim(),
+        "."
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["config", "branch.topic.merge"], root).stdout)
+            .trim(),
+        "refs/heads/main"
+    );
+}
+
+#[test]
+fn branch_force_rename_unblocks_merged_listing_675() {
+    let (repo, _, _) = i675_t3201_setup();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "--merged", "topic"], root);
+    assert_cli_success(&out, "branch --merged topic");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "  main\n* topic\n");
+}
+
+#[test]
+fn branch_force_rename_verbose_has_hash_675() {
+    let (repo, base_oid, topic_oid) = i675_t3201_setup();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-v", "--merged", "topic"], root);
+    assert_cli_success(&out, "branch -v --merged topic");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&base_oid[..7]),
+        "missing base hash in: {stdout}"
+    );
+    assert!(
+        stdout.contains(&topic_oid[..7]),
+        "missing topic hash in: {stdout}"
+    );
+}
+
+#[test]
+fn branch_force_rename_verbose_has_subject_675() {
+    let (repo, _, _) = i675_t3201_setup();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-v", "--merged", "topic"], root);
+    assert_cli_success(&out, "branch -v --merged topic");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("base commit"),
+        "missing base subject in: {stdout}"
+    );
+    assert!(
+        stdout.contains("topic commit"),
+        "missing topic subject in: {stdout}"
+    );
+}
+
+#[test]
+fn branch_force_rename_verbose_has_ahead_675() {
+    let (repo, _, _) = i675_t3201_setup();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-v", "--merged", "topic"], root);
+    assert_cli_success(&out, "branch -v --merged topic");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("[ahead 1]"),
+        "missing [ahead 1] in: {stdout}"
+    );
+}
+
+#[test]
+fn test_branch_force_rename_matrix_675() {
+    // Combined matrix verification (I675-01 V2): -M, -m -f, locks, JSON.
+    branch_uppercase_move_renames_current_675();
+    branch_uppercase_move_renames_named_675();
+    branch_move_force_renames_named_675();
+    branch_force_rename_creates_missing_main_675();
+    branch_force_rename_refuses_existing_main_675();
+    branch_force_rename_refuses_ai_source_675();
+    branch_force_rename_refuses_ai_destination_675();
+    branch_plain_move_still_refuses_existing_destination_675();
+    branch_force_rename_json_action_675();
+}
+
+#[test]
+fn test_branch_force_rename_unblocks_t3201_24_675() {
+    // Combined t3201#24 chain (I675-01 V3): -M main -> --track -> --merged -> -v.
+    branch_force_rename_unblocks_track_675();
+    branch_force_rename_unblocks_merged_listing_675();
+    branch_force_rename_verbose_has_hash_675();
+    branch_force_rename_verbose_has_subject_675();
+    branch_force_rename_verbose_has_ahead_675();
+}
+
+// ---------------------------------------------------------------------------
+// I677-01 (issues/677.md): `branch -v --list` exact selector & OID abbrev
+// ---------------------------------------------------------------------------
+
+fn i677_repo() -> (tempfile::TempDir, String) {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "t"], root),
+        "create branch t",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "create branch other",
+    );
+    let full_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "--verify", "t"], root).stdout)
+            .trim()
+            .to_string();
+    (repo, full_oid)
+}
+
+fn i677_extract_oid_token(output: &std::process::Output) -> String {
+    assert_cli_success(output, "branch -v --list t");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 branch line, got: {stdout:?}");
+    let tokens: Vec<&str> = lines[0].split_whitespace().collect();
+    assert!(
+        tokens.len() >= 2,
+        "expected branch name and OID token, got: {tokens:?}"
+    );
+    // Skip leading `*` if `t` were current.
+    if tokens[0] == "*" {
+        tokens[2].to_string()
+    } else {
+        tokens[1].to_string()
+    }
+}
+
+#[test]
+fn i677_ac01_list_exits_zero() {
+    let (repo, _) = i677_repo();
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn i677_ac02_branch_set_is_exact_t() {
+    let (repo, _) = i677_repo();
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    assert_cli_success(&out, "branch -v --list t");
+    let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start_matches('*').trim_start();
+            trimmed.split_whitespace().next().unwrap_or("").to_string()
+        })
+        .collect();
+    assert_eq!(names, vec!["t".to_string()]);
+}
+
+#[test]
+fn i677_ac03_snapshot_digest_unchanged() {
+    let (repo, _) = i677_repo();
+    let before = br04_repo_snap(repo.path());
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    assert_cli_success(&out, "branch -v --list t");
+    let after = br04_repo_snap(repo.path());
+    assert_eq!(before, after);
+}
+
+#[test]
+fn i677_ac04_bare_abbrev_matches_default() {
+    let (repo, _) = i677_repo();
+    let default_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "t"],
+        repo.path(),
+    ));
+    let bare_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev", "t"],
+        repo.path(),
+    ));
+    assert_eq!(bare_tok, default_tok);
+}
+
+#[test]
+fn i677_ac05_no_abbrev_matches_full_oid() {
+    let (repo, full_oid) = i677_repo();
+    let tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--no-abbrev", "t"],
+        repo.path(),
+    ));
+    assert_eq!(tok, full_oid);
+}
+
+#[test]
+fn i677_ac06_abbrev_zero_matches_no_abbrev() {
+    let (repo, _) = i677_repo();
+    let no_abbrev_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--no-abbrev", "t"],
+        repo.path(),
+    ));
+    let zero_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=0", "t"],
+        repo.path(),
+    ));
+    assert_eq!(zero_tok, no_abbrev_tok);
+}
+
+#[test]
+fn i677_ac07_config_no_matches_no_abbrev() {
+    let (repo, _) = i677_repo();
+    let no_abbrev_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--no-abbrev", "t"],
+        repo.path(),
+    ));
+    assert_cli_success(
+        &run_libra_command(&["config", "core.abbrev", "no"], repo.path()),
+        "set core.abbrev=no",
+    );
+    let cfg_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "t"],
+        repo.path(),
+    ));
+    assert_eq!(cfg_tok, no_abbrev_tok);
+}
+
+#[test]
+fn i677_ac08_abbrev_36_length() {
+    let (repo, _) = i677_repo();
+    let tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=36", "t"],
+        repo.path(),
+    ));
+    assert_eq!(tok.len(), 36);
+}
+
+#[test]
+fn i677_ac09_obj36_differs_from_default() {
+    let (repo, _) = i677_repo();
+    let objdefault = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "t"],
+        repo.path(),
+    ));
+    let obj36 = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=36", "t"],
+        repo.path(),
+    ));
+    assert_ne!(obj36, objdefault);
+}
+
+#[test]
+fn i677_ac10_default_is_prefix_of_obj36() {
+    let (repo, _) = i677_repo();
+    let objdefault = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "t"],
+        repo.path(),
+    ));
+    let obj36 = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=36", "t"],
+        repo.path(),
+    ));
+    assert!(obj36.starts_with(&objdefault));
+}
+
+#[test]
+fn i677_ac11_objfull_differs_from_obj36() {
+    let (repo, objfull) = i677_repo();
+    let obj36 = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=36", "t"],
+        repo.path(),
+    ));
+    assert_ne!(objfull, obj36);
+}
+
+#[test]
+fn i677_ac12_obj36_is_prefix_of_objfull() {
+    let (repo, objfull) = i677_repo();
+    let obj36 = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=36", "t"],
+        repo.path(),
+    ));
+    assert!(objfull.starts_with(&obj36));
+}
+
+#[test]
+fn i677_ac13_positional_without_list_creates() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["branch", "t"], repo.path());
+    assert_cli_success(&out, "branch t creates");
+    assert!(
+        run_libra_command(&["rev-parse", "--verify", "refs/heads/t"], repo.path())
+            .status
+            .success(),
+        "branch t without --list must create branch t"
+    );
+}
+
+#[test]
+fn i677_ac14_json_commit_is_full_oid() {
+    let (repo, full_oid) = i677_repo();
+    let out = run_libra_command(
+        &["--json", "branch", "-v", "--list", "--abbrev=12", "t"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--json branch -v --list --abbrev=12 t");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["branches"][0]["commit"], full_oid);
+}
+
+#[test]
+fn i677_ac15_machine_commit_is_full_oid() {
+    let (repo, full_oid) = i677_repo();
+    let out = run_libra_command(
+        &["--machine", "branch", "-v", "--list", "--abbrev=12", "t"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--machine branch -v --list --abbrev=12 t");
+    let line = String::from_utf8_lossy(&out.stdout);
+    let json: serde_json::Value =
+        serde_json::from_str(line.trim()).expect("parse --machine stdout");
+    assert_eq!(json["data"]["branches"][0]["commit"], full_oid);
+}
+
+#[test]
+fn i677_ac16_bad_cli_abbrev_stdout_empty() {
+    let (repo, _) = i677_repo();
+    let out = run_libra_command(&["branch", "-v", "--list", "--abbrev=zz", "t"], repo.path());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn i677_ac17_bad_cli_abbrev_exits_129() {
+    let (repo, _) = i677_repo();
+    let out = run_libra_command(&["branch", "-v", "--list", "--abbrev=zz", "t"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn i677_ac18_bad_cli_abbrev_code_lbr_cli_002() {
+    let (repo, _) = i677_repo();
+    let out = run_libra_command(&["branch", "-v", "--list", "--abbrev=zz", "t"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CLI-002"), "stderr={stderr}");
+}
+
+#[test]
+fn i677_ac19_bad_config_abbrev_stdout_empty() {
+    let (repo, _) = i677_repo();
+    assert_cli_success(
+        &run_libra_command(&["config", "core.abbrev", "not-a-width"], repo.path()),
+        "set bad core.abbrev",
+    );
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn i677_ac20_bad_config_abbrev_exits_129() {
+    let (repo, _) = i677_repo();
+    assert_cli_success(
+        &run_libra_command(&["config", "core.abbrev", "not-a-width"], repo.path()),
+        "set bad core.abbrev",
+    );
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn i677_ac21_bad_config_abbrev_code_lbr_cli_002() {
+    let (repo, _) = i677_repo();
+    assert_cli_success(
+        &run_libra_command(&["config", "core.abbrev", "not-a-width"], repo.path()),
+        "set bad core.abbrev",
+    );
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CLI-002"), "stderr={stderr}");
+}
+
+fn i677_run_with_unreadable_config_scope() -> std::process::Output {
+    let (repo, _) = i677_repo();
+    let root = repo.path();
+    // Pin branch.sort locally so the cascade failure happens directly on `core.abbrev`.
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.sort", "refname"], root),
+        "pin local branch.sort",
+    );
+    let bad_global_dir = tempdir().expect("create unreadable global config dir");
+    let bad_global_path = bad_global_dir.path().to_string_lossy().to_string();
+    run_libra_command_with_env(
+        &["branch", "-v", "--list", "t"],
+        root,
+        &[("LIBRA_CONFIG_GLOBAL_DB", &bad_global_path)],
+    )
+}
+
+#[test]
+fn i677_ac22_unreadable_config_stdout_empty() {
+    let out = i677_run_with_unreadable_config_scope();
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn i677_ac23_unreadable_config_exits_128() {
+    let out = i677_run_with_unreadable_config_scope();
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn i677_ac24_unreadable_config_code_lbr_io_001() {
+    let out = i677_run_with_unreadable_config_scope();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-IO-001"), "stderr={stderr}");
+}

@@ -52,7 +52,6 @@ use crate::{
         error::{CliError, CliResult, StableErrorCode},
         object_ext::BlobExt,
         output::{self, OutputConfig},
-        path,
         pathspec::{PathspecError, PathspecSet},
         util, worktree_conversion,
     },
@@ -1225,6 +1224,7 @@ async fn run_add_patch(
         true,
         false,
         args.sparse,
+        false,
     )?;
     let mut files = visible_changes.modified;
     files.extend(visible_changes.deleted);
@@ -1596,6 +1596,7 @@ async fn run_add_intent_to_add(
         false,
         false,
         args.sparse,
+        false,
     )?;
 
     let mut add_output = AddOutput::empty(args.dry_run);
@@ -1694,18 +1695,92 @@ async fn run_add_intent_to_add(
     check_ignored_only_error(add_output)
 }
 
+/// Captured invocation paths for `run_add` resolved once from the caller's
+/// initial working directory before any `.await` (ADR-EMPTY-02, issues/662).
+#[derive(Debug, Clone)]
+struct AddInvocation {
+    current_dir: PathBuf,
+    storage: PathBuf,
+    workdir: PathBuf,
+    index_path: PathBuf,
+}
+
+impl AddInvocation {
+    fn from_cwd(current_dir: PathBuf) -> Result<Self, AddError> {
+        let (storage, workdir, gitdir) = util::try_get_request_paths(Some(current_dir.clone()))
+            .map_err(|source| {
+                if source.kind() == io::ErrorKind::NotFound {
+                    AddError::NotInRepo
+                } else {
+                    AddError::Workdir { source }
+                }
+            })?;
+        let index_path = gitdir.join("index");
+        Ok(Self {
+            current_dir,
+            storage,
+            workdir,
+            index_path,
+        })
+    }
+}
+
+/// Returns `Ok(true)` iff `index` has zero entries across all stages and the
+/// worktree scope for `workdir` has an unborn `HEAD` in `storage` (ADR-EMPTY-02).
+///
+/// Fails closed on storage/DB open or read errors, or when `HEAD` is missing or
+/// corrupt for `workdir`'s scope. Never consults ambient process cwd.
+async fn is_unborn_empty_index_repo(
+    storage: &Path,
+    workdir: &Path,
+    index: &Index,
+) -> Result<bool, AddError> {
+    if !index_paths_any_stage(index).is_empty() {
+        return Ok(false);
+    }
+    let scope = crate::internal::worktree_scope::WorktreeScope::for_workdir(workdir);
+    let store = crate::storage::runtime::open_git_store_read_only(storage)
+        .await
+        .map_err(|err| AddError::Workdir {
+            source: io::Error::other(format!(
+                "failed to open repository storage '{}' for HEAD lookup: {err}",
+                storage.display()
+            )),
+        })?;
+    let current_commit = crate::internal::head::Head::current_commit_for_scope_result_with_store(
+        store.as_ref(),
+        &scope,
+    )
+    .await
+    .map_err(|err| AddError::Workdir {
+        source: io::Error::other(format!("failed to read HEAD for empty-repo check: {err}")),
+    })?;
+    Ok(current_commit.is_none())
+}
+
 pub async fn run_add(args: &AddArgs) -> CliResult<AddOutput> {
     if let Some(err) = resolved_option_conflict(args) {
         return Err(err);
     }
 
-    let workdir = util::try_working_dir().map_err(|source| {
-        if source.kind() == io::ErrorKind::NotFound {
-            AddError::NotInRepo
-        } else {
-            AddError::Workdir { source }
-        }
-    })?;
+    let current_dir = env::current_dir().map_err(|source| AddError::Workdir { source })?;
+    let invocation = AddInvocation::from_cwd(current_dir)?;
+    run_add_with_invocation(args, invocation).await
+}
+
+async fn run_add_with_invocation(
+    args: &AddArgs,
+    invocation: AddInvocation,
+) -> CliResult<AddOutput> {
+    let _request_scope_guard = crate::internal::worktree_scope::WorktreeScope::pin_request_scope(
+        invocation.workdir.clone(),
+    );
+    let AddInvocation {
+        current_dir,
+        storage: storage_path,
+        workdir,
+        index_path,
+    } = invocation;
     // ADR-FM-04: `core.fileMode=false` keeps an existing entry's recorded mode
     // and makes new paths plain 100644. Resolved once per invocation; an
     // invalid value fails closed before any staging.
@@ -1717,20 +1792,6 @@ pub async fn run_add(args: &AddArgs) -> CliResult<AddOutput> {
     // resolved ONCE and reused by the staging guard below.
     let layer_scope = crate::internal::worktree_scope::WorktreeScope::for_workdir(&workdir);
     crate::internal::layer::refresh_exclusion_snapshot(&layer_scope).await;
-    let index_path = path::try_index().map_err(|source| {
-        if source.kind() == io::ErrorKind::NotFound {
-            AddError::NotInRepo
-        } else {
-            AddError::Workdir { source }
-        }
-    })?;
-    let storage_path = util::try_get_storage_path(None).map_err(|source| {
-        if source.kind() == io::ErrorKind::NotFound {
-            AddError::NotInRepo
-        } else {
-            AddError::Workdir { source }
-        }
-    })?;
 
     // `--chmod=(+|-)x` -> the index mode to force on the matched regular files.
     // Validated up front so an invalid value fails before any staging work.
@@ -1781,7 +1842,6 @@ pub async fn run_add(args: &AddArgs) -> CliResult<AddOutput> {
     let index_file_mtime = std::fs::metadata(&index_path)
         .ok()
         .and_then(|meta| meta.modified().ok());
-    let current_dir = env::current_dir().map_err(|source| AddError::Workdir { source })?;
     let ignore_case = crate::utils::path_case::effective_ignore_case()
         .await
         .map_err(|error| {
@@ -1843,16 +1903,25 @@ pub async fn run_add(args: &AddArgs) -> CliResult<AddOutput> {
         )
         .map_err(|source| AddError::Status { source })?
     } else {
-        status::changes_to_be_staged_split_safe_with_ignore_case_and_file_mode(
-            ignore_case,
-            file_mode,
-        )
-        .map_err(|source| AddError::Status { source })?
+        status::changes_to_be_staged_split_with_index(&workdir, &index, ignore_case, file_mode)
+            .map_err(|source| AddError::Status { source })?
     };
     if args.force {
         visible_changes.extend(ignored_changes.clone());
         ignored_changes = Changes::default();
     }
+
+    let empty_repo_root_eligible =
+        !args.refresh && !args.update && !args.ignore_missing && !args.renormalize && !args.sparse;
+    let is_empty_unborn_repo = if empty_repo_root_eligible
+        && index_paths_any_stage(&index).is_empty()
+        && visible_changes.is_empty()
+        && ignored_changes.is_empty()
+    {
+        is_unborn_empty_index_repo(&storage_path, &workdir, &index).await?
+    } else {
+        false
+    };
 
     let validated = validate_pathspecs(
         &args.pathspec,
@@ -1865,7 +1934,22 @@ pub async fn run_add(args: &AddArgs) -> CliResult<AddOutput> {
         args.update,
         args.update && args.ignore_errors,
         args.sparse,
+        is_empty_unborn_repo,
     )?;
+
+    // ADR-EMPTY-02 (issues/662): in an empty unborn repository with no files or
+    // diagnostics, ordinary `add` with empty pathspecs or only plain repo-root
+    // positive pathspecs is a true no-op — return before `save_index`.
+    // Exclude-only sets (e.g. `:(exclude).`) are not plain repo-root positives
+    // and fall through to `save_index` unchanged.
+    if is_empty_unborn_repo
+        && validated.ignored.is_empty()
+        && validated.missing.is_empty()
+        && validated.sparse.is_empty()
+        && validated.pathspecs.all_plain_repo_root_positive_or_empty()
+    {
+        return Ok(AddOutput::empty(args.dry_run));
+    }
 
     let mut add_output = AddOutput::empty(args.dry_run);
 
@@ -2694,6 +2778,7 @@ fn validate_pathspecs(
     update_known_only: bool,
     ignore_unknown_pathspecs: bool,
     sparse: bool,
+    allow_empty_repo_root_pathspecs: bool,
 ) -> Result<ValidatedPathspecs, AddError> {
     let pathspecs = PathspecSet::from_workdir_with_default_icase(
         raw_pathspecs,
@@ -2773,6 +2858,9 @@ fn validate_pathspecs(
             }
             if !unmatched_all.contains(&raw) {
                 ignored.push(raw.to_string());
+                continue;
+            }
+            if allow_empty_repo_root_pathspecs && pathspecs.is_plain_repo_root_positive(raw) {
                 continue;
             }
             if ignore_missing {
@@ -3479,6 +3567,7 @@ mod test {
                 false,
                 false,
                 false,
+                false,
             )
             .expect("validate_pathspecs")
         };
@@ -3510,11 +3599,302 @@ mod test {
             false,
             false,
             false,
+            false,
         )
         .expect_err("unmatched spec without ignore_missing must fail");
         assert!(
             matches!(err, AddError::PathspecNotMatched { .. }),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn unborn_nonempty_index_does_not_allow() {
+        use crate::utils::test::setup_with_new_libra_in;
+
+        let repo = tempfile::tempdir().unwrap();
+        setup_with_new_libra_in(repo.path()).await;
+        let storage = repo.path().join(util::ROOT_DIR);
+
+        let mut index = Index::new();
+        let entry = IndexEntry::new_from_blob(
+            "staged.txt".to_string(),
+            git_internal::hash::ObjectHash::new(&[0u8; 20]),
+            0,
+        );
+        index.add(entry);
+
+        let allowed = is_unborn_empty_index_repo(&storage, repo.path(), &index)
+            .await
+            .expect("empty-repo check");
+        assert!(
+            !allowed,
+            "AC57: unborn repo with a non-empty index must not allow empty-repo root shortcut"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn committed_empty_index_does_not_allow() {
+        use crate::{
+            storage::{RefKey, RefTarget},
+            utils::test::setup_with_new_libra_in,
+        };
+
+        let repo = tempfile::tempdir().unwrap();
+        setup_with_new_libra_in(repo.path()).await;
+        let storage = repo.path().join(util::ROOT_DIR);
+
+        let store = crate::storage::runtime::open_git_store_read_write(&storage)
+            .await
+            .expect("open git store");
+        let commit_hex = "1".repeat(40);
+        store
+            .update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "main".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct(commit_hex)),
+                &[],
+            )
+            .await
+            .expect("seed main branch commit");
+
+        let index = Index::new();
+        let allowed = is_unborn_empty_index_repo(&storage, repo.path(), &index)
+            .await
+            .expect("empty-repo check");
+        assert!(
+            !allowed,
+            "AC58: committed repo with an empty index must not allow empty-repo root shortcut"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn head_store_error_fails_closed() {
+        use crate::{storage::RefKey, utils::test::setup_with_new_libra_in};
+
+        let repo = tempfile::tempdir().unwrap();
+        setup_with_new_libra_in(repo.path()).await;
+        let storage = repo.path().join(util::ROOT_DIR);
+
+        // Delete the HEAD reference from storage so HEAD lookup must fail closed
+        // instead of treating the missing HEAD as an unborn repository.
+        let store = crate::storage::runtime::open_git_store_read_write(&storage)
+            .await
+            .expect("open git store");
+        let head_key = RefKey::LocalHead { worktree_id: None };
+        let existing = store.get_ref(&head_key).await.expect("read HEAD");
+        store
+            .update_ref_cas(&head_key, existing.as_ref(), None, &[])
+            .await
+            .expect("delete HEAD row");
+
+        let index = Index::new();
+        let err = is_unborn_empty_index_repo(&storage, repo.path(), &index)
+            .await
+            .expect_err("AC61: missing/corrupt HEAD store must fail closed");
+        assert!(matches!(err, AddError::Workdir { .. }), "{err:?}");
+    }
+
+    fn setup_linked_worktree_dir(main_storage: &Path, linked_workdir: &Path, wt_id: &str) {
+        let linked_gitdir = linked_workdir.join(util::ROOT_DIR);
+        std::fs::create_dir_all(&linked_gitdir).expect("create linked .libra");
+        std::fs::write(
+            linked_gitdir.join("commondir"),
+            format!("{}\n", main_storage.display()),
+        )
+        .expect("write commondir");
+        std::fs::write(linked_gitdir.join("worktree_id"), format!("{wt_id}\n"))
+            .expect("write worktree_id");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn linked_worktree_unborn_when_main_committed() {
+        use crate::{
+            storage::{RefKey, RefTarget},
+            utils::test::setup_with_new_libra_in,
+        };
+
+        let fixture = tempfile::tempdir().unwrap();
+        let main_workdir = fixture.path().join("main");
+        let linked_workdir = fixture.path().join("linked");
+        std::fs::create_dir_all(&main_workdir).unwrap();
+        setup_with_new_libra_in(&main_workdir).await;
+        let storage = main_workdir.join(util::ROOT_DIR);
+        setup_linked_worktree_dir(&storage, &linked_workdir, "wt-unborn");
+
+        let store = crate::storage::runtime::open_git_store_read_write(&storage)
+            .await
+            .expect("open git store");
+        // Main worktree has a commit on `main`.
+        store
+            .update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "main".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct("1".repeat(40))),
+                &[],
+            )
+            .await
+            .expect("seed main branch");
+        // Linked worktree points at an unborn branch `orphan`.
+        store
+            .update_ref_cas(
+                &RefKey::LocalHead {
+                    worktree_id: Some("wt-unborn".to_string()),
+                },
+                None,
+                Some(&RefTarget::Symbolic("orphan".to_string())),
+                &[],
+            )
+            .await
+            .expect("seed linked HEAD");
+
+        let empty_index = Index::new();
+        assert!(
+            !is_unborn_empty_index_repo(&storage, &main_workdir, &empty_index)
+                .await
+                .expect("main check"),
+            "AC62: committed main worktree must not allow"
+        );
+        assert!(
+            is_unborn_empty_index_repo(&storage, &linked_workdir, &empty_index)
+                .await
+                .expect("linked check"),
+            "AC62: unborn linked worktree must allow even when main is committed"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn main_unborn_when_linked_worktree_committed() {
+        use crate::{
+            storage::{RefKey, RefTarget},
+            utils::test::setup_with_new_libra_in,
+        };
+
+        let fixture = tempfile::tempdir().unwrap();
+        let main_workdir = fixture.path().join("main");
+        let linked_workdir = fixture.path().join("linked");
+        std::fs::create_dir_all(&main_workdir).unwrap();
+        setup_with_new_libra_in(&main_workdir).await;
+        let storage = main_workdir.join(util::ROOT_DIR);
+        setup_linked_worktree_dir(&storage, &linked_workdir, "wt-committed");
+
+        let store = crate::storage::runtime::open_git_store_read_write(&storage)
+            .await
+            .expect("open git store");
+        // Linked worktree is on branch `wt-branch` which has a commit; main stays unborn.
+        store
+            .update_ref_cas(
+                &RefKey::LocalBranch {
+                    name: "wt-branch".to_string(),
+                },
+                None,
+                Some(&RefTarget::Direct("2".repeat(40))),
+                &[],
+            )
+            .await
+            .expect("seed wt-branch");
+        store
+            .update_ref_cas(
+                &RefKey::LocalHead {
+                    worktree_id: Some("wt-committed".to_string()),
+                },
+                None,
+                Some(&RefTarget::Symbolic("wt-branch".to_string())),
+                &[],
+            )
+            .await
+            .expect("seed linked HEAD");
+
+        let empty_index = Index::new();
+        assert!(
+            is_unborn_empty_index_repo(&storage, &main_workdir, &empty_index)
+                .await
+                .expect("main check"),
+            "AC63: unborn main worktree must allow even when linked worktree is committed"
+        );
+        assert!(
+            !is_unborn_empty_index_repo(&storage, &linked_workdir, &empty_index)
+                .await
+                .expect("linked check"),
+            "AC63: committed linked worktree must not allow"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn captured_invocation_ignores_later_cwd() {
+        use crate::utils::test::{ChangeDirGuard, setup_with_new_libra_in};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let repo_a = fixture.path().join("repo-a");
+        let repo_b = fixture.path().join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        setup_with_new_libra_in(&repo_a).await;
+        setup_with_new_libra_in(&repo_b).await;
+        std::fs::write(repo_b.join("f"), "hello\n").unwrap();
+
+        let index_b = repo_b.join(util::ROOT_DIR).join("index");
+        let before_b = std::fs::read(&index_b).ok();
+
+        // Capture repo A's invocation, then move the process cwd to repo B.
+        let invocation = AddInvocation::from_cwd(repo_a.clone()).expect("resolve repo A");
+        let _guard = ChangeDirGuard::new(&repo_b);
+
+        let args = AddArgs::try_parse_from(["add", "."]).expect("parse add .");
+        let output = run_add_with_invocation(&args, invocation)
+            .await
+            .expect("AC66: captured invocation for empty repo A must succeed");
+        assert!(output.is_empty(), "AC66: expected no-op output for repo A");
+
+        let after_b = std::fs::read(&index_b).ok();
+        assert_eq!(
+            before_b, after_b,
+            "AC66: repo B index must remain completely untouched after running repo A's captured invocation"
+        );
+    }
+
+    fn assert_plain_root_rejected(spec: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let set = PathspecSet::from_workdir(&[spec.to_string()], dir.path(), dir.path())
+            .expect("parse pathspec");
+        assert!(
+            !set.is_plain_repo_root_positive(spec),
+            "expected {spec:?} NOT to be accepted as a plain repo-root positive pathspec"
+        );
+    }
+
+    #[test]
+    fn plain_root_rejects_top() {
+        assert_plain_root_rejected(":(top).");
+    }
+
+    #[test]
+    fn plain_root_rejects_literal() {
+        assert_plain_root_rejected(":(literal).");
+    }
+
+    #[test]
+    fn plain_root_rejects_glob() {
+        assert_plain_root_rejected(":(glob).");
+    }
+
+    #[test]
+    fn plain_root_rejects_icase() {
+        assert_plain_root_rejected(":(icase).");
+    }
+
+    #[test]
+    fn plain_root_rejects_exclude() {
+        assert_plain_root_rejected(":(exclude).");
     }
 }

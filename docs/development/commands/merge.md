@@ -339,3 +339,7 @@ SQUASH_MSG 使用 Git medium 提交块（作者日期）与冲突注释段。
 rename/rename D/F：目标移入 unique_path，报告 file/directory，原目录空文件保留。
 
 SQUASH_MSG 冲突段使用 core.commentChar（单字符，默认 #）。
+
+- 2026-12-01（#631 / `I631-02`）：`build_merge_commit` 经 `vault_sign_commit` 与 `history_config::vault_signing_enabled` 复用显式 fail-closed 签名决策，`CommitError::HistoryConfig` 透传至 `PullMergeError::HistoryConfig`（读取失败 `LBR-IO-001`、非法布尔 `LBR-CLI-002`），缺 key 映射 `PullMergeError::CommitSigning`（`LBR-AUTH-001`），签名失败不写 commit 对象、不移动 HEAD。
+- 2026-12-01（#978 / `I978-01`，ADR-I978-01/02/03）：`history_config::branch_merge_options(branch)` 按 Git 引号规则切分并用 `MergeArgs::try_parse_from` 校验全部选项令牌（未知令牌、未闭合引号、位置参数、控制动词一律返回 `HistoryConfigError::Invalid` 并含 `branch.<name>.mergeOptions` 与 offending token）；`apply_branch_merge_options` 按「默认 < 配置 < 显式 CLI」合入后执行 `validate_effective_merge_args` 校验跨来源冲突（如配置 `--squash` + 显式 `--no-commit` fail-closed）；仅作用于当前分支，detached HEAD 与其它分支不受影响。
+- 2026-12-01（#984 / `I984-01`，ADR-I984-01/02/03）：`MergeArgs` 新增 `no_squash: bool`，与 `squash` 以 `overrides_with_all = ["squash", "no_squash"]` 互为 last-wins，并对称加入全部含 `squash` 的 `conflicts_with_all` 列表（`quit`、`dry_run`、`restart`、`no_commit`、`gpg_sign`、`no_gpg_sign`、`signoff` 及自身 `continue_merge`/`abort`）；下游仅读 `options.squash` 单一真相，显式 `--no-squash` 覆盖 `branch.<name>.mergeOptions=--squash`。

@@ -12,7 +12,7 @@ use git_internal::internal::object::commit::Commit;
 use crate::{
     command::diff::DiffArgs,
     common_utils::parse_commit_msg,
-    internal::log::formatter::{CommitFormatter, FormatContext, FormatType},
+    internal::log::formatter::{CommitFormatter, FormatContext, FormatType, Terminator},
     utils::{
         error::{CliError, CliResult, StableErrorCode},
         output::OutputConfig,
@@ -177,12 +177,38 @@ pub struct DiffFilesArgs {
     /// Generate machine-readable insertion/deletion counts per file (`--numstat`).
     #[clap(long = "numstat")]
     pub numstat: bool,
+    /// Output only the last line of `--stat` (`--shortstat`).
+    #[clap(long = "shortstat")]
+    pub shortstat: bool,
     /// Output a condensed summary of extended header information (`--summary`).
     #[clap(long = "summary")]
     pub summary: bool,
     /// Output a condensed summary of extended header information in diffstat (`--compact-summary`).
     #[clap(long = "compact-summary")]
     pub compact_summary: bool,
+    /// Show a per-directory change distribution (`--dirstat[=<param>,...]`, `-X`).
+    #[clap(
+        short = 'X',
+        long = "dirstat",
+        value_name = "PARAM",
+        num_args = 0..=1,
+        default_missing_value = "",
+        require_equals = true
+    )]
+    pub dirstat: Option<String>,
+    /// Synonym for `--dirstat=cumulative` (`--cumulative`).
+    #[clap(long = "cumulative")]
+    pub cumulative: bool,
+    /// Show a per-directory change distribution counted by file (`--dirstat-by-file[=<param>,...]`).
+    #[clap(
+        long = "dirstat-by-file",
+        value_name = "PARAM",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        conflicts_with = "stat"
+    )]
+    pub dirstat_by_file: Option<String>,
     /// Force the raw record (the default when no output-mode flag is given).
     #[clap(long = "raw")]
     pub raw: bool,
@@ -208,8 +234,12 @@ struct PlumbingOutputMode {
     patch: bool,
     stat: bool,
     numstat: bool,
+    shortstat: bool,
     summary: bool,
     compact_summary: bool,
+    dirstat: Option<String>,
+    cumulative: bool,
+    dirstat_by_file: Option<String>,
     no_patch: bool,
     quiet: bool,
     raw: bool,
@@ -222,7 +252,13 @@ struct PlumbingOutputMode {
 /// asks for patch, stat, summary, names, or no output at all. `--no-patch`
 /// suppresses only the patch/raw body and leaves stat/summary formats active.
 fn push_output_mode(argv: &mut Vec<String>, mode: PlumbingOutputMode) {
-    let has_stat_summary = mode.numstat || mode.compact_summary || mode.stat || mode.summary;
+    let has_dirstat = mode.dirstat.is_some() || mode.cumulative || mode.dirstat_by_file.is_some();
+    let has_stat_summary = mode.numstat
+        || mode.compact_summary
+        || mode.stat
+        || mode.shortstat
+        || mode.summary
+        || has_dirstat;
     if mode.quiet {
         argv.push("--no-patch".to_string());
     } else if mode.name_only {
@@ -235,8 +271,28 @@ fn push_output_mode(argv: &mut Vec<String>, mode: PlumbingOutputMode) {
         argv.push("--compact-summary".to_string());
     } else if mode.stat && (!mode.patch || mode.no_patch) {
         argv.push("--stat".to_string());
+    } else if mode.shortstat {
+        argv.push("--shortstat".to_string());
     } else if mode.summary {
         argv.push("--summary".to_string());
+    } else if has_dirstat {
+        if let Some(param) = &mode.dirstat {
+            if param.is_empty() {
+                argv.push("--dirstat".to_string());
+            } else {
+                argv.push(format!("--dirstat={param}"));
+            }
+        }
+        if let Some(param) = &mode.dirstat_by_file {
+            if param.is_empty() {
+                argv.push("--dirstat-by-file".to_string());
+            } else {
+                argv.push(format!("--dirstat-by-file={param}"));
+            }
+        }
+        if mode.cumulative {
+            argv.push("--cumulative".to_string());
+        }
     } else if mode.no_patch {
         argv.push("--no-patch".to_string());
     } else if mode.patch || mode.raw {
@@ -392,7 +448,10 @@ fn render_diff_tree_header(format: &DiffTreeHeaderFormat, commit: &Commit) -> St
                     template.replace("%s", &commit_subject(&commit.message))
                 );
             }
-            let formatter = CommitFormatter::new(FormatType::Custom(template.clone()));
+            let formatter = CommitFormatter::new(FormatType::Custom {
+                template: template.clone(),
+                terminator: Terminator::None,
+            });
             let context = FormatContext {
                 graph_prefix: "",
                 decoration: "",
@@ -1117,8 +1176,12 @@ pub async fn execute_files_safe(args: DiffFilesArgs, output: &OutputConfig) -> C
             patch: args.patch,
             stat: args.stat,
             numstat: args.numstat,
+            shortstat: args.shortstat,
             summary: args.summary,
             compact_summary: args.compact_summary,
+            dirstat: args.dirstat.clone(),
+            cumulative: args.cumulative,
+            dirstat_by_file: args.dirstat_by_file.clone(),
             no_patch: args.no_patch,
             quiet: args.quiet,
             raw: args.raw,

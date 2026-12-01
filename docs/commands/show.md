@@ -125,6 +125,12 @@ The default header keeps the blank line between the `Date:` line and the
 indented commit message. `--oneline`, `--pretty`, and `--format` are
 last-one-wins.
 
+With `--pretty=format:<template>` / `--format=format:<template>`, no trailing
+newline is appended when no patch or stat block follows (for example,
+`libra show -s --pretty=format:%b HEAD` produces `0` bytes on a commit without
+a body, while `%B` keeps its own trailing newline). `tformat:<template>` and
+bare templates append one terminating newline.
+
 ### Tree objects
 
 `libra show <tree-ish>` accepts a tree id, `<rev>^{tree}`, or `<rev>:<dir>` and

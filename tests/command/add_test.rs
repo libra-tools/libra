@@ -5800,3 +5800,252 @@ fn standalone_edit_keeps_index_bytes_unchanged() {
     assert_eq!(before, after, "index bytes must not change");
     assert_eq!(before_sha, Sha256::digest(&after));
 }
+
+#[test]
+fn i662_empty_repo_root_pathspecs_succeed_silently_without_writing_index() {
+    // AC1–AC30: 6 empty-repo root / whole-tree invocations at repo root.
+    let cases: &[&[&str]] = &[
+        &["add", "-A", "."],
+        &["add", "-A", "--", "."],
+        &["add", "--all", "."],
+        &["add", "."],
+        &["add", ":/"],
+        &["add", "-A"],
+    ];
+    for argv in cases {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let index_path = repo.path().join(".libra/index");
+        let before = fs::read(&index_path).ok();
+
+        let out = run_libra_command(argv, repo.path());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{argv:?} must exit 0, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{argv:?} stdout must be 0 bytes, got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{argv:?} stderr must be 0 bytes, got {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read(&index_path).ok(),
+            before,
+            "{argv:?} must not create or modify .libra/index"
+        );
+        let ls = run_libra_command(&["ls-files"], repo.path());
+        assert_cli_success(&ls, "ls-files");
+        assert!(
+            ls.stdout.is_empty(),
+            "{argv:?} must leave ls-files empty, got {:?}",
+            String::from_utf8_lossy(&ls.stdout)
+        );
+    }
+
+    // AC31–AC35: `add ..` from a direct subdirectory resolves to the repo root.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let sub = repo.path().join("sub");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        let index_path = repo.path().join(".libra/index");
+        let before = fs::read(&index_path).ok();
+
+        let out = run_libra_command(&["add", ".."], &sub);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stdout.is_empty());
+        assert!(out.stderr.is_empty());
+        assert_eq!(fs::read(&index_path).ok(), before);
+        let ls = run_libra_command(&["ls-files"], &sub);
+        assert_cli_success(&ls, "ls-files in sub");
+        assert!(ls.stdout.is_empty());
+    }
+}
+
+#[test]
+fn i662_empty_repo_nonroot_and_mixed_pathspecs_fail_with_literal() {
+    // AC36–AC44: non-root and mixed inputs report LBR-CLI-003 and the unmatched literal.
+    for argv in [
+        &["add", "nonexistent"][..],
+        &["add", ".", "nonexistent"][..],
+        &["add", ":/", "nonexistent"][..],
+    ] {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let out = run_libra_command(argv, repo.path());
+        assert!(!out.status.success(), "{argv:?} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-003"),
+            "{argv:?} must report LBR-CLI-003, stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("nonexistent"),
+            "{argv:?} must name 'nonexistent', stderr:\n{stderr}"
+        );
+    }
+
+    // AC45–AC46: `add .` from a subdirectory resolves to `sub`, not repo root.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let sub = repo.path().join("sub");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        let out = run_libra_command(&["add", "."], &sub);
+        assert!(!out.status.success(), "subdir `add .` must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-003"),
+            "subdir `add .` must report LBR-CLI-003, stderr:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn i662_nonempty_and_committed_empty_index_repos_preserve_semantics() {
+    // AC47–AC50: committed repo still rejects nonexistent and stages new worktree files.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        configure_identity_via_cli(repo.path());
+        fs::write(repo.path().join("init.txt"), "init\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "init.txt"], repo.path()),
+            "add init.txt",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], repo.path()),
+            "commit init",
+        );
+
+        let err = run_libra_command(&["add", "nonexistent"], repo.path());
+        assert!(!err.status.success());
+        assert!(String::from_utf8_lossy(&err.stderr).contains("LBR-CLI-003"));
+
+        fs::write(repo.path().join("f"), "x\n").unwrap();
+        let ok = run_libra_command(&["add", "-A", "."], repo.path());
+        assert_cli_success(&ok, "nonempty add -A .");
+        let ls = run_libra_command(&["ls-files"], repo.path());
+        assert_cli_success(&ls, "ls-files");
+        let listed = String::from_utf8_lossy(&ls.stdout);
+        assert!(
+            listed.lines().any(|line| line == "f"),
+            "ls-files:\n{listed}"
+        );
+    }
+
+    // AC55–AC56: committed HEAD with an empty index must NOT take the empty-repo shortcut.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        configure_identity_via_cli(repo.path());
+        fs::write(repo.path().join("init.txt"), "init\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "init.txt"], repo.path()),
+            "add init.txt",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], repo.path()),
+            "commit init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["rm", "init.txt"], repo.path()),
+            "rm init.txt",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "empty", "--no-verify"], repo.path()),
+            "commit empty",
+        );
+        let ls = run_libra_command(&["ls-files"], repo.path());
+        assert_cli_success(&ls, "ls-files empty");
+        assert!(ls.stdout.is_empty());
+
+        let err = run_libra_command(&["add", "."], repo.path());
+        assert!(!err.status.success(), "HEAD+empty index `add .` must fail");
+        assert!(
+            String::from_utf8_lossy(&err.stderr).contains("LBR-CLI-003"),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&err.stderr)
+        );
+    }
+}
+
+#[test]
+fn i662_special_modes_and_long_magic_boundaries() {
+    // Modes that must NOT allow the empty-repo root shortcut:
+    // AC53–AC54 (-N), AC59–AC60 (--refresh), AC64–AC65 (--renormalize),
+    // AC67–AC68 (--sparse), AC69 (--update).
+    for (argv, expect_lbr_cli_003) in [
+        (&["add", "-N", "."][..], true),
+        (&["add", "--refresh", "."][..], true),
+        (&["add", "--renormalize", "."][..], true),
+        (&["add", "--sparse", "."][..], true),
+        (&["add", "--update", "."][..], true),
+    ] {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let out = run_libra_command(argv, repo.path());
+        assert!(!out.status.success(), "{argv:?} must fail in empty repo");
+        if expect_lbr_cli_003 {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("LBR-CLI-003"),
+                "{argv:?} must report LBR-CLI-003, stderr:\n{stderr}"
+            );
+        }
+    }
+
+    // AC70: `--dry-run --ignore-missing .` keeps the existing ignore-missing
+    // warning path rather than being silently swallowed by the empty-repo shortcut.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let out = run_libra_command(&["add", "--dry-run", "--ignore-missing", "."], repo.path());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--ignore-missing"),
+            "expected --ignore-missing warning to be preserved, rc={:?}, stderr:\n{stderr}",
+            out.status.code()
+        );
+    }
+
+    // AC76–AC79: long-form positive magic specs are rejected in empty repos.
+    for spec in [":(top).", ":(literal).", ":(glob).", ":(icase)."] {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let out = run_libra_command(&["add", spec], repo.path());
+        assert!(
+            !out.status.success(),
+            "long magic {spec:?} must fail in empty repo"
+        );
+    }
+
+    // AC80–AC81: exclude-only `:(exclude).` keeps exit 0 AND still runs `save_index`.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let index_path = repo.path().join(".libra/index");
+        assert!(
+            !index_path.exists(),
+            "freshly initialized repo must not have .libra/index yet"
+        );
+        let out = run_libra_command(&["add", ":(exclude)."], repo.path());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "AC80: `add :(exclude).` must keep exit 0, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            index_path.exists(),
+            "AC81: `add :(exclude).` must still execute save_index"
+        );
+    }
+}

@@ -10,6 +10,8 @@ libra reset -p/--patch [<tree-ish>] [--] [<pathspec>...]
 libra reset <pathspec>...
 libra reset [<target>] [--] <pathspec>...
 libra reset [<target>] --pathspec-from-file=<file> [--pathspec-file-nul]
+libra reset --recover --list
+libra reset --recover <uuid> [--confirm <path>]
 ```
 
 ## 说明
@@ -24,7 +26,23 @@ libra reset [<target>] --pathspec-from-file=<file> [--pathspec-file-nul]
 
 两个保留模式都会先完整预检，并按不跟随符号链接的方式快照原始 index 字节及受影响工作树条目（含冲突文件的普通文件/可执行位/符号链接/缺失状态）；工作树写入或最终 ref 更新失败时精确恢复，避免部分 reset。工作树遍历绝不跟随 symlink ancestor（包括被 ignore 的 symlink）；不安全写入会失败并 rollback，不会触碰链接目标。逃出工作树或指向 `.libra` 元数据的损坏 index/tree 路径也会被拒绝。
 
-提供 pathspec 时，命令执行有针对性的 mixed reset：只将命名文件在索引中重置为匹配目标提交，不移动 HEAD。这是取消暂存特定文件的主要方式。与 Git 一样，如果第一个裸位置参数是已知路径且不是 revision，`libra reset src/lib.rs` 会按 `HEAD` 目标的 pathspec reset 处理，等价于 `libra reset HEAD -- src/lib.rs`。如果同一个 token 既是 revision 又是文件名，reset 会拒绝猜测并报歧义；要把它作为目标 revision，请使用 `libra reset <revision> -- <file>`，要把它作为路径，请使用 `libra reset -- <file>`。Pathspec 与 `--soft`、`--hard`、`--merge`、`--keep` 不兼容。当 pathspec reset 从目标提交恢复符号链接时，索引条目会保留 mode `120000`，blob 仍是链接目标字节。普通名称按索引精确路径命中；通配符或 `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)` 规格经共享 pathspec 引擎展开，匹配合目标与当前索引中被其覆盖的每个条目（`--literal-pathspecs` 会将其转为字面）。
+提供 pathspec 时，命令执行有针对性的 mixed reset：只将命名文件在索引中重置为匹配目标提交，不移动 HEAD。这是取消暂存特定文件的主要方式。与 Git 一样，如果第一个裸位置参数是已知路径且不是 revision，`libra reset src/lib.rs` 会按 `HEAD` 目标的 pathspec reset 处理，等价于 `libra reset HEAD -- src/lib.rs`。如果同一个 token 既是 revision 又是文件名，reset 会拒绝猜测并报歧义；要把它作为目标 revision，请使用 `libra reset <revision> -- <file>`，要把它作为路径，请使用 `libra reset -- <file>`。Pathspec 与 `--soft`、`--hard`、`--merge`、`--keep` 不兼容。当 pathspec reset 从目标提交恢复符号链接时，索引条目会保留 mode `120000`，blob 仍是链接目标字节。普通名称匹配同名条目及其下所有路径（`.` 为当前目录，子目录内相对路径按当前目录解析）；通配符或 `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)` 规格经共享 pathspec 引擎展开（`--literal-pathspecs` 会将其转为字面）。对目标与当前索引（含全部 stage 0–3）中选中的每个路径，其全部冲突阶段都会被目标条目替换，目标没有的路径从索引删除，与 Git 相同；文件与目录互换时会清理冲突的 stage-0 祖先或后代条目，同时保留未选中路径的 stage 1–3 冲突阶段。
+
+### 未出生 HEAD（Unborn HEAD）
+
+当 `HEAD` 未出生（例如新初始化仓库或 `libra switch --orphan <name>` / `libra checkout -f --orphan <name>` 后）且未显式提供目标时：
+
+- `libra reset`（默认 `--mixed`）与 `libra reset --hard` 原子清空索引、保留工作树原文件（变为未跟踪），当前分支名与未出生 `HEAD` 保持不变。人类输出保持 Git 静默；`--json`/`--machine` 沿用现有 schema，`commit`、`short_commit`、`subject` 固定为 `""`，`previous_commit` 为 `null`，`files_unstaged` 为实际清空条目数，`files_restored` 为 `0`。
+- 若 `.libra/index` 是符号链接，则 fail-closed 返回 `LBR-CLI-003`（`refusing to reset index: index is a symbolic link`），不跟随也不修改链接目标。
+- `libra reset --soft` 以及显式目标（包括显式 `libra reset HEAD` 与 `libra reset --hard HEAD`）在未出生 `HEAD` 上仍以 `LBR-REPO-003`（退出码 128）拒绝。
+
+### 崩溃恢复与 `--recover`
+
+当被中断的 `libra reset --hard` 在 `<gitdir>/info/reset-recovery/<uuid>.json` 留下未完成恢复清单时，Libra 在前置守卫中以 `LBR-CONFLICT-002`（退出码 128，携带 `operation_id` 与 `manifest_path`）拒绝 `status` 及所有写命令（含 `read-tree`、跨工作树 `worktree remove`/`move` 与 `cloud restore`）：
+
+- `libra reset --recover --list`：只读列出每个恢复清单的 UUID、状态、清单路径与尚未确认的备份路径（恢复未完成时放行）。
+- `libra reset --recover <uuid>`：在工作树 `ScopeLease` 下仅幂等恢复或回滚指定 `<uuid>`，收敛外层操作状态并保留隔离备份。
+- `libra reset --recover <uuid> --confirm <path>`：仅删除该 `<uuid>` 清单中显式指定的单个隔离备份文件。不存在的 UUID 或不属于该清单的路径返回 `LBR-CLI-003`（退出码 129）；缺少路径、目录前缀或通配符返回 `LBR-CLI-002`（退出码 129），且均不改动任何备份与清单。恢复完成后，`--list` 仍列出未确认备份直至逐个确认删除。
 
 无 pathspec 的整树 reset 仅在结果索引已无未合并冲突阶段时结束已停止的序列项：清除已停止的单提交 cherry-pick 或 revert 状态，使下一次 pick 或 revert 可以正常开始。多提交序列保留剩余提交，并记录被停提交已在此结束；用 `libra cherry-pick --skip`（或 `--quit`）或 `libra revert --skip` 在 reset 目标上应用其余提交；`libra revert --abort` 则恢复 revert 前的 HEAD、索引和已跟踪文件，丢弃之后的已跟踪改动。带 pathspec 的 reset 不改动任何序列状态，进行中的 rebase 与 merge 元数据也不受影响。合并进行中或索引含未合并条目时，整树 `--soft` 与 `--keep` 在任何写入前以 `Cannot do a soft reset in the middle of a merge.` 或 `Cannot do a keep reset in the middle of a merge.`（`LBR-REPO-003`，退出码 128，与 Git 一致）拒绝。`--merge` 会将未合并路径重置为目标并清除冲突阶段，因此也会随之结束已停止的 cherry-pick 或 revert 序列（与 `--mixed`/`--hard` 一致）。若 reset 后读不出索引，也警告并保留状态，不回滚已完成的 reset。其他收尾写入失败时，reset 仍然成功，并在 warning 中指明残留状态。 有过关联工作树的仓库（包括已删除的工作树）中，若公共存储里的 revert 侧车无法证明属于主工作树，reset 会原样保留其字节并成功返回，warning 指向 `libra worktree doctor`；不会删除该证据或替它重新标注属主。
 
@@ -64,6 +82,9 @@ libra reset [<target>] --pathspec-from-file=<file> [--pathspec-file-nul]
 | | `--pathspec-file-nul` | | 使用 NUL 分隔 pathspec |
 | | `--no-refresh` | | Git 兼容 no-op；Libra 不执行 index refresh |
 | `-p` | `--patch` | 可选 `[<tree-ish>]` | 交互式逐个选择 hunk 撤销暂存或写回索引；`--[no-]auto-advance` 后者优先 |
+| | `--recover` | 可选 `<uuid>` | 检查或恢复被中断的 `reset --hard` 操作（配合 `--list` 或 `<uuid> [--confirm <path>]`） |
+| | `--list` | | 配合 `--recover` 列出恢复清单、状态与剩余备份路径 |
+| | `--confirm` | `<path>` | 配合 `--recover <uuid>` 删除单个显式指定的隔离备份文件 |
 
 ### 标志示例
 

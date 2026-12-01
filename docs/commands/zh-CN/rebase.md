@@ -47,7 +47,7 @@ Rebase 状态（剩余和已完成提交列表、原始 HEAD 和目标 base）�
 
 ## 提交签名
 
-重放提交沿用 `libra commit` 的签名策略：显式 `commit.gpgSign` 优先（`true` 强制 vault OpenPGP 签名，`false` 保持不签名），未设置时按 `vault.signing=true` 签名，两者都未配置时不签名。签名失败会在写入任何对象前中止。`--signoff` 与签名相互独立。
+重放提交（涵盖 `pick`/`reword`/`edit`/`fixup`/`squash`/`amend`/`fixup -C`/`fixup -c` 全部 8 个动作，以及 `--signoff` 尾注、交互式消息编辑与 `edit` 停止后 `--continue` 吸收暂存改动等重放后改写）都会先剥离旧 `gpgsig` 并完成消息/树改写，再经单一签名出口沿用 `libra commit` 的签名策略：显式 `commit.gpgSign` 优先（`true` 强制签名，`false` 保持不签名），未设置时按 `vault.signing=true` 签名，两者都未配置时不签名。签名格式同时支持默认 vault OpenPGP（`gpg.format=openpgp`）与 SSH（`gpg.format=ssh`，配合 `user.signingkey` 及可选 `gpg.ssh.program`，默认 `ssh-keygen`）。签名失败会在写入任何对象前中止。`--signoff` 尾注在签名前追加，因此最终签名覆盖包含 `Signed-off-by:` 的完整提交内容。
 
 ## 选项
 

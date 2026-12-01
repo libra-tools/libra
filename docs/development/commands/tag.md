@@ -17,11 +17,11 @@
 - 源码分层：主要实现文件为 `src/command/tag.rs`。参数/子命令类型包括：`TagArgs`；输出、错误或状态类型包括：`TagOutput`、`TagListEntry`、`TagError`（crate-private 错误枚举）；主要执行函数包括：`execute`、`execute_safe`。
 - 执行路径：`execute_safe` 负责 CLI 安全包装、错误映射和输出配置；创建路径在给出 `<commit>` 时先经 `resolve_tag_target` 解析目标，再经 `tag::create_with_target` 写入轻量 ref 或附注 / 签名标签对象（见「显式目标」）；未给 `<commit>` 时 `tag::create`（即 `create_with_target(.., None)`）解析 HEAD 提交；引用路径会读取或更新 SQLite refs（创建/删除标签 ref，不写 reflog，不解析 remote/网络）；数据库路径会通过 SeaORM/SQLite 持久化标签引用。
 
-### 只读查询与 operation 分类（ADR-BRL-01 / #574 BRL-02）
+### 只读查询与 operation 分类（ADR-BRL-01 / #574 BRL-02 / #533 TG-05）
 
 - `tag_is_read_only_query` 与 `run_tag` 共用 `tag_is_list_mode`：`verify` 或列表模式为 `MutationClass::ReadOnly`。
-- 列表模式包含 `no_column`。旧条件只测试 `column.is_some()`，因此 `tag --no-column <pattern>` 会创建标签而不是列出。
-- `name.is_none()` 只让裸 `tag` 进入列表。`validate_message_source_create_only` 不把缺名当成非创建，所以裸 `tag -m` 仍是缺名用法错误；`--no-column` 经 `tag_requests_list` 算列表旗标，与 `-m` 组合仍是用法错误（`LBR-CLI-002`）。
+- 按 `issues/533` TG-05（ADR-TG-04），`tag_requests_list` 仅包含 `-l`、`-n` 与五个过滤旗标（`--points-at`、`--contains`、`--no-contains`、`--merged`、`--no-merged`）；`--sort`、`--column`、`--no-column` 不再隐含列表模式（因此 `tag --sort=refname v1` / `tag --column v1` / `tag --no-column v1` 为创建模式且非只读，无位置参数时仍进入列表）。
+- `tag_is_list_mode` 在 `-d`/`-v` 激活时恒为 `false`；`validate_list_only_options` 在 `validate_cli_args` 与 `run_tag` 共用预检中按 Git 顺序（`-n`、`--contains`、`--no-contains`、`--points-at`、`--merged`、`--no-merged`）拒绝列表专用选项与 `-d`/`-v` 的组合（`TagError::ListOnlyOption`，`LBR-CLI-002`，129）；`--sort` 键亦在预检中对所有模式先于写入校验。
 - `cli.rs` 只调用 `tag_is_read_only_query`；`command_scope` 仍为 `Repository`。
 
 ### 显式目标（issues/498 TT-02）

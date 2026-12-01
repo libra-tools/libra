@@ -396,6 +396,9 @@ pub struct GrepMatch {
     /// True when this line is surrounding context (-A/-B/-C), not an actual match.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_context: bool,
+    /// True when this line is a `-p`/`--show-function` function header row.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_function: bool,
     /// Whether `path` should be converted to cwd-relative form in human output.
     #[serde(skip)]
     apply_cwd_display: bool,
@@ -875,13 +878,139 @@ fn is_binary(content: &[u8]) -> bool {
 /// 1-based display column (`--column`).
 type GrepRow = (usize, String, usize, bool, Option<char>, Option<usize>);
 
+/// Compiled multi-line `diff.<driver>.xfuncname` / `funcname` pattern line.
+#[derive(Debug, Clone)]
+struct FuncnamePattern {
+    negated: bool,
+    regex: regex::Regex,
+}
+
+/// Compiled function-header rule for `-p`/`--show-function` (ADR-GP-06).
+#[derive(Debug, Clone)]
+enum FuncnameRule {
+    Default,
+    Custom(Vec<FuncnamePattern>),
+}
+
+impl FuncnameRule {
+    fn compile(raw: &str) -> CliResult<Self> {
+        let trimmed = raw.strip_suffix('\n').unwrap_or(raw);
+        let lines: Vec<&str> = trimmed
+            .split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect();
+        if let Some(last) = lines.last()
+            && last.starts_with('!')
+        {
+            return Err(grep_usage_error(format!(
+                "Last expression must not be negated: {last}"
+            )));
+        }
+        let mut patterns = Vec::with_capacity(lines.len());
+        for line in lines {
+            let (negated, pat) = if let Some(rest) = line.strip_prefix('!') {
+                (true, rest)
+            } else {
+                (false, line)
+            };
+            let regex = regex::Regex::new(pat).map_err(|_| {
+                grep_usage_error(format!("Invalid regexp to look for hunk header: {pat}"))
+            })?;
+            patterns.push(FuncnamePattern { negated, regex });
+        }
+        Ok(Self::Custom(patterns))
+    }
+
+    fn is_header(&self, line: &str) -> bool {
+        match self {
+            Self::Default => crate::utils::funcname::is_default_function_header(line),
+            Self::Custom(patterns) => {
+                for pat in patterns {
+                    if pat.regex.is_match(line) {
+                        return !pat.negated;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn header_index_before(&self, lines: &[&str], line_index: usize) -> Option<usize> {
+        if lines.is_empty() {
+            return None;
+        }
+        let upto = line_index.min(lines.len() - 1);
+        (0..=upto).rev().find(|&idx| self.is_header(lines[idx]))
+    }
+}
+
+/// Pre-compiled `diff.<driver>.xfuncname` / `diff.<driver>.funcname` rules
+/// loaded once before searching when `-p` is active (ADR-GP-06).
+#[derive(Debug, Default)]
+struct FuncnameRuleTable {
+    drivers: HashMap<String, FuncnameRule>,
+}
+
+impl FuncnameRuleTable {
+    fn rule_for_driver(&self, driver: Option<&str>) -> &FuncnameRule {
+        const DEFAULT_RULE: FuncnameRule = FuncnameRule::Default;
+        driver
+            .and_then(|name| self.drivers.get(name))
+            .unwrap_or(&DEFAULT_RULE)
+    }
+}
+
+async fn load_funcname_rule_table(no_index: bool) -> CliResult<FuncnameRuleTable> {
+    let entries = match crate::internal::config::ConfigKv::get_by_prefix("diff.").await {
+        Ok(entries) => entries,
+        Err(_) if no_index => return Ok(FuncnameRuleTable::default()),
+        Err(_) => return Ok(FuncnameRuleTable::default()),
+    };
+
+    let mut xfuncname_raw: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut funcname_raw: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+
+    for entry in entries {
+        let Some(rest) = entry.key.strip_prefix("diff.") else {
+            continue;
+        };
+        let Some((driver, prop)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if driver.is_empty() {
+            continue;
+        }
+        if prop.eq_ignore_ascii_case("xfuncname") {
+            xfuncname_raw.insert(driver.to_string(), entry.value);
+        } else if prop.eq_ignore_ascii_case("funcname") {
+            funcname_raw.insert(driver.to_string(), entry.value);
+        }
+    }
+
+    let mut drivers = HashMap::new();
+    // Pre-compile every configured `funcname` and `xfuncname` before searching
+    // so invalid or negated-last expressions fail before any output (ADR-GP-06).
+    for (driver, raw) in &funcname_raw {
+        let compiled = FuncnameRule::compile(raw)?;
+        drivers.insert(driver.clone(), compiled);
+    }
+    for (driver, raw) in &xfuncname_raw {
+        let compiled = FuncnameRule::compile(raw)?;
+        drivers.insert(driver.clone(), compiled);
+    }
+
+    Ok(FuncnameRuleTable { drivers })
+}
+
 /// Expand match rows for `-p` (nearest function header) or `-W` (whole
 /// function). Headers are emitted with an `=` separator; non-matching body
 /// lines of a function with `-`.
 fn apply_function_context(
     entries: Vec<GrepRow>,
     lines: &[&str],
-    regex: Option<&regex::Regex>,
+    rule: &FuncnameRule,
     args: &GrepArgs,
 ) -> Vec<GrepRow> {
     use std::collections::BTreeMap;
@@ -919,28 +1048,47 @@ fn apply_function_context(
             .collect();
     }
 
-    let mut last_header: Option<usize> = None;
-    let mut out = Vec::with_capacity(entries.len());
-    for (line_number, line, byte_off, is_context, prefix, col) in entries {
-        if !is_context {
-            let index = line_number.saturating_sub(1);
-            if let Some(header) = crate::utils::funcname::header_index_with(regex, lines, index)
-                && last_header != Some(header)
-            {
-                out.push((
-                    header + 1,
-                    lines[header].to_string(),
-                    0,
-                    false,
-                    Some('='),
-                    None,
-                ));
-                last_header = Some(header);
+    let mut rows: BTreeMap<usize, GrepRow> = BTreeMap::new();
+    for entry in entries {
+        rows.insert(entry.0, entry);
+    }
+    let match_line_numbers: Vec<usize> = rows
+        .values()
+        .filter(|entry| !entry.3)
+        .map(|entry| entry.0)
+        .collect();
+    for line_number in match_line_numbers {
+        let index = line_number.saturating_sub(1);
+        if let Some(header) = rule.header_index_before(lines, index) {
+            let header_line_number = header + 1;
+            match rows.get_mut(&header_line_number) {
+                Some(existing) if !existing.3 && existing.4.is_none() => {
+                    // Header line itself is already a match line (`:`); keep it as a match.
+                }
+                Some(existing) => {
+                    // Header line falls inside `-B`/`-C`/`-A` context; upgrade `-` to `=`.
+                    existing.2 = 0;
+                    existing.3 = false;
+                    existing.4 = Some('=');
+                    existing.5 = None;
+                }
+                None => {
+                    rows.insert(
+                        header_line_number,
+                        (
+                            header_line_number,
+                            lines[header].to_string(),
+                            0,
+                            false,
+                            Some('='),
+                            None,
+                        ),
+                    );
+                }
             }
         }
-        out.push((line_number, line, byte_off, is_context, prefix, col));
     }
-    out
+    rows.into_values().collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1342,6 +1490,11 @@ async fn run_grep(
     let patterns = resolved.patterns;
     let expression = resolved.expression;
     let matcher = build_matcher(&patterns, args, dialect)?;
+    let funcname_rules = if args.show_function || args.function_context {
+        load_funcname_rule_table(args.no_index).await?
+    } else {
+        FuncnameRuleTable::default()
+    };
 
     // Resolve the search context (working tree, index, positional revisions, specific tree, or no-index)
     let context_label = if args.no_index {
@@ -1506,57 +1659,70 @@ async fn run_grep(
                 let idx = binary_matches.len();
                 binary_matches.push(display_name);
                 render_items.push(GrepRenderItem::Binary(idx));
-            } else if args.only_matching {
-                // `-o`: emit each matched substring on its own line; context
-                // lines are dropped (they have no match to extract).
-                for (line_num, line, _byte_off, is_ctx, _prefix, _col) in file_matches {
-                    if is_ctx {
-                        continue;
+            } else {
+                let file_matches = if args.show_function || args.function_context {
+                    let text = String::from_utf8_lossy(&content);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let attr_query_path = search_file
+                        .attr_path
+                        .as_deref()
+                        .unwrap_or(search_file.path.as_path());
+                    let driver =
+                        match attr_reader.diff_state(attr_query_path, search_file.attr_mode) {
+                            Some(AttributeState::Value(driver)) => Some(driver),
+                            _ => None,
+                        };
+                    let rule = funcname_rules.rule_for_driver(driver.as_deref());
+                    apply_function_context(file_matches, &lines, rule, args)
+                } else {
+                    file_matches
+                };
+                if args.only_matching {
+                    // `-o`: emit each matched substring on its own line; context
+                    // lines are dropped. Under `-p`, function headers (`=`) emit
+                    // only their matched fragments (suppressed if none match).
+                    for (line_num, line, _byte_off, is_ctx, prefix, _col) in file_matches {
+                        if is_ctx {
+                            continue;
+                        }
+                        let is_function = prefix == Some('=');
+                        let spans = find_line_match_fragments(&line, &matcher)?;
+                        for (start, end) in spans {
+                            let idx = matches.len();
+                            matches.push(GrepMatch {
+                                path: path_str.clone(),
+                                revision: search_file.revision.clone(),
+                                line_number: line_num,
+                                line: line[start..end].to_string(),
+                                byte_offset: args.byte_offset.then_some(start),
+                                column: args.column.then_some(start + 1),
+                                is_context: false,
+                                is_function,
+                                line_prefix: prefix,
+                                apply_cwd_display: search_file.apply_cwd_display,
+                            });
+                            render_items.push(GrepRenderItem::Match(idx));
+                        }
                     }
-                    let spans = find_line_match_fragments(&line, &matcher)?;
-                    for (start, end) in spans {
+                } else {
+                    for (line_num, line, byte_off, is_ctx, prefix, col) in file_matches {
+                        let is_function = prefix == Some('=');
                         let idx = matches.len();
                         matches.push(GrepMatch {
                             path: path_str.clone(),
                             revision: search_file.revision.clone(),
                             line_number: line_num,
-                            line: line[start..end].to_string(),
-                            // `byte_off` from `search_in_content` is the first
-                            // match's within-line offset; under `-o` each match
-                            // reports its own within-line offset (`start`),
-                            // consistent with Libra's existing within-line `-b`.
-                            byte_offset: args.byte_offset.then_some(start),
-                            column: args.column.then_some(start + 1),
-                            is_context: false,
-                            line_prefix: None,
+                            line,
+                            byte_offset: (args.byte_offset && !is_ctx && !is_function)
+                                .then_some(byte_off),
+                            column: if is_function { None } else { col },
+                            is_context: is_ctx,
+                            is_function,
+                            line_prefix: prefix,
                             apply_cwd_display: search_file.apply_cwd_display,
                         });
                         render_items.push(GrepRenderItem::Match(idx));
                     }
-                }
-            } else {
-                let file_matches = if args.show_function || args.function_context {
-                    let text = String::from_utf8_lossy(&content);
-                    let lines: Vec<&str> = text.lines().collect();
-                    let regex = crate::utils::funcname::configured_funcname_regex(&path_str).await;
-                    apply_function_context(file_matches, &lines, regex.as_ref(), args)
-                } else {
-                    file_matches
-                };
-                for (line_num, line, byte_off, is_ctx, prefix, col) in file_matches {
-                    let idx = matches.len();
-                    matches.push(GrepMatch {
-                        path: path_str.clone(),
-                        revision: search_file.revision.clone(),
-                        line_number: line_num,
-                        line,
-                        byte_offset: (args.byte_offset && !is_ctx).then_some(byte_off),
-                        column: if prefix == Some('=') { None } else { col },
-                        is_context: is_ctx,
-                        line_prefix: prefix,
-                        apply_cwd_display: search_file.apply_cwd_display,
-                    });
-                    render_items.push(GrepRenderItem::Match(idx));
                 }
             }
             total_matches += match_count;
@@ -2952,7 +3118,7 @@ fn render_grep_output(
         // positive field already reflects the effective state.
         let heading = args.heading;
         let do_break = args.break_;
-        let mut prev: Option<(String, usize)> = None;
+        let mut prev: Option<(String, usize, bool)> = None;
         let matches_slice = result.matches.as_deref().unwrap_or(&[]);
         let fallback_items: Vec<GrepRenderItem> = if result.render_items.is_empty() {
             (0..matches_slice.len())
@@ -2980,7 +3146,7 @@ fn render_grep_output(
                         }
                     }
                     pager.write_line(&format!("Binary file {displayed} matches"))?;
-                    prev = Some((displayed.clone(), 0));
+                    prev = Some((displayed.clone(), 0, false));
                     continue;
                 }
                 GrepRenderItem::Match(match_idx) => &matches_slice[match_idx],
@@ -2993,7 +3159,7 @@ fn render_grep_output(
             );
             let new_file = prev
                 .as_ref()
-                .map(|(prev_path, _)| *prev_path != displayed)
+                .map(|(prev_path, _, _)| *prev_path != displayed)
                 .unwrap_or(true);
 
             if new_file {
@@ -3012,7 +3178,8 @@ fn render_grep_output(
                     pager.write_line(&displayed)?;
                 }
             } else if context_active
-                && let Some((_, prev_line)) = &prev
+                && let Some((_, prev_line, prev_was_function)) = &prev
+                && !prev_was_function
                 && match_item.line_number > *prev_line + 1
             {
                 // Non-adjacent context group within the same file.
@@ -3069,7 +3236,7 @@ fn render_grep_output(
             };
             pager.write_line(&formatted)?;
 
-            prev = Some((displayed, match_item.line_number));
+            prev = Some((displayed, match_item.line_number, match_item.is_function));
         }
     }
 
@@ -3535,5 +3702,36 @@ mod tests {
         // conversion (exercised end-to-end by the subdirectory matrix tests).
         let plain = GrepArgs::parse_from(["grep", "o"]);
         assert!(!plain.no_index && !plain.full_name);
+    }
+
+    #[test]
+    fn test_funcname_rule_default_and_custom_exclusion() {
+        let lines = [
+            "#include <stdio.h>",
+            "",
+            "int main(int argc, const char **argv)",
+            "{",
+            "\treturn 0;",
+            "}",
+        ];
+        assert_eq!(
+            FuncnameRule::Default.header_index_before(&lines, 4),
+            Some(2)
+        );
+
+        let custom = FuncnameRule::compile("!^int\n^[a-z#]").expect("compile multiline rule");
+        assert_eq!(custom.header_index_before(&lines, 4), Some(0));
+
+        let neg_err = FuncnameRule::compile("!foo").expect_err("negated last must fail");
+        assert_eq!(
+            neg_err.message(),
+            "Last expression must not be negated: !foo"
+        );
+
+        let bad_err = FuncnameRule::compile("^(").expect_err("invalid regex must fail");
+        assert_eq!(
+            bad_err.message(),
+            "Invalid regexp to look for hunk header: ^("
+        );
     }
 }

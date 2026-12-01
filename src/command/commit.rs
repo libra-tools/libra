@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, LocalResult, NaiveDateTime, Offset, TimeZone, Utc};
 use clap::Parser;
 use git_internal::{
     hash::ObjectHash,
@@ -34,8 +34,8 @@ use crate::{
         branch::Branch,
         change::{RelationKind, record_current_repo_commit_revision_for_active_operation},
         config::{
-            LocalIdentityTarget, env_first_non_empty, read_cascaded_config_value,
-            resolve_user_identity_sources,
+            LocalIdentityTarget, env_first_non_empty, parse_git_config_bool,
+            read_cascaded_config_value, resolve_user_identity_sources,
         },
         head::Head,
         log::date_parser::parse_date,
@@ -716,7 +716,7 @@ impl From<CommitError> for CliError {
             CommitError::InvalidDate { .. } => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint(
-                    "supported formats: '<unix> <+HHMM|-HHMM>', RFC 3339, 'YYYY-MM-DD HH:MM:SS +HHMM', 'YYYY-MM-DD', relative dates, or a Unix timestamp",
+                    "supported formats: '<unix> <+HHMM|-HHMM>', RFC 3339, 'YYYY-MM-DD HH:MM:SS +HHMM', 'YYYY-MM-DD HH:MM[:SS]', 'YYYY-MM-DD', relative dates, or a Unix timestamp",
                 ),
             CommitError::InvalidConfig(..) => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
@@ -725,8 +725,16 @@ impl From<CommitError> for CliError {
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("inspect the repository agent sessions and workspace scope with 'libra agent doctor'"),
             CommitError::HistoryConfig(
-                crate::command::history_config::HistoryConfigError::Read { .. },
-            ) => CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed),
+                crate::command::history_config::HistoryConfigError::Read { key, .. },
+            ) => {
+                let cli_err = CliError::fatal(error.to_string())
+                    .with_stable_code(StableErrorCode::IoReadFailed);
+                if key == "vault.signing" {
+                    cli_err.with_hint("check vault configuration with 'libra config --list'")
+                } else {
+                    cli_err
+                }
+            }
             CommitError::HistoryConfig(
                 crate::command::history_config::HistoryConfigError::Invalid { .. },
             ) => CliError::command_usage(error.to_string())
@@ -1091,6 +1099,26 @@ fn timestamp_from_i64(
     })
 }
 
+fn resolve_local_datetime<Tz: TimeZone>(
+    source: &'static str,
+    value: &str,
+    resolved: LocalResult<DateTime<Tz>>,
+) -> Result<SignatureDate, CommitError> {
+    match resolved {
+        LocalResult::Single(datetime) | LocalResult::Ambiguous(datetime, _) => Ok(SignatureDate {
+            timestamp: timestamp_from_i64(source, value, datetime.timestamp())?,
+            timezone: Some(timezone_from_offset_seconds(
+                datetime.offset().fix().local_minus_utc(),
+            )),
+        }),
+        LocalResult::None => Err(CommitError::InvalidDate {
+            date_source: source,
+            value: value.to_string(),
+            detail: "local time does not exist".to_string(),
+        }),
+    }
+}
+
 fn parse_signature_date(source: &'static str, value: &str) -> Result<SignatureDate, CommitError> {
     let trimmed = value.trim();
 
@@ -1120,6 +1148,12 @@ fn parse_signature_date(source: &'static str, value: &str) -> Result<SignatureDa
                 datetime.offset().local_minus_utc(),
             )),
         });
+    }
+
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M"))
+    {
+        return resolve_local_datetime(source, value, Local.from_local_datetime(&naive));
     }
 
     let timestamp = parse_date(trimmed).map_err(|error| CommitError::InvalidDate {
@@ -2639,35 +2673,6 @@ pub(crate) fn parse_cleanup_mode(value: &str) -> Option<CleanupMode> {
     }
 }
 
-/// Interpret a Git "bool-or-int" config value for `commit.verbose`: `true`/`yes`/
-/// `on` are `Some(true)` and `false`/`no`/`off` are `Some(false)`; an integer is
-/// truthy when non-zero (Git documents `commit.verbose` as boolean-or-int, where
-/// `0` is off and any positive level enables the verbose diff); any other value is
-/// `None` (invalid — Git treats a bad value as fatal). A present-but-empty value is
-/// not reachable here: the shared config reader maps it to "unset".
-fn parse_git_config_bool(value: &str) -> Option<bool> {
-    let v = value.trim().to_ascii_lowercase();
-    match v.as_str() {
-        "true" | "yes" | "on" => Some(true),
-        "false" | "no" | "off" => Some(false),
-        _ => {
-            // Git bool-or-int: an integer with an optional case-insensitive
-            // `k`/`m`/`g` 1024-based multiplier suffix, truthy when non-zero.
-            let (digits, mult) = match v.as_bytes().last() {
-                Some(b'k') => (&v[..v.len() - 1], 1024_i64),
-                Some(b'm') => (&v[..v.len() - 1], 1024 * 1024),
-                Some(b'g') => (&v[..v.len() - 1], 1024 * 1024 * 1024),
-                _ => (v.as_str(), 1),
-            };
-            digits
-                .parse::<i64>()
-                .ok()
-                .and_then(|n| n.checked_mul(mult))
-                .map(|n| n != 0)
-        }
-    }
-}
-
 /// Truncate a message at the scissors marker (everything from the marker line
 /// onward is dropped), matching `comment_char` (`core.commentChar`, default `#`).
 fn truncate_at_scissors_with_comment_char(message: &str, comment_char: char) -> String {
@@ -3711,8 +3716,116 @@ pub(crate) async fn vault_sign_commit(
     vault_sign_commit_with_key(tree_id, parent_ids, author, committer, message, force, None).await
 }
 
-/// Sign a commit using the repository's vault PGP key, optionally selecting a
-/// specific repository key by full fingerprint or 16-hex long key id.
+fn format_armored_gpgsig(armored: &str) -> Result<String, CommitError> {
+    let trimmed = armored.trim();
+    if trimmed.is_empty() {
+        return Err(CommitError::VaultSign(
+            "signing program produced an empty signature".to_string(),
+        ));
+    }
+    let mut gpgsig = String::from("gpgsig ");
+    for (i, line) in trimmed.lines().enumerate() {
+        if i > 0 {
+            gpgsig.push_str("\n ");
+        }
+        gpgsig.push_str(line);
+    }
+    Ok(gpgsig)
+}
+
+fn is_literal_ssh_public_key(key: &str) -> bool {
+    key.starts_with("ssh-")
+        || key.starts_with("ecdsa-sha2-")
+        || key.starts_with("sk-ssh-")
+        || key.starts_with("sk-ecdsa-")
+}
+
+async fn ssh_sign_commit_payload(
+    content: &[u8],
+    keyid: Option<&str>,
+) -> Result<String, CommitError> {
+    let raw_key = match keyid.filter(|k| !k.trim().is_empty()) {
+        Some(k) => k.trim().to_string(),
+        None => crate::command::history_config::user_signing_key()
+            .await?
+            .ok_or_else(|| {
+                CommitError::VaultSign(
+                    "gpg.format=ssh requires user.signingkey to be configured".to_string(),
+                )
+            })?,
+    };
+    let program = crate::command::history_config::gpg_ssh_program()
+        .await?
+        .unwrap_or_else(|| "ssh-keygen".to_string());
+
+    let temp_dir = tempfile::tempdir().map_err(|e| {
+        CommitError::VaultSign(format!(
+            "failed to create temporary directory for SSH signing: {e}"
+        ))
+    })?;
+    let payload_path = temp_dir.path().join("payload");
+    std::fs::write(&payload_path, content)
+        .map_err(|e| CommitError::VaultSign(format!("failed to write SSH signing payload: {e}")))?;
+
+    let (key_path, use_agent) = if let Some(literal) = raw_key.strip_prefix("key::") {
+        let pub_path = temp_dir.path().join("signing.pub");
+        std::fs::write(&pub_path, format!("{}\n", literal.trim())).map_err(|e| {
+            CommitError::VaultSign(format!("failed to write literal SSH public key: {e}"))
+        })?;
+        (pub_path, true)
+    } else if is_literal_ssh_public_key(&raw_key) {
+        let pub_path = temp_dir.path().join("signing.pub");
+        std::fs::write(&pub_path, format!("{raw_key}\n")).map_err(|e| {
+            CommitError::VaultSign(format!("failed to write literal SSH public key: {e}"))
+        })?;
+        (pub_path, true)
+    } else {
+        let expanded = if let Some(rest) = raw_key.strip_prefix("~/")
+            && let Some(home) = dirs::home_dir()
+        {
+            home.join(rest)
+        } else {
+            std::path::PathBuf::from(&raw_key)
+        };
+        let use_agent = expanded
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pub"));
+        (expanded, use_agent)
+    };
+
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(["-Y", "sign", "-n", "git", "-f"]).arg(&key_path);
+    if use_agent {
+        cmd.arg("-U");
+    }
+    cmd.arg(&payload_path);
+
+    let output = cmd.output().await.map_err(|e| {
+        CommitError::VaultSign(format!(
+            "failed to run SSH signing program '{program}': {e}"
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(CommitError::VaultSign(if stderr.is_empty() {
+            format!(
+                "SSH signing program '{program}' failed with status {}",
+                output.status
+            )
+        } else {
+            format!("SSH signing program '{program}' failed: {stderr}")
+        }));
+    }
+
+    let sig_path = temp_dir.path().join("payload.sig");
+    let sig_text = std::fs::read_to_string(&sig_path)
+        .map_err(|e| CommitError::VaultSign(format!("failed to read SSH signature output: {e}")))?;
+    format_armored_gpgsig(&sig_text)
+}
+
+/// Sign a commit using the repository's vault PGP key (or configured
+/// `gpg.format=ssh` key), optionally selecting a specific key id.
 pub(crate) async fn vault_sign_commit_with_key(
     tree_id: &ObjectHash,
     parent_ids: &[ObjectHash],
@@ -3722,25 +3835,17 @@ pub(crate) async fn vault_sign_commit_with_key(
     force: bool,
     keyid: Option<&str>,
 ) -> Result<Option<String>, CommitError> {
-    use crate::internal::{config::ConfigKv, vault};
+    use crate::internal::vault;
 
     // Check if vault signing is enabled (unless an explicit `--gpg-sign`
-    // request forces it on).
+    // request or `commit.gpgSign=true` forces it on). Config read errors and
+    // non-boolean values fail closed instead of silently committing unsigned.
     if !force {
-        let signing_enabled = ConfigKv::get("vault.signing")
-            .await
-            .ok()
-            .flatten()
-            .map(|e| e.value);
-        if signing_enabled.as_deref() != Some("true") {
+        let signing_enabled = crate::command::history_config::vault_signing_enabled().await?;
+        if signing_enabled != Some(true) {
             return Ok(None);
         }
     }
-
-    // Load unseal key
-    let unseal_key = vault::load_unseal_key().await.ok_or_else(|| {
-        CommitError::VaultSign("vault signing enabled but no unseal key found".to_string())
-    })?;
 
     // Build the commit content to sign (same format Git uses)
     let mut content: Vec<u8> = Vec::new();
@@ -3767,6 +3872,25 @@ pub(crate) async fn vault_sign_commit_with_key(
     content.extend(committer_data);
     content.extend(b"\n\n");
     content.extend(message.as_bytes());
+
+    let gpg_format = crate::command::history_config::gpg_format().await?;
+    match gpg_format.as_deref() {
+        Some("ssh") => {
+            let gpgsig = ssh_sign_commit_payload(&content, keyid).await?;
+            return Ok(Some(gpgsig));
+        }
+        None | Some("openpgp") => {}
+        Some(other) => {
+            return Err(CommitError::VaultSign(format!(
+                "unsupported gpg.format '{other}' (expected 'openpgp' or 'ssh')"
+            )));
+        }
+    }
+
+    // Load unseal key
+    let unseal_key = vault::load_unseal_key().await.ok_or_else(|| {
+        CommitError::VaultSign("vault signing enabled but no unseal key found".to_string())
+    })?;
 
     let root_dir = util::storage_path();
 
@@ -4987,6 +5111,82 @@ mod test {
     }
 
     #[test]
+    fn parse_signature_date_naive() {
+        let minutes =
+            parse_signature_date("GIT_COMMITTER_DATE", "2005-05-27 22:00").expect("minutes");
+        let expected_min = NaiveDateTime::parse_from_str("2005-05-27 22:00", "%Y-%m-%d %H:%M")
+            .expect("naive minutes");
+        let LocalResult::Single(expected_dt) = Local.from_local_datetime(&expected_min) else {
+            panic!("2005-05-27 22:00 should be unambiguous");
+        };
+        assert_eq!(minutes.timestamp, expected_dt.timestamp() as usize);
+        assert_eq!(
+            minutes.timezone,
+            Some(timezone_from_offset_seconds(
+                expected_dt.offset().fix().local_minus_utc()
+            ))
+        );
+
+        let seconds =
+            parse_signature_date("GIT_COMMITTER_DATE", "2005-05-27 22:00:17").expect("seconds");
+        assert_eq!(seconds.timestamp, minutes.timestamp + 17);
+        assert_eq!(seconds.timezone, minutes.timezone);
+
+        // Explicitly exercise Single, Ambiguous (earliest instant), and None (DST gap)
+        // regardless of the host TZ.
+        let earliest = chrono::FixedOffset::west_opt(4 * 3600)
+            .expect("EDT")
+            .with_ymd_and_hms(2024, 11, 3, 1, 30, 0)
+            .single()
+            .expect("earliest");
+        let latest = chrono::FixedOffset::west_opt(5 * 3600)
+            .expect("EST")
+            .with_ymd_and_hms(2024, 11, 3, 1, 30, 0)
+            .single()
+            .expect("latest");
+        let ambig = resolve_local_datetime(
+            "GIT_COMMITTER_DATE",
+            "2024-11-03 01:30",
+            LocalResult::Ambiguous(earliest, latest),
+        )
+        .expect("ambiguous chooses earliest");
+        assert_eq!(ambig.timestamp, earliest.timestamp() as usize);
+        assert_eq!(ambig.timezone.as_deref(), Some("-0400"));
+
+        let gap_err = resolve_local_datetime::<Local>(
+            "GIT_COMMITTER_DATE",
+            "2024-03-10 02:30",
+            LocalResult::None,
+        )
+        .expect_err("gap must fail closed");
+        assert_eq!(
+            gap_err.to_string(),
+            "invalid GIT_COMMITTER_DATE date '2024-03-10 02:30': local time does not exist"
+        );
+        let cli_err: CliError = gap_err.into();
+        assert_eq!(cli_err.stable_code(), StableErrorCode::CliInvalidArguments);
+
+        // When invoked under TZ=America/New_York (V2), also verify live Local::from_local_datetime.
+        let ny_gap =
+            NaiveDateTime::parse_from_str("2024-03-10 02:30", "%Y-%m-%d %H:%M").expect("naive gap");
+        if matches!(Local.from_local_datetime(&ny_gap), LocalResult::None) {
+            let live_err = parse_signature_date("GIT_COMMITTER_DATE", "2024-03-10 02:30")
+                .expect_err("live NY DST gap must fail closed");
+            assert_eq!(
+                live_err.to_string(),
+                "invalid GIT_COMMITTER_DATE date '2024-03-10 02:30': local time does not exist"
+            );
+        }
+        let ny_fold = NaiveDateTime::parse_from_str("2024-11-03 01:30", "%Y-%m-%d %H:%M")
+            .expect("naive fold");
+        if let LocalResult::Ambiguous(first, _) = Local.from_local_datetime(&ny_fold) {
+            let live_fold = parse_signature_date("GIT_COMMITTER_DATE", "2024-11-03 01:30")
+                .expect("live NY DST fold picks earliest");
+            assert_eq!(live_fold.timestamp, first.timestamp() as usize);
+        }
+    }
+
+    #[test]
     fn parse_cleanup_mode_is_case_insensitive_and_rejects_unknown() {
         assert_eq!(parse_cleanup_mode("strip"), Some(CleanupMode::Strip));
         assert_eq!(
@@ -5784,19 +5984,109 @@ mod test {
     }
 }
 
-#[cfg(all(test, feature = "storage-redb", not(feature = "storage-sqlite")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        command::{branch, init, reset, switch, tag, update_ref},
+        command::init,
         internal::{config::ConfigKv, head::Head},
         utils::{output::OutputConfig, test::ChangeDirGuard},
     };
 
+    /// I631-02 (AC1–AC3, AC54, V19): a config read failure on `vault.signing`
+    /// must fail closed with `LBR-IO-001`, actionable vault hint, and leave
+    /// HEAD unchanged without writing a commit object.
+    #[tokio::test]
+    async fn vault_signing_config_error_fails_closed() {
+        use clap::Parser;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("vault-config-err");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let output = OutputConfig::default();
+        init::execute_safe(
+            init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "--vault",
+                "false",
+                "-b",
+                "main",
+                repo_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse InitArgs"),
+            &output,
+        )
+        .await
+        .expect("init repo");
+
+        let _cwd = ChangeDirGuard::new(&repo_dir);
+        ConfigKv::set("user.name", "Vault Tester", false)
+            .await
+            .expect("set user.name");
+        ConfigKv::set("user.email", "vault@example.com", false)
+            .await
+            .expect("set user.email");
+
+        execute_safe(
+            CommitArgs {
+                allow_empty: true,
+                message: Some("base".to_string()),
+                ..CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("base commit");
+        let base_head = Head::current_commit().await.expect("base HEAD");
+
+        let err = crate::command::history_config::VAULT_SIGNING_CONFIG_ERROR_OVERRIDE
+            .scope(
+                Some("simulated unreadable config store".to_string()),
+                async {
+                    execute_safe(
+                        CommitArgs {
+                            allow_empty: true,
+                            message: Some("should fail".to_string()),
+                            ..CommitArgs::default()
+                        },
+                        &output,
+                    )
+                    .await
+                },
+            )
+            .await
+            .expect_err("config read failure must fail closed");
+
+        assert_ne!(err.exit_code(), 0, "AC1: exit code must be non-zero");
+        assert_eq!(
+            err.stable_code(),
+            StableErrorCode::IoReadFailed,
+            "AC54: stable code must be LBR-IO-001"
+        );
+        let rendered = err.render_report();
+        assert!(
+            rendered.contains("Error-Code: LBR-IO-001"),
+            "AC54: stderr must include Error-Code: LBR-IO-001:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("check vault configuration with 'libra config --list'"),
+            "AC3: stderr must include vault config hint:\n{rendered}"
+        );
+        assert_eq!(
+            Head::current_commit().await,
+            Some(base_head),
+            "AC2: HEAD must remain unchanged after seam is lifted"
+        );
+    }
+
+    #[cfg(all(feature = "storage-redb", not(feature = "storage-sqlite")))]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn redb_porcelain_commit_branch_tag_switch_reset_roundtrip() {
         use clap::Parser;
+
+        use crate::command::{branch, reset, switch, tag, update_ref};
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_dir = tmp.path().join("porcelain-redb");

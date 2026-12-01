@@ -10,10 +10,11 @@
 libra branch [<new_branch>] [<commit_hash>]
 libra branch [--create-reflog] -f <name> [<start-point>]
 libra branch [-t | --track[=direct|inherit] | --no-track] <new_branch> [<start-point>]
-libra branch -l [-r | -a] [--contains <commit>] [--no-contains <commit>] [--points-at <object>] [--merged [<commit>]] [--no-merged [<commit>]] [--sort <key>] [--no-sort] [--ignore-case] [--format <format>] [--column[=<mode>]] [-v | --verbose] [<pattern>...]
+libra branch -l [-r | -a] [--contains <commit>] [--no-contains <commit>] [--points-at <object>] [--merged [<commit>]] [--no-merged [<commit>]] [--sort <key>] [--no-sort] [--ignore-case] [--format <format>] [--column[=<mode>]] [-v | --verbose] [--abbrev[=<n>] | --no-abbrev] [<pattern>...]
 libra branch -d <name>
 libra branch -D <name>
-libra branch -m [<old>] <new>
+libra branch (-m | -M) [<old>] <new>
+libra branch -m -f [<old>] <new>
 libra branch (-c | -C) [<old>] <new>
 libra branch -u <upstream> [<branch>]
 libra branch --edit-description [<branch>]
@@ -26,8 +27,11 @@ libra branch --show-current
 
 删除有两种形式：`-d` 执行安全删除，移除前会检查该分支是否已完全合并到当前分支；`-D` 无论合并状态如何都会强制删除。两者都拒绝删除你当前所在的分支。
 
-`branch -f <名称> [<起点>]` 可创建新分支或重置已有分支。已有分支若在当前或其他 worktree 中检出，则拒绝重置；protect/archive 元数据也会以 `LBR-POLICY-001` 拒绝，`--force` 不会绕过策略。请先将相关 worktree 切到其他分支，或显式解除策略后再重试。重置会输出 `Reset branch`（`--json` 为 `data.action = "reset"`），并在分支 reflog 中记录旧、新指针。
-Libra 的 `-f` 仅用于创建/重置分支，不是 Git 中强制删除或重命名的简写。强制删除请用 `-D`；强制重命名（`-M`）尚不支持。
+`branch -f <名称> [<起点>]` 可创建新分支或重置已有分支（当上游为本地分支时，支持将 `@{upstream}` / `<branch>@{upstream}` 解释为该本地分支名；上游为远程跟踪分支时 fail-closed 拒绝且不改写任何引用）。已有分支若在当前或其他 worktree 中检出，则拒绝重置；protect/archive 元数据也会以 `LBR-POLICY-001` 拒绝，`--force` 不会绕过策略。请先将相关 worktree 切到其他分支，或显式解除策略后再重试。重置会输出 `Reset branch`（`--json` 为 `data.action = "reset"`），并在分支 reflog 中记录旧、新指针。
+
+强制重命名（`libra branch -M [<old>] <new>` 或 `libra branch -m -f [<old>] <new>`）可覆盖已有的非锁定目标分支，或将非锁定分支改名为尚未存在的 `main`；重命名当前分支时 HEAD 随之更新，若源分支或将被覆盖的目标分支在其它 worktree 中检出则在任何写入前拒绝。既有 `main` 与 AI 管理分支始终受保护，不能作为强制重命名的源或目标覆盖对象。强制删除请用 `-D`。
+
+显式 --list 时，一个位置值是精确分支选择器。--abbrev、--abbrev=<n>、--no-abbrev 与 core.abbrev 只改变人类 -v/-vv 的对象 ID 宽度，且 CLI 优先于 core.abbrev。JSON 与 machine 保持完整对象 ID。非法或不可读的值在 stdout 之前 fail-closed。
 
 `--contains` 和 `--no-contains` 过滤器（别名为 `--with` 和 `--without`）可将分支列表缩小到历史中包含或不包含某个提交的分支；省略提交参数时默认为 HEAD。`--points-at <object>` 只列出 tip 等于解析后提交的分支；附注标签名和完整 `refs/tags/...` 名会递归剥离到目标提交。`--merged [<commit>]` / `--no-merged [<commit>]` 列出已合并（或尚未合并）入某提交的分支——即 tip 是否可从该提交到达，缺省 HEAD，是 `--contains` 的反方向。`--sort <key>` 按 `refname`、`version:refname`（数值感知）、`committerdate`/`creatordate`/`authordate`（tip 提交的 committer 日期，`authordate` 为 author 日期）、`objectsize`（tip 对象字节大小）或 `objectname`（tip 提交的对象 id）排序，前导 `-` 反转。未传该标志时，Git 兼容的 `branch.sort` 配置默认生效（严格 local → global → system 级联；无效值在任何列表输出前以 `LBR-CLI-002` fail-closed，local/global 读取失败为 `LBR-IO-001`——例外：schema 比二进制新的全局配置库会在一次性警告后被跳过，见 `LBR-CONFIG-001`）。与标志不同，配置默认既不隐含 `--list` 也不抑制 unborn-HEAD 行，与 Git 一致。已记录收窄：Git 会把重复的 `branch.sort` 值叠成多键排序；Libra 只应用胜出 scope 的最后一个值。`--ignore-case` 仍按折叠后的名称排序。
 
@@ -49,9 +53,10 @@ branch 的**查询**形态（裸列表、`-l`/`-r`/`-a`、`--show-current`、`-v
 | | `--unset-upstream` | `[branch]` | 移除当前分支或指定分支的上游追踪配置（`branch.<name>.remote` 与 `branch.<name>.merge`）；若目标分支未配置这两项则以退出码 128 失败并输出 `fatal: branch '<name>' has no upstream information`（`LBR-REPO-003`）。 |
 | | `--edit-description` | `[branch]` | 在配置的编辑器中编辑分支描述（`branch.<name>.description`）；空/仅注释的缓冲会清除该描述。默认当前分支。 |
 | | `--show-current` | | 打印当前分支名或 detached HEAD 状态 |
-| `-m` | `--move` | `<old> <new>` 或 `<new>` | 重命名分支；一个参数时重命名当前分支 |
+| `-m` | `--move` | `[<old>] <new>` | 重命名分支；一个参数时重命名当前分支；配合 `-f`/`--force` 执行强制重命名 |
+| `-M` | `--move-force` | `[<old>] <new>` | 强制重命名分支（等价于 `-m -f`），可覆盖非锁定已有目标或改名为缺失的 `main`；拒绝覆盖既有 `main`、AI 管理分支及被其它 worktree 检出的分支 |
 | `-c` | `--copy` | `<old> <new>` 或 `<new>` | 复制分支（连同上游配置）到新名称，保留源分支；目标已存在则失败 |
-| `-f` | `--force` | `<name> [<start-point>]` | 创建分支，或把未检出且未受 protect/archive 策略保护的已有分支重置到 start-point（Git 的 `git branch -f`）；不带 `-f` 时同名分支以 `fatal: a branch named '<name>' already exists` 拒绝 |
+| `-f` | `--force` | `[<name> [<start-point>]]` | 创建分支或重置未检出且未受 protect/archive 策略保护的已有分支（本地上游支持 `@{upstream}` 解释），或配合 `-m`/`--move` 强制重命名；不带 `-f` 时同名分支以 `fatal: a branch named '<name>' already exists` 拒绝 |
 | | `--create-reflog` | | 为兼容而接受：`branch <名称>` 和 `branch -f` 默认已记录分支 reflog，因此该标志只是选择既有默认行为 |
 | | `--no-sort` | | 清除命令行排序键**与**已配置的 `branch.sort`，回退到 refname 顺序；其后再给 `--sort` 会重新生效（两个方向都是「后者胜」） |
 | `-C` | `--copy-force` | `<old> <new>` 或 `<new>` | 同 `-c`，但目标已存在时覆盖 |
@@ -66,7 +71,9 @@ branch 的**查询**形态（裸列表、`-l`/`-r`/`-a`、`--show-current`、`-v
 | | `--format` | `<format>` | 以 for-each-ref 格式串渲染每个分支（如 `%(refname:short)`、`%(objectname)`、`%(HEAD)`、`%(upstream)`、`%(if)`…`%(end)`）。取代默认 `* name` 列表（及 `-v`/`--column`），复用 for-each-ref atom 引擎 |
 | | `--column[=<mode>]` | `always` / `auto` / `never` | 将分支列表按列布局而非每行一个（bare `--column` 即 `always`；`auto` 仅在 stdout 为终端时）。列模式显示纯文本无颜色的名称。列布局按 Git 语义：槽宽为最宽渲染条目 + 1 个填充空格（按终端显示宽度计算，CJK/组合字符对齐），列数受 `COLUMNS`（默认 80）与条目数约束；单条目宽于 `COLUMNS` 时退化为每行一个完整名称，不截断。列模式实际启用时与 `-v`/`--verbose` 同时使用会以 exit 128 拒绝，并输出 `options '--column' and '--verbose' cannot be used together`；`--no-column`、`--column=never` 与非 TTY 的 `--column=auto` 不触发。 |
 | | `--no-column` | | 不按列布局列出分支（等价于 `--column=never`），撤销先前的 `--column`（最后出现者生效）。分支默认每行一个，故单独使用时为 no-op。 |
-| `-v` | `--verbose` | | 每个分支附带其 tip 的短 sha 与提交 subject。重复（`-vv`）时额外显示上游 tracking 段 `[<upstream>: ahead N, behind M]`（计数与 `status` 相同；remote-tracking ref 未 fetch 或计数无法计算时省略计数，后者会发出 warning；无配置上游的分支不显示）。与真正启用的 `--column` 同时使用会以 exit 128 拒绝；`--no-column`、`--column=never` 与非 TTY 的 `--column=auto` 仍有效。 |
+| `-v` | `--verbose` | | 每个分支附带其 tip 的缩写对象 ID、非零时的 `[ahead N]`/`[behind M]` 计数与提交 subject。重复（`-vv`）时额外显示上游 tracking 段 `[<upstream>: ahead N, behind M]`（计数与 `status` 相同；remote-tracking ref 未 fetch 或计数无法计算时省略计数，后者会发出 warning；无配置上游的分支不显示）。与真正启用的 `--column` 同时使用会以 exit 128 拒绝；`--no-column`、`--column=never` 与非 TTY 的 `--column=auto` 仍有效。 |
+| | `--abbrev[=<n>]` | `[<n>]` | 设置人类 `-v`/`-vv` 输出中的对象 ID 宽度（裸 `--abbrev` 为 7；`--abbrev=0` 显示完整 OID；`<n>` 截断至完整 OID 长度）；优先于 `core.abbrev` 及先前的 `--no-abbrev` |
+| | `--no-abbrev` | | 在人类 `-v`/`-vv` 输出中显示完整对象 ID（等价于 `--abbrev=0`）；优先于 `core.abbrev` 及先前的 `--abbrev` |
 
 ### 标志示例
 

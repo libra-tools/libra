@@ -367,3 +367,9 @@ See the user-facing command page for capability-first discovery, `object-format=
 - 2026-11-25（issues/480 HP-25）：本地路径目标的 `-u` 直接写 `branch.<name>.remote`（路径）与 `branch.<name>.merge`，匿名目标没有 `refs/remotes/<path>` 可供 upstream 校验；非快进默认拒绝且零写入，`--force` 前滚。回归 `push_test::test_push_local_libra_non_ff_force_upstream_and_other_branch`。
 
 - 2026-11-25（issues/480 HP-26）：本地 Git 目标拒绝更新非裸仓库当前检出分支；`<ref>.lock` 已存在时 `create_new` 失败且不写 ref；非快进默认拒绝、`--force` 前滚；推送结果可由 `ls-remote`/`fetch` 回读。回归 `push_test::test_push_local_git_reject_and_reread`。
+
+## Issue #1048 `ext::` 传输拒绝合同（I1048-02）
+
+ext:: transport follows the configured policy
+
+`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `push` 经 `PushError::InvalidRemoteUrl` 映射为 `LBR-CLI-002` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。

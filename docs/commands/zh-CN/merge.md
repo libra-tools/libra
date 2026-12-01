@@ -250,7 +250,8 @@ Libra 接受 `conflict`，以及 `true`/`false` 的 Git 兼容布尔拼写（包
 | `--allow-unrelated-histories` | 以虚拟空 merge base 允许没有共同祖先的历史；非 squash 冲突的 `--restart` 会保留此许可。 |
 | `--log[=<N>]` | 向 merge 消息追加最多 N 条目标侧 subject；bare `--log` 为 20。覆盖 `merge.log`，并可追加到显式 `-m`；与 `--no-log` last-one-wins。当目标侧去重提交数大于 N 触发截断时，标头输出 `* <upstream>: (<total> commits)` 并在末尾追加 `  ...` 行；未截断时保持 `* <upstream>:` 且无省略号。目标侧提交扫描超过 100,000 条上限时以 `LBR-MERGE-001`（退出码 128，提示 `reduce the merge range and retry`）fail-closed 拒绝合成。 |
 | `--no-log` | 禁用 merge 消息 shortlog，覆盖 `merge.log` 和更早的 `--log`。 |
-| `--squash` | 生成合并后的索引/工作树，但不创建提交、不移动 HEAD、不记录 merge 状态，即使发生冲突也如此。解决并暂存冲突后，用普通 `libra commit` 创建单亲提交；`--continue`、`--abort`、`--restart` 均报 `no merge in progress`。 |
+| `--squash` | 生成合并后的索引/工作树，但不创建提交、不移动 HEAD、不记录 merge 状态，即使发生冲突也如此。解决并暂存冲突后，用普通 `libra commit` 创建单亲提交；`--continue`、`--abort`、`--restart` 均报 `no merge in progress`。与 `--no-squash` 构成 last-wins 切换。 |
+| `--no-squash` | 执行常规合并并创建合并提交（不遗留 `SQUASH_MSG`），按最后出现者生效覆盖 `--squash`，并覆盖 `branch.<name>.mergeOptions=--squash`。沿用与 `--squash` 对称的冲突守卫集（`--continue`、`--abort`、`--quit`、`--restart`、`--dry-run`、`--no-commit`、`-S`/`--gpg-sign`、`--no-gpg-sign`、`--signoff`）。 |
 | `--no-commit` | 执行合并但停在提交之前。干净 octopus 状态保留全部目标供 `--continue`/`--abort`；octopus 冲突原子拒绝且不创建状态。单头冲突仍保留可解决状态。 |
 | `--no-verify` | 本次 merge 跳过全部 `.libra/hooks`；与 `--continue` 一起使用时绕过待执行的 commit/消息/post hooks。 |
 | `-F`, `--file <FILE>` | 从文件读取合并消息；与 `-m` 互斥，也可在 `--continue` 时覆盖已保存的消息。 |
@@ -266,8 +267,8 @@ Libra 接受 `conflict`，以及 `true`/`false` 的 Git 兼容布尔拼写（包
 | `--no-verify-signatures` | 不验证被合并提交的签名，覆盖 `merge.verifySignatures=true`；与正向标志 last-wins。 |
 | `--rerere-autoupdate`, `--no-rerere-autoupdate` | 覆盖本次 merge 的 rerere 回放暂存：正向标志会暂存回放解法，负向标志保持未暂存；最后出现的标志生效。两者均省略时继承 `rerere.autoUpdate`。rerere 按规范化 hunk 两侧识别冲突，且只会在三方回放干净时写入。显式选择会写入 merge state，因此后续 `merge --continue` 仍保持它。rerere 禁用时二者均为 no-op。 |
 | `--signoff` | 在最终 merge 消息后追加 `Signed-off-by: <committer name> <committer email>`。初始请求会由 merge state 保留给 `--continue`；已存在相同的末尾 trailer 时不重复追加。`-s` 已用于策略，因此没有 `-s` 短选项。 |
-| `-S`, `--gpg-sign` | 强制用 vault 签名 merge commit；自动、`-s ours`、octopus 和 `--continue` 提交路径都适用。 |
-| `--no-gpg-sign` | 不用 vault 签名 merge commit。它覆盖 `commit.gpgSign` 与显式 `vault.signing=true`（新仓库默认不签名）；和 `-S` 组成 last-one-wins toggle。 |
+| `-S`, `--gpg-sign` | 即使签名配置为关闭也强制签名 merge commit；自动、`-s ours`、octopus 和 `--continue` 提交路径都适用。缺 unseal key 时以 `LBR-AUTH-001` fail-closed 且不移动 HEAD、不写入提交对象。 |
+| `--no-gpg-sign` | 即使签名配置为开启也抑制 merge commit 签名。覆盖 `commit.gpgSign` 与 `vault.signing`（`commit.gpgSign` 优先于 `vault.signing`，后者接受 Git bool-or-int 写法 `true`/`yes`/`on`/`1`/`1k` 及否定形式）；和 `-S` 组成 last-one-wins toggle。配置读取失败（`LBR-IO-001`）或非布尔值（`LBR-CLI-002`）一律 fail-closed，绝不静默生成未签名提交。 |
 | `--continue` | 在冲突已解决并暂存后完成进行中的非 squash 合并，使用 merge 状态记录的 parent 集合。squash 没有可继续的 merge 状态。 |
 | `--abort` | 恢复进行中的非 squash 合并开始前的 HEAD、索引和工作树。`--squash` 后不可用。 |
 | `--quit` | 忘记进行中的非 squash merge，但不重置 HEAD、索引或工作树。它只删除 merge state，故冲突 stage 与 marker 文件保持原样。held autostash 会转存为可见 stash，不会回贴；`--quit` 不接受分支或其它 merge 选项。 |
@@ -489,7 +490,7 @@ operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺�
 
 二进制 rename/rename(1to2) 无法合并内容时输出 `Cannot merge binary files: <old> (<ours-label> vs. <theirs-label>)`，两个目标各记录己侧 blob 与工作树内容。
 
-`--commit` 强制创建合并提交并覆盖 `branch.<name>.mergeOptions=--no-commit`；`--no-commit`/`--commit` last-one-wins。读取当前分支的 `branch.<name>.mergeOptions` 中 `--commit`/`--no-commit`/`--squash`，显式 CLI 优先；`--squash` 与最终生效的 `--commit` 组合以 `options '--squash' and '--commit.' cannot be used together` 拒绝。
+`--commit` 强制创建合并提交并覆盖 `branch.<name>.mergeOptions=--no-commit`；`--no-commit`/`--commit` last-one-wins。当前分支的 `branch.<name>.mergeOptions` 按「默认 < 配置 < 显式 CLI」提供默认合并标志（按 Git 引号规则切分，支持 `--no-ff`、`--squash`、`--log=<n>`、`--no-commit`、`--commit` 等全部 `merge` 选项；未知令牌、未闭合引号及跨来源冲突组合如配置 `--squash` + 显式 `--no-commit` 一律以 `LBR-CLI-002` fail-closed 并点名 `branch.<name>.mergeOptions`，非当前分支配置不生效）。`merge` 同时接受 `--no-squash`，按最后出现者生效解析 `--squash`/`--no-squash`（可覆盖配置中的 `--squash`）。`--squash` 与最终生效的 `--commit` 组合以 `options '--squash' and '--commit.' cannot be used together` 拒绝。
 
 `--into-name <name>` 替换自动消息中的目标分支：默认按 Git `merge.suppressDest` 规则在目标为 `main`/`master` 时省略 ` into <dest>`，其余分支与 `--into-name <other>` 追加 ` into <dest>`，detached HEAD 追加 ` into HEAD`；显式配置 `merge.suppressDest`（可重复 glob，空值清空先前值）按模式覆盖默认规则；显式 `-m`/`-F` 不受影响。默认合并标题按目标类型装饰（`Merge branch '<name>'`、`Merge tag '<name>'`、`Merge remote-tracking branch '<remote>/<branch>'`、`Merge commit '<full-oid>'`）；`--log` 段头复用同一分类（本地分支为 `* <branch>:`，tag 为 `* tag '<name>':`，远程跟踪分支为 `* remote-tracking branch '<remote>/<branch>':`，commit 保留字面参数 `* commit '<literal>':`），并把 annotated tag 消息折入段头之上。
 

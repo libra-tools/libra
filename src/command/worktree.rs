@@ -733,15 +733,21 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             from_path,
             path,
         } => {
-            let _registry_lock = acquire_registry_lock_async()
+            let _ref_lease = acquire_worktree_ref_lease()
                 .await
                 .map_err(WorktreeError::into_cli_error)?;
-            let src = resolve_linked_worktree_selector(name.as_deref(), from_path.as_deref())
-                .map_err(WorktreeError::into_cli_error)?;
-            let result = move_worktree_locked(src, path)
-                .await
-                .map_err(WorktreeError::into_cli_error)?;
-            render_move_worktree(&result, output)
+            crate::internal::operation::middleware::with_repository_ref_lease(async {
+                let _registry_lock = acquire_registry_lock_async()
+                    .await
+                    .map_err(WorktreeError::into_cli_error)?;
+                let src = resolve_linked_worktree_selector(name.as_deref(), from_path.as_deref())
+                    .map_err(WorktreeError::into_cli_error)?;
+                let result = move_worktree_locked(src, path)
+                    .await
+                    .map_err(WorktreeError::into_cli_error)?;
+                render_move_worktree(&result, output)
+            })
+            .await
         }
         WorktreeSubcommand::Prune => {
             let result = prune_worktrees()
@@ -755,15 +761,21 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             delete_dir,
             force,
         } => {
-            let _registry_lock = acquire_registry_lock_async()
+            let _ref_lease = acquire_worktree_ref_lease()
                 .await
                 .map_err(WorktreeError::into_cli_error)?;
-            let path = resolve_linked_worktree_selector(name.as_deref(), path.as_deref())
-                .map_err(WorktreeError::into_cli_error)?;
-            let result = remove_worktree_locked(path, delete_dir, force)
-                .await
-                .map_err(WorktreeError::into_cli_error)?;
-            render_remove_worktree(&result, output)
+            crate::internal::operation::middleware::with_repository_ref_lease(async {
+                let _registry_lock = acquire_registry_lock_async()
+                    .await
+                    .map_err(WorktreeError::into_cli_error)?;
+                let path = resolve_linked_worktree_selector(name.as_deref(), path.as_deref())
+                    .map_err(WorktreeError::into_cli_error)?;
+                let result = remove_worktree_locked(path, delete_dir, force)
+                    .await
+                    .map_err(WorktreeError::into_cli_error)?;
+                render_remove_worktree(&result, output)
+            })
+            .await
         }
         #[cfg(unix)]
         WorktreeSubcommand::Umount { path, cleanup } => {
@@ -1244,7 +1256,7 @@ enum AddCheckout {
 /// Fence worktree lifecycle actions that publish or remove shared HEAD/branch
 /// rows. The registry lock is acquired by each lifecycle operation before this
 /// lease so concurrent adds queue on the registry before any other work starts.
-async fn acquire_worktree_ref_lease()
+pub(crate) async fn acquire_worktree_ref_lease()
 -> WorktreeResult<Option<crate::internal::operation::middleware::ScopeLease>> {
     // The v2 CLI boundary already holds the repository lease for a central
     // `worktree` mutation. Re-acquiring the same flock from this process would

@@ -28,6 +28,16 @@ automatically staged as pointer files. The `-A` flag stages all changes (adds, m
 removes) across the entire working tree, while `-u` updates only tracked files without
 adding new ones.
 
+Empty repositories accept root pathspecs as successful no-op additions. When a repository has
+no `HEAD` commit (unborn) and an empty index, plain repository-root positive pathspecs such as
+`libra add -A .`, `libra add -A -- .`, `libra add --all .`, `libra add .`, `libra add :/`, and
+`libra add ..` from a direct subdirectory exit `0` silently without creating or modifying
+`.libra/index`. Non-root or mixed unmatched pathspecs (such as `libra add nonexistent`,
+`libra add . nonexistent`, or `libra add .` inside a subdirectory), long-form magic specs
+(`:(top).`, `:(literal).`, `:(glob).`, `:(icase).`), bare `:`, and non-ordinary modes
+(`-N`, `-u`, `--refresh`, `--renormalize`, `--sparse`, `--ignore-missing`) keep their existing
+error or diagnostic semantics.
+
 Symbolic links are staged as Git-compatible symlink blobs: the index mode is
 `120000` and the blob content is the link target bytes. The link is never
 followed while staging, so a symlink pointing outside the worktree is recorded

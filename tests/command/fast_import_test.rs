@@ -7,7 +7,7 @@ use std::fs;
 use tempfile::tempdir;
 
 use super::{
-    create_committed_repo_via_cli, init_repo_via_cli, run_libra_command,
+    assert_cli_success, create_committed_repo_via_cli, init_repo_via_cli, run_libra_command,
     run_libra_command_with_stdin,
 };
 
@@ -492,5 +492,316 @@ done
     assert!(
         !tag_check.status.success(),
         "AC23: refs/tags/v-missing must not exist after tag failure"
+    );
+}
+
+#[test]
+fn fast_import_issue1050_stream_parent_tree() {
+    let repo = create_committed_repo_via_cli();
+    let base_id = rev_parse_ok(repo.path(), "refs/heads/main");
+    let stream = "\
+commit refs/heads/main
+mark :1
+committer Tester <t@example.com> 1700001001 +0000
+data 6
+first
+
+from refs/heads/main^0
+M 100644 inline first.txt
+data 6
+hello
+
+commit refs/heads/main
+committer Tester <t@example.com> 1700001002 +0000
+data 7
+second
+
+M 100644 inline second.txt
+data 6
+world
+
+done
+";
+    let res = run_libra_command_with_stdin(&["fast-import"], repo.path(), stream);
+    assert_cli_success(&res, "fast-import stream_parent_tree");
+
+    // AC3: refs/heads/main points to the last commit ("second").
+    let tip = rev_parse_ok(repo.path(), "refs/heads/main");
+    let tip_obj = run_libra_command(&["cat-file", "-p", &tip], repo.path());
+    assert_cli_success(&tip_obj, "cat-file tip");
+    let tip_text = String::from_utf8_lossy(&tip_obj.stdout);
+    assert!(
+        tip_text.contains("\nsecond"),
+        "AC3: tip should be second commit, got:\n{tip_text}"
+    );
+
+    // AC1: second commit's first parent is the first commit (whose parent is base_id).
+    let first_parent = rev_parse_ok(repo.path(), "refs/heads/main^");
+    assert_ne!(first_parent, base_id, "AC1: first parent must be commit 1");
+    let first_obj = run_libra_command(&["cat-file", "-p", &first_parent], repo.path());
+    assert_cli_success(&first_obj, "cat-file first_parent");
+    let first_text = String::from_utf8_lossy(&first_obj.stdout);
+    assert!(
+        first_text.contains("\nfirst"),
+        "AC1: first parent should be commit 1, got:\n{first_text}"
+    );
+    assert_eq!(
+        rev_parse_ok(repo.path(), "refs/heads/main^^"),
+        base_id,
+        "AC1: grandparent should be pre-import base commit"
+    );
+
+    // AC2: second commit's tree inherits first.txt from commit 1 (not an empty tree).
+    let ls = run_libra_command(
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+        repo.path(),
+    );
+    assert_cli_success(&ls, "ls-tree refs/heads/main");
+    let paths: Vec<&str> = std::str::from_utf8(&ls.stdout).unwrap().lines().collect();
+    assert!(
+        paths.contains(&"first.txt"),
+        "AC2: second commit tree must contain first.txt, got: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"second.txt"),
+        "AC2: second commit tree must contain second.txt, got: {paths:?}"
+    );
+}
+
+#[test]
+fn fast_import_issue1050_stream_other_ref() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let stream = "\
+commit refs/heads/main
+committer Tester <t@example.com> 1700001010 +0000
+data 5
+main
+
+M 100644 inline main.txt
+data 2
+m
+
+commit refs/heads/other
+committer Tester <t@example.com> 1700001011 +0000
+data 6
+other
+
+M 100644 inline other.txt
+data 2
+o
+
+done
+";
+    let res = run_libra_command_with_stdin(&["fast-import"], repo.path(), stream);
+    assert_cli_success(&res, "fast-import stream_other_ref");
+
+    let other_obj = run_libra_command(&["cat-file", "-p", "refs/heads/other"], repo.path());
+    assert_cli_success(&other_obj, "cat-file other");
+    let other_text = String::from_utf8_lossy(&other_obj.stdout);
+    assert!(
+        !other_text.lines().any(|l| l.starts_with("parent ")),
+        "AC4: refs/heads/other must be a root commit without parents, got:\n{other_text}"
+    );
+    let ls = run_libra_command(
+        &["ls-tree", "-r", "--name-only", "refs/heads/other"],
+        repo.path(),
+    );
+    assert_cli_success(&ls, "ls-tree other");
+    let paths: Vec<&str> = std::str::from_utf8(&ls.stdout).unwrap().lines().collect();
+    assert_eq!(
+        paths,
+        vec!["other.txt"],
+        "AC4: other must not inherit main tree"
+    );
+}
+
+#[test]
+fn fast_import_issue1050_stream_checkpoint() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let stream = "\
+commit refs/heads/main
+committer Tester <t@example.com> 1700001020 +0000
+data 7
+before
+
+M 100644 inline a.txt
+data 2
+a
+
+checkpoint
+
+commit refs/heads/main
+committer Tester <t@example.com> 1700001021 +0000
+data 6
+after
+
+M 100644 inline b.txt
+data 2
+b
+
+done
+";
+    let res = run_libra_command_with_stdin(&["fast-import"], repo.path(), stream);
+    assert_cli_success(&res, "fast-import stream_checkpoint");
+
+    let count = run_libra_command(&["rev-list", "--count", "refs/heads/main"], repo.path());
+    assert_cli_success(&count, "rev-list --count");
+    assert_eq!(
+        String::from_utf8_lossy(&count.stdout).trim(),
+        "2",
+        "AC5: post-checkpoint commit without from must chain onto pre-checkpoint tip"
+    );
+    let parent_obj = run_libra_command(&["cat-file", "-p", "refs/heads/main^"], repo.path());
+    assert_cli_success(&parent_obj, "cat-file main^");
+    assert!(
+        String::from_utf8_lossy(&parent_obj.stdout).contains("\nbefore"),
+        "AC5: parent must be pre-checkpoint commit"
+    );
+    let ls = run_libra_command(
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+        repo.path(),
+    );
+    assert_cli_success(&ls, "ls-tree main");
+    let paths: Vec<&str> = std::str::from_utf8(&ls.stdout).unwrap().lines().collect();
+    assert!(paths.contains(&"a.txt") && paths.contains(&"b.txt"));
+}
+
+#[test]
+fn fast_import_issue1050_stream_reset_from() {
+    let repo = create_committed_repo_via_cli();
+    let base_id = rev_parse_ok(repo.path(), "refs/heads/main");
+    let stream = format!(
+        "\
+reset refs/heads/topic
+from {base_id}
+
+commit refs/heads/topic
+committer Tester <t@example.com> 1700001030 +0000
+data 6
+topic
+
+M 100644 inline topic.txt
+data 2
+t
+
+done
+"
+    );
+    let res = run_libra_command_with_stdin(&["fast-import"], repo.path(), &stream);
+    assert_cli_success(&res, "fast-import stream_reset_from");
+
+    assert_eq!(
+        rev_parse_ok(repo.path(), "refs/heads/topic^"),
+        base_id,
+        "AC6: commit after `reset refs/heads/topic` with `from <hex>` must use that commit as first parent"
+    );
+    let ls = run_libra_command(
+        &["ls-tree", "-r", "--name-only", "refs/heads/topic"],
+        repo.path(),
+    );
+    assert_cli_success(&ls, "ls-tree topic");
+    let paths: Vec<&str> = std::str::from_utf8(&ls.stdout).unwrap().lines().collect();
+    assert!(
+        paths.contains(&"tracked.txt") && paths.contains(&"topic.txt"),
+        "AC6: topic tree should inherit base tree plus topic.txt, got: {paths:?}"
+    );
+}
+
+#[test]
+fn fast_import_issue1050_stream_reset_clears() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    let stream = "\
+commit refs/heads/main
+committer Tester <t@example.com> 1700001040 +0000
+data 6
+first
+
+M 100644 inline old.txt
+data 4
+old
+
+reset refs/heads/main
+
+commit refs/heads/main
+committer Tester <t@example.com> 1700001041 +0000
+data 6
+fresh
+
+M 100644 inline new.txt
+data 4
+new
+
+done
+";
+    let res = run_libra_command_with_stdin(&["fast-import"], repo.path(), stream);
+    assert_cli_success(&res, "fast-import stream_reset_clears");
+
+    let tip_obj = run_libra_command(&["cat-file", "-p", "refs/heads/main"], repo.path());
+    assert_cli_success(&tip_obj, "cat-file main");
+    let tip_text = String::from_utf8_lossy(&tip_obj.stdout);
+    assert!(
+        !tip_text.lines().any(|l| l.starts_with("parent ")),
+        "AC7: commit after bare reset must be a root commit, got:\n{tip_text}"
+    );
+    let ls = run_libra_command(
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+        repo.path(),
+    );
+    assert_cli_success(&ls, "ls-tree main");
+    let paths: Vec<&str> = std::str::from_utf8(&ls.stdout).unwrap().lines().collect();
+    assert_eq!(
+        paths,
+        vec!["new.txt"],
+        "AC7: tree after bare reset must not inherit old.txt"
+    );
+}
+
+#[test]
+fn fast_import_issue1050_stream_notes_excluded() {
+    let repo = create_committed_repo_via_cli();
+    let target_id = rev_parse_ok(repo.path(), "refs/heads/main");
+    let stream = format!(
+        "\
+commit refs/notes/commits
+committer Tester <t@example.com> 1700001050 +0000
+data 7
+note 1
+
+N inline {target_id}
+data 7
+note 1
+
+commit refs/notes/commits
+mark :3
+committer Tester <t@example.com> 1700001051 +0000
+data 7
+note 2
+
+N inline {target_id}
+data 7
+note 2
+
+commit refs/heads/probe
+committer Tester <t@example.com> 1700001052 +0000
+data 6
+probe
+
+from :3
+
+done
+"
+    );
+    let res = run_libra_command_with_stdin(&["fast-import"], repo.path(), &stream);
+    assert_cli_success(&res, "fast-import stream_notes_excluded");
+
+    let count = run_libra_command(&["rev-list", "--count", "refs/heads/probe"], repo.path());
+    assert_cli_success(&count, "rev-list --count refs/heads/probe");
+    assert_eq!(
+        String::from_utf8_lossy(&count.stdout).trim(),
+        "2",
+        "AC8: second notes commit must not inherit first notes commit (rev-list count must be 2)"
     );
 }

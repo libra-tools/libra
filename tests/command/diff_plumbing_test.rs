@@ -2362,3 +2362,152 @@ fn diff_files_stat_summary_and_no_patch() {
         }
     }
 }
+
+/// DIFF-05B (#806): `libra diff-files` accepts `--shortstat`, `--dirstat`,
+/// `--cumulative`, and `--dirstat-by-file`, and matches Git verbatim both
+/// standalone and combined with `--no-patch` (including `--no-patch --$format`
+/// ordering from `t4000-diff-format.sh` #9–#19).
+#[test]
+fn diff_files_shortstat_dirstat_and_no_patch() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn run_git(repo: &std::path::Path, args: &[&str]) -> Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    }
+
+    fn write_fixture_f05_committed(root: &std::path::Path) {
+        fs::create_dir_all(root.join("d/e")).expect("create d/e");
+        fs::write(root.join("a.txt"), "1\n2\n").expect("write a.txt");
+        fs::write(root.join("d/b.txt"), "x\n").expect("write d/b.txt");
+        fs::write(root.join("d/e/c.txt"), "c\n").expect("write d/e/c.txt");
+        fs::write(root.join("x.sh"), "echo x\n").expect("write x.sh");
+        #[cfg(unix)]
+        fs::set_permissions(root.join("x.sh"), fs::Permissions::from_mode(0o644))
+            .expect("chmod 644 x.sh");
+    }
+
+    fn apply_fixture_f05_worktree(root: &std::path::Path) {
+        fs::write(root.join("a.txt"), "1\n3\n").expect("modify a.txt");
+        fs::remove_file(root.join("d/b.txt")).expect("delete d/b.txt");
+        fs::write(root.join("d/e/c.txt"), "C\n").expect("modify d/e/c.txt");
+        #[cfg(unix)]
+        fs::set_permissions(root.join("x.sh"), fs::Permissions::from_mode(0o755))
+            .expect("chmod 755 x.sh");
+    }
+
+    let libra_repo = TempDir::new().expect("libra repo");
+    init_repo_via_cli(libra_repo.path());
+    configure_identity_via_cli(libra_repo.path());
+    write_fixture_f05_committed(libra_repo.path());
+    assert_cli_success(
+        &run_libra_command(
+            &["add", "a.txt", "d/b.txt", "d/e/c.txt", "x.sh"],
+            libra_repo.path(),
+        ),
+        "libra add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], libra_repo.path()),
+        "libra commit init",
+    );
+    apply_fixture_f05_worktree(libra_repo.path());
+
+    let git_repo = TempDir::new().expect("git repo");
+    assert!(run_git(git_repo.path(), &["init", "-q"]).status.success());
+    assert!(
+        run_git(git_repo.path(), &["config", "user.name", "Test User"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(
+            git_repo.path(),
+            &["config", "user.email", "test@example.com"]
+        )
+        .status
+        .success()
+    );
+    write_fixture_f05_committed(git_repo.path());
+    assert!(
+        run_git(
+            git_repo.path(),
+            &["add", "a.txt", "d/b.txt", "d/e/c.txt", "x.sh"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_git(git_repo.path(), &["commit", "-q", "-m", "init"])
+            .status
+            .success()
+    );
+    apply_fixture_f05_worktree(git_repo.path());
+
+    for flag in [
+        "--shortstat",
+        "--dirstat",
+        "--cumulative",
+        "--dirstat-by-file",
+    ] {
+        let g_plain = run_git(git_repo.path(), &["diff-files", flag]);
+        assert!(g_plain.status.success(), "git diff-files {flag} failed");
+        let l_plain = run_libra_command(&["diff-files", flag], libra_repo.path());
+        assert_cli_success(&l_plain, &format!("libra diff-files {flag}"));
+        assert!(
+            l_plain.stderr.is_empty(),
+            "unexpected stderr for {flag}: {}",
+            String::from_utf8_lossy(&l_plain.stderr)
+        );
+        let plain_out = out_str(&l_plain);
+        assert_eq!(
+            plain_out,
+            out_str(&g_plain),
+            "libra diff-files {flag} must match git verbatim"
+        );
+
+        let g_no_patch = run_git(git_repo.path(), &["diff-files", "--no-patch", flag]);
+        assert!(
+            g_no_patch.status.success(),
+            "git diff-files --no-patch {flag} failed"
+        );
+        assert_eq!(
+            out_str(&g_no_patch),
+            out_str(&g_plain),
+            "git control: --no-patch {flag} should match {flag}"
+        );
+
+        let l_no_patch = run_libra_command(&["diff-files", "--no-patch", flag], libra_repo.path());
+        assert_cli_success(&l_no_patch, &format!("libra diff-files --no-patch {flag}"));
+        assert!(
+            l_no_patch.stderr.is_empty(),
+            "unexpected stderr for --no-patch {flag}: {}",
+            String::from_utf8_lossy(&l_no_patch.stderr)
+        );
+        assert_eq!(
+            out_str(&l_no_patch),
+            plain_out,
+            "libra diff-files --no-patch {flag} must match {flag}"
+        );
+
+        let l_flag_then_no_patch =
+            run_libra_command(&["diff-files", flag, "--no-patch"], libra_repo.path());
+        assert_cli_success(
+            &l_flag_then_no_patch,
+            &format!("libra diff-files {flag} --no-patch"),
+        );
+        assert!(l_flag_then_no_patch.stderr.is_empty());
+        assert_eq!(
+            out_str(&l_flag_then_no_patch),
+            plain_out,
+            "libra diff-files {flag} --no-patch must match {flag}"
+        );
+    }
+}

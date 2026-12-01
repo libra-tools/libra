@@ -181,6 +181,9 @@ struct Importer<R: BufRead> {
     hash_hex_len: usize,
     /// `:N` mark → object id.
     marks: HashMap<u32, ObjectHash>,
+    /// In-stream tip per non-notes ref (ADR-I1050-02). Persists across
+    /// `checkpoint` flushes and is cleared or overwritten by `reset`.
+    branch_tips: HashMap<String, ObjectHash>,
     /// Ref updates staged since the last flush (committed at checkpoint/done/EOF).
     pending_refs: HashMap<String, Option<ObjectHash>>,
     /// (`refs/notes/*`, annotated object) → replacement blob; `None` deletes.
@@ -205,6 +208,7 @@ impl<R: BufRead> Importer<R> {
             max_objects,
             hash_hex_len: git_internal::hash::get_hash_kind().hex_len(),
             marks: HashMap::new(),
+            branch_tips: HashMap::new(),
             pending_refs: HashMap::new(),
             pending_notes: HashMap::new(),
             pending_note_replacements: HashSet::new(),
@@ -310,6 +314,7 @@ impl<R: BufRead> Importer<R> {
         let mut saw_tree_note_change = false;
 
         // `from` (first parent) and `merge` (extra parents).
+        let mut saw_from = false;
         while let Some(raw) = self.next_line()? {
             let line = trim_newline(&raw);
             if line.is_empty() {
@@ -321,6 +326,7 @@ impl<R: BufRead> Importer<R> {
             let (kw, rest) = split_first(&text);
             match kw {
                 "from" => {
+                    saw_from = true;
                     let parent = self.resolve_from_objectish(rest).await?;
                     self.load_tree_state(&parent, &mut state)?;
                     parents.clear();
@@ -340,6 +346,15 @@ impl<R: BufRead> Importer<R> {
                     break;
                 }
             }
+        }
+        // ADR-I1050-02: without an explicit `from`, a non-notes commit inherits
+        // this ref's current in-stream tip as its first parent and starting tree.
+        if !saw_from
+            && !is_notes_ref
+            && let Some(&tip) = self.branch_tips.get(&refname)
+        {
+            self.load_tree_state(&tip, &mut state)?;
+            parents.insert(0, tip);
         }
 
         // File changes.
@@ -428,6 +443,7 @@ impl<R: BufRead> Importer<R> {
             self.set_mark(mark, commit.id)?;
         }
         if !is_notes_ref {
+            self.branch_tips.insert(refname.clone(), commit.id);
             self.pending_refs.insert(refname, Some(commit.id));
         }
         Ok(())
@@ -718,14 +734,22 @@ impl<R: BufRead> Importer<R> {
                         "branch reset target {commit_id} is not a readable commit: {error}"
                     ))
                 })?;
+                self.branch_tips.insert(refname.clone(), commit_id);
             } else if let Some(object_id) = target {
-                util::objects_storage()?
+                let object_type = util::objects_storage()?
                     .get_object_type(&object_id)
                     .map_err(|error| {
                         self.fatal(&format!(
                             "reset target {object_id} is not a readable object: {error}"
                         ))
                     })?;
+                if object_type == ObjectType::Commit {
+                    self.branch_tips.insert(refname.clone(), object_id);
+                } else {
+                    self.branch_tips.remove(&refname);
+                }
+            } else {
+                self.branch_tips.remove(&refname);
             }
             self.pending_refs.insert(refname, target);
         }
@@ -803,6 +827,13 @@ impl<R: BufRead> Importer<R> {
             crate::storage::StorageBackendKind::Redb => {
                 use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget};
 
+                for refname in pending_refs.keys() {
+                    if !refname.starts_with("refs/heads/") && !refname.starts_with("refs/tags/") {
+                        return Err(self.fatal(&format!(
+                            "fast-import cannot persist ref namespace '{refname}'"
+                        )));
+                    }
+                }
                 let store = crate::storage::runtime::open_current_git_store_read_write()
                     .await
                     .map_err(|error| {

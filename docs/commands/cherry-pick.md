@@ -125,9 +125,9 @@ libra cherry-pick -m 1 <merge-commit>
 
 When the picked commit is a single-parent direct child of HEAD and no commit-rewriting modifier is set, fast-forward HEAD to that commit without replaying or rewriting it (no hash drift).
 
-### `-S`, `--gpg-sign`
+### `-S`, `--gpg-sign` / `--no-gpg-sign`
 
-GPG-sign the cherry-picked commit using the libra vault signing key. Without `-S`/`--gpg-sign`, signing follows `commit.gpgSign` > explicit `vault.signing=true` > unsigned (the default on fresh `libra init`/`clone` repositories). Signing happens on explicit request regardless of config. If the vault has no signing key available the pick fails rather than producing an unsigned commit.
+GPG-sign (or explicitly suppress signing of) the cherry-picked commit using the libra vault signing key. `-S`/`--gpg-sign` forces signing even when signing is configured off, and `--no-gpg-sign` suppresses signing even when signing is configured on; when both appear, the last CLI flag wins. Without either flag, `commit.gpgSign` takes precedence over `vault.signing` for the same invocation (`vault.signing` accepts Git bool-or-int spellings `true`/`yes`/`on`/`1`/`1k` and their negatives `false`/`no`/`off`/`0`); when neither is set (the default on fresh `libra init`/`clone` repositories), commits are unsigned. The resolved signing decision is snapshotted into sequencer state when the sequence starts so `--continue` after a conflict honors the original decision even if config changes mid-conflict. A configuration read failure (`LBR-IO-001`), a non-boolean value (`LBR-CLI-002`), or a missing unseal key (`LBR-AUTH-001`) fails closed with a stable error code instead of silently committing unsigned (no commit object is written and `HEAD` stays unchanged).
 
 ### `--allow-empty`
 
